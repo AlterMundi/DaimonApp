@@ -345,6 +345,10 @@ impl Backend for Claude {
     fn runs(&mut self, _kit: &mut Kit) -> Runs {
         self.0.runs()
     }
+    /// The Agent SDK's profile, whose bridge starts the `claude` it names.
+    fn bridged(&self, kit: &Kit) -> bool {
+        kit.args.option("claude").is_some()
+    }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();
     }

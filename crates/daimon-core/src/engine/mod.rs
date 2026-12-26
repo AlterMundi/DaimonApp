@@ -16,6 +16,7 @@ mod brake;
 mod commission;
 pub mod continuity;
 mod control;
+mod crossing;
 mod deadline;
 mod files;
 mod halt;
@@ -61,6 +62,7 @@ pub(crate) use control::renewed_key;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
+pub use crossing::{Stands, Successor};
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     ReturnKey, WriterYield,
@@ -192,6 +194,9 @@ pub struct CoreConfig {
     /// The owner's files that direct this conversation, given back after a
     /// compaction.
     pub direction: Option<std::sync::Arc<dyn crate::direction::Direction>>,
+    /// The release that is to serve instead of this one, as the entry sees
+    /// it. None: this core never leaves by itself.
+    pub successor: Option<std::sync::Arc<dyn Successor>>,
 }
 
 impl Default for CoreConfig {
@@ -231,6 +236,7 @@ impl Default for CoreConfig {
             wait_background_max_ms: 2 * 60 * 60 * 1000,
             ingress_gate: false,
             direction: None,
+            successor: None,
         }
     }
 }
@@ -450,6 +456,8 @@ pub(crate) struct Link {
     pub descriptor: Option<Descriptor>,
     pub open_sent: bool,
     pub opened: bool,
+    /// When it opened.
+    pub since: Option<Timestamp>,
     pub probe: Option<ProbeResult>,
     /// When the last probe answered.
     pub probe_at: Option<Timestamp>,
@@ -486,6 +494,8 @@ pub(crate) struct Link {
     /// It was started then, anew or with the session it had: its next prompt
     /// carries the owner's files as they are when it is prepared.
     pub began: Option<(crate::model::RestoreCause, Timestamp)>,
+    /// It was asked whether its harness rests, to cross to another release.
+    pub rest: Option<crossing::Rest>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.

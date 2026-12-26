@@ -1394,8 +1394,11 @@ ConditionPathExists=%h/.local/state/daimon-N/entry.json
 [Service]
 Slice=work.slice
 WorkingDirectory=%h
-ExecStart=/srv/development/debian/releases/daimon-core/current/bin/daimon-entry %h/.local/state/daimon-N/entry.json
+ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/topic/start-topic N
 Restart=on-failure
+RestartSec=2
+RestartForceExitStatus=75
+SuccessExitStatus=75
 KillMode=process
 
 [Install]
@@ -1412,7 +1415,7 @@ ConditionPathExists=%h/.local/state/daimon-N/relay.env
 [Service]
 Slice=work.slice
 EnvironmentFile=%h/.local/state/daimon-N/relay.env
-ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/telegram_relay.py --token-file TOKEN_FILE --listen 127.0.0.1:PORT --chat CHAT --thread ${THREAD} --journal FLAG --human CHAT --secret-file %h/.local/state/daimon-N/relay.secret --log %h/.local/state/daimon-N/relay.log
+ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/topic/start-topic N relay --token-file TOKEN_FILE --listen 127.0.0.1:PORT --chat CHAT --thread ${THREAD} --journal FLAG --human CHAT --secret-file %h/.local/state/daimon-N/relay.secret --log %h/.local/state/daimon-N/relay.log
 Restart=on-failure
 RestartSec=2
 
@@ -1428,6 +1431,80 @@ harness and every turn of the conversation, not only the command that grew.
 That is what happened to BrainStorm on 2026-12-20: its unit had
 `MemoryHigh=2G`, one ffmpeg render went over it and three turns were cut.
 Protecting the host is a separate concern, not a per-topic setting.
+
+## One pointer
+
+`RELEASES/current`, a link beside the releases, names the release that serves every
+Topic. Nothing else names one: `entry.json` and the lists of MCP servers write
+`{release}`, which each program reads as the directory of its own release (one
+that is of none refuses to start), and both units start `start-topic` through the link. There is no list, no
+request and no way to leave one Topic on another release.
+
+```sh
+R=/srv/development/debian/releases/daimon-core
+$R/REL/scripts/topic/daimon-release use REL       # every Topic crosses by itself; the way back is `use` of the one before
+$R/current/scripts/topic/daimon-release status    # who runs what, and why one has not crossed
+```
+
+- **`use`** finds REL whole (`release.sha256`) and accepted (its record, of its
+  commit), and REL reads the configuration and a private copy of the store of
+  every Topic, the closed ones too (`daimon-entry takes-over`). A Topic is one that
+  has served: a model, the files that new ones are made from, is none and needs
+  neither secrets nor to run. One that fails changes nothing. Then the link moves, in one step.
+- **The crossing.** Work is ended by the release that began it. The entry looks
+  at the link at the end of a turn, before the next one and on its ordinary tick
+  (`crates/daimon-core/src/engine/crossing.rs`). At rest is what lets a restart
+  lose nothing (`restart.rs`), nothing half published, no file half read, and
+  the word of the adapter that its harness runs nothing (contract 1.27, `rest`):
+  no turn, shell, task or subagent, and no process of theirs below it. While a file is
+  being sent it is not asked, and no message waits behind it. Then it takes no more from the queue
+  and ends with 75, and its unit starts it again by the link. What came meanwhile is
+  in the queue, a person's first; a goal goes on as after any restart. With
+  something at work nothing is held: turns and goal go on, and it is asked again.
+  What cannot be known is no rest, and is named.
+- **`start-topic`**, the first time a Topic gets another release: asks it again whether it
+  takes the Topic, now with its entry stopped, and the release that ran last, opened or not, whether it left what the other
+  would read wrong (`rollback-check --for N`): it wrote the store, so `use` of the one before in the middle of a try is asked the same; keeps in `STATE/before/RELEASE`
+  what the one before wrote (`core/` without `workspace/`, of the last three);
+  starts its relay, and becomes the entry. A release has *opened* when the entry
+  answers with its configuration loaded and its session has stayed open for 20 seconds, the same adapter all the time;
+  it writes that in `STATE/release.json`. Until then an entry or a relay that ends, an adapter that ends twice before it opens or three times
+  after, and a session that takes five minutes to open, is one try. A session that is open is never ended by a limit.
+- **A login that expired is not of the release.** Claude Code and Codex open a session without one. Antigravity (ACP) refuses with
+  a code of its own, and Muse's adapter reads the account first: both say so (`open_failed` with `account`), the release that is tried
+  stays, no try is spent, and it has opened once the login is back. A provider that is down holds no opening of
+  those; where an adapter gives another reason, it counts as a failure of the release.
+- **One that does not open** in three tries goes back by itself to the last
+  that opened, with one alert (`release_refused`), and is not tried again until
+  `current` is set again. If neither can take the Topic it stays stopped, with
+  the alert. `status` and `/v1/health` (`release`) say `did not open`.
+- **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
+  until an hour passes without that.
+- **A relay that does not come up** later, in the release that already opened, keeps nothing down: the entry serves without
+  it, and after a minute there is one alert (`relay_down`), until it is back.
+- **`status`** counts the Topics on another release, those that did not open, those that are down (they do not run or do not
+  answer, and nobody closed them) and those that are stopped with nobody who can take them, also when the first crossing left them so. Whoever watches the host reads those counts (`--json`).
+- **One that has not crossed** after a day has one alert (`release_behind`), with
+  what it waits for. It is never forced, and it goes on working.
+- **What outlives a crossing**: whatever runs in a session or unit of its own
+  (`systemd-run --user`, `tmux`): `KillMode=process` leaves it. A job that a command only put in
+  the background is below the harness: it holds the crossing until it ends, and is named.
+- **A release changes what an earlier one would read wrong without an error**:
+  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back.
+- **The first crossing** of a Topic whose files name a release:
+  `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
+  runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs.
+
+Journeys `tests/core_journeys/j_one_update.py` and `tests/core_routes/one_update.py`; each adapter's word,
+`tests/core_routes/rest_checks.py`.
+
+| Harness | What it does not tell |
+|---|---|
+| Claude | A job left by a foreground shell (`nohup`, `setsid`): it is seen as a process, by its program's name only. A timer holds no crossing: those of `CronCreate` come back with the session, by Claude itself; a wake-up (`ScheduleWakeup`) ends with the process, as at any restart, and the next prompt says which (`session_crons` of its Stop hook, seen in 2.1.354). Nothing wakes the Topic for that |
+| Codex | A process that left its tree (`setsid`): not seen; it outlives the crossing |
+| Antigravity (SDK) | Commands left behind: seen as processes. Tasks and subagents are told by the state of each trajectory |
+| Muse | What it runs is told by its session (`quiescent`), not which work it is |
+| Goose, Antigravity (ACP) | Only the prompt and the tools of a turn; the rest is seen as processes |
 
 ## A topic that opens by itself (#1778)
 
@@ -1473,7 +1550,7 @@ took nothing yet. Only when the harness has what came is it served.
 # ~/.config/systemd/user/daimon-open-topic.service
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -B RELEASE/scripts/topic/open_topic.py tick
+ExecStart=/usr/bin/python3 -B RELEASES/current/scripts/topic/open_topic.py tick
 TimeoutStartSec=55min
 
 # ~/.config/systemd/user/daimon-open-topic.timer
@@ -1505,28 +1582,26 @@ answer who asked. Then stop the timer, and take `new_topic_door` away an hour
 later. For that hour entries still register the names of the topics that they
 create, and a request by name to one with no entry waits, with its sender told; one
 named before and never opened goes on waiting until its entry is set up by hand.
-The topics that are open go on, and are upgraded and moved like any other.
+The topics that are open go on, and cross and move like any other.
 
 | | |
 |---|---|
-| Its files | Those of a `model` topic, with its own name, thread, ports and secrets, on the release the model runs now. What the model has beside its own files, the HOME with an account's login for example, is one for all of them: it keeps its path, so the model's directory stays while they are there, and no release or way back of the model touches it (each copies only `core/`, its configuration, its list and its units). The other harnesses of the model (`adapters`) are left out: such a topic cannot be switched to them. One that still names what is the model's is not started |
+| Its files | Those of a `model` topic, with its own name, thread, ports and secrets, and naming no release (*One pointer*). What the model has beside its own files, the HOME with an account's login for example, is one for all of them: it keeps its path, so the model's directory stays while they are there, and no release of the model touches it (a crossing copies only what is in `core/`). The other harnesses of the model (`adapters`) are left out: such a topic cannot be switched to them. One that still names what is the model's is not started |
 | Its gate | Before it starts it passes the acceptance of a birth (`scripts/topic_acceptance.py --for birth`, judged by `daimon-engine-flag STORE birth`); the report and the verdict stay in its directory (`acceptance.json`, `acceptance.verdict`). It refuses as a move does for another commit or catalog, a run that is not whole, a report older than a day or a setting that a row it uses needs. A row not shown yet does not refuse: a topic that a daimon creates is born here today, set up by hand, with the same rows open. A birth is what the flag store says was the new core's since its creation and never moved, and what the old engine never served (its turns there, and the messages it took: the command reads them itself, in the store that the Gateway named). One that moved, or a dormant one, is refused: it moves, with the report of a move |
 | What it lacks | Only a topic that this opened is told (`opened_by_itself` in its `entry.json`); for one set up by hand nothing changes. At each start its entry reads from the catalog of its own release the rows not shown yet that a topic of its harness may use; nothing is kept per topic, so the list shrinks by itself with each release. The harness is told them after the standing identity, one line each, and `/v1/health` has them whole (`open_at_birth`) |
-| Its start | `scripts/topic/deploy-topic.sh REL --open tTHREAD`: the one script that arms, starts and checks a topic's entry, also in an upgrade |
-| One act at a time | `deploy-topic.sh` holds the topic's lock (`switch.lock` in its directory) in an upgrade, a way back, an opening and a stop; the tick leaves a topic whose lock is held. A copy or a write that fails stops the change: the topic goes on with what it had, and a copy that is not whole is no backup |
-| Bounds | What the machine has, measured at each opening, and no fixed number of Topics: one opens if 10 GB of memory and 55 GB of disk stay free after it (`memory_gb`, `disk_gb`). It is taken to need 2 GB (`topic_gb`), and each that runs and uses less has the rest of that kept for it; one with a heavy job has nothing more kept, since what it holds is not available already. Its disk is taken to be that of the largest `core/`. When there is no room, the topics that could move lose their leave: `daimon-open-topic/moves/leave.json` keeps the last times, with why (`no_room`). One that opened and stopped more than 3 times in a day is not opened again by itself |
+| Its start | `scripts/topic/deploy-topic.sh --open tTHREAD` installs its files, starts it and checks that it stays open, on the release of `current`, whatever the other Topics still run |
+| One act at a time | `deploy-topic.sh` holds the topic's lock (`switch.lock` in its directory) in an opening and a stop; the tick leaves a topic whose lock is held. A crossing takes no lock: one unit runs one entry |
+| Bounds | What the machine has, measured at each opening, and no fixed number of Topics: one opens if 10 GB of memory and 55 GB of disk stay free after it (`memory_gb`, `disk_gb`). It is taken to need 2 GB (`topic_gb`), and each that runs and uses less has the rest of that kept for it; one with a heavy job has nothing more kept, since what it holds is not available already. Its disk is taken to be that of the largest `core/` without its `workspace/`, which no crossing copies. When there is no room, the topics that could move lose their leave: `daimon-open-topic/moves/leave.json` keeps the last times, with why (`no_room`). One that opened and stopped more than 3 times in a day is not opened again by itself |
 | When one does not let it open | The person reads one sentence in the topic, with which bound it is, and there is one alert. Every tick tries again |
 | When it does not open | A second try, whatever is left in the queue. Then one sentence, one alert and no third: `open_topic.py retry tTHREAD`, by hand, which makes its files from the model again if it never opened. Nothing it was sent is lost, and no unit of it is left |
 | When it opens and does not answer | After 10 minutes in which the harness did not take what came, one sentence and one alert. It goes on running |
 | Its alert | One for each topic, which says how it is now and whether the person could be told, and closes when the harness took what came. The sentences count in the bot's shared budget, wait for its limits, and are tried three times at most when Telegram refuses them |
 | When the opener itself breaks | One topic that breaks holds no other. A tick that could not do all of its work raises one alert, which closes with the first that does |
-| Its backups | As in every switch: the whole `core/` is copied before a change of release, and after one that ended well `dedupe_backups.py` makes the workspace files that are the same in the old backups one copy on disk. The newest two, the stores and the live `core/` are never linked, and no backup is deleted. Files are shared between backups: put one back by copying it, never by moving it |
 | Clean-up | One it opened, not used for 14 days, with no active goal and nothing waiting, is stopped (`--close`, only while idle, and started again if something came while it stopped). Its state and units stay, and the next message opens it again |
-| Its release then | The model's, if `daimon-entry rollback-check` of the release that wrote its state finds nothing against it; otherwise the one it ran |
+| Its release then | The one of `current`, if it can take its state; otherwise the last one that opened there (*One pointer*) |
 
 `open_topic.py status` says what it opened, what runs and what waits, in counts.
-A release is staged for each topic that exists, so the list of topics comes from
-`~/.local/state/daimon-*/entry.json`, not from a list of names. The release
+The release
 carries the files that `scripts/topic/release-files.txt` names, with the
 acceptance record of its commit (`v1-acceptance-record.json`): there is no
 repository there to ask. Journey `tests/core_journeys/j_topic_open.py`.
@@ -2285,7 +2360,7 @@ somebody closes it.
   it, nothing is sent and the session is told. The tool says how the one that
   went begins. **Way back**: a core older than 1.26 drops the `hand_over` call
   and never answers it, so the tool waits until its turn is cut. Core and
-  adapter go back together, as `deploy-topic.sh REL --rollback` does: never
+  adapter go back together, as a crossing does: never
   one of them alone.
 - **A held request** (contract 1.22) is `consult` with `hold`: what must hold
   before it is sent (`seconds`, `unit`, `file`, `after` other commissions of

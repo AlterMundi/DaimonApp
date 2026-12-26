@@ -305,10 +305,7 @@ fn request(args: &[String]) -> Result<(&String, &'static str, Value), (i32, Stri
 
 fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
     let (path, target, body) = request(args)?;
-    let config: Config = std::fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        .map_err(|e| (2, format!("bad config: {e}")))?;
+    let config = Config::read(Path::new(path)).map_err(|e| (2, e))?;
     let secret = control_secret(&config)
         .map_err(|e| (1, e))?
         .ok_or_else(|| (1, "the entry has no control_secret".to_string()))?;
@@ -357,10 +354,7 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
 /// Sends an operator's request to the running entry of a config, found by its
 /// `ready_file`: its answer, or the exit code and what to say.
 pub(crate) fn ask(path: &str, target: &str, body: &Value) -> Result<String, (i32, String)> {
-    let config: Config = std::fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        .map_err(|e| (2, format!("bad config: {e}")))?;
+    let config = Config::read(Path::new(path)).map_err(|e| (2, e))?;
     let secret = control_secret(&config)
         .map_err(|e| (1, e))?
         .ok_or_else(|| (1, "the entry has no control_secret".to_string()))?;

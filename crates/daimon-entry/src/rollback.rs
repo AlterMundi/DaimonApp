@@ -7,6 +7,13 @@
 //! settings, and has no operation for a durable publication hold (#1829).
 //! Nothing is written: the core store is read from a private copy, without outputs. What
 //! cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+//!
+//! Between two releases that `current` may name ([`STATE`] 1 or later) the
+//! question has two halves, asked by `scripts/topic/start-topic` with the
+//! entry stopped: whether the next one reads this conversation, which it
+//! tries itself (`takes-over`), and whether the one that wrote it left what
+//! the next one would read wrong without an error (`rollback-check --for N`,
+//! N being what the next one says of itself).
 
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
@@ -45,11 +52,27 @@ const NEW_SETTINGS: [&str; 14] = [
     "opened_by_itself",
 ];
 
+/// What this release leaves in a conversation that an earlier one reads wrong
+/// without an error. A change that adds to it takes the next number, and its
+/// blocker in [`check`] counts for the ones below that number. Every blocker
+/// there now is for releases from before the first.
+const STATE: u32 = 1;
+
 pub(crate) fn cli(args: &[String]) -> i32 {
-    let Some(path) = args.first() else {
-        eprintln!("usage: daimon-entry rollback-check <config.json>");
-        return 2;
+    let (path, reads) = match args {
+        [path] => (path, 0),
+        [path, flag, n] if flag == "--for" && n.parse::<u32>().is_ok() => {
+            (path, n.parse().unwrap_or(0))
+        }
+        _ => {
+            eprintln!("usage: daimon-entry rollback-check <config.json> [--for N]");
+            return 2;
+        }
     };
+    if reads >= STATE {
+        println!("{}", json!({ "ok": true, "blockers": [] }));
+        return 0;
+    }
     let found = check(Path::new(path)).and_then(|b| Ok((b, notes(Path::new(path))?)));
     match found {
         Ok((blockers, notes)) => {
@@ -65,6 +88,77 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             println!("{}", json!({ "ok": false, "error": e }));
             1
         }
+    }
+}
+
+/// `daimon-entry takes-over CONFIG`: whether this release serves the
+/// conversation as its files are now. It starts nothing and writes nothing
+/// there: the store is opened in a private copy, also while its entry runs.
+pub(crate) fn takes_over_cli(args: &[String]) -> i32 {
+    let [path] = args else {
+        eprintln!("usage: daimon-entry takes-over <config.json>");
+        return 2;
+    };
+    let read = takes_over(Path::new(path));
+    let ok = read.is_ok();
+    println!(
+        "{}",
+        json!({ "ok": ok, "state": STATE, "error": read.err() })
+    );
+    i32::from(!ok)
+}
+
+/// The files of the release that a text of the Topic names, as `{release}/X`,
+/// and that this release does not have.
+fn missing(text: &str, release: &Path) -> Vec<String> {
+    let named = text.split(daimon_core::release::RELEASE).skip(1);
+    let end = |c: char| c.is_whitespace() || "\"\\,:;'".contains(c);
+    let files = named.filter_map(|t| t.strip_prefix('/')?.split(end).next());
+    let lost = files.filter(|f| !f.is_empty() && !release.join(f).exists());
+    lost.map(String::from).collect()
+}
+
+fn takes_over(path: &Path) -> Result<(), String> {
+    let config = Config::read(path)?;
+    let settings = std::sync::Arc::new(crate::settings::Settings::open(&config.dir)?);
+    let launcher = crate::EntryLauncher::of(&config, &settings)?;
+    let release = daimon_core::release::dir().ok_or("this program is of no release")?;
+    let lists = launcher
+        .adapters
+        .values()
+        .filter_map(|a| a.mcp_servers.as_deref());
+    for file in lists.chain([path]) {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if let Some(lost) = missing(&text, &release).first() {
+            return Err(format!(
+                "{} names {lost}, which it does not have",
+                file.display()
+            ));
+        }
+    }
+    for (harness, adapter) in &launcher.adapters {
+        if !adapter.program.is_file() {
+            let program = adapter.program.display();
+            return Err(format!("no adapter of {harness}: {program}"));
+        }
+    }
+    launcher.check()?;
+    if let Some(file) = &config.relay_secret {
+        media::secret(file)?;
+    }
+    crate::operator::control_secret(&config)?;
+    if let Some(role) = &config.role {
+        role.duties()?;
+    }
+    crate::body::check(&config)?;
+    crate::seed_text(&config)?;
+    alert_store::load(&config)?;
+    let bound = core_view(&config, &[])?.bound;
+    match bound.filter(|h| !launcher.adapters.contains_key(h)) {
+        Some(h) => Err(format!(
+            "the conversation is on {h}, which is not configured"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -89,9 +183,8 @@ fn refused_settings(raw: &Value) -> Vec<String> {
 
 fn configuration(path: &Path) -> Result<(Value, Config), String> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let raw: Value = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
-    let config = serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
-    Ok((raw, config))
+    let raw = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
+    Ok((raw, Config::read(path)?))
 }
 
 /// What does not block, and is to be known: the alerts still owed that an

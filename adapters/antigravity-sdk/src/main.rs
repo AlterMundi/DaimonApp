@@ -33,7 +33,7 @@ mod ua;
 
 use std::sync::Arc;
 
-use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture};
+use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture, Runs};
 use daimon_core::contract::{Capabilities, CompactionSupport, InterruptSupport, NativeGoal};
 use daimon_core::ids::AttemptId;
 use daimon_core::model::RefusalReason;
@@ -108,6 +108,12 @@ impl Backend for AgySdk {
     }
     fn interrupt(&mut self, _kit: &mut Kit) {
         self.0.interrupt();
+    }
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        self.0.runs()
+    }
+    fn bridged(&self, _kit: &Kit) -> bool {
+        true // The relay.
     }
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native> {
         self.0.translate(kit, generation, &value)

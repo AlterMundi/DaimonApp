@@ -67,7 +67,7 @@ impl<B: Backend> Driver<B> {
         (h.looked, h.heard) = (Some(Instant::now()), false);
         let mut now = self.b.runs(&mut self.kit);
         // What it said while it was asked is newer than some of its answers.
-        self.dispatch_left();
+        let _ = self.dispatch_left();
         let own = self.outside || !self.tools.is_empty();
         let Some(h) = self.halt.as_mut() else { return };
         if own && now.works.is_none() {

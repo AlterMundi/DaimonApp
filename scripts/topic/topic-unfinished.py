@@ -5,6 +5,8 @@ A turn the harness opens by itself (a background result) is not a core turn, so 
 claude: claude-unfinished.py (finished = the last message is a final end_turn, unchanged for 120 s; 6 h bound).
 codex:  the same rule on the session's rollout and on every rollout its app-server holds open (its subagents):
         finished = the last turn event is task_complete or turn_aborted, unchanged for 120 s; 6 h bound.
+antigravity: the session's adapter (over the SDK runtime) has no turn at work, and no trajectory in its store, the
+        session's or a subagent's, was written for 120 s. A command of either is a process, seen by deploy-topic.sh.
 reference: it answers inside its core turn and starts nothing by itself: 0.
 A session whose core never ran a turn has no transcript yet, and nothing to finish: 0, told by the core's own store.
 Missing evidence (no session, no transcript, no app-server, an unreadable file, another harness) prints 99: busy.
@@ -92,6 +94,35 @@ def codex(session, main):
     return count
 
 
+def antigravity(session, main):
+    if main <= 0 or not os.path.exists(f'/proc/{main}'):
+        raise LookupError('the unit has no process')
+    commands = []
+    for pid in tree(main):
+        try:
+            commands.append(open(f'/proc/{pid}/cmdline').read().split('\0'))
+        except FileNotFoundError:
+            continue
+    adapter = [c for c in commands if os.path.basename(c[0]) == 'daimon-agy-sdk-adapter' and '--state-dir' in c]
+    if len(adapter) != 1:
+        raise LookupError(f'{len(adapter)} adapters of Antigravity under the unit')
+    given = list(zip(adapter[0], adapter[0][1:]))  # the last of each counts, as the adapter reads them
+    state = [v for a, v in given if a == '--state-dir'][-1]
+    root = ([v[12:] for a, v in given if a == '--option' and v.startswith('storage-dir=')] or [''])[-1] or f'{state}/agy-sdk'
+    count = json.load(open(f'{state}/adapter-{session}.json')).get('busy') is not None
+    say('BUSY' if count else 'done', 'the turn of the adapter')
+    if not os.path.exists(f'{root}/store/{session}.db'):
+        if never_ran(main):
+            say('no turn yet')
+            return int(count)
+        raise LookupError('no trajectory of the session')
+    for path in sorted(glob.glob(f'{root}/store/*.db') + glob.glob(f'{root}/store/*.db-wal')):
+        age = time.time() - os.path.getmtime(path)
+        say('BUSY' if age < 120 else 'done', os.path.basename(path), int(age))
+        count += age < 120
+    return int(count)
+
+
 try:
     harness, session, main = sys.argv[1:4]
     if not re.fullmatch(r'[0-9A-Za-z-]{8,}', session):
@@ -100,6 +131,8 @@ try:
         print(claude(session, int(main or 0)))
     elif harness == 'codex':
         print(codex(session, int(main or 0)))
+    elif harness == 'antigravity':
+        print(antigravity(session, int(main or 0)))
     elif harness == 'reference':
         print(0)
     else:
