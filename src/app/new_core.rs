@@ -147,7 +147,35 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
             None => {}
         }
     }
+    // An outcome that came after an explicit resume ended the batch.
+    for (id, revision) in store.heartbeat_ended_journaled(human, entry)? {
+        if let Some(outcome) = flag.journal_outcome(entry, &batch_key(&id, &revision))? {
+            store.heartbeat_journal_late(&id, outcome.as_str())?;
+        }
+    }
     Ok(())
+}
+
+/// This engine took a journaled batch back, as a retained return of its own
+/// that reaches the conversation once: nobody else will say what became of the
+/// batch, so it ends here, unreviewed. If that fails it stays held, which is an
+/// incident of its lane once its bound passes.
+pub(super) fn heartbeat_taken_back(app: &App, payload: &Value) {
+    let store = &app.shared.store;
+    let batch = &payload["heartbeat"];
+    let (Some(id), Some(revision)) = (batch["return_id"].as_str(), batch["revision"].as_str())
+    else {
+        return;
+    };
+    let settled = store.heartbeat_return_revision(id).and_then(|known| {
+        if known.is_some() {
+            store.heartbeat_journal_unreviewed(id, revision)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = settled {
+        tracing::warn!(batch = %id, "Heartbeat batch taken back but not settled: {error:#}");
+    }
 }
 
 /// What the new core receives for the paired human's Tribu request.

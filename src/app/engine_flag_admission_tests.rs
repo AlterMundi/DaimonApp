@@ -1472,6 +1472,112 @@ async fn a_batch_journaled_before_a_crash_is_not_sent_by_the_engine_that_is_back
     assert!(queued(&mut receiver).is_empty());
 }
 
+/// The conversation goes back to this engine before the new core took the
+/// batch: this engine takes the item, as a return of its own that reaches the
+/// conversation once, and the batch ends there, marked or not. The next
+/// incident is offered.
+#[tokio::test]
+async fn a_journaled_batch_this_engine_takes_back_ends_and_holds_nothing() {
+    for marked in [true, false] {
+        let (app, _db, _dir, mut driver) = flagged_app();
+        let mut receiver = worker(&app, A, true).await.unwrap();
+        let (report, selected) = heartbeat_batch(&app, A);
+        driver.assign(&key(A), Engine::New, now()).unwrap();
+        let store = &app.shared.store;
+        if marked {
+            workflows::deliver(&app, selected.clone()).await.unwrap();
+        } else {
+            let revision = store
+                .heartbeat_return_revision(&selected.id)
+                .unwrap()
+                .unwrap();
+            let dedup = format!("heartbeat:{}:{revision}", selected.id);
+            app.shared
+                .engine_flag
+                .admit(A, EntryPoint::Heartbeat, IngressKind::Return, &dedup, || {
+                    json!({"heartbeat": {"return_id": selected.id, "revision": revision}, "dedup": dedup, "text": "batch"})
+                })
+                .unwrap();
+        }
+        handed(&mut driver, A, Engine::Old);
+        for _ in 0..3 {
+            telegram_ingress::engine_flag_pass(&app).await;
+            new_core::settle_heartbeat(&app, 100, A).unwrap();
+        }
+        assert_eq!(queued(&mut receiver).len(), 1, "marked {marked}: once");
+        let status = store
+            .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
+            .unwrap();
+        assert_eq!(status["producer"]["pending"], false, "{marked}: {status}");
+        store.heartbeat_test_due(100, A).unwrap();
+        assert!(
+            store.heartbeat_produce(100, A).unwrap().is_none(),
+            "{marked}: the same incident is not offered twice"
+        );
+        std::fs::write(
+            report.path(),
+            br#"{"offers":[{"incident_id":"i-2","severity":"high","producer_id":"Eko"}]}"#,
+        )
+        .unwrap();
+        store.heartbeat_test_due(100, A).unwrap();
+        let next = store.heartbeat_produce(100, A).unwrap().unwrap();
+        assert_ne!(next.id, selected.id, "{marked}");
+    }
+}
+
+/// A resume ended a journaled batch that had no outcome. The outcome that the
+/// new core records later is kept once, and nothing is offered again.
+#[tokio::test]
+async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
+    for outcome in [
+        daimon_engine_flag::JournalOutcome::Reviewed,
+        daimon_engine_flag::JournalOutcome::Dropped,
+    ] {
+        let (app, db, _dir, mut driver) = flagged_app();
+        let _receiver = worker(&app, A, true).await.unwrap();
+        let (_report, mut selected) = heartbeat_batch(&app, A);
+        // Made two hours ago.
+        let (prefix, _) = selected.id.rsplit_once(':').unwrap();
+        let at = uuid::Timestamp::from_unix(uuid::NoContext, now() / 1000 - 7200, 0);
+        let old = format!("{prefix}:{}", uuid::Uuid::new_v7(at));
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute(
+                "UPDATE bot_state SET value=replace(value,?1,?2)",
+                [&selected.id, &old],
+            )
+            .unwrap();
+        selected.id = old;
+        driver.assign(&key(A), Engine::New, now()).unwrap();
+        workflows::deliver(&app, selected.clone()).await.unwrap();
+        let store = &app.shared.store;
+        let control = |command| store.heartbeat_control(100, A, command).unwrap();
+        let lane = crate::store::HeartbeatLane::Reports;
+        let status = control(crate::store::HeartbeatCommand::Status);
+        let generation = status["lanes"]["reports"]["generation"].as_u64().unwrap();
+        let resumed = control(crate::store::HeartbeatCommand::ResumeLane { lane, generation });
+        assert_eq!(resumed["resume"]["ended"][0]["return_id"], selected.id);
+        new_core::settle_heartbeat(&app, 100, A).unwrap();
+        let item = driver.journal(&key(A)).unwrap()[0].dedup.clone();
+        driver
+            .record_outcome(&key(A), &item, outcome, now())
+            .unwrap();
+        for _ in 0..2 {
+            new_core::settle_heartbeat(&app, 100, A).unwrap();
+        }
+        let status = control(crate::store::HeartbeatCommand::Status);
+        let receipt = &status["producer"]["lane_health"]["reports"]["ended_by_resume"];
+        assert_eq!(
+            receipt["arrived_later"]["new_core"],
+            outcome.as_str(),
+            "{receipt}"
+        );
+        assert_eq!(status["producer"]["cursor_entries"], 1);
+        store.heartbeat_test_due(100, A).unwrap();
+        assert!(store.heartbeat_produce(100, A).unwrap().is_none());
+    }
+}
+
 /// SabioAstra r4 #1797-5: the Gateway crashed after journaling a batch and
 /// before marking it, and its source moved on. Recovery finds it in the flag
 /// and holds it for the new core: it is never retired as stale and offered
