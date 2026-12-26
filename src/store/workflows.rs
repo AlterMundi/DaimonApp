@@ -1765,7 +1765,7 @@ mod tests {
         template.force_fresh_thread = true;
         s.apply_empty_session_template(key, &template, 100).unwrap();
         let instruction = s
-            .interaction_creation_finish(id, 100, "conversation")
+            .interaction_creation_finish(id, 100, "conversation", None)
             .unwrap();
         plan.parent_instruction = Some(instruction.id.clone());
         assert!(
