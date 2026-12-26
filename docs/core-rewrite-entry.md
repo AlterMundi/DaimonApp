@@ -2104,8 +2104,10 @@ does not open and says which file it is, the entry ends nothing of it, and
 started again it blocks nothing, as no process it named is alive. Before that,
 whoever has seen that none of them runs may remove the file.
 
-What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
-([process leases](process-leases.md)).
+What a turn starts on purpose to outlive it is a unit of the user's manager,
+which has a lease: an owner, a purpose and an expiry
+([process leases](process-leases.md), `src/units.rs`). The same look, every
+`lease_check_ms`, takes care of them.
 
 ## Telegram writes
 

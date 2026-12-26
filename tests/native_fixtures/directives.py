@@ -28,7 +28,8 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         # steer_goal (as topic_goal) and steer_consult=TO are called once an
         # input was steered into the turn, and the answer says what the tool
         # said (Claude's face only).
-        # worker=LABEL|PATH registers external work whose end is the file PATH.
+        # worker=LABEL|PATH registers external work whose end is the file PATH
+        # (unit:NAME: that of a unit of the user).
         # hand_over: with consult, no question: the person's message as it is.
         # steer_hand=TO hands over once an input was steered into the turn and,
         # refused, once more naming the last message it is told of.
@@ -63,6 +64,9 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         # leaves=SECONDS: a command of the model's leaves a process behind, of
         # which the harness says nothing.
         'leaves',
+        # shell=FILE: the model runs that script in a login shell, as Codex
+        # does; what it says goes to FILE.out.
+        'shell',
         # sub_command: that subagent left a command of its own, for MS (#1951);
         # sub_fails: it fails as it ends, instead of waiting for it.
         'sub_command', 'sub_fails',
@@ -163,6 +167,10 @@ def parse(text):
                 d[key] = value.strip() if value else True
     if 'leaves' in d and text not in LEFT:
         LEFT[text] = subprocess.Popen(['sleep', d['leaves']], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if 'shell' in d and text not in LEFT:
+        LEFT[text] = True
+        with open(d['shell'] + '.out', 'w') as out:
+            subprocess.run(['bash', '-lc', '. ' + d['shell']], stdin=subprocess.DEVNULL, stdout=out, stderr=out)
     return d
 
 
@@ -369,7 +377,8 @@ def controller(mcp_spec, d, prompt, refuses=None):
             hook = f'record_add {"ok" if ok else "refused"}: {text}'
         if d.get('worker'):
             label, path = d['worker'].split('|', 1)
-            m.tool('register_worker', {'label': label, 'file': path, 'every_seconds': 10})
+            end = {'unit': path[5:], 'user_unit': True} if path.startswith('unit:') else {'file': path}
+            m.tool('register_worker', {'label': label, **end, 'every_seconds': 10})
         if d.get('topic_goal'):
             topic_goal(m, d['topic_goal'])
         if d.get('env_probe'):

@@ -1,0 +1,19 @@
+#!/bin/sh
+# The systemd-run that a Topic's harness finds first (docs/process-leases.md):
+# a user unit started from it gets an owner, a purpose and an expiry. Whatever
+# goes wrong here, the original runs with the arguments it was given.
+real=/usr/bin/systemd-run
+IFS=:
+for d in $PATH; do
+    if [ -x "$d/systemd-run" ] && ! [ "$d/systemd-run" -ef "$0" ]; then
+        real=$d/systemd-run
+        break
+    fi
+done
+set -f
+IFS='
+'
+# shellcheck disable=SC2046  # one argument per line
+[ -z "$DAIMON_LEASES" ] || set -- $(timeout 5 "$DAIMON_ENTRY" lease "$@" 2>/dev/null) "$@"
+unset IFS
+exec "$real" "$@"

@@ -74,6 +74,7 @@ mod stream;
 mod stream_point;
 mod switch;
 mod telegram;
+mod units;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -136,6 +137,17 @@ pub(crate) struct Config {
     /// How often what the workers left running is looked at.
     #[serde(default = "lease_check")]
     pub lease_check_ms: u64,
+    /// The leases of the units that harnesses start (units.rs), shared by every
+    /// entry of the host. Default `daimon-lease` in the user's state directory.
+    #[serde(default)]
+    pub unit_leases: Option<PathBuf>,
+    /// The folder of the `systemd-run` that harnesses find first. Default the
+    /// `scripts/units` of the release this binary is of.
+    #[serde(default)]
+    pub unit_shims: Option<PathBuf>,
+    /// How long after its owner was told an expired unit is stopped.
+    #[serde(default = "unit_grace")]
+    pub unit_grace_ms: u64,
     /// Telegram writes per chat at most once per this many milliseconds.
     #[serde(default = "pacing")]
     pub telegram_pacing_ms: u64,
@@ -347,16 +359,22 @@ fn lease_check() -> u64 {
     600_000
 }
 
+fn unit_grace() -> u64 {
+    24 * 3_600_000
+}
+
 /// Where an adapter keeps its state, and what its workers started, unless its
 /// own arguments say otherwise ([`state_dir`]).
 fn adapter_state(config: &Config) -> PathBuf {
     config.dir.join("adapter")
 }
 
-/// Ends, now and then, what the workers left.
+/// Ends, now and then, what the workers left, and the units whose lease is
+/// over.
 fn reap(handle: &HostHandle, config: &Config) {
     while call(handle, |_, _| ()).is_some() {
         daimon_core::lease::reap(&adapter_state(config));
+        units::sweep(handle, config);
         std::thread::sleep(Duration::from_millis(config.lease_check_ms));
     }
 }
@@ -475,6 +493,8 @@ pub(crate) struct EntryLauncher {
     /// a session runs the adapter of its own harness, so a harness switch
     /// starts the other adapter with no restart.
     adapters: BTreeMap<String, AdapterFile>,
+    /// What gives a lease to the units a harness starts.
+    units: Option<units::Shims>,
     state_dir: PathBuf,
     attachments: PathBuf,
     /// The harness whose adapter was started last, and when.
@@ -517,6 +537,7 @@ impl EntryLauncher {
     fn of(config: &Config, settings: &Arc<settings::Settings>) -> Result<Self, String> {
         Ok(Self {
             adapters: config.harness_adapters()?,
+            units: units::Shims::of(config),
             state_dir: adapter_state(config),
             attachments: config.attachments(),
             running: Arc::default(),
@@ -537,7 +558,10 @@ impl EntryLauncher {
             .arg(&self.state_dir)
             .arg("--option")
             .arg(format!("attachments={}", self.attachments.display()))
-            .args(&adapter.args)
+            .args(match &self.units {
+                Some(units) => units.given(&adapter.args),
+                None => adapter.args.clone(),
+            })
             .args(chosen.options())
             .env_clear();
         if let Some(list) = &adapter.mcp_servers {
@@ -923,6 +947,12 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("lease") {
+        std::process::exit(units::lease_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("leases") {
+        std::process::exit(units::cli(&args[1..]));
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
@@ -1591,6 +1621,7 @@ mod tests {
             attachments: "/a".into(),
             running: Arc::default(),
             settings: Arc::default(),
+            units: None,
         };
         assert_eq!(launcher.harnesses(), ["h", "other"]);
         let argv = |harness: &str| {
@@ -1659,6 +1690,7 @@ mod tests {
             attachments: "/a".into(),
             running: Arc::default(),
             settings: Arc::default(),
+            units: None,
         };
         let reports = launcher.reports();
         let health = || {

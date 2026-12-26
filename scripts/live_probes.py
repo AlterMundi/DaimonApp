@@ -17,7 +17,6 @@ import subprocess
 import sys
 import time
 import urllib.request
-from datetime import datetime
 
 HERE = pathlib.Path(__file__).resolve().parent
 TIMEOUT = 10
@@ -90,22 +89,22 @@ def alerts_delivery(cfg):
 
 
 def reaper_health(cfg):
-    """The process-lease reaper decides every lease and has none overdue: a
-    lease past its grace that is still running means the reaper is not running."""
-    script = cfg.get('script') or str(HERE / 'process_lease.py')
-    r = subprocess.run([sys.executable, '-B', script, 'reap', '--dry-run', '--grace', cfg.get('grace', '10m')],
-                       capture_output=True, text=True, timeout=120, check=False)
-    report = json.loads(r.stdout or '{}')
-    slack = 60 * cfg.get('overdue_minutes', 15)
-    overdue = [x.get('unit') or x.get('id') for x in report.get('would_stop', [])
-               if time.time() - _epoch(x.get('reap_after')) > slack]
-    problems = report.get('failed', []) + report.get('unknown', [])
-    ok = r.returncode == 0 and not problems and not overdue
-    return ok, f"exit={r.returncode} failed_or_unknown={len(problems)} overdue={overdue[:5]}"
-
-
-def _epoch(iso):
-    return datetime.fromisoformat(iso.replace('Z', '+00:00')).timestamp() if iso else time.time()
+    """No unit runs past the end of its lease (docs/process-leases.md): 24 h of
+    grace after its owner was told, and an hour more for another entry to act."""
+    late, unread = [], []
+    for path in pathlib.Path(cfg.get('dir') or pathlib.Path.home() / '.local/state/daimon-lease').glob('*.json'):
+        try:
+            lease = json.loads(path.read_text())
+            over = max(lease['expires_at'], lease['told_at'] or 0) / 1000 + 3600 * cfg.get('overdue_hours', 26)
+            unit = lease['unit']
+        except FileNotFoundError:
+            continue  # its unit ended meanwhile
+        except (ValueError, KeyError, TypeError):
+            unread.append(path.name)
+            continue
+        if over < time.time() and subprocess.run(['systemctl', '--user', 'is-active', '--quiet', '--', unit], timeout=30, check=False).returncode == 0:
+            late.append(unit)
+    return not late and not unread, f'overdue={late[:5]} unreadable={unread[:5]}'
 
 
 def signin_reachability(cfg):

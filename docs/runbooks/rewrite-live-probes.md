@@ -17,7 +17,7 @@ not a failure. Tests: `python3 -B scripts/live_probes_test.py` (in CI).
 | `entry_health` | the new core's entry answers `/v1/health` with every MCP server and plugin `configured` and its standing identity `valid` | `status` (the entry's `host:port`) |
 | `heartbeat_mailbox` | `heartbeat status` is `healthy` (no lane breaks its liveness invariant) and Messaging reads the configured inbox | `gateway`, `profile` |
 | `alerts_delivery` | Daimon Alerts reports `healthy` and no notice is `pending` or `uncertain` for longer than the bound | `url`, `token_file` (a credential with the `status` and `read` grants), optional `max_age_minutes` (15) |
-| `reaper_health` | the process-lease reaper decides every lease (no `failed` or `unknown`) and none is overdue past its grace | optional `script`, `grace` (`10m`), `overdue_minutes` (15) |
+| `reaper_health` | every lease of a unit can be read, and none that is over and past its grace still runs | optional `dir` (`~/.local/state/daimon-lease`), `overdue_hours` (26) |
 | `signin_reachability` | the shared sign-in page answers with its sign-in and its recovery path | `url`, `markers` |
 
 Example (ITACA):
@@ -78,14 +78,14 @@ of the installation. The probes do not publish incidents themselves.
 - `alerts_delivery`: the service is degraded or unobserved, or a notice was
   not delivered (its delivery id is in the detail). A claimed notice is never
   sent twice: reconcile it, do not retry it.
-- `reaper_health`: the reaper could not decide a lease, or a lease past its
-  grace still runs, which means the reaper itself is not running.
+- `reaper_health`: a lease cannot be read, or a unit still runs past its
+  grace: no entry of the host stops it (`journalctl` of any of them says why).
 - `signin_reachability`: auth.dmn.homes is down or its page lost the
   sign-in or the recovery link. People may be locked out: tell Clúster.
 
 ## Checked on ITACA, 2026-12-18 (read-only)
 
 `entry_health` (#Rewrite's entry), `heartbeat_mailbox`, `reaper_health`
-(no lease exists yet: the reaper's timer is not installed) and
+(no lease existed yet) and
 `signin_reachability` passed. `canary_turn` and `alerts_delivery` were not
 run: the first sends an original, the second needs a read credential.

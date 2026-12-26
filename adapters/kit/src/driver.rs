@@ -685,13 +685,18 @@ impl Kit {
     fn start(&mut self, extra: &[String], cwd: &Path, tree: bool) -> Result<crate::Proc, String> {
         let given = self.native_args();
         let program = given.native.ok_or("no --native program")?;
+        let mut env = given.env;
+        // Whose the units are that its tools start (docs/process-leases.md).
+        if let Some(c) = &self.composer {
+            env.push(("DAIMON_CONVERSATION".into(), c.conversation.clone()));
+        }
         let mut argv = given.native_args;
         argv.extend_from_slice(extra);
         self.generation += 1;
         crate::Proc::spawn(
             &program,
             &argv,
-            &given.env,
+            &env,
             cwd,
             &self.args.state_dir.join("native-stderr.log"),
             self.tx.clone(),
@@ -2050,6 +2055,7 @@ impl<B: Backend> Driver<B> {
             workspace: req.workspace.clone(),
             daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
             skills: !self.kit.args.plugins.is_empty(),
+            leases: self.kit.args.env.iter().any(|(k, _)| k == "DAIMON_LEASES"),
             checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
             project: crate::context::project(Path::new(&req.workspace)),
             taken,
