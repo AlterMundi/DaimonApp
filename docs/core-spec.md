@@ -1014,8 +1014,12 @@ stopped.
   that lacks something says so. A harness's own transcript, with its tools and
   steps, is only named by its path.
 - **Who may read:** the session of the conversation, its own record only, in
-  any turn. What one person alone may see is given only in a turn whose
-  messages are all theirs; elsewhere the answer counts it.
+  any turn. What one person alone may see is given only in a turn that nobody
+  else reads; elsewhere the answer counts it. Such a turn has only their
+  private messages or, where the home is their own private chat
+  (`CoreConfig::shown_to`), only their own words answered there, or none and
+  is on the goal with nobody else's words before it. What a turn wrote before
+  it was cut is for whoever could read what it was asked.
 - **Authorship:** every fragment has its date, session and turn, and who wrote
   it: the paired human, another person, a member of the tribe, another
   conversation, a module, the core or the daimon itself. It is data, marked at

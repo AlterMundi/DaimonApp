@@ -40,7 +40,8 @@ B. after a renewal the owner binds the earlier session again, and its harness
 A. a conversation that changed harness finds, with its own tool, what the
    person said in the session before, with who said it, when and where, also
    after a restart; and it says from when its record is, where the
-   conversation came from the old engine.
+   conversation came from the old engine. What a move brought as private is
+   found in that person's own chat and not in a group.
 W. the worker of each harness gives it what the old engine's worker gave it:
    the owner's standing identity, MCP servers (memory among them) and shared
    skills and no others, the model and effort chosen, a picture as a picture,
@@ -73,12 +74,14 @@ import tempfile
 import threading
 import time
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 import own_processes  # noqa: E402
 from harness import FakeBot, run  # noqa: E402
 from j_direct import Node, answers, asked, consultation, returned  # noqa: E402
 from j_entry_alerts import alerts_config, failing_turns, published  # noqa: E402
+import j_files  # noqa: E402
 from j_files import BIN, CHAT, Rig, wait  # noqa: E402
 from j_switch_harness import control_secret  # noqa: E402
 from routes import entry_adapter  # noqa: E402
@@ -561,6 +564,35 @@ def said_before(route, before):
         assert 'telegram.sqlite3' in said and 'the native session old-1' in said, said
         said = ask('What of the balloon?', 'balloon')
         assert 'Nothing found' in said and 'telegram.sqlite3' in said, said
+
+
+def said_before_the_move(route):
+    """What the person wrote in their private chat, which a move keeps as
+    theirs alone and with no date: found there, and not where the topic is of
+    a group."""
+    def told(chat):
+        def key(root):
+            return {'id': f'{chat}:8', 'name': 'Moved', 'harness': route}
+        with mock.patch.object(j_files, 'CHAT', chat), Topic(
+                thread=8, conversation=key, adapter=lambda _: entry_adapter(BIN, route)) as x:
+            x.say('The ferry leaves from the Señorial pier [fixture:reply=I keep the pier in mind]')
+            wait('the first answer', lambda: x.texts('I keep the pier') and settled(x, 'ferry'))
+            wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
+            x.entry.kill()
+            x.entry.wait(10)
+            [store] = (x.root / 'entry').glob('core*.sqlite')
+            with contextlib.closing(sqlite3.connect(store)) as db, db:
+                done = db.execute("UPDATE docs SET body = json_set(body, '$.audience', json(?), '$.receipts.reception', 0) "
+                                  "WHERE kind = 'original'", (json.dumps({'kind': 'human', 'id': '100'}),))
+                assert done.rowcount == 1, done.rowcount
+            x.start()
+            what = 'Where from?'
+            x.say(f'{what} [fixture:history=senorial pier]')
+            return ''.join(wait('the answer', lambda: settled(x, what) and x.texts(what)))
+    theirs, shared = told(100), told(CHAT)
+    assert 'The ferry leaves from the Señorial pier' in theirs and '- no date, human:' in theirs, theirs
+    assert 'one person alone' not in theirs and '1970' not in theirs, theirs
+    assert 'The ferry' not in shared and '1 more here are for one person alone' in shared, shared
 
 
 def listed(root, servers):
@@ -1481,6 +1513,7 @@ if __name__ == '__main__':
          ('A Antigravity: it finds what the person said on another harness before, with author and date', lambda: said_before('acp-antigravity', 'claude-agent-sdk')),
          ('A Antigravity SDK: it finds what the person said on another harness before, with author and date', lambda: said_before('agy-sdk', 'claude-agent-sdk')),
          ('A Muse: it finds what the person said on another harness before, with author and date', lambda: said_before('acp-muse', 'codex')),
+         ('A Claude: what the person wrote before a move is found in their private chat, and not in a group', lambda: said_before_the_move('claude-agent-sdk')),
          ('W Claude: its process has what the old engine gave it, in one worker', as_the_old_claude),
          ('W Antigravity: its agent has what the old engine gave it, in one worker',
           lambda: as_the_old_worker('acp-antigravity', ['model=gemini-4-carbon', 'effort=high'], agy_given)),

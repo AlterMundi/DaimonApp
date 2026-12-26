@@ -4,8 +4,8 @@
 
 use crate::contract::{ControllerRefusal, ControllerReply, HistoryAsk, Request};
 use crate::history::{Reader, Recall, answer};
-use crate::ids::{ConversationId, RequestId, SessionId};
-use crate::model::{Audience, SessionState};
+use crate::ids::{ConversationId, HumanId, RequestId, SessionId};
+use crate::model::{Audience, Author, AuthorEvidence, Original, SessionState, Surface, Turn};
 
 use super::{Core, Effect};
 
@@ -13,15 +13,7 @@ impl Core {
     /// What a conversation may read now, and as whom.
     fn reader(&self, conversation: &ConversationId, sid: &SessionId) -> Reader {
         let live = self.live_turn(sid);
-        let originals = live.iter().flat_map(|t| &t.originals);
-        let mut readers = originals
-            .filter_map(|o| self.state.originals.get(o))
-            .map(|o| match &o.audience {
-                Audience::Human { id } => Some(id),
-                _ => None,
-            });
-        let first = readers.next().flatten();
-        let alone = first.filter(|id| readers.all(|r| r == Some(*id))).cloned();
+        let alone = live.as_ref().and_then(|t| self.only_reader(t));
         let base = self.config.adapter.base_context.as_ref();
         Reader {
             conversation: conversation.clone(),
@@ -29,6 +21,60 @@ impl Core {
             alone,
             live: live.map(|t| t.id),
         }
+    }
+
+    /// The one person who will read what a turn writes, if nobody else will:
+    /// all its messages are private to them, or the conversation is shown to
+    /// them alone and the turn is on their own words or on its goal. One with
+    /// anything of somebody else, or that goes on with it, has other readers.
+    fn only_reader(&self, turn: &Turn) -> Option<HumanId> {
+        let originals = || {
+            let all = turn.originals.iter();
+            all.map(|o| self.state.originals.get(o))
+        };
+        let shown_to = self.config.shown_to.as_ref();
+        let of = |o: Option<&Original>| match &o?.audience {
+            Audience::Human { id } => Some(id.clone()),
+            Audience::Everyone if self.at_home(o?) => shown_to.cloned(),
+            _ => None,
+        };
+        let Some(first) = originals().next() else {
+            return shown_to
+                .filter(|_| self.acts_for(&turn.conversation, Some(turn)).is_none())
+                .cloned();
+        };
+        let private =
+            |o: Option<&Original>| o.is_some_and(|o| matches!(o.audience, Audience::Human { .. }));
+        let one = of(first)?;
+        let alone = originals().all(|o| of(o).as_ref() == Some(&one));
+        let theirs =
+            originals().all(private) || self.acts_for(&turn.conversation, Some(turn)).is_none();
+        (alone && theirs).then_some(one)
+    }
+
+    /// Whether the person the conversation is shown to wrote it, known by the
+    /// client it came from, and its answer goes to the conversation's place.
+    fn at_home(&self, o: &Original) -> bool {
+        let base = self.config.adapter.base_context.as_ref();
+        let described = base.is_some_and(|b| b.human.is_some());
+        let theirs = match (&o.author, &self.config.shown_to) {
+            (Author::Human { id }, Some(them)) => id == them || described,
+            _ => false,
+        };
+        let evidence = o.envelope.as_ref().and_then(|e| e.author);
+        let (here, to) = (o.conversation.0.as_str(), &o.return_address);
+        let chat = |place: &str| place.split(':').next().map(str::to_owned);
+        let home = match (o.surface, to.surface) {
+            (Surface::Telegram, Surface::Telegram) => {
+                evidence != Some(AuthorEvidence::Presumed) && to.conversation == here
+            }
+            // The app answers in the topic of that person's where they wrote.
+            (Surface::Web, Surface::Web) => {
+                evidence == Some(AuthorEvidence::Carried) && chat(&to.conversation) == chat(here)
+            }
+            _ => false,
+        };
+        theirs && home && self.human_authority(o)
     }
 
     /// The session of a worker asks. It reads its own conversation, whoever

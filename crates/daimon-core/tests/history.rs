@@ -9,10 +9,14 @@ use daimon_core::contract::{
     AdapterEvent, BaseContext, ClientIdentifier, ControllerOp, ControllerReply, HistoryAsk,
     PairedHuman, Request,
 };
+use daimon_core::engine::{HumanGoal, Incoming};
 use daimon_core::history::PAGE_BYTES;
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, HumanId, RequestId, SessionId, SystemClock, TurnId};
-use daimon_core::model::{Audience, Author, InputKind, Surface, TRIBE_MEMBER};
+use daimon_core::model::{
+    Audience, Author, AuthorEvidence, InputKind, InterruptCause, ResultPart, ReturnAddress,
+    Surface, SurfaceEnvelope, TRIBE_MEMBER, TurnResult, WakeClass, WordsOf,
+};
 use daimon_core::{Core, CoreConfig, Store};
 
 fn described() -> CoreConfig {
@@ -20,10 +24,12 @@ fn described() -> CoreConfig {
     c.adapter.base_context = Some(BaseContext {
         human: Some(Box::new(PairedHuman {
             name: Some("Ana".into()),
-            identifiers: vec![ClientIdentifier {
-                client: "telegram".into(),
-                id: "100".into(),
-            }],
+            identifiers: [("telegram", "100"), ("web", "ana@example.org")]
+                .map(|(client, id)| ClientIdentifier {
+                    client: client.into(),
+                    id: id.into(),
+                })
+                .to_vec(),
         })),
         ..BaseContext::default()
     });
@@ -457,4 +463,233 @@ fn the_core_goes_on_while_a_long_record_is_read() {
         );
     }
     host.shutdown();
+}
+
+/// A conversation shown to the paired human alone, as an entry whose home is
+/// their private chat has it; what was said before it moved is private.
+fn moved() -> (tempfile::TempDir, Sim, SessionId) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("core.sqlite")).unwrap();
+    let config = CoreConfig {
+        shown_to: Some(HumanId::new("100")),
+        ..described()
+    };
+    let native = daimon_core::contract::NativeGoal {
+        set: true,
+        clear: true,
+        pause: true,
+    };
+    let goals = daimon_core::contract::Capabilities {
+        native_goal: Some(native),
+        ..caps()
+    };
+    let mut s = Sim::with(config, store, goals);
+    let sid = s.conversation("c1", "alpha");
+    s.say_as(
+        "c1",
+        "the lantern hangs by the door",
+        Surface::Telegram,
+        InputKind::Text,
+        human(),
+        Audience::Human {
+            id: HumanId::new("100"),
+        },
+    );
+    s.serve(&sid, "noted");
+    (dir, s, sid)
+}
+
+/// A message as an entry writes it, for everyone there.
+fn at_home(s: &mut Sim, author: Author, surface: Surface, evidence: Option<AuthorEvidence>) {
+    s.seq += 1;
+    let t = s.t();
+    let incoming = Incoming {
+        conversation: c("c1"),
+        author,
+        surface,
+        kind: InputKind::Text,
+        text: "what did I say?".into(),
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            // The app answers where they wrote; what comes of a room, here.
+            surface: if surface == Surface::Web {
+                surface
+            } else {
+                Surface::Telegram
+            },
+            conversation: "c1".into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: Some(format!("home{}", s.seq)),
+        envelope: evidence.map(SurfaceEnvelope::author),
+        wake: WakeClass::Evidence,
+    };
+    s.core.receive(t, incoming).unwrap();
+    s.drain();
+}
+
+/// Whether the turn that runs now is given the private message; it ends.
+fn given(s: &mut Sim, sid: &SessionId) -> bool {
+    let (turn, _) = s.start(sid);
+    let told = read(s, sid, Some(&turn), find("lantern")).unwrap();
+    s.complete(sid, &turn, "ok");
+    let shown = told.contains("hangs by the door");
+    assert_ne!(
+        shown,
+        told.contains("2 more here are for one person alone"),
+        "{told}"
+    );
+    shown
+}
+
+/// The daimon's goal goes on in a turn of its own.
+fn goal_goes_on(s: &mut Sim) {
+    for how in [HumanGoal::Pause, HumanGoal::Resume] {
+        let t = s.t();
+        s.core.human_goal(t, &c("c1"), how, human()).unwrap();
+        s.drain();
+        s.advance(1_000);
+    }
+}
+
+/// #2020 review: what the person wrote before the move is theirs to find in
+/// the turns that they alone read.
+#[test]
+fn what_was_private_is_read_where_only_that_person_reads() {
+    let (_dir, mut s, sid) = moved();
+    at_home(&mut s, human(), Surface::Telegram, None);
+    assert!(given(&mut s, &sid));
+    // Another client knows them by another identifier.
+    let web = Author::Human {
+        id: HumanId::new("ana@example.org"),
+    };
+    let carried = Some(AuthorEvidence::Carried);
+    at_home(&mut s, web, Surface::Web, carried);
+    assert!(given(&mut s, &sid));
+    let t = s.t();
+    let goal = "write".to_string();
+    s.core.set_goal(t, &c("c1"), goal, human()).unwrap();
+    s.drain();
+    goal_goes_on(&mut s);
+    assert!(given(&mut s, &sid), "its own goal");
+}
+
+/// Beside it: a turn with any other reader does not have it.
+#[test]
+fn what_was_private_is_not_read_where_another_reads() {
+    let (_dir, mut s, sid) = moved();
+    let t = s.t();
+    let goal = "write".to_string();
+    s.core.set_goal(t, &c("c1"), goal, human()).unwrap();
+    s.drain();
+    let _ = s
+        .take_prepare(&sid)
+        .map(|(turn, _)| s.complete(&sid, &turn, "ok"));
+    let other = |id: &str| Author::Human {
+        id: HumanId::new(id),
+    };
+    let request = |n: u8, words| Author::Session {
+        id: "100:7".into(),
+        name: Some("Asker".into()),
+        request: format!("r{n}"),
+        parent: None,
+        depth: 0,
+        arbiter: false,
+        words,
+    };
+    // Another person, one of the tribe, and one that nothing authenticated.
+    at_home(&mut s, other("200"), Surface::Telegram, None);
+    assert!(!given(&mut s, &sid), "a guest");
+    at_home(&mut s, other(TRIBE_MEMBER), Surface::Web, None);
+    assert!(!given(&mut s, &sid), "the tribe");
+    let presumed = Some(AuthorEvidence::Presumed);
+    at_home(&mut s, human(), Surface::Web, presumed);
+    assert!(!given(&mut s, &sid), "nobody knows who");
+    at_home(&mut s, human(), Surface::Matrix, None);
+    assert!(!given(&mut s, &sid), "a room of the tribe");
+    // Its answer goes elsewhere.
+    s.say("c1", "from another place");
+    assert!(!given(&mut s, &sid), "another place");
+    // Another conversation reads the answer, also of the person's words.
+    s.request_from("c1", "tell me", request(1, Some(WordsOf::Person)));
+    assert!(!given(&mut s, &sid), "a request");
+    s.module("c1", "a report");
+    assert!(!given(&mut s, &sid), "a module");
+    // What goes on with somebody else's words is theirs too.
+    s.request_from("c1", "tell me more", request(2, Some(WordsOf::Another)));
+    assert!(!given(&mut s, &sid), "another's request");
+    goal_goes_on(&mut s);
+    assert!(!given(&mut s, &sid), "a goal after another's words");
+    // With one message of the person's and one of another in it.
+    at_home(&mut s, human(), Surface::Telegram, None);
+    let (turn, _) = s.start(&sid);
+    at_home(&mut s, other("200"), Surface::Telegram, None);
+    let told = read(&mut s, &sid, Some(&turn), find("lantern")).unwrap();
+    assert!(!told.contains("hangs by the door"), "a mixed turn: {told}");
+}
+
+/// Where others may be in the chat, the person's message is not private.
+#[test]
+fn what_was_private_is_not_read_in_a_shared_place() {
+    let (dir, s, sid) = moved();
+    let at = s.now + 1_000;
+    drop(s);
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::reopen(&path, described(), caps(), at);
+    s.boot(&sid);
+    at_home(&mut s, human(), Surface::Telegram, None);
+    assert!(!given(&mut s, &sid));
+}
+
+/// #2020 review: a private turn that was cut keeps its audience.
+#[test]
+fn what_a_private_turn_wrote_before_it_was_cut_is_private() {
+    let (_dir, mut s, sid) = moved();
+    let mine = Audience::Human {
+        id: HumanId::new("100"),
+    };
+    let surface = Surface::Telegram;
+    let text = "the candle is a secret";
+    s.say_as("c1", text, surface, InputKind::Text, human(), mine);
+    let (turn, _) = s.start(&sid);
+    let parts = vec![ResultPart {
+        text: "the candle stays between us".into(),
+        audience: None,
+    }];
+    let cause = InterruptCause::Requested;
+    s.outcome(&sid, &turn, TurnResult::Interrupted { cause, parts });
+    s.module("c1", "a report");
+    let (other, _) = s.start(&sid);
+    for ask in [find("candle"), of_turn(&turn, None)] {
+        let told = read(&mut s, &sid, Some(&other), ask).unwrap();
+        assert!(!told.contains("between us"), "{told}");
+        assert!(told.contains("more here are for one person"), "{told}");
+    }
+    s.complete(&sid, &other, "ok");
+    at_home(&mut s, human(), Surface::Telegram, None);
+    let (theirs, _) = s.start(&sid);
+    let told = read(&mut s, &sid, Some(&theirs), find("candle")).unwrap();
+    assert!(told.contains("between us"), "{told}");
+}
+
+/// #2020 review: what came with no date does not date the record.
+#[test]
+fn a_record_with_no_date_does_not_begin_in_1970() {
+    let (dir, mut s, sid) = kept();
+    s.now = 1_700_000_000_000;
+    s.say("c1", "the anchor is old");
+    s.serve(&sid, "ok");
+    let db = rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap();
+    let undated =
+        "UPDATE docs SET body = json_set(body, '$.receipts.reception', 0) WHERE kind = 'original'";
+    db.execute(undated, []).unwrap();
+    for ask in [find("anchor"), HistoryAsk::default()] {
+        let told = read(&mut s, &sid, None, ask).unwrap();
+        assert!(!told.contains("1970"), "{told}");
+        assert!(told.contains("2023-11-14"), "{told}");
+    }
+    let told = read(&mut s, &sid, None, find("anchor")).unwrap();
+    assert!(told.contains("- no date, Ana"), "{told}");
+    assert!(told.contains("what has no date may be older"), "{told}");
 }

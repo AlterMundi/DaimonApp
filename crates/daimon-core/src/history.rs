@@ -163,6 +163,43 @@ struct Ran {
     /// How it ended, where it did not complete.
     cut: Option<&'static str>,
     parts: Vec<(String, Option<Audience>)>,
+    originals: Vec<OriginalId>,
+}
+
+/// Who may read a fragment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Readers {
+    Everyone,
+    /// One person alone.
+    One(HumanId),
+    /// It is private and nothing says whose alone it is.
+    Nobody,
+}
+
+impl Readers {
+    fn of(audience: &Audience) -> Self {
+        match audience {
+            Audience::Human { id } => Self::One(id.clone()),
+            _ => Self::Everyone,
+        }
+    }
+
+    /// Those who may read what is of both.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Everyone, one) | (one, Self::Everyone) => one,
+            (a, b) if a == b => a,
+            _ => Self::Nobody,
+        }
+    }
+
+    fn allow(&self, alone: Option<&HumanId>) -> bool {
+        match self {
+            Self::Everyone => true,
+            Self::One(id) => Some(id) == alone,
+            Self::Nobody => false,
+        }
+    }
 }
 
 /// One thing said, by one author.
@@ -175,8 +212,7 @@ struct Fragment {
     about: String,
     text: String,
     turn: Option<TurnId>,
-    /// The person it is for alone.
-    only: Option<HumanId>,
+    readers: Readers,
 }
 
 struct Record<'a> {
@@ -189,6 +225,8 @@ struct Record<'a> {
     unread: usize,
     /// Fragments one person alone may see, and not in this turn.
     hidden: usize,
+    /// From when what was looked at is, hidden or not.
+    dates: Began,
     sessions: BTreeMap<SessionId, Session>,
     turns: BTreeMap<TurnId, Ran>,
     /// The turn each original was read in, the last one.
@@ -204,6 +242,7 @@ impl<'a> Record<'a> {
             cut: false,
             unread: 0,
             hidden: 0,
+            dates: Began::default(),
             sessions: BTreeMap::new(),
             turns: BTreeMap::new(),
             read_in: BTreeMap::new(),
@@ -261,8 +300,10 @@ impl<'a> Record<'a> {
         let mut all = Vec::new();
         let reader = self.reader;
         let read_in = std::mem::take(&mut self.read_in);
+        let mut asked_by = BTreeMap::new();
         self.each::<Original>("original", |o| {
             let turn = read_in.get(&o.id);
+            asked_by.insert(o.id.clone(), Readers::of(&o.audience));
             if o.conversation == reader.conversation && wanted(turn) {
                 all.push(Fragment::received(o, turn.cloned(), reader.human.as_ref()));
             }
@@ -283,7 +324,7 @@ impl<'a> Record<'a> {
                 answered.insert(t.clone());
             }
             // One text of a turn that went to several places is one fragment.
-            let key = (of_turn.cloned(), d.text.clone(), only(&d.audience).cloned());
+            let key = (of_turn.cloned(), d.text.clone(), Readers::of(&d.audience));
             if of_turn.is_none() || same.insert(key) {
                 let turn = of_turn.cloned();
                 all.push(Fragment::sent(d, turn));
@@ -291,13 +332,14 @@ impl<'a> Record<'a> {
         })?;
         for (id, t) in &turns {
             if wanted(Some(id)) && !answered.contains(id) {
-                all.extend(t.unsent(id));
+                all.extend(t.unsent(id, &asked_by));
             }
         }
         self.turns = turns;
         let alone = reader.alone.as_ref();
+        self.dates = Began::of(all.iter().map(|f| f.at));
         let before = all.len();
-        all.retain(|f| f.only.is_none() || f.only.as_ref() == alone);
+        all.retain(|f| f.readers.allow(alone));
         self.hidden = before - all.len();
         for f in &mut all {
             if let Some(harness) = self.harness_of(f.turn.as_ref()) {
@@ -322,7 +364,6 @@ impl<'a> Record<'a> {
         }
         let live = self.reader.live.clone();
         let all = self.fragments(|t| t.is_none() || t != live.as_ref())?;
-        let first = all.first().map(|f| f.at);
         let mut found: Vec<(u8, usize, Fragment)> = all
             .into_iter()
             .filter_map(|f| query.finds(&f.text).map(|(how, at)| (how, at, f)))
@@ -356,7 +397,8 @@ impl<'a> Record<'a> {
                 total - shown
             );
         }
-        self.limits(&mut out, first);
+        self.limits(&mut out);
+        let _ = writeln!(out, "\n{}", self.dates);
         Ok(out)
     }
 
@@ -395,7 +437,7 @@ impl<'a> Record<'a> {
                 about: String::new(),
                 text: seed,
                 turn: None,
-                only: None,
+                readers: Readers::Everyone,
             };
             all.insert(0, seed);
         }
@@ -452,7 +494,7 @@ impl<'a> Record<'a> {
                 next.write()
             );
         }
-        self.limits(&mut out, None);
+        self.limits(&mut out);
         out
     }
 
@@ -463,20 +505,16 @@ impl<'a> Record<'a> {
             (Some(s), Some(t)) => format!(" [session {s}, turn {t}]"),
             _ => " [in no turn]".into(),
         };
-        let at = if f.at.0 == 0 {
-            "no date".into()
-        } else {
-            when(f.at)
-        };
+        let at = when(f.at);
         format!("\n- {at}, {}{}{place}:\n", f.who, f.about)
     }
 
     /// What this answer may lack, so that nobody takes it for all there is.
-    fn limits(&self, out: &mut String, first: Option<Timestamp>) {
+    fn limits(&self, out: &mut String) {
         if self.hidden > 0 {
             let _ = writeln!(
                 out,
-                "\n{} more here are for one person alone and are not shown in this turn: only a turn of that person's own private messages reads them.",
+                "\n{} more here are for one person alone and are not shown in this turn: only a turn that nobody but that person reads has them.",
                 self.hidden
             );
         }
@@ -490,19 +528,18 @@ impl<'a> Record<'a> {
                 self.unread
             );
         }
-        if let Some(first) = first {
-            let _ = writeln!(out, "\n{}", before(first));
-        }
     }
 
     fn list(&mut self, from: Offset) -> Result<String, Lacks> {
+        let loose = self.fragments(|t| t.is_none())?.len();
+        let turns = self.turns.values().map(|t| t.started);
+        let first = std::mem::take(&mut self.dates).and(&Began::of(turns));
         let mut spans: BTreeMap<&SessionId, (Timestamp, Timestamp, usize)> = BTreeMap::new();
         for t in self.turns.values() {
             let ended = t.ended.unwrap_or(t.started);
             let s = spans.entry(&t.session).or_insert((t.started, ended, 0));
             *s = (s.0.min(t.started), s.1.max(ended), s.2 + 1);
         }
-        let first = spans.values().map(|s| s.0).min();
         let began = self.began()?;
         let mut all: Vec<&Session> = self.sessions.values().collect();
         all.sort_by_key(|s| std::cmp::Reverse(s.revision));
@@ -561,7 +598,14 @@ impl<'a> Record<'a> {
         if shown < all.len() {
             let _ = writeln!(out, "\n{} more: offset {shown}.", all.len() - shown);
         }
-        self.limits(&mut out, first);
+        if loose > 0 {
+            let _ = writeln!(
+                out,
+                "\n{loose} more texts are of no turn kept here, as those that came with a move from the old Gateway: only `query` finds them."
+            );
+        }
+        self.limits(&mut out);
+        let _ = writeln!(out, "\n{first}");
         Ok(out)
     }
 
@@ -622,6 +666,7 @@ impl<'a> Record<'a> {
         rows.flatten()
             .filter_map(|b| serde_json::from_str::<Delivery>(&b).ok())
             .filter(|d| d.kind == DeliveryKind::Notice)
+            .filter(|d| Readers::of(&d.audience).allow(self.reader.alone.as_ref()))
             .filter(|d| d.conversation.as_ref() == Some(&self.reader.conversation))
             .filter(|d| since.is_none_or(|t| d.created_at >= t))
             .filter(|d| until.is_none_or(|t| d.created_at <= t))
@@ -640,12 +685,47 @@ const CHANGED: [&str; 3] = [
 /// Put in place of the harness until the turn's session is looked up.
 const ON_HARNESS: &str = "in this conversation";
 
-/// From when the record is, and where the rest may be.
-fn before(first: Timestamp) -> String {
-    format!(
-        "This record begins at {}. If the conversation is older, what was said before that was with the old Gateway and is in its own store (telegram.sqlite3), which this tool does not read: say so instead of answering that there was nothing. The text its first session began with tells where that work was.",
-        when(first)
-    )
+/// From when the record is. What came from the old engine may have no date.
+#[derive(Default)]
+struct Began {
+    first: Option<Timestamp>,
+    undated: bool,
+}
+
+impl Began {
+    fn of(all: impl Iterator<Item = Timestamp>) -> Self {
+        let (mut first, mut undated) = (None, false);
+        for at in all {
+            if at.0 == 0 {
+                undated = true;
+            } else {
+                first = Some(first.map_or(at, |f: Timestamp| f.min(at)));
+            }
+        }
+        Self { first, undated }
+    }
+
+    fn and(&self, other: &Self) -> Self {
+        let mut all = Self::of(self.first.into_iter().chain(other.first));
+        all.undated = self.undated || other.undated;
+        all
+    }
+}
+
+/// And where the rest may be.
+impl std::fmt::Display for Began {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.first, self.undated) {
+            (Some(first), false) => write!(f, "This record begins at {}.", when(first))?,
+            (Some(first), true) => write!(
+                f,
+                "The first date of this record is {}; what has no date may be older.",
+                when(first)
+            )?,
+            (None, _) => f.write_str("Nothing in this record says from when it is.")?,
+        }
+        f.write_str(" If the conversation is older, what was said before that was with the old Gateway and is in its own store (telegram.sqlite3), which this tool does not read: say so instead of answering that there was nothing. The text its first session began with tells where that work was.")
+    }
 }
 
 impl Ran {
@@ -666,11 +746,21 @@ impl Ran {
             ended,
             cut,
             parts: parts.into_iter().map(|p| (p.text, p.audience)).collect(),
+            originals: t.originals,
         }
     }
 
-    /// What it wrote, where nothing of it went out as an answer.
-    fn unsent<'a>(&'a self, id: &'a TurnId) -> impl Iterator<Item = Fragment> + 'a {
+    /// What it wrote, where nothing of it went out as an answer. A part that
+    /// names no audience is for who may read what the turn was asked, and for
+    /// nobody where that was not read.
+    fn unsent<'a>(
+        &'a self,
+        id: &'a TurnId,
+        asked_by: &BTreeMap<OriginalId, Readers>,
+    ) -> impl Iterator<Item = Fragment> + 'a {
+        let readers = self.originals.iter().fold(Readers::Everyone, |all, o| {
+            all.and(asked_by.get(o).cloned().unwrap_or(Readers::Nobody))
+        });
         let parts = self
             .parts
             .iter()
@@ -684,7 +774,7 @@ impl Ran {
                 about: format!(", {}", self.cut.unwrap_or("sent to nobody from here")),
                 text: text.clone(),
                 turn: Some(id.clone()),
-                only: audience.as_ref().and_then(only).cloned(),
+                readers: audience.as_ref().map_or(readers.clone(), Readers::of),
             })
     }
 }
@@ -721,7 +811,7 @@ impl Fragment {
             about,
             text: o.text,
             turn,
-            only: only(&o.audience).cloned(),
+            readers: Readers::of(&o.audience),
         }
     }
 
@@ -743,16 +833,8 @@ impl Fragment {
             about,
             text: d.text,
             turn,
-            only: only(&d.audience).cloned(),
+            readers: Readers::of(&d.audience),
         }
-    }
-}
-
-/// The person something is for alone.
-fn only(audience: &Audience) -> Option<&HumanId> {
-    match audience {
-        Audience::Human { id } => Some(id),
-        _ => None,
     }
 }
 
@@ -805,6 +887,9 @@ fn written_by(
 }
 
 fn when(t: Timestamp) -> String {
+    if t.0 == 0 {
+        return "no date".into();
+    }
     let r = t.rfc3339();
     format!("{} {} UTC", &r[..10], &r[11..16])
 }

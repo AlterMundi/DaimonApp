@@ -46,7 +46,7 @@ use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, Listened,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, Listened,
     OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
@@ -82,6 +82,10 @@ pub struct CoreConfig {
     /// turn (#1931): it can edit a message, and take the answer out of it.
     /// Without, each text of a running turn is a message of its own.
     pub progress_message: bool,
+    /// The one person who sees what this core's conversations show, where
+    /// their host knows that nobody else does: its home is that person's own
+    /// chat. `None`: others may be there.
+    pub shown_to: Option<HumanId>,
     /// How long a turn may stay silent (no text, tool, acknowledgement or
     /// call from its adapter) before the core asks it to stop and, without
     /// an outcome, records it uncertain. Evidence of work starts it again.
@@ -214,6 +218,7 @@ impl Default for CoreConfig {
             require_binding: false,
             require_conformance: false,
             progress_message: false,
+            shown_to: None,
             automatic_limit: 50,
             failure_trials_ms: [30, 60, 120, 360].map(|m| m * 60 * 1000).into(),
             consult_chain_limit: 5,
