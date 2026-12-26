@@ -545,7 +545,31 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       assert.equal(resumed.last.outcome.phase, 'completed');
       assert.equal((await exposures()).at(-1).resume, native);
 
-      // A quota move of that session proves the same earlier-command scope.
+      // The conversion wrote the binding again, so the first session's scope covers other bytes. A
+      // private copy of the earlier ones resumes it, with the earlier command or the current one.
+      await writeFile(recall, JSON.stringify(['dmk_recall']));
+      await rm(bindingFile);
+      await writeFile(bindingFile, JSON.stringify({ schema: 'dmk.deep-recall.binding/v1',
+        being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
+      const earlier = join(root, 'dmk-binding.earlier.json');
+      await writeFile(earlier, JSON.stringify({ schema: 'hmk.deep-recall.binding/v1',
+        being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
+      const long = ['/usr/bin/env', ...Array.from({ length: 8 }, (_, n) => `NAME_${n}=value`), ...current];
+      const moved4 = { sharedDmk: { command: long, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [before, current] };
+      await profile(moved4);
+      const unproved = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.equal(unproved.first.outcome?.reason, 'claude_resume_scope_unproved', JSON.stringify(unproved.first));
+      await profile({ ...moved4, dmkResumeBindings: [earlier] });
+      const text = await readFile(earlier, 'utf8');
+      await writeFile(earlier, text.replace('body-dmk', 'another-body'));
+      await assert.rejects(turn({ freshNativeSessionId: other, resume: recorded })); // it proves nothing: no frame
+      await writeFile(earlier, text);
+      const kept = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.equal(kept.first.type, 'prepare_submission', JSON.stringify(kept.first));
+      assert.equal(kept.first.nativeSessionId, native);
+      assert.equal(kept.last.outcome.phase, 'completed');
+
+      // A quota move of that session proves the same scope, of an earlier command and binding.
       await rm(join(root, 'pool.json'));
       await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
         accounts: [{ slot: 'ai001', email: 'a@example.test', configurationDirectory: slot },
@@ -587,6 +611,8 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [current] });
       assert.notEqual(await checked(), 0);
       await profile({ dmkResumeCommands: [before] });
+      assert.notEqual(await checked(), 0);
+      await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeBindings: [bindingFile] });
       assert.notEqual(await checked(), 0);
     } finally {
       await rm(root, { recursive: true, force: true });
