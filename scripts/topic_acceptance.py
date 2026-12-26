@@ -620,7 +620,7 @@ def opted_in(server, entry):
     chat, _, topic = entry['conversation']['id'].partition(':')
     try:
         grant = json.loads((pathlib.Path(custody['grants']) / f'{topic}.json').read_text())
-        return str(custody['chat_id']) == chat and grant['expires'] > time.time()
+        return str(custody['chat_id']) == chat and grant.get('expires', float('inf')) > time.time()
     except (OSError, ValueError, KeyError, TypeError):
         return False
 

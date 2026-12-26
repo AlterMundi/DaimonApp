@@ -233,6 +233,14 @@ fn memory_and_home_custody_check_the_binding() {
             .to_string(),
         )
     };
+    // One with no end stands until it is revoked.
+    private(
+        dir.path(),
+        "6.json",
+        &json!({ "schema": "daimon.home-topic-publisher/v1", "topic": "0123456789abcdef01234567",
+                 "authorization": "hunter2" })
+        .to_string(),
+    );
     let live = grant("8", 4_000_000_000).display().to_string();
     grant("7", 1);
     let home = json!({ "kind": "home_publisher", "chat_id": 100, "base": "https://h", "grants": dir.path() });
@@ -244,6 +252,7 @@ fn memory_and_home_custody_check_the_binding() {
     };
     assert_eq!(args[2..], ["--base", "https://h", "--credential", &live]);
     assert!(ready(&list, "100:7").unwrap_err().contains("expired"));
+    assert!(ready(&list, "100:6").expect("no end").is_some());
     assert!(ready(&list, "100:9").is_err(), "a topic with no grant");
     for other in ["200:8", "100:0", "100", "100:8:1", ""] {
         assert_eq!(ready(&list, other), Ok(None), "{other}");
