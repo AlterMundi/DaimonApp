@@ -9,6 +9,8 @@ of its configuration; without them it does nothing.
   moves.own          {CHAT:THREAD: [more arguments of its own acceptance report: --own, --word ...]}, for one that is outside its class
   moves.sueno        the sueno.json of the memory kit, and
   moves.writes       who writes in the memory by hand what its harvest answers
+  moves.not_harvested  optional: {CHAT:THREAD: why}, the Topics that the memory's harvest does not ask. Every other one of the new core is enrolled by
+                     itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
   moves.mcp_logs     optional: [directories with a copy of ~/.cache/claude-cli-nodejs, with the time of each file], for the Claude sessions whose
                      transcript is lost: Claude deletes those logs after some weeks
@@ -219,6 +221,18 @@ class Memory:
         self.put(self.sueno, sueno, kept[0])
 
 
+    def stops(self, key, entry):
+        """One that is not asked, for a reason that somebody wrote. A sleep goes on looking whether its person is awake there."""
+        facts = self.facts(key, entry)
+        if facts['in_profile']:
+            self.leave(key, entry, ['profile'])
+        if not facts['watched']:
+            sueno, _, _ = self.read()
+            before = self.sueno.read_text()
+            sueno['watch']['entries'].append(str(entry))
+            self.put(self.sueno, sueno, before)
+
+
 class Moves:
     def __init__(self, host, tools):
         self.host, self.t = host, tools  # open_topic itself: its files, its locks and its words
@@ -243,6 +257,37 @@ class Moves:
         self.human, self.chat = profile['human_id'], str(profile['chat_id'])
         # What only the person's word lets go: the general and the arbiters.
         self.named = {f'{self.chat}:{profile["topic_id"]}', *(f'{self.chat}:{a["topic_id"]}' for a in profile.get('arbiter_topics', []))}
+
+    # ---- the memory of every Topic -------------------------------------
+
+    def learns(self):
+        """Every Topic of the new core is in the memory's harvest, or named in `not_harvested` with why. A move enrols its own before the flip;
+        this one also sees those that were born here, or opened by hand. One that cannot be is a trouble: nobody else would notice."""
+        if self.conf is None:
+            return
+        out, new = self.conf.get('not_harvested', {}), None
+        for key, at in sorted(self.host.entries().items()):
+            try:
+                if not (at / 'core/core.sqlite').exists():
+                    continue  # it never opened, and one that a sleep cannot read would hold every sleep
+                if new is None:
+                    new = {o[0]['id'] if isinstance(o[0], dict) else o[0] for o in self.host.flagged('owners') if o[1]['engine'] == 'new'}
+                entry, path = json.loads((at / 'entry.json').read_text()), at / 'entry.json'
+                if key not in new or str(entry.get('being')).casefold() != self.host.entry['being'].casefold():
+                    continue
+                if key in out:
+                    if not str(out[key]).strip():
+                        raise Stays('moves.not_harvested does not say why')
+                    self.memory.stops(key, path)
+                    continue
+                facts = self.memory.facts(key, path)
+                if facts['in_profile'] and facts['watched']:
+                    continue
+                harness = entry['conversation']['harness']
+                self.memory.enrol(key, at.name.removeprefix('daimon-'), path, entry['being'], harness, self.conf['transcripts'].get(harness), self.t.run)
+                print(f'{at.name.removeprefix("daimon-")}: enrolled in the memory')
+            except (Stays, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+                self.host.troubles.append(f'{at.name.removeprefix("daimon-")} is not in the memory\'s harvest: {e}'[:300])
 
     # ---- which ones ----------------------------------------------------
 

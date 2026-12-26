@@ -136,7 +136,8 @@ def moving(**more):
                                          'budget': {'initial_lookback_days': 30}}))
         h.sueno.write_text(json.dumps({'runtime': str(kit), 'profile': str(h.profile), 'watch': {'entries': ['/x/entry.json']}}))
         [(kind,)] = x.j.row('SELECT DISTINCT execution_harness FROM turns WHERE execution_harness IS NOT NULL')
-        h.kept = [h.profile.read_text(), h.sueno.read_text()]
+        # The other Topics of the new core are enrolled meanwhile (`Moves.learns`): what counts is the one that did not move, and what was there.
+        h.unlisted = lambda: all('daimon-t60' not in t and '/x/entry.json' in t for t in (h.profile.read_text(), h.sueno.read_text()))
         h.moves = {'allow': [], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(kit)]}, 'sueno': str(h.sueno), 'writes': 'the person of this test', 'repairs': x.rewrite, **more}
         h.conf['gateway_program'] = OLD
         yield x, h
@@ -266,12 +267,11 @@ def v2(late=0):
         cleared = subprocess.run([OLD, 'continuity', 'goal-clear', '--config', str(x.j.config), '--topic', f'{x.chat}:60'], capture_output=True, text=True, timeout=30)
         assert cleared.returncode and 'only while its conversation moves' in cleared.stderr, cleared
         at = h.state / 'daimon-t60'
-        now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
         # One that takes more than the half minute of V10, as it does on a slow host, says that sentence too.
         moving_, wanted = len(posts(x, 60, 'I am moving this Topic; your message is kept')), [1] if late else [0, 1]
         assert moving_ in wanted, (moving_, posts(x, 60))
         counts = {'moving': moving_, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': len(posts(x, 60, 'I tried to move')), 'more': [t for t in posts(x, 60) if 'I tried to move' not in t and 'I am moving' not in t], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
-                  'memory': now == [json.loads(t) for t in h.kept], 'left': sorted(p.name for p in at.glob('*.json')), 'begun': events(x, 60).count('begun'), 'again': r['ended'] > 0}
+                  'memory': h.unlisted(), 'left': sorted(p.name for p in at.glob('*.json')), 'begun': events(x, 60).count('begun'), 'again': r['ended'] > 0}
         assert counts == {'moving': moving_, 'owner': 'old', 'told': 1, 'more': [], 'units': [], 'memory': True, 'left': ['acceptance.json', 'move.json'], 'begun': 1, 'again': True}, (counts, r['why'])
         report('V2 its entry cannot start: the old engine answers, once, and nothing is left of it' + (', and one that takes long says so first' if late else ''), counts)
     if not late:
@@ -692,8 +692,7 @@ def v13():
         wait('the old engine answers', lambda: old(x, 60) == 2, 60)
         wait('the person is told', lambda: posts(x, 60, 'no se pudo'), 30)
         time.sleep(4)
-        now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
-        counts = {'only': leave == {f'{x.chat}:60'}, 'was_off': off, 'goal': active(), 'goal_left': r['goal_left'], 'rows': kept(x, asked) == before, 'memory': now == [json.loads(t) for t in h.kept],
+        counts = {'only': leave == {f'{x.chat}:60'}, 'was_off': off, 'goal': active(), 'goal_left': r['goal_left'], 'rows': kept(x, asked) == before, 'memory': h.unlisted(),
                   'units': sorted(p.name for p in h.units.glob('daimon-t60*')), 'answers': old(x, 60), 'told': len(posts(x, 60, 'no se pudo')), 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
         assert counts == {'only': True, 'was_off': (None, True), 'goal': ('Plant every tree', 'active'), 'goal_left': 'as it was', 'rows': True, 'memory': True, 'units': [], 'answers': 2, 'told': 1, 'owner': 'old'}, counts
         report('V13 switched off with one half way: it is undone whole, and with moves.only no other one has leave', counts)
@@ -803,7 +802,7 @@ def v16():
         shut = lambda: posts(x, 60, 'I could not open this Topic')  # noqa: E731
         wait('it is told', shut, 300)
         first = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'kept': len(untaken(x, 60)), 'again': 'I try again by myself' in shut()[0], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
-                 'memory': [json.loads(p.read_text()) for p in (h.profile, h.sueno)] == [json.loads(t) for t in h.kept]}
+                 'memory': h.unlisted()}
         assert first == {'owner': 'old', 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
         wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 300)
         wait('and told', lambda: len(shut()) == 2, 30)

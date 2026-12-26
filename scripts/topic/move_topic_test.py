@@ -82,6 +82,63 @@ class Kit(unittest.TestCase):
             self.enrol(key='100:1')
 
 
+class Learns(Kit):
+    """Every Topic of the new core, however it was opened."""
+
+    def setUp(self):
+        super().setUp()
+        self.there, self.asked, self.code = {}, [], 0
+        for thread, harness in ((60, 'codex'), (61, 'claude'), (62, 'claude'), (63, 'reference'), (64, 'claude'), (65, 'claude')):
+            at = self.at / f'daimon-t{thread}'
+            (at / 'core').mkdir(parents=True)
+            (at / 'core/core.sqlite').touch()
+            (at / 'entry.json').write_text(json.dumps({'being': 'b' if thread != 65 else 'other', 'conversation': {'id': f'100:{thread}', 'harness': harness}}))
+            self.there[f'100:{thread}'] = at
+        (self.at / 'daimon-t61/core/core.sqlite').unlink()  # it never opened
+        case = self
+
+        class Asked:
+            entry, troubles = {'being': 'B'}, []
+            entries = staticmethod(lambda: case.there)
+            flagged = staticmethod(lambda what: [[{'id': k}, {'engine': 'old' if k == '100:64' else 'new'}] for k in case.there])
+        self.moves = Moves.__new__(Moves)
+        self.moves.host, self.moves.memory = Asked, self.m
+        self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: (case.asked.append(a), done(case.code, err='no'))[1])})
+        self.moves.conf = {'transcripts': {'codex': ['/t'], 'claude': ['/c']}, 'not_harvested': {'100:63': 'no model answers there'}}
+
+    def learns(self):
+        self.moves.host.troubles = []
+        with contextlib.redirect_stdout(None):
+            self.moves.learns()
+        profile, sueno = (json.loads(p.read_text()) for p in (self.profile, self.sueno))
+        return [e['conversation'] for e in profile['inventory'][0]['entries']], [pathlib.Path(e).parent.name for e in sueno['watch']['entries']]
+
+    def test_every_one_is_enrolled_once_and_the_ones_left_out_are_watched(self):
+        want = ['100:1', '100:60', '100:62'], ['', 'daimon-t60', 'daimon-t62', 'daimon-t63']
+        self.assertEqual(self.learns(), want)
+        self.assertEqual((self.moves.host.troubles, len(self.asked)), ([], 2))
+        self.assertEqual(self.learns(), want)
+        self.assertEqual(len(self.asked), 2, 'with nothing new the kit is not asked')
+
+    def test_one_that_is_left_out_later_is_not_asked_any_more(self):
+        self.learns()
+        self.moves.conf['not_harvested']['100:62'] = 'its person said so'
+        self.assertEqual(self.learns(), (['100:1', '100:60'], ['', 'daimon-t60', 'daimon-t62', 'daimon-t63']))
+
+    def test_one_that_cannot_be_enrolled_is_told_and_holds_no_other(self):
+        del self.moves.conf['transcripts']['codex']
+        self.moves.conf['not_harvested'] = {'100:63': ' '}
+        self.assertEqual(self.learns()[0], ['100:1', '100:62'])
+        self.assertEqual([t.split(' ')[0] for t in self.moves.host.troubles], ['t60', 't63'])
+        self.assertIn('does not say why', self.moves.host.troubles[1])
+
+    def test_a_kit_that_does_not_take_it_leaves_both_files_as_they_were(self):
+        self.code, self.moves.conf['not_harvested'] = 1, {}
+        self.learns()
+        self.assertTrue(self.same())
+        self.assertEqual(len(self.moves.host.troubles), 3)
+
+
 class Host:
     """What Moves asks of open_topic.py's Host."""
     release = 'core-one'
