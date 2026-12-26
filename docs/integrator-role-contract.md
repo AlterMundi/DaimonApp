@@ -96,7 +96,8 @@ current contract before concluding anything is stale.
   acting. The current selectors live in the operational registry, not in this
   contract.
 - Persistent limits stay in AGENTS.md:
-  - a global Stop needs fresh explicit consent;
+  - only the person stops everything, with `/stop all` in Telegram; no session
+    orders it or asks another to;
   - hosts are protected.
 - Durable decisions and episodes go to DMK. Open handoffs, the last confirmed
   effect and what stayed uncertain go to compaii-goals and source records.

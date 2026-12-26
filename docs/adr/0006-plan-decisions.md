@@ -11,8 +11,11 @@ by a core test named in parentheses.
    `harness_change_keeps_continuity`).
 2. No automatic provider fallback: quota is `refused_before_work` or, after
    work, reconciliation (F3, I2; `f3_quota_never_changes_provider`).
-3. No global stop; stop is per conversation, with a durable goal pause (F4,
+3. Stop is per conversation, with a durable goal pause (F4,
    B4; `f4_stop_is_per_conversation`, `continuation_check_and_durable_pause`).
+   Amended on 26 December 2026: the person may also pause everything on a host
+   for a time that ends by itself (`docs/session-stop.md`). No epoch comes back
+   with it.
 4. No captured epochs (F1; `f1_no_captured_epoch`).
 5. An outcome is written once and a proven fact is never relabeled
    `uncertain` (F10; `outcome_written_once`, `f10_proven_fact_never_relabeled`,

@@ -425,6 +425,13 @@ review must be done before it is switched on in production:
   redelivery in the entry, after #1580 (which corrects that decision) is on
   master, in its own PR.
 
+## Everything paused for a time (`global_stop`)
+
+`global_stop = true` in the Gateway's `[engine_flag]` lets the person pause every
+conversation of this host with `/stop all` in Telegram. It is off by default, and is
+turned on only when every entry runs a release that reads the pause
+([session-stop.md](session-stop.md)).
+
 ## The old engine off (`old_engine_off`)
 
 `old_engine_off = true` in the Gateway's `[engine_flag]` (read at its start;
