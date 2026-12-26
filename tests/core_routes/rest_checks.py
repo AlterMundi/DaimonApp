@@ -10,11 +10,19 @@ R3. work in the background (a shell, a task, a subagent) is told until it ends.
 R4. a process that a command left under the harness, of which the harness says
     nothing, is named until it ends. One with a session of its own that left
     the harness's tree is not seen, and goes on: it outlives the adapter.
+R5. Antigravity over its SDK keeps R3's answer in its health file, where the
+    gate of a close reads it, and takes it back when the work ends or is stopped.
+R6. Its session goes on after its process was killed while it waited, when
+    localharness says for ever that it waits: a command that the model cancels
+    there holds nothing for long, and a Stop ends a turn and not the worker.
 
 usage: rest_checks.py TARGET_DIR [ROUTE ...]
 """
+import json
+import os
 import pathlib
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -32,6 +40,7 @@ HARNESS = {'acp-goose': 'goose', 'acp-antigravity': 'antigravity', 'acp-muse': '
 BEHIND = {
     'claude-sdk': ['background=5000', 'background=5000,task_type=local_agent'],
     'claude-agent-sdk': ['background=5000', 'background=5000,task_type=local_agent'],
+    'agy-sdk': ['background=5000', 'background=5000,task_type=local_agent'],
     'codex': ['background=5000'], 'acp-muse': ['background=5000']}
 
 
@@ -50,6 +59,43 @@ def ended(w, seconds=20):
             return
         time.sleep(0.5)
     raise AssertionError(f'it never rests: {last}')
+
+
+def kept(root, wanted):
+    """The health file says that work goes on, or that none does."""
+    end = time.time() + 5
+    while time.time() < end:
+        works = json.loads((root / 'state' / 'agy-sdk-health.json').read_text()).get('works')
+        if bool(works) == wanted:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f'its health file says {works!r}')
+
+
+def haunted(w, root, turn, seen):
+    turn('k1', 'Behind [fixture:background=600000]')
+    assert w.wait('outcome', 30, seen), seen[-6:]
+    os.kill(int((root / 'state' / 'localharness.pid').read_text()), signal.SIGKILL)
+    time.sleep(1)
+    turn('k2', 'And now [fixture:background=600000,cancelled=1]')
+    end = time.time() + 30
+    while not any(e.get('event') == 'outcome' and e['turn'] == 'k2' for e in seen):
+        assert time.time() < end and w.p.poll() is None, seen[-6:]
+        w.wait('outcome', 1, seen)
+    assert asked(w, seen=seen), 'it was never listed'
+    ended(w, 20)
+    turn('k3', 'Slowly [fixture:slow=20000]')
+    time.sleep(1)
+    at = time.time()
+    w.send({'op': 'interrupt', 'turn': 'k3'})
+    said = w.wait('outcome', 10, seen)
+    assert said and said['turn'] == 'k3' and time.time() - at < 3, (said, time.time() - at)
+    time.sleep(4)
+    assert w.p.poll() is None, 'the Stop ended the worker'
+    turn('k4', 'Again')
+    said = w.wait('outcome', 30, seen)
+    assert said and said['turn'] == 'k4', seen[-6:]
+    ended(w)
 
 
 def check(route):
@@ -79,7 +125,19 @@ def check(route):
             assert w.wait('outcome', 30, seen), seen[-6:]
             out[behind] = asked(w)
             assert out[behind], f'{behind} is not told'
+            if route == 'agy-sdk':
+                kept(root, True)
             ended(w, 40)
+            if route == 'agy-sdk':
+                kept(root, False)
+        if route == 'agy-sdk':
+            turn('b9', 'Behind [fixture:background=600000,task_type=local_agent]')
+            assert w.wait('outcome', 30, seen), seen[-6:]
+            kept(root, True)
+            w.send({'op': 'halt', 'order': 1, 'on': True})
+            kept(root, False)
+            w.send({'op': 'halt', 'order': 1, 'on': False})
+            haunted(w, root, turn, seen)
         turn('t3', 'Leave one [fixture:leaves=8]')
         assert w.wait('outcome', 30, seen), seen[-6:]
         out['a process'] = asked(w)

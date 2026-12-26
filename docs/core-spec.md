@@ -1040,7 +1040,8 @@ text does. An adapter without `halt` answers only for the turns it was given, an
 | Claude (`sdk`, `agent-sdk`) | its own `session_state_changed: idle`, never said while a turn or a subagent runs, and a list of background tasks with commands only. A Claude that does not say its state is not known to rest once it was given a message | `interrupt`, which ends its subagents too and leaves its commands. The Agent SDK's bridge ends a Claude that does not stop in 3 s, with its commands |
 | Codex | asked at that moment: the status of every loaded thread, and their background terminals; no turn that `turn/started` told is open. It counts only if Codex said nothing else while it was asked | `turn/interrupt` of each thread's turn |
 | Reference | it runs only the turns it is given | |
-| Antigravity (SDK, ACP), Muse, Goose | none yet: `halt` is not declared | |
+| Antigravity (SDK) | the state of each trajectory, the main agent's and its subagents': at rest, or waiting for commands only | `haltRequest`, which ends its commands and subagents too: one at rest is not sent it for a command, which goes on and is named |
+| Antigravity (ACP), Muse, Goose | none yet: `halt` is not declared | |
 
 ### Continuity after compaction (contract 1.13, #1802)
 

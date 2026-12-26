@@ -75,6 +75,8 @@ usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <da
 """
 import concurrent.futures
 import contextlib
+import fcntl
+import functools
 import io
 import json
 import os
@@ -212,6 +214,26 @@ print(json.dumps({**{k: value[k] for k in ('schema', 'producer_id', 'incident_id
 '''
 
 
+@functools.cache
+def ports():
+    """Twenty ports that no other case running on this machine has: they are
+    picked some time before anything listens on them. The lock ends with this
+    process, and is in /tmp because each case has a TMPDIR of its own."""
+    for n in range(200):
+        taken = open(f'/tmp/daimon-test-ports-{os.getuid()}-{n}', 'w')  # noqa: SIM115
+        try:
+            fcntl.flock(taken, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            taken.close()
+            continue
+        HELD.append(taken)
+        return [20000 + 20 * n, 20019 + 20 * n]
+    raise AssertionError('every block of ports is taken')
+
+
+HELD = []
+
+
 class Host:
     """This host's own part: releases, the model Topic, units, the timer."""
 
@@ -289,7 +311,7 @@ WantedBy=default.target
             for unit in ('daimon-model', 'daimon-model-relay'):
                 (self.units / f'{unit}.service'.replace('model', 'birth')).write_text(self.of_births((self.units / f'{unit}.service').read_text()))
         self.conf = {'model': 'model' if accepted else 'birth', 'gateway': str(x.j.config), 'old_store': str(x.j.root / 'state.sqlite'), 'memory_gb': 0, 'topic_gb': 0,
-                     'disk_gb': 0, 'ports': [20000 + 20 * (os.getpid() % 200), 20019 + 20 * (os.getpid() % 200)]}
+                     'disk_gb': 0, 'ports': ports()}
         self.over = threading.Event()
         self.timer = None
         self.said = []
