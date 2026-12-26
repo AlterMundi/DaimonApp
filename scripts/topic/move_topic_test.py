@@ -91,7 +91,7 @@ class Learns(Kit):
         for thread, harness in ((60, 'codex'), (61, 'claude'), (62, 'claude'), (63, 'reference'), (64, 'claude'), (65, 'claude')):
             at = self.at / f'daimon-t{thread}'
             (at / 'core').mkdir(parents=True)
-            (at / 'core/core.sqlite').touch()
+            self.store(at)
             (at / 'entry.json').write_text(json.dumps({'being': 'b' if thread != 65 else 'other', 'conversation': {'id': f'100:{thread}', 'harness': harness}}))
             self.there[f'100:{thread}'] = at
         (self.at / 'daimon-t61/core/core.sqlite').unlink()  # it never opened
@@ -105,6 +105,10 @@ class Learns(Kit):
         self.moves.host, self.moves.memory = Asked, self.m
         self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: (case.asked.append(a), done(case.code, err='no'))[1])})
         self.moves.conf = {'transcripts': {'codex': ['/t'], 'claude': ['/c']}, 'not_harvested': {'100:63': 'no model answers there'}}
+
+    def store(self, at, sql='CREATE TABLE docs(kind, id, body)'):
+        with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
+            db.execute(sql)
 
     def learns(self):
         self.moves.host.troubles = []
@@ -131,6 +135,32 @@ class Learns(Kit):
         self.assertEqual(self.learns()[0], ['100:1', '100:62'])
         self.assertEqual([t.split(' ')[0] for t in self.moves.host.troubles], ['t60', 't63'])
         self.assertIn('does not say why', self.moves.host.troubles[1])
+
+    def test_one_whose_store_is_still_empty_waits_until_a_sleep_can_read_it(self):
+        core = self.at / 'daimon-t60/core/core.sqlite'
+        core.unlink()
+        core.touch()
+        self.assertEqual(self.learns(), (['100:1', '100:62'], ['', 'daimon-t62', 'daimon-t63']))
+        self.assertEqual(self.moves.host.troubles, [])
+        self.store(self.at / 'daimon-t60')
+        self.assertEqual(self.learns()[0], ['100:1', '100:62', '100:60'])
+
+    def test_one_whose_store_is_broken_is_told_and_does_not_hold_the_sleeps(self):
+        (self.at / 'daimon-t60/core/core.sqlite').write_text('this is no database, and it is long enough to be seen as a file of another kind ' * 20)
+        self.assertEqual(self.learns()[1], ['', 'daimon-t62', 'daimon-t63'])
+        self.assertEqual([t.split(' ')[0] for t in self.moves.host.troubles], ['t60'])
+
+    def test_one_that_its_person_deleted_is_not_enrolled(self):
+        (self.at / 'daimon-t60/opening.json').write_text('{"state": "gone"}')
+        (self.at / 'daimon-t62/opening.json').write_text('{"state": "open"}')
+        self.assertEqual(self.learns()[0], ['100:1', '100:62'])
+
+    def test_the_kit_knows_from_its_own_file_which_ones_are_not_to_be_read(self):
+        self.learns()
+        self.assertEqual(json.loads(self.sueno.read_text())['not_harvested'], {'100:63': 'no model answers there'})
+        self.moves.conf['not_harvested'] = {}
+        self.learns()
+        self.assertEqual(json.loads(self.sueno.read_text())['not_harvested'], {})
 
     def test_a_kit_that_does_not_take_it_leaves_both_files_as_they_were(self):
         self.code, self.moves.conf['not_harvested'] = 1, {}

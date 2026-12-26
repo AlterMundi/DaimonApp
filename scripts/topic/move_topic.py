@@ -10,7 +10,8 @@ of its configuration; without them it does nothing.
   moves.sueno        the sueno.json of the memory kit, and
   moves.writes       who writes in the memory by hand what its harvest answers
   moves.not_harvested  optional: {CHAT:THREAD: why}, the Topics that the memory's harvest does not ask. Every other one of the new core is enrolled by
-                     itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake
+                     itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake.
+                     It is kept in the sueno.json too: the kit does not read by itself what one of these lived before
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
   moves.mcp_logs     optional: [directories with a copy of ~/.cache/claude-cli-nodejs, with the time of each file], for the Claude sessions whose
                      transcript is lost: Claude deletes those logs after some weeks
@@ -232,6 +233,27 @@ class Memory:
             sueno['watch']['entries'].append(str(entry))
             self.put(self.sueno, sueno, before)
 
+    def not_harvested(self, out):
+        """The kit knows them from its own file, so that a sleep does not read what they lived before either."""
+        before = self.sueno.read_text()
+        sueno = json.loads(before)
+        if sueno.get('not_harvested', {}) != out:
+            sueno['not_harvested'] = out
+            self.put(self.sueno, sueno, before)
+
+    @staticmethod
+    def readable(database):
+        """Whether a sleep can read this core. One that it cannot read holds every sleep, and one with no records yet, of an opening
+        that was cut, has nothing to ask. A store that is there and is broken raises: that is told."""
+        beside = [database.with_name(database.name + end).exists() for end in ('-wal', '-shm')]
+        if not database.exists() or any(beside) != all(beside):
+            return False
+        with contextlib.closing(sqlite3.connect(f'{database.as_uri()}?mode=ro{"" if all(beside) else "&immutable=1"}', uri=True, timeout=5)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='docs'").fetchone():
+                return False
+            db.execute("SELECT id, json_extract(body, '$.author.kind') FROM docs WHERE kind IN ('original', 'turn') LIMIT 1").fetchall()
+        return True
+
 
 class Moves:
     def __init__(self, host, tools):
@@ -262,14 +284,21 @@ class Moves:
 
     def learns(self):
         """Every Topic of the new core is in the memory's harvest, or named in `not_harvested` with why. A move enrols its own before the flip;
-        this one also sees those that were born here, or opened by hand. One that cannot be is a trouble: nobody else would notice."""
+        this one also sees those that were born here, or opened by hand. One that cannot be is a trouble: nobody else would notice.
+        Without `moves` nobody said where the memory is, and this host may have none."""
         if self.conf is None:
             return
         out, new = self.conf.get('not_harvested', {}), None
+        try:
+            self.memory.not_harvested({key: str(why) for key, why in out.items() if str(why).strip()})
+        except (OSError, ValueError) as e:
+            self.host.troubles.append(f'the memory\'s harvest does not know which Topics it leaves out: {e}'[:300])
         for key, at in sorted(self.host.entries().items()):
             try:
-                if not (at / 'core/core.sqlite').exists():
-                    continue  # it never opened, and one that a sleep cannot read would hold every sleep
+                if (at / 'opening.json').exists() and json.loads((at / 'opening.json').read_text()).get('state') == 'gone':
+                    continue  # its person deleted it: nobody would answer there
+                if not self.memory.readable(at / 'core/core.sqlite'):
+                    continue  # it did not open yet: a later tick sees it when it has something
                 if new is None:
                     new = {o[0]['id'] if isinstance(o[0], dict) else o[0] for o in self.host.flagged('owners') if o[1]['engine'] == 'new'}
                 entry, path = json.loads((at / 'entry.json').read_text()), at / 'entry.json'
@@ -286,7 +315,7 @@ class Moves:
                 harness = entry['conversation']['harness']
                 self.memory.enrol(key, at.name.removeprefix('daimon-'), path, entry['being'], harness, self.conf['transcripts'].get(harness), self.t.run)
                 print(f'{at.name.removeprefix("daimon-")}: enrolled in the memory')
-            except (Stays, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+            except (Stays, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as e:
                 self.host.troubles.append(f'{at.name.removeprefix("daimon-")} is not in the memory\'s harvest: {e}'[:300])
 
     # ---- which ones ----------------------------------------------------
