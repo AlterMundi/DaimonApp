@@ -162,6 +162,17 @@ impl Server {
         command_line(&ours) == (variables, line)
     }
 
+    /// The command line of the program itself.
+    fn line(&self) -> Option<Vec<String>> {
+        let Transport::Stdio { args, .. } = &self.transport else {
+            return None;
+        };
+        let at = args.iter().position(|a| a == "--mcp-exec")?;
+        let ours: Vec<&str> = args[at + 1..].iter().map(String::as_str).collect();
+        let (_, line) = command_line(&ours);
+        Some(line.into_iter().map(String::from).collect())
+    }
+
     /// Its calls go out as the Matrix body, checked before each one: the
     /// harness never runs it by a definition of its own, which has no check.
     #[must_use]
@@ -372,7 +383,9 @@ impl Servers {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes =
             private_bytes(path, 1024 * 1024).map_err(|e| format!("MCP server list: {e}"))?;
-        let list = Self::parse(&bytes).map_err(|e| format!("MCP server list: {e}"))?;
+        let list = daimon_core::release::resolved(bytes)
+            .and_then(|bytes| Self::parse(&bytes))
+            .map_err(|e| format!("MCP server list: {e}"))?;
         let path = path.to_path_buf();
         Ok(Self { path, ..list })
     }
@@ -706,7 +719,8 @@ impl Kit {
     }
 
     /// The harness now runs with these servers: writes the report.
-    pub fn mcp_applied(&self, offer: &Offer) {
+    pub fn mcp_applied(&mut self, offer: &Offer) {
+        self.their_servers = offer.theirs.iter().filter_map(Server::line).collect();
         if self.args.servers.is_none() {
             return;
         }

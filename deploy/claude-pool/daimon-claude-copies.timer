@@ -1,0 +1,9 @@
+[Unit]
+Description=Remove left copies of Claude sessions every day
+
+[Timer]
+OnCalendar=*-*-* 08:40:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

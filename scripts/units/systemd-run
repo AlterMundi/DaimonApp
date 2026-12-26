@@ -1,0 +1,21 @@
+#!/bin/sh
+# The systemd-run that a Topic's harness finds first (docs/process-leases.md):
+# a user unit started from it gets an owner, a purpose and an expiry. Whatever
+# goes wrong here, the original runs with the arguments it was given. Never one
+# like this of another release: that folder has a daimon-lease too. The names
+# are long because an exported variable of the caller would change with ours.
+_daimon_real=/usr/bin/systemd-run
+set -f
+IFS=:
+for _daimon_dir in $PATH; do
+    if [ -x "$_daimon_dir/systemd-run" ] && ! [ -e "$_daimon_dir/daimon-lease" ]; then
+        _daimon_real=$_daimon_dir/systemd-run
+        break
+    fi
+done
+IFS='
+'
+# shellcheck disable=SC2046  # one argument per line
+[ -z "$DAIMON_LEASES" ] || set -- $(timeout 5 "$DAIMON_ENTRY" lease "$@" 2>/dev/null) "$@"
+unset IFS
+exec "$_daimon_real" "$@"

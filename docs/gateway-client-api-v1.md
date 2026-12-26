@@ -355,7 +355,8 @@ access decision; the publisher only selects the actor and destination.
    `python -m dashboard.home_publisher --config CONFIG enroll TOPIC OUTPUT`.
    Enrollment refuses a topic that is not the paired human's current binding.
    The credential file names the topic and a `HomePublisher` authorization.
-   `revoke GRANT_ID` removes it.
+   It has no end: it stands until `revoke GRANT_ID` removes it (`--seconds`
+   gives one an end of its own).
 2. The worker registers `adapters/home/home_publisher_mcp.py --base URL
    --credential FILE` through its harness's MCP configuration. Its tools
    (`read`, `publish`, `set-visibility`) have the same names and inputs as
@@ -379,7 +380,7 @@ a typed refusal and writes nothing. The Home bearer stays in the receiving
 process; it is never in worker arguments, environment, MCP responses or the API
 responses. The per-topic grant is visible to the worker that holds it. A
 same-UID private file does not isolate it from a native tool that can read host
-files; its reach is one topic's Home actions until expiry or revocation.
+files; its reach is one topic's Home actions until it is revoked.
 
 ## Harness registration
 

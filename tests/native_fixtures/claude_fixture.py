@@ -87,7 +87,11 @@ class Harness:
         tdir.mkdir(parents=True, exist_ok=True)
         self.transcript = tdir / f'{self.session}.jsonl'
         if self.o['resume'] and not self.transcript.exists():
-            print(f'No conversation found with session ID: {self.session}', file=sys.stderr)
+            # As Claude Code 2.1.354 says it: on both, before it answers anything.
+            words = f'No conversation found with session ID: {self.session}'
+            print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                              'session_id': self.session, 'errors': [words]}), flush=True)
+            print(words, file=sys.stderr)
             sys.exit(1)
         if not self.o['resume'] and self.transcript.exists():
             print(f'Error: Session ID {self.session} is already in use.', file=sys.stderr)
@@ -242,6 +246,9 @@ class Harness:
         if d.get('aside'):
             self.draft(aside(d))
         self.first_work(d, text)
+        if d.get('subagent'):
+            self.native.subagent(self.ask_hook('SubagentStart', {
+                'hook_event_name': 'SubagentStart', 'agent_id': str(uuid.uuid4()), 'agent_type': 'general-purpose'}))
         if d.get('hook_stop'):
             return self.hook_stopped()
         if d.get('long_tool'):
@@ -387,6 +394,7 @@ class Sdk(Harness):
     def __init__(self, state, argv):
         super().__init__(state, argv)
         self.hooks = {}
+        self.crons = []        # the timers of this process
         self.shut = False      # its input closed
         self.n = 0
         self.sent = None       # the uuid of the user message read last
@@ -618,7 +626,12 @@ class Sdk(Harness):
             self.emit({'type': 'system', 'subtype': 'init', 'session_id': self.session, 'capabilities':
                        ['interrupt_receipt_v1'] + ([] if self.old else ['interrupt_cancel_queued_v1'])})
         if not steer:
-            self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt': text})
+            said = self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt': text})
+            if context := (said.get('hookSpecificOutput') or {}).get('additionalContext'):
+                self.native.record.setdefault('prompt_context', []).append(context)
+            if wake := parse(text).get('wakeup'):
+                self.crons += [{'id': 'c1', 'schedule': '*/5 * * * *', 'recurring': True, 'prompt': 'a timer that comes back'},
+                               {'id': 'w1', 'schedule': '43 15 * * *', 'recurring': False, 'prompt': wake, 'loop': True}]
         if not silent:
             self.consumed.append(ident)
             self.emit({'type': 'user', 'isReplay': True, 'uuid': ident, 'session_id': self.session, 'parent_tool_use_id': None,
@@ -891,7 +904,7 @@ class Sdk(Harness):
     def stop_hook(self, continuation):
         self.sent = None
         r = self.call_hook('Stop', {'hook_event_name': 'Stop', 'stop_hook_active': continuation,
-                                    'last_assistant_message': self.said})
+                                    'last_assistant_message': self.said, 'session_crons': self.crons})
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def finished(self):

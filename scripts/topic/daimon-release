@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""daimon-release use REL        REL serves every Topic from now on: each crosses by itself between two of its turns. The way back is `use` of the
+                              release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
+                              also of the stopped ones, starting nothing. When one of all that fails nothing changes
+daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
+                              Below, how many are in each of those, and how many files of theirs still name a release
+
+What serves is named by one link, `current`; there is no list, request nor other release for one Topic."""
+import concurrent.futures
+import datetime
+import fcntl
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import releases  # noqa: E402
+
+RECORD = 'v1-acceptance-record.json'
+
+
+def whole(release):
+    """Why this package is not one to serve, or None."""
+    at = releases.RELEASES / release
+    if not re.fullmatch(r'[\w.-]+', release) or at.is_symlink() or not (at / 'bin/daimon-entry').is_file():
+        return f'{release} is no release in {releases.RELEASES}'
+    listed = (at / 'release.sha256').read_text() if (at / 'release.sha256').is_file() else ''
+    done = subprocess.run(['sha256sum', '--check', '--strict', '--quiet', 'release.sha256'], cwd=at, capture_output=True, text=True, timeout=600)
+    if done.returncode or 'bin/daimon-entry' not in listed:
+        return f'{release} is not whole: {(done.stdout + done.stderr).strip()[:500] or "release.sha256 does not list its programs"}'
+    try:
+        accepted = json.loads((at / RECORD).read_text())
+        built = json.loads(subprocess.run([str(at / 'bin/daimon-engine-flag'), 'acceptance'], capture_output=True, text=True, timeout=30).stdout)['commit']
+        if accepted['complete'] is not True or accepted['commit'] != built:
+            return f'{release} is not accepted: its {RECORD} is not whole, or of another commit'
+    except (OSError, ValueError, KeyError) as e:
+        return f'{release} is not accepted: {RECORD}: {type(e).__name__}'
+    if not (at / 'scripts/topic/start-topic').is_file():
+        return f'{release} is from before Topics followed `current`: it cannot serve them'
+    return None
+
+
+def use(release):
+    lock = open(releases.RELEASES / 'use.lock', 'a')  # noqa: SIM115 - held until this process ends
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if why := whole(release):
+        sys.exit(f'{why}. Nothing changed')
+    all_of_them = releases.topics()
+    with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        said = pool.map(lambda t: releases.not_taken(release, t[1], tmp=tmp), all_of_them)
+        wrong = [f'{name}: {why}' for (name, _), why in zip(all_of_them, said, strict=True) if why]
+    if wrong:
+        sys.exit('\n'.join(wrong) + '\nNothing changed')
+    link = releases.RELEASES / 'current'
+    before = link.resolve().name if link.exists() else None
+    new = releases.RELEASES / 'current.new'
+    new.unlink(missing_ok=True)
+    new.symlink_to(release)
+    new.replace(link)
+    with open(releases.RELEASES / 'deploy-log.txt', 'a') as log:
+        log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: {before} -> {release}\n')
+    print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
+
+
+def ctl(*args):
+    return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=30).stdout.strip()
+
+
+def look(topic):
+    name, at = topic
+    now, value = releases.current(), {'topic': name}
+    try:
+        value['names_a_release'] = [p.name for p in releases.files(name, at) if releases.pinned(p.read_text())]
+        kept = releases.record(at)
+    except (OSError, ValueError) as e:
+        return {**value, 'state': 'down: it cannot be read', 'why': type(e).__name__}
+    refused = kept.get('refused') if releases.names(kept.get('refused'), now) else None
+    active = ctl('show', '-p', 'ActiveState', '--value', at.name)
+    if active in ('inactive', 'failed'):
+        if refused:
+            return {**value, 'state': 'did not open, and is stopped', 'why': refused['why']}
+        if not (releases.UNITS / f'{at.name}.service').exists():
+            return {**value, 'state': 'down: it has no units', 'why': 'whoever opens it could not (open_topic.py status)'}
+        # One that is closed (deploy-topic.sh --close) does not start with the host either.
+        return {**value, 'state': 'down' if active == 'failed' or ctl('is-enabled', at.name) == 'enabled' else 'closed'}
+    try:
+        address = json.loads((at / 'entry.json').read_text())['status']
+        with urllib.request.urlopen(f'http://{address}/v1/health', timeout=10) as answer:
+            of = json.load(answer).get('release') or {}
+    except (OSError, ValueError, KeyError):
+        return {**value, 'state': 'down: it does not answer', 'trying': kept.get('trying')}
+    value['running'] = of.get('running')
+    if refused or of.get('did_not_open'):
+        refused = refused or of['did_not_open']
+        return {**value, 'state': f'{refused["release"]} did not open: goes on in the one before', 'why': refused['why']}
+    if 'running' not in of or 'error' in of:
+        return {**value, 'state': 'follows no release', 'why': of.get('error', 'its release says nothing of it')}
+    if of['running'] == now[0]:
+        return {**value, 'state': 'current' if kept.get('opened') == now[0] else 'current: it is being tried'}
+    since = datetime.datetime.fromtimestamp(now[1], datetime.UTC)
+    return {**value, 'state': 'has not crossed', 'why': of.get('waits'), 'since': f'{since:%FT%TZ}'}
+
+
+def status(as_json):
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(look, releases.topics()))
+    release, since = releases.current()
+    counts = {
+        'topics': len(found),
+        'on_another_release': sum(t.get('running', release) != release for t in found),
+        'did_not_open': sum('did not open' in t['state'] for t in found),
+        'down': sum(t['state'].startswith('down') for t in found),
+        'stopped': sum('is stopped' in t['state'] for t in found),
+        'files_that_name_a_release': sum(len(t.get('names_a_release', [])) for t in found)}
+    if as_json:
+        print(json.dumps({'current': release, 'since': since, 'counts': counts, 'topics': found}, ensure_ascii=False))
+        return
+    print(f'current: {release}')
+    for t in found:
+        print(' '.join(filter(None, (f'{t["topic"]}:', t.get('running'), f'[{t["state"]}]', t.get('why'), t.get('since') and f'since {t["since"]}'))))
+    print(', '.join(f'{k.replace("_", " ")}: {n}' for k, n in counts.items()))
+
+
+if __name__ == '__main__':
+    match sys.argv[1:]:
+        case ['use', release]:
+            use(release)
+        case ['status', *more] if more in ([], ['--json']):
+            status(bool(more))
+        case _:
+            sys.exit(__doc__)

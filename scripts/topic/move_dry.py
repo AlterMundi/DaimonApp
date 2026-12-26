@@ -63,7 +63,7 @@ class Host(open_topic.Host):
     def post(self, *_):
         raise AssertionError('a dry run says nothing')
 
-    def report(self, key, entry, out, release, given_to, *own):
+    def report(self, key, entry, out, given_to, *own):
         """The report of a Topic for the binaries' commit, as if its run had passed."""
         sessions = own[own.index('--session') + 1:] if '--session' in own else ()
         own = own[:len(own) - len(sessions) - bool(sessions)]

@@ -1,0 +1,375 @@
+//! The crossing of this entry to the release that `current`, the link beside
+//! the releases, names (docs/core-rewrite-entry.md, *One pointer*). There is
+//! no order nor request: the core asks at each step whether the link names
+//! another release ([`Successor::wanted`]) and this process ends when the
+//! conversation is at rest. Its unit starts again by the link
+//! (`scripts/topic/start-topic`), which also gives the one record of the
+//! Topic, `release.json`: the last release that opened, and one that did not
+//! and is not tried again until the link is set again. An entry started
+//! without that record never crosses.
+
+use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use daimon_core::host::HostHandle;
+use daimon_core::ids::{ConversationId, Timestamp};
+use daimon_core::{Core, Stands};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// Where `start-topic` keeps the record.
+const RECORD: &str = "DAIMON_RELEASE_RECORD";
+/// The status this process ends with to be started again by `current`.
+pub(crate) const CROSSES: i32 = 75;
+/// How long a release that is tried has to get to serve, and then its session
+/// to open each time, before its process ends, which counts as one that did
+/// not.
+const OPENS_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// How long it answers with its session open, the same worker all the time,
+/// before it counts as opened: one that ends in its first seconds did not.
+const STAYS: Duration = Duration::from_secs(20);
+/// How many times the session of a release that is tried may open without
+/// staying open.
+const OPENINGS: u32 = 3;
+/// How many starts in an hour are alerted, of a release that had opened
+/// (`scripts/topic/start-topic` keeps as many).
+const STARTS: usize = 5;
+const HOUR_S: u64 = 3600;
+/// How long after `current` was set a conversation that has not crossed is
+/// alerted.
+const LATE_MS: u64 = 24 * 3600 * 1000;
+
+/// The unit that runs this entry, as `daimon-release status` finds it: the
+/// name of the Topic's directory. None where `start-topic` did not start it.
+pub(crate) fn unit() -> Option<String> {
+    let record = PathBuf::from(std::env::var_os(RECORD)?);
+    let name = record.parent()?.file_name()?.to_str()?;
+    Some(format!("{name}.service"))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Record {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opened: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<Refused>,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+/// A release that did not open here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Refused {
+    release: String,
+    /// When `current` was set to it, in seconds.
+    since: i64,
+    why: String,
+    /// Nobody could take the conversation: it was left stopped.
+    #[serde(default)]
+    stopped: bool,
+}
+
+/// The crossing, as this entry sees it.
+#[derive(Debug)]
+pub(crate) struct Crossing {
+    /// The directory of the release that runs.
+    own: PathBuf,
+    /// `current`.
+    link: PathBuf,
+    record: PathBuf,
+    refused: Option<Refused>,
+    /// It got to serve.
+    serves: AtomicBool,
+}
+
+/// What is seen of the session of a release that is tried.
+struct Trial {
+    began: Instant,
+    /// Since when it opens; none while it is open, or has not to.
+    opens: Option<Instant>,
+    /// The last time it opened, and how many there were.
+    last: Option<Timestamp>,
+    openings: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    /// Not enough yet.
+    Tried,
+    Opened,
+    DidNot(&'static str),
+}
+
+impl Trial {
+    fn new(began: Instant) -> Self {
+        Self {
+            began,
+            opens: None,
+            last: None,
+            openings: 0,
+        }
+    }
+
+    /// `now` is the core's clock, `at` this one's. No limit ends a session
+    /// that is open: a turn may run in it.
+    fn sees(&mut self, stands: Stands, now: Timestamp, at: Instant) -> Seen {
+        let opens = self.opens.take();
+        let up = match stands {
+            Stands::Since(opened) => {
+                if self.last.replace(opened) != Some(opened) {
+                    self.openings += 1;
+                }
+                if self.openings > 2 * OPENINGS {
+                    return Seen::DidNot("its session does not stay open");
+                }
+                Duration::from_millis(now.0.saturating_sub(opened.0))
+            }
+            Stands::Alone => STAYS,
+            // Another release would not open it either.
+            Stands::Account => return Seen::Tried,
+            Stands::Fails => return Seen::DidNot("its session does not open"),
+            Stands::Opens if self.openings >= OPENINGS => {
+                return Seen::DidNot("its session does not stay open");
+            }
+            Stands::Opens => {
+                let since = *self.opens.insert(opens.unwrap_or(at));
+                return if at.duration_since(since) < OPENS_WITHIN {
+                    Seen::Tried
+                } else {
+                    Seen::DidNot("its session did not open in time")
+                };
+            }
+        };
+        if up.min(at.duration_since(self.began)) < STAYS {
+            Seen::Tried
+        } else {
+            Seen::Opened
+        }
+    }
+}
+
+/// What is read or written down now that a restart would lose, and whether
+/// nothing more may begin.
+static INTAKE: Mutex<(usize, bool)> = Mutex::new((0, false));
+
+fn intake() -> std::sync::MutexGuard<'static, (usize, bool)> {
+    INTAKE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A file that came is being read: the crossing waits for it.
+pub(crate) struct Reading;
+
+impl Reading {
+    /// Begins. Once this entry leaves nothing begins: whoever asks stays here
+    /// until the process ends.
+    pub(crate) fn begin() -> Self {
+        loop {
+            {
+                let mut now = intake();
+                if !now.1 {
+                    now.0 += 1;
+                    return Self;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        intake().0 -= 1;
+    }
+}
+
+fn name(release: &Path) -> String {
+    let name = release.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+impl Crossing {
+    /// None where this process was not started by `start-topic`, or is of no
+    /// release.
+    pub(crate) fn open() -> Result<Option<Self>, String> {
+        let (Some(record), Some(own)) = (std::env::var_os(RECORD), daimon_core::release::dir())
+        else {
+            return Ok(None);
+        };
+        let record = PathBuf::from(record);
+        let refused = read(&record)?.refused;
+        let link = own.with_file_name("current");
+        Ok(Some(Self {
+            own,
+            link,
+            record,
+            refused,
+            serves: AtomicBool::new(false),
+        }))
+    }
+
+    /// The release `current` names now, and when it was set, in seconds.
+    fn current(&self) -> Option<(PathBuf, i64)> {
+        let set = std::fs::symlink_metadata(&self.link).ok()?.mtime();
+        Some((std::fs::canonicalize(&self.link).ok()?, set))
+    }
+
+    /// The one it did not open with, while `current` still names it.
+    fn stays(&self) -> Option<&Refused> {
+        let (to, set) = self.current()?;
+        let refused = self.refused.as_ref();
+        refused.filter(|r| r.release == name(&to) && r.since == set)
+    }
+
+    /// Its release opened.
+    fn opened(&self) -> Result<(), String> {
+        let mut record = read(&self.record)?;
+        let own = name(&self.own);
+        record.refused = record.refused.filter(|r| r.release != own);
+        record.rest.remove("trying");
+        record.opened = Some(own);
+        write(&self.record, &record)
+    }
+
+    /// This entry serves now: whether its release opened is seen here from
+    /// now on ([`Trial`]). One that did not ends this process.
+    pub(crate) fn watch_serving(self: &Arc<Self>, handle: &HostHandle, conversation: &str) {
+        self.serves.store(true, Ordering::Relaxed);
+        let (this, handle) = (self.clone(), handle.clone());
+        let id = ConversationId::new(conversation);
+        std::thread::spawn(move || {
+            let mut trial = Trial::new(Instant::now());
+            while this.is_tried().unwrap_or(true) {
+                std::thread::sleep(Duration::from_millis(500));
+                let id = id.clone();
+                let ask = move |core: &mut Core, now: Timestamp| (core.stands(&id), now);
+                let Some((stands, now)) = crate::call(&handle, ask) else {
+                    return; // It ends.
+                };
+                match trial.sees(stands, now, Instant::now()) {
+                    Seen::Tried => {}
+                    Seen::Opened => {
+                        if let Err(e) = this.opened() {
+                            eprintln!("daimon-entry: that it opened is not written yet: {e}");
+                        }
+                    }
+                    Seen::DidNot(why) => {
+                        eprintln!("daimon-entry: {why}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Whether its release has not opened here yet.
+    fn is_tried(&self) -> Result<bool, String> {
+        Ok(read(&self.record)?.opened != Some(name(&self.own)))
+    }
+
+    /// Ends this process if it does not get to serve in time, unless its
+    /// release opened before.
+    pub(crate) fn watch_opening(self: &Arc<Self>) -> Result<(), String> {
+        if !self.is_tried()? {
+            return Ok(());
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(OPENS_WITHIN);
+            if !this.serves.load(Ordering::Relaxed) {
+                eprintln!("daimon-entry: it did not get to serve in time");
+                std::process::exit(1);
+            }
+        });
+        Ok(())
+    }
+
+    /// What `start-topic` wrote of the last starts: that this entry keeps
+    /// ending after its release opened, in words.
+    pub(crate) fn keeps_ending(&self, now_ms: u64) -> Option<String> {
+        let starts = &read(&self.record).ok()?.rest.remove("starts")?["at"];
+        let recent = |at: &&Value| at.as_u64().is_some_and(|at| at + HOUR_S > now_ms / 1000);
+        let recent = starts.as_array()?.iter().filter(recent).count();
+        (recent >= STARTS).then(|| format!("{} started {recent} times in an hour", name(&self.own)))
+    }
+
+    /// For `/v1/health` and `daimon-release status`.
+    pub(crate) fn health(&self, handle: &HostHandle) -> Value {
+        let mut said = json!({ "running": name(&self.own) });
+        let Some((to, since)) = self.current() else {
+            said["error"] = json!("`current` names no release");
+            return said;
+        };
+        said["current"] = json!(name(&to));
+        if let Some(refused) = self.stays() {
+            said["did_not_open"] = json!(refused);
+        } else if to != self.own {
+            said["since"] = json!(since);
+            said["waits"] = json!(waits(handle));
+        }
+        said
+    }
+
+    /// What is alerted now: why it has not crossed, or that the release did
+    /// not open here.
+    pub(crate) fn failing(&self, handle: &HostHandle, now_ms: u64) -> Option<(bool, String)> {
+        if let Some(r) = self.stays() {
+            return Some((true, format!("{} did not open: {}", r.release, r.why)));
+        }
+        let (to, since) = self.current()?;
+        let late = now_ms.saturating_sub(u64::try_from(since).ok()? * 1000) >= LATE_MS;
+        (late && to != self.own).then(|| {
+            let (own, to, waits) = (name(&self.own), name(&to), waits(handle));
+            (false, format!("{own} runs and current is {to}: {waits}"))
+        })
+    }
+}
+
+fn waits(handle: &HostHandle) -> String {
+    match crate::call(handle, |core, _| core.crossing_waits()) {
+        Some(Some(waits)) => waits,
+        Some(None) => "nothing: it crosses now".into(),
+        None => "the core did not answer".into(),
+    }
+}
+
+impl daimon_core::Successor for Crossing {
+    fn wanted(&self) -> bool {
+        (self.current()).is_some_and(|(to, _)| to != self.own) && self.stays().is_none()
+    }
+
+    fn waits(&self) -> Option<String> {
+        (intake().0 > 0).then(|| "a file that came is being read".into())
+    }
+
+    fn closes(&self) -> bool {
+        let mut now = intake();
+        now.1 |= now.0 == 0;
+        now.1
+    }
+}
+
+fn read(path: &Path) -> Result<Record, String> {
+    let failed = |e: String| format!("{}: {e}", path.display());
+    match std::fs::read(path) {
+        Ok(body) => serde_json::from_slice(&body).map_err(|e| failed(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Record::default()),
+        Err(e) => Err(failed(e.to_string())),
+    }
+}
+
+fn write(path: &Path, record: &Record) -> Result<(), String> {
+    let new = path.with_extension("json.new");
+    let body = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    std::fs::File::create(&new)
+        .and_then(|mut f| f.write_all(&body).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&new, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/crossing.rs"]
+mod tests;

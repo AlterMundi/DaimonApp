@@ -17,6 +17,6 @@
 | See what the new core, its reference adapter and conformance suite cover (core rewrite M2) | [M2 gate record](core-m2-gate.md), [ADRs](adr/README.md) |
 | Admit an adapter to the new core | [R4 runbook](runbooks/core-adapter-conformance.md) |
 | See how every entry point resolves the owning engine and how a conversation moves between engines (core rewrite M4) | [M4 gate record](core-m4-gate.md), [R2 move](runbooks/core-move-conversation.md), [R3 roll back](runbooks/core-rollback-conversation.md) |
-| Start a process that outlives its turn, with an owner and an expiry | [Process leases](process-leases.md) |
+| What happens to a unit that a daimon starts: its owner, its expiry and its renewal | [Process leases](process-leases.md) |
 | See what the Rewrite must keep (v1 acceptance list, release gate) and watch it live | [Capability catalog](ecosystem-capability-catalog.md), [live probes](runbooks/rewrite-live-probes.md) |
 | Run checks or trace current development | [Contributing](../CONTRIBUTING.md), [qualification](interaction-qualification.md), [roadmap](interaction-roadmap.md), [release records](releases/) |

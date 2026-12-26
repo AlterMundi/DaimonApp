@@ -164,6 +164,32 @@ fn an_equal_unanswered_steer_is_refused() {
     assert_eq!(inputs, 3, "the prompt, a-1 and a-3");
 }
 
+/// Two tools of one message of the model are one step for the first words:
+/// 0.1.24 numbers them one after the other, and gives the message a number.
+#[test]
+fn the_tools_of_one_message_are_one_step() {
+    let (mut s, _sent) = wired(1);
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    let mut step = |n: u64| {
+        let asked = s.hook(
+            &json!({ "requestId": "r", "type": "LIFECYCLE_HOOK_PRE_TOOL",
+                                    "preToolArgs": { "trajectoryId": "cid", "stepIndex": n } }),
+        );
+        asked.into_iter().find_map(|a| match a {
+            Native::ToolAsk { step, .. } => step,
+            _ => None,
+        })
+    };
+    let first = step(2);
+    assert!(first.is_some());
+    assert_eq!(step(3), first);
+    assert_eq!(step(4), first);
+    let second = step(6);
+    assert_ne!(second, first);
+    assert_eq!(step(7), second);
+}
+
 /// Review #1796 (3) 2: after a Stop no tool is authorized, neither by a
 /// confirmation, nor by the `PRE_TOOL` hook, nor by an answer the kit gives
 /// for a hook asked before the Stop.
@@ -582,4 +608,334 @@ fn a_compaction_is_told_once_when_it_is_done() {
 fn the_owners_list_can_name_this_harness() {
     let named = daimon_adapter_kit::Backend::listed_as(&crate::AgySdk::default(), "sdk");
     assert!(daimon_adapter_kit::HARNESSES.contains(&named));
+}
+
+/// The main trajectory (`cid`) or a subagent of it, in this state.
+fn at(s: &mut Session, id: &str, state: &str) -> Vec<Native> {
+    let parent = if id == "cid" { "" } else { "cid" };
+    s.trajectory(&json!({ "trajectoryId": id, "parentTrajectoryId": parent,
+                          "state": format!("STATE_{state}") }))
+}
+
+/// A command's step.
+fn command(s: &mut Session, index: u64, state: &str) -> Vec<Native> {
+    s.step_update(&json!({ "trajectoryId": "cid", "stepIndex": index,
+        "state": format!("STATE_{state}"), "source": "SOURCE_MODEL",
+        "target": "TARGET_ENVIRONMENT",
+        "runCommand": { "commandLine": "make\nmore", "exitCode": 0 } }))
+}
+
+/// What localharness gives the model by itself.
+fn message(s: &mut Session, index: u64, sender: &str, content: &str) -> Vec<Native> {
+    let text = format!("[Message] timestamp=T sender={sender} priority=P content={content}");
+    s.step_update(
+        &json!({ "trajectoryId": "cid", "stepIndex": index, "state": "STATE_DONE",
+                           "source": "SOURCE_SYSTEM", "target": "TARGET_MODEL", "text": text }),
+    )
+}
+
+fn finished(s: &mut Session, index: u64, task: u64) -> Vec<Native> {
+    let sender = format!("cid/task-{task}");
+    let content = format!("Task id \"{sender}\" finished with result:\n\ndone");
+    message(s, index, &sender, &content)
+}
+
+/// What the kit is told of the work in the background, and of the runs.
+fn work(out: &[Native]) -> Vec<String> {
+    out.iter()
+        .filter_map(|n| match n {
+            Native::Background(tasks) => Some(format!("behind {}", tasks.len())),
+            Native::TaskEnded { ended, tasks, .. } => Some(format!(
+                "{} {}{}, {} left",
+                ended.task,
+                ended.status.as_deref().unwrap_or("?"),
+                if ended.untold { " untold" } else { "" },
+                tasks.len()
+            )),
+            Native::Woken(of) => Some(format!("woken by {}", of.as_deref().unwrap_or("?"))),
+            Native::Told(_) => Some("told".into()),
+            Native::Own => Some("own".into()),
+            Native::StopHook(token) => Some(format!("asks at {token}")),
+            Native::Ended(end) => Some(format!("{end:?}")),
+            Native::Gone => Some("gone".into()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn that left a command in the background and is over.
+fn left_behind() -> (Session, PathBuf) {
+    let (mut s, sent) = wired(1);
+    at(&mut s, "cid", "RUNNING");
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    command(&mut s, 1, "ACTIVE");
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["behind 1", "asks at waiting", "Completed"]);
+    (s, sent)
+}
+
+/// The turn ends where localharness waits for what it left, which the core
+/// is told of; the end of that is told once, by the step's own turn, and
+/// opens a run that localharness gives it to the model in (0.1.24).
+#[test]
+fn a_task_ends_after_its_turn_and_wakes_the_agent() {
+    let (mut s, _sent) = left_behind();
+    command(&mut s, 1, "ACTIVE"); // more of its output
+    let runs = s.runs(); // a command is no turn, and is named
+    assert!(runs.works.is_none() && runs.background == ["make…"]);
+    let out = command(&mut s, 1, "DONE");
+    let of = match &out[0] {
+        Native::Woken(Some(of)) => of.clone(),
+        n => panic!("{n:?}"),
+    };
+    assert_eq!(
+        work(&out),
+        [format!("woken by {of}").as_str(), "make… completed, 0 left"]
+    );
+    assert_eq!(work(&at(&mut s, "cid", "RUNNING")), ["own"]);
+    assert_eq!(work(&finished(&mut s, 2, 9)), ["told"]);
+    assert!(work(&finished(&mut s, 2, 9)).is_empty(), "told twice");
+    s.stop_open = true;
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["behind 0", "Completed"]);
+    assert_eq!(s.runs().works, None);
+}
+
+/// What goes on and is not known to be a command is work, which a Stop ends.
+#[test]
+fn a_workflow_behind_is_work() {
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    s.step_update(
+        &json!({ "trajectoryId": "cid", "stepIndex": 1, "state": "STATE_ACTIVE",
+        "source": "SOURCE_MODEL", "target": "TARGET_ENVIRONMENT", "runWorkflow": {} }),
+    );
+    at(&mut s, "cid", "WAITING_FOR_TASKS");
+    let runs = s.runs();
+    assert!(runs.works.is_some_and(|w| w.contains("task")) && runs.background.is_empty());
+}
+
+/// Of two tasks, the end of the first leaves the agent waiting for the other.
+#[test]
+fn it_waits_again_for_the_task_that_is_left() {
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    command(&mut s, 1, "ACTIVE");
+    command(&mut s, 2, "ACTIVE");
+    at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(
+        work(&command(&mut s, 2, "DONE"))[1],
+        "make… completed, 1 left"
+    );
+    at(&mut s, "cid", "RUNNING");
+    assert_eq!(work(&finished(&mut s, 3, 2)), ["told"]);
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out)[0], "behind 1");
+    assert_eq!(
+        work(&command(&mut s, 1, "DONE"))[1],
+        "make… completed, 0 left"
+    );
+}
+
+/// The end of a task that comes in a later turn is of the turn that left it,
+/// and a message does not end the task.
+#[test]
+fn a_message_does_not_end_what_is_behind() {
+    let (mut s, _sent) = left_behind();
+    s.submit("meanwhile").unwrap();
+    at(&mut s, "cid", "RUNNING");
+    assert!(echoed(&s.step_update(&user_step(2, "meanwhile"))));
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["behind 1", "asks at waiting", "Completed"]);
+}
+
+/// A prompt sent while a run of its own ends is not in that run: the end of
+/// it does not end the prompt, which runs next.
+#[test]
+fn a_prompt_sent_during_a_run_of_its_own_runs_next() {
+    let (mut s, _sent) = left_behind();
+    command(&mut s, 1, "DONE");
+    at(&mut s, "cid", "RUNNING");
+    finished(&mut s, 2, 1);
+    s.submit("next").unwrap();
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["behind 0", "Completed"]);
+    assert!(s.prompt.is_some());
+    at(&mut s, "cid", "RUNNING");
+    assert!(echoed(&s.step_update(&user_step(3, "next"))));
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["behind 0", "Completed"]);
+    assert!(s.prompt.is_none());
+}
+
+/// A subagent goes on after the turn that started it, and its end wakes the
+/// main agent.
+#[test]
+fn a_subagent_ends_after_its_turn_and_wakes_the_agent() {
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    at(&mut s, "cid", "RUNNING");
+    s.step_update(&user_step(0, "go"));
+    let started = json!({ "trajectoryId": "cid", "stepIndex": 1, "state": "STATE_DONE",
+        "source": "SOURCE_MODEL", "target": "TARGET_ENVIRONMENT", "invokeSubagent": {} });
+    s.step_update(&started);
+    at(&mut s, "child", "RUNNING");
+    assert!(s.runs().works.is_some_and(|w| w.contains("subagent")));
+    let out = at(&mut s, "cid", "WAITING_FOR_SUBAGENTS");
+    assert_eq!(work(&out), ["behind 1", "asks at waiting", "Completed"]);
+    assert!(s.gate().is_none(), "its tools were refused");
+    at(&mut s, "cid", "RUNNING");
+    let out = work(&at(&mut s, "child", "FULLY_IDLE"));
+    assert!(
+        out[0].starts_with("woken by ") && out[0] != "woken by ?",
+        "{out:?}"
+    );
+    assert_eq!(out[1], "subagent child completed, 0 left");
+    let out = message(
+        &mut s,
+        2,
+        "child",
+        "Subagent child has gone idle. It said: done",
+    );
+    assert_eq!(work(&out), ["told"]);
+    at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(s.runs().works, None);
+}
+
+/// A Stop reaches what is behind: localharness ends it and says nothing of
+/// each, so the core is told here, once.
+#[test]
+fn a_stop_ends_what_is_behind() {
+    let (mut s, sent) = left_behind();
+    s.interrupt();
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["make… stopped untold, 0 left", "Interrupted"]);
+    assert_eq!(s.runs().works, None);
+    assert!(s.gate().is_some());
+    assert_eq!(written(&mut s, &sent).last().unwrap()["haltRequest"], true);
+}
+
+/// What ended with its process is told by nobody else.
+#[test]
+fn a_task_that_ended_with_its_process_is_told() {
+    let (mut s, _sent) = left_behind();
+    let out = s.exited(1);
+    assert_eq!(
+        work(&out),
+        ["make… ended with its process untold, 0 left", "gone"]
+    );
+    assert!(s.lost().is_empty());
+}
+
+/// A session resumed after its process was killed says that it waits for
+/// ever, for a command that ended with it: nothing runs.
+#[test]
+fn a_wait_for_what_ended_with_another_process_is_a_rest() {
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["behind 0", "asks at waiting", "Completed"]);
+    assert_eq!(s.runs().works, None);
+}
+
+/// It asks no STOP hook where it waits: a goal goes on by a message.
+#[test]
+fn a_goal_goes_on_where_it_waits() {
+    let (mut s, sent) = left_behind();
+    s.answer_stop(WAITING, Some("go on"));
+    assert!(s.prompt.is_some());
+    s.answer_stop(WAITING, None);
+    let sent = written(&mut s, &sent);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1]["automatedTrigger"], "go on");
+}
+
+/// A daemon is not waited for: the turn ends at rest, and its end wakes the
+/// agent all the same.
+#[test]
+fn a_daemon_is_not_listed_and_its_end_opens_a_run() {
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    command(&mut s, 1, "ACTIVE");
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["behind 0", "Completed"]);
+    assert_eq!(work(&command(&mut s, 1, "DONE")).len(), 1);
+    assert_eq!(work(&at(&mut s, "cid", "RUNNING")), ["own"]);
+    assert!(s.gate().is_none());
+}
+
+/// What the model asks to run, as 0.1.24 asks before it.
+fn asks_daemon(s: &mut Session, line: &str) {
+    let arguments = json!({ "CommandLine": line, "IsDaemon": true }).to_string();
+    s.hook(
+        &json!({ "requestId": "h", "type": "LIFECYCLE_HOOK_PRE_TOOL", "preToolArgs": {
+        "toolName": "run_command", "trajectoryId": "cid", "stepIndex": 7,
+        "argumentsJson": arguments } }),
+    );
+}
+
+/// A daemon beside a command that is waited for is on no list, so the end of
+/// that one does not end it.
+#[test]
+fn a_daemon_does_not_end_with_the_command_beside_it() {
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    asks_daemon(&mut s, "make\nmore");
+    command(&mut s, 1, "ACTIVE");
+    command(&mut s, 2, "ACTIVE");
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out)[0], "behind 1");
+    assert!(s.listed[0].id.ends_with('2'), "{:?}", s.listed);
+    command(&mut s, 2, "DONE");
+    at(&mut s, "cid", "RUNNING");
+    finished(&mut s, 3, 8);
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["behind 0", "Completed"]);
+    assert_eq!(work(&command(&mut s, 1, "DONE")).len(), 1, "its own end");
+}
+
+/// A session whose process was killed while it waited (0.1.24): what a halt
+/// gets is that it waits, and that is the end of the turn.
+#[test]
+fn a_stop_ends_a_turn_where_the_session_waits_for_ever() {
+    let (mut s, _sent) = wired(1);
+    s.waits_for_ever = true; // its history has a step that never ended
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    s.interrupt();
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["Interrupted"]);
+    assert!(!s.interrupting && s.runs().works.is_none());
+    // One that can be idle says so after it.
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    s.interrupt();
+    assert!(work(&at(&mut s, "cid", "WAITING_FOR_TASKS")).is_empty());
+    assert_eq!(work(&at(&mut s, "cid", "FULLY_IDLE")), ["Interrupted"]);
+}
+
+/// There the model cancels a command, which localharness tells nowhere.
+#[test]
+fn a_cancelled_command_leaves_the_list_where_the_session_waits_for_ever() {
+    let (mut s, _sent) = left_behind();
+    let out = s.drop_commands();
+    assert_eq!(work(&out), ["make… cancelled, 0 left"]);
+    let runs = s.runs();
+    assert!(runs.works.is_none() && runs.background.is_empty());
+    // Also after the next turns.
+    s.submit("next").unwrap();
+    at(&mut s, "cid", "RUNNING");
+    s.step_update(&user_step(2, "next"));
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["behind 0", "asks at waiting", "Completed"]);
+    assert!(s.waits_for_ever);
+    at(&mut s, "cid", "FULLY_IDLE");
+    assert!(!s.waits_for_ever);
 }
