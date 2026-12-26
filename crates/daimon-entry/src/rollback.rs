@@ -90,6 +90,10 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         Ok((blockers, notes)) => {
             let ok = blockers.is_empty();
             let mut said = json!({ "ok": ok, "blockers": blockers });
+            // Nothing but time is in the way, and until when.
+            if let ([_], Ok(Some(until))) = (&blockers[..], paused(Path::new(path), reads)) {
+                said["until"] = json!(until.0);
+            }
             if !notes.is_empty() {
                 said["notes"] = json!(notes);
             }
@@ -234,7 +238,10 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
 /// What keeps an earlier entry, of a release that says `reads` of itself,
 /// from taking over now.
 pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
-    let mut blockers = paused(path)?;
+    let mut blockers = Vec::from_iter(paused(path, reads)?.map(|until| {
+        let until = daimon_core::engine::people_time(until);
+        format!("everything is paused until {until}: wait for it, or the person sends /resume all")
+    }));
     if reads < 2 {
         blockers.extend(projects(path)?);
     }
@@ -244,14 +251,26 @@ pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
     Ok(blockers)
 }
 
-/// The person's pause of everything: it would not hold there.
-fn paused(path: &Path) -> Result<Vec<String>, String> {
+/// The end of the person's pause of everything, which would not hold in a
+/// release that does not read it. The person may have ended it with nobody
+/// serving here: the row says it.
+fn paused(path: &Path, reads: u32) -> Result<Option<Timestamp>, String> {
+    if reads >= 3 {
+        return Ok(None);
+    }
     let (_, config) = configuration(path)?;
-    let until = core_view(&config, &[])?.paused_until;
-    let until = until.map(daimon_core::engine::people_time);
-    Ok(Vec::from_iter(until.map(|until| {
-        format!("everything is paused until {until}: wait for it, or the person sends /resume all")
-    })))
+    let Some((order, until)) = core_view(&config, &[])?.paused else {
+        return Ok(None);
+    };
+    if !there(&config.flag_store)? {
+        return Ok(Some(until));
+    }
+    let row = snapshot(&config.flag_store, JOURNAL, false, |copy| {
+        let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        flag.pause().map_err(|e| e.to_string())
+    })?;
+    let ended = row.is_some_and(|row| row.id == order && row.ended.is_some());
+    Ok((!ended).then_some(until))
 }
 
 /// What is open in the conversations kept for projects (#1784): it would
@@ -570,8 +589,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
-    /// Until when the person paused everything.
-    paused_until: Option<Timestamp>,
+    /// The order by which the person paused everything, and its end.
+    paused: Option<(String, Timestamp)>,
     /// What is open in the conversations kept for projects.
     projects: Vec<(String, Vec<String>)>,
 }
@@ -650,7 +669,8 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
-            paused_until: (core.pause_of(&home).filter(|p| !p.lifted)).map(|p| p.until),
+            paused: (core.pause_of(&home).filter(|p| !p.lifted))
+                .map(|p| (p.order.clone(), p.until)),
             projects: (core.project_work(&home).into_iter())
                 .map(|(id, open)| (id.0, open))
                 .collect(),

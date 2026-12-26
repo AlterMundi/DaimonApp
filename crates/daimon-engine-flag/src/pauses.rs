@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS pause_receipts(pause TEXT NOT NULL, conversation TEXT
     state TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL,
     PRIMARY KEY(pause, conversation))";
 
+/// How much earlier than the order a clock may read, corrected as it runs.
+const CLOCK_SLIPS_MS: u64 = 60_000;
+
 /// One pause of everything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pause {
@@ -31,7 +34,7 @@ pub struct Pause {
     pub id: String,
     /// Who.
     pub person: String,
-    /// When the door took it (milliseconds).
+    /// When the person sent it, by the surface's date (milliseconds).
     pub at: u64,
     /// When it is over by itself.
     pub until: u64,
@@ -40,10 +43,10 @@ pub struct Pause {
 }
 
 impl Pause {
-    /// Whether it still holds.
+    /// Whether it still holds: not once the clock was set back to before it.
     #[must_use]
     pub fn holds(&self, now: u64) -> bool {
-        self.ended.is_none() && now < self.until
+        self.ended.is_none() && now < self.until && now.saturating_add(CLOCK_SLIPS_MS) >= self.at
     }
 }
 
@@ -163,10 +166,10 @@ impl FlagStore {
                 })?;
             all.push(PauseAnswer {
                 name: name.unwrap_or_else(|| conversation.to_string()),
-                said: match state {
-                    Some(s) => Some((crate::named(&s)?, detail.unwrap_or_default())),
-                    None => None,
-                },
+                // A state of another release is none that is known here.
+                said: state
+                    .and_then(|s| crate::named(&s).ok())
+                    .map(|s| (s, detail.unwrap_or_default())),
                 served: self.served(&conversation, &locks),
                 conversation,
             });

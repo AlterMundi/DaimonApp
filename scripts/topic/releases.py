@@ -20,6 +20,7 @@ COPIES = 3  # of core/ in a Topic: as the last releases that opened there left i
 # Settings that a release from before the conversations of projects refuses (rollback.rs has them too), and the first STATE that knows them.
 KNOWS = 2
 LATER = ('projects_registry', 'project', 'project_conversations', 'project_rest_ms')
+WAITS = 10  # seconds between two questions, while only time is in the way
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
@@ -174,7 +175,8 @@ def left_by(wrote, at, state, tmp):
 
 def not_taken(release, at, wrote=None, tmp=None):
     """Why `release` cannot serve this Topic as it is, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
-    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped."""
+    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped. Where only time
+    is in the way (`until`: the person paused everything), it is waited for: that is no reason to give up a release."""
     why = []
     try:
         done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
@@ -182,7 +184,11 @@ def not_taken(release, at, wrote=None, tmp=None):
         if done.returncode or not said['ok']:
             why.append(f'{release} does not read this Topic: {said["error"]}')
         if wrote and wrote != release:
-            said, done = left_by(wrote, at, said['state'], tmp)
+            state = said['state']
+            said, done = left_by(wrote, at, state, tmp)
+            while said.get('until', 0) > time.time() * 1000:
+                time.sleep(min(WAITS, max(0.1, said['until'] / 1000 - time.time())))
+                said, done = left_by(wrote, at, state, tmp)
             if done.returncode or not said['ok']:
                 why.append(f'{wrote} left what {release} cannot take: ' + (said.get('error') or '; '.join(said['blockers'])))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:

@@ -26,6 +26,7 @@ ExecStart=/usr/bin/python3 -I {r}/core-old/scripts/telegram_relay.py --token-fil
 Restart=on-failure
 RestartSec=2
 '''
+NOT_TAKEN = releases.not_taken
 
 
 class Case(unittest.TestCase):
@@ -110,6 +111,20 @@ class Case(unittest.TestCase):
         self.points('core-old', 500)
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
         self.assertEqual([c.args[1] for c in releases.entry.call_args_list].count('not-opened'), 1)
+
+    def test_a_topic_paused_by_the_person_waits_and_is_not_given_up(self):
+        releases.keep(self.at, {'opened': 'core-old'})
+        self.points('core-new', 200)
+        self.assertEqual([self.chosen() for _ in range(3)], ['core-new'] * 3)
+        said = releases.json.dumps
+        releases.entry.return_value = mock.Mock(returncode=0, stdout=said({'ok': True, 'state': 2}))
+        paused = ({'ok': False, 'blockers': ['everything is paused'], 'until': (releases.time.time() + 600) * 1000}, mock.Mock(returncode=1))
+        answers = [paused, paused, ({'ok': True, 'blockers': []}, mock.Mock(returncode=0))]
+        with mock.patch.object(releases, 'not_taken', NOT_TAKEN), mock.patch.object(releases, 'left_by', side_effect=answers) as left, \
+                mock.patch.object(releases.time, 'sleep') as slept:
+            self.assertEqual(self.chosen(), 'core-old')
+        self.assertEqual((left.call_count, slept.call_count), (3, 2))
+        self.assertFalse(releases.record(self.at)['refused']['stopped'])
 
     def projects(self, states, settings):
         """Releases with these STATEs, over an entry.json with these settings: (what it has now, whether `release` takes it)."""

@@ -55,3 +55,11 @@ fn what_a_release_lacks_is_named() {
     let text = r#"{"program": "{release}/bin/a", "args": ["--x={release}/bin/b", "P={release}/bin/a:{release}/c d"], "dir": "{release}"}"#;
     assert_eq!(missing(text, dir.path()), ["bin/b", "c"]);
 }
+
+/// A release that says 3 or more reads the pause: nothing is asked of it.
+#[test]
+fn a_release_that_reads_the_pause_is_not_kept_by_it() {
+    let nothing = Path::new("/nonexistent/entry.json");
+    assert_eq!(check(nothing, 3), Ok(Vec::new()));
+    assert!(check(nothing, 2).is_err());
+}

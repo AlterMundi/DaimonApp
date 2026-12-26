@@ -74,6 +74,28 @@ fn an_entry_answers_for_its_own_and_one_that_is_gone_is_known_by_its_lock() {
     assert!(served(&s).iter().all(|(_, _, served)| !served));
 }
 
+#[test]
+fn a_clock_set_back_and_a_state_of_another_release() {
+    let order = pause("tg:1", 10_000_000, 10_900_000);
+    assert!(order.holds(9_999_000), "it was corrected by a second");
+    assert!(!order.holds(5_000_000));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    let [one, two] = [8, 9].map(|t| ConversationKey::topic(100, t));
+    for key in [&one, &two] {
+        s.assign(key, Engine::New, 1).unwrap();
+        s.answer_pause("tg:1", key, (PauseState::Stopped, ""), 1)
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let later = "UPDATE pause_receipts SET state = 'later' WHERE conversation = ?1";
+    db.execute(later, [one.as_str()]).unwrap();
+    let said = s.pause_answers("tg:1").unwrap().into_iter();
+    let said: Vec<_> = said.map(|a| a.said.map(|(s, _)| s)).collect();
+    assert_eq!(said, [None, Some(PauseState::Stopped)]);
+}
+
 /// Other processes of the host take and let go locks meanwhile.
 #[test]
 fn an_entry_that_serves_is_seen_while_other_locks_come_and_go() {
