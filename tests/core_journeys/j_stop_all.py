@@ -34,7 +34,7 @@ import j_rewrite_entry as rw
 from j_reverse_door import alpha_entry, down
 from j_rewrite_entry import cli, report, wait
 
-WINDOW = 100  # seconds left of the fifteen minutes; the entries bound what they write in a chat in a minute
+WINDOW = 140  # seconds left of the fifteen minutes; the entries bound what they write in a chat in a minute
 HOST = pathlib.Path('/proc/sys/kernel/hostname').read_text().strip()
 ACCEPTED = ("import json, sys; p = json.load(sys.stdin); print(json.dumps({'schema': 'daimon-alerts/v1', 'accepted_at': 1, 'idempotent': False,"
             " **{k: p[k] for k in ('producer_id', 'incident_id', 'revision')}}))")
@@ -128,17 +128,20 @@ def refused(x):
 
 
 def paused(x, nine, ten, eleven):
+    x.say('Ask [fixture:consult=Nine,consulted_slow=12000]')
+    eleven.say('Build it [fixture:slow=12000,reply=it is built]')
+    wait('both work', lambda: nine.runs() and eleven.runs())
+    # Last: each step writes, and the entries of a bot share 40 writes a minute.
     ten.say('Go [fixture:goal=Keep going,tool_steps,hook_delay=5000]')
     wait('the goal goes on', lambda: ten.steps() > 0)
-    x.say('Ask [fixture:consult=Nine,consulted_slow=6000]')
-    eleven.say('Build it [fixture:slow=6000,reply=it is built]')
-    wait('both work', lambda: nine.runs() and eleven.runs())
     order(x)
     [first] = wait('the person is answered', lambda: said(x, 'I am stopping'))
     assert f'the 4 Topics that run on {HOST}' in first and 'Nothing is stopped on other hosts' in first, first
     [summary] = wait('and told what stopped', lambda: said(x, f'stopped on {HOST}'), 30)
     assert summary.startswith(f'4 stopped on {HOST}.') and 'not known: #Eleven.' in summary, summary
     assert f'#{x.chat}:12' in summary.splitlines()[-1] and 'no process' in summary, summary
+    for topic in (nine, eleven):  # by its own entry, within that limit: not in order with the summary
+        wait('each one cut says so', lambda topic=topic: topic.posts('Paused with the rest'), 75)
     counts = {'cut_and_told': [len(t.posts('Paused with the rest')) for t in (nine, eleven)],
               'at_rest_not_told': len(x.posts('Paused with the rest')), 'person': pauses(x)[0][1],
               'states': [state(x)[t.key] for t in (nine, ten, eleven)]}
