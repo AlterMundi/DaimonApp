@@ -309,12 +309,20 @@ def gone(route):
         assert now['session'] != before['session'] and now['sessions'] == 2, now
         r = of(judge, 'alpha-net')
         seen = '\n'.join([r.get('seed') or '', *texts(r)])
-        assert 'The history of this conversation before now is gone' in seen and CRITERION in seen, seen
+        assert 'The session of this conversation before now is gone' in seen and CRITERION in seen, seen
+        assert 'read with the `history` tool' in seen, seen
         [told] = [t for t in given(judge, 'notice') if 'The history of this conversation is gone' in t]
         assert 'alpha-net' in told, told
         # The next one is in the same.
         ask(alpha, 'Judge', 'alpha-net', 'reply=Fourth')
         back(alpha, 'Fourth')
+        # The core kept what the harness lost, and only this conversation's.
+        ask(alpha, 'Judge', 'alpha-net', 'reply=One+history=Second')
+        read = back(alpha, 'One')
+        assert f"session {before['session']}, turn " in read and '\n    Second' in read, read
+        ask(alpha, 'Judge', 'alpha-net', 'reply=Two+history=I am here')
+        read = back(alpha, 'Two')
+        assert 'history said' in read and main(judge)['session'] not in read and 'Hello' not in read, read
         assert views(judge)['alpha-net']['session'] == now['session']
 
 
