@@ -66,8 +66,9 @@ const PROJECT_SETTINGS: [&str; 4] = [
 /// blocker in [`check`] counts for the ones below that number:
 /// 1. every blocker of [`check`] that names no number;
 /// 2. the conversations kept for projects (#1784), whose open work it does not
-///    see.
-const STATE: u32 = 2;
+///    see;
+/// 3. the pause of everything, which it does not know: it would go on.
+const STATE: u32 = 3;
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let (path, reads) = match args {
@@ -233,11 +234,24 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
 /// What keeps an earlier entry, of a release that says `reads` of itself,
 /// from taking over now.
 pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
-    let mut blockers = projects(path)?;
+    let mut blockers = paused(path)?;
+    if reads < 2 {
+        blockers.extend(projects(path)?);
+    }
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
     Ok(blockers)
+}
+
+/// The person's pause of everything: it would not hold there.
+fn paused(path: &Path) -> Result<Vec<String>, String> {
+    let (_, config) = configuration(path)?;
+    let until = core_view(&config, &[])?.paused_until;
+    let until = until.map(daimon_core::engine::people_time);
+    Ok(Vec::from_iter(until.map(|until| {
+        format!("everything is paused until {until}: wait for it, or the person sends /resume all")
+    })))
 }
 
 /// What is open in the conversations kept for projects (#1784): it would
@@ -556,6 +570,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// Until when the person paused everything.
+    paused_until: Option<Timestamp>,
     /// What is open in the conversations kept for projects.
     projects: Vec<(String, Vec<String>)>,
 }
@@ -634,6 +650,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            paused_until: (core.pause_of(&home).filter(|p| !p.lifted)).map(|p| p.until),
             projects: (core.project_work(&home).into_iter())
                 .map(|(id, open)| (id.0, open))
                 .collect(),

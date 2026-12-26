@@ -413,6 +413,14 @@ pub(crate) fn failing(
     out
 }
 
+/// The person paused everything for this long: the goal had no step to end its
+/// chain with, so that time does not count towards its alert.
+pub(crate) fn stands(state: &mut State, for_ms: u64) {
+    if let Some(chain) = &mut state.goal {
+        chain.since_ms += for_ms;
+    }
+}
+
 /// Failed turns: an episode in progress lasts until a turn completes after
 /// its newest failure; a new one opens on [`FAILURE_STREAK`] failures of the
 /// current session within [`STREAK_WINDOW_MS`] of the newest, itself no
@@ -1065,6 +1073,7 @@ pub(crate) fn run(
         );
     }
     let mut relay = Relay::of(config);
+    let mut looked = None;
     let mut dirty = alert_store::misplaced(config).is_ok_and(|kinds| !kinds.is_empty());
     loop {
         let invalid = identity.and_then(|i| i.invalid());
@@ -1073,6 +1082,9 @@ pub(crate) fn run(
         let Some(observed) = call(handle, move |core, _| {
             let now = now();
             let obs = core.observe();
+            if core.paused(&daimon_core::ids::ConversationId::new(&conv)) {
+                stands(&mut next, now.saturating_sub(looked.unwrap_or(now)));
+            }
             let found = failing(
                 &obs,
                 &conv,
@@ -1088,6 +1100,7 @@ pub(crate) fn run(
             return;
         };
         let (mut found, newest, mut next, at, on) = observed;
+        looked = Some(at);
         let harness = reports.latest("harness.json");
         if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
             found.insert(Kind::HarnessVersion, why);

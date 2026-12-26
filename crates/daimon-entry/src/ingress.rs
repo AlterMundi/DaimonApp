@@ -30,7 +30,7 @@ use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
 use crate::pending::Ask;
 use crate::settings::Settings;
-use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pending, status};
+use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pause, pending, status};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +156,10 @@ pub(crate) fn run(
     let mut media = Media::new(handle, config);
     let mut checks = commands::Checks::default();
     let mut read = None;
+    let mut paused = pause::Seen::default();
     loop {
+        // Before any item: none begins work the person paused.
+        pause::pass(handle, config, flag, &mut paused);
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);
@@ -1370,6 +1373,7 @@ pub(crate) fn resume_and_tell_goal(
         .goal(conv)
         .is_some_and(|g| g.status == GoalStatus::Paused);
     let was_stopped = core.stopped(conv);
+    let was_paused = core.paused(conv);
     let asked_before = core.resume_kept(conv);
     match core.resume_or_tell(now, conv, author.clone()) {
         // Without a home the core could not tell it: told below.
@@ -1395,6 +1399,10 @@ pub(crate) fn resume_and_tell_goal(
     }
     let goal = core.goal(conv).map(|g| (g.status, g.revision));
     let text = match goal {
+        _ if was_paused && !was_stopped => {
+            "Resumed: this conversation goes on. The others stay paused until the time that was set, or /resume all."
+                .to_string()
+        }
         Some((GoalStatus::Paused, _)) if !was_stopped => {
             "Nothing to resume: this conversation is not stopped. Its goal is paused: /goal resume continues it."
                 .to_string()

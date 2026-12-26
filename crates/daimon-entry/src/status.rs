@@ -110,6 +110,12 @@ pub(crate) fn text(
         _ => "at rest".to_string(),
     };
     lines.push(format!("State: {state}"));
+    if let Some(p) = core.pause_of(&id).filter(|p| !p.lifted) {
+        let until = people_time(p.until);
+        lines.push(format!(
+            "Everything on this host is paused until {until}: what you write here is answered, and the rest goes on by itself then. /resume goes on here now."
+        ));
+    }
     let waiting = seen
         .originals
         .iter()

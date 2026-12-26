@@ -1148,3 +1148,23 @@ fn a_long_reason_still_gives_an_alert_that_the_contract_takes() {
             .is_some_and(|s| s.ends_with("others: why."))
     );
 }
+
+/// While the person has everything paused no step can end the goal's chain:
+/// that time is not held against it.
+#[test]
+fn a_pause_of_everything_does_not_count_towards_the_alert_of_a_goal() {
+    let mut state = State {
+        goal: Some(GoalChain {
+            revision: 1,
+            session: S1.into(),
+            first_failure: 900,
+            since_ms: 1_000,
+        }),
+        ..State::default()
+    };
+    stands(&mut state, 15 * MIN);
+    assert_eq!(state.goal.unwrap().since_ms, 1_000 + 15 * MIN);
+    let mut none = State::default();
+    stands(&mut none, MIN);
+    assert!(none.goal.is_none());
+}
