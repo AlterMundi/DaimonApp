@@ -3530,3 +3530,68 @@ async fn a_consultation_to_a_claude_topic_is_refused_and_closed_never_routed() {
     );
     assert_eq!(flag_return_phase(&fixture), "routed");
 }
+
+// --- A topic made with its first message, on a host whose new topics run on Claude ---
+
+/// `rotated`: the account of the resident worker is another one by then.
+async fn first_message_of_a_new_topic(rotated: bool) {
+    let mut fixture = Fixture::new(false, false).with_creation_harnesses();
+    let worker = fixture.state.parent().unwrap().join("worker.py");
+    let code = std::fs::read_to_string(&worker).unwrap();
+    let scope = r#"sessionScope="a"*64"#;
+    assert!(code.contains(scope));
+    let code = code.replace(
+        scope,
+        r#"sessionScope=("b" if os.path.exists(os.path.join(state, "rotated")) else "a")*64"#,
+    );
+    std::fs::write(&worker, code).unwrap();
+    let cfg = fixture.config.interaction.as_mut().unwrap();
+    cfg.new_topic_harness = Some(crate::execution::Harness::Claude);
+    cfg.validate().unwrap();
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    if rotated {
+        flag(&fixture.path("rotated"), true);
+    }
+    // With no `empty_profile`, the topic is made with the message itself.
+    fixture.script(json!([
+        ["inputs", {}],
+        ["create", {"input_ref":"$INPUT","name":"Side",
+            "reason":"The paired human asked for a topic of its own.",
+            "context_selectors":[]}]
+    ]));
+    let id = human_original(&app, fixture.entry, "Go on with this in Side").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    let made = body(reply_named(&replies, "create")[0]);
+    assert_eq!(made["kind"], "created_destination", "{replies:#?}");
+    let instruction = made["instruction"].as_str().unwrap();
+    let read = || {
+        let store = &app.shared.store;
+        store.interaction_instruction(instruction, HUMAN)
+    };
+    for _ in 0..100 {
+        if read().unwrap().unwrap().phase == crate::interaction::TransportPhase::Accepted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let first = read().unwrap().unwrap();
+    assert_eq!(first.phase, crate::interaction::TransportPhase::Accepted);
+    assert_eq!(
+        first.target_execution.map(|e| e.harness),
+        Some(crate::execution::Harness::Claude)
+    );
+    assert_eq!(fixture.starts().len(), 2, "one turn there, once");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_topic_made_on_claude_gets_the_message_it_was_made_with() {
+    Box::pin(first_message_of_a_new_topic(false)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_topic_made_on_claude_gets_its_first_message_after_a_rotation() {
+    Box::pin(first_message_of_a_new_topic(true)).await;
+}
