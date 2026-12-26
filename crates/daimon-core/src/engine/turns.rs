@@ -19,8 +19,8 @@ use crate::ids::{
 use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
-    ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart, ReturnAddress,
-    SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    ObligationState, Original, PauseCut, Phase, RefusalReason, RestoreCause, ResultPart,
+    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 use crate::provenance::{Born, Provenance, Statement};
 
@@ -495,7 +495,7 @@ impl Core {
         // A stop, a hold or an interrupt requested before the adapter
         // prepared: nothing is committed. The turn is withdrawn (its originals
         // are proven unsent and wait) and the adapter drops what it prepared.
-        let stopped = self.stopped(&t.conversation);
+        let stopped = self.must_rest(&t.conversation);
         // A continuation is exposed only for the goal as it is now: active,
         // not waiting, at the revision it was checked against (a pause, a new
         // goal or a wait between Prepare and Prepared withdraws it).
@@ -648,6 +648,9 @@ impl Core {
             match result {
                 TurnResult::Completed { parts, files } => {
                     self.answer_late(&turn.id, &oid, parts, files);
+                }
+                TurnResult::Interrupted { .. } if turn.for_pause.is_some() => {
+                    self.force_phase(&oid, Phase::Queued);
                 }
                 TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
                     self.force_phase(&oid, Phase::Interrupted);
@@ -886,6 +889,14 @@ impl Core {
                     self.tell_deadline(&turn, &exposed, parts, stopped);
                 }
                 for oid in &exposed {
+                    // Given again once the pause is over; nobody is told that
+                    // it ended, for it did not.
+                    if turn.for_pause.is_some()
+                        && !matches!(cause, InterruptCause::QuotaAfterWork { .. })
+                    {
+                        self.force_phase(oid, Phase::Queued);
+                        continue;
+                    }
                     let phase = match cause {
                         InterruptCause::QuotaAfterWork { .. } => Phase::Reconciliation {
                             cause: cause.clone(),
@@ -1856,6 +1867,7 @@ impl Core {
 
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
+        self.pauses_due();
         self.wait_tick();
         let (now, listened) = (self.now, self.listened);
         let grace = self.config.interrupt_grace_ms;
@@ -2015,6 +2027,8 @@ impl Core {
 /// The result of a turn whose worker is gone, where nothing says it.
 fn cut(turn: &Turn) -> TurnResult {
     match turn.interrupt_requested {
+        // It was gone before it was asked: how it ended is not known.
+        _ if turn.for_pause == Some(PauseCut::Lost) => TurnResult::Uncertain,
         Some((_, InterruptReason::Human)) => TurnResult::interrupted(InterruptCause::WorkerEnded),
         Some((_, InterruptReason::Hold)) => TurnResult::interrupted(InterruptCause::Hold),
         _ => TurnResult::Uncertain,

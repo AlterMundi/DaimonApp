@@ -764,7 +764,7 @@ impl Core {
                     .state
                     .conversations
                     .get(&f.conversation)
-                    .is_none_or(|c| c.stop.is_some());
+                    .is_none_or(|c| c.stop.is_some() || self.paused(&c.id));
                 stopped || self.wait_of(&f.waiter).is_none_or(|w| w.since != f.since)
             })
             .map(|f| f.waiter.clone())
@@ -801,7 +801,7 @@ impl Core {
             .state
             .goals
             .values()
-            .filter(|g| g.status == GoalStatus::Active)
+            .filter(|g| g.status == GoalStatus::Active && !self.paused(&g.conversation))
             .filter_map(|g| {
                 Some((
                     g.conversation.clone(),

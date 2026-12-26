@@ -113,6 +113,9 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
 /// What the model reads after a message of a person's that is given again.
 const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, call goal_resume now with `conversation` (goal_get is refused here, and not needed) and say what came of it. If it does not, resume nothing. Do nothing else of it again, with any tool.]";
 
+/// What the model reads after an input whose turn the pause of everything cut.
+const PAUSED_BEFORE: &str = "\n[core: you already had this, in a turn that was cut when the person paused everything for some minutes. The pause is over. Go on from where it was, and check before you repeat anything that has effects.]";
+
 /// What the model reads after a request whose turn was cut to set its project's
 /// conversation aside for an earlier release.
 const TAKEN_BACK: &str = "\n[core: you already had this request, in a turn that was cut for a change of release. Go on from where it was, and check before you repeat anything that has effects.]";
@@ -288,6 +291,7 @@ impl Core {
             self.take_back(&id);
             self.confirm_stop(&id);
             self.settle_cuts(&id);
+            self.free_for_person(&id);
             // A crossing gives nothing new, a new session included.
             if self.crosses(&id) {
                 continue;
@@ -442,6 +446,9 @@ impl Core {
             self.resume.remove(id);
             return;
         }
+        if self.must_rest(id) {
+            return; // The harness is let go first (`free_for_person`).
+        }
         if self.held(&conv.id, &sid) || self.restart_due(id, &sid) || self.changes(&conv) {
             return;
         }
@@ -565,12 +572,13 @@ impl Core {
     /// A return, or a request of another engine's conversation, kept in the
     /// queue by the loop brake (#1636, #1694).
     pub(crate) fn waits_for_input(&self, o: &Original) -> bool {
-        waits_on_brake(o)
-            && self
-                .state
-                .conversations
-                .get(&self.address_of(&o.conversation))
-                .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
+        self.waits_on_pause(o)
+            || waits_on_brake(o)
+                && self
+                    .state
+                    .conversations
+                    .get(&self.address_of(&o.conversation))
+                    .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
     /// The next turn's originals. `separate`: the adapter cannot mark parts
@@ -640,19 +648,8 @@ impl Core {
     /// earlier release), the corrections a return carries, and the decisions
     /// the record after a compaction keeps.
     pub(crate) fn human_authority(&self, o: &Original) -> bool {
-        let Author::Human { id } = &o.author else {
-            return false;
-        };
         // What they forward is somebody else's words.
-        if o.tribe_member() || o.forwarded().is_some() {
-            return false;
-        }
-        self.config
-            .adapter
-            .base_context
-            .as_ref()
-            .and_then(|b| b.human.as_ref())
-            .is_none_or(|h| h.resolve(o.surface.client(), id.as_str()).paired)
+        o.forwarded().is_none() && self.wrote_paired(o)
     }
 
     /// Who wrote a person's original, where the owner described the paired
@@ -789,6 +786,9 @@ impl Core {
             if self.taken_back(&o) {
                 input.text.push_str(TAKEN_BACK);
             }
+            if self.paused_before(&o) {
+                input.text.push_str(PAUSED_BEFORE);
+            }
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
             }
@@ -846,6 +846,7 @@ impl Core {
             trial,
             for_another: false,
             replaced_goal: None,
+            for_pause: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

@@ -635,6 +635,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             session: Some(current.clone()),
             revision: 1,
             stop: None,
+            pause: None,
             reachable: Vec::new(),
             automatic: daimon_core::model::Automatic::default(),
             untold_pause: None,

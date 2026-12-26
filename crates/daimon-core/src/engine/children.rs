@@ -212,6 +212,7 @@ impl Core {
                 told_closed: false,
                 // The parent's are its own.
                 stop: None,
+                pause: None,
                 workspace: String::new(),
                 arbiter: false,
                 ..parent

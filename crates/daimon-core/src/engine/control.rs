@@ -141,6 +141,7 @@ impl Core {
                 session: None,
                 revision: 0,
                 stop: None,
+                pause: None,
                 reachable: Vec::new(),
                 arbiter: new.arbiter,
                 automatic: crate::model::Automatic::default(),
@@ -797,6 +798,8 @@ impl Core {
             for id in &family {
                 core.stop_work(id);
             }
+            // It waits for its Resume now, not for the end of the pause.
+            core.lift_pause(conversation);
             // "Stopped" is said only once the stop is confirmed (pump).
             if core.family_runs(conversation) {
                 core.say_stopped_again(conversation);
@@ -883,17 +886,11 @@ impl Core {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
+            core.lift_pause(conversation);
             if let Some(stop) = conv.stop.take() {
+                conv.pause = core.conversation(conversation)?.pause;
                 core.found.remove(conversation);
-                // A project's worker begins once it has work.
-                for child in core.children_of(conversation) {
-                    let session = core.conversation(&child)?.session;
-                    session.map(|sid| core.ended_by_stop.remove(&sid));
-                }
-                let ended = conv.session.as_ref();
-                if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
-                    core.restart_worker(conversation);
-                }
+                core.workers_again(conversation);
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {
@@ -1404,6 +1401,7 @@ impl Core {
             .get(&session.conversation)
             .ok_or(ContinuationRefusal::Held)?;
         if self.stopped(&conv.id)
+            || self.paused(&conv.id)
             || self.ingress_owed.contains(&conv.id)
             || session.state != SessionState::Open
             || self.link(sid).leaving().is_some()
@@ -1522,6 +1520,7 @@ impl Core {
                     trial,
                     for_another: false,
                     replaced_goal: None,
+                    for_pause: None,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1588,6 +1587,10 @@ impl Core {
         let cut = |t: &Turn| match &t.state {
             TurnState::Finished { result, .. } => match result {
                 TurnResult::Uncertain => Some(true),
+                // A step of the goal: a message is given again, and says it.
+                TurnResult::Interrupted { .. } if t.for_pause.is_some() => {
+                    Some(t.originals.is_empty())
+                }
                 TurnResult::RefusedBeforeWork { .. } => None,
                 _ if self.routine_only(t) => None,
                 _ => Some(false),
@@ -1609,7 +1612,9 @@ impl Core {
         goal.is_some_and(|g| {
             g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
         }) && conv.is_some_and(|c| {
-            !self.stopped(&c.id) && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
+            !self.stopped(&c.id)
+                && !self.paused(&c.id)
+                && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
         }) && !self.brake_holds(conversation)
             && !self.cuts_stop(conversation)
     }
@@ -1973,6 +1978,7 @@ impl Core {
             trial,
             for_another: false,
             replaced_goal: None,
+            for_pause: None,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);
@@ -2124,7 +2130,7 @@ impl Core {
                 return refused(ControllerRefusal::OutOfScope);
             }
             // Stopped, or stopping: only the human's controls act.
-            if self.stopped(&conv.id) {
+            if self.must_rest(&conv.id) {
                 return refused(ControllerRefusal::Paused);
             }
             // A message given again is for a paused goal alone: what else it

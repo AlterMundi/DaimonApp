@@ -26,6 +26,7 @@ mod hand_over;
 mod handover;
 mod held;
 mod module;
+mod pause;
 pub mod progress;
 mod project;
 mod queue;
@@ -78,6 +79,7 @@ pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,
 };
+pub use pause::Paused;
 pub use project::LOOK_MAX_MS;
 pub use queue::{Incoming, Received};
 pub use turns::people_time;

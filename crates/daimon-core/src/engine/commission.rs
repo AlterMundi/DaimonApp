@@ -146,6 +146,7 @@ impl Core {
     pub(crate) fn commission_runs(&self, conversation: &ConversationId) -> bool {
         self.state.conversations.contains_key(conversation)
             && !self.stopped(conversation)
+            && !self.paused(conversation)
             && !self.is_aside(conversation)
             && self.handover_holds(conversation).is_empty()
     }
@@ -167,7 +168,7 @@ impl Core {
             .asked
             .iter()
             .filter_map(|cid| self.state.consultations.get(cid))
-            .filter(|c| c.deadline <= now)
+            .filter(|c| c.deadline <= now && !self.clocks_stand(&c.from))
             .cloned()
             .collect();
         for c in asked {
@@ -182,6 +183,7 @@ impl Core {
                 self.state
                     .originals
                     .get(oid)
+                    .filter(|o| !self.clocks_stand(&o.conversation))
                     .and_then(|o| o.commission.as_ref()?.check_at)
                     .is_some_and(|at| at <= now)
             })

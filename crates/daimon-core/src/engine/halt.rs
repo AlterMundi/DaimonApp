@@ -37,7 +37,7 @@ impl Core {
         let Some(conv) = self.state.conversations.get(id) else {
             return;
         };
-        let (stopped, now) = (self.stopped(id), self.listened);
+        let (stopped, now) = (self.must_rest(id), self.listened);
         let Some(sid) = conv.session.clone() else {
             return;
         };
@@ -69,7 +69,7 @@ impl Core {
     /// no turn runs: something may run.
     pub(crate) fn halting(&self, id: &ConversationId) -> Option<(&SessionId, &Halt)> {
         let conv = self.state.conversations.get(id)?;
-        let sid = conv.session.as_ref().filter(|_| self.stopped(id))?;
+        let sid = conv.session.as_ref().filter(|_| self.must_rest(id))?;
         let halt = self.links.get(sid)?.halt.as_ref()?;
         (!halt.over).then_some((sid, halt))
     }
@@ -121,7 +121,7 @@ impl Core {
             let what = self.of_project(&id, what);
             let found = self.found.entry(self.address_of(&id)).or_default();
             found.what.get_or_insert(what);
-        } else if first {
+        } else if first && self.stopped(&id) {
             let text = format!("Stopping: {what}. It has been asked to stop.");
             self.notice_home(&id, Vec::new(), text);
         }
@@ -216,7 +216,7 @@ impl Core {
     /// The same for a turn that was given and goes on past the grace of a Stop.
     pub(crate) fn tell_given_ends(&mut self, t: &Turn) {
         let link = self.link(&t.session);
-        if link.ending.is_none() && self.stopped(&t.conversation) {
+        if link.ending.is_none() && self.must_rest(&t.conversation) {
             let why = "The current turn goes on though it was asked to stop";
             let held = link.background.unwrap_or_default();
             self.tell_worker_ends(&t.conversation, why, &held);
@@ -239,7 +239,8 @@ impl Core {
     /// worker runs nothing.
     pub(crate) fn stays_ended(&mut self, sid: &SessionId, link: &Link) -> bool {
         let id = self.state.sessions.get(sid).map(|s| &s.conversation);
-        let stays = link.stays_ended && id.is_some_and(|id| self.stopped(id) && !self.may_run(id));
+        let stays =
+            link.stays_ended && id.is_some_and(|id| self.must_rest(id) && !self.may_run(id));
         if stays {
             self.ended_by_stop.insert(sid.clone());
         }
@@ -270,10 +271,9 @@ impl Core {
         self.stopped_words(id)
     }
 
-    /// What is known of a conversation that stopped, in words for a person.
-    #[must_use]
-    pub fn stopped_words(&self, id: &ConversationId) -> String {
-        let conv = self.state.conversations.get(id);
+    /// What goes on in the background of a conversation whose turns ended, by
+    /// name, and whether its harness cannot say what it runs by itself.
+    pub(crate) fn goes_on_after(&self, id: &ConversationId) -> (Vec<String>, bool) {
         let mut left = Vec::new();
         let mut mute = false;
         for of in self.family(id) {
@@ -288,6 +288,14 @@ impl Core {
                 left.push(self.of_project(&of, what.clone()));
             }
         }
+        (left, mute)
+    }
+
+    /// What is known of a conversation that stopped, in words for a person.
+    #[must_use]
+    pub fn stopped_words(&self, id: &ConversationId) -> String {
+        let conv = self.state.conversations.get(id);
+        let (left, mute) = self.goes_on_after(id);
         if mute {
             let harness = conv.and_then(|c| c.harness.as_ref());
             let harness = harness.map_or("harness", |h| h.as_str());

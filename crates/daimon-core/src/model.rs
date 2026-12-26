@@ -950,6 +950,19 @@ pub struct Turn {
     /// place while nobody knew how the step ended: a notice names this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_goal: Option<String>,
+    /// The pause of everything cut it: what it carried is given again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_pause: Option<PauseCut>,
+}
+
+/// How the pause of everything (`crate::engine::pause`) found a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCut {
+    /// At work: it ends because it was asked to.
+    Running,
+    /// Its worker was already gone: only its harness can say how it ended.
+    Lost,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).
@@ -2440,6 +2453,27 @@ pub struct StopRecord {
     pub paused_goal: Option<u64>,
 }
 
+/// The pause of everything (`crate::engine::pause`), as one conversation has
+/// it. It ends by its date, whoever is there to see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PauseRecord {
+    /// The order: its key at the door.
+    pub order: String,
+    /// When the door took it: what the person wrote later is answered.
+    pub at: Timestamp,
+    /// Its end.
+    pub until: Timestamp,
+    /// Since when the clocks of this conversation stand still.
+    pub since: Timestamp,
+    /// The conversations whose harness was let go, to answer the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub freed: Vec<ConversationId>,
+    /// The person took this conversation out of it, by a Resume or a Stop
+    /// here. The others are still paused, and no check is counted on them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lifted: bool,
+}
+
 /// The identity the conversation is served as (a being in one embodiment).
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -2521,6 +2555,10 @@ pub struct Conversation {
     /// none of its own, nor a `workspace`, nor is it an `arbiter`: its
     /// parent's are its own ([`crate::engine::Core::stopped`]).
     pub stop: Option<StopRecord>,
+    /// The person paused everything for a time: this conversation's part of
+    /// it, and that of those it keeps for projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<PauseRecord>,
     /// Conversations it may consult (from signed membership, never a static
     /// list; F7). Updated by the membership module.
     pub reachable: Vec<ConversationId>,
