@@ -431,7 +431,7 @@ class Companion(unittest.TestCase):
             self.assertFalse(self.client.get('/api/interaction',headers=limited).json()['can_decide_requests'])
             for path in ('/api/interaction/requests/'+ident,'/api/interaction/internal/requests/'+ident):
                 self.assertEqual(self.client.post(path,json=body,headers=limited).status_code,403)
-            for path in ("/api/resume",):
+            for path in ('/api/resume',):
                 self.assertEqual(self.client.post(path,json={},headers=headers).status_code,403)
             self.assertEqual(self.client.get('/api/state',headers=headers).status_code,403)
             self.assertEqual(len(calls),count)
@@ -601,7 +601,7 @@ class Companion(unittest.TestCase):
         full=login.json()['session_token']
         headers={**self.headers,'cookie':'telecodex_dashboard='+full}
         for path in ('/api/state','/api/traffic','/api/alerts','/api/resume','/api/interaction/requests/'+'b'*32):
-            method='post' if path.endswith('/stop') or '/requests/' in path else 'get'
+            method='post' if path.endswith('/resume') or '/requests/' in path else 'get'
             response=getattr(self.client,method)(path,headers=headers)
             self.assertEqual(response.status_code,403,(path,response.text))
         self.assertEqual(self.client.post('/api/session',json={'init_data':'100'},headers=headers).status_code,403)
