@@ -153,7 +153,9 @@ def says_nothing(route):
 def ends_with_its_worker(route, mute, how, told):
     with Topic(route) as x:
         if mute:
-            (x.root / 'entry' / 'adapter' / 'mute').touch()
+            state = x.root / 'entry' / 'adapter'
+            wait('the adapter makes its directory', state.is_dir)
+            (state / 'mute').touch()
         x.say(f'Go [fixture:background=60000,{how},wake_text={REPORT}]')
         wait('the answer', lambda: x.texts('Go'))
         said = x.stopped(30)
