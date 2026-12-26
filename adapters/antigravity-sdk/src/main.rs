@@ -34,7 +34,9 @@ mod ua;
 use std::sync::Arc;
 
 use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture, Runs};
-use daimon_core::contract::{Capabilities, CompactionSupport, InterruptSupport, NativeGoal};
+use daimon_core::contract::{
+    BackgroundSupport, Capabilities, CompactionSupport, InterruptSupport, NativeGoal,
+};
 use daimon_core::ids::AttemptId;
 use daimon_core::model::RefusalReason;
 use serde_json::{Value, json};
@@ -54,6 +56,8 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         work_receipt: true,
         controller_tools: true,
         attachments: vec!["image/png".into(), "image/jpeg".into(), "image/webp".into()],
+        halt: true,
+        background: Some(BackgroundSupport { wakes: true }),
         compaction: Some(CompactionSupport { at_once: false }),
         ..Capabilities::default()
     })
@@ -117,6 +121,14 @@ impl Backend for AgySdk {
     }
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native> {
         self.0.translate(kit, generation, &value)
+    }
+    /// What ended with a process that the adapter replaced, and what the
+    /// model cancelled where localharness never says that it is idle.
+    fn tick(&mut self, kit: &mut Kit) -> Vec<Native> {
+        self.0.tell_work(kit);
+        let mut out = self.0.lost();
+        out.extend(self.0.cancelled(kit));
+        out
     }
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<Native> {
         self.0.exited(generation)

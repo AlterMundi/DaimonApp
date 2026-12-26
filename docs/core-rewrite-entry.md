@@ -1502,7 +1502,7 @@ Journeys `tests/core_journeys/j_one_update.py` and `tests/core_routes/one_update
 |---|---|
 | Claude | A job left by a foreground shell (`nohup`, `setsid`): it is seen as a process, by its program's name only. A timer holds no crossing: those of `CronCreate` come back with the session, by Claude itself; a wake-up (`ScheduleWakeup`) ends with the process, as at any restart, and the next prompt says which (`session_crons` of its Stop hook, seen in 2.1.354). Nothing wakes the Topic for that |
 | Codex | A process that left its tree (`setsid`): not seen; it outlives the crossing |
-| Antigravity (SDK) | Commands left behind: seen as processes. Tasks and subagents are told by the state of each trajectory |
+| Antigravity (SDK) | A daemon that it left: seen as a process. The commands, tasks and subagents that it waits for are told |
 | Muse | What it runs is told by its session (`quiescent`), not which work it is |
 | Goose, Antigravity (ACP) | Only the prompt and the tools of a turn; the rest is seen as processes |
 

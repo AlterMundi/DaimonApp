@@ -131,7 +131,10 @@ impl Kit {
     /// The processes that end with this worker and are neither the harness,
     /// a program it runs for itself (`own`), a helper of this adapter nor an MCP
     /// server.
-    fn left_running(
+    ///
+    /// # Errors
+    /// The processes cannot be seen.
+    pub fn left_running(
         &self,
         bridged: bool,
         own: impl Fn(&Path) -> bool,

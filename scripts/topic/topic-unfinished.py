@@ -5,8 +5,9 @@ A turn the harness opens by itself (a background result) is not a core turn, so 
 claude: claude-unfinished.py (finished = the last message is a final end_turn, unchanged for 120 s; 6 h bound).
 codex:  the same rule on the session's rollout and on every rollout its app-server holds open (its subagents):
         finished = the last turn event is task_complete or turn_aborted, unchanged for 120 s; 6 h bound.
-antigravity: the session's adapter (over the SDK runtime) has no turn at work, and no trajectory in its store, the
-        session's or a subagent's, was written for 120 s. A command of either is a process, seen by deploy-topic.sh.
+antigravity: the session's adapter (over the SDK runtime) has no turn at work, says that nothing goes on after one (a
+        subagent, a task: `works` of its health file, null at rest), and no trajectory in its store, the session's or
+        a subagent's, was written for 120 s. A command of either is a process, seen by deploy-topic.sh.
 reference: it answers inside its core turn and starts nothing by itself: 0.
 A session whose core never ran a turn has no transcript yet, and nothing to finish: 0, told by the core's own store.
 Missing evidence (no session, no transcript, no app-server, an unreadable file, another harness) prints 99: busy.
@@ -111,6 +112,10 @@ def antigravity(session, main):
     root = ([v[12:] for a, v in given if a == '--option' and v.startswith('storage-dir=')] or [''])[-1] or f'{state}/agy-sdk'
     count = json.load(open(f'{state}/adapter-{session}.json')).get('busy') is not None
     say('BUSY' if count else 'done', 'the turn of the adapter')
+    # A subagent that thinks writes nothing for minutes. An adapter of before has no `works`: its turn stays open instead.
+    works = json.load(open(f'{state}/agy-sdk-health.json')).get('works')
+    say('BUSY' if works else 'done', 'after a turn:', works)
+    count += works is not None
     if not os.path.exists(f'{root}/store/{session}.db'):
         if never_ran(main):
             say('no turn yet')
