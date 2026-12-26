@@ -55,3 +55,26 @@ fn what_a_release_lacks_is_named() {
     let text = r#"{"program": "{release}/bin/a", "args": ["--x={release}/bin/b", "P={release}/bin/a:{release}/c d"], "dir": "{release}"}"#;
     assert_eq!(missing(text, dir.path()), ["bin/b", "c"]);
 }
+
+/// An earlier release reads only v3's binding: with v4's its sessions would
+/// have no memory, and nothing would say so.
+#[test]
+fn a_binding_of_dmk_v4_is_found_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, value: Value| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    };
+    let old = ["h", "mk.deep-recall.binding/v1"].concat();
+    let v3 = file("v3", json!({ "schema": old }));
+    let v4 = file("v4", json!({ "schema": "dmk.deep-recall.binding/v1" }));
+    let gone = dir.path().join("gone");
+    let server = |binding: &PathBuf, kind| json!({ "name": "m", "custody": { "kind": kind, "binding": binding } });
+    let list = file(
+        "list",
+        json!({ "servers": [server(&v3, "dmk_recall"), server(&v4, "dmk_recall"), server(&v4, "other"), server(&gone, "dmk_recall"), { "name": "plain" }] }),
+    );
+    assert_eq!(only_v4(&list), Ok(vec![v4]));
+    assert!(only_v4(&gone).is_err());
+}

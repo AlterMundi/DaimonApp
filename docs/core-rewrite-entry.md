@@ -1615,7 +1615,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   (`systemd-run --user`, `tmux`): `KillMode=process` leaves it. A job that a command only put in
   the background is below the harness: it holds the crossing until it ends, and is named.
 - **A release changes what an earlier one would read wrong without an error**:
-  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the conversations kept for projects.
+  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the conversations kept for projects. 3: a memory binding that DMK v4 converted; before `use` of a release that says 2, DMK goes back to v3.
 - **The first crossing** of a Topic whose files name a release:
   `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
   runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs.

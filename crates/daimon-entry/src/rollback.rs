@@ -66,8 +66,10 @@ const PROJECT_SETTINGS: [&str; 4] = [
 /// blocker in [`check`] counts for the ones below that number:
 /// 1. every blocker of [`check`] that names no number;
 /// 2. the conversations kept for projects (#1784), whose open work it does not
-///    see.
-const STATE: u32 = 2;
+///    see;
+/// 3. a memory binding that DMK v4 converted: it refuses that schema, and its
+///    sessions would go on with no memory and no word of it.
+const STATE: u32 = 3;
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let (path, reads) = match args {
@@ -233,11 +235,48 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
 /// What keeps an earlier entry, of a release that says `reads` of itself,
 /// from taking over now.
 pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
-    let mut blockers = projects(path)?;
+    let mut blockers = converted_bindings(path)?;
+    if reads < 2 {
+        blockers.extend(projects(path)?);
+    }
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
     Ok(blockers)
+}
+
+/// The memory bindings of the harnesses' MCP lists that only DMK v4 has.
+fn converted_bindings(path: &Path) -> Result<Vec<String>, String> {
+    let (_, config) = configuration(path)?;
+    let adapters = config.harness_adapters()?;
+    let lists = adapters.values().filter_map(|a| a.mcp_servers.as_deref());
+    let mut found = Vec::new();
+    for list in lists {
+        for binding in only_v4(list)? {
+            let said = format!(
+                "a memory binding of DMK v4. Take DMK back to v3 first (`step3 --back` of the host script of the DMK change), then `daimon-release use` again: {}",
+                binding.display()
+            );
+            if !found.contains(&said) {
+                found.push(said);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The recall bindings that a list names and that have v4's schema. One that
+/// cannot be read serves no release, this one neither: it blocks nothing.
+fn only_v4(list: &Path) -> Result<Vec<PathBuf>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", list.display());
+    let text = std::fs::read(list).map_err(|e| failed(&e))?;
+    let value: Value = serde_json::from_slice(&text).map_err(|e| failed(&e))?;
+    let read = |file: &Path| serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok();
+    Ok((value["servers"].as_array().into_iter().flatten())
+        .filter(|s| s["custody"]["kind"] == "dmk_recall")
+        .filter_map(|s| s["custody"]["binding"].as_str().map(PathBuf::from))
+        .filter(|file| read(file).is_some_and(|b| b["schema"] == "dmk.deep-recall.binding/v1"))
+        .collect())
 }
 
 /// What is open in the conversations kept for projects (#1784): it would

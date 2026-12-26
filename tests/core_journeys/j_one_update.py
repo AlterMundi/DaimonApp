@@ -59,6 +59,9 @@ U22. as U20, with a release that takes long to be prepared: it is open once
     start never becomes an entry is noticed.
 U23. the count of the starts cannot be written, or its alert does not end: the
     Topic starts.
+U24. `use` of a release from before DMK v4, with a memory binding that v4
+    converted: the Topic goes on in the one that reads it, with one alert, and
+    crosses once DMK is back in v3.
 U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
@@ -740,7 +743,31 @@ def u19():
         report('U19 one that the first crossing leaves stopped is counted, and crosses when it can', {'why': told['t61']['why']})
 
 
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23}
+def u24():
+    with host() as (x, h):
+        topics(x, h, 61)
+        binding, path = h.home / 'dmk-binding.json', h.state / 'daimon-t61/mcp-servers.json'
+        binding.write_text(json.dumps({'schema': 'dmk.deep-recall.binding/v1', 'being_ref': 'b', 'body_ref': 'x', 'pools': [{'name': 'main'}]}))
+        value = json.loads(path.read_text())
+        value['servers'].append({'name': 'dmk', 'command': '/bin/true', 'custody': {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'b', 'body_ref': 'x'}})
+        path.write_text(json.dumps(value))
+        # What it says of itself is all that tells an earlier release here: it asks nobody about the binding.
+        h.instead('core-two', '[ "$1" = takes-over ] && { echo \'{"ok": true, "state": 2, "error": null}\'; exit 0; }')
+        h.used('core-two')
+        wait('it goes on in the one before', lambda: (h.health('t61') or {}).get('release', {}).get('did_not_open'), 60)
+        wait('one alert', lambda: alerts(h, 'did not open'), 30)
+        why = status(h)[0]['t61']['why']
+        assert h.release_of('t61') == ['core-one'] * 3 and 'a memory binding of DMK v4' in why and str(binding) in why, (h.release_of('t61'), why)
+        x.j.admit('And now [fixture:reply=still here]', topic=61)
+        wait('it answers', lambda: posts(x, 61, 'still here'), 30)
+        binding.write_text(binding.read_text().replace('dmk.deep', 'before.deep'))
+        time.sleep(1.1)  # `current` is set at another moment, in seconds
+        h.used('core-two')
+        wait('it crossed', lambda: crossed(h, 't61', 'core-two'), 60)
+        report('U24 a memory that the earlier release cannot read holds the way back until DMK is back', {'why': why})
+
+
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23, 'U24': u24}
 
 if __name__ == '__main__':
     run_cases(CASES, 4)
