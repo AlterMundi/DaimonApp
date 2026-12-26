@@ -13,14 +13,17 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestam
 use crate::model::{
     Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
     Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, Restoration,
-    RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnResult, TurnState,
+    RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnProject, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
 #[derive(Debug, Clone, Serialize)]
 pub struct Observation {
-    /// Conversations.
+    /// Conversations. Those a conversation keeps for its projects are in
+    /// `projects`: nobody addresses them.
     pub conversations: Vec<ConversationView>,
+    /// The conversations kept for projects, each where it stands (#1784).
+    pub projects: Vec<crate::engine::ProjectView>,
     /// Originals with their outcomes.
     pub originals: Vec<OriginalView>,
     /// Turns.
@@ -155,6 +158,8 @@ pub struct OriginalView {
     /// The person's message this one gives again, alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<OriginalId>,
+    /// The project it is about, where it names one (#1914).
+    pub project: Option<crate::model::ProjectMark>,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -352,6 +357,11 @@ pub struct TurnView {
     /// The core asked it to end at rest for a person's message that came
     /// meanwhile (emulated steer, contract 1.11).
     pub rest_requested: bool,
+    /// The project it was worked for, and how its guide stood (#1914).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<Box<TurnProject>>,
+    /// Where its result comes from, as whoever receives it is told.
+    pub provenance: crate::provenance::Provenance,
     /// When it started.
     pub started_at: Timestamp,
     /// When it finished, once it did.
@@ -671,6 +681,7 @@ impl Core {
         let conversations = s
             .conversations
             .values()
+            .filter(|c| !s.is_child(&c.id))
             .map(|c| {
                 let session = c.session.as_ref().and_then(|id| s.sessions.get(id));
                 ConversationView {
@@ -723,10 +734,7 @@ impl Core {
             .originals
             .values()
             .map(|o| {
-                let stopped = s
-                    .conversations
-                    .get(&o.conversation)
-                    .is_some_and(|c| c.stop.is_some());
+                let stopped = self.stopped(&o.conversation);
                 let outcome = if o.phase == Phase::Queued && stopped {
                     "held".to_string()
                 } else {
@@ -765,6 +773,7 @@ impl Core {
                     dedup: o.dedup.clone(),
                     commission: o.commission.clone(),
                     again: o.again.clone(),
+                    project: o.project.clone(),
                 }
             })
             .collect();
@@ -792,6 +801,8 @@ impl Core {
                 progress: t.progress.clone(),
                 stopped_early: t.stopped_early.clone(),
                 rest_requested: t.rest_requested.is_some(),
+                project: t.project.clone(),
+                provenance: crate::provenance::Provenance::of(crate::provenance::Born::Turn(t)),
                 started_at: t.started_at,
                 for_another: t.for_another,
                 finished_at: match &t.state {
@@ -806,6 +817,7 @@ impl Core {
             .collect();
         Observation {
             conversations,
+            projects: self.projects(),
             originals,
             turns,
             deliveries: s.deliveries.values().cloned().collect(),

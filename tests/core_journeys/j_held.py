@@ -169,7 +169,8 @@ def given_again():
             assert code == 1 and f'message {given} is given again' in said, said
             alpha.start()
         command(alpha, '/goal clear')
-        wait('it ended', lambda: all(t['result'] for t in alpha.observe()['turns'] if given in t['originals'])
+        # A turn cut before its harness had the message is withdrawn, with no result: another one gives it.
+        wait('it ended', lambda: all(t['result'] for t in alpha.observe()['turns'] if given in t['originals'] and t['state'] != 'withdrawn')
              and not any(o['outcome'] in ('queued', 'in_flight') for o in alpha.observe()['originals']), 60)
         alpha.entry.kill()
         alpha.entry.wait(10)

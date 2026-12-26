@@ -24,6 +24,7 @@ from directives import Native, aside, compose, controller, first_work, mark, par
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
 BACK_KEY, BACK_HASH = '/<session-flags>/config.toml:session_start:0:0', 'sha256:fixture-compacted'
+SUB_KEY, SUB_HASH = '/<session-flags>/config.toml:subagent_start:0:0', 'sha256:fixture-subagent'
 
 
 def merge(below, above):
@@ -66,7 +67,7 @@ class AppServer:
         self.cwd = os.getcwd()
         # One command hook before each tool, as `-c hooks.PreToolUse=...`
         # gives it: it runs only in a thread that trusts its hash.
-        self.hook = self.back_hook = None
+        self.hook = self.back_hook = self.sub_hook = None
         for a in argv:
             # A Codex without hooks: the state directory says so.
             if a.startswith('hooks.') and not (pathlib.Path(state) / 'no-hooks').exists():
@@ -75,7 +76,9 @@ class AppServer:
                     self.hook = command
                 elif a.startswith('hooks.SessionStart=[{matcher="compact",') and 'additionalContextLimit=0' in a:
                     self.back_hook = command
-        self.trusted = self.back_trusted = False
+                elif a.startswith('hooks.SubagentStart='):
+                    self.sub_hook = command
+        self.trusted = self.back_trusted = self.sub_trusted = False
         self.steps = 0
         self.left = []  # what turns left running: until when, whether a subagent, how
         self.own = None  # the turn that one of those opened: until when, itself, how
@@ -104,8 +107,8 @@ class AppServer:
     def ok(self, msg, result):
         self.emit({'id': msg['id'], 'result': result})
 
-    def fail(self, msg, message, info=None):
-        self.emit({'id': msg['id'], 'error': {'code': -32000, 'message': message,
+    def fail(self, msg, message, info=None, code=-32000):
+        self.emit({'id': msg['id'], 'error': {'code': code, 'message': message,
                                               **({'data': {'codexErrorInfo': info}} if info else {})}})
 
     def get(self, timeout):
@@ -162,7 +165,7 @@ class AppServer:
         # What the thread was configured with, for the checks.
         (self.state / 'codex-thread-params.json').write_text(json.dumps(
             {'sandbox': params.get('sandbox'), 'features': config.get('features'),
-             'memories': config.get('memories')}))
+             'memories': config.get('memories'), 'agents.max_depth': config.get('agents.max_depth')}))
         user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
         servers = merge(merge(user, project), config.get('mcp_servers') or {})
         if (config.get('features') or {}).get('plugins') is not False:
@@ -177,6 +180,7 @@ class AppServer:
         state = (params.get('config') or {}).get('hooks.state') or {}
         self.trusted = state.get(HOOK_KEY, {}).get('trusted_hash') == HOOK_HASH
         self.back_trusted = state.get(BACK_KEY, {}).get('trusted_hash') == BACK_HASH
+        self.sub_trusted = state.get(SUB_KEY, {}).get('trusted_hash') == SUB_HASH
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
         # Without one, the fixture's own configuration has no full access.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
@@ -223,7 +227,8 @@ class AppServer:
                 hooks = [{'key': key, 'eventName': event, 'command': command, 'source': 'sessionFlags',
                           'currentHash': digest, 'trustStatus': 'untrusted'} for key, event, command, digest in (
                               (HOOK_KEY, 'preToolUse', self.hook, HOOK_HASH),
-                              (BACK_KEY, 'sessionStart', self.back_hook, BACK_HASH)) if command]
+                              (BACK_KEY, 'sessionStart', self.back_hook, BACK_HASH),
+                              (SUB_KEY, 'subagentStart', self.sub_hook, SUB_HASH)) if command]
                 self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
             elif method == 'model/list':
                 self.ok(msg, {'data': [{'id': m, 'model': m, 'hidden': m == 'two'} for m in ('one', 'two')], 'nextCursor': None})
@@ -264,7 +269,7 @@ class AppServer:
                     continue
                 t = self.load(p['threadId'])
                 if not t:
-                    self.fail(msg, 'no rollout found for thread id')
+                    self.fail(msg, f"no rollout found for thread id {p['threadId']}", code=-32600)
                     continue
                 refused = self.configure(p)
                 if refused:
@@ -451,6 +456,13 @@ class AppServer:
             of_sub('turn/completed', {'turn': {'id': tid, 'status': 'completed', 'items': []}})
             activity('completed')
 
+        given = {}
+        if self.sub_hook and self.sub_trusted:
+            r = subprocess.run(['/bin/sh', '-c', self.sub_hook], capture_output=True, text=True, env={}, input=json.dumps({
+                'hook_event_name': 'SubagentStart', 'session_id': parent, 'turn_id': turn['id'], 'cwd': self.cwd,
+                'agent_id': sub, 'agent_type': 'default'}))
+            given = json.loads(r.stdout or '{}')
+        self.native.subagent(given)
         call('spawnAgent')
         activity('started')
         of_sub('thread/started', {'thread': {'id': sub}})

@@ -719,10 +719,14 @@ async fn execute_claimed(
             "operation":shared.store.interaction_creation(id,human)?,
             "selector":format!("t{topic}"),"binding":binding}));
     }
+    let profile = super::routing::profile(shared)?;
     let instruction = shared.store.interaction_creation_finish(
         id,
         human,
         &format!("telegram:{}", shared.bot_id),
+        profile
+            .portable_route(target)
+            .map(|(engine, route)| (engine.harness(), &route.transport.source)),
     )?;
     let error = super::dialogue::dispatch_original(app, &instruction.id, human, &reference)
         .await

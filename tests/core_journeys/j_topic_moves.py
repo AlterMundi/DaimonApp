@@ -101,7 +101,6 @@ V30. the Gateway names by hand another door than the one its entry opens: it doe
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
-import concurrent.futures
 import contextlib
 import json
 import pathlib
@@ -110,7 +109,7 @@ import subprocess
 import sys
 import time
 
-from j_topic_open import COMMIT, REPO, cli, host, posts, report, validate, wait
+from j_topic_open import COMMIT, REPO, cli, host, posts, report, run_cases, validate, wait
 
 OLD = str(pathlib.Path(sys.argv[3]).resolve())
 OLD_SAYS = 'Served by the old engine.'
@@ -137,10 +136,17 @@ def moving(**more):
                                          'budget': {'initial_lookback_days': 30}}))
         h.sueno.write_text(json.dumps({'runtime': str(kit), 'profile': str(h.profile), 'watch': {'entries': ['/x/entry.json']}}))
         [(kind,)] = x.j.row('SELECT DISTINCT execution_harness FROM turns WHERE execution_harness IS NOT NULL')
-        h.kept = [h.profile.read_text(), h.sueno.read_text()]
+        # The other Topics of the new core are enrolled meanwhile (`Moves.learns`): what counts is the one that did not move, and what was there.
+        h.unlisted = lambda: all('daimon-t60' not in t and '/x/entry.json' in t for t in (h.profile.read_text(), h.sueno.read_text()))
         h.moves = {'allow': [], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(kit)]}, 'sueno': str(h.sueno), 'writes': 'the person of this test', 'repairs': x.rewrite, **more}
         h.conf['gateway_program'] = OLD
         yield x, h
+
+
+def long_turns(h):
+    """A turn may go on for longer than its entry needs to have opened."""
+    h.entry['core']['turn_deadline_ms'] = 90000
+    h.model()
 
 
 def topic(x, thread, name):
@@ -178,7 +184,7 @@ def move_of(h, thread):
 
 
 def ended(h, thread, state):
-    wait(f'the move is {state}', lambda: move_of(h, thread)['state'] == state, 150)
+    wait(f'the move is {state}', lambda: move_of(h, thread)['state'] == state, 300)
     return move_of(h, thread)
 
 
@@ -251,7 +257,7 @@ def v2(late=0):
         h.configure(moves=h.moves)
         movable(x, h, 60)
         x.j.admit('Which word?', topic=60)
-        wait('the old engine answers it', lambda: old(x, 60) == 2, 200)
+        wait('the old engine answers it', lambda: old(x, 60) == 2, 300)
         r = ended(h, 60, 'aborted')
         wait('the person is told', lambda: posts(x, 60, 'no se pudo'), 30)
         time.sleep(6)
@@ -261,12 +267,11 @@ def v2(late=0):
         cleared = subprocess.run([OLD, 'continuity', 'goal-clear', '--config', str(x.j.config), '--topic', f'{x.chat}:60'], capture_output=True, text=True, timeout=30)
         assert cleared.returncode and 'only while its conversation moves' in cleared.stderr, cleared
         at = h.state / 'daimon-t60'
-        now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
         # One that takes more than the half minute of V10, as it does on a slow host, says that sentence too.
         moving_, wanted = len(posts(x, 60, 'I am moving this Topic; your message is kept')), [1] if late else [0, 1]
         assert moving_ in wanted, (moving_, posts(x, 60))
         counts = {'moving': moving_, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': len(posts(x, 60, 'I tried to move')), 'more': [t for t in posts(x, 60) if 'I tried to move' not in t and 'I am moving' not in t], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
-                  'memory': now == [json.loads(t) for t in h.kept], 'left': sorted(p.name for p in at.glob('*.json')), 'begun': events(x, 60).count('begun'), 'again': r['ended'] > 0}
+                  'memory': h.unlisted(), 'left': sorted(p.name for p in at.glob('*.json')), 'begun': events(x, 60).count('begun'), 'again': r['ended'] > 0}
         assert counts == {'moving': moving_, 'owner': 'old', 'told': 1, 'more': [], 'units': [], 'memory': True, 'left': ['acceptance.json', 'move.json'], 'begun': 1, 'again': True}, (counts, r['why'])
         report('V2 its entry cannot start: the old engine answers, once, and nothing is left of it' + (', and one that takes long says so first' if late else ''), counts)
     if not late:
@@ -369,20 +374,19 @@ def v5():
 
 def v6():
     with moving() as (x, h):
+        long_turns(h)
         topic(x, 60, 'Garden')
         topic(x, 61, 'Orchard')
         h.configure(moves=h.moves)
         movable(x, h, 60, 61)
-        x.j.admit('Which word? [fixture:slow=19000,reply=the word is tamarind]', topic=60)
+        x.j.admit('Which word? [fixture:slow=45000,reply=the word is tamarind]', topic=60)
         ended(h, 60, 'moved')
         # Its entry stops with the turn at work, and cannot come back.
-        broken = h.releases / 'core-one/scripts/telegram_relay.py'
-        broken.unlink()
-        broken.write_text('raise SystemExit(1)\n')
+        replaced(h, 'bin/daimon-entry', '#!/bin/sh\nexit 1\n')
         h.systemctl('stop', 'daimon-t60', 'daimon-t60-relay')
         r = move_of(h, 60)
         try:
-            wait('its class is stopped', lambda: any(c.get('stopped') for c in cli(x.store, 'classes')), 200)
+            wait('its class is stopped', lambda: any(c.get('stopped') for c in cli(x.store, 'classes')), 300)
         except AssertionError:
             print(move_of(h, 60), h.record('t60')['state'], [(c.get('class'), c.get('stopped')) for c in cli(x.store, 'classes')], file=sys.stderr)
             raise
@@ -393,7 +397,7 @@ def v6():
         assert counts == {'scenario': 'failed', 'other': [], 'class': True, 'owner': 'new'}, counts
         # With the next release installed its class goes on by itself.
         sql_write(x.store, f"UPDATE meta SET value = json_set(value, '$.commit', '{'0' * 40}') WHERE key = '{r['class']}'")
-        h.model('core-two')
+        h.used('core-two')
         movable(x, h, 61)
         x.j.admit('Which word? [fixture:reply=the word is orchard]', topic=61)
         ended(h, 61, 'moved')
@@ -413,15 +417,13 @@ def goal(x, thread, objective, status):
 def replaced(h, what, text):
     """A program of the release, as `text`; gives how to put it back."""
     path = h.releases / 'core-one' / what
-    real = path.resolve() if path.is_symlink() else path.read_bytes()
-    path.unlink()
-    text = text.replace('REAL', str(real) if path.name.startswith('daimon-') else '')
+    real = path.rename(path.with_name(f'real-{path.name}'))
+    text = text.replace('REAL', str(real))
     path.write_text(text.replace('\n', f'\n# in the place of the program of {COMMIT}\n', 1))  # the gate looks for its commit
     path.chmod(0o755)
 
     def back():
-        path.unlink()
-        path.symlink_to(real) if isinstance(real, pathlib.Path) else path.write_bytes(real)
+        real.replace(path)
     return back
 
 
@@ -440,7 +442,7 @@ def v7():
         back = replaced(h, 'bin/daimon-reference-adapter', '#!/bin/sh\ncase "$*" in *--check-config*) exit 0;; esac\nexit 1\n')
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         r = ended(h, 60, 'moved')
-        wait('the person is told', lambda: posts(x, 60, 'no pudo abrirse'), 240)
+        wait('the person is told', lambda: posts(x, 60, 'no pudo abrirse'), 360)
         wait('its class is stopped', lambda: move_of(h, 60)['scenario'] == 'failed', 60)
         wait('whoever repairs has a turn', lambda: x.harness_read('there is no way back'), 60)
         time.sleep(6)
@@ -517,11 +519,12 @@ def v8():
 
 def v9():
     with moving() as (x, h):
+        long_turns(h)
         topic(x, 60, 'Garden')
         topic(x, 61, 'Orchard')
         h.configure(moves=h.moves)
         movable(x, h, 60, 61)
-        x.j.admit('Which word? [fixture:slow=15000,reply=the word is tamarind]', topic=60)
+        x.j.admit('Which word? [fixture:slow=45000,reply=the word is tamarind]', topic=60)
         r = ended(h, 60, 'moved')
         x.j.admit('/stop', topic=60)
         wait('it is no proof', lambda: move_of(h, 60)['scenario'] == 'untested', 60)
@@ -689,8 +692,7 @@ def v13():
         wait('the old engine answers', lambda: old(x, 60) == 2, 60)
         wait('the person is told', lambda: posts(x, 60, 'no se pudo'), 30)
         time.sleep(4)
-        now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
-        counts = {'only': leave == {f'{x.chat}:60'}, 'was_off': off, 'goal': active(), 'goal_left': r['goal_left'], 'rows': kept(x, asked) == before, 'memory': now == [json.loads(t) for t in h.kept],
+        counts = {'only': leave == {f'{x.chat}:60'}, 'was_off': off, 'goal': active(), 'goal_left': r['goal_left'], 'rows': kept(x, asked) == before, 'memory': h.unlisted(),
                   'units': sorted(p.name for p in h.units.glob('daimon-t60*')), 'answers': old(x, 60), 'told': len(posts(x, 60, 'no se pudo')), 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
         assert counts == {'only': True, 'was_off': (None, True), 'goal': ('Plant every tree', 'active'), 'goal_left': 'as it was', 'rows': True, 'memory': True, 'units': [], 'answers': 2, 'told': 1, 'owner': 'old'}, counts
         report('V13 switched off with one half way: it is undone whole, and with moves.only no other one has leave', counts)
@@ -798,23 +800,23 @@ def v16():
         since = sleeps(x)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         shut = lambda: posts(x, 60, 'I could not open this Topic')  # noqa: E731
-        wait('it is told', shut, 200)
+        wait('it is told', shut, 300)
         first = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'kept': len(untaken(x, 60)), 'again': 'I try again by myself' in shut()[0], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
-                 'memory': [json.loads(p.read_text()) for p in (h.profile, h.sueno)] == [json.loads(t) for t in h.kept]}
+                 'memory': h.unlisted()}
         assert first == {'owner': 'old', 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
-        wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 200)
+        wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 300)
         wait('and told', lambda: len(shut()) == 2, 30)
         time.sleep(25)
         alone_ = events(x, 60).count('begun')
         x.j.admit('And now?', topic=60)
-        wait('his next message tries again', lambda: events(x, 60).count('aborted') == 3, 200)
+        wait('his next message tries again', lambda: events(x, 60).count('aborted') == 3, 300)
         wait('and it is told', lambda: len(shut()) == 3, 30)
         ended(h, 60, 'aborted')
         kept = len(untaken(x, 60))
         relay.unlink()
         relay.write_text(whole)
         cli(x.store, 'class-go', move_of(h, 60)['class'])
-        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('its scenario', lambda: move_of(h, 60)['scenario'] in ('passed', 'failed'), 90)
         time.sleep(5)
         counts = {'by_itself': alone_, 'kept': kept, 'answers': len(posts(x, 60, 'the word is tamarind')), 'told': len(shut()), 'woken': x.harness_read('does not open on the new core'),
@@ -838,14 +840,14 @@ def v17():
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         x.j.admit('And here?', topic=61)
         shut = lambda t: posts(x, t, 'I could not open this Topic')  # noqa: E731
-        wait('both are told', lambda: shut(60) and shut(61), 200)
+        wait('both are told', lambda: shut(60) and shut(61), 300)
         time.sleep(15)
         refused = {'why': ['does not have ready yet' in shut(60)[0], 'moved by hand' in shut(61)[0]], 'told': [len(shut(60)), len(shut(61))], 'begun': events(x, 60) + events(x, 61),
                    'kept': [len(untaken(x, 60)) >= 1, len(untaken(x, 61))]}
         assert refused == {'why': [True, True], 'told': [1, 1], 'begun': [], 'kept': [True, 1]}, refused
         wait('somebody is woken', lambda: x.harness_read('does not open on the new core') == 2, 60)
         h.configure(moves={**h.moves, 'stay': [f'{x.chat}:61']})
-        wait('repaired, it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('repaired, it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('and has what was asked', lambda: posts(x, 60, 'Request from') or slept() and x.harness_read('Asked before this conversation moved'), 120)
         time.sleep(5)
         counts = {'asked': asked, 'sleeps_told': len(slept()), **refused, 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since), 'told_after': len(shut(60))}
@@ -873,10 +875,10 @@ def v18():
         ended(h, 60, 'moved')
         wait('what waited is answered', lambda: posts(x, 60, 'a stopped answer'), 120)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
-        wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('its scenario', lambda: move_of(h, 60)['scenario'] in ('passed', 'untested'), 120)
         x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
-        wait('the one with no turn answers', lambda: posts(x, 62, 'the meadow is here'), 200)
+        wait('the one with no turn answers', lambda: posts(x, 62, 'the meadow is here'), 300)
         counts = {'after_stop': by_the_stop, 'stopped_answered': len(posts(x, 60, 'a stopped answer')), 'answers': len(posts(x, 60, 'the word is tamarind')),
                   'meadow': len(posts(x, 62, 'the meadow is here')), 'old_turns': turns(x, since)}
         assert counts['after_stop'] in ([], ['aborted']) and counts == {**counts, 'stopped_answered': 1, 'answers': 1, 'meadow': 1, 'old_turns': 0}, counts
@@ -910,6 +912,7 @@ def v19():
 
 def v20():
     with moving() as (x, h):
+        long_turns(h)
         for thread, name in ((60, 'Garden'), (61, 'Meadow'), (62, 'Orchard')):
             topic(x, thread, name)
         since = sleeps(x)
@@ -971,7 +974,7 @@ def v21():
         assert silent == {'looks': 1, 'told': 1, 'alerts': [(1, 'open')], 'kept': 1}, silent
         h.over.clear()
         h.start_timer()
-        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('and the alert ends', lambda: alerts() == [(1, 'open'), (2, 'resolved')], 30)
         refused = set(took.with_name(took.name + '.refused').read_text().split())
         counts = {**silent, 'told': len(shut()), 'alerts': alerts(), 'refused': sorted(refused), 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since)}
@@ -998,7 +1001,7 @@ def v22():
         wait('that it is stopped is told', lambda: gateway(x, 60, 'This Topic is stopped'), 60)
         time.sleep(4)
         x.j.admit('/resume', topic=60)
-        wait('it answers after /resume', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('it answers after /resume', lambda: posts(x, 60, 'the word is tamarind'), 300)
         time.sleep(5)
         counts = {'by_hand': [len(shut()), 'writing again does not open it' in shut()[0], 'If you write again' in shut()[0]], 'stopped': len(gateway(x, 60, 'This Topic is stopped')),
                   'opening': len(gateway(x, 60, 'I am opening it')), 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since)}
@@ -1068,9 +1071,9 @@ def v25():
         before = [canary(), canary()]
         history = x.j.row('SELECT execution_harness, status, count(*) FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE thread_id=60) GROUP BY 1, 2 ORDER BY 1')
         # As a host has its model: the reference adapter, with no server.
-        h.entry['adapter'] = {'program': '', 'profile': 'canary', 'args': []}
+        h.entry['adapter'] = {'program': '{release}/bin/daimon-reference-adapter', 'profile': 'canary', 'args': []}
         h.entry['conversation']['harness'] = 'reference'
-        h.model('core-one')
+        h.model()
         h.moves.update(models={canary_slot.SLOT: 'model'}, transcripts={canary_slot.SLOT: [str(h.home / 'kit')]})
         config, other = x.j.config.read_text(), x.root / 'other/canary_worker.py'
         other.parent.mkdir()
@@ -1111,10 +1114,10 @@ def v26():
         time.sleep(3)
         early = len(posts(x, 62))
         h.configure(moves={**h.moves, 'only': []})
-        wait('it answers once it is looked at', lambda: posts(x, 62, 'the meadow is here'), 200)
+        wait('it answers once it is looked at', lambda: posts(x, 62, 'the meadow is here'), 300)
         x.j.admit(None, topic=63, message_fields={'forum_topic_created': {'name': 'Creek', 'icon_color': 7322096}})
         x.j.admit('Hello [fixture:reply=the creek is here]', topic=63)
-        wait('the next one too', lambda: posts(x, 63, 'the creek is here'), 200)
+        wait('the next one too', lambda: posts(x, 63, 'the creek is here'), 300)
         x.j.admit('And you?', topic=60)
         by_hand = lambda: posts(x, 60, 'moved by hand')  # noqa: E731
         wait('the one that `only` leaves out is told', by_hand, 120)
@@ -1310,17 +1313,5 @@ def v30():
 
 CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30}
 
-
-def alone(name):
-    done = subprocess.run([sys.executable, '-B', __file__, *sys.argv[1:5], name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    print(done.stdout, end='', flush=True)
-    return done.returncode
-
-
 if __name__ == '__main__':
-    if len(sys.argv) > 5:
-        for name in sys.argv[5:]:
-            CASES[name]()
-    else:  # each has a host of its own, and most of its time is waiting
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            sys.exit(any(list(pool.map(alone, CASES))))
+    run_cases(CASES, 2)

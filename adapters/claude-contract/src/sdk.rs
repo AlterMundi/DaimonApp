@@ -208,6 +208,11 @@ pub struct Sdk {
     /// over a restart of the worker; and the message that told it.
     cut_file: Option<PathBuf>,
     waking: Option<String>,
+    /// Where the wake-ups Claude has set are kept (`ScheduleWakeup`), as its
+    /// last Stop hook listed them; and those that ended with the process
+    /// before this one, until Claude is told.
+    wakes_file: Option<PathBuf>,
+    ended_wakes: Vec<Value>,
     /// A prompt written while Claude reads what a move cut: it goes once that
     /// native turn ends, so that neither turn takes the other's words.
     held: Option<Value>,
@@ -462,7 +467,8 @@ impl Sdk {
                 "Stop": [{ "matcher": null, "hookCallbackIds": ["stop"] }],
                 "UserPromptSubmit": [{ "matcher": null, "hookCallbackIds": ["prompt"] }],
                 "SessionStart": [{ "matcher": "compact", "timeout": daimon_adapter_kit::RESTORE_HOOK_S,
-                    "hookCallbackIds": (0..RESTORE_PARTS).map(|n| format!("restore{n}")).collect::<Vec<_>>() }] } } });
+                    "hookCallbackIds": (0..RESTORE_PARTS).map(|n| format!("restore{n}")).collect::<Vec<_>>() }],
+                "SubagentStart": [{ "matcher": null, "hookCallbackIds": ["subagent"] }] } } });
         if !p.send(&init) {
             return Err("the harness does not read".into());
         }
@@ -472,9 +478,19 @@ impl Sdk {
             .and_then(|v| v.parse().ok())
             .unwrap_or(30_000);
         let g = p.generation;
-        let init = match kit.wait_for_or_end(g, Duration::from_millis(wait), |v| {
-            v["type"] == "control_response" && v["response"]["request_id"] == "init"
-        }) {
+        // Claude's own words for a session it has no transcript of; it says
+        // them before it answers anything.
+        let missing = format!("No conversation found with session ID: {}", self.native);
+        let mut gone = false;
+        let init = kit.wait_for_or_end(g, Duration::from_millis(wait), |v| {
+            let ours = v["type"] == "control_response" && v["response"]["request_id"] == "init";
+            if ours || v["type"] == "result" {
+                gone |= v.to_string().contains(&missing);
+            }
+            ours
+        });
+        kit.history_gone = gone && self.resuming;
+        let init = match init {
             Ok(init) => init,
             Err(ended) => {
                 // Started and silent for the whole window, or ended (a
@@ -527,6 +543,10 @@ impl Sdk {
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         self.waking = None;
+        let kept = self.wakes_file.as_ref().and_then(|f| std::fs::read(f).ok());
+        self.ended_wakes = kept
+            .and_then(|kept| serde_json::from_slice(&kept).ok())
+            .unwrap_or_default();
         Ok(())
     }
 
@@ -571,6 +591,46 @@ impl Sdk {
             }
         }
         out
+    }
+
+    /// The timers Claude lists as a turn ends (seen in 2.1.354). A resumed
+    /// session brings those of `CronCreate` back by itself; one of
+    /// `ScheduleWakeup` (`loop`) ends with the process, and nobody says so.
+    fn keep_wakes(&mut self, listed: &Value) {
+        let (Some(file), Some(listed)) = (&self.wakes_file, listed.as_array()) else {
+            return; // It does not say: what was kept stays.
+        };
+        let wakes: Vec<_> = listed.iter().filter(|c| c["loop"] == true).collect();
+        let done = if wakes.is_empty() {
+            match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            std::fs::write(file, json!(wakes).to_string())
+        };
+        if let Err(e) = done {
+            eprintln!("the wake-ups of Claude are not kept: {e}");
+        }
+    }
+
+    /// The answer to a prompt's hook: which wake-ups ended with the process
+    /// before, told once. The list goes with the next Stop hook.
+    fn tell_wakes(&mut self) -> Value {
+        let ended = std::mem::take(&mut self.ended_wakes);
+        if ended.is_empty() {
+            return json!({});
+        }
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let each = ended.iter().map(|w| {
+            let (at, prompt) = (text(&w["schedule"]), text(&w["prompt"]));
+            format!("- at `{at}` (cron, local time), with the prompt: {prompt}")
+        });
+        let each = each.collect::<Vec<_>>().join("\n");
+        let told = format!(
+            "Your process was started again since your last turn. What you had set with ScheduleWakeup ended with it and will not fire, unless it did before:\n{each}\nSet it again if it still serves. Timers of CronCreate go on."
+        );
+        json!({ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": told } })
     }
 
     /// Tells a new Claude what a move cut (#1794), as Claude Code tells of
@@ -620,6 +680,10 @@ impl Sdk {
         self.pool = Pool::configured(&mut kit.args, &native)?;
         self.cut_file = Some(kit.args.state_dir.join(format!(
             "seat-cut-{}.json",
+            daimon_adapter_kit::journal::safe(&native)
+        )));
+        self.wakes_file = Some(kit.args.state_dir.join(format!(
+            "wake-ups-{}.json",
             daimon_adapter_kit::journal::safe(&native)
         )));
         if self.pool.is_some() {
@@ -825,6 +889,12 @@ impl Sdk {
             let i = self.over.iter().position(|task| task.id == id)?;
             Some(self.over.remove(i))
         });
+        // Claude tells the end of a command of the turn itself the same way,
+        // cut or not (seen with 2.1.354): it was in no list and has no file.
+        // It wakes nobody.
+        if task.is_none() && v["output_file"] == "" {
+            return out;
+        }
         let heard = task.as_ref().is_some_and(|t| self.heard(t));
         if !heard && v["owned_by_subagent"] != true {
             self.woken = true;
@@ -1114,7 +1184,7 @@ impl Sdk {
         match kit.wait_for_or_end(generation, NATIVE_END, |v| v["type"] == "result") {
             Ok(result) => {
                 // Its answer was given at the hook.
-                let _ = self.frame(&result);
+                let _ = self.frame(&result, None);
                 true
             }
             Err(ended) => !ended,
@@ -1214,7 +1284,7 @@ impl Sdk {
         }
     }
 
-    pub fn translate(&mut self, generation: u64, v: &Value) -> Vec<Native> {
+    pub fn translate(&mut self, generation: u64, v: &Value, project: Option<&str>) -> Vec<Native> {
         if self
             .proc
             .as_ref()
@@ -1222,11 +1292,12 @@ impl Sdk {
         {
             return Vec::new();
         }
-        self.frame(v)
+        self.frame(v, project)
     }
 
-    /// A frame of Claude's current process.
-    fn frame(&mut self, v: &Value) -> Vec<Native> {
+    /// A frame of Claude's current process. `project`: what a subagent that
+    /// starts now is given.
+    fn frame(&mut self, v: &Value, project: Option<&str>) -> Vec<Native> {
         let mut out = Vec::new();
         match v["type"].as_str().unwrap_or_default() {
             "control_request" => {
@@ -1236,6 +1307,7 @@ impl Sdk {
                 }
                 match (r["subtype"].as_str(), r["callback_id"].as_str()) {
                     (Some("hook_callback"), Some("stop")) => {
+                        self.keep_wakes(&r["input"]["session_crons"]);
                         out.extend(self.said(&r["input"]["last_assistant_message"]));
                         if let Some(id) = v["request_id"].as_str() {
                             out.push(Native::StopHook(id.to_string()));
@@ -1246,11 +1318,16 @@ impl Sdk {
                     // whose background work woke the session.
                     (Some("hook_callback"), Some("prompt")) => {
                         out.extend(self.read(r["input"]["prompt"].as_str().unwrap_or_default()));
-                        self.respond(&v["request_id"], &json!({}));
+                        let told = self.tell_wakes();
+                        self.respond(&v["request_id"], &told);
                     }
                     (Some("hook_callback"), Some(id)) if id.starts_with("restore") => {
                         let part = id["restore".len()..].parse().unwrap_or(RESTORE_PARTS);
                         out.extend(self.restore_asked(part, v));
+                    }
+                    // A subagent starts with the project of the turn (#1914).
+                    (Some("hook_callback"), Some("subagent")) => {
+                        self.respond(&v["request_id"], &bridge::subagent_answer(project));
                     }
                     // A subagent speaks to nobody: its tools are not held.
                     (Some("hook_callback"), Some("tool")) if r["input"]["agent_id"].is_null() => {

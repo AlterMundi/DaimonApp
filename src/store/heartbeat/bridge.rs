@@ -15,7 +15,10 @@
 //! retry journals nothing new; the core takes one original per journal key;
 //! and the review is written once, by the first pass that sees the item
 //! applied.
-use super::producer::{Offer, current, load, load_return, save};
+use super::producer::{
+    Offer, current, ended_journaled, lift_dropped, load, load_return, note_late, save,
+    settle_unreviewed,
+};
 use super::*;
 use crate::store::workflows::WorkflowReturn;
 
@@ -250,12 +253,14 @@ impl Store {
     }
 
     /// The new core may have worked on the batch but nothing proves a review
-    /// (uncertain, reconciliation, unanswered): its sources are fenced in the
-    /// cursor so nothing that may have had effects is offered again, the
-    /// batch is settled unreviewed, and no reviewed revision is invented, as
-    /// the old engine keeps an unreviewed terminal (SabioAstra r4 #1797-5).
-    /// Idempotent.
+    /// (uncertain, reconciliation, unanswered), or this engine took the
+    /// journal item back as a return of its own (then it may be unmarked yet):
+    /// its sources are fenced in the cursor so nothing that may have had
+    /// effects is offered again, the batch is settled unreviewed, and no
+    /// reviewed revision is invented, as the old engine keeps an unreviewed
+    /// terminal (SabioAstra r4 #1797-5). Idempotent.
     pub(crate) fn heartbeat_journal_unreviewed(&self, id: &str, revision: &str) -> Result<()> {
+        self.heartbeat_journal_found(id, revision)?;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
@@ -267,12 +272,7 @@ impl Store {
             r.envelope["revision"] == revision,
             "Heartbeat batch was not journaled at this exact revision"
         );
-        let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
-        for offer in offers {
-            p.seen.insert(offer.key, offer.revision);
-        }
-        p.native_returns[index].phase = "accepted_terminal_unreviewed".into();
-        anyhow::ensure!(p.seen.len() <= 256, "Heartbeat attempted-source capacity");
+        settle_unreviewed(&mut p, index)?;
         save(&tx, &p)?;
         tx.commit()?;
         Ok(())
@@ -308,6 +308,39 @@ impl Store {
                 (r.id.clone(), revision.to_owned())
             })
             .collect())
+    }
+
+    /// Batches a resume ended with no outcome of the new core: `(id, revision)`.
+    pub(crate) fn heartbeat_ended_journaled(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
+        Ok(load(&conn, human, session)?.map_or_else(Vec::new, |p| ended_journaled(&p)))
+    }
+
+    /// The new core's outcome of such a batch, recorded once. A review is one.
+    /// A dropped batch was not handled: its sources are offered again. With any
+    /// other outcome they stay fenced.
+    pub(crate) fn heartbeat_journal_late(&self, id: &str, outcome: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
+        if !note_late(&mut p, id, "new_core", json!(outcome)) {
+            return Ok(());
+        }
+        let r = &mut p.native_returns[index];
+        if outcome == "reviewed" && r.reported_revision.is_none() {
+            r.reported_revision = r.envelope["revision"].as_str().map(str::to_owned);
+            r.phase = "accepted_terminal_reviewed".into();
+        } else if outcome == "dropped" && r.reported_revision.is_none() {
+            lift_dropped(&mut p, index)?;
+        }
+        save(&tx, &p)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The new core holds the batch: it is reviewed, its sources fenced in

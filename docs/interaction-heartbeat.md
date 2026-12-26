@@ -774,6 +774,63 @@ uncertain return is never retired or re-offered. A return only labeled
 `uncertain` qualifies only after the stricter reconciliation above has made it
 `retained_unsent`.
 
+**A batch holds only its own lane, and only for a bounded time, which ends in an
+outcome or in an incident of that lane.** Another lane's checks and offers never
+wait for it.
+
+- *Out of attempts, proved never sent.* The Gateway does the same as a resume by
+  itself, for either engine: ten minutes after the batch was made
+  (`LANE_CHECK_STALE_MS`) its lane recovery retires it, once, and a later check offers
+  its originals again. The first time that is at once; while the next batches fail too,
+  the lane's next offer waits, up to an hour from the one before
+  (`next_offer_at_unix_ms`). `lane_health.LANE.unsent_retired` keeps the record: the
+  batch, its attempts, how many in a row and since when. The lane's incident counts
+  from the first of them, so batches that never get through are still told after
+  thirty minutes. One labeled `uncertain`, whatever its receipt, waits for an explicit
+  order (below). Production 2026-12-22: three console starts failed at midnight and that one
+  Reports batch held both lanes for four days, until an explicit `resume-lane reports`.
+- *Any other batch with no outcome.* After thirty minutes it is an incident
+  (`retained_batch_undispatched` if it was not sent, `batch_without_outcome`
+  otherwise). The time in which a turn of the conversation ran does not count. One
+  journaled for the new core has an hour, since its turns are not seen from here.
+
+The record of a stall stays open until it really ends: a batch of the lane gets
+through, or a check of the lane that could offer finds nothing left. A check that
+could not offer (busy conversation, no resources, the wait above) does not end it. A
+retired batch gives its place back when a finite heartbeat needs it.
+
+A batch found in the flag journal without its mark (a crash between the two) is the
+new core's, also once this engine has the conversation back: neither retried nor
+offered again here. What the new core recorded of it settles it. If this engine takes
+the journal item back, the item becomes a retained return of its own, given to the
+conversation once, and the batch ends there as unreviewed.
+
+No batch is held for good. Once its bound has passed, `resume-lane` of its own lane, and
+never a plain `resume`, ends a batch of which nobody knows the outcome: journaled for the
+new core, `uncertain`, or any other with no proof that it was not sent. It ends as
+unreviewed and its originals are not offered again, since only an explicit order may
+accept that doubt. The execution kept for it no longer holds the checks. This works also
+with the producer retired by a Stop, which such a batch otherwise keeps retired. A batch
+left `reserved` by a hand-off that failed ends with the same order; proven unsent, its
+originals are offered again.
+
+The answer has `resume.ended` (each with `may_have_been_delivered`) and
+`resume.still_held`: each batch that the resume leaves held, and why. The incident names
+the exact order. `lane_health.LANE.ended_by_resume` keeps the receipt, and what arrives
+later about that batch (its delivery, the end of its turn, its review, the outcome of the
+new core) is recorded once in `arrived_later`, without opening the batch again. If the new
+core says that it dropped the batch, nobody handled it: its originals are offered again.
+A resume also ends the wait before the lane's next offer.
+
+A batch journaled for a conversation of the new core may offer the task of
+`private_projection` or `alerts_repair`. Its text then says how to run that action
+(`interaction_controller`, once, before the batch is answered). The batch being held,
+taken from the journal and not settled there, stands for the running execution of the
+old engine; the exact batch and task revisions, digests, current lane and purpose, the
+single retained invocation and the configured time limit are the same. The journal does
+not say which turn runs, so another turn of that conversation can name the batch
+meanwhile; it reaches the same fixed action, once.
+
 Production 2026-12-20: after a console loop-guard stop the Integradora native
 session was unavailable; three Messaging attempts failed in 90 seconds as
 `topic_native_session_unavailable`, and the still-current original held the lane
@@ -930,8 +987,8 @@ finite observation within an hour of expiry (automatic renewal failed);
 inference resources neither available nor rate limited; Messaging reads a
 different inbox owner than configured (`inbox_source_mismatch`); Messaging
 holds taken mail with no offer for 30 minutes (`input_taken_without_offer`);
-a lane source failing for 10 minutes; a retained batch undispatched for 30
-minutes; no check of the lane for 10 minutes (`checks_stalled`).
+a lane source failing for 10 minutes; a batch undispatched or without an outcome
+past its bound (above); no check of the lane for 10 minutes (`checks_stalled`).
 
 **Alerts.** Each broken lane opens one incident (`heartbeat-<lane>-…`)
 through the existing Alerts outbox (the goal-recovery adapter, every minute)

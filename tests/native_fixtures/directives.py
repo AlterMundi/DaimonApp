@@ -13,11 +13,14 @@ import subprocess
 import time
 import uuid
 
-KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
+KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.
         'person', 'report',
+        # history=WORDS looks for them in the conversation's own record, and
+        # history=sessions lists its sessions; the answer says what the tool said.
+        'history',
         # record_add=TITLE records an agreement in the project's work record
         # and the answer says what the tool said; topic_goal=TO/CHANGE is the
         # goal tool on another conversation (CHANGE: show, pause, resume,
@@ -55,6 +58,13 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # processes); list_anon: its list names no tool, only its
         # notification does.
         'task_type', 'task_id', 'list_anon',
+        # cancelled: localharness's model cancels that work in the same turn.
+        'cancelled',
+        # leaves=SECONDS: a command of the model's leaves a process behind, of
+        # which the harness says nothing.
+        'leaves',
+        # own_command: the turn waits for a command of its own (Claude).
+        'own_command',
         # sub_command: that subagent left a command of its own, for MS (#1951);
         # sub_fails: it fails as it ends, instead of waiting for it.
         'sub_command', 'sub_fails',
@@ -115,12 +125,22 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         'consulted_do',
         # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
         # which works and answers in its own thread; it is sent a followup and
-        # answers again, all before the turn's own answer.
-        'subagent'}
+        # answers again, all before the turn's own answer. Claude's face only
+        # starts one. Either record keeps what its SubagentStart hook gave it.
+        # The word STARTS_A_SUBAGENT says the same where a directive cannot go,
+        # as in an answer that comes back.
+        'subagent',
+        # #1784: about names the project of the consultation, and consult=own
+        # asks the conversation's own side for it. tool=NAME calls this tool of
+        # the Gateway, with tool_args=KEY:VALUE+...; the answer says what it
+        # replied. consulted_do=A=1+B is the directives of the question.
+        'about', 'tool', 'tool_args', 'consulted_do'}
 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
-RECORD = re.compile(r'\[Gateway record, given again\].*?\[end of the Gateway record\]', re.S)
+# Nor on what a return says was written since its question.
+RECORD = re.compile(r'\[Gateway record, given again\].*?\[end of the Gateway record\]'
+                    r'|Since the question, the human also wrote: [^\n]*', re.S)
 
 
 def mark(state, what):
@@ -129,15 +149,22 @@ def mark(state, what):
         f.write(what + '\n')
 
 
+LEFT = {}  # what a prompt left behind, once for each
+
+
 def parse(text):
     d = {}
     text = RECORD.sub('', text)
+    if 'STARTS_A_SUBAGENT' in text:
+        d['subagent'] = True
     for block in re.findall(r'\[fixture:([^\]]*)\]', text):
         for item in block.split(','):
             key, _, value = item.partition('=')
             key = key.strip()
             if key in KEYS:
                 d[key] = value.strip() if value else True
+    if 'leaves' in d and text not in LEFT:
+        LEFT[text] = subprocess.Popen(['sleep', d['leaves']], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return d
 
 
@@ -220,6 +247,12 @@ class Native:
         self.record.setdefault('restored', []).append({'parts': [p for p in parts if p], 't': time.time()})
         self.save()
 
+    def subagent(self, answer):
+        """What the SubagentStart hook gave a subagent that starts."""
+        given = (answer.get('hookSpecificOutput') or {}).get('additionalContext')
+        self.record.setdefault('subagents', []).append(given)
+        self.save()
+
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
@@ -290,7 +323,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker') or d.get('tool') or d.get('history')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -302,9 +335,11 @@ def controller(mcp_spec, d, prompt, refuses=None):
                 q += f" [fixture:slow={d['consulted_slow']}]"
             if d.get('consulted_do'):
                 q += f" [fixture:{d['consulted_do'].replace('+', ',')}]"
-            ok, text = m.tool('consult', {'to': target, **({} if d.get('hand_over') else {'question': q}),
+            ok, text = m.tool('consult', {**({} if target == 'own' else {'to': target}),
+                                          **({} if d.get('hand_over') else {'question': q}),
                                           'scope': 'arbiter' if d.get('arbiter') else 'conversation',
-                                          'visibility': 'private',
+                                          'visibility': 'shared' if target == 'own' else 'private',
+                                          **({'project': d['about']} if d.get('about') else {}),
                                           **({'hold': {'file': d['hold_file']}} if d.get('hold_file') else {})})
             if ok:
                 try:
@@ -313,12 +348,17 @@ def controller(mcp_spec, d, prompt, refuses=None):
                     consulted = text
             else:
                 consulted = 'refused:' + text
+        if d.get('tool'):
+            pairs = [a.partition(':') for a in str(d.get('tool_args') or '').split('+') if a]
+            hook = m.tool(d['tool'], {k: v for k, _, v in pairs})[1]
         if d.get('goal'):
             m.tool('goal_set', {'objective': d['goal']})
         if d.get('goal_clear'):
             m.tool('goal_clear', {})
         if d.get('goal_read'):
             hook = 'goal read ' + m.tool('goal_get', {})[1]
+        if d.get('history'):
+            hook = 'history said ' + m.tool('history', {} if d['history'] == 'sessions' else {'query': d['history']})[1]
         if d.get('person'):
             what, why = d['person'].split('/', 1)
             m.tool('report', {'state': 'blocked', 'what': what, 'text': why})

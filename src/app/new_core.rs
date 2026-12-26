@@ -26,6 +26,25 @@ fn batch_key(id: &str, revision: &str) -> String {
     format!("heartbeat:{id}:{revision}")
 }
 
+/// The physical turn of the batches the new core holds: they were handed over
+/// through the flag journal (`store::heartbeat::bridge`).
+pub(super) const JOURNAL_TURN: &str = "flag-journal";
+
+/// The conversation took this batch from the journal and has not settled it: it
+/// is in the turn that reviews it, or that turn is still to come. The journal
+/// does not say which turn runs, so another turn of the same conversation can
+/// name the batch meanwhile: it reaches the same fixed action, once.
+pub(super) fn batch_held(app: &App, k: SessionKey, id: &str, revision: &str) -> Result<()> {
+    let (flag, dedup) = (&app.shared.engine_flag, batch_key(id, revision));
+    anyhow::ensure!(
+        owned_by_new(app, k)
+            && flag.journal_applied(k, &dedup)? == Some(true)
+            && flag.journal_outcome(k, &dedup)?.is_none(),
+        "This conversation holds no such Heartbeat batch now; use the one being reviewed"
+    );
+    Ok(())
+}
+
 /// Whether the new core owns the conversation (the flag names it).
 pub(super) fn owned_by_new(app: &App, k: SessionKey) -> bool {
     app.shared.engine_flag.foreign(k).unwrap_or(false)
@@ -70,7 +89,13 @@ pub(super) async fn journal_heartbeat(app: &App, selected: ReturnDispatch) -> Re
     };
     let revision = batch["revision"].as_str().unwrap_or_default().to_owned();
     let dedup = batch_key(&id, &revision);
-    let text = batch_text(&batch);
+    // The owner's actions come from the interaction profile; without one there
+    // is none to name.
+    let hints = super::routing::profile(&app.shared).map_or_else(
+        |_| String::new(),
+        |profile| super::private_projection::journaled_hints(&profile, &batch),
+    );
+    let text = batch_text(&batch) + &hints;
     let route = flag.admit(
         entry,
         EntryPoint::Heartbeat,
@@ -122,7 +147,35 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
             None => {}
         }
     }
+    // An outcome that came after an explicit resume ended the batch.
+    for (id, revision) in store.heartbeat_ended_journaled(human, entry)? {
+        if let Some(outcome) = flag.journal_outcome(entry, &batch_key(&id, &revision))? {
+            store.heartbeat_journal_late(&id, outcome.as_str())?;
+        }
+    }
     Ok(())
+}
+
+/// This engine took a journaled batch back, as a retained return of its own
+/// that reaches the conversation once: nobody else will say what became of the
+/// batch, so it ends here, unreviewed. If that fails it stays held, which is an
+/// incident of its lane once its bound passes.
+pub(super) fn heartbeat_taken_back(app: &App, payload: &Value) {
+    let store = &app.shared.store;
+    let batch = &payload["heartbeat"];
+    let (Some(id), Some(revision)) = (batch["return_id"].as_str(), batch["revision"].as_str())
+    else {
+        return;
+    };
+    let settled = store.heartbeat_return_revision(id).and_then(|known| {
+        if known.is_some() {
+            store.heartbeat_journal_unreviewed(id, revision)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = settled {
+        tracing::warn!(batch = %id, "Heartbeat batch taken back but not settled: {error:#}");
+    }
 }
 
 /// What the new core receives for the paired human's Tribu request.

@@ -12,6 +12,7 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{Author, CommissionState, ConsultScope, ConsultationState, Visibility};
+use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{CoreConfig, Store};
 
 fn sim(outside: bool) -> Sim {
@@ -28,6 +29,7 @@ fn ask_c9() -> ControllerOp {
         question: "what do you know?".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Private,
+        project: None,
     }
 }
 
@@ -268,8 +270,9 @@ fn outside_a_later_message_of_the_person_is_never_the_reason_it_is_blocked() {
     let id = s.obs().consultations[0].id.clone();
     let t = s.t();
     let blocked = CommissionState::Blocked;
+    let told = Provenance::of(Born::Word { about: None }).tells("I need the key");
     s.core
-        .receive_consultation_return(t, &id, "I need the key".into(), None, None, blocked)
+        .receive_consultation_return(t, &id, &told, None, None, blocked)
         .unwrap();
     s.drain();
     let given = s.obs().originals;

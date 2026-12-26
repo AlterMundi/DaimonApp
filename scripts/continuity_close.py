@@ -71,7 +71,7 @@ A Topic that moves by itself (SabioFable's ruling of 2026-12-24, which corrects
 the old engine kept of each one:
 - never started and nobody waits for it: closed, as above. Also a message of a
   person that a Stop held (`incoming_updates` `stop_held` becomes `closed_by_move`),
-  a step of a workflow that ended, and what was moved to another Topic before;
+  a step of a workflow that ended or is past its date, and what was moved to another Topic before;
 - never started and somebody waits for it (a session request still open, of the
   current admission epoch, whose asker was not told that it ended): it crosses.
   Its row is terminal here and says so (`moved`: `{act, at, as: "asked"}`); after
@@ -96,6 +96,7 @@ time, by counts, and writes nothing; it needs no handover.
 `--dry-run` takes the same locks, lists what it would do and writes nothing.
 """
 import collections
+import datetime
 import hashlib
 import json
 import os
@@ -203,13 +204,27 @@ def waited(conn, flag, key):
 
 
 def workflow(conn, input_id):
-    """The workflow that still runs and has this input as a step."""
+    """The workflow that has this input as a step, as it stands, and whether it still runs.
+    One past its date never gives a step again (`live_on`, src/store/workflows.rs): the old
+    engine shows it as `retired`, but its row stays `active` and no tool can end it."""
     row = conn.execute('SELECT doc FROM interaction_session_authors WHERE input_id=?', (input_id,)).fetchone()
     author = json.loads(row[0]) if row else {}
     if author.get('kind') != 'workflow_step':
-        return None
-    found = conn.execute('SELECT phase FROM interaction_workflows WHERE id=?', (author.get('workflow'),)).fetchone()
-    return None if found and found[0] in WORKFLOW_ENDED else author.get('workflow')
+        return None, False
+    found = conn.execute('SELECT phase, doc FROM interaction_workflows WHERE id=?', (author.get('workflow'),)).fetchone()
+    if not found:
+        return {'id': author.get('workflow'), 'phase': None, 'expires_at': None}, True
+    expires = (json.loads(found[1]).get('plan') or {}).get('expires_at')
+    runs = found[0] not in WORKFLOW_ENDED and not (found[0] == 'active' and past(expires))
+    return {'id': author.get('workflow'), 'phase': found[0], 'expires_at': expires}, runs
+
+
+def past(when):
+    """A date that cannot be read, or has no zone, is not past: the act refuses instead of guessing."""
+    try:
+        return datetime.datetime.fromisoformat(when) <= datetime.datetime.now(datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return False
 
 
 def check_held(conn, item, chat, thread):
@@ -400,9 +415,11 @@ def close(store, pending_path, record_path, flag_path, dry, crossing=False, chec
                     continue
                 phase, before, doc, input_id, started = check_row(conn, item, chat, thread, closing, crossing)
                 becomes = 'closed'
+                step = None
                 if crossing:
-                    if step := workflow(conn, input_id):
-                        raise Refused(f'{item["key"]}: a step of the workflow {step}, which still runs')
+                    step, runs = workflow(conn, input_id)
+                    if runs:
+                        raise Refused(f'{item["key"]}: a step of the workflow {step["id"]}, which still runs')
                     becomes = 'cut' if started else 'asked' if waited(conn, flag, item['key']) else 'closed'
                 doc['phase'] = after_phase = 'uncertain' if becomes == 'cut' else 'cancelled'
                 if becomes == 'closed':
@@ -410,6 +427,8 @@ def close(store, pending_path, record_path, flag_path, dry, crossing=False, chec
                 else:
                     doc['moved'] = {'act': act, 'at': at, 'as': becomes}
                 write(conn, rows, item, phase, before, doc, after_phase, becomes, dry)
+                if step:
+                    rows[-1]['workflow'] = step   # as it was; its own row is not written
             if crossing:
                 for key_, phase, before in unanswered(conn, flag, chat, thread, closing):
                     doc = json.loads(before)

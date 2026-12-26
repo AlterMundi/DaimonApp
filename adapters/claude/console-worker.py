@@ -3496,7 +3496,10 @@ def proxy_route_origin(console, profile, native):
     except OSError:
         return None
     expected = Path(cmw.workspace_transcript(profile["configurationDirectory"], profile["workspace"], native))
-    if recorded == expected or recorded.name != f"{native}.jsonl" or not recorded.is_file():
+    if recorded == expected or recorded.name != f"{native}.jsonl":
+        return None
+    # In neither place: its adoption is refused, and no empty session begins under its name.
+    if not recorded.is_file() and expected.is_file():
         return None
     return recorded.parents[2]
 
