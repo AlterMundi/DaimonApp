@@ -505,7 +505,7 @@ def mcp_options(profile, directory, controller):
         if set(binding) != {"command", "bindingFile", "bodyRef"}:
             raise ValueError("Invalid DMK selection")
         command = binding["command"]
-        if not isinstance(command, list) or not 2 <= len(command) <= 8 or not os.path.isabs(command[0]):
+        if not isinstance(command, list) or not 2 <= len(command) <= 16 or not os.path.isabs(command[0]):
             raise ValueError("Invalid DMK launcher")
         data = private_bytes(binding["bindingFile"])
         record = json.loads(data)
