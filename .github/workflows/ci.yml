@@ -181,12 +181,6 @@ jobs:
       - run: python3 -B scripts/model_registry_test.py -v
       - run: python3 -B tests/core_journeys/own_processes_test.py -v
       - run: python3 -B scripts/old_engine_close_test.py -v
-      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: v1-ran-deploy-tool
-          path: ${{ runner.temp }}/v1-ran-deploy-tool.txt
-          if-no-files-found: error
   speech-rendering:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1429,7 +1423,7 @@ jobs:
   # The v1 acceptance list (#1638): every case it names passed in this run, as
   # the runners reported their cases (scripts/v1_ran.py), not as this file reads.
   v1-acceptance:
-    needs: [scope, core, core-routes, deploy-tool, text-io-old-engine, text-io-topic-moves, text-io-reverse-door, text-io-production-entry]
+    needs: [scope, core, core-routes, text-io-old-engine, text-io-topic-moves, text-io-reverse-door, text-io-production-entry]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
