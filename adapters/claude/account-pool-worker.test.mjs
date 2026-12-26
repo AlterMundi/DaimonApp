@@ -562,8 +562,11 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       const unproved = await turn({ freshNativeSessionId: other, resume: recorded });
       assert.equal(unproved.first.outcome?.reason, 'claude_resume_scope_unproved', JSON.stringify(unproved.first));
       await profile({ ...moved4, dmkResumeBindings: [former, earlier] });
-      await writeFile(earlier, text.replace('body-dmk', 'another-body'));
-      await assert.rejects(turn({ freshNativeSessionId: other, resume: recorded })); // it proves nothing: no frame
+      for (const unlike of [text.replace('body-dmk', 'another-body'),
+        JSON.stringify({ ...JSON.parse(text), pools: [{ name: 'another', path: '/another' }] })]) {
+        await writeFile(earlier, unlike);
+        await assert.rejects(turn({ freshNativeSessionId: other, resume: recorded })); // it proves nothing: no frame
+      }
       await writeFile(earlier, text);
       const kept = await turn({ freshNativeSessionId: other, resume: recorded });
       assert.equal(kept.first.type, 'prepare_submission', JSON.stringify(kept.first));

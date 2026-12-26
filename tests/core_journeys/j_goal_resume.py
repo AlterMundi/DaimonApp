@@ -93,11 +93,14 @@ def paused_by_the_operator():
             return json.loads(p.stdout) if ok else p.stdout + p.stderr
 
         def quiet():
-            wait('the turn that ran ended', lambda: all(t['result'] for t in x.observe()['turns']), 20)
+            # One that the pause met before it was given is withdrawn, with no result.
+            wait('the turn that ran ended', lambda: all(t['result'] or t['state'] == 'withdrawn' for t in x.observe()['turns']), 20)
             before = len(continuations(x))
             time.sleep(3 * WAIT_SCALE)
             return len(continuations(x)) == before
-        x.say('Go [fixture:goal=Keep going,hook_delay=500]')
+        # Steps that run a tool, a second apart: the loop brake stops a goal after
+        # five that run none, under a second here, and then nothing is to pause.
+        x.say('Go [fixture:goal=Keep going,tool_steps,step_delay=1000]')
         wait('the goal at work', lambda: len(continuations(x)) >= 2, 20)
 
         window = ('--reason', 'the disk is changed', '--for', '20')

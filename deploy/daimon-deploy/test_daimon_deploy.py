@@ -1292,10 +1292,6 @@ class FleetBody(unittest.TestCase):
             fleet_body.run = original
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # A Gateway stand-in: "deaf" ignores SIGTERM, as one whose store is held by a read.
 _STAND_IN = ("import signal,sys,time\n"
              "if sys.argv[1] == 'deaf': signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -1462,6 +1458,7 @@ class FailedStop(unittest.TestCase):
             sel = _load_selector()
             sel.silent = lambda *_a, answers=answers: answers
             sel.collector_fence = mock.MagicMock()
+            sel.collector_fence.return_value.__enter__.return_value = ("rollout", mock.Mock())
             sel.roll_preflighted = mock.Mock()
             sel.load_host = mock.Mock(return_value=mock.Mock(config={"db_path": "j"}))
             sel.prop = lambda _unit, key: "active" if key == "ActiveState" else ""
@@ -1569,6 +1566,43 @@ class WatchAndRollback(unittest.TestCase):
             self.assertEqual(dd.link_target(releases, "current"), candidate)
             self.assertEqual(dd.link_target(releases, "previous"), rollback)
 
+    def test_a_rollback_to_a_release_that_does_not_read_the_bindings_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            releases = Path(tmp).resolve() / "releases"
+            serving, previous = releases / "gateway-2", releases / "gateway-1"
+            for release in (serving, previous):
+                (release / "adapters" / "claude").mkdir(parents=True)
+                (release / "daimon-gateway").write_text("")
+            dd.set_link(releases, "current", serving)
+            dd.set_link(releases, "previous", previous)
+            binding, worker = Path(tmp) / "binding.json", previous / dd.BINDING_READERS[0]
+            worker.write_text("if (binding.schema !== 'dmk.binding/v1') throw new Error('no');")
+            (previous / "claude-owner-profile.json").write_text(json.dumps(
+                {"sharedDmk": {"command": ["dmk"], "bindingFile": str(binding), "bodyRef": "b"}}))
+            (previous / "acp.json").write_text(json.dumps({"bodies": [{"sharedMemory": {"bindingFile": str(binding)}}]}))
+            (previous / "broken.json").write_text("{")
+            (previous / "gone.json").write_text(json.dumps({"bindingFile": str(Path(tmp) / "gone")}))
+            gateway = dd.Gateway({"releases": str(releases), "repo": tmp, "unit": "gateway.service"})
+            gateway.live = lambda: {"exe": str(serving / "daimon-gateway")}
+            selected = []
+            gateway.select_rollback = lambda release, sha: selected.append(Path(release).name)  # None: it failed
+
+            def rollback(**how):
+                with mock.patch.object(dd, "refuse_inside"), self.assertRaises(dd.Refused) as refused:
+                    gateway.rollback(0, **how)
+                return str(refused.exception)
+            binding.write_text(json.dumps({"schema": "dmk.binding/v2"}))
+            text = rollback()
+            self.assertEqual(selected, [])
+            self.assertIn("(acp.json: dmk.binding/v2, claude-owner-profile.json: dmk.binding/v2)", text)
+            order = [text.index(step) for step in ("`step3 --back`", "this rollback", "`gateway --back`")]
+            self.assertEqual(order, sorted(order))
+            # The operator may insist, and a binding that the release reads refuses nothing.
+            self.assertIn("rollback selection failed", rollback(force=True))
+            binding.write_text(json.dumps({"schema": "dmk.binding/v1"}))
+            self.assertIn("rollback selection failed", rollback())
+            self.assertEqual(selected, ["gateway-1", "gateway-1"])
+
 
 class NativeObservation(unittest.TestCase):
     """The selector's read of live native Codex turns."""
@@ -1599,3 +1633,7 @@ class NativeObservation(unittest.TestCase):
 
     def test_settled_thread_states_are_not_read(self):
         self.assertEqual(set(self.sel.SETTLED_THREAD_STATES), {"idle", "notLoaded", "systemError"})
+
+
+if __name__ == "__main__":
+    unittest.main()
