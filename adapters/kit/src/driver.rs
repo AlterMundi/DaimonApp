@@ -989,6 +989,8 @@ pub(crate) struct Driver<B: Backend> {
     journal: Journal,
     jpath: Option<PathBuf>,
     lock: Option<owner::Lock>,
+    /// The session's socket when it is outside the state folder.
+    short_socket: Option<bridge::Bound>,
     session: Option<SessionId>,
     /// The turns a session that did not open was to recover.
     unsettled: Vec<TurnId>,
@@ -1227,6 +1229,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         journal: Journal::default(),
         jpath: None,
         lock: None,
+        short_socket: None,
         session: None,
         unsettled: Vec::new(),
         alone: false,
@@ -1800,6 +1803,11 @@ impl<B: Backend> Driver<B> {
             return None;
         }
         self.b.shutdown(&mut self.kit);
+        // A socket that did not fit in the state folder is nobody's to clear.
+        // Before the lock goes: the next adapter may bind the same path.
+        if let Some(socket) = self.short_socket.take() {
+            socket.remove();
+        }
         drop(self.lock.take());
         Some(0)
     }
@@ -2001,6 +2009,9 @@ impl<B: Backend> Driver<B> {
             self.open_failed(format!("bridge: {e}"));
             return;
         }
+        self.short_socket = (!req.socket.starts_with(&state))
+            .then(|| bridge::Bound::at(&req.socket))
+            .flatten();
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
