@@ -165,6 +165,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `9254a0a1` | #2009 | An alert that the Alerts service refuses does not hold the ones behind it, and the three codes that its contract does not have are now ones it has | n/a | The Gateway's own outbox of alerts; an entry of the core raises its own alerts, with the codes of the contract, from its own store |  |
 | `642a565a3` | #2017 | The test of a private projection that is cut reads the number of its child only once it is whole | n/a | Only a test of the old engine, which raced on a slow machine; no behaviour changes |  |
 | `a2740f02` | #1124 | `topic_history`: from a paired human's Claude turn, words found in the completed exchanges of the topic, or of another owned one it names | ported | The `history` tool reads the conversation's own record in the core, on every harness and across its sessions. Shown by `tests/core_routes/topic_rows.py`. Reading another conversation is missing and recorded in the catalogue (`c-own-history`) | #2020 |
+| `6ccad776` | #2022 | DMK v4 retires the name HMK: the memory binding is taken with either schema, the Claude turn accepts the recall server with or without the `hmk_recall` alias | ported | The kit's `dmk_recall` custody (`adapters/kit/src/custody.rs`) and the core's writer (`scripts/core/dmk_curate_mcp.py`), each with its test | #2022 |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553

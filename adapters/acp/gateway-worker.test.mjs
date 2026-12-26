@@ -951,7 +951,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 
 // A DMK reader that answers for the binding it is given, after replacing the
 // owner's binding with one of another body when asked.
-async function fakeDmk(root, { delayMs = 0, replace = false } = {}) {
+async function fakeDmk(root, { delayMs = 0, replace = false, schema = 'hmk.deep-recall.binding/v1' } = {}) {
   const requests = join(root, 'dmk-requests.jsonl');
   const bindingFile = join(root, 'dmk-binding.json');
   const script = join(root, 'dmk_mcp.py');
@@ -969,7 +969,7 @@ time.sleep(${delayMs / 1000})
 print(json.dumps({"being_ref": binding["being_ref"], "body_ref": binding["body_ref"],
   "pools": [{"pool": binding["pools"][0]["name"], "result": {"status": "ok", "items": []}}]}))
 `, { mode: 0o600 });
-  const selected = { schema: 'hmk.deep-recall.binding/v1',
+  const selected = { schema,
     being_ref: body.beingRef, body_ref: 'fixture:agy', pools: [{ name: 'main' }] };
   await writeFile(bindingFile, JSON.stringify(selected), { mode: 0o600 });
   return { requests, selected,
@@ -1020,6 +1020,22 @@ test('the ACP recall proxy reads agy\'s exact call and explains a request it can
     assert.match(refused.content[0].text, /^read needs the pool and record_uid/);
   } finally {
     await proxy.close();
+  }
+});
+
+test('the ACP recall proxy takes the binding of DMK v4, and no other schema', async t => {
+  for (const [schema, taken] of [['dmk.deep-recall.binding/v1', true], ['dmk.deep-recall.binding/v2', false]]) {
+    const root = await mkdtemp(join(tmpdir(), 'acp-recall-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { requests, sharedMemory: selection } = await fakeDmk(root, { schema });
+    const proxy = await recallProxy(t, selection);
+    try {
+      const found = await proxy.recall({ action: 'search', query: 'phideus studio' });
+      assert.equal(found.isError !== true, taken, JSON.stringify([schema, found]));
+      if (!taken) await assert.rejects(readFile(requests), { code: 'ENOENT' });
+    } finally {
+      await proxy.close();
+    }
   }
 });
 
