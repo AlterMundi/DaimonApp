@@ -114,7 +114,7 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
 const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, call goal_resume now with `conversation` (goal_get is refused here, and not needed) and say what came of it. If it does not, resume nothing. Do nothing else of it again, with any tool.]";
 
 /// What the model reads after an input whose turn the pause of everything cut.
-const PAUSED_BEFORE: &str = "\n[core: you already had this, in a turn that was cut when the person paused everything for some minutes. The pause is over. Go on from where it was, and check before you repeat anything that has effects.]";
+const PAUSED_BEFORE: &str = "\n[core: you already had this, in a turn that was cut when the person paused everything for some minutes. Go on from where it was, and check before you repeat anything that has effects.]";
 
 /// What the model reads after a request whose turn was cut to set its project's
 /// conversation aside for an earlier release.
@@ -846,7 +846,7 @@ impl Core {
             trial,
             for_another: false,
             replaced_goal: None,
-            for_pause: None,
+            for_pause: false,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

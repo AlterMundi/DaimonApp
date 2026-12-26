@@ -19,9 +19,12 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, HoldId, Timestamp};
 use crate::model::{
-    AttemptState, Author, GoalStatus, InterruptReason, Original, PauseCut, PauseRecord, TurnResult,
+    AttemptState, Author, GoalStatus, InterruptReason, Original, PauseRecord, Phase, TurnResult,
     TurnState,
 };
+
+/// How much earlier than the order a clock may read, corrected as it runs.
+const CLOCK_SLIPS_MS: u64 = 60_000;
 
 /// How a conversation stands in the pause.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +45,7 @@ pub enum Paused {
 }
 
 impl Core {
-    /// The person paused everything until `until`; the door took it at `at`.
+    /// The person paused everything until `until`; they ordered it at `at`.
     /// The same order again changes nothing, and neither does one that is over.
     pub fn pause_everything(
         &mut self,
@@ -58,7 +61,12 @@ impl Core {
             if until <= core.now || conv.pause.as_ref().is_some_and(|p| p.order == order) {
                 return Ok(());
             }
-            let before = conv.pause.take().filter(|p| !p.lifted);
+            if conv.pause.as_ref().is_some_and(|p| p.lifted) {
+                // Its own clocks are settled before another begins.
+                core.pause_over(conversation);
+                conv = core.conversation(conversation)?;
+            }
+            let before = conv.pause.take();
             let since = before.map_or(core.now, |p| p.since);
             conv.pause = Some(PauseRecord {
                 order: order.into(),
@@ -76,7 +84,13 @@ impl Core {
                 let Some(t) = core.live_turn_of(&id) else {
                     continue;
                 };
-                let lost = t.state == TurnState::Recovering;
+                // The order was read late, and this answers what the person
+                // wrote after it.
+                let mut given = t.originals.iter().filter_map(|o| core.original(o).ok());
+                if !t.originals.is_empty() && given.all(|o| core.passes_pause(&o)) {
+                    core.freed(&id);
+                    continue;
+                }
                 core.request_interrupt(&t, InterruptReason::Hold);
                 let Some(mut t) = core.state.turns.get(&t.id).cloned() else {
                     continue;
@@ -86,7 +100,7 @@ impl Core {
                     && matches!(t.interrupt_requested, Some((_, InterruptReason::Hold)))
                 {
                     cut |= t.state != TurnState::Preparing;
-                    t.for_pause = Some(if lost { PauseCut::Lost } else { PauseCut::Running });
+                    t.for_pause = true;
                     core.put_turn(t);
                 }
             }
@@ -120,7 +134,7 @@ impl Core {
     #[must_use]
     pub fn pause_of(&self, conversation: &ConversationId) -> Option<&PauseRecord> {
         let pause = self.main_of(conversation)?.pause.as_ref()?;
-        (pause.until > self.now).then_some(pause)
+        (!over(pause, self.now)).then_some(pause)
     }
 
     /// Whether what comes by itself waits here for the end of the pause.
@@ -149,8 +163,11 @@ impl Core {
     }
 
     fn passes_pause(&self, o: &Original) -> bool {
-        self.pause_of(&o.conversation)
-            .is_some_and(|p| o.written_at() > p.at)
+        // By the surface's own date, to the second: when it was read says
+        // nothing of what came first.
+        let sent = o.envelope.as_ref().and_then(|e| e.sent_at);
+        let after = |p: &PauseRecord| sent.map_or(o.written_at() > p.at, |sent| sent >= p.at);
+        self.pause_of(&o.conversation).is_some_and(after)
             && o.consultation.is_none()
             && self.wrote_paired(o)
     }
@@ -177,17 +194,36 @@ impl Core {
         {
             return;
         }
-        let main = self.address_of(id);
-        let Some(mut conv) = self.state.conversations.get(&main).cloned() else {
-            return;
-        };
-        let Some(pause) = conv.pause.as_mut() else {
-            return;
-        };
-        pause.freed.push(id.clone());
-        self.put_conversation(conv);
+        self.freed(id);
         self.worker_again(id);
         self.halt(id);
+    }
+
+    fn freed(&mut self, id: &ConversationId) {
+        let main = self.address_of(id);
+        let conv = self.state.conversations.get(&main).cloned();
+        if let Some(mut conv) = conv
+            && let Some(pause) = conv.pause.as_mut()
+        {
+            pause.freed.push(id.clone());
+            self.put_conversation(conv);
+        }
+    }
+
+    /// The person stopped it: what the pause cut ends as with any Stop, and
+    /// no Resume gives it again.
+    pub(crate) fn drop_paused(&mut self, id: &ConversationId) {
+        let cut = self.queued_of(id).filter(|o| self.paused_before(o));
+        let cut: Vec<_> = cut.map(|o| o.id.clone()).collect();
+        for o in cut {
+            self.force_phase(&o, Phase::Interrupted);
+            self.release_obligation(&o);
+        }
+        // One that is still ending.
+        if let Some(mut t) = self.live_turn_of(id).filter(|t| t.for_pause) {
+            t.for_pause = false;
+            self.put_turn(t);
+        }
     }
 
     /// Workers that ended for a Stop or a pause begin again. A project's does
@@ -235,9 +271,9 @@ impl Core {
 
     /// The pauses whose date came, also while nobody served.
     pub(crate) fn pauses_due(&mut self) {
-        let over =
-            |c: &&crate::model::Conversation| c.pause.as_ref().is_some_and(|p| p.until <= self.now);
-        let all = self.state.conversations.values().filter(over);
+        let due =
+            |c: &&crate::model::Conversation| c.pause.as_ref().is_some_and(|p| over(p, self.now));
+        let all = self.state.conversations.values().filter(due);
         let due: Vec<ConversationId> = all.map(|c| c.id.clone()).collect();
         for id in due {
             self.pause_over(&id);
@@ -339,7 +375,7 @@ impl Core {
                 }
                 _ => false,
             };
-            t.for_pause.is_some() && ended(&t.state)
+            t.for_pause && ended(&t.state)
         })
     }
 
@@ -368,6 +404,12 @@ impl Core {
             change: change.into(),
         });
     }
+}
+
+/// Its date came, or the clock was set back to before the order: it never
+/// lasts longer than its length.
+fn over(pause: &PauseRecord, now: Timestamp) -> bool {
+    pause.until <= now || now.plus(CLOCK_SLIPS_MS) < pause.at
 }
 
 /// How long a clock that began at `from` stood still until `end`.

@@ -365,6 +365,35 @@ impl Sim {
         )
     }
 
+    /// The person's message, as Telegram dates it; it is received now.
+    pub fn say_sent(&mut self, conv: &str, text: &str, at: Timestamp) -> OriginalId {
+        self.seq += 1;
+        let update = serde_json::json!({"message": {"date": at.0 / 1_000}});
+        let t = self.t();
+        let received = self.core.receive(
+            t,
+            Incoming {
+                conversation: c(conv),
+                author: human(),
+                surface: Surface::Telegram,
+                kind: InputKind::Text,
+                text: text.into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: conv.into(),
+                    message: Some(format!("m{}", self.seq)),
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("u{}", self.seq)),
+                envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(&update)),
+                wake: daimon_core::model::WakeClass::Evidence,
+            },
+        );
+        self.drain();
+        received.unwrap().original
+    }
+
     /// A module's routine attention (#1823): a heartbeat, a report digest.
     pub fn routine(&mut self, conv: &str, text: &str) -> OriginalId {
         self.say_woken(

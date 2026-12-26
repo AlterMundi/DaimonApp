@@ -19,8 +19,8 @@ use crate::ids::{
 use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
-    ObligationState, Original, PauseCut, Phase, RefusalReason, RestoreCause, ResultPart,
-    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart, ReturnAddress,
+    SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 use crate::provenance::{Born, Provenance, Statement};
 
@@ -649,7 +649,7 @@ impl Core {
                 TurnResult::Completed { parts, files } => {
                     self.answer_late(&turn.id, &oid, parts, files);
                 }
-                TurnResult::Interrupted { .. } if turn.for_pause.is_some() => {
+                TurnResult::Interrupted { .. } if turn.for_pause => {
                     self.force_phase(&oid, Phase::Queued);
                 }
                 TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
@@ -891,9 +891,7 @@ impl Core {
                 for oid in &exposed {
                     // Given again once the pause is over; nobody is told that
                     // it ended, for it did not.
-                    if turn.for_pause.is_some()
-                        && !matches!(cause, InterruptCause::QuotaAfterWork { .. })
-                    {
+                    if turn.for_pause && !matches!(cause, InterruptCause::QuotaAfterWork { .. }) {
                         self.force_phase(oid, Phase::Queued);
                         continue;
                     }
@@ -1729,6 +1727,11 @@ impl Core {
                 {
                     self.recovering(t);
                 }
+                // It died by itself: the pause that had asked it to end did not
+                // see how it did.
+                _ if t.for_pause && link.ending.is_none() => {
+                    self.finish(&t.id, TurnResult::Uncertain);
+                }
                 _ => self.finish(&t.id, cut(&t)),
             }
         }
@@ -2027,8 +2030,9 @@ impl Core {
 /// The result of a turn whose worker is gone, where nothing says it.
 fn cut(turn: &Turn) -> TurnResult {
     match turn.interrupt_requested {
-        // It was gone before it was asked: how it ended is not known.
-        _ if turn.for_pause == Some(PauseCut::Lost) => TurnResult::Uncertain,
+        // What the pause cuts is given again, so its end has to be seen: here
+        // the entry or its worker died first, before the order or after it.
+        _ if turn.for_pause && turn.state == TurnState::Recovering => TurnResult::Uncertain,
         Some((_, InterruptReason::Human)) => TurnResult::interrupted(InterruptCause::WorkerEnded),
         Some((_, InterruptReason::Hold)) => TurnResult::interrupted(InterruptCause::Hold),
         _ => TurnResult::Uncertain,

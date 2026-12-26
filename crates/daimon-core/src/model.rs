@@ -222,7 +222,7 @@ pub struct Attachment {
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
 /// what it would lose. The core reads only `author`, `forwarded`, `quoted`,
-/// `client` and `taken_at`.
+/// `client`, `taken_at` and `sent_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -260,6 +260,10 @@ pub struct SurfaceEnvelope {
     /// running). Absent: not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_at: Option<Timestamp>,
+    /// When its author sent it, as the surface dates it (Telegram: to the
+    /// second). Absent: the surface does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Timestamp>,
 }
 
 /// The client a person wrote from and its class of device, in the client's
@@ -383,6 +387,7 @@ impl SurfaceEnvelope {
             quoted: None,
             client: None,
             taken_at: None,
+            sent_at: m["date"].as_u64().map(|s| Timestamp(s * 1_000)),
         }
     }
 }
@@ -951,18 +956,8 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_goal: Option<String>,
     /// The pause of everything cut it: what it carried is given again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub for_pause: Option<PauseCut>,
-}
-
-/// How the pause of everything (`crate::engine::pause`) found a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PauseCut {
-    /// At work: it ends because it was asked to.
-    Running,
-    /// Its worker was already gone: only its harness can say how it ended.
-    Lost,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_pause: bool,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).
@@ -2459,7 +2454,7 @@ pub struct StopRecord {
 pub struct PauseRecord {
     /// The order: its key at the door.
     pub order: String,
-    /// When the door took it: what the person wrote later is answered.
+    /// When the person ordered it: what they wrote later is answered.
     pub at: Timestamp,
     /// Its end.
     pub until: Timestamp,

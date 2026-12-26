@@ -821,6 +821,7 @@ impl Core {
         // A check out for its goal's wait is part of what may still run.
         self.cancel_checks(id);
         self.forget_cut(id);
+        self.drop_paused(id);
         let session = self.state.conversations.get(id).cloned();
         if let Some(t) = self.live_turn_of(id) {
             self.request_interrupt(&t, InterruptReason::Human);
@@ -1520,7 +1521,7 @@ impl Core {
                     trial,
                     for_another: false,
                     replaced_goal: None,
-                    for_pause: None,
+                    for_pause: false,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1588,9 +1589,7 @@ impl Core {
             TurnState::Finished { result, .. } => match result {
                 TurnResult::Uncertain => Some(true),
                 // A step of the goal: a message is given again, and says it.
-                TurnResult::Interrupted { .. } if t.for_pause.is_some() => {
-                    Some(t.originals.is_empty())
-                }
+                TurnResult::Interrupted { .. } if t.for_pause => Some(t.originals.is_empty()),
                 TurnResult::RefusedBeforeWork { .. } => None,
                 _ if self.routine_only(t) => None,
                 _ => Some(false),
@@ -1978,7 +1977,7 @@ impl Core {
             trial,
             for_another: false,
             replaced_goal: None,
-            for_pause: None,
+            for_pause: false,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);

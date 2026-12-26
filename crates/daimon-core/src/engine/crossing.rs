@@ -233,8 +233,10 @@ impl Core {
             (Some(link), _) if link.opened => link.since.map_or(Stands::Opens, Stands::Since),
             (_, Some((_, true))) => Stands::Account,
             (_, Some((2.., _))) => Stands::Fails,
-            // A Stop may end it.
-            (None, None) if conv.is_some_and(|c| c.stop.is_some()) => Stands::Alone,
+            // A Stop may end it, and so may the pause.
+            (None, None) if conv.is_some_and(|c| c.stop.is_some()) || self.must_rest(id) => {
+                Stands::Alone
+            }
             _ => Stands::Opens,
         }
     }

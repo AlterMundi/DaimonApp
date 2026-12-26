@@ -443,6 +443,9 @@ fn a_stop_and_a_resume_take_one_out_and_an_order_counts_once() {
     let t = s.t();
     s.core.resume_as(t, &c("c2"), human()).unwrap();
     s.drain();
+    // The Stop ended what had been cut: only what is asked now is served.
+    assert!(s.take_prepare(&ids[1]).is_none());
+    s.say("c2", "and this?");
     s.serve(&ids[1], "done");
     // One that is over is no order.
     let t = s.t();
@@ -519,4 +522,166 @@ fn a_harness_that_works_on_by_itself_is_ended_and_comes_back_for_the_person() {
     assert!(s.take_request(sid, on).is_none());
     until(&mut s, end);
     assert!(state(&s, "c1").is_none());
+}
+
+/// It is the same crash as just before the order: nobody saw the end.
+#[test]
+fn a_crash_after_the_order_leaves_it_uncertain_and_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), halts());
+    let sid = s.conversation("c1", "alpha");
+    let asked = s.say("c1", "pay it");
+    s.start(&sid);
+    let end = pause(&mut s, &["c1"]);
+    let now = s.now;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), halts(), now + 5_000);
+    s.boot(&sid);
+    rests(&mut s, &sid, None, &[]);
+    let uncertain = |s: &Sim| matches!(phase(s, &asked), Phase::Uncertain { .. });
+    assert!(uncertain(&s), "{:?}", phase(&s, &asked));
+    let told = |d: &daimon_core::model::Delivery| d.covers.contains(&asked);
+    assert!(s.obs().deliveries.iter().any(told), "it is told");
+    until(&mut s, end);
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none() && uncertain(&s));
+}
+
+/// The worker of a harness that cannot take its session up again.
+#[test]
+fn a_worker_that_dies_by_itself_after_the_order_leaves_it_uncertain() {
+    let caps = Capabilities {
+        resume: false,
+        ..halts()
+    };
+    let (mut s, ids) = sim(caps, &["c1"]);
+    let asked = s.say("c1", "pay it");
+    s.start(&ids[0]);
+    pause(&mut s, &["c1"]);
+    s.exit(&ids[0]);
+    let was = phase(&s, &asked);
+    assert!(matches!(was, Phase::Uncertain { .. }), "{was:?}");
+}
+
+/// The order is read late: what counts is when each message was sent.
+#[test]
+fn an_order_read_late_holds_only_what_was_sent_before_it() {
+    let caps = Capabilities {
+        steer: false,
+        ..halts()
+    };
+    let (mut s, ids) = sim(caps, &["c1", "c2", "c3"]);
+    s.advance(400_000);
+    let at = Timestamp(s.now / 1_000 * 1_000 - 100_000);
+    let (before, after) = (Timestamp(at.0 - 5_000), at.plus(5_000));
+    // One it wrote after the order is being answered: it goes on.
+    let answers = s.say_sent("c1", "and this?", after);
+    let (turn, _) = s.start(&ids[0]);
+    // Another waits behind a turn from before, which is cut.
+    let old = s.say_sent("c2", "build it", before);
+    let (built, _) = s.start(&ids[1]);
+    let waits = s.say_sent("c2", "are you there?", after);
+    for id in ["c1", "c2", "c3"] {
+        let now = s.t();
+        let until = at.plus(WINDOW);
+        s.core
+            .pause_everything(now, &c(id), "tg:1", at, until)
+            .unwrap();
+    }
+    s.drain();
+    let asked = |r: &Request| matches!(r, Request::Interrupt { .. });
+    assert!(s.take_request(&ids[0], asked).is_none(), "it was cut");
+    s.complete(&ids[0], &turn, "yes");
+    assert_eq!(phase(&s, &answers), Phase::Answered);
+    cut(&mut s, &ids[1], &built);
+    rests(&mut s, &ids[1], None, &[]);
+    let (turn, inputs) = s.start(&ids[1]);
+    assert_eq!((inputs.len(), text(&inputs)), (1, "are you there?"));
+    s.complete(&ids[1], &turn, "here");
+    assert_eq!(
+        (phase(&s, &waits), phase(&s, &old)),
+        (Phase::Answered, Phase::Queued)
+    );
+    // One sent before that is read only now waits.
+    rests(&mut s, &ids[2], None, &[]);
+    s.say_sent("c3", "start the chain", before);
+    s.advance(1_000);
+    assert!(s.take_prepare(&ids[2]).is_none());
+}
+
+/// The remedy that the order's answer gives for a chain that ran away.
+#[test]
+fn a_stop_in_the_pause_ends_what_was_cut_for_good() {
+    for still_ending in [false, true] {
+        let (mut s, ids) = sim(halts(), &["c1"]);
+        let sid = &ids[0];
+        let asked = s.say("c1", "run away");
+        let (turn, _) = s.start(sid);
+        let end = pause(&mut s, &["c1"]);
+        if !still_ending {
+            cut(&mut s, sid, &turn);
+        }
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        if still_ending {
+            cut(&mut s, sid, &turn);
+        }
+        rests(&mut s, sid, None, &[]);
+        until(&mut s, end);
+        let t = s.t();
+        s.core.resume_as(t, &c("c1"), human()).unwrap();
+        s.drain();
+        s.advance(60_000);
+        assert_eq!(phase(&s, &asked), Phase::Interrupted, "{still_ending}");
+        assert!(s.take_prepare(sid).is_none(), "{still_ending}");
+    }
+}
+
+#[test]
+fn a_clock_set_back_does_not_lengthen_it() {
+    let (mut s, _) = sim(halts(), &["c1"]);
+    s.advance(200_000_000);
+    pause(&mut s, &["c1"]);
+    assert!(s.core.paused(&c("c1")));
+    s.now -= 86_400_000;
+    let t = s.t();
+    s.core.tick(t).unwrap();
+    assert!(!s.core.paused(&c("c1")));
+}
+
+#[test]
+fn no_check_is_spent_with_a_resume_between_two_orders() {
+    let (mut s, ids) = sim(caps(), &["c1", "c2"]);
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    s.say("c1", "get a verdict");
+    let (turn, _) = s.start(&ids[0]);
+    consult(&mut s, &ids[0], &turn, "c2");
+    s.complete(&ids[0], &turn, "asked");
+    let deadline = |s: &Sim| s.obs().consultations[0].deadline.0;
+    let before = deadline(&s);
+    pause(&mut s, &["c1", "c2"]);
+    let t = s.t();
+    s.core.resume_as(t, &c("c1"), human()).unwrap();
+    s.advance(600_000);
+    let end = order(&mut s, &["c1", "c2"], "tg:2", WINDOW);
+    until(&mut s, end);
+    let stood = deadline(&s) - before;
+    assert!(stood >= 600_000 + WINDOW - 500, "{stood}");
+    let spent = s.obs().consultations[0].commission.clone();
+    assert_eq!(spent.map_or(0, |m| m.checks), 0);
+}
+
+/// While a release is tried, that one is not a session that fails to open.
+#[test]
+fn one_whose_harness_the_pause_ended_stands_alone() {
+    let (mut s, ids) = sim(halts(), &["c1"]);
+    pause(&mut s, &["c1"]);
+    rests(&mut s, &ids[0], Some("a subagent is at work"), &[]);
+    s.advance(config().interrupt_grace_ms + 1);
+    s.exit(&ids[0]);
+    s.advance(1_000);
+    assert_eq!(s.core.stands(&c("c1")), daimon_core::engine::Stands::Alone);
 }
