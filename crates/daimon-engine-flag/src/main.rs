@@ -6,6 +6,7 @@
 //! daimon-engine-flag STORE owner KEY
 //! daimon-engine-flag STORE owners
 //! daimon-engine-flag STORE waiting
+//! daimon-engine-flag STORE pause
 //! daimon-engine-flag STORE opener-worked
 //! daimon-engine-flag STORE new-topics
 //! daimon-engine-flag STORE bot-write BOT
@@ -182,6 +183,15 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "owner" => value(store.owner(&key()?)),
         "owners" => value(store.owners()),
         "waiting" => value(store.waiting()),
+        // The person's last pause of everything, and what each conversation
+        // says of it. Nothing here orders or ends one.
+        "pause" => match store.pause().map_err(|e| e.to_string())? {
+            Some(p) => {
+                let answers = store.pause_answers(&p.id).map_err(|e| e.to_string())?;
+                Ok(json!({"pause": p, "holds": p.holds(t), "conversations": answers}))
+            }
+            None => Ok(Value::Null),
+        },
         // The opener of the topics born here (scripts/topic/open_topic.py):
         // that it works, and its writes in the budget every entry shares.
         "opener-worked" => value(store.opener_worked(now())),

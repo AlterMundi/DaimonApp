@@ -45,19 +45,23 @@ def record(x, steps, note, seen=True):
     if not seen:
         return steps.append({'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': note})
     originals = [{k: o[k] for k in ('text', 'outcome', 'answers', 'attempts')} for o in x.observe()['originals']]
-    turns = [{k: t.get(k) for k in ('id', 'state', 'result')} for t in x.observe()['turns']]
+    turns = [{k: t.get(k) for k in ('id', 'state', 'result', 'originals', 'continuation', 'started_at', 'finished_at')} for t in x.observe()['turns']]
     steps.append({'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': note, 'sent': [m.get('text') for m in list(x.bot.sent)],
-                  'originals': originals, 'turns': turns})
+                  'originals': originals, 'turns': turns, 'kept': [k for c in x.observe()['conversations'] for k in c['kept_texts']]})
 
 
-def main():
+def twice(x, ask, note):
+    asked_and_cut(x, ask, note, pause=2 if fixture else 8, gone=6 if fixture else 25)
+
+
+def main(row=twice, shown='a question is answered once, and so is the turn the entry died in'):
     ask = (lambda text, how: f'{text} [fixture:{how}]') if fixture else (lambda text, how: text)
     steps = []
     with topic(route, None if fixture else lambda root: {'args': given}) as x:
         try:
-            asked_and_cut(x, ask, lambda note, seen=True: record(x, steps, note, seen), pause=2 if fixture else 8, gone=6 if fixture else 25)
+            row(x, ask, lambda note, seen=True: record(x, steps, note, seen))
             print(f'its harness{version(x)}', flush=True)
-            print(f'PASS {route}: a question is answered once, and so is the turn the entry died in', flush=True)
+            print(f'PASS {route}: {shown}', flush=True)
         except Exception:
             record(x, steps, 'it failed here')
             raise

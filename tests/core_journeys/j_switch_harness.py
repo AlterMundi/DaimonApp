@@ -161,7 +161,7 @@ def switched_and_back():
         [home] = wait('reference received it', lambda: received(ref, back))
         assert home['id'] != old_native, 'the archived session was reopened'
         assert home['seed'] == (f'Continuity seed: this conversation continues from native session {beta_native}'
-                                ' (archived read-only).'), home['seed']
+                                ' of beta (archived read-only). What was said there is read with the `history` tool of the daimon server, when earlier work of this conversation is needed.'), home['seed']
         assert not received(beta, back), 'the archived beta session received more'
         old = next(r for r in records(ref) if r['id'] == old_native)
         assert not any(h['original'] in {on_beta, after, back} for h in old['history']), 'the first session received more'

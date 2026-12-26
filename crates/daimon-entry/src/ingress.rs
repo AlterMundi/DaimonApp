@@ -30,7 +30,7 @@ use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
 use crate::pending::Ask;
 use crate::settings::Settings;
-use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pending, status};
+use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pause, pending, status};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +156,10 @@ pub(crate) fn run(
     let mut media = Media::new(handle, config);
     let mut checks = commands::Checks::default();
     let mut read = None;
+    let mut paused = pause::Seen::default();
     loop {
+        // Before any item: none begins work the person paused.
+        pause::pass(handle, config, flag, &mut paused);
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);
@@ -485,7 +488,9 @@ fn apply(
             })
         }
         Item::Media(..) => return false,
-        Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
+        Item::Request(request) => {
+            receive_request(handle, config, ledger::installed(), &request).map(|r| r.map(|_| ()))
+        }
         Item::Original(incoming) => {
             // A plain text of the person in the Topic may be the answer they
             // were asked for with a button of `/pending`.
@@ -895,8 +900,20 @@ fn who_asked(config: &Config, e: &JournalEntry) -> Option<(ReturnAddress, String
 pub(crate) fn receive_request(
     handle: &HostHandle,
     config: &Config,
+    flag: Option<&Flag>,
     request: &SessionRequest,
 ) -> Option<Result<String, CoreError>> {
+    // Without a list of projects no line of a request names one: it is text.
+    let projects = config.projects();
+    let named = daimon_core::project::asked_about(&request.text).filter(|_| projects.is_some());
+    let about = match named {
+        None => None,
+        Some(name) => match daimon_core::project::resolve(projects.as_deref(), name) {
+            Ok(id) => Some(id),
+            // Its sender is answered at once: nothing works on it here.
+            Err(unknown) => return Some(ledger::unknown_project(flag, config, request, &unknown)),
+        },
+    };
     let incoming = original(
         config,
         author(request),
@@ -918,7 +935,7 @@ pub(crate) fn receive_request(
     let key = format!("request:{}", request.instruction);
     call(handle, move |core, now| {
         core.apply_once(now, &key, |core, now| {
-            let fresh = !core.receive(now, incoming.clone())?.duplicate;
+            let fresh = !core.receive_about(now, incoming.clone(), about)?.duplicate;
             if let Some(post) = post.filter(|_| fresh) {
                 core.notify(now, home, post)?;
             }
@@ -1356,6 +1373,7 @@ pub(crate) fn resume_and_tell_goal(
         .goal(conv)
         .is_some_and(|g| g.status == GoalStatus::Paused);
     let was_stopped = core.stopped(conv);
+    let was_paused = core.paused(conv);
     let asked_before = core.resume_kept(conv);
     match core.resume_or_tell(now, conv, author.clone()) {
         // Without a home the core could not tell it: told below.
@@ -1381,6 +1399,10 @@ pub(crate) fn resume_and_tell_goal(
     }
     let goal = core.goal(conv).map(|g| (g.status, g.revision));
     let text = match goal {
+        _ if was_paused && !was_stopped => {
+            "Resumed: this conversation goes on. The others stay paused until the time that was set, or /resume all."
+                .to_string()
+        }
         Some((GoalStatus::Paused, _)) if !was_stopped => {
             "Nothing to resume: this conversation is not stopped. Its goal is paused: /goal resume continues it."
                 .to_string()

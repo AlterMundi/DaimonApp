@@ -107,8 +107,8 @@ mod session_goal;
 mod session_requests;
 mod silence;
 mod steer_modes;
+mod stop_all;
 mod stop_orders;
-mod stop_transaction;
 mod stopping;
 mod support;
 mod team_board;
@@ -829,14 +829,8 @@ impl App {
         });
         let restart_app = self.clone();
         tokio::spawn(async move {
-            if stopping::recover_restart(restart_app.clone())
-                .await
-                .is_err()
-            {
+            if stopping::recover_restart(restart_app).await.is_err() {
                 tracing::warn!("Explicit maintenance recovery unconfirmed; no input replayed");
-            }
-            if let Err(error) = stop_transaction::recover(restart_app).await {
-                tracing::error!(%error, "Global Stop transaction recovery unavailable");
             }
         });
         let heartbeat_app = self.clone();
@@ -918,8 +912,7 @@ impl App {
             return Ok(true);
         }
         if text.is_some_and(|t| {
-            t == "/stop all"
-                || t == "/stop status"
+            t == "/stop status"
                 || t == "/stop resume"
                 || t == "/stop release"
                 || t == "/stop restart"

@@ -1089,6 +1089,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         None,
     )
     .filter(|_| plain && control.is_none() && (selector.is_some() || !answers));
+    anyhow::ensure!(
+        !super::stop_all::typed_in_app(command.as_ref()),
+        super::stop_all::in_app_text(&app.shared)
+    );
     let flag = &app.shared.engine_flag;
     let capturing = !crate::engine_flag::EngineFlag::applying_one() && flag.enabled();
     // An original this engine already retained is its own: answered below

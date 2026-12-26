@@ -222,7 +222,7 @@ pub struct Attachment {
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
 /// what it would lose. The core reads only `author`, `forwarded`, `quoted`,
-/// `client` and `taken_at`.
+/// `client`, `taken_at` and `sent_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -260,6 +260,10 @@ pub struct SurfaceEnvelope {
     /// running). Absent: not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_at: Option<Timestamp>,
+    /// When its author sent it, as the surface dates it (Telegram: to the
+    /// second). Absent: the surface does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Timestamp>,
 }
 
 /// The client a person wrote from and its class of device, in the client's
@@ -383,6 +387,7 @@ impl SurfaceEnvelope {
             quoted: None,
             client: None,
             taken_at: None,
+            sent_at: m["date"].as_u64().map(|s| Timestamp(s * 1_000)),
         }
     }
 }
@@ -597,6 +602,85 @@ pub struct Original {
     /// for what only a turn of theirs alone may do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<OriginalId>,
+    /// The project a request named, or the one returned work was done for and
+    /// at which revision (#1914): what is said of it, never what a turn works
+    /// for ([`ConversationProject`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectMark>,
+}
+
+/// A project, and the revision of its guide some work was done at (#1914).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectMark {
+    /// The project's id.
+    pub id: String,
+    /// The revision, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+/// How the guide a turn worked with stood when its result came back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProjectState {
+    /// Nothing of the guide changed.
+    Current,
+    /// The guide changed since.
+    Changed {
+        /// The revision it is at now.
+        revision: String,
+        /// Its files that changed.
+        files: Vec<String>,
+    },
+    /// It could not be compared.
+    Unverified {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// The project a turn works for (#1914).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnProject {
+    /// The project's id.
+    pub id: String,
+    /// The revision of the guide it has. Absent: none could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Why that revision was not known to be current when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
+    /// The session has the guide at that revision once the turn read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
+    /// The harness compacted while it ran: what it was given is a summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacted: bool,
+    /// Whether the harness's own subagents get it. Absent: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<bool>,
+    /// How it stood at the return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_return: Option<ProjectState>,
+    /// The conversation's earlier history was gone when this turn began: it
+    /// had the guide and nothing of what was said before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
+    /// The turn goes on with work that left at other revisions, and the guide
+    /// changed since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub began: Vec<Began>,
+}
+
+/// The revision some work left at, when the guide changed before the turn
+/// that goes on with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Began {
+    /// The revision it left at.
+    pub revision: String,
+    /// The files that changed since. Absent: it cannot be compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
@@ -845,6 +929,17 @@ pub struct Turn {
     /// How many messages the turn completed while it ran (`message`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messages: u32,
+    /// The project it works for (#1914).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Box<TurnProject>>,
+    /// The project a private message it answers is about: that is not passed
+    /// on, so no guide was applied to the answer (#1784).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unguided: Option<String>,
+    /// What its result says of its project, as it stood when it came back:
+    /// written once, so every reader of the result is told the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_line: Option<crate::provenance::Statement>,
     /// The status line of its progress message (#1931).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_line: Option<StatusLine>,
@@ -860,6 +955,9 @@ pub struct Turn {
     /// place while nobody knew how the step ended: a notice names this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_goal: Option<String>,
+    /// The pause of everything cut it: what it carried is given again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_pause: bool,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).
@@ -1450,6 +1548,16 @@ pub struct Consultation {
     /// one an earlier release closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The project it is about (#1914). With a revision, it is external work
+    /// of the conversation's own, begun at that one; what a result was worked
+    /// at goes with the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectMark>,
+    /// The revision of the project's guide that the work that asked had: what
+    /// comes back is read against it. Written when the request leaves. Absent:
+    /// that work had no guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at: Option<String>,
     /// Whoever asked withdrew it, by its own word: what still comes for it is
     /// not given. Written with that word and never cleared. One closed with
     /// `declined` before a withdrawal existed was only closed.
@@ -1575,6 +1683,10 @@ pub struct Commission {
     /// handover: the originals belong to whoever asked, who may be elsewhere.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub texts: BTreeMap<OriginalId, String>,
+    /// The project and revision each of them was given with (#1914), carried
+    /// the same way.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub marks: BTreeMap<OriginalId, ProjectMark>,
     /// The checks made since it was asked. Never set back: the limit holds
     /// over its whole life.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -2104,6 +2216,21 @@ pub enum FenceReason {
     },
 }
 
+impl FenceReason {
+    /// Whether the next worker may open the session: one that does not is
+    /// tried again later each time.
+    #[must_use]
+    pub const fn next_worker_opens(&self) -> bool {
+        matches!(
+            self,
+            Self::IdentityMismatch { .. }
+                | Self::OpenFailed { .. }
+                | Self::Uncertain { .. }
+                | Self::NeedsProbe
+        )
+    }
+}
+
 /// Lifecycle of a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -2154,7 +2281,8 @@ pub struct Session {
     /// adapter told it: named in the seed of the session that follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
-    /// Where it worked last, kept once archived.
+    /// Where it worked last, kept once archived. In a session that serves a
+    /// project's conversation: where it still is, once its parent moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// The session it took the conversation back from (`Core::bind_session`),
@@ -2168,6 +2296,14 @@ pub struct Session {
     /// Why what the compaction pending now lost was not given at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_restored: Option<String>,
+    /// The revision of its project's guide that this native session has read
+    /// whole (#1914); absent again once the harness compacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    /// It was opened because the history of the one before is gone, and no
+    /// answer said so yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
 }
 
 /// What a session that was bound again did not see.
@@ -2205,6 +2341,9 @@ pub struct Restoration {
     /// The revision of the goal it names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<u64>,
+    /// The project it names, at the revision of its guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectMark>,
     /// The owner's files it names, with the digest of each as it was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<RestoredFile>,
@@ -2309,6 +2448,27 @@ pub struct StopRecord {
     pub paused_goal: Option<u64>,
 }
 
+/// The pause of everything (`crate::engine::pause`), as one conversation has
+/// it. It ends by its date, whoever is there to see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PauseRecord {
+    /// The order: its key at the door.
+    pub order: String,
+    /// When the person ordered it: what they wrote later is answered.
+    pub at: Timestamp,
+    /// Its end.
+    pub until: Timestamp,
+    /// Since when the clocks of this conversation stand still.
+    pub since: Timestamp,
+    /// The conversations whose harness was let go, to answer the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub freed: Vec<ConversationId>,
+    /// The person took this conversation out of it, by a Resume or a Stop
+    /// here. The others are still paused, and no check is counted on them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lifted: bool,
+}
+
 /// The identity the conversation is served as (a being in one embodiment).
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -2318,6 +2478,53 @@ pub struct Embodiment {
     pub being: String,
     /// The embodiment (body).
     pub embodiment: String,
+}
+
+/// The one record of what project a conversation works for (#1784, #1914).
+/// Written with the conversation and never worked out from anything else:
+/// every turn, subagent, request, worker and text of it has this one. Kept in
+/// a kind of its own, which an earlier release leaves alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConversationProject {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// Its project. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The conversation it is kept for: it answers in that one's name what is
+    /// asked there about its project, and nobody writes to it. Absent: it is
+    /// an ordinary one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ConversationId>,
+    /// The revision of the first guide it was given, written once. Which one
+    /// a turn has goes with the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Since when it has this project.
+    pub since: Timestamp,
+    /// Its owner's settings say another: it changes, with a new session, once
+    /// nothing is open here. What is open was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<WantedProject>,
+    /// Set aside so that an earlier release can serve: nothing starts here
+    /// and all of it stays, until this release starts again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<Timestamp>,
+    /// What ran when it was set aside: given again afterwards, if its turn
+    /// was seen to stop and no person stopped it since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<OriginalId>,
+    /// Why it opens a new session once nothing runs in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew: Option<String>,
+}
+
+/// The project an owner's settings give a conversation that has another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WantedProject {
+    /// It; absent, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A conversation (A.3 Conversation; today a topic).
@@ -2339,8 +2546,14 @@ pub struct Conversation {
     pub session: Option<SessionId>,
     /// Session revision.
     pub revision: u64,
-    /// The human's stop, when stopped.
+    /// The human's stop, when stopped. A conversation kept for a project has
+    /// none of its own, nor a `workspace`, nor is it an `arbiter`: its
+    /// parent's are its own ([`crate::engine::Core::stopped`]).
     pub stop: Option<StopRecord>,
+    /// The person paused everything for a time: this conversation's part of
+    /// it, and that of those it keeps for projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<PauseRecord>,
     /// Conversations it may consult (from signed membership, never a static
     /// list; F7). Updated by the membership module.
     pub reachable: Vec<ConversationId>,
@@ -2446,6 +2659,9 @@ pub struct Failures {
     /// When it is tried again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<Timestamp>,
+    /// The last one was of the harness's account.
+    #[serde(skip)]
+    pub account: bool,
 }
 
 impl Failures {

@@ -58,7 +58,7 @@ again. An assistant-proposed lifecycle change states target/action/reason and
 waits for human confirmation. A confirmation authorizes that proposal, not a
 different target or a later changed objective. This policy does not authorize
 unattended goal reactivation. Goal controls remain distinct from interruption;
-each global Stop still needs its own fresh explicit human request.
+a Stop of everything is ordered by the human alone, with `/stop all` in Telegram.
 
 ## Intended experience
 

@@ -215,31 +215,29 @@
         <div id="sessions"></div>
       </section>
       <section id="control" hidden aria-labelledby="control-title">
-        <details class="control-info">
-          <summary id="control-title">Stop scope</summary>
-          <p id="scope"></p>
-          <p class="note">
-            Pauses active goals and interrupts native turns. Native inactivity
-            does not certify that host subprocesses have stopped.
-          </p>
-        </details>
-        <button id="stop" type="button" class="stop" disabled>
-          Global Stop disabled
+        <h2 id="control-title">Stop everything</h2>
+        <p class="note">
+          Send /stop all in Telegram. It cannot be ordered from here, where it
+          cannot be told that it is you.
+        </p>
+        <button id="resume" type="button" class="stop" hidden disabled>
+          Resume owned sessions
         </button>
         <div id="receipt" role="status" aria-live="polite"></div>
       </section>
       <footer><span id="freshness"></span><span>Read-only session observation</span></footer>
     </main>
     <dialog id="confirm">
-      <h2 id="confirm-title">Stop these sessions?</h2>
+      <h2 id="confirm-title">Resume these sessions?</h2>
       <p id="confirm-scope"></p>
       <p id="confirm-detail">
-        Previously paused or blocked goals stay unchanged. Work remains in its
-        native history.
+        Continue formerly active work from retained history. Previously paused
+        or blocked goals stay unchanged. Subagent recovery is delegated to the
+        resumed parent.
       </p>
       <div class="dialog-actions">
-        <button id="cancel">Keep working</button
-        ><button id="approve" class="stop">Stop</button>
+        <button id="cancel">Not now</button
+        ><button id="approve" class="stop">Resume</button>
       </div>
     </dialog>
   </body>

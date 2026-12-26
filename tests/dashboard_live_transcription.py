@@ -257,7 +257,7 @@ class LiveTranscription(unittest.TestCase):
             self.assertEqual(result['source_sha256'],hashlib.sha256(wav_bytes(pcm)).hexdigest())
         value=json.loads((self.root/'prepared'/f'{self.ident}.json').read_text())
         self.assertEqual(value['text'],'Final words');self.assertEqual(value['capture_id'],self.ident)
-        self.assertEqual(value['binding'],self.binding);self.assertEqual(self.provider.calls,[])
+        self.assertEqual(value['binding'],self.binding);self.assertEqual(self.provider.resumes,[])
         self.assertFalse(list((self.root/'prepared').glob('*.wav')))
         self.assertTrue(Stream.opened[0].finished);self.assertTrue(Stream.opened[0].closed_event.wait(2))
         original=self.root/self.ident;original.write_bytes(wav_bytes(pcm));original.chmod(0o600)
@@ -306,7 +306,7 @@ class LiveTranscription(unittest.TestCase):
             self.assertEqual(value['type'], 'prepared')
             self.assertEqual(value['source_sha256'], hashlib.sha256(wav_bytes(pcm)).hexdigest())
         self.assertEqual(checks, 4)
-        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.provider.resumes, [])
 
     def test_preparation_timing_separates_final_provider_and_receipt_without_storage(self):
         finish = Stream.finish
@@ -333,7 +333,7 @@ class LiveTranscription(unittest.TestCase):
         receipt=read_json(self.root/'prepared'/f'{self.ident}.json')
         self.assertNotIn('timing',receipt)
         self.assertEqual(receipt['text'],'Final words')
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_selected_gemini_prepares_exact_original_with_no_dispatch(self):
         self.client.__exit__(None,None,None)
@@ -352,7 +352,7 @@ class LiveTranscription(unittest.TestCase):
                                hashlib.sha256(original.read_bytes()).hexdigest())
         self.assertEqual(value,{'text':'Final words','streaming_model':'gemini-3.5-transcribe-live'})
         self.assertEqual(Stream.opened[0].selected_provider,'gemini')
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def select_streaming_fallback(self):
         self.client.__exit__(None,None,None)
@@ -377,7 +377,7 @@ class LiveTranscription(unittest.TestCase):
         self.assertEqual(attempts,['gemini','qwen'])
         value=json.loads((self.root/'prepared'/f'{self.ident}.json').read_text())
         self.assertEqual(value['model'],'qwen-audio-3.0-realtime-plus')
-        self.assertEqual(value['audio_millis'],100);self.assertEqual(self.provider.calls,[])
+        self.assertEqual(value['audio_millis'],100);self.assertEqual(self.provider.resumes,[])
 
     def test_failed_gemini_setup_closes_it_before_selecting_qwen(self):
         self.select_streaming_fallback()
@@ -401,7 +401,7 @@ class LiveTranscription(unittest.TestCase):
             ws.send_bytes(b'\0\0');self.assertEqual(ws.receive_json()['type'],'unavailable')
         self.assertEqual([v.selected_provider for v in Stream.opened],['gemini'])
         self.assertFalse(list((self.root/'prepared').glob('*.json')))
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_caption_mode_never_prepares_canonical_text(self):
         self.client.__exit__(None,None,None)
@@ -416,7 +416,7 @@ class LiveTranscription(unittest.TestCase):
             ws.send_json({'type':'finish'});self.assertEqual(ws.receive_json()['type'],'unavailable')
         self.assertFalse(list((self.root/'prepared').glob('*.json')))
         self.assertFalse(Stream.opened[0].finished);self.assertTrue(Stream.opened[0].closed_event.wait(2))
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
         with self.open() as ws:
             ws.send_json(self.meta());self.assertEqual(ws.receive_json()['type'],'unavailable')
         self.assertEqual(len(Stream.opened),1,'A stale prepared-mode client must not select a different stream contract')
@@ -492,7 +492,7 @@ class LiveTranscription(unittest.TestCase):
                     second.send_json({'type':'finish'});self.assertFalse(second_entered.wait(.05),'A second filesystem writer cannot bypass the held first writer')
                     release.set();self.assertEqual(first.receive_json()['type'],'prepared');self.assertEqual(second.receive_json()['type'],'prepared')
             finally:release.set()
-        self.assertEqual(calls,[self.ident,other]);self.assertEqual(self.provider.calls,[])
+        self.assertEqual(calls,[self.ident,other]);self.assertEqual(self.provider.resumes,[])
 
     def test_asr_ready_partial_and_final_do_not_wait_for_analysis_startup(self):
         entered,cancelled=threading.Event(),threading.Event()
@@ -509,7 +509,7 @@ class LiveTranscription(unittest.TestCase):
             ws.send_bytes(b'\0\0'*1600);self.assertEqual(ws.receive_json()['type'],'partial')
             ws.send_json({'type':'finish'});self.assertEqual(ws.receive_json()['type'],'prepared')
         self.assertTrue(cancelled.wait(1),'Capture exit must cancel its pending analyzer startup')
-        self.assertTrue(Stream.opened[0].closed_event.wait(1));self.assertEqual(self.provider.calls,[])
+        self.assertTrue(Stream.opened[0].closed_event.wait(1));self.assertEqual(self.provider.resumes,[])
 
     def analysis(self):
         class Warm:
@@ -565,7 +565,7 @@ class LiveTranscription(unittest.TestCase):
                 ws.send_json({'type':'close'})
         self.assertEqual(len(warm.opened),1)
         self.assertEqual(Stream.opened,[])
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def shared_home(self):
         self.client.__exit__(None,None,None)
@@ -610,7 +610,7 @@ class LiveTranscription(unittest.TestCase):
         for stage in ('input_authorization','output_authorization'):
             self.assertGreaterEqual(value['timing'][stage]['max_ms'],20,stage)
         self.assertTrue(warm.opened[0].closed)
-        self.assertEqual(Stream.opened,[]);self.assertEqual(self.provider.calls,[])
+        self.assertEqual(Stream.opened,[]);self.assertEqual(self.provider.resumes,[])
 
     def test_shared_home_revocation_during_pending_audio_prevents_feed(self):
         home=self.shared_home();warm=self.analysis();entered=threading.Event();release=threading.Event();gate=False
@@ -631,7 +631,7 @@ class LiveTranscription(unittest.TestCase):
                     self.assertEqual(ws.receive_json()['type'],'unavailable')
             finally:release.set()
         self.assertEqual(warm.opened[0].pcm,b'');self.assertTrue(warm.opened[0].closed)
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_foreground_summary_separates_received_fed_analyzed_and_sent_without_payloads(self):
         warm=self.analysis();receive=warm.receive
@@ -664,7 +664,7 @@ class LiveTranscription(unittest.TestCase):
         self.assertEqual(value['timing']['input_authorization']['count'],4)
         self.assertEqual(value['timing']['output_authorization']['count'],3)
         self.assertNotIn('PRIVATE_',lines[0]);self.assertNotIn(self.csrf,lines[0])
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_foreground_summary_records_revoked_authorization_without_exception_details(self):
         warm=self.analysis()
@@ -679,7 +679,7 @@ class LiveTranscription(unittest.TestCase):
         self.assertEqual(value['failure_stage'],'input_authorization')
         self.assertEqual(value['received_pcm_bytes'],3200);self.assertEqual(value['fed_pcm_bytes'],0)
         self.assertEqual(value['analyzed_pcm_bytes'],0);self.assertEqual(value['delivered_pcm_bytes'],0)
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_foreground_analysis_stays_warm_between_utterance_boundaries(self):
         warm=self.analysis()
@@ -695,7 +695,7 @@ class LiveTranscription(unittest.TestCase):
             self.assertEqual(len(warm.opened),1)
             ws.send_json({'type':'close'})
         self.assertTrue(warm.opened[0].closed)
-        self.assertEqual(Stream.opened,[]);self.assertEqual(self.provider.calls,[])
+        self.assertEqual(Stream.opened,[]);self.assertEqual(self.provider.resumes,[])
         self.assertEqual(list((self.root/'prepared').glob('*.json')),[])
 
     def test_foreground_auth_revocation_capacity_and_actor_release(self):
@@ -719,7 +719,7 @@ class LiveTranscription(unittest.TestCase):
             with self.open_activity() as replacement:
                 replacement.send_json(self.meta(id=str(uuid.uuid4())));self.assertEqual(replacement.receive_json()['type'],'ready')
                 replacement.send_json({'type':'close'})
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_foreground_analysis_uses_existing_companion_voice_grants(self):
         warm=self.analysis();grants=Grants(self.config,self.provider)
@@ -736,7 +736,7 @@ class LiveTranscription(unittest.TestCase):
                         self.assertEqual(ws.receive_json()['type'],'ready')
                         grants.revoke(enrolled['grant_id'])
                         ws.send_bytes(b'\0'*3200);self.assertEqual(ws.receive_json()['type'],'unavailable')
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_distinct_asr_utterances_can_overlap_but_not_duplicate_or_exceed_global_bound(self):
         other=str(uuid.uuid4())
@@ -753,7 +753,7 @@ class LiveTranscription(unittest.TestCase):
             a=first.receive_json();b=second.receive_json()
             self.assertEqual((a['id'],b['id']),(self.ident,other))
             self.assertNotEqual(a['source_sha256'],b['source_sha256'])
-        self.assertEqual(len(Stream.opened),2);self.assertEqual(self.provider.calls,[])
+        self.assertEqual(len(Stream.opened),2);self.assertEqual(self.provider.resumes,[])
 
     def test_completed_receipt_is_immutable_and_requires_matching_audio(self):
         pcm=b'\0\0'*1600
@@ -840,7 +840,7 @@ class LiveTranscription(unittest.TestCase):
         finally:
             server.should_exit=True;thread.join(4);listener.close()
             self.assertFalse(thread.is_alive(),'Finite fixture server must stop after its socket closes')
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_optional_detection_shares_pcm_without_admitting_input(self):
         class Analysis:
@@ -863,10 +863,10 @@ class LiveTranscription(unittest.TestCase):
                 ws.send_bytes(pcm);events=[ws.receive_json(),ws.receive_json()]
                 self.assertEqual({v['type'] for v in events},{'partial','turn_activity'})
                 self.assertEqual(next(v for v in events if v['type']=='turn_activity')['id'],self.ident)
-                self.assertEqual(self.provider.calls,[]);self.assertEqual(Analysis.instance.pcm,pcm)
+                self.assertEqual(self.provider.resumes,[]);self.assertEqual(Analysis.instance.pcm,pcm)
                 ws.send_json({'type':'finish'});self.assertEqual(ws.receive_json()['type'],'prepared')
             self.assertTrue(Analysis.instance.closed)
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_detector_failure_keeps_existing_asr_and_original_boundary(self):
         from dashboard.turn_detection import DetectionUnavailable
@@ -879,7 +879,7 @@ class LiveTranscription(unittest.TestCase):
                 self.assertEqual(ws.receive_json()['type'],'ready')
                 ws.send_bytes(b'\0\0'*1600);self.assertEqual(ws.receive_json()['type'],'partial')
                 ws.send_json({'type':'finish'});self.assertEqual(ws.receive_json()['type'],'prepared')
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_analysis_pipe_failure_does_not_close_recognition(self):
         from dashboard.turn_detection import DetectionUnavailable
@@ -898,7 +898,7 @@ class LiveTranscription(unittest.TestCase):
                 ws.send_bytes(b'\0\0'*1600);self.assertEqual(ws.receive_json()['type'],'partial')
                 ws.send_json({'type':'finish'});self.assertEqual(ws.receive_json()['type'],'prepared')
             self.assertTrue(BrokenPipe.instance.closed)
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_explicit_credential_does_not_downgrade_to_cookie(self):
         with self.open() as ws:

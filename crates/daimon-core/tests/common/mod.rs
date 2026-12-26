@@ -7,7 +7,7 @@ use std::path::Path;
 
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Capabilities, ContractVersion, Descriptor, IdentityCheck,
-    InterruptSupport, NativeGoal, Request, TurnInput,
+    InterruptSupport, NativeGoal, RecoveredTurn, Request, TurnInput,
 };
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::ids::{
@@ -42,6 +42,10 @@ pub struct Sim {
     pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
     /// Checks the core cancelled.
     pub unwatched: Vec<u64>,
+    /// Looks at a project's guide the host was asked for and did not answer.
+    pub looks: Vec<(u64, String, Vec<String>)>,
+    /// Leaves them so (else the configured source answers at once).
+    pub hold_looks: bool,
 }
 
 pub fn caps() -> Capabilities {
@@ -104,6 +108,8 @@ impl Sim {
             seq: 0,
             watches: Vec::new(),
             unwatched: Vec::new(),
+            looks: Vec::new(),
+            hold_looks: false,
         };
         sim.drain();
         sim
@@ -128,6 +134,8 @@ impl Sim {
             seq: u32::try_from(now).unwrap(),
             watches: Vec::new(),
             unwatched: Vec::new(),
+            looks: Vec::new(),
+            hold_looks: false,
         };
         sim.drain();
         sim
@@ -152,7 +160,8 @@ impl Sim {
     }
 
     pub fn drain(&mut self) {
-        for e in self.core.take_effects() {
+        let mut effects = std::collections::VecDeque::from(self.core.take_effects());
+        while let Some(e) = effects.pop_front() {
             match e {
                 Effect::Start { session, harness } => self.started.push((session, harness)),
                 Effect::Send { session, request } => {
@@ -167,8 +176,37 @@ impl Sim {
                     check,
                     watch,
                 } => self.watches.push((conversation, check, watch)),
+                Effect::Recall {
+                    session,
+                    call,
+                    recall,
+                } => {
+                    self.core.recalled(&session, call, recall.run());
+                    effects.extend(self.core.take_effects());
+                }
                 Effect::Unwatch { check } => self.unwatched.push(check),
+                Effect::Look {
+                    look,
+                    project,
+                    since,
+                    ..
+                } => self.looks.push((look, project, since)),
             }
+        }
+        if !self.hold_looks {
+            self.look();
+        }
+    }
+
+    /// The host's looks at the guides, answered now.
+    pub fn look(&mut self) {
+        while !self.looks.is_empty() {
+            let (look, project, since) = self.looks.remove(0);
+            let source = self.core.config().projects.clone();
+            let found = source.expect("a source").look(&project, &since);
+            let t = self.t();
+            self.core.looked(t, look, &found).unwrap();
+            self.drain();
         }
     }
 
@@ -211,6 +249,28 @@ impl Sim {
 
     /// The worker of a session announces itself and opens.
     pub fn boot(&mut self, sid: &SessionId) {
+        self.boot_with(sid, Vec::new());
+    }
+
+    /// The same, with what the last process's worker left.
+    pub fn boot_with(&mut self, sid: &SessionId, recovered: Vec<RecoveredTurn>) {
+        self.describe(sid);
+        if self.take_open(sid) {
+            self.event(
+                sid,
+                AdapterEvent::Opened {
+                    native_session: format!("native-{sid}"),
+                    identity: IdentityCheck::Attestation {
+                        identity: "b@e".into(),
+                    },
+                    recovered,
+                },
+            );
+        }
+    }
+
+    /// Its worker is up, and is asked to open the session.
+    pub fn describe(&mut self, sid: &SessionId) {
         let caps = self
             .caps
             .get(sid)
@@ -222,6 +282,10 @@ impl Sim {
             .into_iter()
             .find(|c| c.session.as_ref() == Some(sid))
             .and_then(|c| c.harness)
+            .or_else(|| {
+                let started = self.started.iter().rev().find(|(s, _)| s == sid);
+                started.map(|(_, h)| h.0.clone())
+            })
             .unwrap_or_default();
         self.event(
             sid,
@@ -235,18 +299,6 @@ impl Sim {
                 },
             },
         );
-        if self.take_open(sid) {
-            self.event(
-                sid,
-                AdapterEvent::Opened {
-                    native_session: format!("native-{sid}"),
-                    identity: IdentityCheck::Attestation {
-                        identity: "b@e".into(),
-                    },
-                    recovered: Vec::new(),
-                },
-            );
-        }
     }
 
     pub fn take_open(&mut self, sid: &SessionId) -> bool {
@@ -311,6 +363,35 @@ impl Sim {
             audience,
             daimon_core::model::WakeClass::Evidence,
         )
+    }
+
+    /// The person's message, as Telegram dates it; it is received now.
+    pub fn say_sent(&mut self, conv: &str, text: &str, at: Timestamp) -> OriginalId {
+        self.seq += 1;
+        let update = serde_json::json!({"message": {"date": at.0 / 1_000}});
+        let t = self.t();
+        let received = self.core.receive(
+            t,
+            Incoming {
+                conversation: c(conv),
+                author: human(),
+                surface: Surface::Telegram,
+                kind: InputKind::Text,
+                text: text.into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: conv.into(),
+                    message: Some(format!("m{}", self.seq)),
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("u{}", self.seq)),
+                envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(&update)),
+                wake: daimon_core::model::WakeClass::Evidence,
+            },
+        );
+        self.drain();
+        received.unwrap().original
     }
 
     /// A module's routine attention (#1823): a heartbeat, a report digest.

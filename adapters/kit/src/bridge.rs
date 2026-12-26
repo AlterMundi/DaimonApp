@@ -149,6 +149,16 @@ pub fn restore_answer(context: Option<&str>) -> Value {
     })
 }
 
+/// A `SubagentStart` hook's answer, the same for Claude Code and Codex: what
+/// the subagent is given beside its brief, or nothing.
+#[must_use]
+pub fn subagent_answer(context: Option<&str>) -> Value {
+    context.map_or(json!({}), |text| {
+        json!({ "hookSpecificOutput": { "hookEventName": "SubagentStart",
+            "additionalContext": text } })
+    })
+}
+
 /// The hook helper: reads the hook input on standard input, asks the
 /// adapter and prints its answer for the harness. A hook that cannot reach
 /// the adapter prints nothing: the harness goes on as if no hook ran.

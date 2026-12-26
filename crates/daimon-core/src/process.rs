@@ -198,6 +198,15 @@ impl ProcessId {
         (tree.split_off(tree.len().min(1)), whole)
     }
 
+    /// Every process below this one, each with the number of its parent. An
+    /// error where that may not be all.
+    pub fn children_below(&self) -> io::Result<Vec<(Self, u32)>> {
+        let (tree, whole) = self.below(&all()?);
+        whole?;
+        let runs = tree.iter().filter(|s| s.runs);
+        Ok(runs.map(|s| (self.other(s), s.parent)).collect())
+    }
+
     fn other(&self, s: &Stat) -> Self {
         Self {
             pid: s.pid,

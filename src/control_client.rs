@@ -6,58 +6,7 @@ pub async fn run(config: &crate::config::Config, command: &str) -> Result<()> {
         .session_control
         .as_ref()
         .context("No receiving session_control configured")?;
-    if matches!(command.trim(), "all" | "stop all") {
-        if !GLOBAL_STOP_ENABLED {
-            bail!("{GLOBAL_STOP_DISABLED}");
-        }
-        confirm_global_stop_on_terminal()?;
-        return exchange_with(
-            &cfg.socket_path,
-            command,
-            serde_json::json!({"confirm": GLOBAL_STOP_CONFIRMATION, "origin": "human-terminal"}),
-        )
-        .await;
-    }
     exchange(&cfg.socket_path, command).await
-}
-
-/// Global Stop is off on every route until it is rewritten (human direction,
-/// 2026-12-10). On 2026-12-08 one left the heartbeat producer retired and alert
-/// attention dead for 17 hours after its hold was lifted. The rewrite is a
-/// bounded transaction (stop, fixed hold, automatic resume that re-arms and
-/// verifies every producer, revert and alert on failure), proven end to end on
-/// a fixture Gateway before this switch is turned back on.
-pub const GLOBAL_STOP_ENABLED: bool = false;
-
-/// The refusal every route gives while global Stop is disabled.
-pub const GLOBAL_STOP_DISABLED: &str = "Global Stop is disabled on every route (Telegram, dashboard, terminal client, owner socket, daimon tools) until it is rewritten as a bounded transaction that resumes and verifies by itself. Nothing was stopped. Stop one conversation with /stop or /interrupt in its topic. An existing operation still answers /stop status ID, /stop release ID and /stop resume ID.";
-
-/// The exact confirmation the receiver requires before a socket-side global Stop.
-pub const GLOBAL_STOP_CONFIRMATION: &str = "stop-all-owned-sessions";
-
-/// A global Stop holds every owned conversation, so the terminal client sends it
-/// only after a person types the confirmation at an interactive prompt. A
-/// script, agent or pipe has no terminal and is refused before any request.
-#[cfg(unix)]
-fn confirm_global_stop_on_terminal() -> Result<()> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        bail!(
-            "A global Stop needs a person at an interactive terminal (or Telegram /stop all). Nothing was stopped."
-        );
-    }
-    let mut err = std::io::stderr().lock();
-    write!(
-        err,
-        "This stops EVERY owned conversation and holds new messages until /stop release ID or /stop resume ID.\nType STOP ALL to confirm: "
-    )?;
-    err.flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    if line.trim() != "STOP ALL" {
-        bail!("Not confirmed. Nothing was stopped.");
-    }
-    Ok(())
 }
 
 /// Read the owner-only turn credential without putting its token in argv/output.

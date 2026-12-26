@@ -221,7 +221,7 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(submitted.options.headers["X-Dashboard-CSRF"],"server-csrf");
   assert.equal(submitted.options.headers.Authorization,access.authorization);
   const requestCount=client.requests.length;
-  await assert.rejects(vm.runInContext('api("stop",{nonce:"forbidden"})',client.context),/limited to your conversation/);
+  await assert.rejects(vm.runInContext('api("resume",{nonce:"forbidden"})',client.context),/limited to your conversation/);
   assert.equal(client.requests.length,requestCount);
   accessFile.files=[{size:400,text:async()=>JSON.stringify({...access,scope:"monitor_readonly"})}];await accessFile.handlers.change();
   assert.throws(()=>client.headers(),/conversation access file/);
@@ -233,7 +233,7 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(launch.requests[1].options.headers.Authorization, `Bearer ${fixtureToken}`);
   assert.equal(launch.nodes.get("#overview").textContent, "State unavailable");
   assert.equal(launch.nodes.get("#refresh").disabled, false);
-  assert.equal(launch.nodes.get("#stop").disabled, true);
+  assert.equal(launch.nodes.get("#resume").disabled, true);
   await launch.nodes.get("#refresh").handlers.click();
   assert.equal(launch.requests.filter((x) => x.route === "api/state").length, 2);
 
@@ -259,46 +259,38 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(auth.nodes.get("#refresh").disabled, true);
   assert.deepEqual(auth.requests.map((x) => x.route), ["api/session"]);
 
-  // A timed-out Stop remains uncertain and must never be auto-submitted again.
-  const stop = boot((route, options) => route === "api/session" ? ok()
-    : route === "api/stop" ? hung(options) : unavailable());
+  // A timed-out Resume remains uncertain and must never be auto-submitted again.
+  const resume = boot((route, options) => route === "api/session" ? ok()
+    : route === "api/resume" ? hung(options) : unavailable());
   await settle();
-  vm.runInContext('controlIntent = {kind:"stop"}', stop.context);
-  const approval = stop.nodes.get("#approve").handlers.click();
-  const stopDeadline = [...stop.timers.values()][0];
-  assert.equal(stopDeadline.milliseconds, 30000);
-  stopDeadline.callback();
+  const button = (op) => vm.runInContext(`controlButton(${JSON.stringify(op)}, false, 2)`, resume.context);
+  const stopped = {state:"stopped",operation:"op-A"};
+  button(stopped);
+  assert.equal(resume.nodes.get("#resume").disabled, false);
+  vm.runInContext('snapshot={stop:{state:"stopped",operation:"op-A"}}', resume.context);
+  resume.nodes.get("#resume").handlers.click();
+  resume.nodes.get("#cancel").handlers.click();
+  await resume.nodes.get("#approve").handlers.click();
+  assert.equal(resume.requests.filter((x) => x.route === "api/resume").length, 0);
+  resume.nodes.get("#resume").handlers.click();
+  const approval = resume.nodes.get("#approve").handlers.click();
+  const resumeDeadline = [...resume.timers.values()][0];
+  assert.equal(resumeDeadline.milliseconds, 30000);
+  resumeDeadline.callback();
   await approval;
-  assert.equal(stop.requests.filter((x) => x.route === "api/stop").length, 1);
-  assert.equal(stop.requests.find((x) => x.route === "api/stop").options.headers.Authorization, `Bearer ${fixtureToken}`);
-  assert.equal(vm.runInContext("pendingNonce", stop.context), "synthetic-action-nonce");
-  assert.match(stop.nodes.get("#feedback").textContent, /Check Stop status/);
-  assert.equal(stop.nodes.get("#stop").disabled, true);
-  // Observed Stop releases the pending Stop guard and offers the real Resume.
-  vm.runInContext('controlButton({state:"stopped",operation:"op-A"}, false, 2)', stop.context);
-  assert.equal(stop.nodes.get("#stop").textContent, "Resume owned sessions");
-  assert.equal(stop.nodes.get("#stop").disabled, false);
-  vm.runInContext('snapshot={stop:{state:"stopped",operation:"op-A"}}', stop.context);
-  stop.nodes.get("#stop").handlers.click();
-  assert.equal(stop.nodes.get("#approve").textContent, "Resume");
-  stop.nodes.get("#cancel").handlers.click();
-  assert.equal(stop.requests.filter((x) => x.route === "api/resume").length, 0);
-  // A real confirmation pins the observed operation, and uncertainty isn't replayed.
-  stop.nodes.get("#stop").handlers.click();
-  const continuation = stop.nodes.get("#approve").handlers.click();
-  await continuation;
-  const resumeRequest = stop.requests.find((x) => x.route === "api/resume");
-  assert.equal(JSON.parse(resumeRequest.options.body).operation, "op-A");
-  vm.runInContext('controlButton({state:"stopped",operation:"op-A"}, false, 2)', stop.context);
-  assert.equal(stop.nodes.get("#stop").disabled, true);
-  // Global Stop is disabled: after a resumed operation the button offers nothing new.
-  vm.runInContext('controlButton({state:"resumed",operation:"op-A"}, false, 2)', stop.context);
-  assert.equal(stop.nodes.get("#stop").disabled, true);
-  assert.equal(stop.nodes.get("#stop").textContent, "Global Stop disabled");
-  vm.runInContext('controlButton({state:"no_operation"}, false, 2)', stop.context);
-  assert.equal(stop.nodes.get("#stop").disabled, true);
-  for (const phase of ["stopping", "resuming", "partial", "unknown"])
-    assert.equal(vm.runInContext(`controlButton({state:"${phase}"}, false, 2); $("#stop").disabled`, stop.context), true);
+  const sentResume = resume.requests.filter((x) => x.route === "api/resume");
+  assert.equal(sentResume.length, 1);
+  assert.equal(sentResume[0].options.headers.Authorization, `Bearer ${fixtureToken}`);
+  assert.equal(JSON.parse(sentResume[0].options.body).operation, "op-A");
+  assert.equal(vm.runInContext("pendingNonce", resume.context), "synthetic-action-nonce");
+  assert.match(resume.nodes.get("#feedback").textContent, /Check its status/);
+  button(stopped);
+  assert.equal(resume.nodes.get("#resume").disabled, true);
+  // Nothing offers to stop everything, whatever an earlier Stop left.
+  for (const state of ["resumed", "no_operation", "stopping", "partial", "unknown"]) {
+    button({state,operation:"op-A"});
+    assert.deepEqual([resume.nodes.get("#resume").hidden, resume.nodes.get("#resume").disabled], [true, true]);
+  }
 
   // An unavailable native probe cannot suppress operational incidents/controls.
   // All producer text stays literal, and acknowledgment IDs survive rerender.
@@ -351,7 +343,7 @@ const hung = (options) => new Promise((resolve, reject) => {
   vm.runInContext('alerts('+JSON.stringify(operations)+')', independent.context);
   await activeArticle().children.at(-1).handlers.click();
   assert.equal(JSON.parse(independent.requests.filter((r) => r.route === "api/alerts/acknowledge").at(-1).options.body).request_id,original);
-  assert.equal(independent.requests.some((r) => r.route === "api/stop" || r.route === "api/resume"),false);
+  assert.equal(independent.requests.some((r) => r.route === "api/resume"),false);
   // A resolved incident disappears from the human's view: no history, badge, note or attention.
   const resolved = {...incident, projection:{...incident.projection,processing_state:"resolved"}};
   for (const shape of [{incidents:[],resolved_incidents:[resolved]},{incidents:[resolved],resolved_incidents:[resolved]}]) {
@@ -396,7 +388,7 @@ const hung = (options) => new Promise((resolve, reject) => {
   const disabledRecovery=vm.runInContext('recoveryLabel({enabled:false,state:"waiting",next_attempt_at:1})', independent.context);
   assert.match(disabledRecovery,/Disabled/);assert.doesNotMatch(disabledRecovery,/next check/);
   await require("./dashboard_health_ui.js")();
-  console.log("dashboard UI: hidden launch, retry, HTTP deadlines and uncertain Stop passed");
+  console.log("dashboard UI: hidden launch, retry, HTTP deadlines and uncertain Resume passed");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 
 // Run appearance recovery through the existing dashboard CI entrypoint.

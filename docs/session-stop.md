@@ -1,82 +1,78 @@
-# Coordinated Stop and Resume
+# Stop and Resume
 
-## Global Stop is disabled until it is rewritten
+## One conversation
 
-`/stop all` and every other global Stop route (the owner socket, including a
-confirmed dashboard or terminal request, the dashboard Stop button, the
-`--control CONFIG stop all` client, and a daimon's tools, which reach the
-receiver only through these routes) are refused before any effect, in any
-spelling (`all`, `stop all`, any case or spacing). Nothing is fenced, no
-operation is created and the admission epoch does not move. The human direction
-of 2026-12-10 keeps it off on every route, including a human-confirmed one,
-until it is rewritten.
+`/stop`, `/interrupt` or a typed stop order (`src/stop_phrase.rs`) stops the
+conversation where it is sent, and no other. It waits for `/resume`.
 
-Why: on 2026-12-08 a raw `all` on the owner socket started a global Stop.
-After the hold was lifted, the heartbeat producer stayed `binding_retired`
-(its configuration captured the pre-Stop admission epoch, and nothing re-arms it),
-so alert attention stopped for 17 hours. A Stop that leaves the system in a state
-that does not work is worse than no Stop. Every local process with the owner UID
-can reach the socket, so a socket field cannot prove that a human is present.
+## Everything on this host, for a time (`/stop all`)
 
-Global Stop returns only as a bounded transaction (`src/app/stop_transaction.rs`),
-which is implemented and stays switched off (`GLOBAL_STOP_ENABLED = false`) until
-the human turns it back on:
+The person sends exactly `/stop all` in Telegram. Every conversation of the new
+core on this host stops for 15 minutes, counted from the date of the message, and
+then goes on by itself. The design was approved on 26 December 2026. It replaces
+two others: the Stop of 2026-12-08, which held everything for 51 minutes, the
+person's messages with it, until somebody released it, and left the heartbeat dead
+for 17 hours (#1454); and the transaction of #1544, which never ran.
 
-1. Before the Stop moves the admission epoch, the transaction records every
-   heartbeat producer of the human and its state.
-2. The existing coordinator stops every owned conversation. If any is not
-   observed stopped, the transaction reverts at once.
-3. It holds for a fixed five minutes. Held messages are answered with the
-   operation ID, as before, and the human may still `/stop release ID` early.
-4. It resumes by itself through the existing Resume, which continues the work
-   that was active and never replays input.
-5. For up to two minutes it verifies the following, re-arming the heartbeat
-   producers on the current epoch and waking goal and quota recovery on every
-   pass:
-   - the operation is `resumed`;
-   - no target is still fenced;
-   - every producer that worked before the Stop observes again.
-6. If that does not verify, it reverts:
-   - releases the fence; nothing is replayed;
-   - re-arms the producers again;
-   - records the reason in `/stop status` (`transaction.detail`);
-   - raises a `global_stop` incident through the Gateway's alerts
-     outbox for the owner daimon.
+- **Switch:** `global_stop = true` in the Gateway's `[engine_flag]`. It is off by
+  default. Off, `/stop all` stops nothing, not even its own topic, and says so. Turn
+  it on only when every entry runs a release that reads the pause
+  (`daimon-release status`): an earlier one does not stop.
+- **Who:** the paired person alone, and only by their own message as the Bot API
+  gave it. A forward, a bot, another allowed user, the owner socket, the app, a
+  tool, a command, a session request or a repeated update writes nothing. This is
+  the one exception to C10, and only for ordering and ending it: how it stands is
+  read with `/stop all status` or `daimon-engine-flag STORE pause`. Any
+  process of the same user can write that store, as it can everything else here; a
+  row the Gateway did not write is told to the person at once.
+- **How:** the Gateway (`src/app/stop_all.rs`) writes one row, who and until when,
+  in the flag store that the entries share. Each entry
+  (`crates/daimon-entry/src/pause.rs`) reads it ten times a second, and before
+  it serves anything, and gives it to its core
+  (`crates/daimon-core/src/engine/pause.rs`). Nothing coordinates it, no input
+  captures a number, and nobody has to end it.
+- **What stops:** the turn that runs, what the harness runs by itself, and
+  the goal's steps. Requests, returns, the heartbeat and alerts for a model wait in
+  order. A command left in the background goes on and is named.
+- **What does not:** what the person writes after the order is answered, in that
+  conversation alone. After is by the date Telegram gives each message, however late
+  the order or the message is read. A step of the goal that had taken that message in
+  is cut, and the message is given again at once. A harness that was let go to answer
+  is not held again: what it left in the background may wake it before the end, and a
+  subagent that already ran beside such an answer goes on. The answer to the order
+  names both; `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
+  other beings, services and the Gateway are not touched; the answer names the host
+  it reached and claims no more.
+- **No clock runs against anybody:** no commission is checked or goes to `blocked`,
+  no wait expires, no goal is reported as failing for that time. Every date is later
+  by as long as it stood still.
+- **The end:** its date, also where nothing was running to see it. A clock that is
+  set back does not lengthen it. A turn that was cut
+  with an observed end is given again, once, saying that it was cut. One whose
+  end is not known, as when its entry died before or after the order, stays
+  uncertain, is told and is not given again. Requests between
+  conversations stay open and go on.
+- **A chain that ran away** goes on after the pause. The remedy is `/stop` in that topic
+  during it: that is the ordinary Stop, which outlasts the pause, and no `/resume`
+  gives again what the pause had cut there.
+- `/resume all` ends it early for all, and `/resume` for one topic. Topics that
+  were stopped apart stay stopped.
 
-The transaction is retained in `bot_state` (`stop_transaction:ID`). After a
-restart, an operation still in its hold resumes when the hold ends. One that the
-restart left unconfirmed is reverted. A global Stop therefore never waits for a
-human to make the system work again.
+What the person sees: one message at once, and another when every entry has answered
+or after 60 seconds. It says how many stopped, by name which have not yet, which
+do not answer, and which have no process. Stopped is only what an entry saw end.
 
-The fixture-Gateway journey the switch depends on is
-`global_stop_transaction_resumes_rearms_and_verifies_by_itself` in
-`src/app/tests.rs`. On an idle native App Server it stops and holds two topics
-and shows the heartbeat producer retired by the Stop's epoch. After the hold it
-shows the automatic resume, the re-armed producer, the verified transaction and
-no alert. Its companions cover the revert with an alert, the revert after a
-restart, and the real `/stop all` route. Only a test on its own thread can open
-the gate. Turning global Stop back on in production is a separate decision of
-the human, made by flipping `GLOBAL_STOP_ENABLED`.
+`daimon-entry rollback-check` holds a move to a release that does not read the pause
+while it lasts, also when the order came with nobody serving the topic, and says
+until when (`until`). `start-topic` waits for that and asks
+again: it is no reason to leave a topic stopped.
 
-Still available:
+## An operation an earlier release left
 
-- per-topic `/stop` and `/interrupt`, and the typed stop order in a topic
-  (`src/stop_phrase.rs`), which never leave their topic;
-- `/stop status ID`, `/stop release ID` and `/stop resume ID` for an operation
-  that already exists, so a conversation held by an earlier Stop can be released.
-
-The rest of this page describes the coordinator that the bounded transaction will
-reuse. Its `/stop all` entry is currently refused.
-
-`/stop all` controls the requesting allowed human's registered conversations in
-this receiving provider. `/stop status [ID]` reports the operation and
-`/stop resume [ID]` requests continuation. An omitted ID selects that human's
-latest operation. Bare `/stop` retains the existing single-turn cancellation.
-
-The provider requires the existing shared native App Server. It never starts a
-replacement server, consumes another bot or infers ownership from a harness
-account. Native histories, settings, identities, goals, pending records and
-polling offsets remain in their existing stores.
+The old engine stopped all of a person's conversations with an operation that had
+to be resumed. Nothing begins one any more. `/stop status ID`, `/stop resume ID`
+and `/stop release ID` still serve one that is retained, and the rest of this page
+describes it.
 
 Stop first persists an owner-scoped admission fence and target snapshots.
 Journal admission captures a durable ownership epoch before attachment downloads
@@ -156,22 +152,16 @@ Installing or reading a skill does not configure/start this listener.
 The connect-only client uses the same receiving provider as Telegram:
 
 ```text
-telecodex --control RECEIVING_CONFIG stop all
 telecodex --control RECEIVING_CONFIG stop status OPERATION_ID
 telecodex --control RECEIVING_CONFIG stop resume OPERATION_ID
 telecodex --control RECEIVING_CONFIG stop restart OPERATION_ID
 ```
 
-`stop all` asks for `STOP ALL` at an interactive terminal and refuses without
-one, so a script, pipe or agent cannot send it. On the socket itself a global Stop
-(`all` or `stop all`) is accepted only with a client nonce,
-`"confirm":"stop-all-owned-sessions"` and an `origin` of `human-terminal` or
-`dashboard`; anything else is refused before any effect. A bare `all` is never
-a listing: on 2026-12-08 an agent probe sent `{"command":"all"}` expecting
-sessions and held every conversation for 51 minutes. Telegram `/stop all` is the
-human's own message and keeps its existing path. Each held message is answered
-with the holding operation's ID and the `/stop release ID` and `/stop resume ID`
-commands, so a hold is never silent.
+No command here stops everything. `all` and `stop all`, in any spelling, are refused
+before any effect: on 2026-12-08 an agent's probe sent `{"command":"all"}`
+expecting a listing and held every conversation for 51 minutes. A message
+held by a retained operation is answered with its ID and the `/stop release ID`
+and `/stop resume ID` commands.
 
 It starts no bot or model. Invoking it from an existing native conversation does
 not make an unregistered CLI/Hermes session an authorized target. Other bodies

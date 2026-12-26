@@ -33,10 +33,11 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
     Attachment, AttemptState, AttemptVia, Audience, Author, Commission, CommissionState,
     ConsultScope, Consultation, ConsultationState, Conversation, InputKind, Obligation,
-    ObligationState, Original, Phase, Receipts, Report, ReportState, ResultPart, ReturnAddress,
-    Surface, TakenOff, TaskEnd, Turn, TurnKind, TurnResult, TurnState, Visibility, Wait, WaitBy,
-    WakeClass, WakeOn, short_time,
+    ObligationState, Original, Phase, ProjectMark, Receipts, Report, ReportState, ResultPart,
+    ReturnAddress, Surface, TakenOff, TaskEnd, Turn, TurnKind, TurnResult, TurnState, Visibility,
+    Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
+use crate::provenance::{Born, Provenance, Told};
 
 /// The longest a check is put off.
 const CHECK_MAX: u64 = 24 * 60 * 60 * 1000;
@@ -53,6 +54,10 @@ const PRIVATE: &str =
 const ANSWERED: &str = "The person answered it.";
 /// How much of a question a reminder repeats.
 const QUOTED: usize = 300;
+/// What is shown to the human of a blocked commission's words, in characters.
+const SHOWN: usize = 1_000;
+/// Why a report no turn carries has no revision.
+const REPORTED_APART: &str = "it was reported apart from the turn that worked on it";
 /// The key of a reminder to an executor, before the commission's id.
 const REMINDER: &str = "reminder:";
 
@@ -78,6 +83,11 @@ fn outside_request(o: &Original) -> Option<&str> {
         Author::Session { request, .. } => Some(request),
         _ => None,
     }
+}
+
+/// Whether nothing works on it, nor will by itself.
+fn rests(o: &Original) -> bool {
+    o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. })
 }
 
 fn is_reminder(o: &Original) -> bool {
@@ -134,10 +144,10 @@ impl Core {
     /// Whether something may be done for a commission of this conversation:
     /// it is served here, not stopped, and not a copy under a handover.
     pub(crate) fn commission_runs(&self, conversation: &ConversationId) -> bool {
-        self.state
-            .conversations
-            .get(conversation)
-            .is_some_and(|c| c.stop.is_none())
+        self.state.conversations.contains_key(conversation)
+            && !self.stopped(conversation)
+            && !self.paused(conversation)
+            && !self.is_aside(conversation)
             && self.handover_holds(conversation).is_empty()
     }
 
@@ -158,7 +168,7 @@ impl Core {
             .asked
             .iter()
             .filter_map(|cid| self.state.consultations.get(cid))
-            .filter(|c| c.deadline <= now)
+            .filter(|c| c.deadline <= now && !self.clocks_stand(&c.from))
             .cloned()
             .collect();
         for c in asked {
@@ -173,6 +183,7 @@ impl Core {
                 self.state
                     .originals
                     .get(oid)
+                    .filter(|o| !self.clocks_stand(&o.conversation))
                     .and_then(|o| o.commission.as_ref()?.check_at)
                     .is_some_and(|at| at <= now)
             })
@@ -226,13 +237,10 @@ impl Core {
         c.commission = Some(m);
         self.put_consultation(c.clone());
         // One nobody works on any more is its executor's to finish.
-        let rests = here
-            && self.state.originals.get(&c.request).is_some_and(|o| {
-                o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. })
-            });
-        if rests {
+        if here && self.state.originals.get(&c.request).is_some_and(rests) {
             let request = c.request.clone();
-            return self.remind(&request, &id, checks, state);
+            let m = c.commission.unwrap_or_default();
+            return self.remind(&request, &id, &m);
         }
         // Neither is one answered from outside this core: its own entry reminds
         // it, or the ledger pass asks the old engine once more.
@@ -280,7 +288,9 @@ impl Core {
         } else {
             "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
         };
-        let author = Author::Conversation { id: c.to.clone() };
+        let author = Author::Conversation {
+            id: self.asked_as(&c),
+        };
         let rid = self.queue_message(&c, text.into(), author, WakeClass::Evidence, None);
         c.state = ConsultationState::Expired { original: rid };
         let consultation = c.id.clone();
@@ -294,7 +304,7 @@ impl Core {
         let (id, next) = (&c.id, short_time(c.deadline));
         let head = format!(
             "[core] Check {checks} of {of} of commission {id}, {}",
-            Self::named(c)
+            self.named(c)
         );
         let ways = format!(
             "It is checked again at {next}. If it no longer matters, or you have what you need, call report with commission {id}, state done or declined."
@@ -334,13 +344,36 @@ impl Core {
         }
     }
 
+    /// Who a commission was asked to, as its owner knows them: one kept for a
+    /// project is known to its own parent only.
+    fn asked_as(&self, c: &Consultation) -> ConversationId {
+        let at = self.address_of(&c.to);
+        if at == c.from { c.to.clone() } else { at }
+    }
+
+    /// How one that waits for the person is named to them.
+    fn item_name(&self, c: &Consultation) -> String {
+        let own = c.commission.as_ref().and_then(|m| m.label.clone());
+        own.filter(|_| for_person(c)).unwrap_or_else(|| {
+            if c.visibility == Visibility::Private {
+                format!("asked to {}", self.asked_as(c))
+            } else {
+                self.named(c)
+            }
+        })
+    }
+
     /// How a commission is named to its owner.
-    fn named(c: &Consultation) -> String {
+    fn named(&self, c: &Consultation) -> String {
         match (&c.commission, c.wait()) {
             (Some(Commission { label: Some(l), .. }), None) => format!("«{l}»"),
             (Some(Commission { label: Some(l), .. }), Some(_)) => format!("your worker «{l}»"),
             (_, Some(w)) => format!("your wait «{}»", clip(&w.reason, LABEL_MAX)),
-            _ => format!("asked to {} («{}»)", c.to, clip(&c.question, 80)),
+            _ => format!(
+                "asked to {} («{}»)",
+                self.asked_as(c),
+                clip(&c.question, 80)
+            ),
         }
     }
 
@@ -348,7 +381,7 @@ impl Core {
     /// human once. Nothing more is checked; whatever still comes reopens it.
     fn checks_ran_out(&mut self, c: &Consultation) {
         let (id, checks) = (&c.id, c.commission.as_ref().map_or(0, |m| m.checks));
-        let named = Self::named(c);
+        let named = self.named(c);
         let rest = c.wait().map_or_else(
             || format!("{} An answer that still comes reopens it. You can consult it again,", self.last_word(c)),
             |w| {
@@ -375,23 +408,19 @@ impl Core {
     /// Shows a blocked commission to the human, at its owner's home.
     /// What two conversations agreed to keep between them is not repeated.
     fn show(&mut self, c: &Consultation, why: &str) {
-        let text = Self::blocked_text(c, why);
+        let text = self.blocked_text(c, why);
         self.notice_home(&c.from, c.original.iter().cloned().collect(), text);
     }
 
-    fn blocked_text(c: &Consultation, why: &str) -> String {
+    fn blocked_text(&self, c: &Consultation, why: &str) -> String {
         if c.visibility == Visibility::Private {
             format!(
                 "Blocked: commission {}, asked to {}. What was said is private between the two conversations; this one was told why.",
-                c.id, c.to
+                c.id,
+                self.asked_as(c)
             )
         } else {
-            format!(
-                "Blocked: commission {}, {}: {}",
-                c.id,
-                Self::named(c),
-                clip(why, 1_000)
-            )
+            format!("Blocked: commission {}, {}: {}", c.id, self.named(c), why)
         }
     }
 
@@ -412,7 +441,7 @@ impl Core {
                     } else {
                         short.to_string()
                     },
-                    what: item_name(c),
+                    what: self.item_name(c),
                     why: if c.visibility == Visibility::Private {
                         PRIVATE.to_string()
                     } else {
@@ -424,11 +453,13 @@ impl Core {
     }
 
     fn blocked(&self, conv: &ConversationId) -> Vec<&Consultation> {
+        // What one kept for a project needs of the person is asked here too.
+        let at = self.family(conv);
         let mut blocked: Vec<&Consultation> = self
             .state
             .consultations
             .values()
-            .filter(|c| &c.from == conv && c.state == ConsultationState::Open)
+            .filter(|c| at.contains(&c.from) && c.state == ConsultationState::Open)
             .filter(|c| c.stand() == CommissionState::Blocked)
             .collect();
         blocked.sort_by(|a, b| (a.opened_at, &a.id).cmp(&(b.opened_at, &b.id)));
@@ -596,11 +627,12 @@ impl Core {
     #[must_use]
     pub fn settled_items(&self, conv: &ConversationId) -> Vec<Settled> {
         let limit = self.config.commission_checks;
+        let at = self.family(conv);
         let mut ended: Vec<Settled> = self
             .state
             .consultations
             .values()
-            .filter(|c| &c.from == conv && c.state != ConsultationState::Open)
+            .filter(|c| at.contains(&c.from) && c.state != ConsultationState::Open)
             .filter_map(|c| {
                 let m = c.commission.as_ref()?;
                 let asked = m.reports.iter().rfind(|r| r.state == ReportState::Blocked);
@@ -622,7 +654,7 @@ impl Core {
                 let private = c.visibility == Visibility::Private;
                 Some(Settled {
                     id: c.id.clone(),
-                    what: item_name(c),
+                    what: self.item_name(c),
                     why: if private {
                         Some(PRIVATE.to_string())
                     } else {
@@ -678,7 +710,7 @@ impl Core {
                 let state = c.commission.as_ref().map(|m| m.state);
                 (state == Some(CommissionState::Declined)) == cancelled
             };
-            let name = |c: &Consultation| format!("commission {}, {}", c.id, Self::named(c));
+            let name = |c: &Consultation| format!("commission {}, {}", c.id, self.named(c));
             let named: Vec<String> = news.iter().filter(of).map(name).collect();
             named.join("; ")
         };
@@ -744,7 +776,7 @@ impl Core {
             .dedup
             .get(&(conversation.clone(), key.to_string()))
             .and_then(|o| self.state.originals.get(o))
-            .is_some_and(|o| !o.phase.is_terminal() && !matches!(o.phase, Phase::Unanswered { .. }))
+            .is_some_and(|o| !rests(o))
     }
 
     /// Whether external work of this conversation, registered for that
@@ -775,7 +807,9 @@ impl Core {
         else {
             return;
         };
-        if self.unread_check(&o.conversation, &format!("{REMINDER}{id}:{}", m.checks))
+        // It waits for its turn or runs: that turn may close it.
+        if !rests(&o)
+            || self.unread_check(&o.conversation, &format!("{REMINDER}{id}:{}", m.checks))
             || self.works_for(&o.conversation, &id)
         {
             m.check_at = Some(self.check_after(0));
@@ -783,7 +817,7 @@ impl Core {
             return self.put_original(o);
         }
         m.checks += 1;
-        let (checks, state) = (m.checks, m.state);
+        let checks = m.checks;
         if checks >= self.config.commission_checks {
             // Whoever asked is told, and shows it to its human.
             m.state = CommissionState::Blocked;
@@ -805,19 +839,20 @@ impl Core {
             return self.commission_moved(&conversation, &id, CommissionState::Blocked);
         }
         m.check_at = Some(self.check_after(checks));
-        o.commission = Some(m);
+        o.commission = Some(m.clone());
         self.put_original(o);
-        self.remind(oid, &id, checks, state);
+        self.remind(oid, &id, &m);
     }
 
     /// Wakes the executor of a commission that it did not close: the request
     /// once more, as a request, so what it answers goes to whoever asked.
-    fn remind(&mut self, request: &OriginalId, id: &str, n: u32, state: CommissionState) {
+    fn remind(&mut self, request: &OriginalId, id: &str, m: &Commission) {
         let Some(mut o) = self.state.originals.get(request).cloned() else {
             return;
         };
-        let last = match state {
-            CommissionState::Progress => "you reported progress",
+        let n = m.checks;
+        let last = match m.state {
+            CommissionState::Progress if !self.cut_since(&o, m) => "you reported progress",
             CommissionState::Answered => "you answered without a report",
             _ => "the turn that had it was cut, and may have done part of it",
         };
@@ -851,6 +886,22 @@ impl Core {
         self.put_original(o);
     }
 
+    /// Whether the turn that had the request was cut and no later one said
+    /// where it stands: what the core reported of it meanwhile, or that turn
+    /// itself, is no word of what was done.
+    fn cut_since(&self, o: &Original, m: &Commission) -> bool {
+        let cut = matches!(
+            o.phase,
+            Phase::Interrupted | Phase::Uncertain { .. } | Phase::Reconciliation { .. }
+        );
+        let had = |t: &TurnId| {
+            let mut given = o.attempts.iter().filter_map(|a| self.state.attempts.get(a));
+            given.any(|a| &a.turn == t)
+        };
+        let last = m.reports.last().and_then(|r| r.turn.as_ref());
+        cut && last.is_none_or(had)
+    }
+
     // ---- results --------------------------------------------------------
 
     /// A result of a commission reaches whoever asked: closed by `done` or
@@ -859,7 +910,7 @@ impl Core {
     pub(crate) fn give_result(
         &mut self,
         cid: &ConsultationId,
-        text: String,
+        told: &Told,
         state: CommissionState,
         key: Option<ReturnKey>,
     ) -> Option<OriginalId> {
@@ -874,8 +925,7 @@ impl Core {
             CommissionState::Answered if c.scope == ConsultScope::Arbiter => CommissionState::Done,
             other => other,
         };
-        let why = text.clone();
-        let rid = self.queue_return(&c, text, key);
+        let rid = self.queue_return(&c, told, key);
         let mut c = self.state.consultations.get(cid).cloned()?;
         let mut m = c.commission.take().unwrap_or_default();
         // Shown once: both sides' checks may run out.
@@ -896,7 +946,7 @@ impl Core {
                 consultation: cid.clone(),
             });
         } else if state == CommissionState::Blocked && !shown {
-            self.show(&c, &why);
+            self.show(&c, &told.shortened(|t| clip(t, SHOWN)));
         }
         Some(rid)
     }
@@ -914,9 +964,10 @@ impl Core {
     pub(crate) fn queue_return(
         &mut self,
         c: &Consultation,
-        mut text: String,
+        told: &Told,
         key: Option<ReturnKey>,
     ) -> OriginalId {
+        let mut text = told.text().to_string();
         let before = c.last_return().and_then(|r| self.state.originals.get(r));
         let first = before.is_none();
         let from = before.map_or(c.opened_at, |r| r.receipts.reception);
@@ -947,13 +998,16 @@ impl Core {
         if !since.is_empty() {
             text = format!("{text}{CORRECTIONS}{}", since.join(" "));
         }
-        let author = Author::Conversation { id: c.to.clone() };
+        let author = Author::Conversation {
+            id: self.asked_as(c),
+        };
         let (id, dedup) = match key {
             Some(ReturnKey::Given(id)) => (id, None),
             Some(ReturnKey::Event(event)) => (OriginalId::new(self.next_id("o")), Some(event)),
             None => (OriginalId::new(self.next_id("o")), None),
         };
-        let rid = self.queue_as(id, c, text, author, WakeClass::Evidence, dedup);
+        let project = told.project().cloned();
+        let rid = self.queue_as(id, c, text, author, (WakeClass::Evidence, project), dedup);
         if first {
             self.returned(&c.from, &rid);
         } else {
@@ -975,7 +1029,7 @@ impl Core {
         dedup: Option<String>,
     ) -> OriginalId {
         let id = OriginalId::new(self.next_id("o"));
-        self.queue_as(id, c, text, author, wake, dedup)
+        self.queue_as(id, c, text, author, (wake, c.project.clone()), dedup)
     }
 
     fn queue_as(
@@ -984,7 +1038,7 @@ impl Core {
         c: &Consultation,
         text: String,
         author: Author,
-        wake: WakeClass,
+        (wake, project): (WakeClass, Option<ProjectMark>),
         dedup: Option<String>,
     ) -> OriginalId {
         let human = c
@@ -1027,6 +1081,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            project,
         });
         self.emit(EventKind::OriginalReceived {
             original: rid.clone(),
@@ -1093,6 +1148,14 @@ impl Core {
         let awaited = wait.awaited();
         let serves = live.and_then(|t| self.served_by(t));
         let cid = self.open_work(&conv.id, Some(label), serves, link, wait, check_ms);
+        // Its end says whether the guide changed meanwhile.
+        if let Some(id) = self.project_of(&conv.id)
+            && let Some(mut c) = self.state.consultations.get(&cid).cloned()
+        {
+            let revision = self.revision_now(conv);
+            c.project = Some(ProjectMark { id, revision });
+            self.put_consultation(c);
+        }
         self.count_work(&conv.id, live);
         let own = match conv
             .session
@@ -1206,6 +1269,9 @@ impl Core {
                 serves,
                 ..Commission::default()
             }),
+            project: None,
+            left_at: (self.state.conversations.get(conversation))
+                .and_then(|c| self.revision_now(c)),
             withdrawn: false,
             goal_change: None,
             goal_ask: None,
@@ -1579,10 +1645,11 @@ impl Core {
 
     /// The original that keeps the commission of a request of another entry.
     fn owed(&self, conversation: &ConversationId, id: &str) -> Option<OriginalId> {
+        let at = self.family(conversation);
         self.state
             .originals
             .values()
-            .filter(|o| &o.conversation == conversation && !is_reminder(o))
+            .filter(|o| at.contains(&o.conversation) && !is_reminder(o))
             .find(|o| {
                 outside_request(o) == Some(id)
                     || (outside_request(o).is_some()
@@ -1616,7 +1683,8 @@ impl Core {
                     let (state, lines) = self.said_of(&cid, &OriginalId::new(""), turn, &[]);
                     if !lines.is_empty() {
                         self.answered_for(&cid, turn.for_another);
-                        self.give_result(&cid, lines.join("\n\n"), state, None);
+                        let by = Provenance::of(Born::Turn(turn));
+                        self.give_result(&cid, &by.tells(&lines.join("\n\n")), state, None);
                     }
                 }
                 Side::Served(_) | Side::Asked(_) => {}
@@ -1665,13 +1733,15 @@ impl Core {
     /// check date, or not given to the harness yet.
     #[must_use]
     pub fn commissions_owed(&self, conversation: &ConversationId) -> Vec<String> {
+        let at = self.family(conversation);
+        let queued = at.iter().filter_map(|c| self.state.idx.queued.get(c));
         let idx = &self.state.idx;
         idx.owed
             .iter()
-            .chain(idx.queued.get(conversation).into_iter().flatten())
+            .chain(queued.flatten())
             .chain(&idx.retained)
             .filter_map(|oid| self.state.originals.get(oid))
-            .filter(|o| &o.conversation == conversation)
+            .filter(|o| at.contains(&o.conversation))
             .filter_map(|o| outside_request(o).map(str::to_owned))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -1770,6 +1840,15 @@ impl Core {
         }
     }
 
+    /// The core's own report on a request served here, said to whoever asked.
+    pub(crate) fn report_apart(&mut self, o: &Original, report: Report) {
+        if let Some(cid) = o.consultation.clone().filter(|_| is_request(o)) {
+            self.served(&cid, report);
+        } else if let Some(id) = outside_request(o).map(str::to_owned) {
+            self.owed_report(&o.id, &id, report);
+        }
+    }
+
     /// The commission a call names, by the side this conversation has in it.
     fn side(&self, conv: &Conversation, serving: &[Side], id: &str) -> Option<Side> {
         if id.is_empty() {
@@ -1783,10 +1862,12 @@ impl Core {
             if serving.contains(&served) {
                 return Some(served);
             }
-            if c.from == conv.id {
+            // Whoever is asked answers for the conversations of its projects.
+            let mine = |id: &ConversationId| *id == conv.id || self.address_of(id) == conv.id;
+            if mine(&c.from) {
                 return Some(Side::Asked(c.id.clone()));
             }
-            return (c.to == conv.id).then_some(served);
+            return mine(&c.to).then_some(served);
         }
         self.owed(&conv.id, id).map(Side::Owed)
     }
@@ -1805,12 +1886,16 @@ impl Core {
         let mut m = c.commission.take().unwrap_or_default();
         let (with, line, state) = (report.turn.is_some(), report.line(), report.state);
         let another = report.for_another;
+        let by = Provenance::of(Born::Apart {
+            project: c.project.as_ref().map(|p| p.id.as_str()),
+            why: REPORTED_APART,
+        });
         m.reports.push(report);
         c.commission = Some(m);
         self.put_consultation(c);
         if !with {
             self.answered_for(cid, another);
-            self.give_result(cid, line, state.into(), None);
+            self.give_result(cid, &by.tells(&line), state.into(), None);
         }
         report_note(&cid.0, state, with)
     }
@@ -1891,7 +1976,11 @@ impl Core {
             ReportState::Blocked => {
                 self.put_consultation(c.clone());
                 if !shown {
-                    self.show(&c, text);
+                    let by = Provenance::of(Born::Apart {
+                        project: c.project.as_ref().map(|p| p.id.as_str()),
+                        why: REPORTED_APART,
+                    });
+                    self.show(&c, &by.tells(text).shortened(|t| clip(t, SHOWN)));
                 }
                 format!(
                     "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it."
@@ -2078,18 +2167,6 @@ impl Settled {
         let short = number(&self.id);
         if short.is_empty() { &self.id.0 } else { short }
     }
-}
-
-/// How one that waits for the person is named to them.
-fn item_name(c: &Consultation) -> String {
-    let own = c.commission.as_ref().and_then(|m| m.label.clone());
-    own.filter(|_| for_person(c)).unwrap_or_else(|| {
-        if c.visibility == Visibility::Private {
-            format!("asked to {}", c.to)
-        } else {
-            Core::named(c)
-        }
-    })
 }
 
 /// The number in an id of this core (`c-e0000000042`: `42`).

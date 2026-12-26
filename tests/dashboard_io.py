@@ -21,22 +21,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 from fastapi.testclient import TestClient
 from dashboard.app import create_app, validate_launch
-from dashboard.provider import GLOBAL_STOP_CONFIRMATION, Provider, control
+from dashboard.provider import Provider, control
 
 
 class Receiver:
     def __init__(self):
         self.human = 100
         self.allowed = True
-        self.calls = []
         self.failed = False
         self.resumes = []
     def authorized(self, human): return self.allowed and human == self.human
     def snapshot(self): return {'schema': 'test', 'sessions': [], 'stop': {'state':'no_operation'}}
-    def stop(self, nonce):
-        self.calls.append(nonce)
-        if self.failed: raise TimeoutError()
-        return {'state':'stopping', 'operation':'native-operation'}
     def close(self): pass
     def resume(self, nonce, operation):
         self.resumes.append((nonce, operation))
@@ -63,8 +58,8 @@ class DashboardHTTP(unittest.TestCase):
         # Real reverse proxy strips the prefix upstream while browser cookie scope retains it.
         self.client.cookies.set('telecodex_dashboard',self.client.cookies.get('telecodex_dashboard'),path='/')
         return self.client.get('/api/state').json()['csrf']
-    def stop(self,nonce,csrf):
-        return self.client.post('/api/stop',json={'nonce':nonce},headers={**self.headers,'x-dashboard-csrf':csrf})
+    def resume(self,nonce,csrf):
+        return self.client.post('/api/resume',json={'nonce':nonce,'operation':'op-A'},headers={**self.headers,'x-dashboard-csrf':csrf})
     def test_console_background_work_is_projected_bounded_or_not_at_all(self):
         from dashboard.provider import background_work
         work={'count':12,'items':[{'kind':'agent','description':'Review the parser','started_at':1800000000},
@@ -302,7 +297,7 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.headers['x-accel-buffering'],'no')
         self.assertEqual(response.text,'data: {"changes": ["conversation"]}\n\n: keepalive\n\n')
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.provider.resumes,[])
 
     def test_public_live_browser_transport_is_served_as_an_asset(self):
         response=self.client.get('/assets/openai-live.js')
@@ -315,11 +310,11 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(self.client.post('/api/session',json={'init_data':'101'},headers=self.headers).status_code,403)
         csrf=self.login()
         self.assertEqual(self.client.get('/api/state').status_code,200)
-        self.assertEqual(self.stop('action-123456789012','wrong').status_code,403)
+        self.assertEqual(self.resume('action-123456789012','wrong').status_code,403)
         self.provider.allowed=False
         self.assertEqual(self.client.get('/api/state').status_code,401)
-        self.assertEqual(self.stop('action-123456789012',csrf).status_code,401)
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.resume('action-123456789012',csrf).status_code,401)
+        self.assertEqual(self.provider.resumes,[])
     def test_conversation_header_names_are_presentation_and_escaped(self):
         app = create_app({**self.config, 'daimon_name':'CompAII <source>'}, self.provider, lambda raw,bot:int(raw))
         with TestClient(app, base_url='https://example.test') as client:
@@ -342,8 +337,8 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(self.client.post('/api/session',json={'init_data':'100'}).status_code,403)
         self.assertEqual(self.client.post('/api/session',content=b'x'*16385,headers=self.headers).status_code,413)
         csrf=self.login()
-        self.assertEqual(self.client.post('/api/stop',json={'nonce':'action-123456789012','path':'/other'},headers={**self.headers,'x-dashboard-csrf':csrf}).status_code,400)
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(self.client.post('/api/resume',json={'nonce':'action-123456789012','operation':'op-A','path':'/other'},headers={**self.headers,'x-dashboard-csrf':csrf}).status_code,400)
+        self.assertEqual(self.provider.resumes,[])
     def test_paired_origin_keeps_owner_signature_and_action_boundaries(self):
         app = create_app({**self.config, 'additional_origins':['https://pair.example.test']},
                          self.provider, lambda raw,bot:int(raw))
@@ -357,23 +352,18 @@ class DashboardHTTP(unittest.TestCase):
             state=client.get('/api/state',headers=auth)
             self.assertEqual(state.status_code,200)
             self.assertEqual(client.post('/api/resume',json={'nonce':'origin-123456789012','operation':'op-A'},headers={**headers,**auth}).status_code,403)
-            self.assertEqual(self.provider.calls,[])
             self.assertEqual(self.provider.resumes,[])
         for bad in (['https://pair.example.test/path'], ['https://pair.example.test:invalid'],
                     ['https://user@pair.example.test'], ['https://pair.example.test?secret=x'],
                     ['https://pair.example.test'] * 9, 'https://pair.example.test', [None]):
             with self.assertRaises(ValueError):create_app({**self.config,'additional_origins':bad},self.provider)
 
-    def test_global_stop_is_disabled_journals_nothing_and_sends_nothing(self):
-        csrf=self.login();nonce='action-123456789012'
-        for _ in range(2):
-            response=self.stop(nonce,csrf)
-            self.assertEqual(response.status_code,409)
-            self.assertEqual(response.json()['state'],'disabled')
-            self.assertIn('Global Stop is disabled',response.json()['detail'])
-        self.assertEqual(self.provider.calls,[])
-        with closing(sqlite3.connect(Path(self.tmp.name)/'dashboard.sqlite3')) as db:
-            self.assertEqual(db.execute('SELECT count(*) FROM actions').fetchone(),(0,))
+    def test_no_route_stops_everything(self):
+        csrf=self.login()
+        response=self.client.post('/api/stop',json={'nonce':'action-123456789012'},headers={**self.headers,'x-dashboard-csrf':csrf})
+        self.assertIn(response.status_code,(404,405))
+        self.assertIn('/stop all in Telegram',self.client.get('/').text)
+        self.assertEqual(self.provider.resumes,[])
     def test_ambiguous_acceptance_and_crash_intent_are_not_replayed(self):
         csrf=self.login();self.provider.failed=True;nonce='ambiguous-123456789012'
         def resume(selected):
@@ -398,8 +388,6 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(self.client.post('/api/resume',json={'nonce':nonce,'operation':'op-A'},headers=self.headers).status_code,403)
         self.assertEqual(resume('../foreign').status_code,400)
         self.assertEqual(self.provider.resumes,[])
-        # Same nonce as a (disabled) Stop never reuses its answer or skips Resume.
-        self.assertEqual(self.stop(nonce,csrf).json()['state'],'disabled')
         self.assertEqual(resume().json()['state'],'resuming')
         self.assertEqual(resume().json()['state'],'resuming')
         self.client.close()
@@ -428,15 +416,15 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(state.status_code,200)
         csrf=state.json()['csrf'];nonce='webview-123456789012'
         def submit():
-            return self.client.post('/api/stop',json={'nonce':nonce},headers={**self.headers,**auth,'x-dashboard-csrf':csrf})
-        self.assertEqual(self.client.post('/api/stop',json={'nonce':nonce},headers={**self.headers,**auth}).status_code,403)
-        self.assertEqual(self.client.post('/api/stop',json={'nonce':nonce},headers={**auth,'x-dashboard-csrf':csrf}).status_code,403)
-        self.assertEqual(submit().status_code,409)  # Global Stop is disabled.
+            return self.client.post('/api/resume',json={'nonce':nonce,'operation':'op-A'},headers={**self.headers,**auth,'x-dashboard-csrf':csrf})
+        self.assertEqual(self.client.post('/api/resume',json={'nonce':nonce,'operation':'op-A'},headers={**self.headers,**auth}).status_code,403)
+        self.assertEqual(self.client.post('/api/resume',json={'nonce':nonce,'operation':'op-A'},headers={**auth,'x-dashboard-csrf':csrf}).status_code,403)
+        self.assertEqual(submit().status_code,202)
         self.client.close()
         self.client=TestClient(create_app(self.config,self.provider,lambda raw,bot:int(raw)),base_url='https://example.test')
         self.assertEqual(self.client.get('/api/state',headers=auth).status_code,200)
-        self.assertEqual(submit().json()['state'],'disabled')
-        self.assertEqual(self.provider.calls,[])
+        self.assertEqual(submit().json()['state'],'resuming')
+        self.assertEqual(self.provider.resumes,[(nonce,'op-A')])
         # Hashes only: opaque credentials are never retained verbatim in SQLite.
         self.assertNotIn(token,(Path(self.tmp.name)/'dashboard.sqlite3').read_bytes().decode(errors='ignore'))
         self.provider.allowed=False
@@ -691,7 +679,7 @@ class ProviderIO(unittest.TestCase):
         path.write_text(path.read_text().replace('human_id=100','human_id=101'))
         self.assertFalse(self.provider.authorized(100))
         with patch('dashboard.provider.control') as call:
-            with self.assertRaises(Exception):self.provider.stop('delayed-123456789012')
+            with self.assertRaises(Exception):self.provider.resume('delayed-123456789012','op-A')
             call.assert_not_called()
 
     def test_unrelated_configuration_changes_preserve_cookie_and_read_grant(self):
@@ -723,7 +711,6 @@ class ProviderIO(unittest.TestCase):
                 self.assertEqual(response.status_code,503)
                 self.assertIn('operator must requalify',response.json()['detail'])
                 with patch('dashboard.provider.control') as call:
-                    with self.assertRaises(Exception):self.provider.stop('delayed-123456789012')
                     with self.assertRaises(Exception):self.provider.resume('delayed-123456789012','op-A')
                     call.assert_not_called()
 
@@ -758,25 +745,14 @@ class ProviderIO(unittest.TestCase):
     def test_control_never_defaults_to_a_global_stop(self):
         # 2026-12-08: a probe sent a bare 'all' believing it was a listing and
         # stopped every owned conversation. No request leaves without an
-        # explicit command, and 'all' needs the dashboard confirmation.
+        # explicit command, and 'all' is none.
         path=self.root/'unused.sock'
         with patch('socket.socket') as sock:
             with self.assertRaises(ValueError):control(path)
             with self.assertRaises(ValueError):control(path,'nonce-123456789012')
             with self.assertRaises(ValueError):control(path,None,'all')
             with self.assertRaises(ValueError):control(path,None,' stop all ')
-            # Global Stop is disabled: even the dashboard confirmation is refused
-            # before any connection, and the provider never sends it.
-            for command in ('all',' stop all '):
-                with self.assertRaises(ValueError):
-                    control(path,'nonce-123456789012',command,extra={'confirm':GLOBAL_STOP_CONFIRMATION,'origin':'dashboard'})
             sock.assert_not_called()
-    def test_provider_stop_is_disabled_and_sends_nothing(self):
-        self.assertTrue(self.provider.authorized(100))
-        with patch('dashboard.provider.control') as call:
-            with self.assertRaises(Exception) as refused:self.provider.stop('disabled-123456789012')
-            self.assertIn('Global Stop is disabled',str(refused.exception))
-            call.assert_not_called()
 
 
 

@@ -249,7 +249,7 @@ Allowed owner-control verbs during the pass:
   - `general settle-uncertain DELIVERY_ID EVIDENCE`, with the evidence
     observed.
 
-Never send `stop` or a bare `all` (a global Stop), and never use
+Never send `stop`, and never use
 `input submit` to manufacture a test.
 
 ## Bodies migrated before the new-topic harness

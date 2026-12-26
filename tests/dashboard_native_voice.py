@@ -1192,7 +1192,7 @@ print(json.dumps({'text':'Approximate recovered response.','final':True}))
         history=self.client.get('/api/interaction/foreground').json()['items']
         self.assertEqual(history[0]['speaker'],'assistant');self.assertEqual(history[0]['text'],'A native foreground response.')
         self.assertEqual(history[0]['played_bytes'],640);self.assertTrue(history[0]['closed'])
-        self.assertEqual(self.owner.calls,[])
+        self.assertEqual(self.owner.resumes,[])
         self.assertTrue(Stream.opened[0].closed_event.wait(2),'Wait for actual provider cleanup, not client context exit')
         self.assertTrue(Detector.opened[0].closed_event.wait(2))
     def test_close_journal_records_task_and_error_without_private_content(self):

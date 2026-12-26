@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
-use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
+use crate::history::Recall;
+use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, RequestId, SessionId, Timestamp};
 use crate::model::{Author, ReturnAddress, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
@@ -89,6 +90,8 @@ pub struct Host {
     /// Checks of waiting goals running on their threads, with the flag that
     /// cancels each.
     watches: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Shared by the reads of the record that run now ([`Host::recall`]).
+    reading: std::sync::Arc<()>,
     /// Checks that ended and whose end the core has not recorded yet
     /// ([`crate::report`]): only the record is retried, never the check.
     watched: PendingReports<Watched>,
@@ -189,6 +192,7 @@ impl Host {
             fail_waits: 0,
             switch_end: SWITCH_END,
             watches: HashMap::new(),
+            reading: std::sync::Arc::new(()),
             watched: PendingReports::new(),
             accounted,
         };
@@ -267,6 +271,17 @@ impl Host {
                         check,
                         watch,
                     } => self.watch(conversation, check, watch),
+                    Effect::Look {
+                        look,
+                        project,
+                        since,
+                        ..
+                    } => self.look_at(look, project, since),
+                    Effect::Recall {
+                        session,
+                        call,
+                        recall,
+                    } => self.recall(session, call, *recall),
                     Effect::Unwatch { check } => {
                         if let Some(cancel) = self.watches.get(&check) {
                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -274,6 +289,35 @@ impl Host {
                     }
                 }
             }
+        }
+    }
+
+    /// Reads a project's guide on a thread of its own (git may take its
+    /// bounded time) and reports it on the host thread. A report that is not
+    /// recorded is not repeated: the core goes on without it, past its bound.
+    fn look_at(&mut self, look: u64, project: String, since: Vec<String>) {
+        self.note(format!("?? look {look} at project {project}"));
+        let report = move |host: &mut Host, result| {
+            let now = host.now();
+            if let Err(e) = host.core.looked(now, look, &result) {
+                host.note(format!("!! look {look} was not recorded: {e}"));
+            }
+        };
+        let Some(projects) = self.core.config().projects.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("project-look".into())
+            .spawn(move || {
+                let result = projects.look(&project, &since);
+                let _ = tx.send(Inbound::Call(Box::new(move |host: &mut Host| {
+                    report(host, result);
+                })));
+            });
+        if let Err(e) = spawned {
+            let why = format!("no thread to read its guide: {e}");
+            report(self, crate::project::Look::unverified(why));
         }
     }
 
@@ -296,6 +340,35 @@ impl Host {
         // No thread: the check ends now, not checked, and is tried again.
         if let Err(e) = spawned {
             self.watch_ended(&whose, check, Err(format!("no thread for the check: {e}")));
+        }
+    }
+
+    /// Reads the record on a thread of its own, a few at once, and gives the
+    /// answer to the worker that asked.
+    fn recall(&mut self, session: SessionId, call: RequestId, recall: Recall) {
+        const AT_ONCE: usize = 4;
+        let none = |why: &str| Err(format!("{why} Nothing was read: call again."));
+        let (tx, reading) = (self.tx.clone(), self.reading.clone());
+        // Each read holds a share of it.
+        if std::sync::Arc::strong_count(&reading) > AT_ONCE + 1 {
+            return self
+                .core
+                .recalled(&session, call, none("Several reads run already."));
+        }
+        let asked = (session.clone(), call.clone());
+        let spawned = std::thread::Builder::new()
+            .name("history".into())
+            .spawn(move || {
+                let said = std::panic::catch_unwind(|| recall.run())
+                    .unwrap_or_else(|_| none("The read failed."));
+                drop(reading);
+                let _ = tx.send(Inbound::Call(Box::new(move |host: &mut Host| {
+                    host.core.recalled(&session, call, said);
+                })));
+            });
+        if spawned.is_err() {
+            self.core
+                .recalled(&asked.0, asked.1, none("No thread to read with."));
         }
     }
 
@@ -808,9 +881,10 @@ impl Host {
         }
     }
 
-    /// Runs until `stop` returns true, checked between steps.
+    /// Runs until `stop` returns true or the core leaves for another release
+    /// ([`Core::leaves`]), both checked between steps.
     pub fn run(&mut self, stop: impl Fn() -> bool) -> Result<(), CoreError> {
-        while !stop() {
+        while !stop() && !self.core.leaves() {
             self.step(Duration::from_millis(25))?;
         }
         self.shutdown();

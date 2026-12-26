@@ -2814,6 +2814,7 @@ async fn flagged_claude_topic(fixture: &mut Fixture, text: &str) -> (App, Sessio
         doors: Default::default(),
         old_engine_off: false,
         new_topic_door: None,
+        global_stop: false,
     });
     let app = App::bootstrap(fixture.config.clone()).await.unwrap();
     let work = SessionKey::new(HUMAN, Some(5));

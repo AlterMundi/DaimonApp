@@ -1,0 +1,232 @@
+//! Who may stop everything, how long an order lasts, and what is written.
+use super::*;
+use crate::engine_flag::{EngineFlag, EngineFlagConfig};
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+use serde_json::{Value, json};
+use tempfile::{NamedTempFile, TempDir};
+
+fn app(global_stop: bool) -> (App, NamedTempFile, TempDir, FlagStore) {
+    let (mut app, db) = super::super::tests::sample_app();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::En;
+    shared.config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": 1})).unwrap(),
+    );
+    shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+        store: path.clone(),
+        topics: vec!["*".into()],
+        cross_engine: false,
+        doors: Default::default(),
+        old_engine_off: true,
+        global_stop,
+        new_topic_door: None,
+    }))
+    .unwrap();
+    let mut flag = FlagStore::open(&path).unwrap();
+    flag.assign(&ConversationKey::topic(100, 8), Engine::New, 1)
+        .unwrap();
+    (app, db, dir, flag)
+}
+
+/// What Telegram gave, changed by `with`.
+fn message(id: i64, text: &str, with: Value) -> Update {
+    let sent = crate::engine_flag::now() / 1000;
+    let mut raw = json!({"update_id": id, "message": {
+        "message_id": id, "message_thread_id": 7, "date": sent, "text": text,
+        "chat": {"id": 100, "type": "private"},
+        "from": {"id": 100, "is_bot": false, "first_name": "Person"},
+    }});
+    let Value::Object(with) = with else {
+        panic!("fields")
+    };
+    raw["message"].as_object_mut().unwrap().extend(with);
+    Update::from_poll(raw).unwrap()
+}
+
+fn said(app: &App, update: &Update) -> String {
+    let text = telegram_ingress::typed_text(update).unwrap();
+    let (name, args) = normalize_command(text, None).unwrap();
+    answer(app, update, read(&name, &args).unwrap()).unwrap()
+}
+
+#[test]
+fn only_these_words_ask_for_it() {
+    let asked = |text: &str| {
+        let (name, args) = normalize_command(text, Some("a_bot")).unwrap();
+        read(&name, &args)
+    };
+    assert_eq!(asked("/stop all"), Some(Asked::Order));
+    assert_eq!(asked("/stop   ALL "), Some(Asked::Order));
+    assert_eq!(asked("/stop@a_bot all"), Some(Asked::Order));
+    assert_eq!(asked("/stop all status"), Some(Asked::Status));
+    assert_eq!(asked("/resume all"), Some(Asked::End));
+    for other in [
+        "/stop",
+        "/resume",
+        "/stop all now",
+        "/stop everything",
+        "/goal all",
+    ] {
+        assert_eq!(asked(other), None, "{other}");
+    }
+}
+
+#[test]
+fn the_person_pauses_everything_for_a_time_and_ends_it() {
+    let (app, _db, _dir, flag) = app(true);
+    let order = message(1, "/stop all", json!({}));
+    let text = said(&app, &order);
+    assert!(
+        text.contains(&host()) && text.contains("other hosts"),
+        "{text}"
+    );
+    assert!(text.contains("/stop in that Topic"), "{text}");
+    let row = flag.pause().unwrap().unwrap();
+    assert_eq!((row.id.as_str(), row.person.as_str()), ("tg:1", "100"));
+    let sent = u64::try_from(order.message.as_ref().unwrap().date.unwrap()).unwrap() * 1000;
+    assert_eq!(row.until, sent + WINDOW_MS);
+    // The same message read again is the same order.
+    said(&app, &order);
+    assert_eq!(flag.pause().unwrap(), Some(row.clone()));
+    let status = said(&app, &message(2, "/stop all status", json!({})));
+    assert!(
+        status.contains("0 stopped") && status.contains("no process"),
+        "{status}"
+    );
+    said(&app, &message(3, "/resume all", json!({})));
+    let ended = flag.pause().unwrap().unwrap();
+    assert!(ended.id == row.id && !ended.holds(row.at + 1), "{ended:?}");
+    // Read once more after it ended, it does not begin again.
+    said(&app, &order);
+    assert_eq!(flag.pause().unwrap(), Some(ended));
+    let none = said(&app, &message(4, "/resume all", json!({})));
+    assert!(none.contains("not paused"), "{none}");
+}
+
+#[test]
+fn nobody_else_orders_or_ends_it() {
+    let (app, _db, _dir, flag) = app(true);
+    let forward = json!({"type": "user", "date": 1,
+        "sender_user": {"id": 100, "is_bot": false, "first_name": "Person"}});
+    let others = [
+        json!({"from": {"id": 101, "is_bot": false, "first_name": "Other"}}),
+        json!({"from": {"id": 100, "is_bot": true, "first_name": "Bot"}}),
+        json!({"sender_business_bot": {"id": 7, "is_bot": true, "first_name": "Bot"}}),
+        json!({"is_from_offline": true}),
+        json!({"via_bot": {"id": 7, "is_bot": true, "first_name": "Bot"}}),
+    ];
+    // What is forwarded is quoted: it asks for nothing.
+    let quoted = message(40, "/stop all", json!({"forward_origin": forward}));
+    assert_eq!(telegram_ingress::typed_text(&quoted), None);
+    for (n, with) in others.iter().enumerate() {
+        let refused = said(&app, &message(n as i64, "/stop all", with.clone()));
+        assert!(
+            refused.starts_with("Only this daimon's own person"),
+            "{with}: {refused}"
+        );
+    }
+    // One that no poll brought: written into the journal by something here.
+    let mut made = message(50, "/stop all", json!({}));
+    made.direct_human_text = false;
+    assert!(said(&app, &made).starts_with("Only"));
+    assert_eq!(flag.pause().unwrap(), None);
+    said(&app, &message(60, "/stop all", json!({})));
+    let held = flag.pause().unwrap();
+    for with in others {
+        said(&app, &message(70, "/resume all", with));
+    }
+    assert_eq!(flag.pause().unwrap(), held);
+}
+
+#[test]
+fn a_late_order_or_one_that_is_switched_off_stops_nothing_and_says_so() {
+    let (on, _db, _dir, flag) = app(true);
+    let old = crate::engine_flag::now() / 1000 - WINDOW_MS / 1000;
+    let late = said(&on, &message(1, "/stop all", json!({"date": old})));
+    assert!(late.contains("late"), "{late}");
+    // What is left of it counts, and never more than its whole time.
+    said(&on, &message(2, "/stop all", json!({"date": old + 60})));
+    let left = flag.pause().unwrap().unwrap();
+    // It counts from when the person sent it: what they wrote after that is
+    // answered, also what an entry took before this was read.
+    assert_eq!(
+        (left.at, left.until),
+        ((old + 60) * 1000, (old + 60) * 1000 + WINDOW_MS)
+    );
+    // Its answers are waited for from now.
+    assert!(kept(&on.shared).unwrap().wrote > left.at + ANSWERS_MS);
+    said(&on, &message(3, "/stop all", json!({"date": old * 2})));
+    let ahead = flag.pause().unwrap().unwrap();
+    assert!(ahead.id == "tg:3" && ahead.until - ahead.at <= WINDOW_MS);
+    let (off, _db, _dir, flag) = app(false);
+    let text = said(&off, &message(4, "/stop all", json!({})));
+    assert!(
+        text.contains("switched off") && text.contains("nor was this Topic"),
+        "{text}"
+    );
+    assert_eq!(flag.pause().unwrap(), None);
+}
+
+/// The outcome is told once; a row that this Gateway did not write is told
+/// to the person as such, also once.
+#[tokio::test]
+async fn a_row_from_elsewhere_is_told_to_the_person() {
+    let (app, _db, _dir, mut flag) = app(true);
+    said(&app, &message(1, "/stop all", json!({})));
+    let told = |app: &App| kept(&app.shared).unwrap().told;
+    // Nothing serves its one Topic: there is no answer to wait for. Nobody
+    // hears it here, and a lost receipt is not sent again.
+    watch(&app).await;
+    assert_eq!(told(&app).as_deref(), Some("tg:1"));
+    let at = crate::engine_flag::now();
+    let foreign = Pause {
+        id: "by-hand".into(),
+        person: "100".into(),
+        at,
+        until: at + 60_000,
+        ended: None,
+    };
+    assert!(flag.pause_all(&foreign).unwrap());
+    watch(&app).await;
+    assert_eq!(told(&app).as_deref(), Some("by-hand"));
+    assert!(!kept(&app.shared).unwrap().own.contains(&foreign.id));
+}
+
+/// Once the row is written, no answer says that nothing was changed.
+#[test]
+fn an_order_that_stands_says_so_though_nothing_could_be_counted() {
+    let (app, _db, dir, flag) = app(true);
+    let db = rusqlite::Connection::open(dir.path().join("flag.sqlite")).unwrap();
+    db.execute_batch("DROP TABLE pause_receipts").unwrap();
+    let text = said(&app, &message(1, "/stop all", json!({})));
+    assert!(flag.pause().unwrap().is_some());
+    assert!(
+        text.starts_with("I am stopping the Topics (how many could not be counted)")
+            && !text.contains("nothing was changed"),
+        "{text}"
+    );
+}
+
+/// A subagent from before goes on beside the answer: the person is told, and how
+/// to end it.
+#[test]
+fn what_goes_on_beside_an_answer_is_said() {
+    let (app, _db, _dir, _flag) = app(true);
+    let answers = |detail: &str| PauseAnswer {
+        conversation: ConversationKey::topic(100, 8),
+        name: "Topic".into(),
+        said: Some((PauseState::Answering, detail.into())),
+        served: true,
+    };
+    let text = told(&app.shared, &[answers("review the docs")], false);
+    assert!(
+        text.contains("They answer you: #Topic.")
+            && text.contains("#Topic (review the docs)")
+            && text.contains("/stop in that Topic"),
+        "{text}"
+    );
+    let text = told(&app.shared, &[answers("")], false);
+    assert!(!text.contains("in the background"), "{text}");
+}

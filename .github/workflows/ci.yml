@@ -722,7 +722,7 @@ jobs:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:
@@ -779,11 +779,19 @@ jobs:
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_stream
+      - name: The person pauses every conversation of the host, and it ends by itself (#1831)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_stop_all.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_stop_all
       - name: A topic born on the new core opens by itself (#1778)
         run: |
           command -v pstree >/dev/null || sudo apt-get install -y psmisc
+          cargo build --locked -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp
           set -o pipefail
           python3 -B tests/core_journeys/j_topic_open.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_topic_open
+          python3 -B tests/core_journeys/j_one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_one_update
+          python3 -B tests/core_routes/one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" one_update
       # The same commit of DMK as in core-routes (kit).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -1178,8 +1186,7 @@ jobs:
           python3 -B scripts/topic_acceptance_test.py
           python3 -B scripts/topic/open_topic_test.py
           python3 -B scripts/topic/move_topic_test.py
-          python3 -B scripts/topic/dedupe_backups_test.py
-          python3 -B scripts/topic/way_back_ok_test.py
+          python3 -B scripts/topic/releases_test.py
           python3 -B scripts/topic/topic_unfinished_test.py
           python3 -B scripts/live_probes_test.py
           python3 -B scripts/core_handoff_seed_test.py
@@ -1241,12 +1248,22 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/direction_checks.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" direction_checks
+      - name: The project's guide through the production entry, Claude and Codex (#1914)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/project_checks.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" project_checks
+      - name: A conversation has one project, through the production entry, Claude and Codex (#1784)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/project_conversations.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" project_conversations
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: |
           set -o pipefail
           python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" conformance
       - name: Conformance suite on the Antigravity SDK adapter, against the fake localharness (#1789)
         run: python3 -B tests/core_routes/conformance.py target/debug agy-sdk --jobs 1
+      - name: What each adapter says when it is asked whether its harness is at rest
+        run: python3 -B tests/core_routes/rest_checks.py target/debug
       - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
         run: |
           set -o pipefail
@@ -1270,8 +1287,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [journeys-old, journeys-new, parity-new, kit, stop-pool, agent-sdk, soak]
+        part: [journeys-old, journeys-new, parity-new, kit, stop-pool, agent-sdk, soak, rollback]
     env:
+      EARLIER_RELEASE: 1729e9248c3e766d6b9353fec13d928bb14865b3
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
       # condition holds, so this only lengthens a real failure.
@@ -1348,7 +1366,7 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/pool_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pool_checks
-      - name: Claude's checks, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
+      - name: Claude's checks, the conformance suite and the bridge tests on the pinned official Agent SDK, and the journeys of its topics' three routes (no model, the fixtures)
         if: matrix.part == 'agent-sdk'
         run: |
           set -o pipefail
@@ -1357,10 +1375,46 @@ jobs:
           node --test adapters/claude-contract/*.test.mjs
           python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" claude_checks
           python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" conformance
-          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
+          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex agy-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
       - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py
+      # The way back to the release before, with its own programs: the one that
+      # serves before this one. Each release changes this commit.
+      - name: The release before is an ancestor of this commit, and not itself
+        if: matrix.part == 'rollback'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git fetch --quiet --unshallow --filter=tree:0 origin "$HEAD_SHA"
+          test "$EARLIER_RELEASE" != "$HEAD_SHA"
+          git merge-base --is-ancestor "$EARLIER_RELEASE" "$HEAD_SHA"
+      - name: Restore the programs of the release before
+        if: matrix.part == 'rollback'
+        id: earlier-release
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: earlier-release/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.EARLIER_RELEASE }}
+      - name: Build the programs of the release before
+        if: matrix.part == 'rollback' && steps.earlier-release.outputs.cache-hit != 'true'
+        run: |
+          git fetch --quiet --depth=1 origin "$EARLIER_RELEASE"
+          git worktree add --quiet --detach "$RUNNER_TEMP/earlier" "$EARLIER_RELEASE"
+          (cd "$RUNNER_TEMP/earlier" && CARGO_TARGET_DIR="$RUNNER_TEMP/earlier-target" cargo build --locked -p daimon-entry -p daimon-engine-flag -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-reference)
+          mkdir -p earlier-release/bin
+          find "$RUNNER_TEMP/earlier-target/debug" -maxdepth 1 -type f -name 'daimon-*' -executable -exec cp -t earlier-release/bin {} +
+      - name: Save the programs of the release before
+        if: matrix.part == 'rollback' && steps.earlier-release.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: earlier-release/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.EARLIER_RELEASE }}
+      - name: The way back to the release before and again to this one (#1784, #1914)
+        if: matrix.part == 'rollback'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/project_rollback.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" project_rollback
       - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json
@@ -1404,7 +1458,7 @@ jobs:
           TEXT: ${{ needs.scope.outputs.text }}
         run: |
           not_run=
-          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_integradora_duties,j_matrix,j_shutdown,j_reverse_door,j_unattended_asks,j_topic_open,j_topic_moves,j_harvest_move; fi
+          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_integradora_duties,j_matrix,j_shutdown,j_reverse_door,j_unattended_asks,j_topic_open,j_one_update,one_update,j_topic_moves,j_harvest_move; fi
           python3 -B scripts/v1_acceptance.py --summary --not-run "$not_run" --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
       # What a release and a topic's move ask for (scripts/v1_acceptance.py
       # --release, scripts/topic_acceptance.py): only a complete run writes it.

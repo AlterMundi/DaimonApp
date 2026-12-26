@@ -1824,6 +1824,8 @@ def state_kept(x, item):
 def pending_in_the_app(x, app, opened, state):
     """F6. The same from DaimonApp, typed, and answered there."""
     form, gift = opened('Sign the form'), opened('Choose the gift')
+    # The answers of those turns are posted after they end: they are not counted.
+    wait('acknowledged', lambda: all(d['state']['state'] not in ('pending', 'sending') for d in x.observe()['deliveries']), 60)
     turns, posted = len(x.observe()['turns']), len(x.bot.sent)
 
     def typed(text, start):
@@ -1844,7 +1846,7 @@ def pending_in_the_app(x, app, opened, state):
               'status_counts': said == f'Te esperan · Waiting for you: {waits} (/pending)', 'said_so': 'you cancelled it' in again, 'answered': state(gift), 'turns': quiet, 'posted_on_telegram': seen,
               'history': f'{number(form)}. Sign the form: lo cancelaste' in past and f'{number(gift)}. Choose the gift: lo respondiste' in past}
     assert counts == {'whole': True, 'cancelled': ('returned', 'declined'), 'status_counts': True, 'said_so': True, 'answered': ('returned', 'done'), 'turns': 0,
-                      'posted_on_telegram': 0, 'history': True}, (counts, past)
+                      'posted_on_telegram': 0, 'history': True}, (counts, past, [m.get('text') for m in x.bot.sent[posted:][:3]])
     report('F6 in the app one is seen whole, cancelled or answered, and the history tells how each ended', counts)
 
 

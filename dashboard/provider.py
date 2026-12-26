@@ -105,24 +105,16 @@ def receiving_authority(receiver, *, legacy_native_helpers=False):
     }, sort_keys=True, separators=(',', ':')).encode()
 
 
-GLOBAL_STOP_CONFIRMATION = 'stop-all-owned-sessions'
-# Global Stop is disabled on every route until it is rewritten as a bounded
-# transaction that resumes and verifies by itself (human direction, 2026-12-10).
-GLOBAL_STOP_DISABLED = ('Global Stop is disabled until it is rewritten to resume and verify by itself. '
-                        'Nothing was stopped. Stop one conversation with /stop or /interrupt in its topic.')
-
-
 def control(path, nonce=None, command=None, *, envelope=None, extra=None):
     """One bounded connect-only request; a lost acknowledgement is not retried.
 
-    The command is always explicit. A bare `all` is a global Stop at the
-    receiver, so it is never a default and is sent only by `stop()` with the
-    receiver's confirmation and the dashboard origin.
+    The command is always explicit, never a default. A Stop of everything is none:
+    only the person orders it, with `/stop all` in Telegram.
     """
     if envelope is None and not (isinstance(command, str) and command.strip()):
         raise ValueError('Control command required')
     if envelope is None and command.strip() in ('all', 'stop all'):
-        raise ValueError(GLOBAL_STOP_DISABLED)
+        raise ValueError('Everything is stopped only by /stop all in Telegram. Nothing was sent.')
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(12)
         try:
@@ -1933,14 +1925,6 @@ class Provider:
             node['native_id'] = tid
             node['children_state'] = 'observed_native_index' if complete else 'partial'
             node['children_limit'] = 'Receiving native index, up to 32 descendants and 8 levels; archived children excluded'
-
-    def stop(self, nonce):
-        self.assert_binding()
-        if not self.authorized(self.human):
-            raise ProviderUnavailable('Receiving owner grant no longer authorizes Stop')
-        # Only the human-confirmed dashboard dialog reaches here (see app.action),
-        # and global Stop is disabled: nothing is sent to the receiver.
-        raise ProviderUnavailable(GLOBAL_STOP_DISABLED)
 
     def resume(self, nonce, operation):
         self.assert_binding()

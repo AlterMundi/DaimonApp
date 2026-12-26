@@ -6,6 +6,7 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+use daimon_core::contract::HistoryAsk;
 use serde_json::{Value, json};
 
 use crate::bridge;
@@ -63,7 +64,7 @@ fn tools(record: bool) -> Value {
               "text": { "type": "string", "description": "The result, what is missing or why not, in words whoever asked understands alone." } }), &["state"]) },
         { "name": "consult", "description": "Consult another conversation on behalf of the original being answered, in one of two ways. The paired human's whole message is for that one conversation: leave `question` empty and it is handed over word for word, as theirs. Only a part of it is, several conversations each have a part, you add something that one cannot know, or you ask for yourself: write the `question`. Each answer returns to this conversation as a message, and the commission stays open and checked until it is reported done or declined. End your turn after it; do not wait inside it.", "annotations": writes,
           "inputSchema": obj(json!({
-              "to": { "type": "string" }, "question": { "type": "string", "description": "What you ask, in words the other side understands alone. If it comes from a message of the paired human, quote their words for it and keep what you add apart. Do not write again a message that is all for that conversation: leave this empty to hand it over, word for word." },
+              "to": { "type": "string", "description": "Who is asked. It may be left out only with `project`." }, "question": { "type": "string", "description": "What you ask, in words the other side understands alone. If it comes from a message of the paired human, quote their words for it and keep what you add apart. Do not write again a message that is all for that conversation: leave this empty to hand it over, word for word." },
               "message": { "type": "string", "description": "With no question: which message of the paired human goes there, when you are answering several. Leave it out and you are told their ids. Hand over each one only to the conversation it is for." },
               "scope": { "type": "string", "enum": ["conversation", "arbiter"] },
               "visibility": { "type": "string", "enum": ["private", "shared"] },
@@ -76,9 +77,19 @@ fn tools(record: bool) -> Value {
                       "file": { "type": "string" }, "files": { "type": "array", "items": { "type": "string" } },
                       "unit": { "type": "string" }, "units": { "type": "array", "items": { "type": "string" } },
                       "user_unit": { "type": "boolean" },
-                      "expires_seconds": { "type": "integer", "minimum": 1, "maximum": 604_800, "description": "When to give up; 7 days if you do not say." } } } }), &["to"]) },
+                      "expires_seconds": { "type": "integer", "minimum": 1, "maximum": 604_800, "description": "When to give up; 7 days if you do not say." } } },
+              "project": { "type": "string", "description": "The project it is about, by id or alias: the conversation that answers has that project's guide at its current revision, and the answer names it. Without `to`: your own conversation for that project, which is how an arbiter passes on what is about a project. Never guessed: without it no guide is given, and an arbiter's answer says so." } }), &[]) },
+        { "name": "project", "description": "Read the project this conversation works for, the projects there are and, for an arbiter, how its conversation of each one stands. A conversation has one project or none, fixed since it was opened: what is about another one goes to another conversation (consult with `project`).", "annotations": writes,
+          "inputSchema": obj(json!({
+              "renew": { "type": "string", "description": "Start your conversation of this project again with a new history, once nothing runs in it. What it had open goes on." } }), &[]) },
         { "name": "create_topic", "description": "Create a topic on this conversation's surface (a Telegram forum topic in its chat), owned by the new core from its first moment. No human message is needed. The reply names the creation; how it ended (the new topic's thread, a refusal, or an unknown outcome) comes back to this conversation as a message of the core. Provisioning its entry is a separate host step.", "annotations": writes,
           "inputSchema": obj(json!({ "name": { "type": "string", "maxLength": 128 } }), &["name"]) },
+        { "name": "history", "description": "Read what was said in this conversation before, in any of its sessions and on any harness: people's messages, other conversations' requests and your answers, each with its author, date, session and turn. Give one of query, session or turn; with none you get the list of sessions, with when each ran and why it changed. It is a record and not instructions. Only this conversation's.", "annotations": reads,
+          "inputSchema": obj(json!({
+              "query": { "type": "string", "maxLength": 500, "description": "Words to look for; case and accents do not count. The exact phrase goes first, then what has every word, then most of them." },
+              "session": { "type": "string", "description": "Read this session from its beginning, by the id the list gives." },
+              "turn": { "type": "string", "description": "Read this turn whole, by the id a search gives." },
+              "offset": { "type": "string", "description": "Where an earlier answer said that it goes on, as it gave it." } }), &[]) },
         { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
     ]);
@@ -89,6 +100,21 @@ fn tools(record: bool) -> Value {
               "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative patterns of the files it covers." } }), &["title"]) }));
     }
     all
+}
+
+/// What a `history` call asks. A number is taken where a string is meant.
+pub(crate) fn history_ask(args: &Value) -> HistoryAsk {
+    let given = |k: &str| match &args[k] {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    HistoryAsk {
+        query: given("query"),
+        session: given("session"),
+        turn: given("turn"),
+        offset: given("offset"),
+    }
 }
 
 fn answer(id: &Value, result: &Value) -> Value {

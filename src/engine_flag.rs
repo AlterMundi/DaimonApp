@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
     Admission, ClosedCommand, CommandAdmission, ConversationKey, EffectAdmission, Engine,
-    EventKind, FlagStore, GatewayDelivery, JournalEntry, Obligation, ObligationEvent,
+    EventKind, FlagStore, GatewayDelivery, JournalEntry, Obligation, ObligationEvent, Pause,
+    PauseAnswer,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -104,6 +105,11 @@ pub struct EngineFlagConfig {
     /// the acceptance report of its class is valid.
     #[serde(default)]
     pub new_topic_door: Option<String>,
+    /// Whether the person's `/stop all` pauses every conversation of this host
+    /// (`app::stop_all`). Off, the default, it stops nothing and says so. On
+    /// only once every entry runs a release that reads the pause.
+    #[serde(default)]
+    pub global_stop: bool,
 }
 
 /// What the new engine's door did with a request of this engine.
@@ -148,6 +154,8 @@ pub(crate) struct EngineFlag {
     path: Option<PathBuf>,
     /// `EngineFlagConfig::old_engine_off`.
     off: bool,
+    /// `EngineFlagConfig::global_stop`.
+    global_stop: bool,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
@@ -209,6 +217,7 @@ impl EngineFlag {
             new_topic_door: None,
             path: None,
             off: false,
+            global_stop: false,
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -244,6 +253,7 @@ impl EngineFlag {
             new_topic_door: config.new_topic_door.clone(),
             path: Some(config.store.clone()),
             off: config.old_engine_off,
+            global_stop: config.global_stop,
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -629,6 +639,32 @@ impl EngineFlag {
     pub(crate) fn rename_taken(&self, conversation: &str, name: &str) -> Result<()> {
         self.with(|s| s.rename_taken(conversation, name))?;
         Ok(())
+    }
+
+    /// `EngineFlagConfig::global_stop`.
+    pub(crate) fn global_stop(&self) -> bool {
+        self.global_stop
+    }
+
+    /// The person paused everything (`app::stop_all`, its only caller).
+    pub(crate) fn pause_all(&self, pause: &Pause) -> Result<()> {
+        self.with(|s| s.pause_all(pause))?;
+        Ok(())
+    }
+
+    /// The person ended it (`app::stop_all`, its only caller).
+    pub(crate) fn resume_all(&self, now: u64) -> Result<Option<Pause>> {
+        Ok(self.with(|s| s.resume_all(now))?.flatten())
+    }
+
+    /// The newest pause of everything, also when it is over.
+    pub(crate) fn pause(&self) -> Result<Option<Pause>> {
+        Ok(self.with(|s| s.pause())?.flatten())
+    }
+
+    /// What each conversation says of it.
+    pub(crate) fn pause_answers(&self, pause: &str) -> Result<Vec<PauseAnswer>> {
+        Ok(self.with(|s| s.pause_answers(pause))?.unwrap_or_default())
     }
 
     /// Whether an item this engine reserved from the journal is being applied
@@ -1160,6 +1196,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         assert_eq!(
@@ -1242,6 +1279,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off: false,
                 new_topic_door: None,
+                global_stop: false,
             }))
             .unwrap();
             assert!(f.foreign(rewrite).unwrap());
@@ -1281,6 +1319,7 @@ mod tests {
                 .into(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         assert_eq!(f.door(rewrite).unwrap(), Some(door));
@@ -1321,6 +1360,7 @@ mod tests {
             cross_engine: false,
             doors: Default::default(),
             new_topic_door: door.map(str::to_string),
+            global_stop: false,
             old_engine_off: false,
         };
         for bad in ["door.sock", "/run/door.sock"] {
@@ -1364,6 +1404,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         let mut answered = |id: &str| {
@@ -1408,6 +1449,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off,
                 new_topic_door: door.map(str::to_string),
+                global_stop: false,
             }))
             .unwrap()
         };
@@ -1455,6 +1497,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         const OTHER: SessionKey = SessionKey {
@@ -1510,6 +1553,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off,
                 new_topic_door: None,
+                global_stop: false,
             }))
             .unwrap()
         };
