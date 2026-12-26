@@ -548,19 +548,20 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       // The conversion wrote the binding again, so the first session's scope covers other bytes. A
       // private copy of the earlier ones resumes it, with the earlier command or the current one.
       await writeFile(recall, JSON.stringify(['dmk_recall']));
-      await rm(bindingFile);
+      const text = await readFile(bindingFile, 'utf8');
       await writeFile(bindingFile, JSON.stringify({ schema: 'dmk.deep-recall.binding/v1',
-        being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
+        being_ref: body.beingRef, body_ref: 'body-dmk' }, null, 2) + '\n');
       const earlier = join(root, 'dmk-binding.earlier.json');
-      await writeFile(earlier, JSON.stringify({ schema: 'hmk.deep-recall.binding/v1',
-        being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
+      await writeFile(earlier, text, { mode: 0o600 });
+      // Earlier bytes are never served, so a schema that nothing reads any more is no reason to refuse.
+      const former = join(root, 'dmk-binding.former.json');
+      await writeFile(former, text.replace('.deep-recall.', '.former.'), { mode: 0o600 });
       const long = ['/usr/bin/env', ...Array.from({ length: 8 }, (_, n) => `NAME_${n}=value`), ...current];
       const moved4 = { sharedDmk: { command: long, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [before, current] };
       await profile(moved4);
       const unproved = await turn({ freshNativeSessionId: other, resume: recorded });
       assert.equal(unproved.first.outcome?.reason, 'claude_resume_scope_unproved', JSON.stringify(unproved.first));
-      await profile({ ...moved4, dmkResumeBindings: [earlier] });
-      const text = await readFile(earlier, 'utf8');
+      await profile({ ...moved4, dmkResumeBindings: [former, earlier] });
       await writeFile(earlier, text.replace('body-dmk', 'another-body'));
       await assert.rejects(turn({ freshNativeSessionId: other, resume: recorded })); // it proves nothing: no frame
       await writeFile(earlier, text);
