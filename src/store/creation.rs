@@ -1001,6 +1001,10 @@ impl Store {
         id: &str,
         human: i64,
         channel: &str,
+        route: Option<(
+            crate::execution::Harness,
+            &crate::interaction::MatrixDestination,
+        )>,
     ) -> Result<crate::interaction::Instruction> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -1059,13 +1063,26 @@ impl Store {
         } else {
             source
         };
-        let (instruction, _) = super::interaction::admit_on(
+        let (mut instruction, _) = super::interaction::admit_on(
             &tx,
             &source,
             SessionKey::new(entry.chat_id, Some(topic)),
             RequestRelation::New,
             &self.instance_id,
         )?;
+        // The new topic may be born on another harness than Codex
+        // (`new_topic_harness`): its first input is for the one that serves it.
+        if let (Some((harness, body)), Some(selected)) =
+            (route, instruction.target_execution.as_mut())
+        {
+            selected.harness = harness;
+            selected.body = Some(body.clone());
+            selected.native_session = None;
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=?2 WHERE id=?1",
+                params![instruction.id, serde_json::to_string(&instruction)?],
+            )?;
+        }
         tx.execute("INSERT INTO interaction_enrollments(human_id,entry_chat,entry_topic,target_topic,session_id,name,creation_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![human,entry.chat_id,entry.thread_id,topic,session,if d["name"].as_str().is_some_and(|name|name.contains(' ')) {format!("t{topic}")} else {d["name"].as_str().context("Missing retained name")?.to_owned()},id])?;
         tx.execute(
             "UPDATE interaction_creations SET phase='ready',topic_session_id=?2,
@@ -1918,7 +1935,7 @@ mod tests {
             .apply_empty_session_template(target, &template, 100)
             .unwrap();
         let i = store
-            .interaction_creation_finish(&id, 100, "telegram:fixture")
+            .interaction_creation_finish(&id, 100, "telegram:fixture", None)
             .unwrap();
         assert_eq!(i.text, "Start a distinct new task");
         assert_eq!(i.target, target);
@@ -1934,7 +1951,7 @@ mod tests {
         );
         assert!(
             store
-                .interaction_creation_finish(&id, 100, "telegram:fixture")
+                .interaction_creation_finish(&id, 100, "telegram:fixture", None)
                 .is_err()
         );
     }
@@ -2427,7 +2444,7 @@ mod tests {
             .apply_empty_session_template(key, &template, 100)
             .unwrap();
         let instruction = store
-            .interaction_creation_finish(&id, 100, "unused-disabled-telegram")
+            .interaction_creation_finish(&id, 100, "unused-disabled-telegram", None)
             .unwrap();
         assert_eq!(instruction.text, "Start a distinct new task");
         assert_eq!(instruction.target, key);
@@ -2559,7 +2576,7 @@ mod tests {
             .apply_empty_session_template(key, &template, 100)
             .unwrap();
         let added = store
-            .interaction_creation_finish(id, 100, "telegram:fixture")
+            .interaction_creation_finish(id, 100, "telegram:fixture", None)
             .unwrap();
         assert_eq!(added.input_id, first.input_id);
         assert_eq!(added.text, first.text);
@@ -2575,7 +2592,7 @@ mod tests {
         );
         assert!(
             store
-                .interaction_creation_finish(id, 100, "telegram:fixture")
+                .interaction_creation_finish(id, 100, "telegram:fixture", None)
                 .is_err()
         );
         let outside = SessionKey::new(100, Some(999));
@@ -2770,7 +2787,7 @@ mod tests {
             .apply_empty_session_template(key, &template, 100)
             .unwrap();
         let instruction = store
-            .interaction_creation_finish(id, 100, "telegram:fixture")
+            .interaction_creation_finish(id, 100, "telegram:fixture", None)
             .unwrap();
         assert_eq!(instruction.text, "Start a distinct new task");
         assert_eq!(instruction.target, key);
@@ -2787,7 +2804,7 @@ mod tests {
 
         assert!(
             store
-                .interaction_creation_finish(id, 100, "telegram:fixture")
+                .interaction_creation_finish(id, 100, "telegram:fixture", None)
                 .is_err()
         );
         let cfg = InteractionConfig {
