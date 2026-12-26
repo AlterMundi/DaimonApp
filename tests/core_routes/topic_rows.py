@@ -198,10 +198,15 @@ def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, wi
     def stands():
         with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db:
             return (db.execute('SELECT state FROM pause_receipts').fetchone() or [None])[0]
+
+    def says():
+        with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db:
+            state, names = db.execute('SELECT state, detail FROM pause_receipts').fetchone() or (None, '')
+        return f'{state}, in the background: {names or "nothing"}'
     x.say(ask('Answer with this one word and nothing else: BRIDGE', 'reply=BRIDGE'))
     wait('the first answer', lambda: settled(x, 'BRIDGE') and words(x, 'BRIDGE'))
     if behind:
-        x.say(ask(f'Run this in the shell in the background, and do not wait for it: `for i in $(seq {behind}); do date +%s >> {ticks}; sleep 1; done`. '
+        x.say(ask(f'Start this in the shell and leave it running in the background, by the means your harness has for that and not with `&` or nohup: `for i in $(seq {behind}); do date +%s >> {ticks}; sleep 1; done`. '
                   'Answer at once with this one word and nothing else: READY', f'background={behind * 1000},reply=READY'))
         wait('it is left in the background', lambda: words(x, 'READY') and settled(x, 'READY'))
     x.say(ask('Run `sleep 20` in the shell, in the foreground, and wait for its end. Then answer with this one word and '
@@ -214,7 +219,7 @@ def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, wi
     with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db, db:
         db.execute("INSERT INTO pauses(id, person, at, until) VALUES('trial', '100', ?, ?)", (now, until))
     wait('it stopped', lambda: stands() in ('stopped', 'mute'), window)
-    note(f'its entry says {stands()}; lines of the background: {ticked()}')
+    note(f'its entry says {says()}; lines of the background: {ticked()}')
     if writes:
         x.say(ask('Answer with this one word and nothing else: MEADOW', 'reply=MEADOW'))
         wait('the person is answered', lambda: words(x, 'MEADOW'), window)
@@ -227,9 +232,9 @@ def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, wi
         assert not words(x, 'LANTERN') and (now == turns or behind), 'something began by itself'
         if now != turns:
             turns = now
-            note(f'a turn began in the window; its entry says {stands()}; lines of the background: {ticked()}')
+            note(f'a turn began in the window; its entry says {says()}; lines of the background: {ticked()}')
         time.sleep(0.3)
-    note(f'the window ends; its entry says {stands()}; lines of the background: {ticked()}')
+    note(f'the window ends; its entry says {says()}; lines of the background: {ticked()}')
     wait('its answer', lambda: words(x, 'LANTERN') and settled(x, 'LANTERN'))
     time.sleep(3)
     note('the turn that was cut is done')
