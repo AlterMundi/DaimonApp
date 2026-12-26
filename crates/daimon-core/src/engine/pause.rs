@@ -19,8 +19,8 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, HoldId, Timestamp};
 use crate::model::{
-    AttemptState, Author, GoalStatus, InterruptReason, Original, PauseRecord, Phase, TurnResult,
-    TurnState,
+    AttemptState, Author, GoalStatus, InterruptReason, Original, PauseRecord, Phase, TurnKind,
+    TurnResult, TurnState,
 };
 
 /// How much earlier than the order a clock may read, corrected as it runs.
@@ -39,7 +39,11 @@ pub enum Paused {
         mute: bool,
     },
     /// It answers what the person wrote after the order.
-    Answering,
+    Answering {
+        /// What its harness runs in the background, subagents too, by name:
+        /// let go for the person, it is not asked to end that.
+        background: Vec<String>,
+    },
     /// The person took it out, by a Resume or a Stop here.
     Lifted,
 }
@@ -85,9 +89,13 @@ impl Core {
                     continue;
                 };
                 // The order was read late, and this answers what the person
-                // wrote after it.
+                // wrote after it. A step of the goal that took that in is work
+                // from before: it is cut, and the message given again at once.
                 let mut given = t.originals.iter().filter_map(|o| core.original(o).ok());
-                if !t.originals.is_empty() && given.all(|o| core.passes_pause(&o)) {
+                if t.kind == TurnKind::Originals
+                    && !t.originals.is_empty()
+                    && given.all(|o| core.passes_pause(&o))
+                {
                     core.freed(&id);
                     continue;
                 }
@@ -392,7 +400,15 @@ impl Core {
             return Some(Paused::Stopping(self.waits_for(conversation)));
         }
         if !pause.freed.is_empty() {
-            return Some(Paused::Answering);
+            let runs = |id: &ConversationId| {
+                let conv = self.state.conversations.get(id)?;
+                let link = self.links.get(conv.session.as_ref()?)?;
+                let tasks = link.background.iter().flatten().cloned();
+                Some(tasks.map(|t| self.of_project(id, t)).collect::<Vec<_>>())
+            };
+            let freed = family.iter().filter(|id| pause.freed.contains(id));
+            let background = freed.filter_map(runs).flatten().collect();
+            return Some(Paused::Answering { background });
         }
         let (background, mute) = self.goes_on_after(conversation);
         Some(Paused::Stopped { background, mute })

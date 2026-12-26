@@ -62,7 +62,8 @@ pub enum PauseState {
     /// What it was doing ended, but its harness cannot say whether it runs
     /// something by itself.
     Mute,
-    /// It answers what the person wrote after the order.
+    /// It answers what the person wrote after the order; the detail names what
+    /// its harness goes on with in the background, subagents too.
     Answering,
     /// The person took it out of the pause.
     Lifted,

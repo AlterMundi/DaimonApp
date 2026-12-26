@@ -63,3 +63,46 @@ fn a_release_that_reads_the_pause_is_not_kept_by_it() {
     assert_eq!(check(nothing, 3), Ok(Vec::new()));
     assert!(check(nothing, 2).is_err());
 }
+
+/// The order came while nobody served the Topic: the core never saw it.
+#[test]
+fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    let path = dir.path().join("entry.json");
+    let config = json!({
+        "dir": dir.path().join("entry"), "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "100:8", "name": "n", "harness": "h"},
+        "flag_store": store, "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+        "ready_file": dir.path().join("r"), "human": "100", "being": "b", "embodiment": "e"
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    let now = Timestamp::now().0;
+    let row = Pause {
+        id: "tg:1".into(),
+        person: "1".into(),
+        at: now,
+        until: now + 600_000,
+        ended: None,
+    };
+    let mut flag = FlagStore::open(&store).unwrap();
+    assert_eq!(paused(&path, 2), Ok(None));
+    flag.pause_all(&row).unwrap();
+    assert_eq!(paused(&path, 2), Ok(Some(Timestamp(row.until))));
+    // The second order counts, and not the first that the core still has.
+    let kept = |order: &str, lifted| PauseRecord {
+        order: order.into(),
+        at: Timestamp(now),
+        until: Timestamp(now + 60_000),
+        since: Timestamp(now),
+        freed: Vec::new(),
+        lifted,
+    };
+    let held = |core| holds_until(Some(row.clone()), Some(core));
+    assert_eq!(held(kept("tg:0", false)), Some(Timestamp(row.until)));
+    assert_eq!(held(kept("tg:0", true)), Some(Timestamp(row.until)));
+    // The person took this conversation out of it.
+    assert_eq!(held(kept("tg:1", true)), None);
+    flag.resume_all(now + 1).unwrap();
+    assert_eq!(paused(&path, 2), Ok(None));
+}

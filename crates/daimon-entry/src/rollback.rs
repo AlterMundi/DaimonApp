@@ -21,11 +21,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daimon_core::ids::Timestamp;
-use daimon_core::model::{ConsultationState, Phase};
+use daimon_core::model::{ConsultationState, PauseRecord, Phase};
 use daimon_core::{Core, Store};
 use serde_json::{Value, json};
 
-use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore, Pause};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
@@ -252,25 +252,33 @@ pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
 }
 
 /// The end of the person's pause of everything, which would not hold in a
-/// release that does not read it. The person may have ended it with nobody
-/// serving here: the row says it.
+/// release that does not read it. The person may have ordered or ended it with
+/// nobody serving here: the row says it, and the core only that this
+/// conversation was taken out of it.
 fn paused(path: &Path, reads: u32) -> Result<Option<Timestamp>, String> {
     if reads >= 3 {
         return Ok(None);
     }
     let (_, config) = configuration(path)?;
-    let Some((order, until)) = core_view(&config, &[])?.paused else {
-        return Ok(None);
-    };
+    let core = core_view(&config, &[])?.paused;
     if !there(&config.flag_store)? {
-        return Ok(Some(until));
+        return Ok(holds_until(None, core));
     }
     let row = snapshot(&config.flag_store, JOURNAL, false, |copy| {
         let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
         flag.pause().map_err(|e| e.to_string())
     })?;
-    let ended = row.is_some_and(|row| row.id == order && row.ended.is_some());
-    Ok((!ended).then_some(until))
+    Ok(holds_until(row, core))
+}
+
+/// The newest row counts, as for an entry that serves; what the core has, where
+/// there is none.
+fn holds_until(row: Option<Pause>, core: Option<PauseRecord>) -> Option<Timestamp> {
+    let Some(row) = row else {
+        return core.filter(|p| !p.lifted).map(|p| p.until);
+    };
+    let out = core.is_some_and(|p| p.lifted && p.order == row.id);
+    (!out && row.holds(Timestamp::now().0)).then_some(Timestamp(row.until))
 }
 
 /// What is open in the conversations kept for projects (#1784): it would
@@ -589,8 +597,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
-    /// The order by which the person paused everything, and its end.
-    paused: Option<(String, Timestamp)>,
+    /// The person's pause of everything, as the core has it.
+    paused: Option<PauseRecord>,
     /// What is open in the conversations kept for projects.
     projects: Vec<(String, Vec<String>)>,
 }
@@ -669,8 +677,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
-            paused: (core.pause_of(&home).filter(|p| !p.lifted))
-                .map(|p| (p.order.clone(), p.until)),
+            paused: core.pause_of(&home).cloned(),
             projects: (core.project_work(&home).into_iter())
                 .map(|(id, open)| (id.0, open))
                 .collect(),

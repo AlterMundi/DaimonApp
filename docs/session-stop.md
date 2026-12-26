@@ -36,8 +36,11 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   order. A command left in the background goes on and is named.
 - **What does not:** what the person writes after the order is answered, in that
   conversation alone. After is by the date Telegram gives each message, however late
-  the order or the message is read. A harness that was let go to answer is not held
-  again: what it left in the background may wake it before the end. Notices and alerts for the person arrive as ever. Other hosts,
+  the order or the message is read. A step of the goal that had taken that message in
+  is cut, and the message is given again at once. A harness that was let go to answer
+  is not held again: what it left in the background may wake it before the end, and a
+  subagent that already ran beside such an answer goes on. The answer to the order
+  names both; `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
   other beings, services and the Gateway are not touched; the answer names the host
   it reached and claims no more.
 - **No clock runs against anybody:** no commission is checked or goes to `blocked`,
@@ -60,7 +63,8 @@ or after 60 seconds. It says how many stopped, by name which have not yet, which
 do not answer, and which have no process. Stopped is only what an entry saw end.
 
 `daimon-entry rollback-check` holds a move to a release that does not read the pause
-while it lasts, and says until when (`until`). `start-topic` waits for that and asks
+while it lasts, also when the order came with nobody serving the topic, and says
+until when (`until`). `start-topic` waits for that and asks
 again: it is no reason to leave a topic stopped.
 
 ## An operation an earlier release left

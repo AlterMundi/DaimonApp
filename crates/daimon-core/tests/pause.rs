@@ -8,7 +8,7 @@ use common::{Sim, c, caps, config, human};
 use daimon_core::Store;
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, ControllerReply, Request,
-    TurnInput, WaitCondition,
+    SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::engine::Paused;
 use daimon_core::ids::{OriginalId, RequestId, SessionId, Timestamp, TurnId};
@@ -87,6 +87,12 @@ fn stopped() -> Paused {
     Paused::Stopped {
         background: Vec::new(),
         mute: false,
+    }
+}
+
+fn answering() -> Paused {
+    Paused::Answering {
+        background: Vec::new(),
     }
 }
 
@@ -234,7 +240,7 @@ fn the_person_is_answered_and_the_rest_waits() {
     assert!(let_go(&mut s, sid), "{:?} {:?}", state(&s, "c1"), s.sent);
     let (turn, inputs) = s.start(sid);
     assert_eq!((inputs.len(), text(&inputs)), (1, "what were you doing?"));
-    assert_eq!(state(&s, "c1"), Some(Paused::Answering));
+    assert_eq!(state(&s, "c1"), Some(answering()));
     // Its harness asks nothing for the goal, and nothing is steered in.
     s.complete(sid, &turn, "building");
     assert_eq!(phase(&s, &written), Phase::Answered);
@@ -608,6 +614,74 @@ fn an_order_read_late_holds_only_what_was_sent_before_it() {
     s.say_sent("c3", "start the chain", before);
     s.advance(1_000);
     assert!(s.take_prepare(&ids[2]).is_none());
+}
+
+/// A step of the goal took in what the person wrote after the order, before
+/// the order was read: the step is cut, and the person answered in the pause.
+#[test]
+fn a_step_that_took_in_a_later_message_is_cut_and_the_message_answered() {
+    let (mut s, ids) = sim(halts(), &["c1"]);
+    let sid = &ids[0];
+    s.advance(400_000);
+    let at = Timestamp(s.now / 1_000 * 1_000 - 100_000);
+    goal(&mut s, "c1");
+    let turn = step(&mut s, sid).expect("a step");
+    let asked = s.say_sent("c1", "are you there?", at.plus(50_000));
+    let steer = s.take_request(sid, |r| matches!(r, Request::Steer { .. }));
+    let Some(Request::Steer { input, .. }) = steer else {
+        panic!("it was not steered: {steer:?}");
+    };
+    s.event(
+        sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+            unread: false,
+        },
+    );
+    let (now, end) = (s.t(), at.plus(WINDOW));
+    s.core
+        .pause_everything(now, &c("c1"), "tg:1", at, end)
+        .unwrap();
+    s.drain();
+    cut(&mut s, sid, &turn);
+    rests(&mut s, sid, None, &[]);
+    let (answer, inputs) = s.start(sid);
+    assert_eq!(inputs.len(), 1);
+    assert!(text(&inputs).contains("are you there?"));
+    s.complete(sid, &answer, "here");
+    assert_eq!(phase(&s, &asked), Phase::Answered);
+    // Once, and the goal waits for the end.
+    s.advance(60_000);
+    assert!(s.take_prepare(sid).is_none());
+    assert!(step(&mut s, sid).is_none(), "a step in the pause");
+    until(&mut s, end);
+    assert!(step(&mut s, sid).is_some(), "the goal goes on");
+    assert_eq!(phase(&s, &asked), Phase::Answered);
+}
+
+/// What the harness already ran beside a turn that is not cut goes on.
+#[test]
+fn what_runs_beside_an_answer_is_named() {
+    let (mut s, ids) = sim(halts(), &["c1"]);
+    s.advance(400_000);
+    let at = Timestamp(s.now / 1_000 * 1_000 - 100_000);
+    let background = AdapterEvent::Background {
+        tasks: vec!["review the docs".into()],
+        ids: Vec::new(),
+        ended: Vec::new(),
+        told: Vec::new(),
+    };
+    s.event(&ids[0], background);
+    s.say_sent("c1", "and this?", at.plus(5_000));
+    s.start(&ids[0]);
+    let now = s.t();
+    s.core
+        .pause_everything(now, &c("c1"), "tg:1", at, at.plus(WINDOW))
+        .unwrap();
+    s.drain();
+    let background = vec!["review the docs".to_string()];
+    assert_eq!(state(&s, "c1"), Some(Paused::Answering { background }));
 }
 
 /// The remedy that the order's answer gives for a chain that ran away.

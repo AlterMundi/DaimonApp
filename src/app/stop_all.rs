@@ -342,6 +342,12 @@ fn told(shared: &AppShared, all: &[PauseAnswer], late: bool) -> String {
         "They answer you",
         names(on(S::Answering), false),
     );
+    let beside = on(S::Answering).filter(|a| a.said.as_ref().is_some_and(|(_, d)| !d.is_empty()));
+    line(
+        "Ahí su harness sigue además con lo que tenía de fondo (/stop en ese Topic termina sus subagentes; un comando de fondo sigue)",
+        "Their harness also goes on there with what it had in the background (/stop in that Topic ends its subagents; a background command goes on)",
+        names(beside, true),
+    );
     line(
         "Los sacaste de la pausa",
         "You took them out",

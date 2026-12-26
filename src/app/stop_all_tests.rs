@@ -208,3 +208,25 @@ fn an_order_that_stands_says_so_though_nothing_could_be_counted() {
         "{text}"
     );
 }
+
+/// A subagent from before goes on beside the answer: the person is told, and how
+/// to end it.
+#[test]
+fn what_goes_on_beside_an_answer_is_said() {
+    let (app, _db, _dir, _flag) = app(true);
+    let answers = |detail: &str| PauseAnswer {
+        conversation: ConversationKey::topic(100, 8),
+        name: "Topic".into(),
+        said: Some((PauseState::Answering, detail.into())),
+        served: true,
+    };
+    let text = told(&app.shared, &[answers("review the docs")], false);
+    assert!(
+        text.contains("They answer you: #Topic.")
+            && text.contains("#Topic (review the docs)")
+            && text.contains("/stop in that Topic"),
+        "{text}"
+    );
+    let text = told(&app.shared, &[answers("")], false);
+    assert!(!text.contains("in the background"), "{text}");
+}

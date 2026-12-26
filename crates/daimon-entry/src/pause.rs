@@ -72,7 +72,7 @@ fn apply(
         Paused::Stopping(what) => (PauseState::Stopping, what),
         Paused::Stopped { mute: true, .. } => (PauseState::Mute, String::new()),
         Paused::Stopped { background, .. } => (PauseState::Stopped, background.join(", ")),
-        Paused::Answering => (PauseState::Answering, String::new()),
+        Paused::Answering { background } => (PauseState::Answering, background.join(", ")),
         Paused::Lifted => (PauseState::Lifted, String::new()),
     }))
 }
