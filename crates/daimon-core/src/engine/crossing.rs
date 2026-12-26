@@ -72,6 +72,19 @@ impl Core {
         self.restart_waits(id, sid).or_else(sends).or_else(own)
     }
 
+    /// What another conversation of this core runs, by the core or by the word
+    /// of its adapter: one that keeps others for its projects (#1784) crosses
+    /// with all of them, and none holds still while one works.
+    fn runs_beside(&self, id: &ConversationId) -> Option<String> {
+        let all = self.state.conversations.values();
+        let others = all.filter(|c| c.id != *id);
+        let mut sessions = others.filter_map(|c| Some((&c.id, c.session.as_ref()?)));
+        sessions.find_map(|(other, sid)| {
+            let said = || self.links.get(sid)?.rest.as_ref()?.said.clone()?.err();
+            self.runs_here(other, sid).or_else(said)
+        })
+    }
+
     /// See [`Stands`].
     #[must_use]
     pub fn stands(&self, id: &ConversationId) -> Stands {
@@ -95,10 +108,14 @@ impl Core {
     /// Called by the pump, before anything is given to its session.
     pub(crate) fn crosses(&mut self, id: &ConversationId) -> bool {
         let conv = self.state.conversations.get(id);
-        let Some(sid) = conv.and_then(|c| c.session.clone()) else {
+        if conv.is_none() || !self.wanted() {
             return false;
+        }
+        let beside = self.runs_beside(id).is_some();
+        let Some(sid) = conv.and_then(|c| c.session.clone()) else {
+            return !beside; // The next release opens it.
         };
-        let runs = !self.wanted() || self.runs_here(id, &sid).is_some();
+        let runs = beside || self.runs_here(id, &sid).is_some();
         let now = self.listened;
         let Some(link) = self.links.get_mut(&sid) else {
             return !runs;
@@ -164,7 +181,12 @@ impl Core {
         let Some(id) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
             return Ok(());
         };
-        if !self.wanted() || self.runs_here(&id, sid).is_some() {
+        if !self.wanted()
+            || self
+                .runs_here(&id, sid)
+                .or_else(|| self.runs_beside(&id))
+                .is_some()
+        {
             return Ok(());
         }
         self.arm_resume(&id);
@@ -175,17 +197,23 @@ impl Core {
     /// words for a person; `None` where nothing does.
     #[must_use]
     pub fn crossing_waits(&self) -> Option<String> {
-        let sessions = self.state.conversations.values();
-        for (id, sid) in sessions.filter_map(|c| Some((&c.id, c.session.as_ref()?))) {
-            if let Some(runs) = self.runs_here(id, sid) {
+        let all = self.state.conversations.values();
+        let sessions: Vec<_> = all
+            .filter_map(|c| Some((&c.id, c.session.as_ref()?)))
+            .collect();
+        let word = |sid: &SessionId| {
+            let link = self.links.get(sid).filter(|l| l.opened)?;
+            Some(link.rest.as_ref().and_then(|r| r.said.clone()))
+        };
+        // What runs is said before whose word is still to come.
+        for (id, sid) in &sessions {
+            let said = || word(sid)??.err();
+            if let Some(runs) = self.runs_here(id, sid).or_else(said) {
                 return Some(runs);
             }
-            let link = self.links.get(sid).filter(|l| l.opened);
-            match link.map(|l| l.rest.as_ref().and_then(|r| r.said.as_ref())) {
-                None | Some(Some(Ok(()))) => {}
-                Some(Some(Err(runs))) => return Some(runs.clone()),
-                Some(None) => return Some("the word of its adapter that nothing runs".into()),
-            }
+        }
+        if sessions.iter().any(|(_, sid)| word(sid) == Some(None)) {
+            return Some("the word of its adapter that nothing runs".into());
         }
         let mut deliveries = self.state.deliveries.values();
         let mut topics = self.state.topics.values();

@@ -13,11 +13,13 @@
 
 mod arbiter;
 mod brake;
+mod children;
 mod commission;
 pub mod continuity;
 mod control;
 mod crossing;
 mod deadline;
+mod door;
 mod files;
 mod halt;
 mod hand_over;
@@ -25,6 +27,7 @@ mod handover;
 mod held;
 mod module;
 pub mod progress;
+mod project;
 mod queue;
 mod restart;
 mod sessions;
@@ -50,13 +53,15 @@ use crate::ids::{
     OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
-    Attempt, BindingState, Consultation, ConsultationState, Conversation, Delivery, DeliveryState,
-    Goal, Hold, ModuleRecord, Original, Phase, ProgressText, Session, TopicCreation, Turn,
+    Attempt, BindingState, Consultation, ConsultationState, Conversation, ConversationProject,
+    Delivery, DeliveryState, Goal, Hold, ModuleRecord, Original, Phase, ProgressText, Session,
+    TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
 pub use arbiter::{ArbiterQuota, ArbiterUse};
+pub use children::{ProjectStands, ProjectView};
 pub use commission::{Blocked, Ended, Settled};
 pub(crate) use control::renewed_key;
 pub use control::{
@@ -72,6 +77,7 @@ pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,
 };
+pub use project::LOOK_MAX_MS;
 pub use queue::{Incoming, Received};
 pub use turns::people_time;
 pub use wait::{Watch, look};
@@ -197,6 +203,15 @@ pub struct CoreConfig {
     /// The release that is to serve instead of this one, as the entry sees
     /// it. None: this core never leaves by itself.
     pub successor: Option<std::sync::Arc<dyn Successor>>,
+    /// Where projects and their guides are read (#1914). None: no project
+    /// can be named here.
+    pub projects: Option<std::sync::Arc<dyn crate::project::Projects>>,
+    /// How many turns of a conversation and of those it keeps for projects
+    /// (#1784) run at once.
+    pub project_conversations: usize,
+    /// A project's conversation with nothing to do ends its harness after
+    /// this long (milliseconds); its session stays.
+    pub project_rest_ms: u64,
 }
 
 impl Default for CoreConfig {
@@ -237,6 +252,9 @@ impl Default for CoreConfig {
             ingress_gate: false,
             direction: None,
             successor: None,
+            projects: None,
+            project_conversations: 3,
+            project_rest_ms: 10 * 60 * 1000,
         }
     }
 }
@@ -286,6 +304,18 @@ pub enum Effect {
         /// The check's number.
         check: u64,
     },
+    /// Read a project's guide ([`crate::project::Projects::look`]), off the
+    /// core's thread, and report it with [`Core::looked`].
+    Look {
+        /// The conversation it is read for.
+        conversation: ConversationId,
+        /// The look's number, given back in the report.
+        look: u64,
+        /// The project.
+        project: String,
+        /// The revisions whose changes since are asked for.
+        since: Vec<String>,
+    },
 }
 
 /// A passing conformance run, recorded per harness version and profile (R4).
@@ -305,6 +335,8 @@ pub struct ConformanceRecord {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
     pub conversations: BTreeMap<ConversationId, Conversation>,
+    /// The project each conversation works for: absent, none ever was given.
+    pub projects: BTreeMap<ConversationId, ConversationProject>,
     pub sessions: BTreeMap<SessionId, Session>,
     pub originals: BTreeMap<OriginalId, Original>,
     pub attempts: BTreeMap<AttemptId, Attempt>,
@@ -473,6 +505,8 @@ pub(crate) struct Link {
     pub unended: Option<(u32, Listened)>,
     /// The human who waits for that end was told that it takes long.
     pub end_told: bool,
+    /// A project's conversation with nothing to do, since when.
+    pub idle: Option<Listened>,
     /// Its turn is over and a steer of it has no answer yet: since when that
     /// is waited for.
     pub steers_since: Option<Listened>,
@@ -615,6 +649,9 @@ pub struct Core {
     /// The checks and wake prompts of waiting goals (not stored: derived
     /// from the goals' durable waits).
     pub(crate) waits: wait::Waits,
+    /// The looks at projects' guides asked for, and what waits for them
+    /// (not stored: asked again).
+    pub(crate) looks: project::Looks,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -669,6 +706,35 @@ fn decode<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, Core
         .collect()
 }
 
+/// Where what belongs to a project's conversation (#1784) is stored: apart
+/// from the others, under kinds an earlier release does not read. It serves
+/// its conversation as before, and finds nothing half known; this one finds
+/// them all again.
+const APART: [(&str, &str); 7] = [
+    ("conversation", "project_conversation"),
+    ("session", "project_session"),
+    ("original", "project_original"),
+    ("attempt", "project_attempt"),
+    ("turn", "project_turn"),
+    ("delivery", "project_delivery"),
+    ("consultation", "project_consultation"),
+];
+
+/// What the id ends with of what stands for a request set aside
+/// (`State::stand_in`). Only an earlier release reads it.
+const ASIDE: &str = "!aside";
+
+/// The documents of a kind, those kept apart first: what an earlier release
+/// wrote since stands over them.
+fn both<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, CoreError> {
+    let mut all = Vec::new();
+    if let Some((_, apart)) = APART.iter().find(|(k, _)| *k == kind) {
+        all = decode(store, apart)?;
+    }
+    all.extend(decode(store, kind)?);
+    Ok(all)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Keyed<T> {
     key: String,
@@ -678,13 +744,20 @@ struct Keyed<T> {
 impl State {
     fn load(store: &Store) -> Result<Self, CoreError> {
         let mut state = State::default();
-        for c in decode::<Conversation>(store, "conversation")? {
+        for c in both::<Conversation>(store, "conversation")? {
             state.conversations.insert(c.id.clone(), c);
         }
-        for s in decode::<Session>(store, "session")? {
+        for p in decode::<ConversationProject>(store, "conversation_project")? {
+            state.projects.insert(p.conversation.clone(), p);
+        }
+        for s in both::<Session>(store, "session")? {
             state.sessions.insert(s.id.clone(), s);
         }
-        for o in decode::<Original>(store, "original")? {
+        let known = |o: &Original| !o.id.0.ends_with(ASIDE);
+        for o in both::<Original>(store, "original")?
+            .into_iter()
+            .filter(known)
+        {
             if let Some(key) = &o.dedup {
                 state
                     .dedup
@@ -693,18 +766,18 @@ impl State {
             state.idx.original(&o, true);
             state.originals.insert(o.id.clone(), o);
         }
-        for a in decode::<Attempt>(store, "attempt")? {
+        for a in both::<Attempt>(store, "attempt")? {
             state.attempts.insert(a.id.clone(), a);
         }
-        for t in decode::<Turn>(store, "turn")? {
+        for t in both::<Turn>(store, "turn")? {
             state.idx.turn(&t, true);
             state.turns.insert(t.id.clone(), t);
         }
-        for d in decode::<Delivery>(store, "delivery")? {
+        for d in both::<Delivery>(store, "delivery")? {
             state.idx.delivery(&d, true);
             state.deliveries.insert(d.id.clone(), d);
         }
-        for c in decode::<Consultation>(store, "consultation")? {
+        for c in both::<Consultation>(store, "consultation")? {
             state.idx.consultation(&c, true);
             state.consultations.insert(c.id.clone(), c);
         }
@@ -735,14 +808,80 @@ impl State {
         Ok(state)
     }
 
+    /// Whether a conversation is one that another keeps for a project.
+    pub(crate) fn is_child(&self, id: &ConversationId) -> bool {
+        self.projects.get(id).is_some_and(|p| p.parent.is_some())
+    }
+
+    /// What an earlier release reads of a request of a project that is set
+    /// aside: that its conversation has it, settled. The ledger offers it
+    /// every open request again at each start, and one it does not know it
+    /// would work a second time. Nothing where the project is not aside.
+    fn stand_in(&self, id: &str) -> Option<Original> {
+        let o = self.originals.get(&OriginalId::new(id))?;
+        let record = self.projects.get(&o.conversation)?;
+        record.aside?;
+        Some(Original {
+            id: OriginalId::new(format!("{id}{ASIDE}")),
+            conversation: record.parent.clone()?,
+            attachments: Vec::new(),
+            phase: Phase::Answered,
+            obligation: None,
+            attempts: Vec::new(),
+            commission: None,
+            project: None,
+            ..o.clone()
+        })
+    }
+
+    /// Whether a document belongs to a project's conversation.
+    fn apart(&self, kind: &str, id: &str) -> bool {
+        let turn = |t: &TurnId| {
+            self.turns
+                .get(t)
+                .is_some_and(|t| self.is_child(&t.conversation))
+        };
+        match kind {
+            "conversation" => self.is_child(&ConversationId::new(id)),
+            "session" => self
+                .sessions
+                .get(&SessionId::new(id))
+                .is_some_and(|s| self.is_child(&s.conversation)),
+            "original" => self
+                .originals
+                .get(&OriginalId::new(id))
+                .is_some_and(|o| self.is_child(&o.conversation)),
+            "attempt" => self
+                .attempts
+                .get(&AttemptId::new(id))
+                .is_some_and(|a| turn(&a.turn)),
+            "turn" => turn(&TurnId::new(id)),
+            // One that leaves is seen by whoever sends it, whatever release.
+            "delivery" => self.deliveries.get(&DeliveryId::new(id)).is_some_and(|d| {
+                d.destination.surface == crate::model::Surface::Internal
+                    && (d.turn.as_ref().is_some_and(turn)
+                        || d.conversation.as_ref().is_some_and(|c| self.is_child(c)))
+            }),
+            "consultation" => self
+                .consultations
+                .get(&ConsultationId::new(id))
+                .is_some_and(|c| self.is_child(&c.from)),
+            _ => false,
+        }
+    }
+
     fn body(&self, kind: &str, id: &str) -> Result<Option<String>, serde_json::Error> {
         fn enc<T: Serialize>(v: Option<&T>) -> Result<Option<String>, serde_json::Error> {
             v.map(serde_json::to_string).transpose()
         }
         match kind {
             "conversation" => enc(self.conversations.get(&ConversationId::new(id))),
+            "conversation_project" => enc(self.projects.get(&ConversationId::new(id))),
             "session" => enc(self.sessions.get(&SessionId::new(id))),
-            "original" => enc(self.originals.get(&OriginalId::new(id))),
+            "original" => match id.strip_suffix(ASIDE) {
+                Some(id) => enc(self.stand_in(id).as_ref()),
+                None => enc(self.originals.get(&OriginalId::new(id))),
+            },
             "attempt" => enc(self.attempts.get(&AttemptId::new(id))),
             "turn" => enc(self.turns.get(&TurnId::new(id))),
             "delivery" => enc(self.deliveries.get(&DeliveryId::new(id))),
@@ -804,6 +943,7 @@ impl Core {
             resume: BTreeMap::new(),
             ingress_owed: BTreeSet::new(),
             waits: wait::Waits::default(),
+            looks: project::Looks::default(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
@@ -905,6 +1045,7 @@ impl Core {
         let resume = self.resume.clone();
         let waits = self.waits.clone();
         let owed = self.ingress_owed.clone();
+        let looks = self.looks.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -940,6 +1081,7 @@ impl Core {
             self.resume = resume;
             self.waits = waits;
             self.ingress_owed = owed;
+            self.looks = looks;
             self.state = State::load(&self.store)?;
             self.see_all_taken_out();
         }
@@ -990,9 +1132,13 @@ impl Core {
         }
         self.drop_files()?;
         let mut docs = Vec::with_capacity(self.dirty.len());
+        let split = self.state.projects.values().any(|p| p.parent.is_some());
         for (kind, id) in &self.dirty {
+            let apart = (APART.iter())
+                .find(|(k, _)| split && k == kind)
+                .filter(|_| self.state.apart(kind, id));
             docs.push(DocWrite {
-                kind,
+                kind: apart.map_or(kind, |(_, apart)| apart),
                 id: id.clone(),
                 body: self.state.body(kind, id)?,
             });
@@ -1055,6 +1201,19 @@ impl Core {
     pub(crate) fn put_conversation(&mut self, v: Conversation) {
         self.dirty.insert(("conversation", v.id.0.clone()));
         self.state.conversations.insert(v.id.clone(), v);
+    }
+    /// Writes what stands for a request of a project for an earlier release,
+    /// or removes it, as its project is set aside or not.
+    pub(crate) fn put_stand_in(&mut self, o: &Original) {
+        if matches!(o.author, crate::model::Author::Session { .. }) && o.dedup.is_some() {
+            self.dirty.insert(("original", format!("{}{ASIDE}", o.id)));
+        }
+    }
+
+    pub(crate) fn put_project(&mut self, v: ConversationProject) {
+        let id = v.conversation.clone();
+        self.dirty.insert(("conversation_project", id.0.clone()));
+        self.state.projects.insert(id, v);
     }
     pub(crate) fn put_session(&mut self, v: Session) {
         self.dirty.insert(("session", v.id.0.clone()));

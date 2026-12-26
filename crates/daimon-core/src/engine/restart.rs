@@ -21,6 +21,7 @@ impl Core {
     ) -> Result<Option<String>, CoreError> {
         self.run(now, |core| {
             let conv = core.conversation(conversation)?;
+            core.restart_projects(conversation);
             let Some(sid) = conv.session else {
                 return Ok(None);
             };

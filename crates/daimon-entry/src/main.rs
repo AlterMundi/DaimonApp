@@ -63,6 +63,7 @@ mod maintenance;
 mod media;
 mod operator;
 mod pending;
+mod project;
 mod publication;
 mod role;
 mod rollback;
@@ -273,6 +274,25 @@ pub(crate) struct Config {
     /// record alone are.
     #[serde(default)]
     pub direction: Option<direction::Files>,
+    /// The host's projects (#1914, project.rs): the owner's list
+    /// (`daimon.projects/v1`) every entry of the host reads. None: no work
+    /// is given a project's guide.
+    #[serde(default)]
+    pub projects_registry: Option<PathBuf>,
+    /// The project this conversation works for, of that list (#1784); none:
+    /// it has none. Read when the conversation is made. In one that did
+    /// something already, another name changes it once nothing is open there,
+    /// with a new native session; `/v1/health` names what is open.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// How many turns may run at once here: the conversation's own and those
+    /// it keeps for projects together.
+    #[serde(default)]
+    pub project_conversations: Option<usize>,
+    /// How long the harness of a project's conversation stays up with
+    /// nothing to do.
+    #[serde(default)]
+    pub project_rest_ms: Option<u64>,
 }
 
 impl Config {
@@ -288,6 +308,15 @@ impl Config {
     /// Where the files of messages are, each named by its SHA-256.
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
+    }
+
+    /// The host's projects, if the owner lists them.
+    pub fn projects(&self) -> Option<Arc<dyn daimon_core::project::Projects>> {
+        let file = self.projects_registry.as_deref()?;
+        Some(Arc::new(project::Source::new(
+            file,
+            &self.dir.join("projects"),
+        )))
     }
 
     /// Every adapter by the harness it serves: `adapter` for
@@ -855,7 +884,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
-    if let Some(name @ ("sessions" | "bind" | "cd")) = args.first().map(String::as_str) {
+    if let Some(name @ ("sessions" | "bind" | "cd" | "set-aside")) =
+        args.first().map(String::as_str)
+    {
         std::process::exit(sessions::cli(name, &args[1..]));
     }
     if args.first().map(String::as_str) == Some("switch-harness") {
@@ -946,6 +977,11 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .direction
             .clone()
             .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
+        projects: config.projects(),
+        project_conversations: config
+            .project_conversations
+            .unwrap_or(d.project_conversations),
+        project_rest_ms: config.project_rest_ms.unwrap_or(d.project_rest_ms),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -1009,6 +1045,9 @@ fn bind_home(
     // there even before any human has written.
     core.set_home_surface(now, &home, Surface::Telegram)?;
     core.set_arbiter(now, &home, config.arbiter.is_some())?;
+    core.set_project(now, &home, config.project.clone())?;
+    // What an operator set aside for an earlier release goes on with this one.
+    core.bring_back(now)?;
     // It asks no other conversation until #1728 gives a route: an earlier
     // entry may have saved some it could, and nobody would take the question.
     core.set_reachable(now, &home, Vec::new())?;
@@ -1093,6 +1132,12 @@ fn run(mut config: Config) -> Result<(), String> {
     }
     // So does a body orientation or a DMK writer that is not valid.
     body::check(&config)?;
+    if config.project.is_some() && config.projects_registry.is_none() {
+        return Err(
+            "`project` names one of the list in `projects_registry`, which is not configured"
+                .into(),
+        );
+    }
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -1370,6 +1415,26 @@ fn health(
     health
 }
 
+/// The project of the conversation, what holds a change of it, and the
+/// conversations it keeps for others: how each stands, and how many files of
+/// history their sessions left and their size, which nothing deletes.
+fn projects_health(core: &Core, home: &ConversationId) -> serde_json::Value {
+    let kept = core.projects_of(home);
+    let files = kept.iter().flat_map(|p| &p.transcripts);
+    let sizes: Vec<u64> = files
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .collect();
+    json!({
+        "conversation": core.project_stands(home),
+        "kept": kept,
+        "resident": kept.iter().filter(|p| p.resident).count(),
+        "sessions": kept.iter().map(|p| p.sessions).sum::<usize>(),
+        "history_files": sizes.len(),
+        "history_bytes": sizes.iter().sum::<u64>(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn status(
     handle: &HostHandle,
@@ -1411,6 +1476,9 @@ fn status(
                 }),
                 None => json!({ "safe": false, "error": "the core did not answer" }),
             };
+            let home = ConversationId::new(&config.conversation.id);
+            h["projects"] = call(handle, move |core, _| projects_health(core, &home))
+                .unwrap_or_else(|| json!({ "error": "the core did not answer" }));
             // What each compaction lost and was given back (#1914).
             h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())

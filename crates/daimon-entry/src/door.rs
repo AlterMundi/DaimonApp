@@ -229,11 +229,14 @@ pub(crate) fn take(
         _ if o.author["direct"] == true && !behalf => {
             Err("earlier items of the sender come first".into())
         }
-        _ => match ingress::receive_request(handle, config, &chained(request, &o.author)) {
-            Some(Ok(original)) => Ok(original),
-            Some(Err(e)) => Err(format!("not accepted: {e}")),
-            None => Err("the core did not answer".into()),
-        },
+        _ => {
+            match ingress::receive_request(handle, config, Some(flag), &chained(request, &o.author))
+            {
+                Some(Ok(original)) => Ok(original),
+                Some(Err(e)) => Err(format!("not accepted: {e}")),
+                None => Err("the core did not answer".into()),
+            }
+        }
     }
 }
 

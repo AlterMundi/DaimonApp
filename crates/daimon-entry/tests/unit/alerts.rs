@@ -37,6 +37,10 @@ fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
         progress: Vec::new(),
         stopped_early: None,
         rest_requested: false,
+        project: None,
+        provenance: daimon_core::provenance::Provenance::of(daimon_core::provenance::Born::Word {
+            about: None,
+        }),
         started_at: Timestamp(at.saturating_sub(10)),
         finished_at: Some(Timestamp(at)),
         goal_revision: None,
@@ -99,6 +103,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
 
 fn obs(session: &str, turns: Vec<TurnView>) -> Observation {
     Observation {
+        projects: Vec::new(),
         conversations: vec![conv(session, "open")],
         originals: Vec::new(),
         turns,

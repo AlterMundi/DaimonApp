@@ -1243,6 +1243,14 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/direction_checks.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" direction_checks
+      - name: The project's guide through the production entry, Claude and Codex (#1914)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/project_checks.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" project_checks
+      - name: A conversation has one project, through the production entry, Claude and Codex (#1784)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/project_conversations.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" project_conversations
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: |
           set -o pipefail

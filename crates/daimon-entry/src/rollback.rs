@@ -33,7 +33,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 14] = [
+const NEW_SETTINGS: [&str; 18] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -50,13 +50,20 @@ const NEW_SETTINGS: [&str; 14] = [
     "direction",
     // A topic that opened by itself (#1778).
     "opened_by_itself",
+    // One project for each conversation (#1784).
+    "projects_registry",
+    "project",
+    "project_conversations",
+    "project_rest_ms",
 ];
 
 /// What this release leaves in a conversation that an earlier one reads wrong
 /// without an error. A change that adds to it takes the next number, and its
-/// blocker in [`check`] counts for the ones below that number. Every blocker
-/// there now is for releases from before the first.
-const STATE: u32 = 1;
+/// blocker in [`check`] counts for the ones below that number:
+/// 1. every blocker of [`check`] that names no number;
+/// 2. the conversations kept for projects (#1784), whose open work it does not
+///    see.
+const STATE: u32 = 2;
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let (path, reads) = match args {
@@ -73,7 +80,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found = check(Path::new(path)).and_then(|b| Ok((b, notes(Path::new(path))?)));
+    let found = check(Path::new(path), reads).and_then(|b| Ok((b, notes(Path::new(path))?)));
     match found {
         Ok((blockers, notes)) => {
             let ok = blockers.is_empty();
@@ -210,8 +217,34 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// What keeps an earlier entry from taking over now.
-pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
+/// What keeps an earlier entry, of a release that says `reads` of itself,
+/// from taking over now.
+pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
+    let mut blockers = projects(path)?;
+    if reads == 0 {
+        blockers.extend(before_the_first(path)?);
+    }
+    Ok(blockers)
+}
+
+/// What is open in the conversations kept for projects (#1784): it would
+/// neither run nor answer it. It stays in the store, for the release that
+/// knows it.
+fn projects(path: &Path) -> Result<Vec<String>, String> {
+    let (_, config) = configuration(path)?;
+    let open = core_view(&config, &[])?.projects;
+    let said = open.into_iter().map(|(id, open)| {
+        format!(
+            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}. Start this release and let it finish, or set it aside with `daimon-entry set-aside {} '{id}'`: whoever asked is told, all of it stays open, and it goes on when this release is back",
+            open.join("; "),
+            path.display()
+        )
+    });
+    Ok(said.collect())
+}
+
+/// What an entry from before the first number reads wrong.
+fn before_the_first(path: &Path) -> Result<Vec<String>, String> {
     let (raw, config) = configuration(path)?;
     let mut blockers = refused_settings(&raw);
     // Read in the order an item moves: journal, receipt, core. Before its
@@ -509,6 +542,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// What is open in the conversations kept for projects.
+    projects: Vec<(String, Vec<String>)>,
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
@@ -585,6 +620,9 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            projects: (core.project_work(&home).into_iter())
+                .map(|(id, open)| (id.0, open))
+                .collect(),
         })
     })
 }

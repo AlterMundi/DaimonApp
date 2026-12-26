@@ -267,6 +267,12 @@ impl Host {
                         check,
                         watch,
                     } => self.watch(conversation, check, watch),
+                    Effect::Look {
+                        look,
+                        project,
+                        since,
+                        ..
+                    } => self.look_at(look, project, since),
                     Effect::Unwatch { check } => {
                         if let Some(cancel) = self.watches.get(&check) {
                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -274,6 +280,35 @@ impl Host {
                     }
                 }
             }
+        }
+    }
+
+    /// Reads a project's guide on a thread of its own (git may take its
+    /// bounded time) and reports it on the host thread. A report that is not
+    /// recorded is not repeated: the core goes on without it, past its bound.
+    fn look_at(&mut self, look: u64, project: String, since: Vec<String>) {
+        self.note(format!("?? look {look} at project {project}"));
+        let report = move |host: &mut Host, result| {
+            let now = host.now();
+            if let Err(e) = host.core.looked(now, look, &result) {
+                host.note(format!("!! look {look} was not recorded: {e}"));
+            }
+        };
+        let Some(projects) = self.core.config().projects.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("project-look".into())
+            .spawn(move || {
+                let result = projects.look(&project, &since);
+                let _ = tx.send(Inbound::Call(Box::new(move |host: &mut Host| {
+                    report(host, result);
+                })));
+            });
+        if let Err(e) = spawned {
+            let why = format!("no thread to read its guide: {e}");
+            report(self, crate::project::Look::unverified(why));
         }
     }
 

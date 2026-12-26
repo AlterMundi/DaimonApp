@@ -309,6 +309,7 @@ fn a_session_that_its_account_does_not_open_is_told_apart() {
                 reason,
                 ended,
                 account,
+                gone: false,
             },
         );
         s.core.stands(&c("c1"))

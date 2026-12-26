@@ -107,6 +107,7 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     s.event(
         &sid,
         AdapterEvent::OpenFailed {
+            gone: false,
             reason,
             ended: false,
             account: false,
@@ -135,6 +136,7 @@ fn a_worker_opens_the_session_it_could_not_open_before() {
             reason,
             ended,
             account: false,
+            gone: false,
         },
     );
     let waits = s.say("c1", "Waits");
@@ -179,6 +181,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
                     reason,
                     ended,
                     account: false,
+                    gone: false,
                 },
             );
         };

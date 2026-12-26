@@ -14,11 +14,14 @@
 //! - `POST /v1/cd` `{workspace, session?}`: moves the session to another
 //!   directory ([`daimon_core::Core::relocate`]), at rest only; it is done
 //!   when the harness confirms it (`relocating_to` is null then).
+//! - `POST /v1/set-aside` `{conversation}`: sets the conversation kept for
+//!   one project aside, before an earlier release takes over
+//!   ([`daimon_core::Core::set_aside`]); `rollback-check` names which.
 //! - `session`: the one the operator saw; another one now is refused, so a
 //!   request sent again acts once.
 //! - `daimon-entry sessions CONFIG...`, `daimon-entry bind CONFIG --to
 //!   SESSION --reason TEXT [--session ID]`, `daimon-entry cd CONFIG PATH
-//!   [--session ID]`: the same requests to the running entry of a config,
+//!   [--session ID]`, `daimon-entry set-aside CONFIG CONVERSATION`: the same requests to the running entry of a config,
 //!   found by its `ready_file`.
 
 use std::path::Path;
@@ -48,6 +51,9 @@ enum Asked {
         workspace: String,
         seen: Option<SessionId>,
     },
+    SetAside {
+        conversation: ConversationId,
+    },
 }
 
 fn read(path: &str, body: &[u8]) -> Result<Asked, String> {
@@ -68,6 +74,11 @@ fn read(path: &str, body: &[u8]) -> Result<Asked, String> {
         "/v1/cd" => Asked::Cd {
             workspace: take("workspace")?.ok_or("a move names its workspace")?,
             seen: take("session")?.map(SessionId::new),
+        },
+        "/v1/set-aside" => Asked::SetAside {
+            conversation: ConversationId::new(
+                take("conversation")?.ok_or("name the conversation to set aside")?,
+            ),
         },
         _ => Asked::List,
     };
@@ -91,7 +102,8 @@ pub(crate) fn serve(
     secret: Option<&str>,
     req: &http::Request,
 ) -> Option<(u16, String)> {
-    let known = ["/v1/sessions", "/v1/bind", "/v1/cd"].contains(&req.path.as_str());
+    let known =
+        ["/v1/sessions", "/v1/bind", "/v1/cd", "/v1/set-aside"].contains(&req.path.as_str());
     if req.method != "POST" || !known {
         return None;
     }
@@ -119,6 +131,15 @@ pub(crate) fn serve(
 /// Does it, in one operation of the host's thread: the sessions as they are
 /// then, with what was done.
 fn act(host: &mut Host, conv: &ConversationId, asked: Asked) -> Result<Value, CoreError> {
+    let now = daimon_core::ids::Timestamp::now();
+    if let Asked::SetAside { conversation } = &asked {
+        let of = |p: &daimon_core::ProjectView| &p.conversation == conversation;
+        if !host.core.projects_of(conv).iter().any(of) {
+            return Err(CoreError::UnknownConversation(conversation.clone()));
+        }
+        let done = host.core.set_aside(now, conversation)?;
+        return Ok(json!({ "conversation": conversation, "done": done }));
+    }
     let (Asked::Bind { seen, .. } | Asked::Cd { seen, .. }) = &asked else {
         return list(host, conv);
     };
@@ -137,10 +158,9 @@ fn act(host: &mut Host, conv: &ConversationId, asked: Asked) -> Result<Value, Co
         }
         Asked::Cd { workspace, .. } => {
             host.core.check_relocate(conv)?;
-            host.core
-                .relocate(daimon_core::ids::Timestamp::now(), conv, workspace)?;
+            host.core.relocate(now, conv, workspace)?;
         }
-        Asked::List => {}
+        Asked::List | Asked::SetAside { .. } => {}
     }
     list(host, conv)
 }
@@ -184,6 +204,7 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
         let how = match name {
             "bind" => "bind <config.json> --to SESSION --reason TEXT [--session ID]",
             "cd" => "cd <config.json> PATH [--session ID]",
+            "set-aside" => "set-aside <config.json> CONVERSATION",
             _ => "sessions <config.json>...",
         };
         (2, format!("usage: daimon-entry {how}"))
@@ -192,6 +213,16 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
     if name == "sessions" {
         let all = args.iter().map(|c| ask(c, "/v1/sessions", &json!({})));
         return Ok(all.collect::<Result<Vec<_>, _>>()?.join("\n"));
+    }
+    if name == "set-aside" {
+        let [conversation] = rest else {
+            return Err(usage());
+        };
+        return ask(
+            config,
+            "/v1/set-aside",
+            &json!({ "conversation": conversation }),
+        );
     }
     let mut body = json!({});
     let mut rest = rest.iter();
@@ -276,6 +307,7 @@ mod tests {
             ("/v1/bind", r#"{"to":1,"reason":"back"}"#),
             ("/v1/bind", r#"{"to":"c~1","reason":"back","by":"100"}"#),
             ("/v1/cd", r#"{"workspace":"tmp"}"#),
+            ("/v1/set-aside", "{}"),
             ("/v1/cd", r#"{"workspace":"/nonexistent/x"}"#),
         ] {
             assert!(read(path, body.as_bytes()).is_err(), "{path} {body}");

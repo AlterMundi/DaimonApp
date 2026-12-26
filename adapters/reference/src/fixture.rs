@@ -41,6 +41,7 @@
 //! | `repeat_continuations` | goal continuations give the same answer (no progress) |
 //! | `reply_empty` | in a goal's objective: its continuations say nothing |
 //! | `tool_steps` | goal continuations run a tool |
+//! | `about=PROJECT` | the consult names PROJECT; `consult=own` asks the conversation's own side for it |
 //! | `finish_after=N` | the session completes its goal at continuation N |
 //! | `slow_prepare=MS` | answer `prepare` only after MS |
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
@@ -76,7 +77,8 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
     ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
-    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
+    ProjectContext, RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput,
+    WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -104,6 +106,8 @@ struct Directives {
     crash_after_accept_once: bool,
     lost_outcome_once: bool,
     consult: Option<(String, ConsultScope)>,
+    /// The project the consult is about.
+    about: Option<String>,
     goal_consult: Option<String>,
     consulted_slow: Option<u64>,
     goal: Option<String>,
@@ -200,6 +204,7 @@ fn parse(text: &str) -> Directives {
                 "lost_outcome_once" => d.lost_outcome_once = true,
                 "consult" => d.consult = Some((value, ConsultScope::Conversation)),
                 "arbiter" => d.consult = Some((value, ConsultScope::Arbiter)),
+                "about" => d.about = Some(value),
                 "consulted_slow" => d.consulted_slow = value.parse().ok(),
                 "goal" => d.goal = Some(value),
                 "goal_consult" => d.goal_consult = Some(value),
@@ -350,6 +355,7 @@ fn own_work(d: &Directives, inputs: &[TurnInput]) -> Vec<ControllerOp> {
             question: "The held question".into(),
             scope: ConsultScope::Conversation,
             visibility: Visibility::Private,
+            project: d.about.clone(),
             when,
             until_ms,
         });
@@ -448,6 +454,9 @@ struct NativeRecord {
     /// reported it (#1846): a worker ended under one never gets here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     background_ended: Vec<String>,
+    /// What each turn was given of a project, in order (#1784).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<Option<ProjectContext>>,
 }
 
 struct Current {
@@ -673,7 +682,17 @@ impl Fixture {
                 &recovering,
             ),
             // The reference harness has no context to compact (1.13).
-            Request::Prepare { turn, inputs, .. } => self.prepare(turn, inputs),
+            Request::Prepare {
+                turn,
+                inputs,
+                project,
+                ..
+            } => {
+                if project.is_some() || !self.record.projects.is_empty() {
+                    self.record.projects.push(project.map(|p| *p));
+                }
+                self.prepare(turn, inputs);
+            }
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => self.interrupt(&turn),
@@ -761,6 +780,7 @@ impl Fixture {
                                 question: strip(&self.goal.objective),
                                 scope: ConsultScope::Conversation,
                                 visibility: Visibility::Private,
+                                project: None,
                             },
                         });
                     }
@@ -873,6 +893,15 @@ impl Fixture {
             let _ = std::fs::write(self.state_dir.join("models.json"), list.to_string());
         }
         let path = self.state_dir.join(format!("native-{safe}.json"));
+        // Its history went away under it, as a harness's own cleanup does.
+        if self.state_dir.join(format!("native-{safe}.gone")).exists() {
+            return Self::emit(&AdapterEvent::OpenFailed {
+                reason: "no such native session".into(),
+                ended: true,
+                account: false,
+                gone: true,
+            });
+        }
         self.record = load(&path).unwrap_or_else(|| NativeRecord {
             id: id.clone(),
             workspace: workspace.to_string(),
@@ -1122,7 +1151,8 @@ impl Fixture {
             if c.directives.hand_over {
                 visibility = Visibility::Shared;
             }
-            let to = ConversationId::new(to);
+            let to = ConversationId::new(if to == "own" { "" } else { to });
+            let project = c.directives.about.clone();
             Self::emit(&AdapterEvent::ControllerCall {
                 call,
                 turn: Some(turn.clone()),
@@ -1132,6 +1162,7 @@ impl Fixture {
                         message: None,
                         scope,
                         visibility,
+                        project,
                     }
                 } else {
                     ControllerOp::Consult {
@@ -1139,6 +1170,7 @@ impl Fixture {
                         question,
                         scope,
                         visibility,
+                        project,
                     }
                 },
             });
