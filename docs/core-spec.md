@@ -1180,7 +1180,8 @@ its harness's subagents, what it asks and what it registers are of that one.
   not know the projects is theirs too. After a move (`Core::relocate`) a
   project's session opens where it was and moves before its next turn; a worker
   that is up is replaced at rest, as for a model or an effort.
-- **Its harness** starts for work and ends after `project_rest_ms` with none. A
+- **Its harness** starts for work and ends after `project_rest_ms` with none,
+  once its adapter says that nothing runs (`rest`). A
   history that the harness says is gone (`open_failed.gone`) is begun again
   by itself: the person and the next answer are told. If the new one's is gone
   too before it served, no third is begun.

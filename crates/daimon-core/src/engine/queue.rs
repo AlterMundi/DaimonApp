@@ -278,6 +278,7 @@ impl Core {
 
     /// Makes every scheduling decision the current state allows. Idempotent.
     pub(crate) fn pump(&mut self) {
+        self.gather();
         let all = self.served_in_order();
         // All are asked before a Stop, which is of all of them, is confirmed.
         for id in &all {
@@ -453,7 +454,9 @@ impl Core {
             if self.trial_due(&conv) && !self.resume.contains_key(id) {
                 self.arm_resume(id);
             }
-            self.resume_goal_turn(&conv.id, &sid);
+            if !self.goal_yields(id) {
+                self.resume_goal_turn(&conv.id, &sid);
+            }
         } else if self.may_start(&conv) {
             let work = self.work(&conv.id, &batch);
             if self.guide_ready(&conv.id, &work) {

@@ -799,6 +799,9 @@ fn a_projects_harness_at_rest_is_ended_and_starts_with_its_next_request() {
     for _ in 0..5 {
         s.advance(quarter);
     }
+    assert!(s.ended.is_empty(), "nobody asked what it runs");
+    rests(&mut s, &alpha, None);
+    s.advance(10);
     assert_eq!(s.ended, std::slice::from_ref(&alpha));
     let started = s.started.len();
     s.exit(&alpha);
@@ -1705,14 +1708,17 @@ fn it_crosses_with_its_projects_and_none_waits_for_another() {
     s.serve(&parent, "here");
     assert_eq!(
         s.core.crossing_waits().as_deref(),
-        Some("the turn that runs now")
+        Some("project beta: the turn that runs now")
     );
     // Its harness works on after its turn: the parent is not held either.
     s.complete(&child, &turn, "done");
     s.advance(10);
     rests(&mut s, &parent, None);
     rests(&mut s, &child, Some("a subagent"));
-    assert_eq!(s.core.crossing_waits().as_deref(), Some("a subagent"));
+    assert_eq!(
+        s.core.crossing_waits().as_deref(),
+        Some("project beta: a subagent")
+    );
     s.say("s", "still there?");
     s.serve(&parent, "yes");
     // Both at rest: what comes waits for the next release, a request about a
@@ -1747,6 +1753,8 @@ fn a_project_with_no_harness_holds_no_crossing() {
     s.serve(&child, "done");
     s.advance(2_000);
     s.advance(2_000);
+    rests(&mut s, &child, None);
+    s.advance(10);
     assert!(s.ended.contains(&child), "its harness stays up");
     s.exit(&child);
     link.0.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1944,4 +1952,239 @@ fn what_is_private_in_a_project_is_not_read_for_another() {
         !read.contains("secret") && !read.contains("it is"),
         "{read}"
     );
+}
+
+const MINUTE: u64 = 60_000;
+
+/// A parent and the conversation of a project, both in a turn, with another
+/// release wanted.
+fn overlapping() -> (Sim, Arc<Link>, [(SessionId, TurnId); 2]) {
+    let link = Arc::new(Link::default());
+    let config = CoreConfig {
+        successor: Some(link.clone()),
+        turn_deadline_ms: 600 * MINUTE,
+        turn_max_ms: 600 * MINUTE,
+        ..with(3)
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let parent = s.conversation("s", "x");
+    s.boot(&parent);
+    ask(&mut s, 1, Some("beta"), "work 1");
+    let child = up(&mut s, "beta");
+    let (theirs, ..) = begin(&mut s, &child);
+    s.say("s", "words 1");
+    let (own, ..) = begin(&mut s, &parent);
+    link.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    s.advance(10);
+    (s, link, [(parent, own), (child, theirs)])
+}
+
+/// All of the family said that nothing runs, where they were asked.
+fn all_rest(s: &mut Sim, all: &[&SessionId]) {
+    for sid in all {
+        if s.take_request(sid, |r| matches!(r, Request::Rest))
+            .is_some()
+        {
+            s.event(sid, AdapterEvent::Rests { runs: None });
+        }
+    }
+}
+
+/// Turns that overlap without end cross all the same, in a bounded time: none
+/// is cut and nothing is lost.
+#[test]
+fn turns_that_overlap_without_end_get_a_moment_of_rest() {
+    let (mut s, _, [(parent, mut own), (child, mut theirs)]) = overlapping();
+    let mut n = 1;
+    let left = loop {
+        assert!(n < 20, "it never crosses: {:?}", s.core.crossing_waits());
+        n += 1;
+        // Each has one more waiting when its turn ends in the other's.
+        s.complete(&child, &theirs, "done");
+        ask(&mut s, n, Some("beta"), &format!("work {n}"));
+        s.advance(MINUTE);
+        if waits(&s, &child) {
+            // Its message waited, and the other's turn ended by itself.
+            s.complete(&parent, &own, "said");
+            all_rest(&mut s, &[&parent, &child]);
+            break format!("work {n}");
+        }
+        theirs = begin(&mut s, &child).0;
+        s.advance(MINUTE);
+        s.complete(&parent, &own, "said");
+        s.say("s", &format!("words {n}"));
+        if waits(&s, &parent) {
+            s.complete(&child, &theirs, "done");
+            all_rest(&mut s, &[&parent, &child]);
+            break format!("words {n}");
+        }
+        own = begin(&mut s, &parent).0;
+    };
+    assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
+    assert!(n >= 4, "a message was held at once: {left}");
+    let all = s.obs().originals;
+    let of = all.iter().find(|o| o.text == left).unwrap();
+    assert!(
+        of.phase == Phase::Queued && of.attempts.is_empty(),
+        "{of:?}"
+    );
+}
+
+/// The queue goes on in what serves next, each once.
+#[test]
+fn what_waited_for_the_rest_is_answered_once_after_it() {
+    let (mut s, link, [(parent, own), (child, theirs)]) = overlapping();
+    s.advance(11 * MINUTE);
+    s.complete(&child, &theirs, "done");
+    ask(&mut s, 2, Some("beta"), "work 2");
+    s.advance(10);
+    assert!(waits(&s, &child), "a new turn began while another runs");
+    // A person's words go to the turn that runs, or wait.
+    s.complete(&parent, &own, "said");
+    s.say("s", "words 2");
+    all_rest(&mut s, &[&parent, &child]);
+    assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
+    // The one that serves next wants no other.
+    link.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    s.advance(10);
+    s.serve(&child, "two");
+    s.serve(&parent, "and two");
+    s.advance(10);
+    assert!(
+        waits(&s, &child) && waits(&s, &parent),
+        "one was given twice"
+    );
+}
+
+/// A turn that never ends holds nobody without end: the person is told why,
+/// all goes on, and it is tried again.
+#[test]
+fn a_turn_that_does_not_end_lets_go_of_the_others_and_is_tried_again() {
+    let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
+    s.complete(&parent, &own, "said");
+    s.advance(10 * MINUTE);
+    s.say("s", "are you there?");
+    s.advance(5 * MINUTE);
+    assert!(waits(&s, &parent), "it began a turn");
+    s.advance(5 * MINUTE + 10);
+    assert!(
+        !s.sent
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Interrupt { .. })),
+        "a turn was cut"
+    );
+    let told: Vec<String> = s.obs().deliveries.into_iter().map(|d| d.text).collect();
+    let told: Vec<_> = told
+        .iter()
+        .filter(|t| t.contains("newer release"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("project beta: the turn that runs now"),
+        "{told:?}"
+    );
+    s.serve(&parent, "here");
+    let why = s.core.crossing_waits().unwrap();
+    assert!(why.contains("tried again every 30 minutes"), "{why}");
+    s.advance(20 * MINUTE);
+    s.say("s", "and now?");
+    s.serve(&parent, "still here");
+    // Later it is held again, and this time the turn ends.
+    s.advance(10 * MINUTE);
+    s.say("s", "and later?");
+    assert!(waits(&s, &parent), "it is not tried again");
+    s.complete(&child, &theirs, "done");
+    s.advance(10);
+    all_rest(&mut s, &[&parent, &child]);
+    assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
+}
+
+/// A turn that asked something of another conversation of the family may wait
+/// for its answer: that one begins, whatever is held.
+#[test]
+fn who_a_running_turn_asked_is_not_held() {
+    let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
+    s.complete(&child, &theirs, "done");
+    s.advance(12 * MINUTE);
+    let op = ControllerOp::Consult {
+        to: c(""),
+        question: "what of this?".into(),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Shared,
+        project: Some("beta".into()),
+    };
+    words(call(&mut s, &parent, Some(&own), op)).unwrap();
+    s.advance(10);
+    s.serve(&child, "this");
+    ask(&mut s, 3, Some("beta"), "another's");
+    s.advance(10);
+    assert!(waits(&s, &child), "one that nobody waits for here began");
+    s.complete(&parent, &own, "said");
+}
+
+/// Work in the background is no turn that ends soon: no message waits for it.
+#[test]
+fn work_in_the_background_holds_no_message() {
+    let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
+    s.complete(&parent, &own, "said");
+    s.advance(11 * MINUTE);
+    s.say("s", "and you?");
+    assert!(waits(&s, &parent));
+    s.complete(&child, &theirs, "done");
+    s.advance(10);
+    all_rest(&mut s, &[&parent]);
+    rests(&mut s, &child, Some("a terminal"));
+    s.advance(10);
+    s.serve(&parent, "here");
+    let why = s.core.crossing_waits().unwrap();
+    assert!(why.contains("a terminal"), "{why}");
+}
+
+/// Nobody waits for a goal: its next step lets the others end from the first
+/// moment, and goes on where they do not.
+#[test]
+fn a_goal_waits_at_once_and_goes_on_if_the_others_do_not_end() {
+    let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("s"), "ship it".into(), human())
+        .unwrap();
+    s.drain();
+    s.complete(&parent, &own, "said");
+    s.advance(MINUTE);
+    assert!(s.take_core_continuation(&parent).is_none(), "it began");
+    // A person is served meanwhile.
+    s.say("s", "words 2");
+    s.serve(&parent, "here");
+    s.advance(20 * MINUTE);
+    s.advance(MINUTE);
+    assert!(s.take_core_continuation(&parent).is_some(), "it stopped");
+    drop((child, theirs));
+}
+
+/// The harness of a project that had nothing to do is ended only on its word.
+#[test]
+fn a_harness_that_runs_something_is_not_ended_at_rest() {
+    let (mut s, _) = arbiter(3);
+    let rest = s.core.config().project_rest_ms;
+    ask(&mut s, 1, Some("beta"), "one");
+    let child = up(&mut s, "beta");
+    s.serve(&child, "done");
+    s.advance(10);
+    s.advance(rest);
+    for _ in 0..5 {
+        rests(&mut s, &child, Some("a terminal"));
+        s.advance(10);
+        assert!(!s.ended.contains(&child), "its command was cut");
+        s.advance(MINUTE);
+    }
+    // One that does not answer is not ended either, and is asked again.
+    let asked = |s: &mut Sim| s.take_request(&child, |r| matches!(r, Request::Rest));
+    assert!(asked(&mut s).is_some());
+    s.advance(MINUTE / 2);
+    assert!(asked(&mut s).is_none() && !s.ended.contains(&child));
+    s.advance(MINUTE);
+    rests(&mut s, &child, None);
+    s.advance(10);
+    assert!(s.ended.contains(&child));
 }

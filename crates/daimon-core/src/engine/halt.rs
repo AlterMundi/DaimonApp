@@ -24,7 +24,7 @@ impl Core {
     }
 
     /// The words, with the project whose conversation it was.
-    fn of_project(&self, id: &ConversationId, what: String) -> String {
+    pub(crate) fn of_project(&self, id: &ConversationId, what: String) -> String {
         match self.project_of(id).filter(|_| self.state.is_child(id)) {
             Some(project) => format!("project {project}: {what}"),
             None => what,

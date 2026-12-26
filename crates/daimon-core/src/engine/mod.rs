@@ -546,6 +546,8 @@ pub(crate) struct Link {
     pub began: Option<(crate::model::RestoreCause, Timestamp)>,
     /// It was asked whether its harness rests, to cross to another release.
     pub rest: Option<crossing::Rest>,
+    /// The same, to end one that had nothing to do for some time.
+    pub idle_rest: Option<crossing::Rest>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.
@@ -620,6 +622,8 @@ pub struct Core {
     /// The conversations that owe a count of cut trials and have nowhere to
     /// tell it, until a person's message arrives (not stored).
     pub(crate) nowhere: BTreeSet<ConversationId>,
+    /// The moment of rest to cross to another release (not stored).
+    pub(crate) gathers: crossing::Gathers,
     /// The sessions that did not open, and how often in a row (not stored).
     pub(crate) failures: BTreeMap<SessionId, crate::model::Failures>,
     /// How many tools each live turn runs, by its adapter's last word (not
@@ -945,6 +949,7 @@ impl Core {
             config,
             links: BTreeMap::new(),
             nowhere: BTreeSet::new(),
+            gathers: crossing::Gathers::default(),
             failures: BTreeMap::new(),
             tools: BTreeMap::new(),
             to_take_out: BTreeSet::new(),
