@@ -13,7 +13,7 @@ packet and grades a probe transcript against these items.
 |---|---|
 | Standing identity of the being | `identity_prompt` (identity-first system prompt) |
 | SOUL / foundation pointers | identity text names them; Matrix foundation MCP (`matrix_foundation`) |
-| Durable memory | DMK MCP (`hmk`), read-only recall |
+| Durable memory | DMK MCP (`dmk`), read-only recall |
 | Projects and current state | compaii-goals canonical sources index |
 | Role contract | [integrator-role-contract.md](integrator-role-contract.md) (general conversation only) |
 | Coordination | integrating controller (`gateway` MCP / `interaction_controller`), skill `daimon-gateway` |

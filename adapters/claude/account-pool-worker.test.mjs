@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -438,6 +439,7 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       await mkdir(join(root, 'state'), { mode: 0o700 });
       await chmod(join(root, 'state'), 0o700);
       const cli = join(root, 'claude-fixture');
+      const recall = join(root, 'recall.json');
       const sdk = join(root, 'fixture.mjs');
       const exposure = join(root, 'exposure.jsonl');
       const emailOf = 'const emailOf = dir => dir?.includes("/ai002/") ? "b@example.test" : "a@example.test";';
@@ -447,6 +449,9 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
         + ' email: emailOf(process.env.CLAUDE_CONFIG_DIR), apiKeySource: null }));\n', { mode: 0o700 });
       await writeFile(sdk, emailOf + '\n' + [
         "import { appendFile } from 'node:fs/promises';",
+        "import { existsSync, readFileSync } from 'node:fs';",
+        // What the memory server gives, unless a test says otherwise.
+        'const recall = () => existsSync(' + JSON.stringify(recall) + ') ? JSON.parse(readFileSync(' + JSON.stringify(recall) + ')) : ["dmk_recall"];',
         'export const tool = (name) => ({ name });',
         'export const createSdkMcpServer = (description) => description;',
         'export function query({ prompt, options }) {',
@@ -457,10 +462,10 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
         '    },',
         '    async supportedCommands() { return []; },',
         "    async mcpServerStatus() { return [{ name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools },",
-        "      { name: 'hmk', source: 'dynamic', status: 'connected', tools: [{ name: 'dmk_recall' }, { name: 'hmk_recall' }] }]; },",
+        "      { name: 'dmk', source: 'dynamic', status: 'connected', tools: recall().map(name => ({ name })) }]; },",
         '    async *[Symbol.asyncIterator]() {',
         '      for await (const request of prompt) {',
-        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null, dmk: options.mcpServers.hmk?.args?.at(-3) ?? null }) + "\\n");',
+        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null, dmk: options.mcpServers.dmk?.args?.at(-3) ?? null }) + "\\n");',
         "        yield { type: 'system', subtype: 'status', session_id: request.session_id, user_message_uuids: [request.uuid] };",
         "        yield { type: 'result', subtype: 'success', is_error: false, session_id: request.session_id, result: 'Fixture reply.' };",
         '      }',
@@ -478,7 +483,7 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       const status = { schema: 'dm.runtime.status/v1', integrity: 'ok', manifest_hash: body.manifestHash,
         being_ref: body.beingRef, local_origin: { embodiment_id: body.embodimentId, incarnation_id: body.incarnationId } };
       const bindingFile = join(root, 'dmk-binding.json');
-      await writeFile(bindingFile, JSON.stringify({ schema: 'hmk.deep-recall.binding/v1',
+      await writeFile(bindingFile, JSON.stringify({ schema: 'dmk.deep-recall.binding/v1',
         being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
       const before = ['/usr/bin/python3', '/runtime/previous/dmk_mcp.py'];
       const current = ['/usr/bin/python3', '/runtime/current/dmk_mcp.py'];
@@ -540,7 +545,35 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       assert.equal(resumed.last.outcome.phase, 'completed');
       assert.equal((await exposures()).at(-1).resume, native);
 
-      // A quota move of that session proves the same earlier-command scope.
+      // The conversion wrote the binding again, so the first session's scope covers other bytes. A
+      // private copy of the earlier ones resumes it, with the earlier command or the current one.
+      await writeFile(recall, JSON.stringify(['dmk_recall']));
+      const text = await readFile(bindingFile, 'utf8');
+      await writeFile(bindingFile, JSON.stringify({ schema: 'dmk.deep-recall.binding/v1',
+        being_ref: body.beingRef, body_ref: 'body-dmk' }, null, 2) + '\n');
+      const earlier = join(root, 'dmk-binding.earlier.json');
+      await writeFile(earlier, text, { mode: 0o600 });
+      // Earlier bytes are never served, so a schema that nothing reads any more is no reason to refuse.
+      const former = join(root, 'dmk-binding.former.json');
+      await writeFile(former, text.replace('.deep-recall.', '.former.'), { mode: 0o600 });
+      const long = ['/usr/bin/env', ...Array.from({ length: 8 }, (_, n) => `NAME_${n}=value`), ...current];
+      const moved4 = { sharedDmk: { command: long, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [before, current] };
+      await profile(moved4);
+      const unproved = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.equal(unproved.first.outcome?.reason, 'claude_resume_scope_unproved', JSON.stringify(unproved.first));
+      await profile({ ...moved4, dmkResumeBindings: [former, earlier] });
+      for (const unlike of [text.replace('body-dmk', 'another-body'),
+        JSON.stringify({ ...JSON.parse(text), pools: [{ name: 'another', path: '/another' }] })]) {
+        await writeFile(earlier, unlike);
+        await assert.rejects(turn({ freshNativeSessionId: other, resume: recorded })); // it proves nothing: no frame
+      }
+      await writeFile(earlier, text);
+      const kept = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.equal(kept.first.type, 'prepare_submission', JSON.stringify(kept.first));
+      assert.equal(kept.first.nativeSessionId, native);
+      assert.equal(kept.last.outcome.phase, 'completed');
+
+      // A quota move of that session proves the same scope, of an earlier command and binding.
       await rm(join(root, 'pool.json'));
       await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
         accounts: [{ slot: 'ai001', email: 'a@example.test', configurationDirectory: slot },
@@ -561,6 +594,14 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       assert.deepEqual((await pool(root, 'report')).recentTransitions.map(({ origin, target }) => [origin, target]),
         [['ai001', 'ai002']]);
 
+      // The memory server gives its one tool: a turn with any other catalog is not sent.
+      for (const [names, phase] of [[['dmk_recall'], 'completed'], [['another'], 'not_submitted'],
+        [['dmk_recall', 'another'], 'not_submitted']]) {
+        await writeFile(recall, JSON.stringify(names));
+        const served = await turn({ freshNativeSessionId: randomUUID(), resume: null });
+        assert.equal((served.last ?? served.first).outcome.phase, phase, JSON.stringify([names, served]));
+      }
+
       // The current command is not an earlier one, and earlier commands need a DMK selection.
       const checked = async () => {
         const check = spawn(process.execPath, [executable, '--check-profile', selection], { stdio: 'ignore' });
@@ -571,6 +612,8 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [current] });
       assert.notEqual(await checked(), 0);
       await profile({ dmkResumeCommands: [before] });
+      assert.notEqual(await checked(), 0);
+      await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeBindings: [bindingFile] });
       assert.notEqual(await checked(), 0);
     } finally {
       await rm(root, { recursive: true, force: true });

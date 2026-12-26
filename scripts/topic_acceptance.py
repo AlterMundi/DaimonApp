@@ -255,15 +255,15 @@ def evidence(db, terms, entry, human, chat, topic):
 # itself gives the controller (`gateway`); the body's status, a server of its
 # own there, is a tool of the foundation's. Codex's own `matrix` is another
 # one: it carries the messages of the tribe, and only `matrix_chat` does.
-RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
+RENAMED = {'gateway': None, 'dmk': ('dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
            'matrix (messages)': ('matrix_chat',),
-           'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
+           'home_publisher': ('home_publisher', 'home'), 'dmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
 # engine's two Claude workers and its Muse one name them alike.
-FIELDS = {'sharedDmk': 'hmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
+FIELDS = {'sharedDmk': 'dmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
           'matrixStatusCommand': 'matrix'}
 # The same of the worker that runs `agy`, for Antigravity.
-AGY_FIELDS = {'sharedMemory': 'hmk', 'matrixMessaging': 'matrix_chat', 'matrixStatusCommand': 'matrix'}
+AGY_FIELDS = {'sharedMemory': 'dmk', 'matrixMessaging': 'matrix_chat', 'matrixStatusCommand': 'matrix'}
 # Servers this cannot name: they count as any, and nothing stands for them.
 UNKNOWN = 'unreadable: '
 CONSOLES = pathlib.Path.home() / '.config/dm-claude-console/topics.json'
@@ -398,12 +398,12 @@ def old_servers(db, gateway, consoles, chat, topic):
                 if family == 'claude' and pathlib.Path(consoles).is_file() else None
             profile = json.loads(pathlib.Path(selected).read_text()) if isinstance(selected, str) else owner
             out |= {n for field, n in FIELDS.items() if profile.get(field)} | set(profile.get('mcpServers') or {})
-            # `hmk` only reads. Its writer is a command, which the worker names
+            # `dmk` only reads. Its writer is a command, which the worker names
             # to the model when it has Bash (`sharedDmkWriter`).
             tools = profile.get('hostToolDirectory')
             if profile.get('sharedDmk') and tools and 'Bash' in profile.get('hostTools', ['Bash']) \
                     and os.access(pathlib.Path(tools) / 'dmk', os.X_OK):
-                out.add('hmk (writing)')
+                out.add('dmk (writing)')
             if granted(owner.get('homePublisher') if profile is owner else None, session):
                 out.add('home_publisher')
     return out

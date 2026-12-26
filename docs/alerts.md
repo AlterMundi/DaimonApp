@@ -222,7 +222,7 @@ literal hostile text and stable acknowledgment request IDs.
 Real receiving acceptance remains separate: a fictional provider failure must
 produce a real Telegram receipt and authenticated Sessions incident while work
 remains preserved, including with Sessions closed. Restore access and explicitly
-resume HMK; observe completion and resolution. Keep phone acceptance, another
+resume DMK; observe completion and resolution. Keep phone acceptance, another
 body's skill/resource adoption and automated tests as distinct evidence in #82.
 
 

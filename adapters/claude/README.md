@@ -344,6 +344,11 @@ being and body in the owner-provisioned binding and opens those exact bytes
 for the native connector. It requires both DMK recall names in the effective
 tool catalog before releasing the original. Claude's own
 automatic memory and dreaming are disabled for this route.
+`command` has at most 16 words. A session's scope covers the command and the
+binding's bytes. After a DMK upgrade changes either, list the earlier commands
+in `dmkResumeCommands` and private copies of the earlier binding files in
+`dmkResumeBindings` (at most four of each, for the same being, body and pools): the
+sessions recorded under them keep resuming.
 The worker submits signed text literally. The CLI does not expand file
 mentions or dispatch slash commands from Matrix originals.
 
@@ -916,7 +921,7 @@ and console slash commands never carry it. See
 A console profile can add `"mcpServers"`: up to sixteen extra servers, by name,
 in Claude's MCP form (stdio with an absolute `command`, `args` and `env`, or
 `{"type": "http", "url": "https://…"}`). Names the console derives from its
-own fields (`hmk`, `matrix_foundation`, `matrix_chat`, `matrix`, `gateway`)
+own fields (`dmk`, `matrix_foundation`, `matrix_chat`, `matrix`, `gateway`)
 are refused. `"strictMcpConfig": true` launches with `--strict-mcp-config`,
 so only the selected servers load, whichever pool slot serves the turn.
 An identity-first topic receives the standing identity followed by the

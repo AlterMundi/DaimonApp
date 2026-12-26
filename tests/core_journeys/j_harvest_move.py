@@ -108,7 +108,7 @@ def harvested_before():
     new = ('Bread', 'A mill by the river brings the neighbours from the next valley.')
     with Moved() as x:
         x.dmk('memoryctl.py', 'add-text', '--shelf', 'library', '--title', lesson[0], '--raw', lesson[1],
-              HMK_DB_PATH=str(x.pool), HMK_AGENT_MEMORY_BASE=str(x.pool.parent))
+              DMK_DB_PATH=str(x.pool), DMK_AGENT_MEMORY_BASE=str(x.pool.parent))
         x.remembers(lesson, new)
         request, _, _ = x.asks()
         x.keep(request)

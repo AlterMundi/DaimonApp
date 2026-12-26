@@ -738,15 +738,21 @@ def servers(route):
     with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}) as x:
         state = x.root / 'entry' / 'adapter'
 
-        def has_them(when):
+        # What an earlier session wrote is taken away before the next one starts:
+        # it may start, and write, before its first message.
+        def forget():
             (state / 'mcp-used.json').unlink(missing_ok=True)
+
+        def has_them(when):
             x.say(f'Work {when}')
             wait(f'{when}: the answer', lambda: settled(x, f'Work {when}'))
             got = {name: spec.get('tools') for name, spec in used(x).items() if name != 'daimon'}
             assert got == {'drive': ['digest', 'other'], 'notes': ['digest']}, f'{when}: {got}'
         has_them('at first')
+        forget()
         x.restart()
         has_them('after a restart')
+        forget()
         x.say('/renew', control={'command': '/renew', 'args': ''})
         wait('a new session', lambda: x.texts('Session renewed'))
         has_them('in a new session')
@@ -760,7 +766,7 @@ def moved_servers(route):
         old = pathlib.Path(tmp)
         plain = {'command': '/bin/true'}
         (old / 'owner.json').write_text(json.dumps({'sharedDmk': {'x': 1}, 'mcpServers': {'drive': plain}}))
-        (old / 'config.toml').write_text(''.join(f'[mcp_servers.{n}]\ncommand="/bin/true"\n' for n in ('drive', 'hmk'))
+        (old / 'config.toml').write_text(''.join(f'[mcp_servers.{n}]\ncommand="/bin/true"\n' for n in ('drive', 'dmk'))
                                          + '[mcp_servers.off]\ncommand="/bin/true"\nenabled=false\n')
         gateway = old / 'gateway.toml'
         gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["x", "--profile", "{old}/owner.json"]\n')
@@ -771,13 +777,13 @@ def moved_servers(route):
             db.execute('INSERT INTO sessions VALUES(1, ?, 8)', (CHAT,))
             db.execute("INSERT INTO turns VALUES(1, 1, ?, 'scope', 'native', 'completed', 'done')", (topic_acceptance.FAMILIES[route],))
             had = topic_acceptance.old_servers(db, gateway, old / 'none.json', CHAT, 8)
-        assert had == {'drive', 'hmk'}, had
+        assert had == {'drive', 'dmk'}, had
         entry = {'conversation': {'harness': route}, 'adapter': {'mcp_servers': listed(old, [{'name': 'drive', **SERVER}])}}
 
         def judged():
             lost = topic_acceptance.lost(had, topic_acceptance.listed(entry))
             return lost, topic_acceptance.is_set('mcp_servers', entry, None, 0, CHAT, 8, lost)
-        assert judged() == (['hmk'], False), judged()
+        assert judged() == (['dmk'], False), judged()
         chosen = [{'name': 'drive', **SERVER}, {'name': 'dmk', **SERVER}]
         listed(old, chosen)
         assert judged() == ([], True), judged()

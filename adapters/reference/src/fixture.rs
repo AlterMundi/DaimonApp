@@ -41,6 +41,7 @@
 //! | `repeat_continuations` | goal continuations give the same answer (no progress) |
 //! | `reply_empty` | in a goal's objective: its continuations say nothing |
 //! | `tool_steps` | goal continuations run a tool |
+//! | `step_delay=MS` | after every turn from now on, the stop hook asks to continue only after MS |
 //! | `finish_after=N` | the session completes its goal at continuation N |
 //! | `slow_prepare=MS` | answer `prepare` only after MS |
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
@@ -128,6 +129,7 @@ struct Directives {
     repeat_continuations: bool,
     reply_empty: bool,
     tool_steps: bool,
+    step_delay_ms: Option<u64>,
     finish_after: Option<u32>,
     steer_ack_late: bool,
     draft: Option<String>,
@@ -220,6 +222,7 @@ fn parse(text: &str) -> Directives {
                 "repeat_continuations" => d.repeat_continuations = true,
                 "reply_empty" => d.reply_empty = true,
                 "tool_steps" => d.tool_steps = true,
+                "step_delay" => d.step_delay_ms = value.parse().ok(),
                 "finish_after" => d.finish_after = value.parse().ok(),
                 "slow_prepare" => d.slow_prepare_ms = value.parse().ok(),
                 "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
@@ -439,6 +442,8 @@ struct NativeRecord {
     repeat: bool,
     #[serde(default)]
     tool_steps: bool,
+    #[serde(default)]
+    step_delay_ms: Option<u64>,
     #[serde(default)]
     finish_after: Option<u32>,
     /// Background tasks that ran to their end in this native session, and
@@ -917,6 +922,9 @@ impl Fixture {
             self.record.repeat = true;
         }
         self.record.tool_steps |= directives.tool_steps;
+        if directives.step_delay_ms.is_some() {
+            self.record.step_delay_ms = directives.step_delay_ms;
+        }
         if directives.finish_after.is_some() {
             self.record.finish_after = directives.finish_after;
         }
@@ -1612,7 +1620,7 @@ impl Fixture {
                 text,
             });
         }
-        self.arm_hook(hook_delay);
+        self.arm_hook(hook_delay.or(self.record.step_delay_ms));
     }
 
     /// The stop hook: at the end of a turn, a harness with an active goal

@@ -182,7 +182,7 @@ profile (session key, Code Mode, workspace, account pool or pinned slot) and
 MCP/skills parity.
 
 `parity` compares the Codex profile's MCP servers and skill roots with a
-console profile by name only. `hmk`, `matrix_foundation` and `matrix` map to
+console profile by name only. `dmk`, `matrix_foundation` and `matrix` map to
 `sharedDmk`, `matrixFoundation` and `matrixMessaging`; every other enabled
 server must be carried in the profile's `mcpServers` or excluded with
 `--exclude-server` as an owner decision. `carry-servers --output FILE` writes

@@ -505,12 +505,14 @@ def mcp_options(profile, directory, controller):
         if set(binding) != {"command", "bindingFile", "bodyRef"}:
             raise ValueError("Invalid DMK selection")
         command = binding["command"]
-        if not isinstance(command, list) or not 2 <= len(command) <= 8 or not os.path.isabs(command[0]):
+        if not isinstance(command, list) or not 2 <= len(command) <= 16 or not os.path.isabs(command[0]):
             raise ValueError("Invalid DMK launcher")
         data = private_bytes(binding["bindingFile"])
         record = json.loads(data)
-        if (record.get("schema") != "hmk.deep-recall.binding/v1"
-                or record.get("being_ref") != profile["body"]["beingRef"]
+        if record.get("schema") != "dmk.deep-recall.binding/v1":
+            raise ValueError("This DaimonApp needs DMK v4 or later, and the memory binding is of another version: "
+                             "whoever runs this installation updates DMK (docs/tribal-deployment.md)")
+        if (record.get("being_ref") != profile["body"]["beingRef"]
                 or record.get("body_ref") != binding["bodyRef"]):
             raise ValueError("DMK binding differs from the selected body")
         snapshot = directory / "dmk-binding.json"
