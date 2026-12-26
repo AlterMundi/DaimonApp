@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 26,
+    minor: 28,
 };
 
 impl ContractVersion {
@@ -608,6 +608,27 @@ pub enum ControllerOp {
         /// It expires after this long (milliseconds; at most 7 days).
         until_ms: u64,
     },
+    /// Read what was said in this conversation before, in any of its sessions
+    /// (1.28). It changes nothing, and names no other conversation.
+    History(HistoryAsk),
+}
+
+/// What to read of the conversation's record (1.28): one of the three, or
+/// none for the list of its sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryAsk {
+    /// Words to look for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// A session to read, by the id the list gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// A turn to read whole, by the id a search gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// Where an earlier answer said that it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<String>,
 }
 
 /// A change one conversation asks of another's goal (1.21).
@@ -735,6 +756,13 @@ pub enum ControllerReply {
     WhichMessage {
         /// Those it can name.
         messages: Vec<PersonMessage>,
+    },
+    /// The answer to [`ControllerOp::History`] (1.28).
+    History {
+        /// It was read; else `text` says why not.
+        read: bool,
+        /// In words, as the model reads it.
+        text: String,
     },
 }
 

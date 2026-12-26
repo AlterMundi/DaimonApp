@@ -899,6 +899,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     let t = &config.core;
     CoreConfig {
         progress_message: true,
+        shown_to: only_reader(config),
         turn_deadline_ms: t.turn_deadline_ms.unwrap_or(d.turn_deadline_ms),
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
@@ -940,6 +941,19 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
         ingress_gate: true,
         ..d
     }
+}
+
+/// The paired human, where they alone read what the conversation shows: its
+/// home is their private chat (whose number is the person's own), and what it
+/// publishes, if anything, is for them.
+fn only_reader(config: &Config) -> Option<HumanId> {
+    let (chat, _) = config.conversation.telegram()?;
+    let them = format!("human:telegram:{}", config.human);
+    let published = config.matrix_publication.as_ref();
+    let alone = chat > 0
+        && chat.to_string() == config.human
+        && published.is_none_or(|p| p.audience.iter().all(|a| *a == them));
+    alone.then(|| HumanId::new(&config.human))
 }
 
 /// The served conversation, created once with its seed.
@@ -1423,6 +1437,36 @@ mod tests {
     /// A session runs the adapter of its own harness; `adapters` may not
     /// name the harness `adapter` serves; a harness with no adapter has no
     /// worker command.
+    /// Only a home that is the paired human's own chat, with nothing published
+    /// to anybody else, is shown to them alone.
+    #[test]
+    fn only_a_private_chat_is_shown_to_its_person_alone() {
+        let config = |home: &str, audience: Option<&[&str]>| -> Config {
+            let mut c = serde_json::json!({
+                "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
+                "conversation": {"id": home, "name": "n", "harness": "h"},
+                "flag_store": "/tmp/f", "telegram": "http://127.0.0.1:1/bot",
+                "status": "127.0.0.1:0", "ready_file": "/tmp/r", "human": "100",
+                "being": "b", "embodiment": "e"
+            });
+            if let Some(audience) = audience {
+                c["matrix_publication"] = serde_json::json!({
+                    "surface_ref": "s", "audience": audience, "signing_key_file": "/k"
+                });
+            }
+            serde_json::from_value(c).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let alone = Some(HumanId::new("100"));
+        let theirs = "human:telegram:100";
+        assert_eq!(only_reader(&config("100:8", None)), alone);
+        assert_eq!(only_reader(&config("100:8", Some(&[theirs]))), alone);
+        let shared: &[&str] = &[theirs, "human:telegram:200"];
+        assert_eq!(only_reader(&config("100:8", Some(shared))), None);
+        for home in ["-100:8", "-100100:8", "200:8", "100", "home"] {
+            assert_eq!(only_reader(&config(home, None)), None, "{home}");
+        }
+    }
+
     #[test]
     fn each_harness_runs_its_own_adapter() {
         let mut c = config();

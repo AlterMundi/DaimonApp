@@ -86,20 +86,18 @@ pub struct NewConversation {
     pub arbiter: bool,
 }
 
+/// How a new session reads what it does not remember.
+pub(crate) const READ_BEFORE: &str = "What was said there is read with the `history` tool of the daimon server, when earlier work of this conversation is needed.";
+
 /// The continuity seed of a session that follows `previous`, where none is
-/// given: the archived native session, and where its harness keeps the
-/// transcript, so that its history can be read.
+/// given: the archived native session, and how
+/// what was said there is read.
 pub(crate) fn archived_seed(previous: &Session) -> String {
     let native = previous.native_session.as_deref().unwrap_or("unknown");
     let harness = previous.harness.as_str();
-    match &previous.transcript {
-        Some(path) => format!(
-            "Continuity seed: this conversation continues from native session {native} of {harness} (archived read-only). Its transcript is kept at {path}; read it when earlier work of this conversation is needed."
-        ),
-        None => format!(
-            "Continuity seed: this conversation continues from native session {native} (archived read-only)."
-        ),
-    }
+    format!(
+        "Continuity seed: this conversation continues from native session {native} of {harness} (archived read-only). {READ_BEFORE}"
+    )
 }
 
 /// The key that records that the item of `key` renewed its session.
@@ -2073,7 +2071,7 @@ impl Core {
                                 })
                     })
             });
-        if op != ControllerOp::GoalGet {
+        if !matches!(op, ControllerOp::GoalGet | ControllerOp::History(_)) {
             if ended {
                 return refused(ControllerRefusal::StaleCapability);
             }
@@ -2141,6 +2139,7 @@ impl Core {
                 note: None,
             };
         match op {
+            ControllerOp::History(ask) => self.recall_now(&conv.id, sid, &ask),
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
                 match self.set_goal_inner(&conv.id, objective, session_author) {

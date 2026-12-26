@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use super::control::{ResumeEnd, delivery_state, settle_progress};
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
-    AdapterEvent, CONTRACT_VERSION, InterruptSupport, RecoveredTurn, Request, SteerAck,
+    AdapterEvent, CONTRACT_VERSION, ControllerOp, InterruptSupport, RecoveredTurn, Request,
+    SteerAck,
 };
 use crate::error::CoreError;
 use crate::events::EventKind;
@@ -225,6 +226,11 @@ impl Core {
             AdapterEvent::LateText { id, turn, text } => {
                 self.late_text(&session, &id, turn.as_ref(), &text);
             }
+            AdapterEvent::ControllerCall {
+                call,
+                op: ControllerOp::History(ask),
+                ..
+            } => self.recall(sid, call, ask),
             AdapterEvent::ControllerCall { call, turn, op } => {
                 let reply = if self.link(sid).caps().controller_tools {
                     self.controller_op(sid, turn.as_ref(), Some(call.0.as_str()), op)
