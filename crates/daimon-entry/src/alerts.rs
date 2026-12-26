@@ -541,6 +541,19 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
     }
 }
 
+/// The text as the alerts contract takes it: one line, of so many characters. A
+/// longer one is refused whole, and nobody would be told: its end is left out.
+fn within(text: &str, most: usize) -> String {
+    let mut line: String = (text.chars())
+        .map(|c| if c.is_ascii_control() { ' ' } else { c })
+        .collect();
+    if line.chars().count() > most {
+        line = line.chars().take(most - 1).collect();
+        line.push('…');
+    }
+    line
+}
+
 /// The open projection of a new episode.
 pub(crate) fn open_payload(
     a: &AlertsConfig,
@@ -551,6 +564,7 @@ pub(crate) fn open_payload(
     now_s: u64,
 ) -> Value {
     let (summary, action) = summary(kind, reason, name);
+    let (summary, action) = (within(&summary, 280), within(&action, 500));
     json!({"schema": "daimon-alerts/v1", "producer_id": a.producer_id,
         "incident_id": incident, "operation_id": incident, "revision": 1,
         "receiving_scope": a.receiving_scope, "phase": kind.name(),
