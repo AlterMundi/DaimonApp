@@ -574,7 +574,10 @@ pub(super) async fn engine_flag_pass(app: &App) {
                                 &item.dedup,
                                 text,
                             ) {
-                                Ok(_) => true,
+                                Ok(_) => {
+                                    super::new_core::heartbeat_taken_back(app, &item.payload);
+                                    true
+                                }
                                 Err(error) => {
                                     tracing::error!(
                                         seq = item.seq,
