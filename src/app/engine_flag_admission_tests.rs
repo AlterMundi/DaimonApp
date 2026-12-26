@@ -1413,6 +1413,65 @@ async fn a_heartbeat_batch_the_new_core_did_not_answer_stays_unreviewed() {
     assert_eq!(driver.journal(&key(A)).unwrap().len(), 1);
 }
 
+/// The same crash, and this engine has the conversation back before the next
+/// pass: the batch is the new core's still. It is not sent natively nor offered
+/// again under another id, and what became of it there settles it here.
+#[tokio::test]
+async fn a_batch_journaled_before_a_crash_is_not_sent_by_the_engine_that_is_back() {
+    let (mut app, _db, _dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({
+            "human_id": 100, "chat_id": A.chat_id, "topic_id": A.thread_id
+        }))
+        .unwrap(),
+    );
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    let (_report, selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    let store = &app.shared.store;
+    let revision = store
+        .heartbeat_return_revision(&selected.id)
+        .unwrap()
+        .unwrap();
+    let dedup = format!("heartbeat:{}:{revision}", selected.id);
+    app.shared
+        .engine_flag
+        .admit(A, EntryPoint::Heartbeat, IngressKind::Return, &dedup, || {
+            json!({"heartbeat": {"return_id": selected.id, "revision": revision}, "dedup": dedup, "text": "batch"})
+        })
+        .unwrap();
+    let taken = driver
+        .claim_conversation(Engine::New, &key(A), now(), 10)
+        .unwrap();
+    driver.ack(Engine::New, taken[0].seq).unwrap();
+    handed(&mut driver, A, Engine::Old);
+    store
+        .workflow_native_outcome_attempt(&selected.id, 1, "retained_unsent", None)
+        .unwrap();
+    super::heartbeat::recover_unsent(&app).await.unwrap();
+    assert!(queued(&mut receiver).is_empty(), "not sent natively");
+    assert_eq!(
+        store.heartbeat_journaled_returns(100, A).unwrap(),
+        vec![(selected.id.clone(), revision)],
+        "held as the new core's"
+    );
+    // Its fate there is known: the next pass settles it.
+    driver
+        .record_outcome(
+            &key(A),
+            &dedup,
+            daimon_engine_flag::JournalOutcome::Reviewed,
+            now(),
+        )
+        .unwrap();
+    super::heartbeat::recover_unsent(&app).await.unwrap();
+    let status = store
+        .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
+        .unwrap();
+    assert_eq!(status["producer"]["pending"], false, "{status}");
+    assert!(queued(&mut receiver).is_empty());
+}
+
 /// SabioAstra r4 #1797-5: the Gateway crashed after journaling a batch and
 /// before marking it, and its source moved on. Recovery finds it in the flag
 /// and holds it for the new core: it is never retired as stale and offered

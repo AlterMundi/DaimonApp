@@ -63,7 +63,20 @@ The lexicon policy also decides who acts. `payment_required`, `quota_exhausted`,
 `authentication_failed` and `access_denied` need the human. Every other code is
 the daimon's: the human hears about it only at `critical` severity, with the
 no-action wording. A daimon-handled lower-severity incident is never sent to
-the human.
+the human, with one exception: an incident of what the daimon hears of incidents
+by. The daimon report travels in the heartbeat's Reports lane, so while that is
+stuck nobody hears of what the daimon is said to handle (production 2026-12-22 to
+2026-12-26: the lane's own two incidents were withheld as `daimon_handles`). The
+incident ids that match `policy.daimon_channel` in the lexicon (the heartbeat's
+lanes and the attention probe), or the owner's `alerts.daimon_channel` patterns
+(for the general conversation's own failures: `^core-[a-z_]+-CHAT_THREAD-`), are
+told to the human once they have lasted ten minutes, saying that the daimon may
+not notice and what to ask. While one is told and open, another of them is
+kept pending: one stall, one notice. If the told one ends and the other goes on,
+the other is told then.
+There is no general rule for "nobody took it": no producer or reader records that
+the daimon took an incident, so a time limit alone would send the human every
+long incident.
 
 Incidents that resolve within `alerts.human_grace_seconds` (default 180, bounded
 0–3600) with their work preserved never reach the human. The current severity decides after the grace, so

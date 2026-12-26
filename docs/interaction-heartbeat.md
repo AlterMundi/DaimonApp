@@ -774,6 +774,39 @@ uncertain return is never retired or re-offered. A return only labeled
 `uncertain` qualifies only after the stricter reconciliation above has made it
 `retained_unsent`.
 
+The Gateway does the same by itself, for either engine: ten minutes after such a
+batch was made (`LANE_CHECK_STALE_MS`, doubling up to an hour while the next ones
+fail too) its lane recovery retires it, once, and the next check offers its
+originals again. `lane_health.LANE.unsent_retired` keeps the record: the batch, its
+attempts, how many in a row and since when. The lane's incident counts from the
+first of them, so batches that never get through are still told after thirty
+minutes. It retires only `retained_unsent` with the proof above: one labeled
+`uncertain`, whatever its receipt, still waits for the owner. Production
+2026-12-22: three console starts failed at midnight and that one Reports batch held
+both lanes for four days, until an explicit `resume-lane reports`.
+
+That record stays open until the stall really ends: a batch of the lane gets
+through, or a check of the lane that could offer finds nothing left. A check that
+could not offer (busy conversation, another lane's batch pending, no resources)
+does not end it. After a retirement the next lane is checked first, so one stuck
+lane does not take every turn. A retired batch gives its place back when a finite
+heartbeat needs it. A batch that was not tried yet, because a turn runs, counts as
+undispatched only for the time in which no turn ran.
+
+A batch found in the flag journal without its mark (a crash between the two) is the
+new core's, also once this engine has the conversation back: neither retried nor
+offered again here. What the new core recorded of it settles it. With no outcome
+recorded it stays held, and so does the lane, as with any journaled batch.
+
+A batch journaled for a conversation of the new core may offer the task of
+`private_projection` or `alerts_repair`. Its text then says how to run that action
+(`interaction_controller`, once, before the batch is answered). The batch being held,
+taken from the journal and not settled there, stands for the running execution of the
+old engine; the exact batch and task revisions, digests, current lane and purpose, the
+single retained invocation and the configured time limit are the same. The journal does
+not say which turn runs, so another turn of that conversation can name the batch
+meanwhile; it reaches the same fixed action, once.
+
 Production 2026-12-20: after a console loop-guard stop the Integradora native
 session was unavailable; three Messaging attempts failed in 90 seconds as
 `topic_native_session_unavailable`, and the still-current original held the lane

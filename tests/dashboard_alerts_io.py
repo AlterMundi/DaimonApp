@@ -733,6 +733,80 @@ class Receiving(unittest.TestCase):
         self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
         self.assertEqual(json.loads(self.receiver.daimon_report_path.read_text())['incidents'], [])
 
+    def lane_incident(self, incident_id, **changes):
+        # As the Gateway publishes a stuck Heartbeat lane (heartbeat_lane_alerts_prepare).
+        return self.attention_incident(incident_id, **{'phase': 'heartbeat_reports', 'severity': 'warning',
+            'problem_code': 'dispatch_unresolved', 'resource_ref': 'service-compaii-telegram', **changes})
+
+    def told(self, *incidents):
+        return [p['incident_id'] for p in self.sender.calls if p['incident_id'] in incidents]
+
+    def test_a_stuck_heartbeat_is_never_left_to_the_daimon_and_is_told_once(self):
+        reports, messaging = 'heartbeat-reports-28-1797899431417', 'heartbeat-messaging-28-1797922290625'
+        self.publish(self.lane_incident(reports))
+        self.receiver.tick()
+        self.assertEqual(self.told(reports), [])  # It may still repair itself.
+        self.assertEqual(self.deliveries_of(reports)[0]['state'], 'pending')
+        self.receiver.channel_grace = 0
+        self.publish(self.lane_incident(messaging, phase='heartbeat_messaging'))
+        self.receiver.tick()
+        self.receiver.tick()
+        self.assertEqual(len(self.told(reports, messaging)), 1)  # One stall, one notice.
+        [first] = self.told(reports, messaging)
+        second = messaging if first == reports else reports
+        self.assertEqual(self.deliveries_of(second)[0]['state'], 'pending')  # Not settled: it waits for the first.
+        reasons = {d.get('withheld_reason') for d in self.receiver.snapshot()['local_deliveries']}
+        self.assertNotIn('daimon_handles', reasons)
+        report = {i['incident_id']: i for i in json.loads(self.receiver.daimon_report_path.read_text())['incidents']}
+        self.assertEqual({i: report[i]['human_notified'] for i in (reports, messaging)}, {reports: True, messaging: True})
+        # Resolved: told no more, and a later stall is a new one.
+        for incident, lane in ((reports, 'heartbeat_reports'), (messaging, 'heartbeat_messaging')):
+            self.publish(self.lane_incident(incident, phase=lane, revision=2, processing_state='resolved'))
+        later = 'heartbeat-reports-28-1798000000000'
+        self.publish(self.lane_incident(later))
+        self.receiver.tick()
+        self.assertEqual(len(self.told(reports, messaging)), 1)
+        self.assertEqual(self.told(later), [later])
+
+    def test_a_second_stuck_lane_is_told_when_the_first_ends_and_it_goes_on(self):
+        self.receiver.channel_grace = 0
+        phases = {'heartbeat-messaging-28-1797922290625': 'heartbeat_messaging',
+                  'heartbeat-reports-28-1797922290700': 'heartbeat_reports'}
+        for incident, phase in phases.items():
+            self.publish(self.lane_incident(incident, phase=phase))
+        for _ in range(3):
+            self.receiver.tick()
+        [first] = self.told(*phases)
+        self.publish(self.lane_incident(first, phase=phases[first], revision=2, processing_state='resolved'))
+        for _ in range(3):
+            self.receiver.tick()
+        self.assertEqual(sorted(self.told(*phases)), sorted(phases))  # The one that goes on, once.
+
+    def test_a_stuck_channel_is_told_in_plain_words_without_promising_that_the_daimon_handles_it(self):
+        value = self.lane_incident('heartbeat-reports-28-1797899431417')
+        for language, asks, promise in (('es', 'pedime que lo revise', 'me estoy ocupando'),
+                                        ('en', 'ask me to check it', 'I am taking care of it')):
+            notices = load_notices(language)
+            for text in (notices.render(value), notices.headline(value)):
+                self.assertIn(asks, text)
+                self.assertNotIn(promise, text)
+                for diagnostic in (value['incident_id'], value['phase'], value['problem_code'], value['summary']):
+                    self.assertNotIn(diagnostic, text)
+        # An ordinary incident of the daimon's is still its own, quietly.
+        self.assertFalse(load_notices('es').notify_human(self.attention_incident('attention-3', severity='warning')))
+
+    def test_the_owner_names_the_general_conversations_own_failures_as_the_channel(self):
+        general, other = 'core-topic_turns-100_1-1798000000000', 'core-topic_turns-100_8-1798000000000'
+        self.config['alerts']['daimon_channel'] = ['^core-[a-z_]+-100_1-']
+        self.receiver = self.make_receiver()
+        self.receiver.channel_grace = 0
+        for incident in (general, other):
+            self.publish(self.lane_incident(incident, phase='topic_turns', severity='error'))
+        self.receiver.tick()
+        self.assertEqual(self.told(general, other), [general])
+        self.config['alerts']['daimon_channel'] = '^core-'
+        with self.assertRaises(ValueError): self.make_receiver()
+
     def test_daimon_scope_incident_reaches_only_the_daimon_report(self):
         # The 'daimon' scope has no route: the service creates no delivery for it.
         self.config['alerts']['daimon_scopes'] = ['daimon']
