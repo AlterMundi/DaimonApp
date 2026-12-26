@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 26,
+    minor: 29,
 };
 
 impl ContractVersion {
@@ -37,6 +37,11 @@ impl ContractVersion {
     /// continuation; an older one drops it.
     pub(crate) fn reads_notes(self) -> bool {
         (self.major, self.minor) >= (1, 17)
+    }
+
+    /// Whether an adapter of this version answers [`Request::Rest`].
+    pub(crate) fn rests(self) -> bool {
+        (self.major, self.minor) >= (1, 27)
     }
 
     /// True when an adapter declaring `self` can serve this core.
@@ -426,6 +431,31 @@ pub fn during_turn(text: &str) -> String {
     format!("{DURING_TURN}\n\n{text}")
 }
 
+/// What a turn is told of the project it works for (1.28, #1914), as the core
+/// read it from the project's own repository. Context for the work, attributed
+/// to its project
+/// and placed under the standing identity: it changes neither the identity,
+/// nor permissions, destination or policy, whatever its text says.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectContext {
+    /// The project's id.
+    pub id: String,
+    /// The commit its guide was read at. Absent: none could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Where it stands, in the core's words: whether that revision is known
+    /// to be current, what changed and what the project does not state.
+    pub status: String,
+    /// The guide, when the session does not have it as it is now. Absent:
+    /// the session was already given it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    /// What the harness's own subagents are given, by the harness's own
+    /// mechanism; the adapter answers whether it can
+    /// ([`AdapterEvent::ProjectGiven`]).
+    pub brief: String,
+}
+
 /// Why a continuation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -464,6 +494,9 @@ pub enum ContinuationDecision {
         /// #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
+        /// The project this work is for (1.28, #1914).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Box<ProjectContext>>,
         /// What the core says beside the goal, given last in the prompt
         /// (1.17). Absent: nothing to say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,7 +545,8 @@ pub enum ControllerOp {
     },
     /// Consult another conversation on behalf of the turn's original.
     Consult {
-        /// The consulted conversation.
+        /// The consulted conversation. Empty, with a project (1.28): this
+        /// conversation's own for that project.
         to: ConversationId,
         /// The question.
         question: String,
@@ -520,12 +554,26 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
+        /// The project it is about, by id or alias (1.28, #1914): the
+        /// conversation of the other side that works for it answers. Never
+        /// guessed: absent, none is named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// The project this conversation works for (1.28, #1914), fixed since it
+    /// was created: read it with the projects there are and with this
+    /// conversation's own for each one.
+    Project {
+        /// Start this conversation's own for that project again, with a new
+        /// history, once nothing runs in it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renew: Option<String>,
     },
     /// Hand a message of the paired human over to another conversation, word
     /// for word (1.26). A call of its own: an earlier core drops it, and never
     /// sends another message than the one meant.
     HandOver {
-        /// The conversation that gets it.
+        /// The conversation that gets it; empty as in [`Self::Consult`].
         to: ConversationId,
         /// Which message, by the id [`ControllerReply::WhichMessage`] gave.
         /// Absent: the only one of theirs in the turn.
@@ -535,6 +583,9 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
+        /// As in [`Self::Consult`] (1.28).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// Register external work the session started (a CLI worker, a build, a
     /// job): a commission to a worker of its own. Its end comes back as a
@@ -603,11 +654,35 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
+        /// As in [`Self::Consult`] (1.28).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
         /// All of them must hold.
         when: Vec<HoldCondition>,
         /// It expires after this long (milliseconds; at most 7 days).
         until_ms: u64,
     },
+    /// Read what was said in this conversation before, in any of its sessions
+    /// (1.29). It changes nothing, and names no other conversation.
+    History(HistoryAsk),
+}
+
+/// What to read of the conversation's record (1.29): one of the three, or
+/// none for the list of its sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryAsk {
+    /// Words to look for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// A session to read, by the id the list gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// A turn to read whole, by the id a search gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// Where an earlier answer said that it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<String>,
 }
 
 /// A change one conversation asks of another's goal (1.21).
@@ -735,6 +810,27 @@ pub enum ControllerReply {
     WhichMessage {
         /// Those it can name.
         messages: Vec<PersonMessage>,
+    },
+    /// Refused: the project it names is not one of the owner's list (1.28,
+    /// #1914). Nothing was done.
+    UnknownProject {
+        /// The projects there are.
+        known: Vec<String>,
+        /// Why the name was not taken.
+        why: String,
+    },
+    /// Refused, in words that say what to do instead (1.28). Nothing was
+    /// done.
+    NotDone {
+        /// Why.
+        why: String,
+    },
+    /// The answer to [`ControllerOp::History`] (1.29).
+    History {
+        /// It was read; else `text` says why not.
+        read: bool,
+        /// In words, as the model reads it.
+        text: String,
     },
 }
 
@@ -907,6 +1003,10 @@ pub enum Request {
         /// (1.13, #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
+        /// The project this turn works for (1.28, #1914). Absent: none was
+        /// named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Box<ProjectContext>>,
     },
     /// The answer to [`AdapterEvent::RestoreRequest`] (1.24): what the harness
     /// lost when it compacted, given now.
@@ -916,6 +1016,9 @@ pub enum Request {
         /// As in [`Request::Prepare`]. Absent: nothing is owed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
+        /// The project it works for, whole again (1.28, #1914).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Box<ProjectContext>>,
     },
     /// Second phase of submit: exposure is recorded; send to the model.
     Commit {
@@ -956,6 +1059,10 @@ pub enum Request {
         /// False: the person resumed it.
         on: bool,
     },
+    /// Contract 1.27: this core would leave for another release. Say what the
+    /// harness runs that would end or be lost with this worker. Changes
+    /// nothing. Answered by [`AdapterEvent::Rests`].
+    Rest,
     /// Mirror the core goal.
     GoalSync {
         /// Goal.
@@ -1021,11 +1128,30 @@ pub enum AdapterEvent {
         /// session is this one's, though it cannot open. Absent: not known.
         #[serde(default)]
         ended: bool,
+        /// The harness says that its account does not serve, for example a
+        /// login that expired (1.27): no other release would open it.
+        #[serde(default)]
+        account: bool,
+        /// The harness said that the session's native history no longer
+        /// exists (1.28): opening it again cannot work. Never guessed. An
+        /// adapter that starts its harness with a turn says it then, after
+        /// that turn's outcome.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gone: bool,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {
         /// Turn.
         turn: TurnId,
+    },
+    /// Whether the harness's own subagents get the project this turn was
+    /// given (1.28, #1914). Said once per turn that has one; never said: it
+    /// is not known that they do.
+    ProjectGiven {
+        /// Turn.
+        turn: TurnId,
+        /// The harness gives it to each of them.
+        subagents: bool,
     },
     /// The harness accepted an original.
     Accepted {
@@ -1148,6 +1274,14 @@ pub enum AdapterEvent {
         /// (`runs`) and stopped. It ends with the worker.
         #[serde(default)]
         background: Vec<String>,
+    },
+    /// Answer to [`Request::Rest`] (1.27).
+    Rests {
+        /// What still runs, in words for a person; also that the adapter
+        /// cannot tell. Without it nothing runs: evidence of the harness
+        /// now, never an assumption.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<String>,
     },
     /// The goal was mirrored.
     GoalSynced {

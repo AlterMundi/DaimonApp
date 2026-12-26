@@ -99,9 +99,23 @@ impl Core {
         self.set_automatic(conversation, automatic);
     }
 
+    /// The conversation whose count is this one's: those it keeps for projects
+    /// spend its allowance and are held with it, never one each (#1784).
+    pub(crate) fn counted(&self, conversation: &ConversationId) -> Option<Conversation> {
+        let at = self.address_of(conversation);
+        self.state.conversations.get(&at).cloned()
+    }
+
+    /// The same, for a conversation at hand.
+    pub(crate) fn count_of<'a>(&'a self, conv: &'a Conversation) -> &'a Automatic {
+        let at = self.address_of(&conv.id);
+        let counted = self.state.conversations.get(&at);
+        &counted.unwrap_or(conv).automatic
+    }
+
     /// A count that starts again and keeps what the failed turns left.
     fn with_failures(&self, conversation: &ConversationId, automatic: Automatic) -> Automatic {
-        let Some(c) = self.state.conversations.get(conversation) else {
+        let Some(c) = self.counted(conversation) else {
             return automatic;
         };
         Automatic {
@@ -114,7 +128,7 @@ impl Core {
 
     /// Whether the conversation is paused because its goal's turns were cut.
     fn cuts_hold(&self, conversation: &ConversationId) -> bool {
-        (self.state.conversations.get(conversation))
+        (self.counted(conversation))
             .is_some_and(|c| c.automatic.cuts >= CUT_LIMIT && c.automatic.paused.is_some())
     }
 
@@ -124,7 +138,7 @@ impl Core {
     /// the goal is stopped for it nothing changes the count: a person does,
     /// when they write. Whether an active goal stops now.
     pub(crate) fn count_cut(&mut self, turn: &Turn, result: &TurnResult) -> bool {
-        let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
+        let Some(mut c) = self.counted(&turn.conversation) else {
             return false;
         };
         let step = matches!(turn.kind, TurnKind::Continuation { .. })
@@ -148,7 +162,7 @@ impl Core {
 
     /// Whether the last turn was one cut too many for a goal to go on.
     pub(crate) fn cuts_stop(&self, conversation: &ConversationId) -> bool {
-        (self.state.conversations.get(conversation)).is_some_and(|c| c.automatic.cuts >= CUT_LIMIT)
+        (self.counted(conversation)).is_some_and(|c| c.automatic.cuts >= CUT_LIMIT)
     }
 
     /// Stops a goal whose turns are cut one after another, and tells it.
@@ -165,8 +179,7 @@ impl Core {
     /// served, as there.
     pub(crate) fn waits_on_failures(&self, o: &Original) -> bool {
         (waits_on_brake(o) || matches!(o.author, Author::Module { .. }))
-            && (self.state.conversations.get(&o.conversation))
-                .is_some_and(|c| c.automatic.failing.is_some())
+            && (self.counted(&o.conversation)).is_some_and(|c| c.automatic.failing.is_some())
     }
 
     /// A turn ended: the hold for failed turns begins with the last of a
@@ -177,7 +190,7 @@ impl Core {
         let person = (turn.originals.iter())
             .filter_map(|o| self.state.originals.get(o))
             .any(|o| matches!(o.author, Author::Human { .. }));
-        let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
+        let Some(mut c) = self.counted(&turn.conversation) else {
             return HoldChange::None;
         };
         let was = c.automatic.clone();
@@ -227,7 +240,8 @@ impl Core {
         }
         if lifted.is_some() {
             // No stop hook is left to ask for the goal's next step.
-            self.arm_resume(&turn.conversation);
+            let at = self.address_of(&turn.conversation);
+            self.arm_resume(&at);
         }
         match lifted {
             Some(hold) => HoldChange::Ends(hold),
@@ -249,8 +263,8 @@ impl Core {
         match change {
             HoldChange::None => {}
             HoldChange::Begins(reason) => {
-                let trial = (self.state.conversations.get(conversation))
-                    .map_or(String::new(), |c| self.trial_told(c));
+                let trial =
+                    (self.counted(conversation)).map_or(String::new(), |c| self.trial_told(&c));
                 self.tell_pause(conversation, &reason, &format!(" Meanwhile {trial}."));
             }
             HoldChange::Ends(hold) => {
@@ -270,7 +284,7 @@ impl Core {
     /// Whether the begin of this hold was told; if not, it is not told any
     /// more once it ended.
     fn forget_untold(&mut self, conversation: &ConversationId, hold: &LoopPause) -> bool {
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned()
+        if let Some(mut c) = self.counted(conversation)
             && c.untold_pause.as_ref() == Some(&hold.reason)
         {
             c.untold_pause = None;
@@ -284,11 +298,8 @@ impl Core {
     /// trial of a hold that lasts. It is owed from here on, once for the turn,
     /// whatever ends the hold ([`Self::tell_cuts`]).
     pub(crate) fn owes_cut(&mut self, turn: &Turn) -> bool {
-        let conversation = self.state.conversations.get(&turn.conversation);
-        let Some(mut c) = conversation
-            .filter(|c| turn.trial && c.automatic.failing.is_some())
-            .cloned()
-        else {
+        let counted = self.counted(&turn.conversation);
+        let Some(mut c) = counted.filter(|c| turn.trial && c.automatic.failing.is_some()) else {
             return false;
         };
         if !c.untold_cuts.contains(&turn.id) {
@@ -301,7 +312,7 @@ impl Core {
     /// Tells what silent trials left cut, after `text`: the one place that
     /// does, and that forgets it, once it was told. `false`: nowhere yet.
     fn tell_cuts(&mut self, conversation: &ConversationId, text: &str) -> bool {
-        let owed = (self.state.conversations.get(conversation)).map_or(0, |c| c.untold_cuts.len());
+        let owed = (self.counted(conversation)).map_or(0, |c| c.untold_cuts.len());
         let cut = match owed {
             0 => String::new(),
             n => format!(
@@ -311,7 +322,7 @@ impl Core {
         let told = self.notice_home(conversation, Vec::new(), format!("{text}{cut}"));
         if told
             && owed > 0
-            && let Some(mut c) = self.state.conversations.get(conversation).cloned()
+            && let Some(mut c) = self.counted(conversation)
         {
             c.untold_cuts.clear();
             self.put_conversation(c);
@@ -392,15 +403,16 @@ impl Core {
 
     /// Whether a conversation held for its failed turns tries one thing now.
     pub(crate) fn trial_due(&self, c: &Conversation) -> bool {
-        let at = c.automatic.failures.retry_at;
-        c.automatic.failing.is_some() && at.is_some_and(|at| at <= self.now)
+        let count = self.count_of(c);
+        let at = count.failures.retry_at;
+        count.failing.is_some() && at.is_some_and(|at| at <= self.now)
     }
 
     /// A turn starts: if a trial was due, it is this one. The next is set at
     /// once, so that one follows however this one ends, also withdrawn before
     /// it began.
     pub(crate) fn trial_starts(&mut self, conversation: &ConversationId) -> bool {
-        let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
+        let Some(mut c) = self.counted(conversation) else {
             return false;
         };
         let due = self.trial_due(&c);
@@ -434,7 +446,7 @@ impl Core {
         if repeated || self.chain_spent(conv) || self.cuts_hold(conversation) {
             return;
         }
-        let consult_rounds = conv.automatic.consult_rounds;
+        let consult_rounds = self.count_of(conv).consult_rounds;
         let automatic = Automatic {
             consult_rounds,
             ..Automatic::default()
@@ -445,7 +457,8 @@ impl Core {
 
     /// Writes a count with no pause, and lifts the goal's brake with it.
     fn set_automatic(&mut self, conversation: &ConversationId, automatic: Automatic) {
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned()
+        let conversation = &self.address_of(conversation);
+        if let Some(mut c) = self.counted(conversation)
             && c.automatic != automatic
         {
             c.automatic = automatic;
@@ -466,7 +479,7 @@ impl Core {
             .goals
             .get(conversation)
             .is_some_and(|g| g.updated_by.is_human());
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+        if let Some(mut c) = self.counted(conversation) {
             c.automatic.quick = if self.is_quick(&c) {
                 c.automatic.quick + 1
             } else {
@@ -492,7 +505,7 @@ impl Core {
         else {
             return;
         };
-        let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
+        let Some(mut c) = self.counted(&turn.conversation) else {
             return;
         };
         if c.automatic.turn.as_ref() != Some(&turn.id) {
@@ -546,7 +559,7 @@ impl Core {
         if !counts {
             return;
         }
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+        if let Some(mut c) = self.counted(conversation) {
             c.automatic.consult_rounds += 1;
             self.put_conversation(c);
         }
@@ -560,7 +573,7 @@ impl Core {
         let Some(conv) = self.state.conversations.get(conversation) else {
             return;
         };
-        let automatic = conv.automatic.clone();
+        let automatic = self.count_of(conv).clone();
         if automatic.paused.as_ref().is_none_or(|p| p.stalled) {
             self.set_automatic(
                 conversation,
@@ -579,7 +592,7 @@ impl Core {
     pub(crate) fn count_late_text(&mut self, conversation: &ConversationId) {
         self.background_ended(conversation);
         self.pause_spent(conversation);
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+        if let Some(mut c) = self.counted(conversation) {
             c.automatic.late_texts += 1;
             self.put_conversation(c);
         }
@@ -588,20 +601,20 @@ impl Core {
     /// The conversation consulted on its own up to the bound: its returns
     /// wait in the queue.
     pub(crate) fn chain_spent(&self, conv: &Conversation) -> bool {
-        conv.automatic.consult_rounds >= self.config.automatic_limit
+        self.count_of(conv).consult_rounds >= self.config.automatic_limit
     }
 
     /// The last continuation was granted a moment ago: it did not wait, and
     /// nothing waited after it.
     fn is_quick(&self, conv: &Conversation) -> bool {
-        let last = conv.automatic.turn.as_ref();
+        let last = self.count_of(conv).turn.as_ref();
         last.and_then(|turn| self.state.turns.get(turn))
             .is_some_and(|turn| self.now.0.saturating_sub(turn.started_at.0) < self.config.quick_ms)
     }
 
     /// Its last turns did nothing, as the reason of its pause.
     fn stalled(&self, conv: &Conversation) -> Option<String> {
-        let (a, config) = (&conv.automatic, &self.config);
+        let (a, config) = (self.count_of(conv), &self.config);
         if a.idle >= config.idle_limit {
             return Some(format!(
                 "{} continuations in a row ran no tool",
@@ -620,7 +633,7 @@ impl Core {
 
     /// The backstop the conversation reached, as the reason of its pause.
     fn spent(&self, conv: &Conversation) -> Option<String> {
-        let (a, config) = (&conv.automatic, &self.config);
+        let (a, config) = (self.count_of(conv), &self.config);
         let limit = if a.own_goal >= config.automatic_limit
             || a.late_texts >= config.automatic_limit
             || self.chain_spent(conv)
@@ -638,12 +651,12 @@ impl Core {
 
     /// No further continuation until something new arrives.
     pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
-        conv.automatic.failing.is_some() && !self.trial_due(conv) || self.loop_holds(conv)
+        self.count_of(conv).failing.is_some() && !self.trial_due(conv) || self.loop_holds(conv)
     }
 
     /// The loop brake alone, without the hold for failed turns.
     fn loop_holds(&self, conv: &Conversation) -> bool {
-        conv.automatic.paused.is_some()
+        self.count_of(conv).paused.is_some()
             || self.stalled(conv).is_some()
             || self.spent(conv).is_some()
     }
@@ -671,9 +684,10 @@ impl Core {
     /// Records the pause and its reason, once, and shows it at the
     /// conversation's home. The goal keeps its status.
     fn pause_loop(&mut self, conversation: &ConversationId, reason: &str, stalled: bool) {
-        let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
+        let Some(mut c) = self.counted(conversation) else {
             return;
         };
+        let conversation = &c.id.clone();
         if c.automatic.paused.is_some() {
             return;
         }
@@ -707,7 +721,7 @@ impl Core {
             Vec::new(),
             format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on.{or}"),
         );
-        if !told && let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+        if !told && let Some(mut c) = self.counted(conversation) {
             c.untold_pause = Some(reason.to_string());
             self.put_conversation(c);
         }
@@ -716,7 +730,7 @@ impl Core {
     /// A pause from before any human wrote here had no address to be told
     /// at: it is told at the first one's.
     pub(crate) fn tell_missed_pause(&mut self, conversation: &ConversationId) {
-        let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
+        let Some(mut c) = self.counted(conversation) else {
             return;
         };
         let Some(reason) = c.untold_pause.take() else {
