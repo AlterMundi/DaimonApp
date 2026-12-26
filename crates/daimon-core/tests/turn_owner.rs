@@ -107,8 +107,10 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     s.event(
         &sid,
         AdapterEvent::OpenFailed {
+            gone: false,
             reason,
             ended: false,
+            account: false,
         },
     );
     assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
@@ -128,7 +130,15 @@ fn a_worker_opens_the_session_it_could_not_open_before() {
     up(&mut s, &sid);
     let reason = "a process may still write it".to_string();
     let ended = false;
-    s.event(&sid, AdapterEvent::OpenFailed { reason, ended });
+    s.event(
+        &sid,
+        AdapterEvent::OpenFailed {
+            reason,
+            ended,
+            account: false,
+            gone: false,
+        },
+    );
     let waits = s.say("c1", "Waits");
     let work = |s: &mut Sim| s.take_request(&sid, |r| matches!(r, Request::Prepare { .. }));
     assert!(
@@ -165,7 +175,15 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let fails = |s: &mut Sim, ended| {
             up(s, &sid);
             let reason = "journal: damaged".to_string();
-            s.event(&sid, AdapterEvent::OpenFailed { reason, ended });
+            s.event(
+                &sid,
+                AdapterEvent::OpenFailed {
+                    reason,
+                    ended,
+                    account: false,
+                    gone: false,
+                },
+            );
         };
         stop(&mut s);
         // It is not known yet that all the lost worker started has ended.

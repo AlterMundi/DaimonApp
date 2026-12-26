@@ -67,7 +67,7 @@ function recallRequest(args) {
 async function memoryBinding(body, selection) {
   const bytes = await privateBytes(selection.bindingFile, 16 * 1024);
   const config = JSON.parse(bytes);
-  if (config?.schema !== 'hmk.deep-recall.binding/v1'
+  if (!['hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1'].includes(config?.schema)
       || config.being_ref !== body.beingRef || config.body_ref !== selection.bodyRef
       || !Array.isArray(config.pools) || !config.pools.length || config.pools.length > 8
       || !config.pools.every(item => typeof item.name === 'string' && POOL.test(item.name))) {

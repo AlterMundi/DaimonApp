@@ -224,6 +224,23 @@ fn memory_and_home_custody_check_the_binding() {
             .contains("selected being and body")
     );
 
+    // DMK v4's name for the same binding, and no other.
+    for (schema, taken) in [
+        ("dmk.deep-recall.binding/v1", true),
+        ("dmk.deep-recall.binding/v2", false),
+    ] {
+        let binding = private(
+            dir.path(),
+            schema.rsplit('/').next().expect("version"),
+            &json!({ "schema": schema, "being_ref": "b", "body_ref": "body-1", "pools": [{ "name": "shared" }] })
+                .to_string(),
+        );
+        let checked = custody(
+            &json!({ "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": "body-1" }),
+        );
+        assert_eq!(checked.is_ok(), taken, "{schema}");
+    }
+
     let grant = |topic: &str, expires: i64| {
         private(
             dir.path(),
@@ -233,6 +250,14 @@ fn memory_and_home_custody_check_the_binding() {
             .to_string(),
         )
     };
+    // One with no end stands until it is revoked.
+    private(
+        dir.path(),
+        "6.json",
+        &json!({ "schema": "daimon.home-topic-publisher/v1", "topic": "0123456789abcdef01234567",
+                 "authorization": "hunter2" })
+        .to_string(),
+    );
     let live = grant("8", 4_000_000_000).display().to_string();
     grant("7", 1);
     let home = json!({ "kind": "home_publisher", "chat_id": 100, "base": "https://h", "grants": dir.path() });
@@ -244,6 +269,7 @@ fn memory_and_home_custody_check_the_binding() {
     };
     assert_eq!(args[2..], ["--base", "https://h", "--credential", &live]);
     assert!(ready(&list, "100:7").unwrap_err().contains("expired"));
+    assert!(ready(&list, "100:6").expect("no end").is_some());
     assert!(ready(&list, "100:9").is_err(), "a topic with no grant");
     for other in ["200:8", "100:0", "100", "100:8:1", ""] {
         assert_eq!(ready(&list, other), Ok(None), "{other}");

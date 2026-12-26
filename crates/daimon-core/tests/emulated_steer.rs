@@ -170,6 +170,7 @@ fn only_a_persons_own_message_ends_a_turn() {
                 question: "and now?".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -541,6 +542,7 @@ fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) {
                 question: "and now?".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

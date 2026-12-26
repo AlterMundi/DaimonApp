@@ -82,6 +82,8 @@ class Agent:
             m, p = msg.get('method'), msg.get('params') or {}
             if m == 'initialize':
                 self.ok(msg, {'protocolVersion': 1, **self.hello()})
+            elif m in ('session/new', 'session/load') and (self.state / 'signed-out').exists():
+                self.fail(msg, 'Authentication required', -32000)  # as agy says it
             elif m == 'session/new':
                 self.servers(p)
                 self.session = {'id': 'sess-' + uuid.uuid4().hex[:12], 'cwd': p.get('cwd'), 'history': []}

@@ -325,7 +325,9 @@ fn dmk(v: &Value, being_ref: &str, body_ref: &str) -> Result<(), String> {
         })
     };
     require(
-        v["schema"] == "hmk.deep-recall.binding/v1"
+        ["hmk.deep-recall.binding/v1", "dmk.deep-recall.binding/v1"]
+            .iter()
+            .any(|schema| v["schema"] == *schema)
             && v["being_ref"] == being_ref
             && v["body_ref"] == body_ref
             && v["pools"]
@@ -348,9 +350,11 @@ fn home(v: &Value) -> Result<(), String> {
         "the Home credential is malformed",
     )?;
     require(
-        v["expires"]
-            .as_i64()
-            .is_some_and(|e| e.saturating_mul(1_000) > now_ms()),
+        // None: it stands until it is revoked.
+        v.get("expires").is_none_or(|e| {
+            e.as_i64()
+                .is_some_and(|e| e.saturating_mul(1_000) > now_ms())
+        }),
         "the Home credential has expired",
     )
 }

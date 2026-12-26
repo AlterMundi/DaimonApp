@@ -12,7 +12,7 @@ use crate::contract::{ControllerRefusal, ControllerReply, HoldCondition, WaitCon
 use crate::ids::{ConsultationId, ConversationId, OriginalId};
 use crate::model::{
     After, Author, CommissionState, ConsultScope, Consultation, ConsultationState, Conversation,
-    Held, Turn, Visibility, Wait, WakeClass, WakeOn, short_time,
+    Held, ProjectMark, Turn, Visibility, Wait, WakeClass, WakeOn, short_time,
 };
 
 use super::Core;
@@ -46,6 +46,8 @@ pub(super) struct Ask {
     pub question: String,
     pub scope: ConsultScope,
     pub visibility: Visibility,
+    /// The project it is about.
+    pub project: Option<String>,
     /// The message of the person's that it hands over, when it does.
     pub handed: Option<OriginalId>,
 }
@@ -71,11 +73,7 @@ impl Core {
         until_ms: u64,
     ) -> ControllerReply {
         let refused = |reason| ControllerReply::Refused { reason };
-        let inside = self.state.conversations.contains_key(&ask.to);
-        if ask.to == conv.id
-            || !(inside && conv.reachable.contains(&ask.to)
-                || !inside && self.config.outside_consult)
-        {
+        if !self.reaches(conv, &ask) {
             return refused(ControllerRefusal::Unreachable);
         }
         let link: (Option<OriginalId>, Option<(u64, Author)>) =
@@ -111,13 +109,18 @@ impl Core {
         }
         let polled = every(&on, None);
         let until = self.now.plus(until_ms);
-        let reason = format!("to send a request to {}", ask.to);
+        let about = match &ask.project {
+            Some(project) => format!(" about project {project}"),
+            None => String::new(),
+        };
+        let reason = format!("to send a request to {}{about}", ask.to);
         let wait = self.new_wait(&reason, on, Some(until), polled);
         let cid = self.open_work(&conv.id, None, None, link, wait, Some(until_ms));
         if let Some(mut c) = self.state.consultations.get(&cid).cloned() {
             c.question = ask.question;
             c.visibility = ask.visibility;
             c.scope = ask.scope;
+            c.project = ask.project.map(|id| ProjectMark { id, revision: None });
             c.depth = depth;
             if let Some(m) = c.commission.as_mut() {
                 m.held = Some(Held {
@@ -352,7 +355,9 @@ impl Core {
             let awaited = self.held_for(cid);
             return self.not_sent(cid, &format!("it expired waiting for: {awaited}"));
         }
-        c.to = held.to;
+        let about = c.project.as_ref().map(|p| p.id.clone());
+        c.to = self.worked_at(&held.to, about.as_deref());
+        c.question = self.asked_outside(&c.to, about.as_deref(), c.question);
         c.commission = None;
         c.deadline = self.now.plus(self.config.consultation_deadline_ms);
         let (from, to) = (c.from.clone(), c.to.clone());

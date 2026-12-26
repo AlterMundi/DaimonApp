@@ -416,6 +416,12 @@ class SeatProxyTest(unittest.TestCase):
         adopted.write_bytes(b'{"turn":"other"}\n{"turn":2}\n{"turn":3}\n')
         self.assertEqual(console.adopt_proxy_route(idle, dict(profile), native),
                          "claude_continuation_history_unverified")
+        # Its history is in neither place (a removed copy): held, never begun again as an empty session.
+        old.unlink()
+        self.assertIsNone(console.adopt_proxy_route(idle, dict(profile), native))
+        adopted.unlink()
+        self.assertEqual(console.adopt_proxy_route(idle, dict(profile), native),
+                         "claude_continuation_history_unverified")
 
     def test_only_a_declared_human_turn_counts_as_human_for_a_declaring_body(self):
         self.breaker(turns=2, loopAware=False)  # the counters decide here

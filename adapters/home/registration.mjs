@@ -63,8 +63,8 @@ export async function homePublisherRegistration(selection, topicId, home, now = 
     return undefined;
   }
   if (value?.schema !== CREDENTIAL || typeof value.topic !== 'string' || !/^[a-f0-9]{24}$/.test(value.topic)
-      || typeof value.authorization !== 'string' || !Number.isSafeInteger(value.expires)
-      || value.expires * 1000 <= now) return undefined;
+      || typeof value.authorization !== 'string' || (value.expires !== undefined // none: until it is revoked
+        && (!Number.isSafeInteger(value.expires) || value.expires * 1000 <= now))) return undefined;
   return {
     server: { type: 'stdio', command: '/usr/bin/env', args: ['-i', 'PATH=/usr/bin:/bin', `HOME=${home}`,
       ...selection.command, '--base', selection.base, '--credential', credential], alwaysLoad: true },

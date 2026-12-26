@@ -14,19 +14,23 @@
 //! - `POST /v1/cd` `{workspace, session?}`: moves the session to another
 //!   directory ([`daimon_core::Core::relocate`]), at rest only; it is done
 //!   when the harness confirms it (`relocating_to` is null then).
+//! - `POST /v1/set-aside` `{conversation}`: sets the conversation kept for
+//!   one project aside, before an earlier release takes over
+//!   ([`daimon_core::Core::set_aside`]); `rollback-check` names which.
 //! - `session`: the one the operator saw; another one now is refused, so a
 //!   request sent again acts once.
 //! - `daimon-entry sessions CONFIG...`, `daimon-entry bind CONFIG --to
 //!   SESSION --reason TEXT [--session ID]`, `daimon-entry cd CONFIG PATH
-//!   [--session ID]`: the same requests to the running entry of a config,
-//!   found by its `ready_file`.
+//!   [--session ID]`, `daimon-entry set-aside CONFIG CONVERSATION`: the same requests to the running entry of a config,
+//!   found by its `ready_file`. `--all-stopped` for a conversation is every one of a
+//!   topic whose entry is stopped, for `start-topic`.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use daimon_core::CoreError;
 use daimon_core::host::{Host, HostHandle};
-use daimon_core::ids::{ConversationId, SessionId};
+use daimon_core::ids::{ConversationId, SessionId, Timestamp};
+use daimon_core::{Core, CoreError};
 use serde_json::{Value, json};
 
 use crate::http;
@@ -48,6 +52,9 @@ enum Asked {
         workspace: String,
         seen: Option<SessionId>,
     },
+    SetAside {
+        conversation: ConversationId,
+    },
 }
 
 fn read(path: &str, body: &[u8]) -> Result<Asked, String> {
@@ -68,6 +75,11 @@ fn read(path: &str, body: &[u8]) -> Result<Asked, String> {
         "/v1/cd" => Asked::Cd {
             workspace: take("workspace")?.ok_or("a move names its workspace")?,
             seen: take("session")?.map(SessionId::new),
+        },
+        "/v1/set-aside" => Asked::SetAside {
+            conversation: ConversationId::new(
+                take("conversation")?.ok_or("name the conversation to set aside")?,
+            ),
         },
         _ => Asked::List,
     };
@@ -91,7 +103,8 @@ pub(crate) fn serve(
     secret: Option<&str>,
     req: &http::Request,
 ) -> Option<(u16, String)> {
-    let known = ["/v1/sessions", "/v1/bind", "/v1/cd"].contains(&req.path.as_str());
+    let known =
+        ["/v1/sessions", "/v1/bind", "/v1/cd", "/v1/set-aside"].contains(&req.path.as_str());
     if req.method != "POST" || !known {
         return None;
     }
@@ -119,6 +132,15 @@ pub(crate) fn serve(
 /// Does it, in one operation of the host's thread: the sessions as they are
 /// then, with what was done.
 fn act(host: &mut Host, conv: &ConversationId, asked: Asked) -> Result<Value, CoreError> {
+    let now = daimon_core::ids::Timestamp::now();
+    if let Asked::SetAside { conversation } = &asked {
+        let of = |p: &daimon_core::ProjectView| &p.conversation == conversation;
+        if !host.core.projects_of(conv).iter().any(of) {
+            return Err(CoreError::UnknownConversation(conversation.clone()));
+        }
+        let done = host.core.set_aside(now, conversation)?;
+        return Ok(json!({ "conversation": conversation, "done": done }));
+    }
     let (Asked::Bind { seen, .. } | Asked::Cd { seen, .. }) = &asked else {
         return list(host, conv);
     };
@@ -137,10 +159,9 @@ fn act(host: &mut Host, conv: &ConversationId, asked: Asked) -> Result<Value, Co
         }
         Asked::Cd { workspace, .. } => {
             host.core.check_relocate(conv)?;
-            host.core
-                .relocate(daimon_core::ids::Timestamp::now(), conv, workspace)?;
+            host.core.relocate(now, conv, workspace)?;
         }
-        Asked::List => {}
+        Asked::List | Asked::SetAside { .. } => {}
     }
     list(host, conv)
 }
@@ -184,6 +205,7 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
         let how = match name {
             "bind" => "bind <config.json> --to SESSION --reason TEXT [--session ID]",
             "cd" => "cd <config.json> PATH [--session ID]",
+            "set-aside" => "set-aside <config.json> CONVERSATION | --all-stopped",
             _ => "sessions <config.json>...",
         };
         (2, format!("usage: daimon-entry {how}"))
@@ -192,6 +214,19 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
     if name == "sessions" {
         let all = args.iter().map(|c| ask(c, "/v1/sessions", &json!({})));
         return Ok(all.collect::<Result<Vec<_>, _>>()?.join("\n"));
+    }
+    if name == "set-aside" {
+        let [conversation] = rest else {
+            return Err(usage());
+        };
+        if conversation == "--all-stopped" {
+            return all_aside(config).map_err(|e| (1, e));
+        }
+        return ask(
+            config,
+            "/v1/set-aside",
+            &json!({ "conversation": conversation }),
+        );
     }
     let mut body = json!({});
     let mut rest = rest.iter();
@@ -217,6 +252,28 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
     }
     let asked = ask(config, "/v1/cd", &body)?;
     settled(config, &body["workspace"], asked)
+}
+
+/// Sets every conversation kept for a project aside, with the entry stopped: a
+/// release that did not open leaves the topic to the one before it, which does
+/// not know them (`scripts/topic/start-topic`).
+fn all_aside(config: &str) -> Result<String, String> {
+    let config = crate::Config::read(std::path::Path::new(config))?;
+    if std::net::TcpStream::connect(config.status.as_str()).is_ok() {
+        return Err("the entry runs: name the conversation".into());
+    }
+    let path = config.dir.join("core.sqlite");
+    let store = daimon_core::Store::open(&path).map_err(|e| e.to_string())?;
+    let mut core = Core::open(store, crate::core_config(&config), Timestamp::now())
+        .map_err(|e| e.to_string())?;
+    let home = ConversationId::new(&config.conversation.id);
+    let open = core.project_work(&home);
+    for (id, _) in &open {
+        core.set_aside(Timestamp::now(), id)
+            .map_err(|e| e.to_string())?;
+    }
+    let ids: Vec<&str> = open.iter().map(|(id, _)| id.as_str()).collect();
+    Ok(json!({ "set_aside": ids }).to_string())
 }
 
 /// Waits for the harness to confirm a move.
@@ -276,6 +333,7 @@ mod tests {
             ("/v1/bind", r#"{"to":1,"reason":"back"}"#),
             ("/v1/bind", r#"{"to":"c~1","reason":"back","by":"100"}"#),
             ("/v1/cd", r#"{"workspace":"tmp"}"#),
+            ("/v1/set-aside", "{}"),
             ("/v1/cd", r#"{"workspace":"/nonexistent/x"}"#),
         ] {
             assert!(read(path, body.as_bytes()).is_err(), "{path} {body}");
