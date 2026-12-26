@@ -248,6 +248,8 @@ class Harness:
             self.tool('long', started=True)
         if d.get('background'):
             self.background(d)
+        if d.get('own_command'):
+            self.own_command()
         gone = False
         while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
@@ -404,6 +406,7 @@ class Sdk(Harness):
         self.wakes = []
         self.waiting = {}
         self.end_first = False
+        self.command = None
         self.early = None
         self.use_servers(self.use_plugins())
 
@@ -885,7 +888,21 @@ class Sdk(Harness):
             (self.state / 'agent-interrupted').touch()
             self.tasks()
 
+    def own_command(self):
+        """A command of the turn itself, which waits for it."""
+        self.command = f'own-{uuid.uuid4()}'
+        self.tool(self.command, started=True)
+
+    def command_over(self, status):
+        """As 2.1.354 tells the end of one, also cut with its turn: with the
+        frame of a background task that was in no list and has no file."""
+        if self.command:
+            self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session, 'task_id': 'task-' + self.command,
+                       'tool_use_id': self.command, 'status': status, 'summary': 'Wait', 'output_file': '', 'duration_ms': 1})
+            self.command = None
+
     def interrupted(self):
+        self.command_over('stopped')
         self.result(subtype='error_during_execution', is_error=True, errors=['interrupted'])
 
     def stop_hook(self, continuation):
@@ -895,6 +912,7 @@ class Sdk(Harness):
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def finished(self):
+        self.command_over('completed')
         if self.early:
             self.notified(*self.early)
             self.early = None

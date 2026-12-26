@@ -55,6 +55,8 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # processes); list_anon: its list names no tool, only its
         # notification does.
         'task_type', 'task_id', 'list_anon',
+        # own_command: the turn waits for a command of its own (Claude).
+        'own_command',
         # sub_command: that subagent left a command of its own, for MS (#1951);
         # sub_fails: it fails as it ends, instead of waiting for it.
         'sub_command', 'sub_fails',
