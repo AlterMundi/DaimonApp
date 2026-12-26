@@ -754,6 +754,11 @@ def tick(host):
         except Exception as e:  # noqa: BLE001 - one Topic that breaks never holds the others
             traceback.print_exc()
             host.troubles.append(f'{name}: {type(e).__name__}: {e}'[:300])
+    try:
+        move_topic.Moves(host, sys.modules[__name__]).learns()
+    except Exception as e:  # noqa: BLE001 - the memory never holds a Topic
+        traceback.print_exc()
+        host.troubles.append(f'the enrolment in the memory: {type(e).__name__}: {e}'[:300])
     looked = STATE / 'daimon-open-topic/looked'
     if not looked.exists() or time.time() - looked.stat().st_mtime > 3600:
         looked.touch()
