@@ -8,6 +8,7 @@ NAME = 'h' + 'mk'
 # Each file by its path, with why it keeps the name.
 EXCEPTIONS = {
     'docs/core-forward-port.md': 'the ledger of past changes',
+    'docs/ecosystem-capability-catalog.md': 'two row ids, which only a person retires',
     'docs/native-questions.md': 'what Nicolas confirmed then',
     'docs/telegram-convergence.md': 'the same',
     'dashboard/web/markdown-it.min.js': 'chance letters of a minified library',
