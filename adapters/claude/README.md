@@ -921,7 +921,7 @@ and console slash commands never carry it. See
 A console profile can add `"mcpServers"`: up to sixteen extra servers, by name,
 in Claude's MCP form (stdio with an absolute `command`, `args` and `env`, or
 `{"type": "http", "url": "https://…"}`). Names the console derives from its
-own fields (`hmk`, `matrix_foundation`, `matrix_chat`, `matrix`, `gateway`)
+own fields (`dmk`, `matrix_foundation`, `matrix_chat`, `matrix`, `gateway`)
 are refused. `"strictMcpConfig": true` launches with `--strict-mcp-config`,
 so only the selected servers load, whichever pool slot serves the turn.
 An identity-first topic receives the standing identity followed by the

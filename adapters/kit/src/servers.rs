@@ -67,6 +67,8 @@ pub struct Offer {
     /// The DMK recall bindings among them, accepted (custody checked against
     /// the binding file): the server's name, its being and body.
     bound: Vec<(String, String, String)>,
+    /// Why the last memory server of the owner's was refused.
+    memory_refused: Option<String>,
     /// What the check of the Matrix body it would sign as said ([`Servers::body`]).
     body: Body,
     /// Which one the owner selected.
@@ -90,6 +92,14 @@ impl Offer {
             .iter()
             .map(|(_, being, body)| (being.clone(), body.clone()))
             .collect()
+    }
+
+    /// Why there is no memory at all: the owner selected it for this harness, and every server of it was refused.
+    #[must_use]
+    pub fn no_memory(&self) -> Option<String> {
+        self.memory_refused
+            .clone()
+            .filter(|_| self.bound.is_empty())
     }
 
     /// Why nothing is signed as this session's Matrix body now: its binding is
@@ -600,6 +610,7 @@ pub(crate) fn offer_for(
             }],
             theirs: Vec::new(),
             bound: Vec::new(),
+            memory_refused: None,
             body: None,
             embodiment: None,
             harness: harness.into(),
@@ -682,7 +693,12 @@ pub(crate) fn offer_for(
                     json!({ "name": name, "state": "configured" })
                 }
                 Ok(None) => json!({ "name": name, "state": "not_selected" }),
-                Err(reason) => json!({ "name": name, "state": "left_out", "reason": reason }),
+                Err(reason) => {
+                    if matches!(s.custody, Some(Custody::DmkRecall { .. })) {
+                        offer.memory_refused = Some(reason.clone());
+                    }
+                    json!({ "name": name, "state": "left_out", "reason": reason })
+                }
             });
         }
         offer

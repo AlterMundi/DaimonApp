@@ -141,12 +141,11 @@ class Worker(unittest.TestCase):
             # Another session's rows are not evidence.
             self.assertFalse(module.session_code_mode(off, path, str(uuid4())))
 
-    def test_the_memory_binding_of_either_dmk_release_is_taken_and_no_other(self):
+    def test_the_memory_binding_is_taken_and_no_other_schema(self):
         spec = importlib.util.spec_from_file_location("code_mode", Path(CONSOLE).with_name("code-mode-worker.py"))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        for schema, taken in (("hmk.deep-recall.binding/v1", True), ("dmk.deep-recall.binding/v1", True),
-                              ("dmk.deep-recall.binding/v2", False)):
+        for schema, taken in (("dmk.deep-recall.binding/v1", True), ("dmk.deep-recall.binding/v2", False)):
             with TemporaryDirectory() as root:
                 binding = Path(root) / "binding.json"
                 binding.write_text(json.dumps({"schema": schema, "being_ref": "being", "body_ref": "body"}))
@@ -157,7 +156,7 @@ class Worker(unittest.TestCase):
                     module.mcp_options(profile, Path(root), False)
                     self.assertEqual(json.loads((Path(root) / "dmk-binding.json").read_text())["schema"], schema)
                 else:
-                    with self.assertRaisesRegex(ValueError, "differs from the selected body"):
+                    with self.assertRaisesRegex(ValueError, "needs DMK v4 or later"):
                         module.mcp_options(profile, Path(root), False)
 
     def test_console_config_follows_the_serving_release_through_a_stable_link(self):
@@ -2410,7 +2409,7 @@ class ConsoleEntryProfile(unittest.TestCase):
                 return console.load_profile(path)[0]
             self.assertEqual(load(strictMcpConfig=True, mcpServers={"docs": {"type": "http",
                              "url": "https://docs.example.invalid/mcp"}})["strictMcpConfig"], True)
-            for bad in ({"hmk": {"command": "/usr/bin/true"}}, {"gateway": {"command": "/usr/bin/true"}},
+            for bad in ({"dmk": {"command": "/usr/bin/true"}}, {"gateway": {"command": "/usr/bin/true"}},
                         {"x": {"command": "relative"}}, {"x": {"type": "http", "url": "http://plain"}},
                         {"x": {"command": "/usr/bin/true", "cwd": "/"}}, {"x": {"type": "ws", "url": "https://a"}}):
                 with self.assertRaises(ValueError):

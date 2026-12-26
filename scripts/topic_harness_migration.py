@@ -630,8 +630,8 @@ def revert(p, receipts, console_dir, execute=False, owner=None):
 # A Codex MCP server and the console profile field that provides the same
 # tools in a Claude console. Other servers are carried verbatim in the
 # profile's mcpServers, or excluded by an explicit owner decision.
-CODEX_SERVER_FIELDS = {'hmk': 'sharedDmk', 'matrix_foundation': 'matrixFoundation', 'matrix': 'matrixMessaging'}
-CONSOLE_DERIVED = frozenset({'hmk', 'matrix_foundation', 'matrix_chat', 'matrix', 'gateway'})
+CODEX_SERVER_FIELDS = {'dmk': 'sharedDmk', 'matrix_foundation': 'matrixFoundation', 'matrix': 'matrixMessaging'}
+CONSOLE_DERIVED = frozenset({'dmk', 'matrix_foundation', 'matrix_chat', 'matrix', 'gateway'})
 
 
 def skill_names(root):

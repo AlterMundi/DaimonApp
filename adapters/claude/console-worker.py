@@ -327,7 +327,7 @@ def workspace_lease_requested(profile):
 
 # Names the console derives from dedicated profile fields; extra servers cannot
 # shadow them.
-RESERVED_SERVERS = frozenset({"hmk", "matrix_foundation", "matrix_chat", "matrix", "gateway"})
+RESERVED_SERVERS = frozenset({"dmk", "matrix_foundation", "matrix_chat", "matrix", "gateway"})
 SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 
 
@@ -2071,7 +2071,7 @@ def mcp_config(profile, state):
         snapshot = state / "dmk-binding.json"
         snapshot.write_bytes(data)
         snapshot.chmod(0o600)
-        servers["hmk"] = {"type": "stdio", "command": "/usr/bin/env",
+        servers["dmk"] = {"type": "stdio", "command": "/usr/bin/env",
                           "args": ["-i", "PATH=/usr/bin:/bin", f"HOME={profile['home']}",
                                    *binding["command"], "--binding", str(snapshot)]}
     foundation = profile.get("matrixFoundation")

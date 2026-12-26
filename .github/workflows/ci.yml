@@ -791,7 +791,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-memory-kit
-          ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
+          ref: 9cb244afc450dd92ae5338c9fb3a37840861b6a9
           path: daimon-memory-kit
       - name: A conversation that moved enters the harvest from its first day (#1828)
         run: |
@@ -1233,6 +1233,8 @@ jobs:
         run: python3 -B tests/shared_skills_mcp_io.py
       - name: DMK of a new-core topic reads as the body of its own harness
         run: python3 -B tests/topic_dmk_io.py
+      - name: The former name of DMK does not come back
+        run: python3 -B tests/retired_name_test.py
       - name: DMK curation for every harness, attributed to the binding's body
         run: python3 -B tests/dmk_curate_mcp_io.py
       - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
@@ -1336,7 +1338,7 @@ jobs:
         if: matrix.part == 'kit'
         with:
           repository: AlterMundi/daimon-memory-kit
-          ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
+          ref: 9cb244afc450dd92ae5338c9fb3a37840861b6a9
           path: daimon-memory-kit
       - name: What a conversation of the new core lived reaches the daimon's memory (#1828)
         if: matrix.part == 'kit'

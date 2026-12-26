@@ -5,7 +5,7 @@ authorized write route of a new-core topic, for every harness.
   dmk_curate_mcp.py --memoryctl RUNTIME/scripts/memoryctl.py --binding FILE [--pool NAME]
                     --labels REGISTRY
 
-The binding is the topic's DMK recall binding (`hmk.deep-recall.binding/v1` or `dmk.`,
+The binding is the topic's DMK recall binding (`dmk.deep-recall.binding/v1`,
 the kit's `dmk_recall` custody adds `--binding`): the same being, body and pool
 the reader uses. Every write goes through DMK's own `memoryctl.py` (its
 revisions, history, secret scan and projection guards) on that pool, and
@@ -55,7 +55,9 @@ import stat
 import subprocess
 import sys
 
-SCHEMAS = ('hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1')  # DMK v3's and v4's
+SCHEMA = 'dmk.deep-recall.binding/v1'
+NEEDS_DMK = ('this DaimonApp needs DMK v4 or later, and the memory binding is of another version: '
+             'whoever runs this installation updates DMK (docs/tribal-deployment.md)')
 SHELVES = ('identity', 'library', 'episodes')
 TYPES = ('episodic', 'semantic', 'procedural')
 MODES = ('observed', 'reported', 'inferred', 'generated')
@@ -159,7 +161,9 @@ def options():
 def load_binding(path, pool_name, labels):
     """The binding as DMK's reader checks it, the one pool written, and its body's label."""
     value = private_file(path, 'binding')
-    if (not isinstance(value, dict) or value.get('schema') not in SCHEMAS
+    if isinstance(value, dict) and value.get('schema') != SCHEMA:
+        raise ValueError(NEEDS_DMK)
+    if (not isinstance(value, dict)
             or not all(isinstance(value.get(k), str) and value[k] for k in ('being_ref', 'body_ref'))
             or not isinstance(value.get('pools'), list) or not 1 <= len(value['pools']) <= 8):
         raise ValueError('explicit versioned being/body/pool binding required')
@@ -287,8 +291,7 @@ class Curator:
         self.capable = None
 
     def env(self):
-        # `memoryctl.py` is whichever `current` selects: DMK v3 reads the first name, v4 the second.
-        return {**os.environ, 'HMK_DB_PATH': self.binding['database'], 'DMK_DB_PATH': self.binding['database']}
+        return {**os.environ, 'DMK_DB_PATH': self.binding['database']}
 
     def require_native_conditions(self):
         """The runtime's memoryctl must offer create-if-absent and the

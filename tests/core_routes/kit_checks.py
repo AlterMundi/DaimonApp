@@ -772,7 +772,7 @@ def k9():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
     state, ws = root / 'state', root / 'ws'
     ws.mkdir()
-    claude_body = {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b', 'body_ref': 'claude:host:being',
+    claude_body = {'schema': 'dmk.deep-recall.binding/v1', 'being_ref': 'b', 'body_ref': 'claude:host:being',
                    'pools': [{'name': 'main', 'database': '/nonexistent/library.db'}]}
     (root / 'claude-dmk.json').write_text(json.dumps(claude_body))
     (root / 'claude-dmk.json').chmod(0o600)
@@ -925,7 +925,7 @@ def k73b():
         try:
             (p.root / picture).write_bytes(b'a picture')
             binding = p.root / 'dmk.json'
-            binding.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b',
+            binding.write_text(json.dumps({'schema': 'dmk.deep-recall.binding/v1', 'being_ref': 'b',
                                            'body_ref': 'claude:host:being', 'pools': [{'name': 'main'}]}))
             binding.chmod(0o600)
             servers = [{'name': 'dmk', 'command': sys.executable, 'args': [MCP_SERVER],
@@ -1371,7 +1371,7 @@ def k12b():
         for d in (state, ws, other):
             d.mkdir()
         binding = root / 'dmk.json'
-        binding.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b',
+        binding.write_text(json.dumps({'schema': 'dmk.deep-recall.binding/v1', 'being_ref': 'b',
                                        'body_ref': 'codex:host:being', 'pools': [{'name': 'main'}]}))
         binding.chmod(0o600)
         servers = [{'name': 'dmk', 'command': sys.executable, 'args': [MCP_SERVER],

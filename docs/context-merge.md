@@ -38,12 +38,12 @@ are separately versioned. The shared tool-disabled, ephemeral handoff summarizer
 retains prior understanding, received contributions, corrections, superseded
 suggestions, alternatives, inspiration and questions. Divergence need not produce
 agreement. Received context is attributed material, not firsthand experience or
-new owner instructions. HMK qualification can refine this small policy seam;
+new owner instructions. DMK qualification can refine this small policy seam;
 implementing the command does not wait for that separate research.
 
 Prepared packets and their source cuts are persisted before creating a topic or
 submitting destination input. Recovery does not resynthesize a different packet
-under the same identity. Selected real usage can feed HMK diagnosis through its
+under the same identity. Selected real usage can feed DMK diagnosis through its
 authorized research route; packet receipt alone is not evidence of understanding.
 
 ## Native delivery and recovery

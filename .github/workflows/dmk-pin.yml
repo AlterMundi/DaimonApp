@@ -1,0 +1,19 @@
+name: DMK pin
+# The journeys may run a branch of DMK while a change is a draft. What is merged runs a release: after
+# DMK is tagged, the pin moves to that tag's commit and this passes.
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  released:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: python3 -B tests/dmk_pin.py

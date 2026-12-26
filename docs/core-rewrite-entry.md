@@ -1383,8 +1383,8 @@ python3 -I -B scripts/core/topic_dmk.py select --list $ST/mcp-servers.json \
 The adapter reads the list again at each native start; an entry restart makes
 a running conversation take it at once.
 
-DMK's own MCP server (`dmk_mcp.py`, which is `hmk_mcp.py`) only reads: it has
-`dmk_recall` and its alias `hmk_recall`, both `readOnlyHint`, and the binding
+DMK's own MCP server (`dmk_mcp.py`) only reads: its
+one tool is `dmk_recall`, with `readOnlyHint`, and the binding
 schema has no mode that adds writing. The old engine let Claude write through
 Bash with the owner's `dmk` wrapper (`~/.local/bin/dmk`, the profile's
 `hostToolDirectory`): it runs any DMK runtime script by name on the pool, with
