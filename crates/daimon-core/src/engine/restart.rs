@@ -56,6 +56,14 @@ impl Core {
         if self.may_run(id) {
             return Some(self.waits_for(id));
         }
+        self.background_of(id, sid)
+    }
+
+    /// The work of its harness that a restart would lose, in words.
+    pub(crate) fn background_of(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
+        if self.is_aside(id) && !self.links.contains_key(sid) {
+            return None; // Its harness is gone, and its list with it.
+        }
         let listed = self.links.get(sid).and_then(|l| l.background.clone());
         let mut tasks = listed.unwrap_or_default();
         for c in self.harness_work(id) {

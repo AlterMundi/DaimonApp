@@ -12,9 +12,11 @@
 //! one is made, within a bound ([`Gathers`]): no new turn begins until those
 //! that run end by themselves. None is cut, and what comes waits.
 
+use std::collections::BTreeSet;
+
 use super::Core;
 use crate::contract::{AdapterEvent, ContinuationRefusal, Request};
-use crate::ids::{ConversationId, Listened, SessionId, Timestamp};
+use crate::ids::{ConversationId, Listened, SessionId, Timestamp, TurnId};
 use crate::model::{Author, DeliveryKind, DeliveryState, TopicCreationState};
 
 /// What only the entry knows of its own replacement. Called on the core's
@@ -62,28 +64,30 @@ const AGAIN_MS: u64 = 5_000;
 const GOALS_FIRST_MS: u64 = 10 * 60 * 1000;
 /// How long a message may wait for the turns of the others to end.
 const HOLD_MS: u64 = 10 * 60 * 1000;
-/// How long after a rest that did not come it is tried again.
-const NEXT_HOLD_MS: u64 = 30 * 60 * 1000;
-/// The same of the harness of a project that had nothing to do.
+/// How long after a rest that did not come it is tried again: twice as long
+/// each time, up to 8 hours.
+const PAUSE_MS: u64 = 30 * 60 * 1000;
+const DOUBLED: u32 = 4;
+/// How long the harness of a project that had nothing to do has for the same
+/// answer, and how many times in a row it may give none: such an adapter
+/// serves nothing either.
 const IDLE_AGAIN_MS: u64 = 60_000;
+const SILENCES: u32 = 5;
 const SILENT: &str = "the adapter does not say whether its harness is at rest";
 
 /// The moment of rest that the conversations of one core need to cross
 /// together (not stored: a process that starts is of the release wanted).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Gathers {
-    /// Since when the release is wanted, or this is tried again.
+    /// Since when new turns let those that run end; none where nothing waits.
     since: Option<Listened>,
-    /// The last one that did not come: when it was let go of, and why.
-    freed: Option<(Listened, String)>,
-}
-
-/// What does not begin now while another conversation's turn runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Holds {
-    Nothing,
-    Goals,
-    All,
+    /// The person whose message waits was told, this time.
+    told: bool,
+    /// How many times the rest did not come, when the last one was, and the
+    /// turns that ran on then: nothing waits for them again.
+    missed: u32,
+    last: Option<Listened>,
+    outlasted: BTreeSet<TurnId>,
 }
 
 impl Core {
@@ -117,17 +121,6 @@ impl Core {
         })
     }
 
-    fn holds(&self) -> Holds {
-        let (Some(since), None) = (self.gathers.since, &self.gathers.freed) else {
-            return Holds::Nothing;
-        };
-        if self.listened.0.saturating_sub(since.0) < GOALS_FIRST_MS {
-            Holds::Goals
-        } else {
-            Holds::All
-        }
-    }
-
     /// Whether another conversation of this core has something that ends by
     /// itself soon enough to wait for it: a turn, not work in the background.
     fn turns_beside(&self, id: &ConversationId) -> bool {
@@ -137,14 +130,15 @@ impl Core {
 
     /// Whether the goal of a conversation lets the turns of the others end.
     pub(crate) fn goal_yields(&self, id: &ConversationId) -> bool {
-        self.holds() != Holds::Nothing && self.turns_beside(id) && self.works_on().is_none()
+        self.gathers.since.is_some() && self.turns_beside(id)
     }
 
     /// Whether nothing begins in a conversation until the turns of the others
     /// end. One that a running turn asked something is not held: that turn may
     /// wait for the answer.
     fn is_held(&self, id: &ConversationId) -> bool {
-        self.holds() == Holds::All
+        let late = |at: Listened| self.listened.0.saturating_sub(at.0) >= GOALS_FIRST_MS;
+        self.gathers.since.is_some_and(late)
             && !self.may_run(id)
             && self.turns_beside(id)
             && !self.queued_of(id).any(|o| {
@@ -164,61 +158,66 @@ impl Core {
         let all = self.state.conversations.values();
         let mut all = all.filter_map(|c| Some((&c.id, c.session.as_ref()?)));
         all.find_map(|(id, sid)| {
-            let link = self.links.get(sid);
-            let listed = link.and_then(|l| l.background.clone()).unwrap_or_default();
-            let told = self.harness_work(id).into_iter();
-            let told = told.map(|c| c.commission.and_then(|m| m.label).unwrap_or_default());
-            let tasks: Vec<String> = listed.into_iter().chain(told).collect();
-            let said = || link?.rest.as_ref()?.said.clone()?.err();
-            let what =
-                (!tasks.is_empty()).then(|| format!("background work: {}", tasks.join("; ")));
-            Some(self.of_project(id, what.or_else(said)?))
+            let said = || self.links.get(sid)?.rest.as_ref()?.said.clone()?.err();
+            let what = self.background_of(id, sid).or_else(said)?;
+            Some(self.of_project(id, what))
         })
     }
 
-    /// Begins, ends and tries again the moment of rest. Called before each
-    /// pump.
+    /// Whether new turns let those that run end. For each turn it is done once,
+    /// and with work in the background never: it would not end it.
+    fn may_gather(&self) -> bool {
+        let g = &self.gathers;
+        let pause = PAUSE_MS << g.missed.saturating_sub(1).min(DOUBLED);
+        let paused = |at: Listened| self.listened.0.saturating_sub(at.0) < pause;
+        let mut ids = self.state.conversations.keys();
+        self.wanted()
+            && !g.last.is_some_and(paused)
+            && ids.any(|id| self.turns_beside(id))
+            && !self.live_turns().any(|t| g.outlasted.contains(&t.id))
+            && self.works_on().is_none()
+    }
+
+    /// Begins and ends the moment of rest. Called before each pump.
     pub(crate) fn gather(&mut self) {
-        if !self.wanted() {
-            self.gathers = Gathers::default();
-            return;
-        }
         let now = self.listened;
-        let past = |at: Listened| now.0.saturating_sub(at.0);
-        if (self.gathers.freed.as_ref()).is_some_and(|(at, _)| past(*at) >= NEXT_HOLD_MS) {
-            // The goals and the messages at once: it has waited already.
-            self.gathers = Gathers {
-                since: Some(Listened(now.0.saturating_sub(GOALS_FIRST_MS))),
-                freed: None,
-            };
-        }
-        let since = *self.gathers.since.get_or_insert(now);
-        if self.holds() != Holds::All {
-            return;
-        }
-        let works = self.works_on();
-        let over = past(since) >= GOALS_FIRST_MS + HOLD_MS;
-        let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
-        if works.is_none() && !(over && ids.iter().any(|id| self.turns_beside(id))) {
-            return;
-        }
-        let Some(why) = works.or_else(|| self.waits_now()) else {
-            return;
-        };
-        for id in ids.iter().filter(|_| over) {
-            let person = |o: &&crate::model::Original| o.author.is_human();
-            if self.is_held(id) && !self.stopped(id) && self.queued_of(id).any(|o| person(&o)) {
-                self.notice_home(
-                    id,
-                    Vec::new(),
-                    format!(
-                        "What you wrote waited up to {} minutes: I was to go on in a newer release, and this has not ended: {why}. I go on here now, and your message is next. I try again later.",
-                        HOLD_MS / 60_000
-                    ),
-                );
+        if !self.may_gather() {
+            self.gathers.since = None;
+            if !self.wanted() {
+                self.gathers = Gathers::default();
             }
+            return;
         }
-        self.gathers.freed = Some((now, why));
+        if self.gathers.since.is_none() {
+            (self.gathers.since, self.gathers.told) = (Some(now), false);
+        }
+        let since = self.gathers.since.unwrap_or(now);
+        if now.0.saturating_sub(since.0) >= GOALS_FIRST_MS + HOLD_MS {
+            self.gathers = Gathers {
+                missed: self.gathers.missed + 1,
+                last: Some(now),
+                outlasted: self.live_turns().map(|t| t.id.clone()).collect(),
+                ..Gathers::default()
+            };
+            return;
+        }
+        if self.gathers.told {
+            return;
+        }
+        let ids = self.state.conversations.keys();
+        let waits = |id: &&ConversationId| {
+            self.is_held(id) && !self.stopped(id) && self.queued_of(id).any(|o| o.author.is_human())
+        };
+        if let (Some(id), Some(why)) = (ids.clone().find(waits).cloned(), self.crossing_waits()) {
+            self.gathers.told = self.notice_home(
+                &id,
+                Vec::new(),
+                format!(
+                    "I answer this in {} minutes at most: I go on in a newer release first, and wait for this to end: {why}.",
+                    HOLD_MS / 60_000
+                ),
+            );
+        }
     }
 
     /// See [`Stands`].
@@ -310,6 +309,7 @@ impl Core {
         let Some(link) = self.links.get_mut(sid) else {
             return;
         };
+        link.idle_silent = 0;
         let word = runs.map_or(Ok(()), Err);
         let asked = [&mut link.rest, &mut link.idle_rest].into_iter().flatten();
         for rest in asked.filter(|r| r.said.is_none()) {
@@ -318,9 +318,9 @@ impl Core {
     }
 
     /// Whether the harness of a project's conversation that had nothing to do
-    /// may be ended: only on its adapter's word that it runs nothing. One that
-    /// has something, or does not answer, is asked again. An adapter that
-    /// cannot be asked has said it in its list.
+    /// may be ended: on its adapter's word that it runs nothing, or where it
+    /// gives none again and again. One that has something is asked again. An
+    /// adapter that cannot be asked has said it in its list.
     pub(crate) fn may_end_idle(&mut self, sid: &SessionId) -> bool {
         let now = self.listened;
         let Some(link) = self.links.get_mut(sid) else {
@@ -329,20 +329,22 @@ impl Core {
         if !(link.descriptor.as_ref()).is_some_and(|d| d.contract.rests()) {
             return true;
         }
-        let ask = match &link.idle_rest {
+        match &link.idle_rest {
             Some(Rest {
                 said: Some(Ok(())), ..
             }) => return true,
-            Some(r) => now.0.saturating_sub(r.at.0) >= IDLE_AGAIN_MS,
-            None => true,
-        };
-        if ask {
-            link.idle_rest = Some(Rest {
-                at: now,
-                said: None,
-            });
-            self.send(sid, Request::Rest);
+            Some(r) if now.0.saturating_sub(r.at.0) < IDLE_AGAIN_MS => return false,
+            Some(r) if r.said.is_none() => link.idle_silent += 1,
+            _ => {}
         }
+        if link.idle_silent >= SILENCES {
+            return true;
+        }
+        link.idle_rest = Some(Rest {
+            at: now,
+            said: None,
+        });
+        self.send(sid, Request::Rest);
         false
     }
 
@@ -366,17 +368,6 @@ impl Core {
     /// words for a person; `None` where nothing does.
     #[must_use]
     pub fn crossing_waits(&self) -> Option<String> {
-        let waits = self.waits_now()?;
-        Some(match &self.gathers.freed {
-            None => waits,
-            Some((_, why)) => format!(
-                "{waits}. New turns were held for all to be at rest, which did not come: {why}. It is tried again every {} minutes",
-                NEXT_HOLD_MS / 60_000
-            ),
-        })
-    }
-
-    fn waits_now(&self) -> Option<String> {
         let all = self.state.conversations.values();
         let sessions: Vec<_> = all
             .filter_map(|c| Some((&c.id, c.session.as_ref()?)))
@@ -407,7 +398,7 @@ impl Core {
     #[must_use]
     pub fn leaves(&self) -> bool {
         self.wanted()
-            && self.waits_now().is_none()
+            && self.crossing_waits().is_none()
             && (self.config.successor.as_ref()).is_some_and(|s| s.closes())
     }
 }

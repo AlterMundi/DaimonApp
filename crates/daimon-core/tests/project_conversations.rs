@@ -2056,47 +2056,94 @@ fn what_waited_for_the_rest_is_answered_once_after_it() {
     );
 }
 
-/// A turn that never ends holds nobody without end: the person is told why,
-/// all goes on, and it is tried again.
+/// What a person was told of the change of release.
+fn told(s: &Sim) -> Vec<String> {
+    let all = s.obs().deliveries.into_iter().map(|d| d.text);
+    all.filter(|t| t.contains("newer release")).collect()
+}
+
+/// A turn that never ends holds nobody without end: the person is told at the
+/// start of the wait, all goes on after it, and nobody waits for that turn
+/// again.
 #[test]
-fn a_turn_that_does_not_end_lets_go_of_the_others_and_is_tried_again() {
+fn a_turn_that_does_not_end_is_waited_for_once() {
     let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
     s.complete(&parent, &own, "said");
     s.advance(10 * MINUTE);
+    assert!(told(&s).is_empty());
     s.say("s", "are you there?");
-    s.advance(5 * MINUTE);
+    let said = told(&s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("10 minutes at most"), "{said:?}");
+    assert!(
+        said[0].contains("project beta: the turn that runs now") && !said[0].contains('\n'),
+        "{said:?}"
+    );
+    s.say("s", "hello?");
+    s.advance(9 * MINUTE);
     assert!(waits(&s, &parent), "it began a turn");
-    s.advance(5 * MINUTE + 10);
+    s.advance(MINUTE);
     assert!(
         !s.sent
             .iter()
             .any(|(_, r)| matches!(r, Request::Interrupt { .. })),
         "a turn was cut"
     );
-    let told: Vec<String> = s.obs().deliveries.into_iter().map(|d| d.text).collect();
-    let told: Vec<_> = told
-        .iter()
-        .filter(|t| t.contains("newer release"))
-        .collect();
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(
-        told[0].contains("project beta: the turn that runs now"),
-        "{told:?}"
-    );
     s.serve(&parent, "here");
-    let why = s.core.crossing_waits().unwrap();
-    assert!(why.contains("tried again every 30 minutes"), "{why}");
-    s.advance(20 * MINUTE);
-    s.say("s", "and now?");
-    s.serve(&parent, "still here");
-    // Later it is held again, and this time the turn ends.
-    s.advance(10 * MINUTE);
-    s.say("s", "and later?");
-    assert!(waits(&s, &parent), "it is not tried again");
+    for n in 0..100 {
+        s.say("s", &format!("and now {n}?"));
+        s.serve(&parent, "still here");
+        s.advance(5 * MINUTE);
+    }
+    assert_eq!(told(&s).len(), 1);
+    // It ends at last, and all cross with no more ado.
     s.complete(&child, &theirs, "done");
     s.advance(10);
     all_rest(&mut s, &[&parent, &child]);
     assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
+}
+
+/// Long turns one after the other: each time it is tried again later.
+#[test]
+fn between_one_wait_and_the_next_the_pause_grows() {
+    let (mut s, _, [(parent, own), (child, mut theirs)]) = overlapping();
+    s.complete(&parent, &own, "said");
+    let mut waited = Vec::new();
+    for minute in 0..12 * 60 {
+        // What had waited is served first: said in its turn, it would steer it.
+        while !waits(&s, &parent) {
+            s.serve(&parent, "here");
+        }
+        s.say("s", &format!("minute {minute}"));
+        if waits(&s, &parent) {
+            waited.push(minute);
+        } else {
+            s.serve(&parent, "here");
+        }
+        if minute % 25 == 24 {
+            // Another begins at once, while the parent has one.
+            s.say("s", "more");
+            let more = (!waits(&s, &parent)).then(|| begin(&mut s, &parent).0);
+            if more.is_some() {
+                s.complete(&child, &theirs, "done");
+                ask(&mut s, 1000 + minute, Some("beta"), "go on");
+                s.advance(10);
+                theirs = begin(&mut s, &child).0;
+            }
+            if let Some(turn) = more {
+                s.complete(&parent, &turn, "said");
+            }
+        }
+        s.advance(MINUTE);
+        assert!(!s.core.leaves());
+    }
+    let begins: Vec<u32> = (waited.iter().copied())
+        .filter(|m| !waited.contains(&(m.wrapping_sub(1))))
+        .collect();
+    assert!((3..=6).contains(&begins.len()), "{begins:?}");
+    assert!(waited.len() <= 10 * begins.len(), "{waited:?}");
+    let gaps: Vec<u32> = begins.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.windows(2).all(|g| g[0] < g[1]), "{gaps:?}");
 }
 
 /// A turn that asked something of another conversation of the family may wait
@@ -2134,10 +2181,7 @@ fn work_in_the_background_holds_no_message() {
     s.advance(10);
     all_rest(&mut s, &[&parent]);
     rests(&mut s, &child, Some("a terminal"));
-    s.advance(10);
     s.serve(&parent, "here");
-    let why = s.core.crossing_waits().unwrap();
-    assert!(why.contains("a terminal"), "{why}");
 }
 
 /// Nobody waits for a goal: its next step lets the others end from the first
@@ -2178,13 +2222,66 @@ fn a_harness_that_runs_something_is_not_ended_at_rest() {
         assert!(!s.ended.contains(&child), "its command was cut");
         s.advance(MINUTE);
     }
-    // One that does not answer is not ended either, and is asked again.
-    let asked = |s: &mut Sim| s.take_request(&child, |r| matches!(r, Request::Rest));
-    assert!(asked(&mut s).is_some());
-    s.advance(MINUTE / 2);
-    assert!(asked(&mut s).is_none() && !s.ended.contains(&child));
-    s.advance(MINUTE);
+    // It ends, and so does its harness.
     rests(&mut s, &child, None);
     s.advance(10);
     assert!(s.ended.contains(&child));
+}
+
+/// An adapter that never answers serves nothing either: its harness is ended
+/// after some questions. An answer in between is none of those.
+#[test]
+fn a_harness_whose_adapter_never_answers_is_ended() {
+    let (mut s, _) = arbiter(3);
+    let rest = s.core.config().project_rest_ms;
+    ask(&mut s, 1, Some("beta"), "one");
+    let child = up(&mut s, "beta");
+    s.serve(&child, "done");
+    s.advance(10);
+    s.advance(rest);
+    for _ in 0..3 {
+        s.advance(MINUTE);
+    }
+    rests(&mut s, &child, Some("a terminal"));
+    for _ in 0..5 {
+        s.advance(MINUTE);
+        assert!(!s.ended.contains(&child));
+    }
+    s.advance(MINUTE);
+    assert!(s.ended.contains(&child), "it stays for ever");
+}
+
+/// One set aside for an earlier release is ended after its time, whatever its
+/// harness runs and whatever waits there, and is not started again.
+#[test]
+fn one_set_aside_holds_no_crossing_for_ever() {
+    let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
+    let rest = s.core.config().project_rest_ms;
+    ask(&mut s, 2, Some("beta"), "another");
+    s.event(
+        &child,
+        AdapterEvent::Background {
+            tasks: vec!["a terminal".into()],
+            ids: Vec::new(),
+            ended: Vec::new(),
+            told: Vec::new(),
+        },
+    );
+    let t = s.t();
+    s.core.set_aside(t, &c("s#beta")).unwrap();
+    s.drain();
+    s.complete(&child, &theirs, "cut");
+    s.complete(&parent, &own, "said");
+    s.advance(10);
+    assert!(s.ended.is_empty());
+    s.advance(rest);
+    assert!(s.ended.contains(&child), "its terminal holds the way back");
+    let started = s.started.len();
+    s.exit(&child);
+    s.advance(MINUTE);
+    assert_eq!(s.started.len(), started, "it was started again");
+    s.sent.clear();
+    s.advance(10_000);
+    all_rest(&mut s, &[&parent]);
+    assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
 }

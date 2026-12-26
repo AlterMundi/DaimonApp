@@ -483,10 +483,11 @@ impl Core {
         conv.is_some_and(|c| self.rests(c) || self.changes(c) && !self.may_run(conversation))
     }
 
-    /// Whether a project's conversation has nothing to do.
+    /// Whether a project's conversation has nothing to do here: one that is
+    /// set aside waits for another release.
     pub(crate) fn rests(&self, conv: &Conversation) -> bool {
         self.state.is_child(&conv.id)
-            && self.queued_of(&conv.id).next().is_none()
+            && (self.is_aside(&conv.id) || self.queued_of(&conv.id).next().is_none())
             && !self.may_run(&conv.id)
     }
 
@@ -514,7 +515,7 @@ impl Core {
 
     /// Ends the harness of a project's conversation that had nothing to do,
     /// nor its harness, for [`super::CoreConfig::project_rest_ms`], and whose
-    /// adapter says then that it runs nothing. The next
+    /// adapter says then that it runs nothing ([`Core::may_end_idle`]). The next
     /// request starts it again with the same session.
     pub(crate) fn end_resting(&mut self) {
         let now = self.listened;
@@ -523,20 +524,22 @@ impl Core {
             let conv = self.state.sessions.get(&sid).map(|s| &s.conversation);
             let conv = conv.and_then(|c| self.state.conversations.get(c));
             let rests = conv.is_some_and(|c| self.rests(c));
+            // Whoever set it aside asked for its end, whatever it runs.
+            let aside = conv.is_some_and(|c| self.is_aside(&c.id));
             let Some(link) = self.links.get_mut(&sid) else {
                 continue;
             };
             let works = link.background.as_ref().is_some_and(|b| !b.is_empty());
-            if !rests || works || !link.opened || link.restoring.is_some() {
-                (link.idle, link.idle_rest) = (None, None);
+            if !rests || (works && !aside) || !link.opened || link.restoring.is_some() {
+                (link.idle, link.idle_rest, link.idle_silent) = (None, None, 0);
                 continue;
             }
             let since = *link.idle.get_or_insert(now);
             if now.0.saturating_sub(since.0) >= self.config.project_rest_ms
-                && self.may_end_idle(&sid)
+                && (aside || self.may_end_idle(&sid))
             {
                 if let Some(link) = self.links.get_mut(&sid) {
-                    (link.idle, link.idle_rest) = (None, None);
+                    (link.idle, link.idle_rest, link.idle_silent) = (None, None, 0);
                 }
                 self.end_worker(&sid);
             }

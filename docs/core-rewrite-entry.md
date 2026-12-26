@@ -831,7 +831,9 @@ Nothing deletes a history. `/status` says which projects work or wait.
 | Something is open in one and an earlier entry is to take over | It does not (*One pointer*: the way back is refused, with the reason). `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`, while this release runs, and `daimon-release use` once its turn has ended (each start of this one takes it back). Its turn ends, whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
 
 A project's harness is ended at rest only on its adapter's word (`rest`) that
-it runs nothing: a terminal of Codex or a task of Muse keeps it up.
+it runs nothing: a terminal of Codex or a task of Muse keeps it up. It is ended
+all the same after five questions in a row with no answer, and where the
+conversation is set aside.
 
 An earlier entry refuses `project`, `project_conversations` and
 `project_rest_ms` (`rollback-check` names them), and does not see the projects'
@@ -1580,8 +1582,8 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   A conversation and those it keeps for projects cross together, and turns that overlap would leave no moment with all at rest. So
   one is made: from the first moment a goal begins no step while another of them has a turn, and after 10 minutes nor does a message. The turns that
   run end by themselves, all cross, and the queue goes on. One that a running turn asked something begins all the same, as that turn may wait
-  for it. After 10 minutes more, or where what remains is work in the background, all goes on here: the person whose message waited is told why, `status` says it, and it is
-  tried again after 30 minutes.
+  for it. The person whose message waits is told so at once, with what it waits for. After 10 minutes more all goes on here: nothing waits for those
+  turns again, and for others only after a pause, of 30 minutes and twice as long each time, up to 8 hours. Work in the background is not waited for.
   What cannot be known is no rest, and is named.
 - **`start-topic`**, the first time a Topic gets another release: asks it again whether it
   takes the Topic, now with its entry stopped, and the release that ran last, opened or not, whether it left what the other
@@ -1597,9 +1599,9 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   those; where an adapter gives another reason, it counts as a failure of the release.
 - **One that does not open** in three tries goes back by itself to the last
   that opened, with one alert (`release_refused`), and is not tried again until
-  `current` is set again. Settings of projects (`projects_registry`, `project`, `project_conversations`, `project_rest_ms`) that the one before
-  refuses are taken out of `entry.json` for it, and its open work for projects is set aside; both come back when a release that knows them is
-  tried again (`left_out` in `release.json` has the values, the alert says it). If neither can take the Topic it stays stopped, with
+  `current` is set again. The settings of projects (`projects_registry`, `project`, `project_conversations`, `project_rest_ms`) are in `entry.json` only for
+  a release that knows them (its `takes-over` says `state` 2 or more): for another they are taken out, and open work for projects is set aside.
+  Both come back with the next one that knows them (`left_out` in `release.json` has the values). If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
 - **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
   until an hour passes without that.
