@@ -425,10 +425,15 @@ def the_grant():
 
 
 def an_arbiter():
+    def answered_by_beta(alpha, n):
+        """So many answers came, and each was read in a turn that is over: what
+        the person says next is not steered into it."""
+        wait('its answer', lambda: len(answers(alpha, 'Beta')) == n and all(
+            o['phase']['phase'] == 'answered' for o in alpha.observe()['originals']), 30)
     with general(Beta={'arbiter': {}}) as (alpha, beta, *_):
         for n in range(4):
             alpha.say(f'With no quota set, {n}? [fixture:arbiter=Beta]')
-            wait('its answer', lambda n=n: len(answers(alpha, 'Beta')) == n + 1, 30)
+            answered_by_beta(alpha, n + 1)
         assert not [o for o in answers(alpha, 'Beta') if 'your quota' in o['text']], 'on by default'
     with general('Gamma', Beta={'arbiter': {'daily_requests_per_caller': 2, 'weekly_requests_per_caller': 5}}) as (
             alpha, beta, gamma, flag, _):
@@ -439,7 +444,7 @@ def an_arbiter():
         assert 'Arbiter, requests by who asked: none this week' in status()
         for n in (1, 2):
             alpha.say(f'Which of the two, {n}? [fixture:arbiter=Beta]')
-            wait('its answer', lambda n=n: len(answers(alpha, 'Beta')) == n, 30)
+            answered_by_beta(alpha, n)
         beta.restart()
         alpha.say('And a third? [fixture:arbiter=Beta]')
         [*_, third] = wait('the refusal', lambda: len(answers(alpha, 'Beta')) == 3 and answers(alpha, 'Beta'), 30)

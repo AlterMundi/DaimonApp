@@ -2570,9 +2570,17 @@ cut says that part of it may be done.
   description or by the first line of its command, cut short.
 
   Codex reports its subagents' turns, with their status and thread; it has no
-  exit code for them, and a replaced app-server leaves none behind. The ACP and
-  Antigravity adapters report nothing: the answer of `register_worker` says so,
-  and a file mark works there.
+  exit code for them, and a replaced app-server leaves none behind.
+  Antigravity over its SDK reports its commands, with their exit code, and its
+  subagents; a daemon is on no list, as nothing waits for it. It gives its model
+  each end in a run of its own, or in the turn that runs then. The ACP adapters,
+  Antigravity's among them, report nothing: the answer of `register_worker` says
+  so, and a file mark works there.
+
+  The run in which the model reads of an end may outlast the grace. While it
+  runs the adapter names that task in `reading`, and the core does not tell it:
+  not after it completed (`told`), and at once where it was cut or its worker
+  went away.
 - **Between entries.** A report travels in the obligation ledger as an event
   of a kind both engines know (`completed` for done and declined, `progress`
   for progress and blocked) with `report.state` in its body. A conversation of

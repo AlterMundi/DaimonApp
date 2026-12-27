@@ -965,6 +965,9 @@ impl Session {
             return before.into_iter().map(|t| self.cut(t, "stopped")).collect();
         }
         if !waits {
+            // Nothing of what is left is waited for: a daemon, or a command
+            // that the model cancelled, whose end is never told.
+            self.daemons.extend(self.left.keys().cloned());
             let told = before.iter().map(|t| Native::Told(t.id.clone()));
             return told.chain([Native::Background(Vec::new())]).collect();
         }

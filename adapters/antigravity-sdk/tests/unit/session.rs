@@ -939,3 +939,23 @@ fn a_cancelled_command_leaves_the_list_where_the_session_waits_for_ever() {
     at(&mut s, "cid", "FULLY_IDLE");
     assert!(!s.waits_for_ever);
 }
+
+/// Elsewhere it says that it is idle, which ends what was cancelled: the next
+/// command that is waited for is the only one of the list.
+#[test]
+fn a_cancelled_command_is_not_listed_after_the_session_was_idle() {
+    let (mut s, _sent) = left_behind();
+    s.submit("cancel it").unwrap();
+    at(&mut s, "cid", "RUNNING");
+    s.step_update(&user_step(2, "cancel it"));
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["told", "behind 0", "Completed"]);
+    s.submit("another").unwrap();
+    at(&mut s, "cid", "RUNNING");
+    s.step_update(&user_step(3, "another"));
+    command(&mut s, 4, "ACTIVE");
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["behind 1", "asks at waiting", "Completed"]);
+    assert!(s.listed[0].id.ends_with('4'), "{:?}", s.listed);
+    assert_eq!(s.runs().background.len(), 1);
+}

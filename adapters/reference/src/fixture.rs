@@ -643,6 +643,7 @@ impl Fixture {
                         self.record.background_ended.push(task.clone());
                         self.persist();
                         Self::emit(&AdapterEvent::Background {
+                            reading: Vec::new(),
                             tasks: Vec::new(),
                             ids: Vec::new(),
                             told: vec![task.clone()],
@@ -1614,6 +1615,7 @@ impl Fixture {
             // the turn ends, before its outcome.
             let task = format!("fixture task of {turn}");
             Self::emit(&AdapterEvent::Background {
+                reading: Vec::new(),
                 tasks: vec![task.clone()],
                 ids: vec![task.clone()],
                 ended: Vec::new(),

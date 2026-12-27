@@ -68,21 +68,33 @@ fn read(
     turn: Option<&TurnId>,
     ask: HistoryAsk,
 ) -> Result<String, String> {
+    asks(s, sid, turn, ask);
+    answer(s, sid).expect("no answer")
+}
+
+fn asks(s: &mut Sim, sid: &SessionId, turn: Option<&TurnId>, ask: HistoryAsk) {
     let call = RequestId::new("h");
     let op = ControllerOp::History(ask);
     let turn = turn.cloned();
     s.event(sid, AdapterEvent::ControllerCall { call, turn, op });
-    match s.take_request(sid, |r| matches!(r, Request::Controller { .. })) {
-        Some(Request::Controller {
-            reply: ControllerReply::History { read: true, text },
-            ..
-        }) => Ok(text),
-        Some(Request::Controller {
-            reply: ControllerReply::History { read: false, text },
-            ..
-        }) => Err(text),
-        other => panic!("no answer: {other:?}"),
-    }
+}
+
+/// What the worker was given, if anything.
+fn answer(s: &mut Sim, sid: &SessionId) -> Option<Result<String, String>> {
+    Some(
+        match s.take_request(sid, |r| matches!(r, Request::Controller { .. })) {
+            Some(Request::Controller {
+                reply: ControllerReply::History { read: true, text },
+                ..
+            }) => Ok(text),
+            Some(Request::Controller {
+                reply: ControllerReply::History { read: false, text },
+                ..
+            }) => Err(text),
+            None => return None,
+            other => panic!("no answer: {other:?}"),
+        },
+    )
 }
 
 fn find(words: &str) -> HistoryAsk {
@@ -344,11 +356,12 @@ fn the_sessions_are_listed_with_why_they_changed() {
         ..HistoryAsk::default()
     };
     let told = read(&mut s, &second, None, ask).unwrap();
-    let (seed, again) = (told.find("Continuity seed"), told.find("    again"));
     assert!(
-        seed.is_some() && seed < again && !told.contains("hello"),
+        told.contains("    again") && !told.contains("hello"),
         "{told}"
     );
+    // The text it began with may quote anybody (below).
+    assert!(!told.contains("Continuity seed"), "{told}");
 }
 
 /// What is asked wrongly is refused with the way to ask it, and what is of
@@ -703,4 +716,183 @@ fn a_record_with_no_date_does_not_begin_in_1970() {
     let told = read(&mut s, &sid, None, find("anchor")).unwrap();
     assert!(told.contains("- no date, Ana"), "{told}");
     assert!(told.contains("what has no date may be older"), "{told}");
+}
+
+fn of_session(session: &SessionId) -> HistoryAsk {
+    HistoryAsk {
+        session: Some(session.0.clone()),
+        ..HistoryAsk::default()
+    }
+}
+
+fn guest() -> Author {
+    Author::Human {
+        id: HumanId::new("200"),
+    }
+}
+
+/// The text a session began with quotes what was said before it, with nothing
+/// that says for whom: it is given where the paired human reads alone, and no
+/// view of the record gives it to anybody else.
+#[test]
+fn a_seed_is_read_where_only_the_paired_person_reads() {
+    let (_dir, mut s, first) = moved();
+    s.exit(&first);
+    let t = s.t();
+    // As a move leaves it: the operator's text, then the last exchanges.
+    let seed = "Who you are here.\n\n---\n\nContinuity seed: 1 earlier turns.\n- human: the lantern hangs by the door\n  answer: noted";
+    let by = Author::Module {
+        name: "operator".into(),
+    };
+    let renewed = s
+        .core
+        .renew_session(t, &c("c1"), by, "moved".into(), Some(seed.into()));
+    let sid = renewed.unwrap();
+    s.drain();
+    s.boot(&sid);
+    let views = |s: &mut Sim, who: Author| {
+        at_home(s, who, Surface::Telegram, None);
+        let (turn, _) = s.start(&sid);
+        let asks = [find("lantern"), of_session(&sid), HistoryAsk::default()];
+        let views = asks.map(|ask| read(s, &sid, Some(&turn), ask).unwrap());
+        s.complete(&sid, &turn, "ok");
+        views
+    };
+    for told in views(&mut s, guest()) {
+        for words in ["hangs by the door", "Who you are here"] {
+            assert!(!told.contains(words), "{told}");
+        }
+        assert!(told.contains("one person alone"), "{told}");
+    }
+    let [_, session, _] = views(&mut s, human()).map(|told| {
+        assert!(told.contains("hangs by the door"), "{told}");
+        told
+    });
+    // A session is read from its beginning.
+    let (seed, first) = (session.find("Who you are"), session.find("what did I say?"));
+    assert!(seed.is_some() && seed < first, "{session}");
+    // Nor does a private turn of somebody else's have it.
+    let theirs = Audience::Human {
+        id: HumanId::new("200"),
+    };
+    let text = "only for me";
+    s.say_as(
+        "c1",
+        text,
+        Surface::Telegram,
+        InputKind::Text,
+        guest(),
+        theirs,
+    );
+    let (turn, _) = s.start(&sid);
+    for ask in [of_session(&sid), HistoryAsk::default()] {
+        let told = read(&mut s, &sid, Some(&turn), ask).unwrap();
+        assert!(!told.contains("hangs by the door"), "{told}");
+    }
+}
+
+/// Only the turn that runs lends a call its reader: one that names none, or
+/// one that is over, has nobody's.
+#[test]
+fn a_call_of_no_turn_that_runs_reads_nothing_private() {
+    let (_dir, mut s, sid) = moved();
+    at_home(&mut s, guest(), Surface::Telegram, None);
+    let over = s.serve(&sid, "ok");
+    at_home(&mut s, human(), Surface::Telegram, None);
+    let (turn, _) = s.start(&sid);
+    for named in [None, Some(&over)] {
+        let told = read(&mut s, &sid, named, find("lantern")).unwrap();
+        assert!(!told.contains("hangs by the door"), "{named:?}: {told}");
+        assert!(
+            told.contains("came from no turn that runs now"),
+            "{named:?}: {told}"
+        );
+    }
+    let told = read(&mut s, &sid, Some(&turn), find("lantern")).unwrap();
+    assert!(told.contains("hangs by the door"), "{told}");
+}
+
+/// What a read found is given only if its turn is still that person's alone.
+#[test]
+fn the_reader_is_the_same_when_the_read_ends() {
+    let begin = |s: &mut Sim, sid: &SessionId| {
+        at_home(s, human(), Surface::Telegram, None);
+        let (turn, _) = s.start(sid);
+        s.hold_reads = true;
+        asks(s, sid, Some(&turn), find("lantern"));
+        assert!(answer(s, sid).is_none(), "it was not held");
+        turn
+    };
+    // Nobody came: theirs, also with more of their own words meanwhile.
+    for more in [false, true] {
+        let (_dir, mut s, sid) = moved();
+        begin(&mut s, &sid);
+        if more {
+            at_home(&mut s, human(), Surface::Telegram, None);
+        }
+        s.read_now();
+        let told = answer(&mut s, &sid).unwrap().unwrap();
+        assert!(told.contains("hangs by the door"), "{more}: {told}");
+    }
+    // Somebody else's words came into it, or some that nothing authenticated.
+    let presumed = Some(AuthorEvidence::Presumed);
+    for (who, evidence) in [(guest(), None), (human(), presumed)] {
+        let (_dir, mut s, sid) = moved();
+        let turn = begin(&mut s, &sid);
+        at_home(&mut s, who, Surface::Telegram, evidence);
+        s.read_now();
+        let why = answer(&mut s, &sid).unwrap().unwrap_err();
+        assert!(!why.contains("hangs by the door"), "{why}");
+        assert!(why.contains("call again"), "{why}");
+        // Again, it has what that turn may read.
+        s.hold_reads = false;
+        let told = read(&mut s, &sid, Some(&turn), find("lantern")).unwrap();
+        assert!(!told.contains("hangs by the door"), "{told}");
+    }
+    // Its turn ended, and another's runs.
+    let (_dir, mut s, sid) = moved();
+    let turn = begin(&mut s, &sid);
+    s.complete(&sid, &turn, "ok");
+    at_home(&mut s, guest(), Surface::Telegram, None);
+    s.start(&sid);
+    s.read_now();
+    let given = answer(&mut s, &sid).unwrap();
+    assert!(given.is_err(), "{given:?}");
+    // The worker that asked is gone: the next one asked nothing.
+    let (_dir, mut s, sid) = moved();
+    begin(&mut s, &sid);
+    s.exit(&sid);
+    s.boot(&sid);
+    s.read_now();
+    assert!(answer(&mut s, &sid).is_none());
+}
+
+/// Words that nothing authenticated as the person's do not make what follows
+/// somebody else's theirs again, nor are they theirs by themselves.
+#[test]
+fn a_presumed_author_does_not_give_a_goal_what_is_private() {
+    let presumed = Some(AuthorEvidence::Presumed);
+    for guest_before in [true, false] {
+        let (_dir, mut s, sid) = moved();
+        let t = s.t();
+        s.core
+            .set_goal(t, &c("c1"), "write".to_string(), human())
+            .unwrap();
+        s.drain();
+        let _ = s
+            .take_prepare(&sid)
+            .map(|(turn, _)| s.complete(&sid, &turn, "ok"));
+        if guest_before {
+            at_home(&mut s, guest(), Surface::Telegram, None);
+            assert!(!given(&mut s, &sid));
+        }
+        at_home(&mut s, human(), Surface::Telegram, presumed);
+        assert!(!given(&mut s, &sid));
+        goal_goes_on(&mut s);
+        assert!(!given(&mut s, &sid), "guest before: {guest_before}");
+        at_home(&mut s, human(), Surface::Telegram, None);
+        assert!(given(&mut s, &sid));
+        goal_goes_on(&mut s);
+        assert!(given(&mut s, &sid), "the goal after the person's own words");
+    }
 }

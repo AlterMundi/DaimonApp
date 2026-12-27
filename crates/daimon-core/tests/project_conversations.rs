@@ -778,6 +778,7 @@ fn a_projects_harness_at_rest_is_ended_and_starts_with_its_next_request() {
         s.event(
             &alpha,
             AdapterEvent::Background {
+                reading: Vec::new(),
                 tasks,
                 ids: Vec::new(),
                 ended: Vec::new(),
@@ -1939,6 +1940,51 @@ fn about(query: &str) -> daimon_core::contract::HistoryAsk {
     }
 }
 
+/// A conversation that is given another project still reads all its record when
+/// it asks for it, and each session and each thing found says which project it
+/// was for. What had no project says none.
+#[test]
+fn what_was_said_for_another_project_is_read_with_its_name() {
+    let mut s = Sim::with(with(3), Store::memory().unwrap(), caps());
+    let first = s.conversation("s", "x");
+    s.say("s", "the harbour of before");
+    s.serve(&first, "said before");
+    let (alpha, _) = moved(&mut s, &first, Some("alpha"));
+    s.say("s", "the harbour in the north");
+    let of_alpha = s.serve(&alpha, "said there");
+    let (beta, _) = moved(&mut s, &alpha, Some("beta"));
+    s.say("s", "and the harbour now?");
+    let (turn, ..) = begin(&mut s, &beta);
+
+    let line = |said: &str, start: &str| {
+        let found = said.lines().find(|l| l.contains(start));
+        found
+            .unwrap_or_else(|| panic!("no {start}: {said}"))
+            .to_owned()
+    };
+    let list = daimon_core::contract::HistoryAsk::default();
+    let said = recalled(&mut s, &beta, Some(&turn), list.clone()).unwrap();
+    let of = |sid: &SessionId| line(&said, &format!("- {sid} ("));
+    assert!(of(&alpha).ends_with(", for project alpha."), "{said}");
+    assert!(of(&beta).ends_with(", for project beta."), "{said}");
+    assert!(!of(&first).contains("for project"), "{said}");
+
+    let found = recalled(&mut s, &beta, Some(&turn), about("harbour")).unwrap();
+    assert!(found.contains("the harbour in the north"), "{found}");
+    let head = line(&found, &format!("turn {of_alpha}"));
+    assert!(head.contains("for project alpha]"), "{found}");
+    let head = line(&found, &format!("[session {first},"));
+    assert!(!head.contains("for project"), "{found}");
+
+    let whole = daimon_core::contract::HistoryAsk {
+        session: Some(alpha.0.clone()),
+        ..list
+    };
+    let read = recalled(&mut s, &beta, Some(&turn), whole).unwrap();
+    assert!(read.contains("said there"), "{read}");
+    assert!(read.contains("for project alpha]"), "{read}");
+}
+
 /// #2020 with #1784: the record of a project's conversation is its own. It is
 /// stored apart, and neither the parent's, private or not, nor another
 /// project's is read there, nor any of theirs in the parent.
@@ -2340,6 +2386,7 @@ fn work_in_the_background_holds_no_message() {
 fn work_in_the_background_for_more_than_a_day_leaves_nobody_waiting() {
     let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
     let runs = |tasks: Vec<String>| AdapterEvent::Background {
+        reading: Vec::new(),
         tasks,
         ids: Vec::new(),
         ended: Vec::new(),
@@ -2437,6 +2484,7 @@ fn a_harness_whose_adapter_never_answers_is_not_ended() {
 /// A subagent in the background, by the list of its adapter.
 fn works(tasks: &[&str]) -> AdapterEvent {
     AdapterEvent::Background {
+        reading: Vec::new(),
         tasks: tasks.iter().map(|t| (*t).into()).collect(),
         ids: Vec::new(),
         ended: Vec::new(),
@@ -2565,6 +2613,7 @@ fn one_set_aside_is_ended_at_rest_and_holds_no_crossing_after_it() {
     s.event(
         &child,
         AdapterEvent::Background {
+            reading: Vec::new(),
             tasks: vec!["a terminal".into()],
             ids: Vec::new(),
             ended: Vec::new(),

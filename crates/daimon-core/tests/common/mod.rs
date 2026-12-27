@@ -11,7 +11,7 @@ use daimon_core::contract::{
 };
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::ids::{
-    ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp, TurnId,
+    ConversationId, HarnessName, HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId,
 };
 use daimon_core::model::{
     Audience, Author, EarlyStop, Embodiment, InputKind, ResultPart, ReturnAddress, Surface,
@@ -46,6 +46,10 @@ pub struct Sim {
     pub looks: Vec<(u64, String, Vec<String>)>,
     /// Leaves them so (else the configured source answers at once).
     pub hold_looks: bool,
+    /// Reads of the record the host was asked for and did not answer.
+    pub reads: Vec<(SessionId, RequestId, Box<daimon_core::history::Recall>)>,
+    /// Leaves them so, until [`Self::read_now`].
+    pub hold_reads: bool,
 }
 
 pub fn caps() -> Capabilities {
@@ -110,6 +114,8 @@ impl Sim {
             unwatched: Vec::new(),
             looks: Vec::new(),
             hold_looks: false,
+            reads: Vec::new(),
+            hold_reads: false,
         };
         sim.drain();
         sim
@@ -136,9 +142,19 @@ impl Sim {
             unwatched: Vec::new(),
             looks: Vec::new(),
             hold_looks: false,
+            reads: Vec::new(),
+            hold_reads: false,
         };
         sim.drain();
         sim
+    }
+
+    /// The reads that were held end now.
+    pub fn read_now(&mut self) {
+        for (session, call, recall) in std::mem::take(&mut self.reads) {
+            self.core.recalled(&session, call, recall.run());
+        }
+        self.drain();
     }
 
     pub fn t(&mut self) -> Timestamp {
@@ -176,6 +192,11 @@ impl Sim {
                     check,
                     watch,
                 } => self.watches.push((conversation, check, watch)),
+                Effect::Recall {
+                    session,
+                    call,
+                    recall,
+                } if self.hold_reads => self.reads.push((session, call, recall)),
                 Effect::Recall {
                     session,
                     call,
