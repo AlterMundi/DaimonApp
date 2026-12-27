@@ -804,10 +804,11 @@ class Provider:
     INSTRUCTION_READ = 128  # An address of that many identities stays under 5 KiB.
 
     def instructions_now(self, named, db=None):
-        """Where these instructions of the paired owner stand: {id: {phase, new_core}}.
+        """Where these instructions of the paired owner stand: {id: {phase, new_core, local_turn}}.
 
         The instruction is the only source of an original's current status:
-        the stream records each phase once, so its last one may be past.
+        the stream records each phase once, so its last one may be past, and
+        Gateway can clear or change the turn it is bound to.
         new_core: Gateway handed the original to the new core. It settles it
         as cancelled and keeps the receipt in `new_core_journal`; it was sent.
         """
@@ -817,8 +818,8 @@ class Provider:
         if db is None:
             with closing(readonly(self.receiver['db_path'])) as db:
                 return self.instructions_now(named, db)
-        return {row[0]: {'phase': row[1], 'new_core': bool(row[2])} for row in db.execute(f'''SELECT id,phase,
-            json_type(doc,'$.new_core_journal') IS 'object' FROM interaction_instructions
+        return {row[0]: {'phase': row[1], 'new_core': bool(row[2]), 'local_turn': row[3]} for row in db.execute(f'''SELECT id,phase,
+            json_type(doc,'$.new_core_journal') IS 'object',json_extract(doc,'$.local_turn') FROM interaction_instructions
             WHERE id IN ({','.join('?' * len(named))}) AND json_extract(doc,'$.human_id')=?''', (*named, self.human))}
 
     def routed_now(self, routes):

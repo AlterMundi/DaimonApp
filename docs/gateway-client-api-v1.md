@@ -293,10 +293,11 @@ sequence (`before=0`: the newest events), still oldest first, with `before`
 (the page's first sequence) and `earlier` (older events exist); `after` and
 `more` keep their meaning, so a client follows from that page's `after`.
 `before` and a non-zero `after` together are refused. `instructions` tells where
-the instructions a page names stand now, as `{ID: {phase, new_core}}`:
+the instructions a page names stand now, as `{ID: {phase, new_core, local_turn}}`:
 the events are the history and record each phase once, so their last phase may
 be past. `new_core` means that the new core took the original; it was sent,
-although this engine settles it as `cancelled`. `?instructions=ID,ID` (at most
+although this engine settles it as `cancelled`. `local_turn` is the turn it is
+bound to now, or null. `?instructions=ID,ID` (at most
 128) returns only that, for instructions already read. `topic` is the owner's
 topic identity when the event's session is one of the owner's bindings. It has
 the permission of `original.list` and reads the journal read-only. The owner
@@ -321,7 +322,8 @@ the integrating conversation's stream; selecting a topic makes no network read.
   precedes it), statuses not as bubbles but as the original's existing
   delivery label (where its instruction stands, taken only from
   `instructions` and read again every 30 seconds, while the page is seen, for
-  those that still wait or that the new core has; a turn's status decides whether an accepted original still
+  those that still wait, are uncertain or that the new core has; its turn comes
+  from there too; a turn's status decides whether an accepted original still
   waits), and only originals that still wait last. An original whose ended
   turn left delivery uncertain keeps its place and label; an unsent original
   followed by a later reply was carried as late context and waits for nothing.

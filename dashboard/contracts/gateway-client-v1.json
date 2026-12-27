@@ -395,11 +395,19 @@
           },
           "new_core": {
             "type": "boolean"
+          },
+          "local_turn": {
+            "description": "The turn it is bound to now; null when it has none.",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
           "phase",
-          "new_core"
+          "new_core",
+          "local_turn"
         ],
         "additionalProperties": false
       }

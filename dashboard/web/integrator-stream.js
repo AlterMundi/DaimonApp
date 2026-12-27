@@ -91,7 +91,7 @@
 
   // Whether a status can still change. It can without a new event: the stream
   // records each phase once.
-  const unsettled = (now) => now.new_core || WAITING.has(now.phase);
+  const unsettled = (now) => now.new_core || now.phase === "uncertain" || WAITING.has(now.phase);
 
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
@@ -99,9 +99,9 @@
   // originals that still wait last. Authored originals (goal rounds, session
   // returns) and statuses are not messages.
   //
-  // The events are the history: they give turns, acceptance and receipts.
-  // Where an instruction stands now comes only from instructions (id -> {phase,
-  // new_core}), as the provider reads it.
+  // The events are the history: what was natively accepted, how turns ended and
+  // the replies. Where an instruction stands now (phase, new core, the turn it
+  // is bound to) comes only from instructions, as the provider reads it.
   function thread(events, instructions = new Map()) {
     const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set(), handoffTurns = new Set();
     let lastReply = 0, lastAck;
@@ -131,16 +131,11 @@
         if (event.source === "interaction_instructions" || event.source === "core_originals") {
           const original = originals.get(key(d.input_id));
           if (!original) continue;
-          if (d.native_accepted === true) { original.native_accepted = true; continue; }
+          if (d.native_accepted === true) { original.native_accepted = true; original.accepted_turn = key(d.local_turn); continue; }
           if (event.source === "core_originals" && d.published === true) original.published = true;
           if (event.source === "interaction_instructions") original.instruction = key(d.instruction);
           else if (typeof d.phase === "string") original.phase = d.phase;
-          const turn = key(d.local_turn);
-          if (turn && original.turn !== turn) {
-            original.turn = turn;
-            if (!byTurn.has(turn)) byTurn.set(turn, []);
-            byTurn.get(turn).push(original);
-          }
+          if (key(d.local_turn)) original.turn = key(d.local_turn);
         } else if (event.source === "native_input_receipts" || event.source === "conversation_inputs") {
           // Native acceptance: the harness has the original and prepares its reply.
           const original = event.source === "native_input_receipts" ? byUpdate.get(key(d.update_id)) : originals.get(key(d.input_id));
@@ -148,21 +143,12 @@
             // The Conversation original's own phase and turn: a refused turn's
             // original may be retained and taken up again by a later turn.
             original.input_phase = d.phase;
-            const turn = key(d.local_turn);
-            if (turn && original.turn !== turn && d.phase !== "steering") {
-              original.turn = turn;
-              if (!byTurn.has(turn)) byTurn.set(turn, []);
-              byTurn.get(turn).push(original);
-            }
+            if (key(d.local_turn) && d.phase !== "steering") original.turn = key(d.local_turn);
           }
           if (original && (d.native_accepted === true || d.phase === "accepted")) {
+            original.accepted_turn = key(d.local_turn);
             original.native_accepted = true;
-            const turn = key(d.local_turn);
-            if (turn && original.turn === undefined) {
-              original.turn = turn;
-              if (!byTurn.has(turn)) byTurn.set(turn, []);
-              byTurn.get(turn).push(original);
-            }
+            original.turn ??= original.accepted_turn;
           }
         } else if (event.source === "turns" || event.source === "core_turns") {
           const turn = key(d.local_turn);
@@ -214,6 +200,12 @@
       const now = instructions.get(original.instruction);
       // The new core has it: it was sent, and what answers it is told there.
       if (now) original.phase = now.new_core ? undefined : now.phase;
+      // Only an original without an instruction keeps the turn of its history.
+      if (original.instruction) original.turn = key(now?.local_turn);
+      // An acceptance in a turn it is no longer bound to is past.
+      if (original.instruction && original.accepted_turn !== original.turn) original.native_accepted = false;
+      if (original.turn !== undefined && !byTurn.has(original.turn)) byTurn.set(original.turn, []);
+      byTurn.get(original.turn)?.push(original);
       const phase = original.phase, turn = original.turn;
       const running = turn !== undefined && turnStatus.get(turn) === "running";
       if (original.core) {
@@ -293,7 +285,7 @@
         if (topic === undefined) continue;
         open.delete(id);
         if (unsettled(now)) open.add(id);
-        if (known?.phase === now.phase && known.new_core === now.new_core) continue;
+        if (known?.phase === now.phase && known.new_core === now.new_core && known.local_turn === now.local_turn) continue;
         index(topic).version++;
         changed.add(topic);
       }

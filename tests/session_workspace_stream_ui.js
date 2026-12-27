@@ -29,7 +29,7 @@ function journal(){
 
 // Where each instruction stands: as last recorded, unless told otherwise.
 const standing=(events,told={})=>Object.fromEntries(events.filter(event=>event.source==='interaction_instructions'&&event.doc.phase)
-  .map(event=>[event.doc.instruction,{phase:event.doc.phase,new_core:false,...told[event.doc.instruction]}]));
+  .map(event=>[event.doc.instruction,{phase:event.doc.phase,new_core:false,local_turn:event.doc.local_turn,...told[event.doc.instruction]}]));
 const topicThread=(events,told)=>IntegratorStream.thread(events,new Map(Object.entries(standing(events,told))));
 
 // stream.events over HTTP: after (oldest first, more) and the additive
@@ -324,14 +324,34 @@ if(require.main===module)(async()=>{
     assert.deepEqual(reads,['gateway/v1/stream?after='+open.last]);
     visible=true;await open.follow();await open.follow();
     assert.deepEqual(reads.filter(route=>route.includes('instructions')),['gateway/v1/stream?instructions=i-two']);
-    told['i-two']={phase:'accepted'};now+=30000;await open.follow();
+    told['i-two']={phase:'accepted',local_turn:19};now+=30000;await open.follow();
     reads.length=0;now+=30000;await open.follow();
     assert(!reads.some(route=>route.includes('instructions')),'Everything is settled');
+    // A running turn refuses a follow-up: it is queued again, without a turn
+    // and without an event. What that turn answered was earlier work.
+    for(const [name,before] of [['six','steering'],['seven','uncertain']]){
+      j.original('b',name,name,{channel:'conversation'});j.instruction('b',name,'queued');
+      j.turn('b',name==='six'?21:23,'running');j.instruction('b',name,'steering',name==='six'?21:23);
+      j.add('b','status','interaction_instructions',`i-${name}:native_accepted`,null,{input_id:name,instruction:'i-'+name,phase:'steering',native_accepted:true,local_turn:name==='six'?21:23});
+      if(before==='uncertain')j.instruction('b',name,'uncertain',23);
+    }
+    const rest={one:withdrawn,two:received},six=(a,b,c)=>step({...rest,six:a,seven:b},c);
+    await six([true,'steering','working'],[true,'uncertain',undefined],'Sent into running turns');
+    for(const turn of [21,23]){j.reply('b',turn,'Answer to earlier work '+turn);j.turn('b',turn,'completed');}
+    for(const name of ['six','seven'])told['i-'+name]={phase:'queued',local_turn:null};
+    await six(queued,queued,'Refused: both wait, and nothing answered them');
+    await six(queued,queued,'Still waiting');
+    j.turn('b',22,'running');
+    for(const name of ['six','seven']){j.instruction('b',name,'accepted',22);told['i-'+name]={phase:'accepted',local_turn:22};}
+    await six([true,'accepted','working'],[true,'accepted','working'],'Accepted by a later turn');
+    j.reply('b',22,'Their own answer');j.turn('b',22,'completed');
+    await six([false,undefined,'done'],[false,undefined,'done'],'Answered');
+    rest.six=rest.seven=[false,undefined,'done'];
     // The live differences: past phases that the history still ends in.
     for(const [name,last,phase] of [['three','retained_unsent','queued'],['four','submitting','rejected'],['five','retained_unsent','accepted']]){
       j.original('b',name,name,{channel:'conversation'});j.instruction('b',name,last);told['i-'+name]={phase};
     }
-    await step({one:withdrawn,two:received,three:queued,four:[false,'rejected',undefined],five:received},'Each as it stands');
+    await step({...rest,three:queued,four:[false,'rejected',undefined],five:received},'Each as it stands');
     Date.now=clock;
     // Many waiting: one bounded read at a time, the longest unread first.
     const many=journal(),asked=[];

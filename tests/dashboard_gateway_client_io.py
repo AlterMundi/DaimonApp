@@ -291,7 +291,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', [
                 (named['crossed'], 'cancelled', '{"human_id":100,"new_core_journal":{"journal":"j"}}'),
                 (named['withdrawn'], 'cancelled', '{"human_id":100}'), (named['back'], 'queued', '{"human_id":100}'),
-                (named['held'], 'accepted', '{"human_id":100}'), (named['foreign'], 'queued', '{"human_id":101}')])
+                (named['held'], 'accepted', '{"human_id":100,"local_turn":22}'), (named['foreign'], 'queued', '{"human_id":101}')])
             db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) '
                            'VALUES(?,?,?,?,?,?,?,?)', rows)
         topics = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
@@ -311,10 +311,10 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                  for name, phase in (('crossed', 'cancelled'), ('withdrawn', 'cancelled'), ('back', 'cancelled'),
                                      ('withdrawn', 'retained_unsent'), ('held', 'retained_unsent'))])
         # The history stays as recorded; the instruction says where it stands.
-        stands = {named['crossed']: {'phase': 'cancelled', 'new_core': True},
-                  named['withdrawn']: {'phase': 'cancelled', 'new_core': False},
-                  named['back']: {'phase': 'queued', 'new_core': False},
-                  named['held']: {'phase': 'accepted', 'new_core': False}}
+        stands = {named['crossed']: {'phase': 'cancelled', 'new_core': True, 'local_turn': None},
+                  named['withdrawn']: {'phase': 'cancelled', 'new_core': False, 'local_turn': None},
+                  named['back']: {'phase': 'queued', 'new_core': False, 'local_turn': None},
+                  named['held']: {'phase': 'accepted', 'new_core': False, 'local_turn': 22}}
         told = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
         self.assertEqual(told['instructions'], stands)
         self.assertEqual([set(item['doc']) for item in told['items']], [{'instruction', 'phase'}] * 5)
