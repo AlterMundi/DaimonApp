@@ -14,7 +14,8 @@ fn first_attempt() -> u8 {
 }
 fn retry_delay(attempts: u8) -> Option<i64> {
     match attempts {
-        1 => Some(2),
+        // None spent: a local fence refused it.
+        0 | 1 => Some(2),
         2 => Some(5),
         _ => None,
     }
@@ -549,17 +550,38 @@ fn recover_contexts_on(
     let mut selected = vec![];
     let now = Utc::now().timestamp();
     for mut w in contexts {
+        if let ReturnParent::Heartbeat(parent) = &w.parent
+            && super::super::heartbeat::producer::local_fence_on(tx, parent)?
+        {
+            continue;
+        }
         for index in 0..w.native_returns.len() {
             let r = &w.native_returns[index];
-            let owner_retry = r.id.starts_with("heartbeat:")
-                && super::super::heartbeat::producer::owner_window_retry_on(tx, r)?;
-            // One heartbeat batch at a time: its turn needs an idle conversation.
-            let most = if r.id.starts_with("heartbeat:") { 1 } else { 4 };
+            let mut owner_retry = false;
+            let mut most = 4;
+            if r.phase != "retained_unsent" {
+                continue;
+            }
+            if let ReturnParent::Heartbeat(parent) = &w.parent {
+                // Only with proof that nothing was sent, and one at a time: its
+                // turn needs an idle conversation. One out of attempts is not
+                // tried again: its lane retires it and offers its sources.
+                most = 1;
+                if !super::super::heartbeat::producer::proven_unsent_on(tx, &parent.native, r)? {
+                    continue;
+                }
+                owner_retry = super::super::heartbeat::producer::owner_window_retry_on(tx, r)?;
+                if !owner_retry && r.retry_after.is_none() {
+                    w.native_returns[index].retry_after =
+                        retry_delay(r.attempts).map(|seconds| now + seconds);
+                    continue;
+                }
+            } else if r.attempts == 0 {
+                continue;
+            }
             if selected.len() >= most
-                || r.phase != "retained_unsent"
-                || r.attempts == 0
-                || (r.automatic_retry_exhausted() && !owner_retry)
-                || (r.retry_after.is_none_or(|at| at > now) && !owner_retry)
+                || (!owner_retry
+                    && (r.automatic_retry_exhausted() || r.retry_after.is_none_or(|at| at > now)))
                 || !current_on(tx, &w, index, true)?
             {
                 continue;
@@ -922,7 +944,19 @@ impl Store {
         .into();
         r.native_turn = native_turn.map(str::to_owned);
         r.retry_after = if r.phase == "retained_unsent" {
-            retry_delay(r.attempts).map(|seconds| Utc::now().timestamp() + seconds)
+            if let ReturnParent::Heartbeat(parent) = &w.parent {
+                if super::super::heartbeat::producer::proven_unsent_on(&tx, &parent.native, r)? {
+                    if super::super::heartbeat::producer::local_fence_on(&tx, parent)? {
+                        // Refusal against a local fence does not spend an attempt.
+                        r.attempts = r.attempts.saturating_sub(1);
+                    }
+                    retry_delay(r.attempts).map(|seconds| Utc::now().timestamp() + seconds)
+                } else {
+                    None
+                }
+            } else {
+                retry_delay(r.attempts).map(|seconds| Utc::now().timestamp() + seconds)
+            }
         } else {
             None
         };

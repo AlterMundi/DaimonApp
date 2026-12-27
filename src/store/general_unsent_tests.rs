@@ -106,7 +106,12 @@ impl General {
                 .unwrap()
         );
         self.store
-            .finish_portable_turn(&input, local, &json!({"phase":"completed","text":"Done"}))
+            .finish_portable_turn(
+                &input,
+                local,
+                &json!({"phase":"completed","text":"Done"}),
+                true,
+            )
             .unwrap();
     }
 
@@ -166,7 +171,7 @@ impl General {
         );
         let refused = json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"});
         self.store
-            .finish_portable_turn(&input, local, &refused)
+            .finish_portable_turn(&input, local, &refused, true)
             .unwrap();
         let id = self.capture(&format!("next:{local}"));
         assert!(self.store.general_delivery_queue(&id).unwrap());
@@ -252,7 +257,7 @@ fn a_human_message_never_written_leaves_the_session_too() {
         }
         general
             .store
-            .finish_portable_turn(&input, local, &outcome)
+            .finish_portable_turn(&input, local, &outcome, true)
             .unwrap();
         assert_eq!(general.next(), general.resumed(), "{reason}");
     }
@@ -426,7 +431,9 @@ fn publish(general: &General) -> Vec<String> {
             .store
             .topic_publication_claim(general.key, 100)
             .unwrap()?;
-        assert_eq!(claimed.kind, "turn_failure_notice");
+        assert!(
+            ["turn_failure_notice", "uncertain_original_notice"].contains(&claimed.kind.as_str())
+        );
         assert!(claimed.direct);
         let parts = general
             .store
@@ -458,6 +465,7 @@ fn refuse_human(general: &General) {
             &input,
             local,
             &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            true,
         )
         .unwrap();
 }
@@ -562,7 +570,7 @@ fn a_message_of_the_app_is_not_quoted_in_telegram_without_its_projection() {
             .unwrap();
         general
             .store
-            .finish_portable_turn(&input, local, &refused)
+            .finish_portable_turn(&input, local, &refused, true)
             .unwrap();
         let sends = telegram || projected;
         assert_eq!(
@@ -604,7 +612,7 @@ fn a_message_the_person_stopped_or_that_may_have_arrived_is_not_called_refused()
     general.store.mark_person_stopped(local).unwrap();
     general
         .store
-        .finish_portable_turn(&input, local, &Value::Null)
+        .finish_portable_turn(&input, local, &Value::Null, true)
         .unwrap();
     let (input, local) = general.human();
     assert!(
@@ -621,7 +629,7 @@ fn a_message_the_person_stopped_or_that_may_have_arrived_is_not_called_refused()
     );
     general
         .store
-        .finish_portable_turn(&input, local, &Value::Null)
+        .finish_portable_turn(&input, local, &Value::Null, true)
         .unwrap();
     assert_eq!(guard(&general), 0);
 }
@@ -648,6 +656,7 @@ fn refuse_for_quota(general: &General) -> ConversationInput {
             &json!({"phase":"subscription_limited","sessionId":general.native,
                 "workObserved":false,"terminalObserved":true,"limit":{"window":"five_hour",
                     "resets_at":Utc::now().timestamp()+3600}}),
+            true,
         )
         .unwrap();
     input
@@ -851,9 +860,14 @@ enum Step {
     Refused,
     /// A turn took it and answered.
     Taken,
-    /// The transport takes the notice, if there is one to send.
+    /// Its turn took it and ended with an API error: it is not sent again.
+    Unconfirmed,
+    /// The owner proves that the session never received it.
+    Proven,
+    /// A wake of the transport takes the notice, if there is one to send. The
+    /// one before may still hold what it took.
     Claim,
-    /// It sends what it took.
+    /// The oldest of them sends what it took.
     Send,
     /// It is cut with the send on the way.
     Cut,
@@ -861,43 +875,48 @@ enum Step {
     Prune,
 }
 
-/// Where the message is, and whether the transport holds its notice.
+/// Where the message is; with it goes how many wakes hold a notice.
 #[derive(Clone, Copy, PartialEq)]
 enum At {
     Refused { again: bool },
     Waiting,
+    Unconfirmed,
     Taken,
 }
 
-fn after(at: At, held: bool, step: Step) -> Option<(At, bool)> {
+fn after(at: At, held: usize, step: Step) -> Option<(At, usize)> {
     let dropped = |at| match at {
-        At::Taken => At::Taken,
+        At::Taken | At::Unconfirmed => at,
         _ => At::Refused { again: false },
     };
     Some(match (step, at) {
         (Step::Again, At::Refused { again: true }) => (At::Waiting, held),
         (Step::NotScheduled | Step::Refused, At::Waiting) => (At::Refused { again: false }, held),
         (Step::Taken, At::Waiting) => (At::Taken, held),
-        (Step::Claim, _) if !held => (at, true),
-        (Step::Send, _) if held => (at, false),
-        (Step::Cut, _) if held => (dropped(at), false),
-        (Step::Restart, _) => (dropped(at), false),
+        (Step::Unconfirmed, At::Waiting) => (At::Unconfirmed, held),
+        (Step::Proven, At::Unconfirmed) => (At::Refused { again: false }, held),
+        (Step::Claim, _) if held < 2 => (at, held + 1),
+        (Step::Send, _) if held > 0 => (at, held - 1),
+        (Step::Cut, _) if held > 0 => (dropped(at), 0),
+        (Step::Restart, _) => (dropped(at), 0),
         (Step::Prune, _) => (at, held),
         _ => return None,
     })
 }
 
 fn sequences(length: usize) -> Vec<Vec<Step>> {
-    let mut open = vec![(Vec::new(), At::Refused { again: true }, false)];
+    let mut open = vec![(Vec::new(), At::Refused { again: true }, 0)];
     for _ in 0..length {
         open = open
             .into_iter()
-            .flat_map(|(steps, at, held): (Vec<Step>, At, bool)| {
+            .flat_map(|(steps, at, held): (Vec<Step>, At, usize)| {
                 [
                     Step::Again,
                     Step::NotScheduled,
                     Step::Refused,
                     Step::Taken,
+                    Step::Unconfirmed,
+                    Step::Proven,
                     Step::Claim,
                     Step::Send,
                     Step::Cut,
@@ -922,7 +941,7 @@ struct Told {
     general: General,
     id: String,
     projected: bool,
-    held: Option<i64>,
+    held: std::collections::VecDeque<(i64, String)>,
     sent: usize,
 }
 
@@ -936,7 +955,7 @@ impl Told {
             general,
             id,
             projected,
-            held: None,
+            held: Default::default(),
             sent: 0,
         };
         told.turn(
@@ -977,7 +996,9 @@ impl Told {
                     .unwrap()
             );
         }
-        store.finish_portable_turn(&input, local, outcome).unwrap();
+        store
+            .finish_portable_turn(&input, local, outcome, true)
+            .unwrap();
     }
 
     /// As `drain` does with what it claims.
@@ -992,17 +1013,21 @@ impl Told {
                 continue;
             }
             store
-                .topic_publication_parts(claimed.id, &[claimed.body])
+                .topic_publication_parts(claimed.id, std::slice::from_ref(&claimed.body))
                 .unwrap();
-            self.held = Some(claimed.id);
+            self.held.push_back((claimed.id, claimed.body));
             return;
         }
     }
 
     fn send(&mut self) {
-        let Some(id) = self.held.take() else { return };
+        let Some((id, text)) = self.held.pop_front() else {
+            return;
+        };
         let store = &self.general.store;
         if store.topic_publication_reserve(id, 0).unwrap() {
+            // What is recorded as delivered is what went out.
+            assert_eq!(self.recorded(id), text);
             assert_ne!(self.input().phase, "claude_replied");
             store
                 .topic_publication_receipt(id, 0, Some(id), false)
@@ -1010,6 +1035,29 @@ impl Told {
             self.sent += 1;
         }
         store.topic_publication_finish(id).unwrap();
+    }
+
+    fn recorded(&self, id: i64) -> String {
+        let conn = self.general.store.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT p.body FROM topic_publications p JOIN topic_publication_parts x
+               ON x.publication=p.id AND x.body=p.body WHERE p.id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// The notices of the message that can still go out.
+    fn active(&self) -> i64 {
+        let conn = self.general.store.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM topic_publications
+             WHERE source IN (?1,'original:'||?1) AND phase IN ('ready','publishing')",
+            [&self.id],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     fn step(mut self, step: Step) -> Self {
@@ -1029,6 +1077,22 @@ impl Told {
                 &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
             ),
             Step::Taken => self.turn(&json!({"phase":"completed","text":"Done"})),
+            Step::Unconfirmed => {
+                self.turn(&json!({"phase":"uncertain","sessionId":self.general.native,
+                    "reason":"console_api_error","apiError":"overloaded"}));
+                assert_eq!(self.input().phase, "claude_unconfirmed");
+            }
+            Step::Proven => {
+                // As `reconcile_general_original_unsent` writes it.
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE conversation_inputs SET phase='claude_rejected',
+                       doc=json_set(doc,'$.native_submission_proven_unsent',json('true'))
+                     WHERE id=?1 AND phase='claude_unconfirmed'",
+                    [&self.id],
+                )
+                .unwrap();
+            }
             Step::Claim => self.claim(),
             Step::Send => self.send(),
             Step::Prune => {
@@ -1036,24 +1100,27 @@ impl Told {
             }
             Step::Cut | Step::Restart => {
                 if step == Step::Cut
-                    && let Some(id) = self.held
-                    && store.topic_publication_reserve(id, 0).unwrap()
+                    && let Some((id, _)) = self.held.front()
+                    && store.topic_publication_reserve(*id, 0).unwrap()
                 {
                     // It may have arrived: it counts as told.
                     self.sent += 1;
                 }
-                self.held = None;
+                self.held.clear();
                 self.general = self.general.restarted();
             }
         }
         guard_shown(&self.general, self.projected);
+        assert!(self.active() <= 1, "{step:?}");
         self
     }
 
     /// Whatever is left to happen: the notices of a message that nobody took
     /// go out, and nothing holds the lane.
     fn settle(mut self, case: &str) {
-        self.send();
+        while !self.held.is_empty() {
+            self.send();
+        }
         for _ in 0..2 {
             guard_shown(&self.general, self.projected);
             self.claim();
@@ -1124,4 +1191,131 @@ fn a_notice_waits_without_holding_the_ones_behind_it() {
     told = told.step(Step::NotScheduled).step(Step::Prune);
     assert_eq!(publish(&told.general).len(), 1);
     assert_eq!(publish(&told.general), Vec::<String>::new());
+}
+
+/// One message has one notice, whichever of the two comes first: that no turn
+/// took it, or that its turn ended without an answer and it is not sent again.
+/// A notice never changes what it says: another one takes its place.
+#[test]
+fn a_message_refused_and_then_cut_has_one_notice() {
+    // What the app shows of them: a refusal is a status, on the message's card,
+    // and the other one a reply (`tests/session_workspace_stream_ui.js`).
+    let shown = |told: &Told| -> Vec<(String, String)> {
+        let conn = told.general.store.conn.lock().unwrap();
+        let mut query = conn
+            .prepare(
+                "SELECT kind,text FROM integrator_stream WHERE source='topic_publications'
+                   AND json_extract(doc,'$.source') IN (?1,'original:'||?1) ORDER BY seq",
+            )
+            .unwrap();
+        query
+            .query_map([&told.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Order {
+        /// Nobody held the refusal.
+        Unclaimed,
+        /// The wake that held it goes on before the next one claims.
+        OldFirst,
+        /// The next one has claimed and prepared when the old one goes on.
+        Both,
+        /// It is done, and only then the old one goes on.
+        NewFirst,
+    }
+    for order in [
+        Order::Unclaimed,
+        Order::OldFirst,
+        Order::Both,
+        Order::NewFirst,
+    ] {
+        let mut told = Told::new(true, false);
+        if order != Order::Unclaimed {
+            told = told.step(Step::Claim);
+        }
+        told = told.step(Step::Again).step(Step::Unconfirmed);
+        assert_eq!(told.active(), 1, "{order:?}");
+        let store = &told.general.store;
+        // The wake that held the refusal can do nothing more with it, nor with
+        // what took its place.
+        let old = told.held.front().map(|(id, _)| *id);
+        let goes_on = || {
+            let old = old.unwrap();
+            assert!(
+                !store.topic_publication_reserve(old, 0).unwrap(),
+                "{order:?}"
+            );
+            assert!(store.topic_publication_retry(old, 0).is_err(), "{order:?}");
+            assert!(
+                store
+                    .topic_publication_receipt(old, 0, Some(1), false)
+                    .is_err(),
+                "{order:?}"
+            );
+            store.topic_publication_finish(old).unwrap();
+            store.topic_publication_release(old).unwrap();
+        };
+        if order == Order::OldFirst {
+            goes_on();
+        }
+        let new = store
+            .topic_publication_claim(told.general.key, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(new.kind, "uncertain_original_notice", "{order:?}");
+        assert!(new.body.contains("error de API"), "{order:?}");
+        store
+            .topic_publication_parts(new.id, std::slice::from_ref(&new.body))
+            .unwrap();
+        if order == Order::Both {
+            goes_on();
+            // Nor does it give back what the new one holds.
+            assert!(
+                store
+                    .topic_publication_claim(told.general.key, 100)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            store.topic_publication_reserve(new.id, 0).unwrap(),
+            "{order:?}"
+        );
+        assert_eq!(told.recorded(new.id), new.body, "{order:?}");
+        store
+            .topic_publication_receipt(new.id, 0, Some(2), false)
+            .unwrap();
+        store.topic_publication_finish(new.id).unwrap();
+        if order == Order::NewFirst {
+            goes_on();
+        }
+        let shows = shown(&told);
+        assert_eq!(shows.len(), 2, "{order:?} {shows:?}");
+        assert_eq!(shows[0].0, "status", "{order:?}");
+        assert_eq!(shows[1], ("reply".into(), new.body.clone()), "{order:?}");
+
+        // Proven unsent later, it was already told to send it again.
+        told.held.clear();
+        told = told.step(Step::Proven).step(Step::Restart);
+        assert_eq!(guard(&told.general), 0);
+        assert_eq!(publish(&told.general), Vec::<String>::new());
+        assert_eq!(shown(&told), shows, "{order:?}");
+    }
+    // The refusal was sent, or may have been: the cut adds nothing.
+    for certain in [true, false] {
+        let mut told = Told::new(true, false).step(Step::Claim);
+        if certain {
+            told = told.step(Step::Send);
+        } else {
+            let (id, _) = told.held.pop_front().unwrap();
+            assert!(told.general.store.topic_publication_reserve(id, 0).unwrap());
+        }
+        told = told.step(Step::Again).step(Step::Unconfirmed);
+        assert_eq!(publish(&told.general), Vec::<String>::new());
+        let shows = shown(&told);
+        assert_eq!(shows.len(), 1, "{shows:?}");
+        assert_eq!(shows[0].0, "status");
+    }
 }
