@@ -7,7 +7,7 @@
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),assert=require('node:assert/strict');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const web=process.env.DASHBOARD_WEB||path.resolve(__dirname,'../dashboard/web');
-const scripts=['markdown-it.min.js','markdown.js','reply-listen.js','integrator-stream.js','session-workspace.js'];
+const scripts=['markdown-it.min.js','markdown.js','reply-listen.js','gateway-client.js','integrator-stream.js','session-workspace.js'];
 const page=`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/assets/style.css">
 <style>.session-workspace .session-messages{height:760px!important;max-height:760px!important;flex:none!important}</style></head><body><main id="conversation"><section class="conversation-panel">
