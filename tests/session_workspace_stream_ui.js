@@ -271,19 +271,41 @@ if(require.main===module)(async()=>{
     try{assert.equal(IntegratorStream.encargo('portable_handoff_input',text),'Encargo de #Harmonic Flow: Slice the v4 siren.');}
     finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
   }
-  // An original the new core took is settled as cancelled here: it was sent,
-  // and a later reply answers it. One withdrawn is still told as cancelled.
+  // An original the new core took is settled as cancelled here: it was sent.
+  // No notice nor reply of the topic says that this one was answered.
   {
     const j=journal();
-    j.original('b','crossed','To the new core',{channel:'conversation'});
-    j.instruction('b','crossed','queued');
-    const status=j.instruction('b','crossed','cancelled');
-    const first=()=>{const [item]=IntegratorStream.thread(j.events);return [item.pending,item.portable_phase,item.receipt];};
-    assert.deepEqual(first(),[false,'cancelled',undefined],'Withdrawn');
-    j.events.find(event=>event.seq===status).doc.new_core=true;
-    assert.deepEqual(first(),[false,undefined,'received'],'Sent, not answered yet');
-    j.add('b','reply','core_deliveries','100/100:7/d-1','Here is the answer',{delivery:'d-1',engine:'new',kind:'answer',local_turn:'t-1'});
-    assert.deepEqual(first(),[false,undefined,'done'],'Answered');
+    for(const name of ['one','two']){
+      j.original('b',name,'To the new core, '+name,{channel:'conversation'});
+      j.instruction('b',name,'queued');
+      j.instruction('b',name,'cancelled');
+    }
+    const settled=j.events.filter(event=>event.doc.phase==='cancelled');
+    const shown=events=>IntegratorStream.thread(events).filter(item=>item.role==='user').map(item=>[item.pending,item.portable_phase,item.receipt]);
+    assert.deepEqual(shown(j.events),[[false,'cancelled',undefined],[false,'cancelled',undefined]],'Withdrawn');
+    for(const event of settled)event.doc.new_core=true;
+    const sent=[[false,undefined,'received'],[false,undefined,'received']];
+    assert.deepEqual(shown(j.events),sent,'Sent, not withdrawn');
+    j.add('b','reply','core_deliveries','100/100:7/d-1','Quota notice',{delivery:'d-1',engine:'new',kind:'notice',local_turn:null});
+    j.add('b','reply','core_deliveries','100/100:7/d-2','An answer to something else',{delivery:'d-2',engine:'new',kind:'answer',local_turn:'t-9'});
+    assert.deepEqual(shown(j.events),sent,'A notice or another answer completes neither');
+    // The conversation comes back and one is withdrawn: the phase is already
+    // recorded, so no event tells it. The open page reads it again.
+    const reads=[],clock=Date.now;let now=clock();Date.now=()=>now;
+    try{
+      const copy=route=>JSON.parse(JSON.stringify(server(j.events,reads)(route)));
+      const stream=IntegratorStream.create({api:async route=>copy(route)});
+      await stream.initial();await stream.follow();
+      const open=()=>stream.thread('b').filter(item=>item.role==='user').map(item=>[item.pending,item.portable_phase,item.receipt]);
+      assert.deepEqual(open(),sent);
+      delete settled[0].doc.new_core;
+      const before=reads.length;await stream.follow();
+      assert.equal(reads.length,before+1,'Not read again at every follow');
+      now+=30000;let told=0;stream.subscribe(changed=>{if(changed.has('b'))told++;});
+      assert.deepEqual([...await stream.follow()],['b']);
+      assert.equal(told,1);
+      assert.deepEqual(open(),[[false,'cancelled',undefined],[false,undefined,'received']],'Withdrawn after it came back');
+    }finally{Date.now=clock;}
   }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});

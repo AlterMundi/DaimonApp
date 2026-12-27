@@ -308,10 +308,14 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                  for name in ('i-crossed', 'i-withdrawn', 'i-back')])
         settled = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
         self.assertEqual([item['doc'].get('new_core') for item in settled['items']], [True, None, None])
-        items = [{'routing': {'phase': 'cancelled', 'instruction': name}} for name in ('i-crossed', 'i-withdrawn')]
-        items += [{'routing': {'phase': 'accepted', 'instruction': 'i-crossed'}}, {'routing': None}, {}]
-        self.provider.mark_crossed(items)
-        self.assertEqual([(item.get('routing') or {}).get('new_core') for item in items], [True, None, None, None, None])
+        routes = [{'phase': 'cancelled', 'instruction': name} for name in ('i-crossed', 'i-withdrawn')]
+        routes += [{'phase': 'accepted', 'instruction': 'i-crossed'}, None]
+        self.provider.mark_crossed(routes)
+        self.assertEqual([route and route.get('new_core') for route in routes], [True, None, None, None])
+        trace = {'routes': [{'transport_phase': 'cancelled', 'instruction': name} for name in ('i-crossed', 'i-withdrawn')]}
+        with patch.object(self.provider, 'presentation', return_value=trace):
+            shown = self.provider.conversation_input_trace('00000000-0000-4000-8000-000000000001')
+        self.assertEqual([route.get('new_core') for route in shown['routes']], [True, None])
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('DELETE FROM integrator_stream WHERE seq>6')
         after = self.client.get('/api/gateway/v1/stream?after=3', headers=self.owner).json()

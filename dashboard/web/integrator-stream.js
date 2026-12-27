@@ -14,6 +14,8 @@
   const PAGE = 256;
   // The stream keeps at most 4000 characters of an event's text.
   const TEXT_BOUND = 4000;
+  // How often what the new core took is checked again while the page is open.
+  const CHECK_MS = 30000;
   // An original still waiting for its session. Others are history.
   const WAITING = new Set(["queued", "submitting", "steering", "retained_unsent"]);
   // Phases that stay labelled after the original stopped waiting.
@@ -87,6 +89,10 @@
     return undefined;
   }
 
+  // An original Gateway handed to the new core, settled here as cancelled.
+  const tookByNewCore = (event) => event.source === "interaction_instructions" && event.kind === "status" &&
+    event.doc?.phase === "cancelled" && event.doc.new_core === true;
+
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
   // reply of its turn, statuses as the original's delivery phase, and only
@@ -124,8 +130,11 @@
           if (d.native_accepted === true) { original.native_accepted = true; continue; }
           if (event.source === "core_originals" && d.published === true) original.published = true;
           // The new core took it: this engine settles it as cancelled, but it was
-          // sent and its answer comes from there.
-          if (typeof d.phase === "string") original.phase = d.phase === "cancelled" && d.new_core === true ? undefined : d.phase;
+          // sent. What answers it is told by the new core, not from here.
+          if (typeof d.phase === "string") {
+            original.crossed = tookByNewCore(event);
+            original.phase = original.crossed ? undefined : d.phase;
+          }
           const turn = key(d.local_turn);
           if (turn && original.turn !== turn) {
             original.turn = turn;
@@ -237,7 +246,8 @@
       const answered = turn !== undefined ? replyTurns.has(turn) : lastReply > original.seq;
       if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
         const status = turn !== undefined ? turnStatus.get(turn) : undefined;
-        original.receipt = answered ? "done"
+        original.receipt = original.crossed ? "received"
+          : answered ? "done"
           : HELD_PHASES.has(phase) || HELD_PHASES.has(original.input_phase) ? "held"
           : FAILED_TURNS.has(status) ? "failed"
           : STOPPED_TURNS.has(status) ? undefined
@@ -265,6 +275,11 @@
     const topics = new Map(), listeners = new Set();
     let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
     let loading, following, backfilling;
+    // Events of originals the new core took. A conversation can come back and
+    // its original be withdrawn: the same phase is recorded once, so follow()
+    // brings nothing new and what these say is read again now and then.
+    const crossed = new Map();
+    let checkedAt = 0, checkBelow = Infinity;
     function index(topic) {
       let entry = topics.get(topic);
       if (!entry) { entry = { head: [], tail: [], flat: [], dirty: false, version: 0, thread: undefined, threadVersion: -1 }; topics.set(topic, entry); }
@@ -288,6 +303,7 @@
         for (let i = items.length - 1; i >= 0; i--) {
           const event = items[i];
           if (first && event.seq >= first) continue;
+          if (tookByNewCore(event)) crossed.set(event.seq, event);
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.head.push(event); entry.dirty = true; changed.add(event.topic); }
           total++;
         }
@@ -295,6 +311,7 @@
       } else {
         for (const event of items) {
           if (event.seq <= last) continue;
+          if (tookByNewCore(event)) crossed.set(event.seq, event);
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.tail.push(event); entry.dirty = true; changed.add(event.topic); }
           total++;
           last = event.seq;
@@ -362,6 +379,24 @@
       const owned = generation;
       try { return (await earlierPage(owned)).items.length > 0; } catch { return false; }
     }
+    // One page at a time, newest first and then around again.
+    async function checkCrossed(owned) {
+      if (!crossed.size || Date.now() - checkedAt < CHECK_MS) return;
+      checkedAt = Date.now();
+      const all = [...crossed.keys()], below = all.filter((seq) => seq < checkBelow);
+      const page = await read("before", Math.max(...(below.length ? below : all)) + 1, owned);
+      checkBelow = page.items[0]?.seq ?? Infinity;
+      const changed = new Set();
+      for (const now of page.items) {
+        const event = crossed.get(now.seq);
+        if (!event || tookByNewCore(now)) continue;
+        event.doc = now.doc;
+        crossed.delete(now.seq);
+        if (typeof event.topic === "string") { index(event.topic).version++; changed.add(event.topic); }
+      }
+      if (changed.size) for (const listener of listeners) listener(changed);
+      return changed;
+    }
     function follow() {
       if (state !== "ready") return Promise.resolve(new Set());
       if (following) { following.again = true; return following.promise; }
@@ -377,6 +412,7 @@
               if (!page.more) break;
             }
           } while (flight.again && owned === generation);
+          for (const topic of await checkCrossed(owned) || []) changed.add(topic);
         } catch { /* The next follow reads again from the same cursor. */ }
         finally { if (following === flight) following = undefined; }
         return changed;
@@ -402,6 +438,9 @@
     function reset() {
       generation++;
       topics.clear();
+      crossed.clear();
+      checkedAt = 0;
+      checkBelow = Infinity;
       first = last = total = 0;
       earlier = false;
       state = "idle";

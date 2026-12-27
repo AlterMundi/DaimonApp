@@ -816,10 +816,9 @@ class Provider:
               AND json_type(doc,'$.new_core_journal')='object'
             ''', named)}
 
-    def mark_crossed(self, items):
+    def mark_crossed(self, routes, phase='phase'):
         """Tell an original's route to a conversation of the new core from a withdrawn one."""
-        routes = [route for item in items if isinstance(route := item.get('routing'), dict)
-                  and route.get('phase') == 'cancelled']
+        routes = [route for route in routes if isinstance(route, dict) and route.get(phase) == 'cancelled']
         if routes:
             with closing(readonly(self.receiver['db_path'])) as db:
                 crossed = self.crossed(db, [route.get('instruction') for route in routes])
@@ -836,13 +835,13 @@ class Provider:
         for item in page['items']:
             self.decorate_input(item,page.get('routing_choices'),page['entry_binding'],page['binding'])
             self.retire_voice_capture(item, page["entry_binding"])
-        self.mark_crossed(page['items'])
+        self.mark_crossed([item.get('routing') for item in page['items']])
         return page
 
     def conversation_input_status(self, ident):
         value = self.decorate_input(self.presentation(f'input status {self.input_id(ident)}'))
         self.retire_voice_capture(value)
-        self.mark_crossed([value])
+        self.mark_crossed([value.get('routing')])
         return value
 
     def retire_voice_capture(self, value, entry_binding=None):
@@ -910,7 +909,9 @@ class Provider:
             return False
 
     def conversation_input_trace(self, ident):
-        return self.presentation(f'input trace {self.trace_id(ident)}')
+        value = self.presentation(f'input trace {self.trace_id(ident)}')
+        self.mark_crossed(value.get('routes') or [], 'transport_phase')
+        return value
 
     def conversation_input_trace_results(self, ident, instruction, before):
         if type(before) is not int or not 0 <= before <= 2**63-1:
