@@ -1842,8 +1842,9 @@ pub struct TaskEnd {
     pub evidence: String,
     /// When its owner is told, unless the harness did.
     pub due: Timestamp,
-    /// When its person was told that the harness's own run, which reads of it,
-    /// does not finish: nobody else is given it meanwhile.
+    /// When the harness's own run, which reads of it, was seen to last longer
+    /// than a turn may: nobody else is given it meanwhile. No proof that a
+    /// person was told: that is the notice's own delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalled: Option<Timestamp>,
 }

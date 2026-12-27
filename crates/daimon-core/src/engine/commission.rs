@@ -1533,29 +1533,29 @@ impl Core {
     }
 
     /// The harness's own run that reads the end of this task lasts more than a
-    /// turn may. That is no proof that its model was not told: the person is,
-    /// once, and nobody else is given the end while that run lives.
+    /// turn may. That is no proof that its model was not told: it is marked,
+    /// and nobody else is given the end while that run lives. A person is told
+    /// once, where that discloses nothing ([`Core::tell_apart`]) and without
+    /// the task's name: the mark is not the proof that they were.
     fn reading_stalls(&mut self, mut c: Consultation) {
         let now = self.now;
         let limit = self.config.turn_max_ms;
-        let Some(m) = c.commission.as_mut() else {
+        let Some(end) = c.commission.as_mut().and_then(|m| m.ended.as_mut()) else {
             return;
         };
-        let label = m.label.clone().unwrap_or_default();
-        let Some(end) = m.ended.as_mut() else {
-            return;
-        };
-        if end.stalled.is_some() || now < end.due.plus(limit) {
-            return;
+        if end.stalled.is_none() {
+            if now < end.due.plus(limit) {
+                return;
+            }
+            end.stalled = Some(now);
+            self.put_consultation(c.clone());
         }
-        end.stalled = Some(now);
-        let (from, long) = (c.from.clone(), super::deadline::span(limit));
-        self.put_consultation(c);
-        self.notice_home(
-            &from,
-            Vec::new(),
+        let long = super::deadline::span(limit);
+        self.tell_apart(
+            &c.from,
+            &format!("stall:{}", c.id),
             format!(
-                "The background task «{label}» ended, and the harness's own run that reads of it has not finished in {long}. I give its result to nobody else meanwhile, so that it is not worked on twice. If that run is cut or its process ends, I give it then."
+                "[A background task ended, and the harness's own run that reads of it has not finished in {long}. I give its result to nobody else meanwhile, so that it is not worked on twice. If that run is cut or its process ends, I give it then.]"
             ),
         );
     }

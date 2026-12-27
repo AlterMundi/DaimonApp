@@ -18,8 +18,8 @@ use crate::contract::{AdapterEvent, SteerAck};
 use crate::ids::{ConversationId, Listened, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Audience, Author, ConsultationState, Delivery, EarlyStop, InterruptReason, KeptText,
-    ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, TimeOver, Turn, TurnClock,
-    TurnState,
+    ObligationState, Original, Phase, ResultPart, ReturnAddress, Session, Surface, TimeOver, Turn,
+    TurnClock, TurnState,
 };
 use crate::provenance::{Born, Provenance};
 
@@ -413,15 +413,21 @@ impl Core {
     }
 
     /// Tells the conversation's human, once per conversation, that a text
-    /// was kept and where to read it; it waits like a late text.
+    /// was kept and where to read it.
     fn tell_kept(&mut self, conversation: &ConversationId) {
-        let late = format!("kept:{conversation}");
-        let told = self
-            .state
-            .deliveries
-            .values()
-            .any(|d| d.late.as_ref() == Some(&late));
-        if told {
+        self.tell_apart(
+            conversation,
+            &format!("kept:{conversation}"),
+            "[A background report was kept and not sent: I cannot tell for certain which request it belongs to. Read it in `kept_texts` of this conversation, at GET /v1/observe of the daimon's entry. Later ones are added there without another notice.]".into(),
+        );
+    }
+
+    /// Tells a conversation's human, once for each `id`, of something that
+    /// ran apart from their requests; it waits like a late text. The delivery
+    /// is the record that it was told: with no safe address there is none.
+    pub(super) fn tell_apart(&mut self, conversation: &ConversationId, id: &str, text: String) {
+        let told = |d: &Delivery| d.late.as_deref() == Some(id);
+        if self.state.deliveries.values().any(told) {
             return;
         }
         let Some((address, audience)) = self.kept_told_at(conversation) else {
@@ -432,14 +438,10 @@ impl Core {
             audience: &audience,
             covers: &[],
         };
-        let delivery = self.system_notice(
-            None,
-            &to,
-            "[A background report was kept and not sent: I cannot tell for certain which request it belongs to. Read it in `kept_texts` of this conversation, at GET /v1/observe of the daimon's entry. Later ones are added there without another notice.]".into(),
-        );
+        let delivery = self.system_notice(None, &to, text);
         let late = Late {
             conversation,
-            id: &late,
+            id,
             turn: None,
         };
         self.mark_late(&delivery, &late);
@@ -447,16 +449,21 @@ impl Core {
 
     /// Where that notice is safe. With something private here the report may
     /// be about it, so it goes only to that human, and only if nobody else
-    /// wrote here: to anyone else it would reveal that private work ran.
+    /// wrote here: to anyone else it would reveal that private work ran. Nobody
+    /// writes to a project's conversation: it is told where they are.
     fn kept_told_at(&self, conversation: &ConversationId) -> Option<(ReturnAddress, Audience)> {
-        let here = || {
-            self.state
-                .originals
-                .values()
-                .filter(|o| &o.conversation == conversation)
+        let of = |c: ConversationId| {
+            let all = self.state.originals.values();
+            all.filter(move |o| o.conversation == c)
         };
-        let Some(private) = here().find(|o| matches!(o.audience, Audience::Human { .. })) else {
-            return Some((self.home_address(conversation)?, Audience::Everyone));
+        let private = |o: &&Original| matches!(o.audience, Audience::Human { .. });
+        let at = self.address_of(conversation);
+        if &at != conversation && of(conversation.clone()).any(|o| private(&o)) {
+            return None;
+        }
+        let here = || of(at.clone());
+        let Some(private) = here().find(private) else {
+            return Some((self.home_address(&at)?, Audience::Everyone));
         };
         let Audience::Human { id: only } = &private.audience else {
             return None;
