@@ -551,9 +551,14 @@ class Host:
                     return False
             return self.open(name, at, record, lock.fileno())
 
+    def works(self, at, record):
+        """Whether its harness took anything since it opened last. What waits behind a turn that goes on is the queue of one that works, not one that does not answer."""
+        since = max(record['opened'][-1:], default=0) * 1000
+        return bool(self.read(at / 'core/core.sqlite', "SELECT 1 FROM docs WHERE kind = 'original' AND json_extract(body, '$.receipts.incorporation') >= ? LIMIT 1", since))
+
     def look(self, at, record, waits):
         """One that runs: whether the harness has what came. Until then it is not served."""
-        if not waits and (record['state'] == 'served' or not owed(at / 'core/core.sqlite')['not_taken']):
+        if not waits and (record['state'] == 'served' or not owed(at / 'core/core.sqlite')['not_taken'] or self.works(at, record)):
             if record['state'] != 'served' or record['alert'] or record['seen']:
                 record.update(state='served', tries=0, said={}, why=None, seen=0)
                 record['alert'] = ended(record['alert'], 'The new Topic has its entry, and its harness took what came to it.')
