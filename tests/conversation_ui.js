@@ -1655,6 +1655,18 @@ function boot(readOnly=false,standalone=false,options={}) {
   await telegramChat.ui.refresh();
   assert.equal(telegramLane.children.length,telegramCount);
   assert.equal(telegramBubble.children[2].textContent,'Claude Code reached its usage limit. Your message is saved.');
+  // Without a route it says a hold or a doubt, and otherwise nothing. What an
+  // earlier read said does not stay.
+  const {portable_phase:_,subscription_limit:_limit,...unrouted}=telegramChat.telegramOriginals.get('telegram:42');
+  for(const [phase,said] of [['undetermined','Saved · delivery unconfirmed'],['journaled',''],['processing',''],['stop_held','Saved · not sent, this conversation was stopped'],
+    ['rollout_held','Saved · waiting to send'],['handled',''],['closed_by_move','Saved · closed without being processed'],['journaled',''],['undetermined','Saved · delivery unconfirmed']]){
+    telegramChat.telegramOriginals.set('telegram:42',JSON.parse(JSON.stringify({...unrouted,phase,portable_phase:null})));
+    await telegramChat.ui.refresh();
+    assert.equal(telegramBubble.children[2].textContent,said,phase);
+  }
+  // A route tells more than the row.
+  telegramChat.telegramOriginals.set('telegram:42',{...unrouted,phase:'undetermined',portable_phase:'accepted'});
+  await telegramChat.ui.refresh();assert.equal(telegramBubble.children[2].textContent,'Received by the session');
   assert(telegramChat.requests.filter(r=>r.telegram).every(r=>r.body===undefined),'Cross-surface observation never resubmits an original');telegramChat.ui.stop();
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
