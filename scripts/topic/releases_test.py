@@ -140,7 +140,7 @@ class Case(unittest.TestCase):
         self.points('core-new', 200)
         self.assertEqual([self.chosen() for _ in range(5)], ['core-new'] * 3 + ['core-old'] * 2)
         kept = releases.record(self.at)
-        self.assertEqual((taken(), kept['left_out'], kept['refused']['stopped']), ({'status': 'x'}, new, False))
+        self.assertEqual((taken(), releases.left(self.at), kept['refused']['stopped']), ({'status': 'x'}, new, False))
         self.assertIn('core-old does not know the projects', kept['refused']['why'])
         self.assertEqual((self.at / 'entry.json').stat().st_mode & 0o777, 0o600)
         # Another one that refuses them, a repair of the first, does not get them back; the later one does.
@@ -148,7 +148,7 @@ class Case(unittest.TestCase):
         self.assertEqual((self.chosen(), taken()), ('core-third', {'status': 'x'}))
         self.points('core-new', 300)
         self.assertEqual((self.chosen(), taken()), ('core-new', {'status': 'x', **new}))
-        self.assertNotIn('left_out', releases.record(self.at))
+        self.assertFalse((self.at / 'left-out.json').exists())
         # What a hand takes out then stays out.
         releases.settings(self.at, lambda v: v.pop('project_rest_ms'))
         self.points('core-old', 350)
@@ -171,32 +171,34 @@ class Case(unittest.TestCase):
         self.assertNotIn('does not know', releases.record(self.at)['refused']['why'])
         self.assertNotIn('set-aside', [c.args[1] for c in releases.entry.call_args_list])
         # One that has opened has them back too, where they were out.
-        kept = releases.record(self.at)
-        releases.leave_out(self.at, kept)
+        releases.leave_out(self.at)
         self.points('core-old', 300)
         self.assertEqual((self.chosen(), taken()), ('core-old', {'status': 'x', **new}))
 
     def test_a_broken_file_is_recorded_as_the_refusal(self):
         (self.at / 'entry.json').write_text('{')
-        releases.keep(self.at, {'opened': 'core-old', 'left_out': {'project': 'a'}})
+        releases.keep(self.at, {'opened': 'core-old'})
+        (self.at / 'left-out.json').write_text('{"project": "a"}')
         self.points('core-new', 200)
         self.no.update({'core-new': 'bad config', 'core-old': 'bad config'})
         releases.entry.return_value = mock.Mock(returncode=0, stdout='{"ok": false, "state": 1, "error": "bad config"}')
         self.assertIsNone(self.chosen())
         kept = releases.record(self.at)
         self.assertTrue(kept['refused']['stopped'] and 'bad config' in kept['refused']['why'], kept)
-        self.assertEqual(kept['left_out'], {'project': 'a'})
+        self.assertEqual(releases.left(self.at), {'project': 'a'})
 
     def test_a_cut_between_the_record_and_the_file_loses_no_setting(self):
         entry = self.at / 'entry.json'
         entry.write_text('{"project": "a"}')
-        kept = {'opened': 'core-old'}
         with mock.patch.object(releases, 'settings', side_effect=OSError), self.assertRaises(OSError):
-            releases.leave_out(self.at, kept)
-        kept = releases.record(self.at)
-        releases.leave_out(self.at, kept)
+            releases.leave_out(self.at)
+        self.assertEqual((entry.read_text(), releases.left(self.at)), ('{"project": "a"}', {'project': 'a'}))
+        releases.leave_out(self.at)
         self.assertEqual(entry.read_text(), '{}\n')
-        releases.put_back(self.at, releases.record(self.at))
+        with mock.patch.object(releases, 'settings', side_effect=OSError), self.assertRaises(OSError):
+            releases.put_back(self.at)
+        self.assertEqual(releases.left(self.at), {'project': 'a'})
+        releases.put_back(self.at)
         self.assertEqual(releases.json.loads(entry.read_text()), {'project': 'a'})
 
     def test_work_begun_for_a_project_is_set_aside_with_nobody_else_to_take_it(self):
@@ -208,6 +210,41 @@ class Case(unittest.TestCase):
         self.no['core-old'] = 'open work of a project'
         self.assertEqual(self.chosen(), 'core-old')
         self.assertIn(mock.call('core-new', 'set-aside', self.at / 'entry.json', '--all-stopped', tmp=self.at), releases.entry.call_args_list)
+
+    def test_a_release_that_knows_the_projects_never_serves_without_their_settings(self):
+        new = {'projects_registry': '/r.json', 'project': 'a', 'project_conversations': 2, 'project_rest_ms': 5}
+        states = {'core-old': 1, 'core-new': 2}
+        taken = self.projects(states, new)
+        releases.leave_out(self.at)
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+
+        def refused(why):
+            kept = releases.record(self.at)
+            self.assertEqual((kept['ran'], releases.left(self.at), taken()), ('core-old', new, {'status': 'x'}), kept)
+            self.assertFalse(kept['refused']['stopped'], kept)
+            self.assertIn(why, kept['refused']['why'])
+        # The file cannot be written.
+        (self.at / 'entry.json.new').mkdir()
+        self.points('core-new', 300)
+        self.assertEqual([self.chosen(), self.chosen()], ['core-old'] * 2)
+        refused('could not be put back for core-new (IsADirectoryError')
+        releases.shutil.rmtree(self.at / 'entry.json.new')
+        # It does not say what it knows, and then takes the Topic all the same.
+        known = states.pop('core-new')
+        with mock.patch.object(releases, 'not_taken', return_value=None):
+            self.points('core-new', 350)
+            self.assertEqual(self.chosen(), 'core-old')
+        refused('does not say whether it knows them')
+        # The one that runs is not stopped for an answer that fails.
+        states.pop('core-old')
+        self.points('core-old', 400)
+        with mock.patch.object(releases, 'not_taken', return_value=None):
+            self.assertEqual(self.chosen(), 'core-old')
+        self.assertNotIn('refused', releases.record(self.at))
+        states.update({'core-old': 1, 'core-new': known})
+        self.points('core-new', 450)
+        self.assertEqual((self.chosen(), taken()), ('core-new', {'status': 'x', **new}))
+        self.assertEqual(releases.left(self.at), {})
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):

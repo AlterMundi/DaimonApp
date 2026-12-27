@@ -344,6 +344,41 @@ impl daimon_core::Successor for Crossing {
     }
 }
 
+/// The settings of projects that `daimon-release use` took out of the
+/// configuration, for an earlier release that refuses them, are there again
+/// before this one reads it: whoever started this process, that release's
+/// `start-topic` too, which does not know them. This one does not serve
+/// without them.
+pub(crate) fn settings_back() -> Result<(), String> {
+    let Some(record) = std::env::var_os(RECORD).map(PathBuf::from) else {
+        return Ok(());
+    };
+    let at = record.parent().unwrap_or(Path::new("."));
+    // `LEFT` of scripts/topic/releases.py.
+    if !at.join("left-out.json").exists() {
+        return Ok(());
+    }
+    let failed = |e: String| {
+        format!(
+            "the settings of projects are out of the configuration of {}, and could not be put back: {e}",
+            at.display()
+        )
+    };
+    let own = daimon_core::release::dir().ok_or_else(|| failed("of no release".into()))?;
+    let done = std::process::Command::new("/usr/bin/python3")
+        .arg("-I")
+        .arg(own.join("scripts/topic/releases.py"))
+        .arg("put-back")
+        .arg(at)
+        .output()
+        .map_err(|e| failed(e.to_string()))?;
+    if done.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&done.stderr);
+    Err(failed(said.lines().last().unwrap_or_default().into()))
+}
+
 fn read(path: &Path) -> Result<Record, String> {
     let failed = |e: String| format!("{}: {e}", path.display());
     match std::fs::read(path) {
