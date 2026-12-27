@@ -567,7 +567,7 @@ class Host:
         if not record['seen']:
             record['seen'] = int(time.time())
             self.keep(at, record)
-        if time.time() - max(record['seen'], *record['opened'][-1:]) > TAKES:
+        if time.time() - record['seen'] > TAKES:  # since it was first seen open, which a slow start does not shorten
             record['state'] = 'open'
             self.tell(at, record, 'stuck')
         return False
@@ -585,7 +585,10 @@ class Host:
             record.update(state='opening', why=why['en'])
             self.tell(at, record, 'full', why)
             return False
+        # Its harness may take what waits while the start still waits for it to stay open: it opens from before its start on. One that runs already was started by an attempt that was cut.
+        began = record.get('began') or record['since'] if runs else 0
         record.update(state='opening', tries=record['tries'] + 1, since=int(time.time()), release=self.release, asked=False)
+        record['began'] = began or record['since']
         self.keep(at, record)
         try:
             if not runs:
@@ -604,7 +607,7 @@ class Host:
             else:
                 self.keep(at, record)
             return True
-        record.update(state='open', opened=[*record['opened'], int(time.time())][-20:], tries=0, why=None)
+        record.update(state='open', opened=[*record['opened'], record['began']][-20:], seen=0, tries=0, why=None)
         self.keep(at, record)
         print(f'{name}: open')
         return True

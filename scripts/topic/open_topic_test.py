@@ -353,6 +353,28 @@ class Case(unittest.TestCase):
             host.look(at, record, None)
         self.assertEqual((record['state'], record['seen']), ('served', 0))
 
+    def test_what_it_took_while_it_started_counts(self):
+        """The start waits until it stays open, and its harness may take the first message in that time."""
+        host, at, clock = self.host(), self.at(), [1000.0]
+        for runs in (False, True):  # opened now, and one that an attempt that was cut had started
+            record = {**NEW('100:60', 'x'), 'moved': 'hv', 'seen': 7, 'since': 990, **({'began': 1000} if runs else {})}
+            clock[0] = 1300.0 if runs else 1000.0
+
+            def deploy(*_, **__):
+                clock[0] += 300
+                return mock.Mock(returncode=0)
+            with mock.patch.object(host, 'units', return_value={'daimon-t60'} if runs else set()), mock.patch.object(host, 'unknown', return_value=None), mock.patch.object(host, 'full', return_value=None), \
+                    mock.patch.object(host, 'stage'), mock.patch.object(host, 'deploy', side_effect=deploy), mock.patch.object(open_topic.time, 'time', lambda: clock[0]), \
+                    mock.patch.object(host, 'tell') as tell, contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(host.open('t60', at, record, None))
+                if not runs:
+                    self.core(at, ('original', {'phase': {'phase': 'queued'}}), ('original', {'phase': {'phase': 'accepted'}, 'receipts': {'incorporation': 1100000}}))
+                host.look(at, record, {'conversation': '100:60'})
+                self.assertFalse(tell.called, 'its time counts from the first look, not from the start')
+                clock[0] += open_topic.TAKES + 1
+                host.look(at, record, None)
+            self.assertEqual((record['opened'], record['state'], tell.called), ([1000], 'served', False))
+
     def test_what_waits_behind_a_turn_of_one_that_took_something_is_no_failure(self):
         """Seen when a Topic moved: its harness took the first message, and a turn of ten minutes held the next ones in the queue."""
         host, queued = self.host(), ('original', {'phase': {'phase': 'queued'}})
