@@ -127,6 +127,14 @@ class Case(unittest.TestCase):
         self.wrote(store / f'{SESSION}.db', 300)
         self.assertEqual(self.asked('antigravity', SESSION, main), '99')
 
+    def kept(self, state, harness):
+        """The store of a Topic, which says its harness and its session, also with its entry frozen."""
+        (state / 'core').mkdir()
+        with contextlib.closing(sqlite3.connect(state / 'core/core.sqlite')) as db, db:
+            db.execute('CREATE TABLE docs (kind TEXT, id TEXT, body TEXT)')
+            db.executemany('INSERT INTO docs VALUES (?, ?, ?)', [('conversation', '100:60', json.dumps({'harness': harness, 'session': 's'})),
+                                                                 ('session', 's', json.dumps({'native_session': SESSION}))])
+
     def test_a_deploy_asks_the_one_of_its_own_release_unless_told_another(self):
         releases, tools, state = self.root / 'releases', self.root / 'tools', self.home / '.local/state/daimon-t60'
         for d in (releases / 'core-one/bin', tools, state):
@@ -138,6 +146,7 @@ class Case(unittest.TestCase):
         (releases / 'topic-unfinished.py').write_text('print(7)\n')  # one that was left outside the release
         (self.root / 'other.py').write_text('print(5)\n')
         (state / 'entry.json').write_text(json.dumps({'status': '127.0.0.1:1', 'conversation': {'id': '100:60'}}))
+        self.kept(state, 'reference')
         seen = {'turns': [], 'deliveries': [], 'processes': [], 'conversations': [{'id': '100:60', 'harness': 'reference', 'native_session': SESSION}]}
         for name, says in (('curl', json.dumps(seen)), ('systemctl', '0')):
             (tools / name).write_text(f"#!/bin/sh\necho '{says}'\n")
@@ -154,6 +163,7 @@ class Case(unittest.TestCase):
         for d in (tools, state):
             d.mkdir(parents=True)
         (state / 'entry.json').write_text(json.dumps({'status': '127.0.0.1:1', 'conversation': {'id': '100:60'}}))
+        self.kept(state, 'antigravity')
         (self.root / 'other.py').write_text('print(0)\n')
         run = '''import subprocess, sys
 own = [subprocess.Popen(a, executable=e) for a, e in eval(sys.argv[2])]
