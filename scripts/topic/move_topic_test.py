@@ -1,6 +1,7 @@
 """move_topic.py without a host: the enrolment in the memory, the goals, which ones get leave, and when one that moved is well.
 The move itself is tests/core_journeys/j_topic_moves.py."""
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -574,9 +575,9 @@ class Which(unittest.TestCase):
 
     stop = None
 
-    phase = None
+    phase, result, alone = None, 'completed', True
 
-    def proved(self, answers, state='open', turn='finished', **more):
+    def proved(self, answers, state='open', turn='finished', delivery='published', **more):
         r = self.record(60, **more)
         at = self.at / 'daimon-t60'
         (at / 'opening.json').write_text(json.dumps({'state': state}))
@@ -585,11 +586,14 @@ class Which(unittest.TestCase):
             db.execute('DROP TABLE IF EXISTS docs')
             db.execute('CREATE TABLE docs(kind, id, body)')
             db.execute("INSERT INTO docs VALUES('original', 'o1', ?)", (json.dumps({'dedup': 'tg:5', 'phase': self.phase}),))
-            db.execute("INSERT INTO docs VALUES('turn', 't1', ?)", (json.dumps({'state': {'state': turn}}),))
+            for t in ('t0', 't1'):
+                db.execute("INSERT INTO docs VALUES('turn', ?, ?)", (t, json.dumps({'state': {'state': turn, **({'result': {'result': self.result}} if turn == 'finished' else {})}})))
             db.execute("INSERT INTO docs VALUES('conversation', '100:60', ?)", (json.dumps({'stop': self.stop}),))
             for n in range(answers):
-                for part in (0, 1):  # an answer in two parts is one
-                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': 'published'}})))
+                for part, state in enumerate(('published', delivery)):  # an answer in two parts is one
+                    if delivery == 'uncertain' and self.alone and not part:
+                        continue
+                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': state}})))
         self.moves.prove(r, {'at': 1000})
         return json.loads((at / 'move.json').read_text())['scenario']
 
@@ -601,6 +605,33 @@ class Which(unittest.TestCase):
         self.assertEqual(self.proved(0, ended=1), 'failed')
         self.assertEqual(self.proved(2), 'failed')
         self.assertEqual(self.proved(0, state='failed'), 'failed')
+        self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
+
+    def test_an_answer_whose_delivery_is_not_confirmed_holds_no_class_and_is_not_passed(self):
+        for self.alone in (True, False):  # the whole answer, or a part of it
+            self.assertEqual(self.proved(1, delivery='uncertain', ended=1), 'unconfirmed')
+        self.moves.host.troubles = []
+        r = json.loads((self.at / 'daimon-t60/move.json').read_text()) | {'ended': time.time(), 'goals': [], 'tries': 1}
+        self.moves.after(r, {'at': 1000})
+        self.assertEqual((self.host.stops, self.host.troubles, r['scenario'], r.get('woke')), ([], [], 'unconfirmed', None))
+        said = io.StringIO()
+        self.moves.keep(r | {'steps': [], 'memory': None})
+        with contextlib.redirect_stdout(said):
+            self.moves.list()
+        self.assertIn('answered, delivery not confirmed', said.getvalue())
+        # Somebody saw that it arrived, or had it sent again: it passed.
+        for state in ({'state': 'resolved', 'action': 'settled'}, {'state': 'published'}):
+            with contextlib.closing(sqlite3.connect(self.at / 'daimon-t60/core/core.sqlite')) as db, db:
+                db.execute("UPDATE docs SET body = json_set(body, '$.state', json(?)) WHERE kind = 'delivery'", (json.dumps(state),))
+            self.moves.after(r, {'at': 1000})
+            self.assertEqual(r['scenario'], 'passed')
+            r['scenario'] = 'unconfirmed'
+        # No answer, two, or one of a turn that did not complete: as before.
+        self.alone = True
+        self.assertEqual(self.proved(2, delivery='uncertain', ended=1), 'failed')
+        self.result = 'interrupted'
+        self.assertEqual(self.proved(1, delivery='uncertain', ended=1), 'failed')
+        self.assertEqual(self.proved(0, ended=1), 'failed')
         self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
 
     def test_who_repairs_reads_that_the_class_is_stopped_only_when_it_is(self):

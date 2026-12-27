@@ -60,6 +60,7 @@ CLOSE = pathlib.Path(__file__).resolve().parent.parent / 'continuity_close.py'
 LEASE, LEAVE, HOLDS = 300, 600, 12 * 3600  # seconds: of one move, of the leave to begin one, and that a measure holds
 AGAIN = 86400  # one that did not go well is not tried again for this long
 MEASURES = 100  # seconds that a measure may take: a move does the same again and more, within its LEASE
+SCENARIO = {'unconfirmed': 'answered, delivery not confirmed'}  # its person may not have seen it
 PROVES = 600  # seconds that the new core has to answer what moved it, when no turn runs
 LOOKBACK = 30  # days: row mem-moved-harvest
 SLOW = 30  # seconds after its message when the person is told that it is being moved
@@ -960,7 +961,7 @@ class Moves:
             self.forget(r, at)
             self.keep(r)
         # The message that moved it is answered first.
-        first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested') or r.get('let_go') or r['scenario'] == 'failed' and self.answered(r, m)
+        first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested', 'unconfirmed') or r.get('let_go') or r['scenario'] == 'failed' and self.answered(r, m)
         if r['cleared'] and first:
             goals = [g['objective'] for g in r['goals'] if g['status'] not in ('complete', 'native')]  # `native`: the Gateway's note of one of its harness's own
             parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
@@ -970,6 +971,9 @@ class Moves:
             self.say(r, 'left', self.parts(text))
         if r['state'] == 'moved' and r['scenario'] == 'runs':
             self.prove(r, m)
+        elif r['scenario'] == 'unconfirmed' and time.time() - r['ended'] < AGAIN and self.confirmed(r, m):  # somebody had it sent again
+            r['scenario'] = 'passed'
+            self.keep(r)
         if r['scenario'] == 'failed' and not r.get('woke'):
             r['woke'] = self.host.wake(f'move:{r["id"]}', self.wakes(r, 'It is up, and the message that moved it has not one answer.'), self.known and self.known['repairs'])
             self.keep(r)
@@ -1023,14 +1027,17 @@ class Moves:
             self.keep(r)
 
     def answers(self, r, m):
-        """(what came since it moved, how many published answers of the new core the message that moved it has)"""
+        """(what came since it moved, how many answers of the new core the message that moved it has, whether one of a turn that
+        completed is not known to have arrived)"""
         core = self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite'
         came = [e for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at']]
         first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human')
-        answers = self.host.read(core, "SELECT count(DISTINCT json_extract(d.body, '$.turn')) FROM docs d, json_each(d.body, '$.covers') c"
-                                 " WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') = 'answer' AND json_extract(d.body, '$.state.state') = 'published'"
-                                 " AND c.value IN (SELECT id FROM docs WHERE kind = 'original' AND json_extract(body, '$.dedup') = ?)", first)[0][0]  # not a join: over a long history it takes minutes, and every tick waits
-        return came, answers
+        parts = self.host.read(core, "SELECT DISTINCT json_extract(d.body, '$.turn'), json_extract(d.body, '$.state.state') = 'uncertain' FROM docs d, json_each(d.body, '$.covers') c"
+                                 " WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') = 'answer' AND (json_extract(d.body, '$.state.state') = 'published' OR json_extract(d.body, '$.state.action') = 'settled'"
+                                 " OR json_extract(d.body, '$.state.state') = 'uncertain' AND (SELECT json_extract(t.body, '$.state.result.result') FROM docs t"
+                                 " WHERE t.kind = 'turn' AND t.id = json_extract(d.body, '$.turn')) = 'completed')"
+                                 " AND c.value IN (SELECT id FROM docs WHERE kind = 'original' AND json_extract(body, '$.dedup') = ?)", first)  # not a join: over a long history it takes minutes, and every tick waits
+        return came, len({turn for turn, _ in parts}), any(unsure for _, unsure in parts)
 
     def answered(self, r, m):
         """One that failed, and was repaired since."""
@@ -1039,13 +1046,21 @@ class Moves:
         except (StopIteration, sqlite3.Error):
             return False
 
+    def confirmed(self, r, m):
+        """One whose delivery was not known, and is since."""
+        try:
+            return self.answers(r, m)[1:] == (1, False)
+        except (StopIteration, sqlite3.Error):
+            return False
+
     def prove(self, r, m):
         """The scenario of its class, on the Topic itself: the message that moved it has one answer, published, of the new core.
+        One of a completed turn whose delivery is not confirmed is an answer too: it holds nothing back, and it is `unconfirmed`, never passed.
         Every move is one, and until it ends no other Topic has leave."""
         at = self.state / f'daimon-t{r["conversation"].split(":")[1]}'
         core, down = at / 'core/core.sqlite', self.opening(r) == 'failed'
         try:
-            came, answers = self.answers(r, m)
+            came, answers, unsure = self.answers(r, m)
             runs = self.host.read(core, "SELECT count(*) FROM docs WHERE kind = 'turn' AND COALESCE(json_extract(body, '$.state.state'), '') NOT IN ('finished', 'withdrawn')")[0][0]
             # One that waits for its quota works too: the core goes on with it by itself at the reset.
             waits = "SELECT count(*) FROM docs WHERE kind = 'original' AND json_extract(body, '$.phase.phase') = '{}' AND {}"
@@ -1056,10 +1071,10 @@ class Moves:
             stopped = any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(
                 core, "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop.by.kind') = 'human' AND json_extract(body, '$.stop.at') >= ?", m['at']))
         except (StopIteration, sqlite3.Error):
-            answers = runs = stopped = spent = 0
+            answers = unsure = runs = stopped = spent = 0
             order = None
         if answers == 1:
-            r['scenario'] = 'passed'
+            r['scenario'] = 'unconfirmed' if unsure else 'passed'
         elif (stopped or order or spent) and not (answers or runs or down):
             r['scenario'] = 'untested'  # the person stopped it, its quota ran out in the middle (the core tells them), or what opened it was a command, which has no turn: no failure, and nothing seen. The next one of its class is the test again
         elif answers > 1 or down or not runs and time.time() - max(r['ended'], r.get('ran', 0)) > PROVES:
@@ -1080,4 +1095,4 @@ class Moves:
                               'class': v.get('class'), 'last': {k: last.get(k) for k in ('state', 'why', 'ended')} if last else None}, ensure_ascii=False))
         for r in self.records():
             if r['state'] == 'moved':
-                print(json.dumps({'conversation': r['conversation'], 'name': r['name'], 'moved': r['ended'], 'scenario': r['scenario'], 'memory': r['memory'], 'steps': [s for s, _ in r['steps']]}, ensure_ascii=False))
+                print(json.dumps({'conversation': r['conversation'], 'name': r['name'], 'moved': r['ended'], 'scenario': SCENARIO.get(r['scenario'], r['scenario']), 'memory': r['memory'], 'steps': [s for s, _ in r['steps']]}, ensure_ascii=False))
