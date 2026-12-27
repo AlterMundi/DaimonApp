@@ -39,7 +39,10 @@ gate refuses is told the same, and is measured again at the next message.
 A commission opens one that sleeps too, the same way and through the same gates (SabioFable, 2026-12-27): one with its number (`consultation`), of any
 conversation of this being that is on the new core already. It arrives as what it is, with who asked it, never as words of the person, and it runs once,
 under its own obligation, however many times the move is cut or tried. Several to one Topic are one opening. A heartbeat, the notices and results that
-the machine sends, a rename, and what another being or the tribe asks open none; nor does a commission that was answered or withdrawn before. One of
+the machine sends, a rename, and what another being or the tribe asks open none; nor does a commission that was answered or withdrawn before. What began a
+move is kept with it as it began (`cause` of `daimon-engine-flag moves`): if it was commissions and all of them are withdrawn before the flip, the
+store ends the move there and nobody is told; what came since begins another. After the flip it is no failure of its class, and the first word of
+the new core on one of them, and on nothing else, is its scenario. One of
 `moves.stay` does not open, and one that the person stopped waits for their `/resume`. Where a person waits goes first, then the oldest commission. The
 Topic reads one line that says who opened it. Whoever asked reads that it is being opened; when it does not open they read why and the commission is
 `blocked` with that (`daimon-engine-flag tell-asked`), and the person reads nothing in the Topic, where they wrote nothing. It is tried again as for a
@@ -105,6 +108,7 @@ PLAIN = {'by_hand': ('este Topic se pasa a mano, y todavía no se hizo', 'this T
 WOKEN = {'es': 'Este Topic estaba dormido; lo abrió un encargo de {who}.', 'en': 'This Topic was asleep; a commission of {who} opened it.'}
 ASKED = ('[Gateway] #{name} was asleep and {how}: {why}. {next}',
          'Your commission is kept, and is done if the Topic opens later: do not send it again. Withdraw it if it is not needed any more.')
+WITHDRAWN = 'withdrawn'  # the store ended the move: every commission that began it was withdrawn (FlagStore, expire_in)
 STOPPED = 'its person stopped it, and only their /resume there opens it'
 PASSES = ('runs', 'room')  # what may end by itself: whoever asked waits LOOKS for it before the commission is blocked
 # What a refusal says, for the person: the first that it has.
@@ -814,17 +818,22 @@ class Moves:
                 if lock is None:
                     continue
                 if (before := r).get('id') != m['id']:
+                    # What began it, as the store kept it then: what waits now may be something else. A Gateway from before that kept nothing, and
+                    # moved one that slept only by its person's words, which still wait.
+                    held = m.get('cause') or ((was := self.held.get(key)) and was.get('person', True) and was) or None
+                    known = held or not self.off
                     r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'release': self.host.release, 'steps': [], 'goals': [],
                          'with': self.conf, 'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {},
                          # One that slept: what came last is what has to be answered, and how many times it was tried for that.
-                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if (held := self.held.get(key)) else {})}
+                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if held else {} if known else {'person': False, 'asked': []})}
                     r['tries'] = (before.get('tries') or 0) + 1 if before.get('state') == 'aborted' and not (self.newer(held, before) if held else before.get('seq')) else 1
                     # One that ended by itself long ago, with nobody here: its message has its answer, and a word about it now would only confuse.
-                    r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE
+                    r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE or not known
+                    r['why'] = None if known else 'nothing says what began it'
                     self.keep(r)
-                    if m['state'] == 'begun' and self.conf is not None:
-                        # The person of one that slept read already that it is being opened.
-                        with self.slow(m, at) if not self.off else contextlib.nullcontext():
+                    if m['state'] == 'begun' and self.conf is not None and known:
+                        # The person of one that slept read already that it is being opened. One of a commission wrote nothing.
+                        with self.slow(m, at) if not self.off and r.get('person', True) else contextlib.nullcontext():
                             self.move(r, name, at, lock)
                 # Whatever happened, the store says how it is: one half way is ended here.
                 self.ends(r, name, at, lock)
@@ -949,7 +958,8 @@ class Moves:
             if done.returncode and now['state'] not in ('released', 'aborted', 'flipped'):
                 raise self.t.Broken(f'the move of {name} cannot be ended: {done.stdout.strip()[-200:]}')
         if now['state'] == 'aborted':
-            r['why'] = r['why'] or now['reason']
+            withdrawn = now['reason'] == WITHDRAWN
+            r['why'] = now['reason'] if withdrawn else r['why'] or now['reason']
             # Only what this move put there, and it never served.
             units = [f'daimon-{name}', f'daimon-{name}-relay']
             if r['steps'] and any((self.t.UNITS / f'{u}.service').exists() for u in units):
@@ -973,7 +983,7 @@ class Moves:
             for path in [at / 'core', at / 'release.json', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next'), *at.glob('handover-*')]:
                 if path.exists() and not path.name.endswith('.closed.json'):
                     path.rename(at / 'aborted' / path.name)
-            r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or now['reason'] == 'human stop')
+            r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or withdrawn or now['reason'] == 'human stop')
             print(f'{name}: not moved: {r["why"]}')
         else:
             # From here it is a Topic of the new core like any other: open_topic.py starts it again if it is down, and says so if it cannot.
@@ -1022,7 +1032,7 @@ class Moves:
                 if r['tries'] == 1 or not more:
                     self.calls(r, f'move:{r["id"]}', r['why'])
             else:
-                self.say(r, 'stays', ['\n\n'.join(STAYS)])
+                self.say(r, 'stays', ['\n\n'.join(STAYS)] if r.get('person', True) else [])
         at = self.state / f'daimon-t{r["conversation"].split(":")[1]}'
         if r['state'] == 'aborted' and (at / f'handover-{r["id"]}.closed.json').exists():
             self.reopen(r, at)
@@ -1103,8 +1113,9 @@ class Moves:
         them is known to have arrived, `comes` while one waits or is on its way, `unsure` otherwise). One of a turn that completed counts however its parts travel; one of a turn that did not, only once a part arrived."""
         core = self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite'
         came = [e for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at']]
-        if not r.get('person', True):  # what opened it is answered in the ledger, to whoever asked: the first word of the new core on it
-            return came, int(any(e['emitted_by'] == 'new' and e['obligation']['executor'] == r['conversation'] for e in self.host.flagged('obligations', r['conversation']))), ''
+        if not r.get('person', True):  # what opened it is answered in the ledger, to whoever asked: the first word of the new core on it, and on nothing else
+            opened = {a['id'] for a in r['asked']}
+            return came, int(any(e['emitted_by'] == 'new' and e['obligation']['id'] in opened for e in self.host.flagged('obligations', r['conversation']))), ''
         first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human')
         # Every part of an answer has the same turn and covers the same: it is known to have arrived when each one is, or somebody settled it. Not
         # one that waits, is on its way or was dismissed.
@@ -1132,6 +1143,14 @@ class Moves:
         except (StopIteration, sqlite3.Error):
             return False
 
+    def withdrawn(self, r):
+        """Whether nothing is left to answer of the commissions that opened it: they were withdrawn, or ended, meanwhile."""
+        try:
+            return not r.get('person', True) and not self.host.read(self.host.flag[1], "SELECT 1 FROM obligations o WHERE id IN (SELECT value FROM json_each(?)) AND state = 'open'"
+                                                                    " AND NOT EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation = o.id AND e.kind <> 'progress')", json.dumps([a['id'] for a in r['asked']]))
+        except sqlite3.Error:
+            return False  # not known: it is still owed
+
     def prove(self, r, m):
         """The scenario of its class, on the Topic itself: the message that moved it has one answer, published, of the new core.
         One of a completed turn whose delivery is not confirmed, whole or in a part, is an answer too: it holds nothing back, and it is `unconfirmed`, never passed.
@@ -1147,10 +1166,7 @@ class Moves:
             spent = self.host.read(core, waits.format('reconciliation', "json_extract(body, '$.phase.cause.cause') = 'quota_after_work'"))[0][0]
             asked = [(e['payload'] or {}).get('x_control') or {} for e in came if e['kind'] == 'control']
             order = next((c for e in self.host.flagged('journal', r['conversation']) if e['dedup'] == r.get('dedup') and (c := (e['payload'] or {}).get('x_control'))), None)
-            # What opened it was withdrawn meanwhile: nothing is left to answer.
-            none = not r.get('person', True) and not self.host.read(self.host.flag[1], "SELECT 1 FROM obligations o WHERE id IN (SELECT value FROM json_each(?)) AND state = 'open'"
-                                                                    " AND NOT EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation = o.id AND e.kind <> 'progress')", json.dumps([a['id'] for a in r['asked']]))
-            stopped = none or any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(
+            stopped = any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(
                 core, "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop.by.kind') = 'human' AND json_extract(body, '$.stop.at') >= ?", m['at']))
         except (StopIteration, sqlite3.Error):
             answers = left = runs = stopped = spent = 0
@@ -1161,12 +1177,12 @@ class Moves:
         elif answers == 1:  # a part of it is on its way
             if runs:
                 r['ran'] = int(time.time())
-        elif (stopped or order or spent) and not (answers or runs or down):
-            r['scenario'] = 'untested'  # the person stopped it, its quota ran out in the middle (the core tells them), or what opened it was a command, which has no turn: no failure, and nothing seen. The next one of its class is the test again
+        elif not (answers or runs) and (self.withdrawn(r) or (stopped or order or spent) and not down):
+            r['scenario'] = 'untested'  # what opened it was withdrawn (one that is down is repaired all the same: open_topic.py wakes who does), the person stopped it, its quota ran out in the middle (the core tells them), or what opened it was a command, which has no turn: no failure, and nothing seen. The next one of its class is the test again
         elif answers > 1 or down or not runs and late:
             r.update(scenario='failed', woke=r.get('woke') or down)  # for one that is down, open_topic.py wakes who repairs
             if r['class']:
-                self.host.flagged('class-stop', r['class'], f'{r["conversation"]} moved, and the message that moved it has {answers} answers')
+                self.host.flagged('class-stop', r['class'], f'{r["conversation"]} moved, and the {"message that moved" if r.get("person", True) else "commission that opened"} it has {answers} answers')
         elif runs:
             r['ran'] = int(time.time())
         else:

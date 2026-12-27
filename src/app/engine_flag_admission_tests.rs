@@ -38,7 +38,10 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         old_engine_off: false,
         new_topic_door: None,
     }))
-    .unwrap();
+    .unwrap()
+    .into();
+    let flag = shared.engine_flag.clone();
+    shared.store.set_engine_flag(flag).unwrap();
     for k in [A, B] {
         shared
             .store
@@ -1947,6 +1950,63 @@ async fn a_fresh_new_core_general_without_a_native_thread_gets_its_heartbeat() {
     assert!(journal[0].payload["text"].as_str().unwrap().contains("Eko"));
 }
 
+/// An uncertain delivery that this engine left in a conversation it handed over
+/// says nothing about the native session it has in the new core: its Heartbeat
+/// batch is journaled. It fences again once this engine has it back.
+#[tokio::test]
+async fn an_uncertain_delivery_of_the_old_engine_fences_only_what_this_engine_owns() {
+    let (app, db, _dir, mut driver) = general_on(Engine::Old);
+    let store = &app.shared.store;
+    let report = NamedTempFile::new().unwrap();
+    let incident = |id: &str| {
+        let offers = json!({"offers":[{"incident_id":id,"severity":"high","producer_id":"Eko"}]});
+        std::fs::write(report.path(), offers.to_string()).unwrap();
+        store.heartbeat_test_due(100, A).unwrap();
+    };
+    store.configure_test_report_heartbeat(100, A, report.path());
+    let session = store.get_session(A).unwrap().unwrap().id;
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "INSERT INTO general_deliveries(id,input_id,human_id,session_id,generation,kind,source,
+               attempt,harness,body,phase,instance_id,created_at,updated_at)
+             VALUES('d-1','i-1',100,?1,'g','notice','n-1',1,'claude','','uncertain','old',?2,?2)",
+            rusqlite::params![session, "2026-12-20T10:00:00+00:00"],
+        )
+        .unwrap();
+    let health = || {
+        let status = store.heartbeat_control(100, A, crate::store::HeartbeatCommand::Status);
+        status.unwrap()["producer"]["lane_health"]["reports"].clone()
+    };
+    incident("i-1");
+    assert!(store.heartbeat_produce(100, A).unwrap().is_none(), "fenced");
+    assert_eq!(health()["reason"], "general_delivery_uncertain");
+
+    handed(&mut driver, A, Engine::New);
+    assert_eq!(health()["reason"], Value::Null);
+    assert_eq!(health()["unsettled_delivery"], Value::Null);
+    store.heartbeat_test_due(100, A).unwrap();
+    super::heartbeat::tick(&app).await.unwrap();
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0].entry, EntryPoint::Heartbeat);
+    let taken = driver
+        .claim_conversation(Engine::New, &key(A), now(), 10)
+        .unwrap();
+    driver.ack(Engine::New, taken[0].seq).unwrap();
+    let reviewed = daimon_engine_flag::JournalOutcome::Reviewed;
+    driver
+        .record_outcome(&key(A), &taken[0].dedup, reviewed, now())
+        .unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+
+    handed(&mut driver, A, Engine::Old);
+    incident("i-2");
+    assert!(store.heartbeat_produce(100, A).unwrap().is_none(), "fenced");
+    assert_eq!(health()["reason"], "general_delivery_uncertain");
+    assert_eq!(health()["unsettled_delivery"], "d-1");
+}
+
 /// SabioAstra r4 #1797-3: an app original's file reaches a new-core general
 /// as the file itself, staged beside the flag store, with or without text.
 #[tokio::test]
@@ -2545,7 +2605,8 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
                 old_engine_off: false,
                 new_topic_door: None,
             }))
-            .unwrap();
+            .unwrap()
+            .into();
         let again = submitted(&app, &id, &page, text).await.unwrap();
         assert_eq!(again["phase"], "journaled", "{text}: {again}");
         assert_eq!(again["binding"], page, "{text}: {again}");
@@ -2850,7 +2911,8 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
             old_engine_off: false,
         }))
-        .unwrap();
+        .unwrap()
+        .into();
         app.process_update(update(2000, 88, created.clone()))
             .await
             .unwrap();
@@ -2910,7 +2972,8 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
             new_topic_door: door,
             old_engine_off: false,
         }))
-        .unwrap();
+        .unwrap()
+        .into();
         telegram_ingress::know_born_topics(&app).unwrap();
         let flag = &app.shared.engine_flag;
         // With the switch off nothing here changes: it is not known.

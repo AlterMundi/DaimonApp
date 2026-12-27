@@ -119,7 +119,8 @@ pub(crate) enum Only {
     Always,
     /// Not if one of these is there: the same words, shown while the turn ran.
     Without(Vec<String>),
-    /// Only if this one is there: the end of a turn that was told to run.
+    /// Only if this one is there: the end of a turn that was told to run. The
+    /// same row comes later as `Always` when the turn has something to show.
     With(String),
 }
 
@@ -438,6 +439,9 @@ pub(crate) struct Writer {
     scope: String,
     conn: Option<Connection>,
     written: HashSet<(&'static str, String, &'static str)>,
+    /// Rows `Only::With` something that was not there: not looked for again
+    /// while they come so, and not written either.
+    unmet: HashSet<(&'static str, String, &'static str)>,
     /// Keys found holding something else, told once and never taken as
     /// written.
     conflicts: HashSet<(&'static str, String, &'static str)>,
@@ -490,6 +494,7 @@ impl Writer {
             scope,
             conn: None,
             written: HashSet::new(),
+            unmet: HashSet::new(),
             conflicts: HashSet::new(),
             lacks: None,
         })
@@ -552,6 +557,7 @@ impl Writer {
         let fresh: Vec<(&Row, String)> = rows
             .iter()
             .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
+            .filter(|r| !matches!(r.only, Only::With(_)) || !self.unmet.contains(&r.id()))
             .map(|r| (r, self.key(r)))
             .collect();
         if fresh.is_empty() {
@@ -598,7 +604,7 @@ impl Writer {
             }
         };
         let mut done = Written::default();
-        let (mut known, mut conflicting) = (Vec::new(), Vec::new());
+        let (mut known, mut unmet, mut conflicting) = (Vec::new(), Vec::new(), Vec::new());
         {
             let mut insert = tx
                 .prepare(
@@ -630,7 +636,11 @@ impl Writer {
                     }
                 };
                 if !write {
-                    known.push(r.id());
+                    // The words that are there stay; what is not may come.
+                    match r.only {
+                        Only::With(_) => unmet.push(r.id()),
+                        _ => known.push(r.id()),
+                    }
                     continue;
                 }
                 let doc = r.doc.to_string();
@@ -674,6 +684,7 @@ impl Writer {
         tx.commit().map_err(failed)?;
         self.lacks = None;
         self.written.extend(known);
+        self.unmet.extend(unmet);
         for (id, key) in conflicting {
             eprintln!(
                 "daimon-entry: app_stream: {} {key} already holds another row; this one is not written",

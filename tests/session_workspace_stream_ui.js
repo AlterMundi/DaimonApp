@@ -346,6 +346,15 @@ if(require.main===module)(async()=>{
     try{assert.equal(IntegratorStream.encargo('portable_handoff_input',text),'Encargo de #Harmonic Flow: Slice the v4 siren.');}
     finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
   }
+  // A message refused and then cut: the refusal is a status, told by the
+  // message's own card, and the cut notice is read in the conversation, once.
+  {
+    const j=journal();
+    j.add('b','status','topic_publications','911','Refused',{publication:911,kind:'turn_failure_notice',source:'original:m',local_turn:78,console:false});
+    assert.deepEqual(topicThread(j.events),[]);
+    j.add('b','reply','topic_publications','912','Cut',{publication:912,kind:'uncertain_original_notice',source:'m',local_turn:79,console:false});
+    assert.deepEqual(topicThread(j.events).map(item=>[item.role,item.text]),[['assistant','Cut']]);
+  }
   // The stream records each phase of an instruction once, so its history can
   // end in a past one. The instruction says where it stands: a fresh page and
   // an open one follow it, and agree at every step.

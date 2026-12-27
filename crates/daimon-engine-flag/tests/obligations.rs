@@ -238,6 +238,17 @@ proptest! {
         }
         let events = s.obligation_events(&alpha()).unwrap();
         prop_assert_eq!(events.len(), emitted.len());
+        // Read by its key, an obligation tells the same as the whole ledger.
+        let mut said = s.said_of("req-1").unwrap();
+        let mut whole: Vec<_> = events.iter().map(|e| (e.event_id.clone(), e.kind, e.emitted_by)).collect();
+        said.sort_by(|a, b| a.0.cmp(&b.0));
+        whole.sort_by(|a, b| a.0.cmp(&b.0));
+        prop_assert_eq!(said, whole);
+        prop_assert!(events.iter().all(|e| s.holds_event(&e.event_id).unwrap()));
+        prop_assert!(s.said_of("req-2").unwrap().is_empty() && !s.holds_event("none").unwrap());
+        // Both ends of it read it, and nobody else.
+        prop_assert_eq!(&s.obligation_events(&ConversationKey::topic(100, 8)).unwrap(), &events);
+        prop_assert!(s.obligation_events(&ConversationKey::topic(100, 9)).unwrap().is_empty());
         for e in &events {
             let receipt = e.receipt.clone().unwrap();
             if receipt.starts_with("suppressed:") {

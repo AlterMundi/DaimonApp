@@ -2,10 +2,10 @@
 //! message, and that one move holds the others.
 
 use daimon_engine_flag::{
-    Admission, ConversationKey, Engine, EntryPoint, EventKind, FlagStore, IngressKind, OVER_MATRIX,
-    Obligation,
+    Admission, ConversationKey, Engine, EntryPoint, EventKind, FlagError, FlagStore, IngressKind,
+    OVER_MATRIX, Obligation, WithdrawalIntent, WriterEvidence,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn say(s: &mut FlagStore, key: &ConversationKey, dedup: &str, at: u64) -> Admission {
     s.admit(
@@ -293,4 +293,185 @@ fn a_commission_of_the_new_core_opens_one_that_sleeps() {
         (held.person, held.stopped, held.asked.len()),
         (true, false, 1)
     );
+}
+
+/// Conversation 9 of the new core commissions these to 7, which sleeps.
+fn asleep(ids: &[&str]) -> (FlagStore, ConversationKey, ConversationKey) {
+    let mut s = FlagStore::memory().unwrap();
+    let [a, asker] = [7, 9].map(|t| ConversationKey::topic(100, t));
+    s.assign(&asker, Engine::New, 1).unwrap();
+    s.old_engine_off(true).unwrap();
+    for (n, id) in (2..).zip(ids) {
+        commission(&mut s, id, n);
+    }
+    s.may_move(std::slice::from_ref(&a), 900).unwrap();
+    (s, a, asker)
+}
+
+fn commission(s: &mut FlagStore, id: &str, at: u64) {
+    let o = Obligation {
+        id: id.into(),
+        requester: ConversationKey::topic(100, 9),
+        executor: ConversationKey::topic(100, 7),
+        instruction: format!("i-{id}"),
+        author: json!({"kind": "session_request", "consultation": format!("c-{id}")}),
+        state: "open".into(),
+        epoch: String::new(),
+    };
+    s.register_obligation(&o, at).unwrap();
+}
+
+fn writes(s: &mut FlagStore, dedup: &str, at: u64) {
+    let said = json!({"text": "private words", "author": 1});
+    let (a, web) = (ConversationKey::topic(100, 7), EntryPoint::Web);
+    s.journal_for_owner(&a, web, IngressKind::Human, dedup, &said, at)
+        .unwrap();
+}
+
+fn asked(cause: &Value) -> Vec<&str> {
+    let all = cause["asked"].as_array().unwrap().iter();
+    all.map(|a| a["id"].as_str().unwrap()).collect()
+}
+
+/// The steps of a move up to its flip.
+type Step = fn(&mut FlagStore, &str) -> Result<(), FlagError>;
+const STEPS: [Step; 9] = [
+    |s, id| s.renew(id, 20, 100).map(drop),
+    |s, id| s.at_rest(id, 20).map(drop),
+    |s, id| {
+        let evidence = Some(WriterEvidence::NotDeclared);
+        s.writer_yielded(id, evidence, 20).map(drop)
+    },
+    |s, id| s.exported(id, "sha256:x", 20).map(drop),
+    |s, id| s.positioned(id, 20).map(drop),
+    |s, id| s.imported(id, 20).map(drop),
+    |s, id| s.verified(id, true, 20).map(drop),
+    |s, id| s.flip(id, || 20).map(drop),
+    |s, id| s.release(id, 20).map(drop),
+];
+
+/// What began the move of one that sleeps is kept with it: what comes later is
+/// not what began it.
+#[test]
+fn a_move_keeps_what_began_it() {
+    let (mut s, a, _) = asleep(&["one", "two", "started"]);
+    let mut held = s.held(1).unwrap().pop().unwrap();
+    // Whoever begins it says which ones may.
+    held.asked.retain(|o| o.id != "started");
+    assert!(s.begin_by_held(&held, 1, 10, 100).unwrap().is_some());
+    commission(&mut s, "later", 11);
+    writes(&mut s, "w", 12);
+    let m = s.moves_by_message().unwrap().pop().unwrap();
+    let cause = &m["cause"];
+    assert_eq!(asked(cause), ["one", "two"]);
+    assert_eq!(
+        (&cause["person"], &cause["dedup"], &cause["seq"]),
+        (&json!(false), &json!("instruction:i-two"), &json!(3))
+    );
+    s.stop(&a, 13).unwrap();
+    let m = s.moves_by_message().unwrap().pop().unwrap();
+    assert_eq!((&m["reason"], &m["cause"]), (&json!("human stop"), cause));
+
+    // The person's words begin it as theirs, whatever else waits.
+    let (mut s, _, asker) = asleep(&["one"]);
+    writes(&mut s, "w", 9);
+    let held = s.held(1).unwrap().pop().unwrap();
+    let h = s.begin_by_held(&held, 1, 10, 100).unwrap().unwrap();
+    s.withdraw(&asker, None, 11).unwrap();
+    writes(&mut s, "w2", 12);
+    for step in STEPS {
+        step(&mut s, &h.id).unwrap();
+    }
+    let m = s.moves_by_message().unwrap().pop().unwrap();
+    let cause = &m["cause"];
+    assert_eq!(
+        (&cause["person"], &cause["dedup"]),
+        (&json!(true), &json!("w"))
+    );
+    assert!(!m.to_string().contains("private"));
+
+    // A message to an engine that serves is not in the journal yet.
+    let (mut s, a, _) = asleep(&[]);
+    s.old_engine_off(false).unwrap();
+    s.begin_by_message(&a, 10, 100).unwrap().unwrap();
+    assert!(s.moves_by_message().unwrap()[0]["cause"].is_null());
+}
+
+/// What was seen to wait and was taken back before the move begins, begins
+/// nothing: and the leave is there for what comes.
+#[test]
+fn what_is_withdrawn_before_the_move_begins_nothing() {
+    let (mut s, a, asker) = asleep(&["one", "two"]);
+    let held = s.held(1).unwrap().pop().unwrap();
+    s.withdraw(&asker, Some("two"), 5).unwrap();
+    let mut other = held.clone();
+    other.asked.retain(|o| o.id == "two");
+    assert!(s.begin_by_held(&other, 1, 10, 100).unwrap().is_none());
+    // The person stopped it since.
+    let order = json!({"message": {"from": {"id": 1}, "text": "/stop"}, "x_control": {"command": "/stop", "args": ""}});
+    let (door, kind) = (EntryPoint::Telegram, IngressKind::Control);
+    let (mut stopped, ..) = asleep(&["one"]);
+    stopped
+        .journal_for_owner(&a, door, kind, "stop", &order, 9)
+        .unwrap();
+    assert!(stopped.begin_by_held(&held, 1, 10, 100).unwrap().is_none());
+    // The one that is left does.
+    assert!(s.moves_now(&a, 10).unwrap());
+    assert!(s.begin_by_held(&held, 1, 10, 100).unwrap().is_some());
+    let m = s.moves_by_message().unwrap().pop().unwrap();
+    assert_eq!(asked(&m["cause"]), ["one"]);
+}
+
+/// Before the flip, the move ends with the last commission that began it,
+/// whatever came since; after it, the conversation has moved.
+#[test]
+fn a_move_ends_with_the_last_commission_that_began_it() {
+    for at in 0..STEPS.len() {
+        for stops in [false, true] {
+            let (mut s, a, asker) = asleep(&["one", "two"]);
+            let held = s.held(1).unwrap().pop().unwrap();
+            let h = s.begin_by_held(&held, 1, 10, 100).unwrap().unwrap();
+            s.withdraw(&asker, Some("one"), 11).unwrap();
+            for step in &STEPS[..at] {
+                step(&mut s, &h.id).unwrap();
+            }
+            commission(&mut s, "later", 12);
+            writes(&mut s, "w", 13);
+            if stops {
+                // The asker was stopped, which its own store does not have yet.
+                let w = WithdrawalIntent {
+                    id: "stop".into(),
+                    requester: asker,
+                    obligation: None,
+                    epoch: 14,
+                    handover: None,
+                };
+                s.intend_withdrawal(&w, 14).unwrap();
+            } else {
+                s.withdraw(&asker, Some("two"), 14).unwrap();
+            }
+            let went = STEPS[at](&mut s, &h.id);
+            let m = s.moves_by_message().unwrap().pop().unwrap();
+            assert_eq!(asked(&m["cause"]), ["one", "two"]);
+            if at == STEPS.len() - 1 {
+                went.unwrap();
+                assert_eq!(m["state"], "released");
+                assert_eq!(s.owner(&a).unwrap().engine, Engine::New);
+                continue;
+            }
+            assert!(matches!(went, Err(FlagError::NoHandover(_))), "step {at}");
+            assert_eq!(
+                (&m["state"], &m["reason"]),
+                (&json!("aborted"), &json!("withdrawn")),
+                "step {at}"
+            );
+            assert_eq!(s.owner(&a).unwrap().engine, Engine::Old);
+            // What came since waits, and begins its own.
+            s.may_move(std::slice::from_ref(&a), 900).unwrap();
+            let held = s.held(1).unwrap().pop().unwrap();
+            assert!(held.person);
+            let next = s.begin_by_held(&held, 1, 30, 100).unwrap().unwrap();
+            assert_ne!(next.id, h.id);
+        }
+    }
 }

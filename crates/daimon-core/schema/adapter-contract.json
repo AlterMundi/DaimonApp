@@ -141,6 +141,11 @@
             "reason": {
               "description": "Why.",
               "type": "string"
+            },
+            "waits": {
+              "default": false,
+              "description": "This worker waits for whoever may still write the session, passes a\nstop on to it, and opens the session after it (1.29). Absent: not\nknown, and the core may replace this worker, also under a Stop.",
+              "type": "boolean"
             }
           },
           "required": [

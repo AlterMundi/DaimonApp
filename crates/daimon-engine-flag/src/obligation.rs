@@ -180,7 +180,8 @@ const UNANSWERED: &str = "state = ?1 AND NOT EXISTS(SELECT 1 FROM obligation_eve
                 WHERE e.obligation = obligations.id AND e.kind != 'progress')";
 const NOT_RECEIVED: &str = "e.receipt IS NULL";
 // Asked once for each open consultation, by whoever waits for one.
-const EVENTS_OF: &str = "SELECT event_id, kind FROM obligation_events WHERE obligation = ?1";
+const EVENTS_OF: &str =
+    "SELECT event_id, kind, emitted_by FROM obligation_events WHERE obligation = ?1";
 const REVOKED: &str = "SELECT CASE WHEN r.state IN ('refused', 'closed') THEN 'request refused'
         WHEN 'withdrawn' IN (o.state, r.state) THEN 'request withdrawn' END
      FROM obligations o LEFT JOIN requests r ON r.requester = o.requester
@@ -538,26 +539,7 @@ impl FlagStore {
     /// One that was answered, refused, closed or withdrawn, or that a Stop of
     /// its asker is withdrawing, waits no more.
     pub fn asked(&self, executor: Option<&ConversationKey>) -> Result<Vec<Asked>, FlagError> {
-        let mut q = self.conn.prepare(ASKED)?;
-        let rows = q
-            .query_map(params![executor.map(ConversationKey::as_str)], |r| {
-                Ok(Asked {
-                    id: r.get(0)?,
-                    requester: ConversationKey::new(r.get::<_, String>(1)?),
-                    name: r.get(2)?,
-                    executor: ConversationKey::new(r.get::<_, String>(3)?),
-                    instruction: r.get(4)?,
-                    at: crate::store::u(r.get(5)?),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::new();
-        for one in rows {
-            if self.revoked(&one.id)?.is_none() && !crate::intent::closes(&self.conn, &one.id)? {
-                out.push(one);
-            }
-        }
-        Ok(out)
+        asked_in(&self.conn, executor)
     }
 
     /// Tells whoever commissioned something to this conversation, and waits
@@ -603,7 +585,7 @@ impl FlagStore {
     /// Events not yet delivered whose requester `engine` owns now, with no
     /// handover in progress (oldest first): the ones it must apply.
     pub fn pending_events(&self, engine: Engine) -> Result<Vec<ObligationEvent>, FlagError> {
-        let all = self.events_where(NOT_RECEIVED)?;
+        let all = self.events_where(NOT_RECEIVED, &[])?;
         let mut out = Vec::new();
         for e in all {
             let r = &e.obligation.requester;
@@ -850,10 +832,7 @@ impl FlagStore {
     /// and an event of it is only evidence. A refusal is named also once it
     /// is read (`closed`) and when it withdrew the obligation.
     pub fn revoked(&self, obligation: &str) -> Result<Option<String>, FlagError> {
-        let why = self
-            .conn
-            .query_row(REVOKED, params![obligation], |r| r.get(0));
-        Ok(why.optional()?.flatten())
+        revoked_in(&self.conn, obligation)
     }
 
     /// One obligation by its id (review r11: a receiver reads exactly the
@@ -987,22 +966,74 @@ impl FlagStore {
         &self,
         key: &ConversationKey,
     ) -> Result<Vec<ObligationEvent>, FlagError> {
-        Ok(self
-            .events_where("1")?
-            .into_iter()
-            .filter(|e| &e.obligation.requester == key || &e.obligation.executor == key)
-            .collect())
+        self.events_where("o.requester = ?1 OR o.executor = ?1", params![key.as_str()])
     }
 
-    fn events_where(&self, condition: &str) -> Result<Vec<ObligationEvent>, FlagError> {
+    /// What each event of an obligation is and whose engine said it, by its
+    /// key: for whoever asks this again and again, of many obligations.
+    pub fn said_of(&self, id: &str) -> Result<Vec<(String, EventKind, Engine)>, FlagError> {
+        let mut q = self.conn.prepare_cached(EVENTS_OF)?;
+        let rows = q.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.map(|r| {
+            let (event, kind, by): (String, String, String) = r?;
+            Ok((event, crate::named(&kind)?, Engine::parse(&by)?))
+        })
+        .collect()
+    }
+
+    /// Whether the ledger holds this event.
+    pub fn holds_event(&self, event_id: &str) -> Result<bool, FlagError> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT 1 FROM obligation_events WHERE event_id = ?1")?;
+        Ok(q.exists(params![event_id])?)
+    }
+
+    fn events_where(
+        &self,
+        condition: &str,
+        with: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<ObligationEvent>, FlagError> {
         let mut stmt = self.conn.prepare(&events_sql(condition))?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map(with, |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         rows.iter()
             .map(|s| serde_json::from_str(s).map_err(FlagError::from))
             .collect()
     }
+}
+
+/// [`FlagStore::asked`], also within a write.
+pub(crate) fn asked_in(
+    conn: &rusqlite::Connection,
+    executor: Option<&ConversationKey>,
+) -> Result<Vec<Asked>, FlagError> {
+    let mut q = conn.prepare(ASKED)?;
+    let rows = q
+        .query_map(params![executor.map(ConversationKey::as_str)], |r| {
+            Ok(Asked {
+                id: r.get(0)?,
+                requester: ConversationKey::new(r.get::<_, String>(1)?),
+                name: r.get(2)?,
+                executor: ConversationKey::new(r.get::<_, String>(3)?),
+                instruction: r.get(4)?,
+                at: crate::store::u(r.get(5)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for one in rows {
+        if revoked_in(conn, &one.id)?.is_none() && !crate::intent::closes(conn, &one.id)? {
+            out.push(one);
+        }
+    }
+    Ok(out)
+}
+
+fn revoked_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<String>, FlagError> {
+    let why = conn.query_row(REVOKED, params![id], |r| r.get(0));
+    Ok(why.optional()?.flatten())
 }
 
 /// Withdraws the requester's open obligations (all, or one); an intent for

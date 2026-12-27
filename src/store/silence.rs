@@ -112,6 +112,11 @@ pub(crate) fn cause_words(cause: &str, spanish: bool) -> Option<&'static str> {
             "falló el acceso a la cuenta",
             "the account could not sign in",
         )
+    } else if has(&["console_api_error"]) {
+        (
+            "la consola de Claude devolvió un error de API",
+            "the Claude console returned an API error",
+        )
     } else if has(&["console_exited"]) {
         (
             "la consola de Claude se cerró mientras trabajaba",

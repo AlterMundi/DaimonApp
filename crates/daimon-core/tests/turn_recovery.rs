@@ -53,6 +53,7 @@ fn open_failed(s: &mut Sim, sid: &SessionId) {
             reason,
             ended: false,
             account: false,
+            waits: false,
         },
     );
 }

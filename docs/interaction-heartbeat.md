@@ -754,8 +754,8 @@ live database or manufacture a new message to get past a pending batch.
 The same explicit pause and resume settle a return that is only labeled
 `uncertain` when its own execution receipt proves terminal `not_submitted`
 with no physical turn, and its local turn holds no native receipt: no native
-session or execution body, not running, and no general delivery sending,
-delivered or uncertain. It becomes `retained_unsent` with the same source and
+session or execution body (or the proof of its worker that it wrote nothing), not
+running, and no general delivery sending, delivered or uncertain. It becomes `retained_unsent` with the same source and
 attempts, and the existing worker makes the next bounded attempt. A known
 unsent attempt also keeps that receipt when a later generic worker settlement
 reports `uncertain` for the same attempt.
@@ -766,7 +766,10 @@ lane retires it as `retired_unsent`, unless an owner window/production retry is
 selected for it; resuming another lane never does. Proof is the unlinked return
 itself or, once linked to a local turn, an execution receipt for the same source
 and native thread with phase `terminal`, an explicit null physical turn and
-`not_submitted`, and no review. Its originals were never accepted, so the
+`not_submitted`, and no review. For a Claude turn that also asks that it named no
+native session, or that its worker proved that it wrote nothing, and that no general
+delivery of it is sending, delivered or uncertain. The same proof, and no weaker one,
+decides whether a batch is tried again. Its originals were never accepted, so the
 attempted-source cursor did not advance; retiring also releases them to the busy
 bound and the stall detector, and the next check offers them once in a fresh
 batch, together with any later mail. An admitted, `attention_failed` or genuinely
@@ -813,6 +816,34 @@ accept that doubt. The execution kept for it no longer holds the checks. This wo
 with the producer retired by a Stop, which such a batch otherwise keeps retired. A batch
 left `reserved` by a hand-off that failed ends with the same order; proven unsent, its
 originals are offered again.
+
+**The conversation itself is apart from the lanes.** All lanes share one native session.
+While an execution of it is unresolved, or a delivery to a Claude-served general is
+`uncertain`, it would refuse any batch: none is offered nor tried, and none loses an
+attempt. That holds no lane, and `resume-lane` ends the execution with its batch. It does
+not settle the delivery: only the owner does, with what was observed of it (`general
+settle-uncertain DELIVERY_ID EVIDENCE`), whichever comes first. The answer of a resume
+names such a delivery (`resume.unsettled_delivery`). After thirty minutes it is an
+incident of each lane that nothing else explains (`general_delivery_uncertain`), and any
+incident opened while there is one gives both orders. The next check goes on from where each batch
+was.
+
+A delivery holds the conversation only while it may still be the end of its native
+session. Once a later turn of that session, in the same generation of the conversation,
+has completed, the session went on past it: it holds nothing, is no incident and asks for
+no order. It stays `uncertain`, since nobody knows what became of it.
+
+All of this is of the old engine's native session, so it applies only while the old engine
+owns the conversation. In one that the new core owns, an execution or a delivery that the
+old engine left unresolved stops no check and no offer, opens no incident and is not named
+by a resume; if the conversation comes back to the old engine, it does again. The owner is
+asked of the engine flag each time. A batch that was open before the move is of its lane
+and keeps the rules above: past its bound, `resume-lane` ends it.
+
+A batch that a restart cut after its delivery had been recorded as not sent is proven
+unsent by that record. The first check after the restart writes it so, and it is tried
+again. A batch labeled `retained_unsent` without the proof is not tried again, and
+`resume-lane` ends it as any other that may have been delivered.
 
 The answer has `resume.ended` (each with `may_have_been_delivered`) and
 `resume.still_held`: each batch that the resume leaves held, and why. The incident names
@@ -1009,7 +1040,9 @@ inference resources neither available nor rate limited; Messaging reads a
 different inbox owner than configured (`inbox_source_mismatch`); Messaging
 holds taken mail with no offer for 30 minutes (`input_taken_without_offer`);
 a lane source failing for 10 minutes; a batch undispatched or without an outcome
-past its bound (above); no check of the lane for 10 minutes (`checks_stalled`).
+past its bound (above); no check of the lane for 10 minutes (`checks_stalled`); a
+delivery to the general `uncertain` for 30 minutes (`general_delivery_uncertain`, only
+while the old engine owns the conversation).
 
 **Alerts.** Each broken lane opens one incident (`heartbeat-<lane>-…`)
 through the existing Alerts outbox (the goal-recovery adapter, every minute)
