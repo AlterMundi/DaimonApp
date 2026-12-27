@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """releases.py and start-topic without a host: what a file of a Topic says of a release, and which release start-topic takes.
 The crossing itself is tests/core_journeys/j_one_update.py."""
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import pathlib
+import signal
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -15,6 +19,12 @@ HERE = pathlib.Path(__file__).resolve().parent
 loader = importlib.machinery.SourceFileLoader('start_topic', str(HERE / 'start-topic'))
 start = importlib.util.module_from_spec(importlib.util.spec_from_loader('start_topic', loader))
 loader.exec_module(start)
+loader = importlib.machinery.SourceFileLoader('daimon_release', str(HERE / 'daimon-release'))
+serves = importlib.util.module_from_spec(importlib.util.spec_from_loader('daimon_release', loader))
+loader.exec_module(serves)
+loader = importlib.machinery.SourceFileLoader('first_crossing', str(HERE / 'first-crossing.py'))
+crossing = importlib.util.module_from_spec(importlib.util.spec_from_loader('first_crossing', loader))
+loader.exec_module(crossing)
 
 UNIT = '''[Service]
 ExecStart={r}/core-old/bin/daimon-entry /s/entry.json
@@ -267,6 +277,167 @@ class Case(unittest.TestCase):
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
         self.assertEqual([c.args[1] for c in releases.entry.call_args_list if c.args[1] != 'takes-over'], ['not-opened'])
         self.assertIn('a store of later', releases.record(self.at)['refused']['why'])
+
+
+class Use(unittest.TestCase):
+    """`use`, ended or failing at each step: the units name the release of before unless `current` is what it was, and what it says is what there is."""
+
+    def setUp(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.root = pathlib.Path(held.name)
+        self.unit, self.link = self.root / 'daimon-t60.service', self.root / 'current'
+        self.unit.write_text('of current')
+        for d in ('core-old', 'core-new'):
+            (self.root / d).mkdir()
+        self.link.symlink_to('core-old')
+        self.steps, self.known = [], 'of current'  # what was done, and what systemd read last
+        self.at = {}  # step: what comes with it
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+        replace = pathlib.Path.replace
+
+        def reload(*_, **__):
+            self.step('reload')
+            self.known = self.unit.read_text()
+
+        def renames(path, to):
+            if to != self.link:
+                return replace(path, to)
+            self.step('before')
+            replace(path, to)
+            self.step('after')
+        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'topics', lambda: [('t60', self.root)]), (releases, 'not_taken', lambda *_, **__: None),
+                                (releases, 'half', lambda *_: {self.unit: 'of core-old'}), (serves, 'whole', lambda _: None),
+                                (serves.subprocess, 'run', reload), (pathlib.Path, 'replace', renames)):
+            patch = mock.patch.object(of, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def step(self, name):
+        self.steps.append(name)
+        if does := self.at.get(f'{name} {self.steps.count(name)}'):
+            does()
+
+    def use(self, **at):
+        self.at = {k.replace('_', ' '): v for k, v in at.items()}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                serves.use('core-new')
+            except SystemExit as e:
+                return 1, f'{out.getvalue()}{e}'
+        return 0, out.getvalue()
+
+    def is_there(self, link, unit, known=None):
+        self.assertEqual((self.link.readlink().name, self.unit.read_text(), self.known), (link, unit, known or unit))
+        log = self.root / 'deploy-log.txt'
+        self.assertEqual(log.exists() and log.read_text().count('core-old -> core-new'), link == 'core-new')
+
+    def tell(self, number=signal.SIGINT):
+        return lambda: os.kill(os.getpid(), number)
+
+    @staticmethod
+    def breaks():
+        raise subprocess.CalledProcessError(1, 'daemon-reload')
+
+    def test_told_to_end_before_the_switch_nothing_changes(self):
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number):
+                self.steps.clear()
+                code, said = self.use(reload_1=self.tell(number))  # while its units are written
+                self.assertEqual((code, 'Nothing changed' in said, 'before' in self.steps), (1, True, False), said)
+                self.is_there('core-old', 'of current')
+
+    def test_told_again_while_the_units_are_put_back_they_are(self):
+        code, said = self.use(reload_1=self.tell(), reload_2=self.tell(signal.SIGTERM))
+        self.assertEqual((code, 'Nothing changed' in said), (1, True), said)
+        self.is_there('core-old', 'of current')
+
+    def test_told_to_end_at_the_switch_or_after_it_is_done_whole(self):
+        for step in ('before_1', 'after_1'):
+            with self.subTest(step=step):
+                self.steps.clear()
+                self.unit.write_text('of current')
+                self.link.unlink()
+                self.link.symlink_to('core-old')
+                (self.root / 'deploy-log.txt').unlink(missing_ok=True)
+                code, said = self.use(**{step: self.tell()})
+                self.assertEqual((code, 'Nothing changed' in said, 'core-new serves now' in said), (0, False, True), said)
+                self.is_there('core-new', 'of core-old')
+
+    def test_told_to_end_well_after_the_switch_its_line_is_written(self):
+        stamp = serves.datetime
+
+        class Now(stamp.datetime):
+            @classmethod
+            def now(cls, *a):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return super().now(*a)
+        with mock.patch.object(serves, 'datetime', mock.Mock(datetime=Now, UTC=stamp.UTC)):
+            code, said = self.use()
+        self.assertEqual((code, 'core-new serves now' in said), (0, True), said)
+        self.is_there('core-new', 'of core-old')
+
+    def test_what_fails_after_the_switch_does_not_undo_the_units(self):
+        code, said = self.use(after_1=self.breaks)
+        self.assertEqual((code, 'Nothing changed' in said, 'core-new serves now' in said), (0, False, True), said)
+        self.is_there('core-new', 'of core-old')
+
+    def test_with_current_not_known_the_units_stay_and_it_says_so(self):
+        def gone():
+            self.link.unlink()
+            raise OSError('the disk')
+        code, said = self.use(after_1=gone)
+        self.assertEqual((code, 'Nothing changed' in said, 'It is not known' in said), (1, False, True), said)
+        self.assertEqual((self.unit.read_text(), self.known), ('of core-old', 'of core-old'))
+
+    def test_a_reload_that_fails(self):
+        code, said = self.use(reload_1=self.breaks)
+        self.assertEqual((code, 'Nothing changed' in said), (1, True), said)
+        self.is_there('core-old', 'of current')
+        self.steps.clear()
+        code, said = self.use(before_1=self.breaks, reload_2=self.breaks)  # systemd still has the other text
+        self.assertEqual((code, 'Nothing changed' in said, 'systemd was not told' in said), (1, False, True), said)
+        self.is_there('core-old', 'of current', known='of core-old')
+
+    def test_a_log_that_cannot_be_written_is_told_and_the_switch_is_done(self):
+        (self.root / 'deploy-log.txt').mkdir()
+        code, said = self.use()
+        self.assertEqual((code, 'does not say this switch' in said, self.link.readlink().name), (0, True, 'core-new'), said)
+
+
+class Crossing(unittest.TestCase):
+    def test_a_stop_that_is_not_known_is_said_and_what_was_kept_stays(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        at = pathlib.Path(held.name)
+        (at / 'daimon-t60').mkdir()
+        entry = at / 'daimon-t60/entry.json'
+        entry.write_text(f'{{"program": "{at}/core-old/bin/a"}}')
+        with mock.patch.object(releases, 'STATE', at), mock.patch.object(releases, 'RELEASES', at), mock.patch.object(releases, 'current', lambda: ('core-new', 1)), \
+                mock.patch.object(releases, 'files', lambda *_: [entry]), mock.patch.object(releases, 'not_taken', lambda *_: None), \
+                mock.patch.object(releases, 'state', lambda unit: 'down' if 'closing' in unit else 'up'):
+            topic = crossing.Topic('t60', None)
+            with mock.patch.object(topic, 'deploy', return_value=5):
+                said, code = topic.forward()
+                self.assertEqual((code, 'not known' in said, topic.old.exists()), (5, True, True), said)
+                said, code = topic.back('x')
+                self.assertEqual((code, 'not known' in said, topic.old.exists()), (5, True, True), said)
+
+
+class State(unittest.TestCase):
+    def test_a_manager_that_does_not_answer_says_of_none_that_it_is_down(self):
+        with mock.patch.object(releases.subprocess, 'run', side_effect=subprocess.TimeoutExpired('systemctl', 60)):
+            self.assertEqual(releases.state('daimon-t60'), 'between')
+
+    def test_only_inactive_or_failed_with_no_job_is_down(self):
+        for active, pid, job, code, says in (('inactive', 0, '', 0, 'down'), ('failed', 0, '', 0, 'down'), ('active', 7, '', 0, 'up'), ('activating', 0, '', 0, 'between'),
+                                             ('inactive', 0, '12', 0, 'between'), ('failed', 0, '12', 0, 'between'), ('active', 7, '12', 0, 'between'),
+                                             ('deactivating', 7, '', 0, 'between'), ('active', 0, '', 0, 'between'), ('inactive', 0, '', 1, 'between')):
+            done = mock.Mock(returncode=code, stdout=f'ActiveState={active}\nMainPID={pid}\nJob={job}\n')
+            with self.subTest(active=active, pid=pid, job=job, code=code), mock.patch.object(releases.subprocess, 'run', return_value=done):
+                self.assertEqual(releases.state('daimon-t60'), says)
 
 
 if __name__ == '__main__':

@@ -36,6 +36,15 @@ Uncertainty does not block later distinct publications or replay any model work.
 The existing bridge heartbeat resumes only retained, known-unsent publication;
 it performs no native input, inference or extra Telegram update consumption.
 
+An unsent publication is retired only by a fact, never by a state that can still
+change. Whether it is sent now is computed each time from what it is about: if
+that is settled in another way, it is retired; if that is still undecided, it is
+passed over, nothing is written and the ones behind it go out; if it holds, it is
+sent once. The notice of a message that no turn took follows this rule: it is
+retired when a turn takes the message, waits while the message is on its way
+again, and is sent if it is dropped again, also when that changes between the
+claim and the send.
+
 Each network write revalidates the current allowed creator, logical destination,
 native binding and fresh-thread flag. Changed ownership/bindings retire unsent
 projection, while canonical text remains available from its original return.

@@ -118,7 +118,7 @@ def put_back(at, kept):
         keep(at, kept)
 
 
-def state(release, at):
+def knows(release, at):
     """The STATE that a release says of itself, or None. Asked twice, as an answer may fail once."""
     for _ in range(2):
         try:
@@ -130,7 +130,7 @@ def state(release, at):
 
 def fit(at, kept, release):
     """entry.json has the LATER settings where `release`, which is to serve, knows them, and not where it does not. Whether it is one that does not."""
-    known = state(release, at)
+    known = knows(release, at)
     try:
         if known is not None:
             (leave_out if known < KNOWS else put_back)(at, kept)
@@ -145,6 +145,22 @@ def concerns(at, kept):
         return bool(kept.get('left_out')) or any(k in json.loads((at / 'entry.json').read_text()) for k in LATER)
     except (OSError, ValueError, TypeError):
         return False
+
+
+def state(unit):
+    """`up`, `down` or `between`: the one place that says of a unit that it is down. A main process of 0 does not: it is so too between two starts,
+    and the next one takes work at once. Down is inactive or failed with no job in the queue; what cannot be read is not down."""
+    try:
+        done = subprocess.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Job', unit], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 'between'
+    said = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    runs, job = said.get('MainPID', '0') != '0', said.get('Job', '') not in ('', '0')
+    if done.returncode or job:
+        return 'between'
+    if said.get('ActiveState') in ('inactive', 'failed') and not runs:
+        return 'down'
+    return 'up' if said.get('ActiveState') == 'active' and runs else 'between'
 
 
 def names(what, now):
@@ -209,8 +225,29 @@ def files(name, at):
 
 
 def pinned(text):
-    """Whether a file names a release: one that `current` does not reach."""
-    return bool(re.search(re.escape(str(RELEASES)) + r'/(?!current/)[^/\s"]+/', text))
+    """The release that a file names, or None: one that `current` does not reach."""
+    found = re.search(re.escape(str(RELEASES)) + r'/(?!current/)([^/\s"]+)/', text)
+    return found and found[1]
+
+
+def half(name, at):
+    """{unit: its text} of the units of a Topic that name `current` themselves while its configuration names a release, with that one in its place:
+    started again they would run the next release on the files of this one. A unit of start-topic is not of these."""
+    release, found = pinned((at / 'entry.json').read_text()), {}
+    for unit in (UNITS / f'daimon-{name}{u}.service' for u in ('', '-relay')) if release else ():
+        text = unit.read_text() if unit.exists() else ''
+        if f'{RELEASES}/current/' in text and 'scripts/topic/start-topic' not in text:
+            found[unit] = text.replace(f'{RELEASES}/current/', f'{RELEASES}/{release}/')
+    return found
+
+
+def put(path, text):
+    """A file whole or not at all."""
+    new = path.with_name(path.name + '.new')
+    new.write_text(text)
+    if path.exists():
+        shutil.copymode(path, new)
+    new.replace(path)
 
 
 def follows(name, text):
@@ -227,3 +264,7 @@ def follows(name, text):
         text = re.sub(r'(?m)^Restart=.*\n', '', text)
         text = text.replace('[Service]\n', '[Service]\nRestart=on-failure\nRestartSec=2\nRestartForceExitStatus=75\nSuccessExitStatus=75\n')
     return text
+
+
+if __name__ == '__main__':  # releases.py state UNIT, for deploy-topic.sh
+    print(state(sys.argv[2]))

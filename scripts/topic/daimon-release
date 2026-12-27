@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """daimon-release use REL        REL serves every Topic from now on: each crosses by itself between two of its turns. The way back is `use` of the
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
-                              also of the stopped ones, starting nothing. When one of all that fails nothing changes
+                              also of the stopped ones, starting nothing. When one of all that fails nothing changes. A unit that names
+                              `current` itself while its configuration names a release is first made to name that one: started again
+                              before its crossing, it runs what it ran
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 
@@ -10,8 +12,10 @@ import concurrent.futures
 import datetime
 import fcntl
 import json
+import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -55,15 +59,78 @@ def use(release):
         wrong = [f'{name}: {why}' for (name, _), why in zip(all_of_them, said, strict=True) if why]
     if wrong:
         sys.exit('\n'.join(wrong) + '\nNothing changed')
+    stays = {unit: text for name, at in all_of_them for unit, text in releases.half(name, at).items()}
+    was = {unit: unit.read_text() for unit in stays}
     link = releases.RELEASES / 'current'
     before = link.resolve().name if link.exists() else None
     new = releases.RELEASES / 'current.new'
-    new.unlink(missing_ok=True)
-    new.symlink_to(release)
-    new.replace(link)
-    with open(releases.RELEASES / 'deploy-log.txt', 'a') as log:
-        log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: {before} -> {release}\n')
+    told = []  # to end: from here it is looked at once, before the switch, and after it there is nothing to leave half way
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda n, _: told.append(signal.Signals(n).name))
+    link_was = named(link)
+    try:
+        written(stays)
+        new.unlink(missing_ok=True)
+        new.symlink_to(release)
+        if told:
+            raise InterruptedError(told[0])
+        new.replace(link)
+    except BaseException as e:  # noqa: BLE001 - what it left is looked at, not supposed
+        why = f'{type(e).__name__}: {e}'
+        try:
+            link_is = named(link)
+        except OSError as e:
+            link_is = e
+        if link_is == link_was:
+            sys.exit(f'{why}. {put_back(was)}')
+        if not isinstance(link_is, tuple) or link_is[0] != release:
+            sys.exit(f'{why}. It is not known whether {release} serves now: look at {link}. '
+                     f'Units that name the release of their configuration stay so: {", ".join(u.stem for u in stays) or "none"}')
+        print(f'{why}, after the switch')
+    try:
+        with open(releases.RELEASES / 'deploy-log.txt', 'a') as log:
+            log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: {before} -> {release}\n')
+    except OSError as e:
+        print(f'deploy-log.txt does not say this switch: {e}')
+    if stays:
+        print(f'{", ".join(u.stem for u in stays)}: named `current`, and until their crossing name the release of their configuration')
     print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
+
+
+def named(link):
+    """What `current` is: another link with the same name is another one."""
+    try:
+        return os.readlink(link), (at := link.lstat()).st_ino, at.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def put_back(was):
+    """The units as they were, where `current` is still what it was. What it says is what there is."""
+    left = []
+    for path, text in was.items():
+        try:
+            if path.read_text() != text:
+                releases.put(path, text)
+        except OSError as e:
+            left.append(f'{path.stem} could not be put back, and may name the release of its configuration ({e})')
+    try:
+        reload(was)
+    except (OSError, subprocess.SubprocessError) as e:
+        left.append(f'systemd was not told of the units: systemctl --user daemon-reload ({e})')
+    return '`current` is as it was, but ' + '; '.join(left) if left else 'Nothing changed'
+
+
+def written(units):
+    """These units, as systemd knows them too: it starts what it read last."""
+    for path, text in units.items():
+        releases.put(path, text)
+    reload(units)
+
+
+def reload(units):
+    if units:  # in a session of its own: a Ctrl-C is for this program, which looks at it when it can
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True, timeout=120, start_new_session=True)
 
 
 def ctl(*args):

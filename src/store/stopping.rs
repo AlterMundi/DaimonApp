@@ -399,6 +399,13 @@ mod tests {
     fn the_held_carries_are_read_by_their_key() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(&tmp.path().join("carry.sqlite"), &[100], &defaults()).unwrap();
+        // Families that nothing writes, next to the one that is read.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.unclassified_bot_state")
+            .unwrap();
         for near in ["stop_held_carry", "stop_held_carry;x", "stop_held_carrz:x"] {
             store.save_bot_state(near, "100:9").unwrap();
         }

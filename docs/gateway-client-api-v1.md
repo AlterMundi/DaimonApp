@@ -306,6 +306,10 @@ not known. `local_turn` is the turn it is bound to now, or null. The receipt,
 list, trace and Telegram reads of the web adapter carry the same
 `instructions`; the phase of a route is read only for an instruction that no
 read has named (`GatewayClientV1.status`).
+A Telegram message without a route says only what its own row proves: that its
+delivery is not confirmed, or that it is held. `journaled` proves that Gateway
+kept it for the engine that owns the conversation, not that a session has it,
+so the page shows no state for it.
 `?instructions=ID,ID` (at most
 128) returns only that, for instructions already read. `topic` is the owner's
 topic identity when the event's session is one of the owner's bindings. It has
