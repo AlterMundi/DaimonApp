@@ -2492,9 +2492,12 @@ fn a_new_session_of_a_project_waits_for_what_its_harness_runs() {
     s.serve(&alpha, "four done");
     assert!(!s.ended.contains(&alpha), "it was ended on no word");
     s.sent.retain(|(_, r)| !matches!(r, Request::Rest));
-    // The question before may be the one that is still without an answer.
-    for _ in 0..3 {
+    // What it is reminded of is served, and it is asked again between two.
+    for _ in 0..5 {
         s.advance(MINUTE);
+        while !waits(&s, &alpha) {
+            s.serve(&alpha, "still at it");
+        }
     }
     rests(&mut s, &alpha, None);
     assert!(s.ended.contains(&alpha));
