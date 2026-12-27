@@ -1472,15 +1472,16 @@ def v34():
         r = ended(h, 61, 'aborted')
         back()
         time.sleep(6)
-        classes = [c['stopped'] for c in cli(x.store, 'classes') if c['class'] == r['class']]
+        classes = [c.get('stopped') for c in cli(x.store, 'classes') if c['class'] == r['class']]
         first = {'events': [e for e in events(x, 61) if e in ('begun', 'flipped', 'aborted')], 'why': r['why'], 'person': r['person'], 'asked': [a['id'] for a in r['asked']] == [obligation(x, pears)[0][0]],
                  'said': posts(x, 61), 'told': told(x, pears), 'classes': classes, 'alerts': h.told(), 'woken': x.harness_read('another conversation commissioned something to')}
         assert first == {'events': ['begun', 'aborted'], 'why': 'withdrawn', 'person': False, 'asked': True, 'said': [], 'told': [], 'classes': [None], 'alerts': [], 'woken': 0}, first
+        # The one withdrawn crosses as what was said, and nothing runs it.
         [plums] = commissions(x, h, ('Orchard', 'plums'))
         wait('the next one opens it', lambda: x.harness_read('the plums is done'), 400)
         wait('its scenario', lambda: move_of(h, 61)['scenario'] == 'passed', 90)
         time.sleep(5)
-        counts = {'state': stands(x, plums), 'ran': [ran(h, 61, w) for w in ('pears', 'plums')], 'opened': len(posts(x, 61, OPENED)), 'old_turns': turns(x, since)}
+        counts = {'state': stands(x, plums), 'ran': [x.harness_read('the pears is done'), ran(h, 61, 'plums')], 'opened': len(posts(x, 61, OPENED)), 'old_turns': turns(x, since)}
         assert counts == {'state': 'done', 'ran': [0, 1], 'opened': 1, 'old_turns': 0}, counts
         report('V34 a move whose only commission is withdrawn under way ends before the flip, with nobody told, and the next commission opens the Topic', {**first, **counts})
 

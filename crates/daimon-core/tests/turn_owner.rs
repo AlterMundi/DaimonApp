@@ -712,7 +712,7 @@ fn a_worker_that_fails_its_probe_does_not_hold_a_stop() {
     other(&mut s, false);
     starts(&mut s);
     s.advance(600);
-    assert_eq!(s.ended, [sid.clone()], "nobody finds out");
+    assert_eq!(s.ended, std::slice::from_ref(&sid), "nobody finds out");
     s.exit(&sid);
     assert_eq!(starts(&mut s), 1);
     other(&mut s, true);
