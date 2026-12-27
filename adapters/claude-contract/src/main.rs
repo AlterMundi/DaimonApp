@@ -155,8 +155,12 @@ pub const BILLED_ELSEWHERE: [(&str, &str); 1] = [("CLAUDE_CODE_DISABLE_FAST_MODE
 /// When a safety filter flags a request, Claude Code runs it again on an older
 /// model and the session stays there, with nobody told (#2048). A daimon never
 /// changes its model by itself (Nicolás, 2026-12-27): the flagged turn ends
-/// with its refusal instead.
-pub const KEEPS_ITS_MODEL: (&str, &str) = ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
+/// with its refusal instead. The second is the same for an account without
+/// access to the chosen model.
+pub const KEEPS_ITS_MODEL: [(&str, &str); 2] = [
+    ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1"),
+    ("CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK", "1"),
+];
 
 /// Claude Code's auto-memory (its own memory directory under the seat's
 /// configuration, and its background consolidation, auto-dream) competes

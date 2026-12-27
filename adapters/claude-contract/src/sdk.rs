@@ -608,10 +608,8 @@ impl Sdk {
         // The last: Claude says when its session is idle (`runs`).
         for (name, value) in crate::BILLED_ELSEWHERE
             .into_iter()
-            .chain([
-                crate::KEEPS_ITS_MODEL,
-                ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
-            ])
+            .chain(crate::KEEPS_ITS_MODEL)
+            .chain([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])
             .map(|(name, value)| (name, value.to_string()))
             .chain(waits())
         {
