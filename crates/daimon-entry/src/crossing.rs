@@ -245,10 +245,12 @@ impl Crossing {
         Ok(())
     }
 
-    /// Its release opened.
+    /// Its release opened: whatever could not start before is over.
     fn opened(&self) -> Result<(), String> {
         let mut record = read(&self.record)?;
         let own = name(&self.own);
+        record.rest.remove("silent");
+        record.rest.remove("said");
         record.refused = record.refused.filter(|r| r.release != own);
         record.rest.remove("trying");
         record.opened = Some(own);
@@ -256,14 +258,15 @@ impl Crossing {
     }
 
     /// This entry serves now: whether its release opened is seen here from
-    /// now on ([`Trial`]). One that did not ends this process.
+    /// now on ([`Trial`]). One that did not ends this process, unless it had
+    /// opened before and only what was said is to be taken away.
     pub(crate) fn watch_serving(self: &Arc<Self>, handle: &HostHandle, conversation: &str) {
         self.serves.store(true, Ordering::Relaxed);
         let (this, handle) = (self.clone(), handle.clone());
         let id = ConversationId::new(conversation);
         std::thread::spawn(move || {
             let mut trial = Trial::new(Instant::now());
-            while this.is_tried().unwrap_or(true) {
+            while read(&this.record).map_or(true, |r| watched(&r, &name(&this.own))) {
                 std::thread::sleep(Duration::from_millis(500));
                 let id = id.clone();
                 let ask = move |core: &mut Core, now: Timestamp| (core.stands(&id), now);
@@ -276,6 +279,9 @@ impl Crossing {
                         if let Err(e) = this.opened() {
                             eprintln!("daimon-entry: that it opened is not written yet: {e}");
                         }
+                    }
+                    Seen::DidNot(_) if !this.is_tried().unwrap_or(true) => {
+                        trial = Trial::new(Instant::now());
                     }
                     Seen::DidNot(why) => {
                         eprintln!("daimon-entry: {why}");
@@ -311,7 +317,13 @@ impl Crossing {
     /// What `start-topic` wrote of the last starts: that this entry keeps
     /// ending after its release opened, in words.
     pub(crate) fn keeps_ending(&self, now_ms: u64) -> Option<String> {
-        let starts = &read(&self.record).ok()?.rest.remove("starts")?["at"];
+        let mut record = read(&self.record).ok()?;
+        if let Some(why) = nobody(&record, &name(&self.own), false) {
+            return Some(format!(
+                "whether a release can take it was not known: {why}"
+            ));
+        }
+        let starts = &record.rest.remove("starts")?["at"];
         let recent = |at: &&Value| at.as_u64().is_some_and(|at| at + HOUR_S > now_ms / 1000);
         let recent = starts.as_array()?.iter().filter(recent).count();
         (recent >= STARTS).then(|| format!("{} started {recent} times in an hour", name(&self.own)))
@@ -339,6 +351,12 @@ impl Crossing {
     pub(crate) fn failing(&self, handle: &HostHandle, now_ms: u64) -> Option<(bool, String)> {
         if let Some(r) = self.stays() {
             return Some((true, format!("{} did not open: {}", r.release, r.why)));
+        }
+        // Tried again where no release could take it: that lasts until it opens.
+        if let Some(why) =
+            (read(&self.record).ok()).and_then(|r| nobody(&r, &name(&self.own), true))
+        {
+            return Some((true, format!("no release could take it: {why}")));
         }
         let (to, since) = self.current()?;
         let late = now_ms.saturating_sub(u64::try_from(since).ok()? * 1000) >= LATE_MS;
@@ -377,6 +395,21 @@ fn reads(release: &Path, config: &Path) -> Option<u64> {
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether it is still to be seen that this release opened: for the first time,
+/// or since the person was told that the conversation did not start.
+fn watched(record: &Record, own: &str) -> bool {
+    record.opened.as_deref() != Some(own) || record.rest.contains_key("said")
+}
+
+/// Why no release could take the conversation (`no`), or why that was not known
+/// often enough to be alerted, while this one is only tried.
+fn nobody(record: &Record, own: &str, no: bool) -> Option<String> {
+    let silent = record.rest.get("silent")?;
+    let alerted = no || silent["times"].as_u64() >= Some(STARTS as u64);
+    let lasts = record.opened.as_deref() != Some(own) && silent["no"] == json!(no) && alerted;
+    lasts.then(|| silent["why"].as_str().unwrap_or_default().to_string())
 }
 
 fn waits(handle: &HostHandle) -> String {

@@ -258,26 +258,23 @@ class Case(unittest.TestCase):
                 host.care('t60', {'conversation': '100:60', 'name': 'x'})
             self.assertEqual((tell.call_count, opens.call_count), (says, 0), told)
 
-    def test_only_what_a_launcher_left_stopped_is_started_again(self):
-        """Neither what a person closed or stopped, nor what is of another `current`, nor one where the release before goes on."""
-        now = releases.current()
-        mark = {'release': now[0], 'since': now[1], 'why': 'w'}
-        cases = {'t60': ({'refused': {**mark, 'stopped': True}}, 'enabled', 'down', True), 't61': ({'refused': {**mark, 'stopped': True}}, 'disabled', 'down', False),
-                 't62': ({'silent': {'no': True}}, 'enabled', 'down', False), 't63': ({'refused': mark}, 'enabled', 'down', False),
-                 't64': ({'refused': {**mark, 'since': 1, 'stopped': True}}, 'enabled', 'down', False), 't65': ({'refused': {**mark, 'stopped': True}}, 'enabled', 'up', False)}
-        started = []
-        for name, (kept, *_) in cases.items():
-            (self.at(name) / 'release.json').write_text(json.dumps({'opened': 'core-old', **kept}))
-
-        def systemctl(what, unit):
-            if what == 'start':
-                started.append(unit)
-            return mock.Mock(stdout=cases[unit.removeprefix('daimon-')][1] + '\n')
+    def test_a_configuration_that_is_cut_is_in_the_alert_of_the_opener(self):
+        """Its Topic does not start, and whoever would give the alert of that reads where from this file: nothing of it is guessed."""
+        self.entry['alerts'] = ALERTS
         host = self.host()
-        with mock.patch.object(releases, 'topics', lambda: [(n, self.at(n)) for n in cases]), mock.patch.object(open_topic, 'systemctl', systemctl), \
-                mock.patch.object(releases, 'state', lambda unit: cases[unit.removeprefix('daimon-')][2]):
-            host.left_stopped()
-        self.assertEqual((started, host.troubles), ([f'daimon-{n}' for n, c in cases.items() if c[3]], []))
+        whole = json.dumps({**self.entry, 'conversation': {'id': '100:60'}})
+        (self.state / 'daimon-open-topic').mkdir(exist_ok=True)
+        for text in (whole[:-9], '', '{}', '[]'):
+            (self.at() / 'entry.json').write_text(text)
+            with self.subTest(text=text[-9:]), mock.patch.object(open_topic, 'Host', return_value=host), mock.patch.object(open_topic, 'tick', lambda h: (h.entries(), h.entries())), \
+                    mock.patch.object(open_topic, 'publish', return_value=True) as publish:
+                host.troubles.clear()
+                self.assertEqual(open_topic.ticks({'model': 'model'}), 1)
+                self.assertEqual((publish.call_args.args[0], publish.call_args.args[1]['processing_state']), (ALERTS, 'open'))
+                self.assertIn('(1). First: entry.json of t60 cannot be read', publish.call_args.args[1]['summary'])
+                (self.at() / 'entry.json').write_text(whole)
+                host.troubles.clear()
+                self.assertEqual((open_topic.ticks({'model': 'model'}), publish.call_args.args[1]['processing_state']), (0, 'resolved'))
 
     def test_one_that_ends_while_it_says_it_does_not_say_it_twice(self):
         host, at, record = self.host(), self.at(), NEW('100:60', 'Garden')
@@ -398,6 +395,8 @@ class Case(unittest.TestCase):
             at = self.at(name)
             self.core(at, *docs)
             (at / 'opening.json').write_text(json.dumps({**NEW(f'100:{name[1:]}', 'x'), 'state': state, 'opened': [5], 'tries': int(state == 'opening')}))
+        # Its unit was stopped by hand while no release could take it, or it fell: neither is written anywhere, and it is the same.
+        (self.at('t61') / 'release.json').write_text(json.dumps({'opened': 'core-old', 'silent': {'no': True, 'told': True}}))
         units = {'daimon-t61-relay', 'daimon-t65-relay', 'daimon-t65'}
         self.assertEqual(self.tick(self.host(), units=units), ['t61', 't63', 't66'])
         self.assertEqual(owed(self.at('t61') / 'core/core.sqlite'), {'not_taken': 1, 'turns': 0, 'unpublished': 0, 'creating': 0})

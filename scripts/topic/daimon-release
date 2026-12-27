@@ -224,7 +224,8 @@ def look(topic):
     refused = kept.get('refused') if releases.names(kept.get('refused'), now) else None
     active = ctl('show', '-p', 'ActiveState', '--value', at.name)
     if active in ('inactive', 'failed'):
-        if refused:
+        # `stopped` is of a launcher from before, which left the Topic so whatever `current` is since: nothing starts it.
+        if refused or (refused := kept.get('refused') or {}).get('stopped'):
             return {**value, 'state': 'down: it did not open', 'why': refused['why']}
         if not (releases.UNITS / f'{at.name}.service').exists():
             return {**value, 'state': 'down: it has no units', 'why': 'whoever opens it could not (open_topic.py status)'}

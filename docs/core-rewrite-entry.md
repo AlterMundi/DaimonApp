@@ -1656,12 +1656,15 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   it again, and it asks the same, without an end: once what was wrong is repaired the Topic opens by itself. After a no it waits ten minutes, and tells it at once
   (`release_refused`). What is not known is asked again after 30 seconds; of a release that is tried it is one of the three tries. After five in a row (7.5 minutes where
   the first question has no answer; 18 at the very most) it is told too (`entry_ends`, which says how to choose another release), and from then on the pause doubles up to
-  the same ten minutes. `use` ends the pause. The alert stays open until the Topic opens. The person reads one message in the Topic that no release can
-  take it, or that it is not known, each once until it opens, and one when it starts again. None has the reason: that is in the alert (the same incident, with the last
-  one), in `status` and in the log. A message is noted before it is sent: only one that surely was not sent (it made no connection, Telegram's limit, or the
+  the same ten minutes. `use` ends the pause. After a pause of ten minutes `current` has its three tries again, as it may be the one that was repaired. The alert stays open until the Topic
+  opens, with the first reason; the last one is in `status` and in the log. The person reads one message in the Topic that no release can
+  take it, or that it is not known, each once until its entry sees that it opened (`said` in `release.json`), also when that is the release of before; one from before this does not take that away, and
+  a second failure of the same kind is not said there again, only alerted. Neither message has the reason, and none says that it is back: it answers what was kept. A message is noted before it is sent: only one that surely was not sent (it made no connection, Telegram's limit, or the
   relay's own `relay: not_sent`) is sent again, and one that may have arrived is never said to have been told, neither there nor in `status` (`silent` in `release.json`).
-  What a person stopped or closed is not asked: its unit does not run, and nothing here starts it. A Topic that a launcher from before this left stopped
-  (`stopped` in `refused`, which nothing writes any more) is started by the next tick of `open_topic.py`, if its unit is still enabled. Questions are asked only at a crossing: a release
+  A stop is what is written: the person's Stop, which holds every turn also after a start, `close`, and `moves.stay` for a Topic of the old engine. A unit stopped by hand is
+  as one that fell: the opener starts it again if it has unfinished work. Nothing here starts one that is closed, nor a Topic that a launcher from before this left stopped
+  (`stopped` in `refused`, which nothing writes any more): `status` names that one as down, with its reason. One whose `entry.json` cannot be read has nowhere to say it:
+  the alert of what opens the Topics (`topic-opener`) names it. Questions are asked only at a crossing: a release
   is never asked about what it wrote itself, so an ordinary restart asks none.
   The 60 seconds: on a made store of 100 MB and 94,000 records, larger than the largest one that is served (90 MB), with four times more work than
   CPUs on the host, `takes-over` takes 3.5 to 4.8 seconds and `rollback-check` 6.7 to 7.5; the time grows with the store, so one eight times as large still fits.
@@ -1670,7 +1673,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 - **A relay that does not come up** later, in the release that already opened, keeps nothing down: the entry serves without
   it, and after a minute there is one alert (`relay_down`), until it is back.
 - **`status`** counts the Topics on another release, those that did not open, those that are down (they do not run or do not
-  answer, and nobody closed them), which are also those that no release can take, and says why, also when the first crossing left them so. Whoever watches the host reads those counts (`--json`).
+  answer, and nobody closed them), which are also those that no release can take, and says why. Whoever watches the host reads those counts (`--json`).
 - **One that has not crossed** after a day has one alert (`release_behind`), with
   what it waits for. It is never forced, and it goes on working.
 - **What outlives a crossing**: whatever runs in a session or unit of its own
@@ -1680,14 +1683,9 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2 is kept for the person's pause of everything (#2032). 3: the conversations kept for projects.
 - **A new setting that the release before would refuse does not go in `entry.json`** while one can go back to that release: it has a file of its own
   beside it, which that release never looks at, as `projects.json`. What a way back needs besides, the new release does when it leaves, at rest.
-- **The first crossing** of a Topic whose files name a release:
-  `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
-  runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs, the same processes for 5 seconds.
-  - **Until its stop is confirmed nothing is undone**, whatever interrupts it: what serves is looked at, never supposed. Files are put back only
-    with both units down. A new release that has taken work is not stopped to go back: it stays, that is said (exit 3), and a second run ends it.
-  - **`use` closes the interval before it**: a unit that names `current` itself while its `entry.json` names a release is made to name that one
-    before `current` moves, so a restart runs what ran. They are put back only where `current` is proven to be what it was, under the lock of `use`:
-    ended or failing after the switch, or with a `current` that cannot be read, they stay, and it says which of these it is.
+- **A Topic whose files name a release** follows none. Before `use` moves `current`, a unit that names `current` itself while its `entry.json` names a release
+  is made to name that one, so a restart runs what ran. They are put back only where `current` is proven to be what it was, under the lock of `use`:
+  ended or failing after the switch, or with a `current` that cannot be read, they stay, and it says which of these it is.
 - **A stop from outside** (`deploy-topic.sh --close`, `--halt`), which asks nothing of the entry that an earlier release does not have: after the readings
   of the gate every process of its cgroup is stopped (SIGSTOP), its store, its processes and its transcripts are read once more, and it is ended without running again, or they all go on.
   The processes and never the cgroup: systemd starts what it starts of a unit inside it and waits for that, so a frozen one hangs the manager of all.

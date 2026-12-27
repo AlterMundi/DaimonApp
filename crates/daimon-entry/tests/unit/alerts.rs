@@ -1140,51 +1140,6 @@ fn a_version_that_is_not_qualified_is_one_episode() {
     assert!(state.active.is_empty());
 }
 
-/// Why no release serves a conversation changes while that lasts: its one
-/// incident says the last of it, and the general is told once.
-#[test]
-fn a_refused_release_says_its_last_reason_in_the_same_incident() {
-    let mut state = State::default();
-    let look = |state: &mut State, reason: Option<&str>, at: u64| {
-        let found = reason.map(|r| (Kind::ReleaseRefused, r.to_string()));
-        decide(
-            &alerts(),
-            &topic(),
-            state,
-            &found.into_iter().collect(),
-            None,
-            at,
-        )
-    };
-    assert!(look(&mut state, Some("no adapter"), 1_000));
-    assert!(!look(&mut state, Some("no adapter"), 2_000));
-    assert!(!look(&mut state, Some(CONTINUES), 3_000));
-    assert!(look(&mut state, Some("a store of later"), 4_000));
-    assert!(look(&mut state, None, 5_000));
-    let said: Vec<_> = (state.outbox.iter())
-        .map(|p| {
-            let summary = p.payload["summary"].as_str().unwrap_or_default();
-            (
-                p.payload["revision"].as_u64().unwrap_or_default(),
-                p.payload["processing_state"].clone(),
-                summary.contains("a store of later"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        said,
-        [
-            (1, json!("open"), false),
-            (2, json!("open"), true),
-            (3, json!("resolved"), false)
-        ]
-    );
-    let incidents: std::collections::BTreeSet<_> =
-        state.outbox.iter().map(|p| &p.incident).collect();
-    assert_eq!(incidents.len(), 1);
-    assert!(state.outbox[1].notice.is_none());
-}
-
 /// What refuses a release may be long, with several paths in it. The contract
 /// refuses a longer text whole, and the notice would reach nobody.
 #[test]
