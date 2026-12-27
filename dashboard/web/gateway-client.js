@@ -21,6 +21,16 @@
     "topic.events": Object.freeze(["GET", "gateway/v1/topics/{topic}/events"]),
     "stream.events": Object.freeze(["GET", "gateway/v1/stream"]),
   });
+  // The words of instructionStatus in the contract.
+  const STATUSES = Object.freeze(["taken", "carried", "received", "queued", "submitting", "steering", "retained_unsent",
+    "accepted", "uncertain", "rejected", "cancelled"]);
+  // The status every place shows for an original: what the provider says of its
+  // instruction. Its route's own phase is read here only, and only while no
+  // read has named that instruction. A word this page does not know is unknown.
+  function status(now, route) {
+    if (now) return STATUSES.includes(now.status) ? now.status : "unknown";
+    return route?.transport_phase ?? route?.phase;
+  }
   // The client surface this page writes from, with a coarse device class.
   // The same page hosted in Holodeck is Holodeck; a spoken original is voice.
   // It is context for the daimon ("From: DaimonApp web (phone)"), not authority.
@@ -39,6 +49,8 @@
     api: 1,
     routes,
     client,
+    STATUSES,
+    status,
     // original.list; without a window it is the newest page.
     list(window) {
       if (!window) return ORIGINALS;

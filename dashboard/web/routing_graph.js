@@ -28,7 +28,7 @@ window.RoutingGraph = (() => {
         const id="route:"+route.instruction;
         const lane=route.target?"session:"+JSON.stringify(route.target):"session-label:"+route.label;
         const relation={new:"New task",amends:"Correction",context:"Context"}[route.relation?.kind]||"Routed input";
-        this.put(id,{lane,laneLabel:"#"+route.label,kind:"route",title:relation+" → #"+route.label,text:route.forwarded_original,status:route.transport_phase||"Retained route",inspect:{input:value.id}});
+        this.put(id,{lane,laneLabel:"#"+route.label,kind:"route",title:relation+" → #"+route.label,text:route.forwarded_original,status:window.GatewayClientV1.status(value.instructions?.[route.instruction],route)||"Retained route",inspect:{input:value.id}});
         this.edge("decision:"+value.id,id,"routed");
         for(const result of [...(route.results||[])].reverse()) {
           this.result({id:result.source,label:"#"+route.label,kind:"worker_result",preview:result.text_excerpt,...result},lane);

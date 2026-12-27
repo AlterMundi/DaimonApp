@@ -266,7 +266,7 @@ the scenarios across the bodies.
 - Core (35): `tg-stickers`, `tg-callback-buttons`, `cmd-fork`, `cmd-cd-pwd`, `cmd-codex-passthrough`, `cmd-history-sessions`, `cmd-retry-pending`, `cmd-stop-args`, `cmd-plan`, `cmd-default`, `cmd-login`, `cmd-never-used`, `cmd-icon`, `cmd-allow-deny`, `cmd-limits-lane-restart`, `orig-handoff-ack`, `route-semantic`, `route-private-projection`, `h-claude-native-renewal`, `h-native-account`, `c-conversation-requests`, `c-coordination-graph`, `c-dialogue`, `g-goal-recovery`, `hb-lane-session-progress`, `hb-readiness-resources`, `hb-sysops-window`, `al-alerts-repair`, `al-supervision-projection`, `ob-observer`, `ob-cards-activity`, `ob-presentation`, `ob-ascii`, `web-voice-live`, `adapter-home-kit`.
 - Ecosystem (31): `app-coordination-graph`, `app-heartbeat-view`, `app-traffic-meter`, `app-session-brief`, `app-school-mission`, `td-reactions`, `voice-live-openai`, `voice-native`, `voice-codex`, `voice-qwen-dialogue`, `voice-studio`, `voice-sonic`, `avatar-mission`, `companion`, `visual-reference`, `nexus-operator`, `client-android`, `client-ios`, `model-registry`, `parity-soak`, `matrix-operator-script`, `routing-eval`, `deploy-teledaimon`, `alerts-hosted-runtime`, `dmk-embedding-health`, `matrix-tribu-human`, `home-browser-desktop`, `bitacora-desk`, `cluster-codex-renewal`, `desktop-x11`, `integrators-activity`.
 
-Counts: keep 198, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 10; v1 122 rows, 106 shown on the production entry, 16 missing.
+Counts: keep 199, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 10; v1 122 rows, 106 shown on the production entry, 16 missing.
 
 ## A. DaimonGateway core
 
@@ -498,8 +498,9 @@ Counts: keep 198, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 1
 
 | id | scenario (Given / When / Then) | owner | class | basis | gate | test scenarios (do not count) | open | production | status | used | set | decision |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| app-sessions-miniapp | Given an owner in Telegram, when they open the sessions Mini App, then they see and pick their conversations | DaimonApp | keep | P | ecosystem | — | — |
+| app-sessions-miniapp | Given an owner in Telegram, when they open the sessions Mini App, then they see and pick their conversations: the last 24 hours follow the later activity of either engine, and every topic the stream has a message of opens, read only while it has no destination | DaimonApp | keep | P | ecosystem | — | — |
 | app-conversation-surface | Given a session, when the human types in DaimonApp, then the message reaches the native conversation and the reply streams back | DaimonApp | keep | P | ecosystem | — | — |
+| app-answer-full-text | Given an answer longer than the 4000 characters the stream keeps, when it is read in the web app, then its whole text is there, also with Telegram off. Until then the page says that it is cut | Rewrite | keep | P | ecosystem | — | web: missing for what the new core writes; it needs the full text published beside the stream |
 | app-home-auth | Given a paired human, when they sign in through the Home, then owner access is granted only to their pair | Homes / access | keep | P | ecosystem | — | — |
 | app-files | Given a conversation, when files are attached or produced, then they are listed and downloadable | DaimonApp | keep | P | ecosystem | — | — |
 | app-alert-cards | Given open incidents, when the human opens the app, then alert cards and notices show with ack | Alerts | keep | P | ecosystem | — | — |
