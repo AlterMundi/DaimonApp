@@ -78,6 +78,9 @@ pub struct ConversationView {
     /// Paused by the loop brake, with its reason, until a human message or
     /// a new external result (#1636).
     pub loop_paused: Option<LoopPause>,
+    /// What lets it, or its goal, go on while something of these holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifted_by: Option<String>,
     /// Held for its failed automatic turns, until a person writes or a turn
     /// completes (#1833).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -729,6 +732,7 @@ impl Core {
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
                     loop_paused: c.automatic.paused.clone(),
+                    lifted_by: self.lifted_by(c).map(String::from),
                     failures_held: c.automatic.failing.clone(),
                     failures_retry_at: c.automatic.failures.retry_at,
                     failures_trial: (c.automatic.failing.as_ref()).map(|_| self.trial_told(c)),

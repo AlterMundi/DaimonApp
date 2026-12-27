@@ -2216,18 +2216,20 @@ impl Core {
                     // The session never resets the brake's counters: while
                     // they are spent the brake still binds, and the human
                     // is told.
-                    if self.loop_braked(&conv) {
-                        self.notice_home(
-                            &conv.id,
-                            Vec::new(),
-                            "The loop brake still holds this goal: it goes on after the next message, request or result (or /goal resume).".into(),
-                        );
+                    if let Some(held) = self.still_held(&conv.id) {
+                        self.notice_home(&conv.id, Vec::new(), held);
                     }
                 }
                 // The turn works for the current goal from now on.
                 self.continuation_follows(live.as_ref(), &conv.id);
                 match self.state.goals.get(&conv.id) {
-                    Some(g) if g.status == GoalStatus::Active => ok(Some(goal_view(Some(g))), None),
+                    // The session reads what the human does.
+                    Some(g) if g.status == GoalStatus::Active => ControllerReply::Ok {
+                        goal: Some(goal_view(Some(g))),
+                        consultation: None,
+                        topic: None,
+                        note: self.still_held(&conv.id),
+                    },
                     _ => refused(ControllerRefusal::NoGoal),
                 }
             }

@@ -373,6 +373,129 @@ fn a_chain_that_feeds_itself_is_paused_on_a_harness_without_goals() {
     assert_eq!(inputs.len(), 2, "the held return and the human's message");
 }
 
+/// As an entry computes it (#1886): 50 on the pool, 500 on any other.
+fn by_account() -> Sim {
+    let config = CoreConfig {
+        automatic_limits: [("pool".into(), 50), ("other".into(), 500)].into(),
+        ..config()
+    };
+    let caps = Capabilities {
+        steer: false,
+        ..caps()
+    };
+    Sim::with(config, Store::memory().unwrap(), caps)
+}
+
+/// Rounds of c1 that consults c2 again from each return, until it is paused
+/// or `n` were done: how many were, with the last answer waiting to be read.
+fn rounds(s: &mut Sim, alpha: &SessionId, beta: &SessionId, n: usize) -> usize {
+    let (mut turn, _) = s.start(alpha);
+    for i in 0..n {
+        // Two of each turn: more than one answer waits at the bound.
+        consult(s, alpha, &turn);
+        consult(s, alpha, &turn);
+        s.complete(alpha, &turn, "asked");
+        while s
+            .sent
+            .iter()
+            .any(|(x, r)| x == beta && matches!(r, Request::Prepare { .. }))
+        {
+            s.serve(beta, &format!("thought {i} at {}", s.now));
+        }
+        s.advance(1_000);
+        if paused(s).is_some() {
+            return i;
+        }
+        turn = s.start(alpha).0;
+    }
+    s.complete(alpha, &turn, "enough");
+    n
+}
+
+fn lifted_by(s: &Sim) -> Option<String> {
+    let mut all = s.obs().conversations.into_iter();
+    all.find(|v| v.id == c("c1")).unwrap().lifted_by
+}
+
+/// The bound is the one of the harness the conversation is on: 50 rounds are
+/// nothing outside the pool, and pause on it. What the pause says lifts it
+/// does, `goal_resume` answers the same and lifts nothing, and the person's
+/// message delivers every answer that waited.
+#[test]
+fn the_automatic_limit_is_of_the_harness_the_conversation_is_on() {
+    let mut s = by_account();
+    let alpha = s.conversation("c1", "other");
+    let beta = consultable(&mut s);
+    s.say("c1", "sort it out with c2");
+    assert_eq!(rounds(&mut s, &alpha, &beta, 60), 60);
+    assert_eq!((paused(&s), lifted_by(&s)), (None, None));
+
+    let mut s = by_account();
+    let alpha = s.conversation("c1", "pool");
+    let beta = consultable(&mut s);
+    s.say("c1", "sort it out with c2");
+    assert_eq!(rounds(&mut s, &alpha, &beta, 60), 50);
+    let why = paused(&s).unwrap();
+    assert!(why.starts_with("50 rounds of requests to other"), "{why}");
+    let lifts = lifted_by(&s).unwrap();
+    assert!(lifts.contains("neither goal_resume nor the answers"));
+    let told = |s: &Sim, text: &str| s.obs().deliveries.iter().any(|d| d.text.contains(text));
+    assert!(told(&s, &format!("Paused: {why}. ")) && told(&s, &lifts));
+    let waiting: Vec<_> = (s.obs().originals.into_iter())
+        .filter(|o| o.conversation == c("c1") && o.phase == Phase::Queued)
+        .map(|o| o.id)
+        .collect();
+    assert!(waiting.len() > 1, "{waiting:?}");
+
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "write".into(), Author::Core)
+        .unwrap();
+    s.drain();
+    let ControllerReply::Ok { note, .. } = by_token(&mut s, ControllerOp::GoalResume) else {
+        panic!("refused");
+    };
+    let note = note.unwrap();
+    assert!(note.contains(&why) && note.ends_with(&lifts), "{note}");
+    assert!(told(&s, &note), "the person reads another thing");
+    assert!(s.take_prepare(&alpha).is_none(), "goal_resume lifted it");
+
+    s.say("c1", "go on");
+    assert_eq!((paused(&s), lifted_by(&s)), (None, None));
+    let mut served = Vec::new();
+    while let Some((turn, inputs)) = s.take_prepare(&alpha) {
+        s.event(&alpha, AdapterEvent::Prepared { turn: turn.clone() });
+        served.extend(inputs.iter().map(|i| i.original.clone()));
+        s.complete(&alpha, &turn, "noted");
+        if waiting.iter().all(|o| served.contains(o)) {
+            break;
+        }
+    }
+    assert!(waiting.iter().all(|o| served.contains(o)), "{served:?}");
+}
+
+/// Each pause says only what lifts it.
+#[test]
+fn what_lifts_a_pause_is_told_by_its_cause() {
+    // A stall: also the end of its own background work.
+    let mut s = brake_only();
+    let sid = with_goal(&mut s);
+    work_times(&mut s, &sid, 5, Some(false));
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert!(lifted_by(&s).unwrap().contains("background work"));
+    // A backstop: a new answer, and not that.
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    let lifts = lifted_by(&s).unwrap();
+    assert!(lifts.contains("a new answer") && !lifts.contains("background"));
+    // Failed turns: one that completes.
+    let mut s = sim(caps());
+    held_after_rounds(&mut s);
+    assert!(lifted_by(&s).unwrap().contains("a turn that completes"));
+}
+
 /// Several consultations from one human turn are one request, not a loop:
 /// every return is served.
 #[test]

@@ -66,6 +66,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 
 import own_processes
 from harness import run
@@ -197,6 +198,17 @@ def braked_and_lifted(x, start):
     start(x)
     braked = wait('braked', lambda: [o for o in published(x) if o['phase'] == 'loop_brake'], 60)
     assert braked[0]['revision'] == 1, braked
+    # The alert and the notice in the topic say the same: why, and what lifts it.
+    [view] = [c for c in x.observe()['conversations'] if c.get('loop_paused')]
+    why, lifts = view['loop_paused']['reason'], view['lifted_by']
+    assert why in braked[0]['summary'] and lifts in braked[0]['action'], braked
+    assert 'goal_resume does not lift it' in lifts, lifts
+    if x.texts('Reply: '):  # else no person wrote yet, and the notice waits for the first who does
+        [notice] = wait('the notice', lambda: x.texts('Paused: '), 30)
+        assert why in notice and lifts in notice, notice
+    with urllib.request.urlopen(x.status + '/v1/health', timeout=10) as r:
+        limit = json.loads(r.read())['automatic_limit']
+    assert (limit['value'], limit['from']) == (3, 'written in entry.json'), limit
 
     def seen():
         now = x.observe()

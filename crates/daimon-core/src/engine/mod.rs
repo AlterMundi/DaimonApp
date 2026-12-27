@@ -148,6 +148,9 @@ pub struct CoreConfig {
     /// new external result, before it pauses (the loop brake, #1636):
     /// continuations of a goal no human set, and rounds of consultations.
     pub automatic_limit: u32,
+    /// The same for a conversation on one of these harnesses, instead of
+    /// `automatic_limit`: it follows the harness it is on.
+    pub automatic_limits: BTreeMap<String, u32>,
     /// How long after each failed turn a conversation held for its failed
     /// automatic turns (#1833) tries one thing that waits, the last wait
     /// repeated: a failure that ends by itself needs no person to go on.
@@ -240,6 +243,7 @@ impl Default for CoreConfig {
             progress_message: false,
             shown_to: None,
             automatic_limit: 50,
+            automatic_limits: BTreeMap::new(),
             failure_trials_ms: [30, 60, 120, 360].map(|m| m * 60 * 1000).into(),
             consult_chain_limit: 5,
             human_goal_limit: 500,

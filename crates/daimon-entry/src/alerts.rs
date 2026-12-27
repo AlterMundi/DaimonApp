@@ -359,8 +359,19 @@ pub(crate) fn failing(
         .iter()
         .find(|g| g.conversation.as_str() == conversation)
         .filter(|g| g.status == GoalStatus::Active);
-    if conv.is_some_and(|c| c.loop_paused.is_some()) || goal.is_some_and(|g| g.braked.is_some()) {
-        out.insert(Kind::LoopBrake, "loop_brake".into());
+    // Why, and in a second line what lifts it, both in the core's words.
+    let paused = conv
+        .and_then(|c| c.loop_paused.as_ref())
+        .map(|p| p.reason.as_str());
+    let braked = goal
+        .and_then(|g| g.braked.as_ref())
+        .map(|b| b.reason.as_str());
+    if let Some(why) = paused.or(braked) {
+        let lifts = conv.and_then(|c| c.lifted_by.as_deref());
+        out.insert(
+            Kind::LoopBrake,
+            format!("{why}\n{}", lifts.unwrap_or_default()),
+        );
     }
     // The uninterrupted chain of the active goal's own failed
     // continuations (its revision, its session; stops are neutral, a
@@ -541,8 +552,8 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
             "Look at the log of its unit, daimon-NAME. The way back for all is `daimon-release use` of the release before. This ends once it has not happened so often for an hour.".into(),
         ),
         Kind::LoopBrake => (
-            format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
-            "Inspect the goal and the last continuations. A human message or a goal decision lifts it; this notice resumes nothing.".into(),
+            format!("The loop brake paused the new-core topic {name} or its goal: {}.", reason.lines().next().unwrap_or_default()),
+            format!("{} Nothing queued is lost; this notice resumes nothing.", reason.lines().nth(1).unwrap_or("Inspect the goal and the last continuations.")),
         ),
         Kind::GoalRecovery => (
             format!("A goal of the new-core topic {name} remains blocked: its last continuation failed ({reason})."),

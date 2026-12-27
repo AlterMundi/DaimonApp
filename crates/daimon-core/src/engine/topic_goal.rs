@@ -720,8 +720,11 @@ impl Core {
             "The goal was {what} (revision {}). Objective: {}",
             g.revision, g.objective
         );
-        if g.status == GoalStatus::Active && self.brake_holds(conversation) {
-            text.push_str(" The loop brake holds it until that conversation's next message.");
+        if g.status == GoalStatus::Active
+            && let Some(held) = self.still_held(conversation)
+        {
+            text.push(' ');
+            text.push_str(&held);
         }
         (ReportState::Done, text)
     }

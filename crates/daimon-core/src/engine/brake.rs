@@ -598,10 +598,18 @@ impl Core {
         }
     }
 
+    /// The automatic turns a conversation has on the harness it is on.
+    fn automatic_limit(&self, conv: &Conversation) -> u32 {
+        (conv.harness.as_ref())
+            .and_then(|h| self.config.automatic_limits.get(h.as_str()))
+            .copied()
+            .unwrap_or(self.config.automatic_limit)
+    }
+
     /// The conversation consulted on its own up to the bound: its returns
     /// wait in the queue.
     pub(crate) fn chain_spent(&self, conv: &Conversation) -> bool {
-        self.count_of(conv).consult_rounds >= self.config.automatic_limit
+        self.count_of(conv).consult_rounds >= self.automatic_limit(conv)
     }
 
     /// The last continuation was granted a moment ago: it did not wait, and
@@ -634,11 +642,15 @@ impl Core {
     /// The backstop the conversation reached, as the reason of its pause.
     fn spent(&self, conv: &Conversation) -> Option<String> {
         let (a, config) = (self.count_of(conv), &self.config);
-        let limit = if a.own_goal >= config.automatic_limit
-            || a.late_texts >= config.automatic_limit
-            || self.chain_spent(conv)
-        {
-            config.automatic_limit
+        let automatic = self.automatic_limit(conv);
+        // Before the others: less lifts it.
+        if self.chain_spent(conv) {
+            return Some(format!(
+                "{automatic} rounds of requests to other conversations, with nothing new from outside"
+            ));
+        }
+        let limit = if a.own_goal >= automatic || a.late_texts >= automatic {
+            automatic
         } else if a.continuations >= config.human_goal_limit {
             config.human_goal_limit
         } else {
@@ -659,6 +671,52 @@ impl Core {
         self.count_of(conv).paused.is_some()
             || self.stalled(conv).is_some()
             || self.spent(conv).is_some()
+    }
+
+    /// What lets a held conversation go on, as its notice, the answer of
+    /// `goal_resume` and the alert say it. None: nothing holds it.
+    pub(crate) fn lifted_by(&self, conv: &Conversation) -> Option<&'static str> {
+        let count = self.count_of(conv);
+        let goal = self.state.goals.get(&conv.id);
+        Some(if !self.loop_holds(conv) {
+            if count.failing.is_some() {
+                "It goes on after a person's message here, their decision on its goal (/goal resume) or a turn that completes; goal_resume does not lift it."
+            } else if goal.is_some_and(|g| g.braked.is_some()) {
+                "It goes on after a person's message here or goal_resume."
+            } else {
+                return None;
+            }
+        } else if count.failing.is_some() {
+            "It is also held for failed turns: a person's message here or their decision on its goal (/goal resume) lifts both; goal_resume lifts neither."
+        } else if self.cuts_hold(&conv.id) {
+            "It goes on after a person's message here or their decision on its goal (/goal resume); nothing else lifts it."
+        } else if self.chain_spent(conv) {
+            "It goes on after a person's message here, their decision on its goal (/goal resume) or a module's new event; neither goal_resume nor the answers of other conversations lift it."
+        } else if self.spent(conv).is_none()
+            && (count.paused.as_ref()).is_none_or(|paused| paused.stalled)
+        {
+            "It goes on after a person's message here, their decision on its goal (/goal resume), a module's new event, a new answer of another conversation or the end of its own background work; goal_resume does not lift it."
+        } else {
+            "It goes on after a person's message here, their decision on its goal (/goal resume), a module's new event or a new answer of another conversation; goal_resume does not lift it."
+        })
+    }
+
+    /// What `goal_resume` answers, and the human reads, of a goal that it left
+    /// held: why, and what lifts it.
+    pub(crate) fn still_held(&self, conversation: &ConversationId) -> Option<String> {
+        let conv = self.state.conversations.get(conversation)?;
+        if !self.loop_braked(conv) {
+            return None;
+        }
+        let lifts = self.lifted_by(conv)?;
+        let count = self.count_of(conv);
+        let holds = |c: &Conversation| self.stalled(c).or_else(|| self.spent(c));
+        let reason = (count.paused.as_ref().map(|p| p.reason.clone()))
+            .or_else(|| holds(conv))
+            .or_else(|| count.failing.as_ref().map(|p| p.reason.clone()))?;
+        Some(format!(
+            "The loop brake still holds this goal: {reason}. {lifts}"
+        ))
     }
 
     /// Whether the loop brake holds the conversation (by its id).
@@ -716,10 +774,12 @@ impl Core {
             conversation: conversation.clone(),
             decision: format!("braked: {reason}"),
         });
+        let lifts = (self.state.conversations.get(conversation)).and_then(|c| self.lifted_by(c));
+        let lifts = lifts.unwrap_or("Send any message to go on.");
         let told = self.notice_home(
             conversation,
             Vec::new(),
-            format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on.{or}"),
+            format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete. {lifts}{or}"),
         );
         if !told && let Some(mut c) = self.counted(conversation) {
             c.untold_pause = Some(reason.to_string());

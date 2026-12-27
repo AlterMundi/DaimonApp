@@ -94,6 +94,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         failures_held: None,
         failures_retry_at: None,
         failures_trial: None,
+        lifted_by: None,
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,
@@ -366,6 +367,25 @@ fn identity_matches_the_fence_reason_exactly() {
     let mut o = obs(S1, Vec::new());
     o.goals = vec![goal(S1, 1, true)];
     assert!(failing(&o, KEY, None, &mut state, 0, 1).contains_key(&Kind::LoopBrake));
+}
+
+/// The alert names the reason of the pause and what lifts it, as the core does.
+#[test]
+fn a_loop_brake_alert_says_why_and_what_lifts_it() {
+    let mut o = obs(S1, Vec::new());
+    o.conversations[0].loop_paused = Some(daimon_core::model::LoopPause {
+        reason: "50 rounds of requests".into(),
+        at: Timestamp(1),
+        stalled: false,
+    });
+    o.conversations[0].lifted_by = Some("Only a message lifts it.".into());
+    let found = failing(&o, KEY, None, &mut State::default(), 0, 1);
+    let reason = &found[&Kind::LoopBrake];
+    let open = open_payload(&alerts(), "i", Kind::LoopBrake, reason, "Rewrite", 1);
+    let text = |key: &str| open[key].as_str().unwrap_or_default().to_string();
+    assert!(text("summary").ends_with("or its goal: 50 rounds of requests."));
+    assert!(text("action").starts_with("Only a message lifts it. "));
+    assert_eq!(text("problem_code"), "dispatch_unresolved");
 }
 
 #[test]

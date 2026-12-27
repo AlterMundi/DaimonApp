@@ -881,7 +881,16 @@ episodes are:
   revision at all. In the last case the entry still refuses to start; the
   incident is opened, written and offered first, and the next start that
   serves resolves it.
-- `loop_brake`: the loop brake paused the conversation or its active goal.
+- `loop_brake`: the loop brake paused the conversation or its active goal. It
+  says why and what lifts it, as the notice in the topic does.
+  `core.automatic_limit` is computed when it is not written, from what each
+  adapter says of its account at the start (`account_pool` of its
+  `--check-config`): 50 on one with an `account-pool`, or on a Claude one
+  without it (its account may be of the pool all the same), and 500 on any
+  other. An adapter that says nothing has 50. It follows
+  the harness when the topic changes it. A written value wins for all;
+  `/v1/health.automatic_limit` says the value in force, whether it is
+  `computed` or `written in entry.json`, and why.
   The hold for failed turns (#1833) is another, and neither hides nor lifts
   this one: after three automatic turns in a row that failed, however far
   apart, what comes by itself waits in the queue (the goal, a module's rounds
@@ -1804,7 +1813,9 @@ its text is told in the topic. A Codex goal begins its count of use again; one w
 budget partly spent would have all of it again, so it is not put back.
 
 Each move is a scenario of its class, on the topic itself: the message that moved it has
-one answer, published. Until then no other topic gets leave, so there is one at a time. A
+one answer, published. Until then no other topic gets leave, so there is one at a time. An
+answer of a completed turn whose delivery is not confirmed holds no class either, and is not
+passed: `list` says *answered, delivery not confirmed*, for its person may not have seen it. A
 Stop of the person after the flip is no failure and no proof: no alert, and the next move of
 the class is its scenario. If it has no answer in ten minutes with no turn at work, or its entry does not
 start twice, `class-stop` holds its class; the other classes go on. The person
@@ -2112,7 +2123,11 @@ What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
 The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
 known-unsent write is owed again (no connection, or a 429); anything else (a
 relay 502 after Telegram accepted, a lost answer, another refusal) leaves the
-delivery uncertain, never re-posted by itself. So does a cut after `sending`
+delivery uncertain, never re-posted by itself. No connection is also the
+relay's own to Telegram: when it was not made (the name, a refusal, no answer to
+it), nothing was written, and the relay says so in its 502 (`"relay":
+"not_sent"`). Its log has each write that failed: the method, the kind of error
+and whether anything may have been written. So does a cut after `sending`
 is stored and before the POST: nothing tells the two apart, and later
 deliveries go on.
 
@@ -2632,7 +2647,7 @@ operation, each row with its way out).
 | None, or complete (cleared) | `goal_set` | `/goal OBJECTIVE` |
 | Active | `goal_pause`, `goal_set` (replace), `goal_clear`, `goal_wait` | `/goal pause`, `/goal OBJECTIVE`, `/goal clear` |
 | Active, waiting (`goal_wait`) | `goal_resume` (ends the wait and goes on), `goal_set`, `goal_clear`, `goal_pause`; any message, request or result wakes it | any message, `/goal resume` |
-| Active, braked (the loop brake) | `goal_resume` from any turn lifts this revision's brake, `goal_set`, `goal_clear`, `goal_pause`. The session never resets the brake's counters (the arbiter's rule): while they are spent, continuations stay refused until the next message, request or consultation result, which starts the count again | any message; `/goal resume`, also after the session resumed or replaced it (the human's resume releases whatever holds the goal: pause, brake or both, and starts the count again; it answers "nothing was paused" only when nothing holds it). `/goal` shows a braked goal as "held by the loop brake". The session's own ways forward are results it set up: a consultation's new answer, or its background work ending (for a stall) |
+| Active, braked (the loop brake) | `goal_set`, `goal_clear`, `goal_pause`. The session never resets the brake's counters (the arbiter's rule): `goal_resume` answers why it is held and what lifts it, and continuations stay refused until then (a spent chain of consultations: no returned answer lifts it) | any message; `/goal resume`, also after the session resumed or replaced it (the human's resume releases whatever holds the goal: pause, brake or both, and starts the count again; it answers "nothing was paused" only when nothing holds it). `/goal` shows a braked goal as "held by the loop brake". The session's own ways forward are results it set up: a consultation's new answer, or its background work ending (for a stall) |
 | Paused (by anyone, also by a Stop) | `goal_resume`, `goal_set`, `goal_clear`, `goal_wait` (resumes it to wait) | `/goal resume`, `/resume` when the Stop paused it |
 | Any state, the conversation stopped by the human | refused (`paused`): only the human lifts a Stop | `/resume` |
 | A continuation turn whose goal changed meanwhile (`goal_changed` for set, clear, pause, wait) | `goal_get` reads the current goal; `goal_resume` (never refused for this) adopts it for the turn, then every call acts on it | — |

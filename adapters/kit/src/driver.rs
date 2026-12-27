@@ -337,6 +337,12 @@ pub trait Backend {
     fn check_options(&self, _args: &Args) -> Result<(), String> {
         Ok(())
     }
+    /// Whether the account this runs on may be one of the pool that others
+    /// share, though no pool is given (`account-pool`): `--check-config` tells
+    /// the entry, which gives it fewer automatic turns.
+    fn may_share_an_account(&self) -> bool {
+        false
+    }
     /// The standing identity goes into the first prompts (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
@@ -1129,9 +1135,14 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             2
         }
         Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
-            // The model a worker would open with, for the entry.
+            // The model a worker would open with and whose account, for the entry.
             Ok(model) => {
-                println!("{}", json!({ "model": model }));
+                let pool = match args.option("account-pool") {
+                    Some(_) => "yes",
+                    None if backend.may_share_an_account() => "may_be",
+                    None => "no",
+                };
+                println!("{}", json!({ "model": model, "account_pool": pool }));
                 0
             }
             Err(e) => {
@@ -3532,7 +3543,7 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
             "The human stopped this chain: answer with what you have; a new human message authorizes consulting again."
         }
         R::Paused => {
-            "The human stopped this conversation (or the loop brake is spent for calls made while no turn runs): nothing runs until the human sends /resume, or until the next message or result; goal_resume lifts a braked goal from any turn."
+            "The human stopped this conversation (only their /resume lifts that), or the loop brake holds it and no turn runs: a person's message here lifts it always; goal_resume says what else does, and does not lift it."
         }
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
         R::NoAuthority => {
