@@ -611,6 +611,8 @@ def told_late(x, t, _grant):
     ends(going, 'The deck is dry')
     [last] = wait('its answer', lambda: in_thread(going, ASKED), 60)
     assert 'The deck is dry' in last and 'later answer' not in last, last
+    # Signed is not yet recorded: a Gateway that ends between the two says that its delivery is not confirmed.
+    wait('its receipt is kept', lambda: we(x, 'status', going['message_id'])['phase'] == 'delivered', 60)
     x.restart_gateway()
     time.sleep(4)
     counts = [len(in_thread(e, by)) for e in (event, cut, going) for by in (ASKED, own)]

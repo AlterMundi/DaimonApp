@@ -1,0 +1,12 @@
+[Unit]
+Description=Remove the copies of Claude sessions that seat moves left in other slots, once
+Documentation=https://github.com/AlterMundi/DaimonApp/blob/master/docs/claude-credential-pool.md
+
+[Service]
+Type=oneshot
+# Example: point this at the release and the pool file the host serves.
+ExecStart=/usr/bin/python3 -B %h/daimon-gateway/current/adapters/claude/account-pool.py remove-copies %h/.config/daimon-gateway/claude-pool.json
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=20min
+UMask=0077
