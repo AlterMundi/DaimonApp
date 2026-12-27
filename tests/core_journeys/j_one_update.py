@@ -125,7 +125,7 @@ def topics(x, h, *threads):
         person_opens(x, thread, f'Topic {thread}')
         x.j.admit(f'A question [fixture:reply=open {thread}]', topic=thread)
     for thread in threads:
-        wait('it is served', lambda: posts(x, thread, f'open {thread}') and (h.record(f't{thread}') or {}).get('state') == 'served' and record(h, f't{thread}').get('opened'), 150)
+        wait('it is served', lambda: posts(x, thread, f'open {thread}') and (h.record(f't{thread}') or {}).get('state') == 'served' and record(h, f't{thread}').get('opened'), 60 + 60 * len(threads))  # one after another
 
 
 def pid(h, name):
@@ -630,7 +630,7 @@ def u22():
         x.j.admit('And now [fixture:reply=still here]', topic=60)
         wait('it answers', lambda: posts(x, 60, 'still here'), 40)
         look = opens()
-        time.sleep(4)
+        time.sleep(6)  # it saw the session open, and looks whether its adapter stays
         (h.home / 'never').touch()
         os.kill(pid(h, 't60'), signal.SIGKILL)
         began = time.monotonic()
