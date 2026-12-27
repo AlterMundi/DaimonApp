@@ -5367,7 +5367,7 @@ fn notice_routed_outcome(
     direct_original: bool,
 ) -> Result<()> {
     let store = &app.shared.store;
-    if store.uncertain_notice_retained(&input.id, local)? {
+    if store.uncertain_notice_retained(&input.id)? {
         // Written with the settlement; its journal sends it.
         super::topic_publications::wake(
             app.shared.clone(),

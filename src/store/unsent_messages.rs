@@ -34,18 +34,22 @@ macro_rules! undecided {
 }
 
 /// The publication `p` is the notice of a message that is not known, now, to be
-/// taken or not: it is not sent yet, and not retired either.
+/// taken or not: it is not sent yet, and not retired either. Nor is the one of
+/// an uncertain original of a topic that is on its way again.
 pub(super) const NOTICE_WAITS: &str = concat!(
-    "(p.kind='turn_failure_notice' AND p.source LIKE 'original:%'
+    "((p.kind='turn_failure_notice' AND p.source LIKE 'original:%'
       AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=substr(p.source,10)
         AND c.phase IN (",
     undecided!(),
-    ")))"
+    ")))
+      OR (p.kind='uncertain_original_notice'
+      AND EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.id=p.source
+        AND i.phase IN ('queued','retained_unsent','submitting','steering'))))"
 );
 
 /// The publication `p` is the one notice of the message `c`: that no turn took
-/// it, or that a turn may have (`uncertain_notices`), which is not sent if the
-/// message goes on its way again.
+/// it, or that a turn may have (`uncertain_notices`). When the second takes the
+/// place of the first, it is the one that is owed.
 macro_rules! notice_of {
     () => {
         "p.session_id=c.session_id

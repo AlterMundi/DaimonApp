@@ -693,6 +693,90 @@ async fn the_cut_notice_is_settled_with_the_turn_and_survives_every_crash() -> R
     survives_every_crash_point(&fixture.sql, fixture.key)
 }
 
+/// The owner proves that a cut message never reached its session and it is
+/// queued again before its notice went out: the notice waits, because that can
+/// still end in another cut, and then it is the one that is sent.
+#[tokio::test]
+async fn a_cut_notice_waits_while_its_message_goes_again() -> Result<()> {
+    let fixture = Fixture::new(Unit::Gone, false)?;
+    let id = fixture.root_id()?;
+    fixture.sql.execute(
+        "UPDATE interaction_instructions SET doc=json_set(doc,'$.origin.message_id',41) WHERE id=?1",
+        [&id],
+    )?;
+    fixture.recover().await?;
+    let told = fixture.notices()?;
+    assert_eq!(told.len(), 1);
+    let store = &fixture.app.shared.store;
+    let row = || -> Result<String> {
+        Ok(fixture.sql.query_row(
+            "SELECT phase FROM topic_publications WHERE kind='uncertain_original_notice'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let goes = |phase: &str| {
+        fixture.sql.execute(
+            "UPDATE interaction_instructions SET phase=?2,
+               doc=json_set(doc,'$.phase',?2,'$.local_turn',NULL,'$.native_thread',NULL,
+                 '$.native_input_accepted',json('false')) WHERE id=?1",
+            params![id, phase],
+        )
+    };
+    // It goes between the claim and the send.
+    let claimed = store
+        .topic_publication_claim(fixture.key, 100)?
+        .context("claim")?;
+    store.topic_publication_parts(claimed.id, std::slice::from_ref(&claimed.body))?;
+    goes("retained_unsent")?;
+    assert!(!store.topic_publication_reserve(claimed.id, 0)?);
+    store.topic_publication_finish(claimed.id)?;
+    assert_eq!(row()?, "ready");
+    for phase in ["retained_unsent", "submitting", "steering", "queued"] {
+        goes(phase)?;
+        assert!(store.topic_publication_claim(fixture.key, 100)?.is_none());
+        assert_eq!(row()?, "ready", "{phase}");
+    }
+
+    // Its next turn is cut too.
+    let input = store.interaction_instruction(&id, 100)?.context("input")?;
+    let (local, _) = store
+        .begin_routed_portable(&input, &fixture.request(&input))?
+        .context("begin")?;
+    fixture.sql.execute(
+        "UPDATE turns SET native_thread_id=?2,execution_native_scope='scope' WHERE id=?1",
+        params![local, NATIVE],
+    )?;
+    fixture.sql.execute(
+        "UPDATE interaction_instructions SET phase='submitting',doc=json_set(doc,
+           '$.phase','submitting','$.native_thread',?2) WHERE id=?1",
+        params![id, NATIVE],
+    )?;
+    let input = store.interaction_instruction(&id, 100)?.context("input")?;
+    store.settle_routed_portable(
+        &input,
+        local,
+        &json!({"phase":"uncertain","sessionId":NATIVE,"reason":"console_api_error",
+            "apiError":"overloaded","steerSubmitted":[]}),
+        None,
+        None,
+        &Default::default(),
+    )?;
+    assert_eq!(fixture.phase(&id)?, TransportPhase::Uncertain);
+    assert_eq!(fixture.notices()?, told);
+    survives_every_crash_point(&fixture.sql, fixture.key)?;
+
+    // Taken by a turn, it needs none.
+    fixture.sql.execute(
+        "UPDATE interaction_instructions SET phase='accepted',
+           doc=json_set(doc,'$.phase','accepted') WHERE id=?1",
+        [&id],
+    )?;
+    assert!(store.topic_publication_claim(fixture.key, 100)?.is_none());
+    assert_eq!(row()?, "retired");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_worker_that_ended_without_an_answer_is_cut_however_it_exited() -> Result<()> {
     let fixture = Fixture::new(Unit::Gone, false)?;

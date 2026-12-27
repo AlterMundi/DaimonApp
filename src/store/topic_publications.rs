@@ -1694,7 +1694,7 @@ impl Store {
     /// is known to have taken: it went on its way between the claim and the send.
     pub fn topic_publication_finish(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(&format!("UPDATE topic_publications AS p SET phase=CASE WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase IN ('sending','uncertain')) THEN 'uncertain' WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase='rejected') THEN 'rejected' WHEN NOT EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase!='sent') THEN 'sent' WHEN p.kind='turn_failure_notice' AND p.source LIKE 'original:%' AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=substr(p.source,10) AND {DEBT}) THEN 'ready' ELSE 'retired' END WHERE id=?1 AND phase='publishing' AND instance_id=?2"),params![id,&self.instance_id])?;
+        conn.execute(&format!("UPDATE topic_publications AS p SET phase=CASE WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase IN ('sending','uncertain')) THEN 'uncertain' WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase='rejected') THEN 'rejected' WHEN NOT EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase!='sent') THEN 'sent' WHEN p.kind='turn_failure_notice' AND p.source LIKE 'original:%' AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=substr(p.source,10) AND {DEBT}) THEN 'ready' WHEN p.kind='uncertain_original_notice' AND {NOTICE_WAITS} THEN 'ready' ELSE 'retired' END WHERE id=?1 AND phase='publishing' AND instance_id=?2"),params![id,&self.instance_id])?;
         Ok(())
     }
 

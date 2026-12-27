@@ -12,12 +12,12 @@ use serde_json::Value;
 pub(super) const KIND: &str = "uncertain_original_notice";
 
 /// Rechecked when the row is claimed and again in the transaction that sends:
-/// an original settled or queued since then gets no late notice. One of the
-/// general proven unsent since then keeps this one, which still holds.
+/// an original settled since then gets no late notice. One on its way again
+/// keeps it waiting (`NOTICE_WAITS`), and if that ends in another cut it still
+/// holds. So it does for one of the general proven unsent since then.
 pub(super) const SCOPE: &str = r#"(p.kind='uncertain_original_notice' AND (
     EXISTS(SELECT 1 FROM interaction_instructions i JOIN interaction_sources x ON x.id=i.input_id
-      WHERE i.id=p.source AND x.human_id=p.human_id AND i.phase='uncertain'
-        AND json_extract(i.doc,'$.local_turn')=t.id)
+      WHERE i.id=p.source AND x.human_id=p.human_id AND i.phase='uncertain')
     OR EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=p.source AND c.human_id=p.human_id
         AND c.local_turn=t.id
         AND c.phase IN ('claude_unconfirmed','claude_rejected','retained_unsent'))))"#;
@@ -204,8 +204,9 @@ pub(super) fn routed_on(
 }
 
 /// The same for an original of the general conversation. A message has one
-/// notice: refused before and told so, it gets no other; if that notice was not
-/// sent yet, the same row now says what became of the message.
+/// notice, and a notice never changes what it says: refused before and told so,
+/// or perhaps told, it gets no other; if nobody had reserved that notice to
+/// send it, it is retired and this one takes its place.
 pub(super) fn general_on(
     conn: &Connection,
     input: &ConversationInput,
@@ -228,26 +229,14 @@ pub(super) fn general_on(
         )
         .optional()?;
     if let Some((publication, told)) = refused {
-        if !told {
-            // A transport that holds the row loses it, with what it prepared.
-            conn.execute(
-                "DELETE FROM topic_publication_parts WHERE publication=?1",
-                [publication],
-            )?;
-            conn.execute(
-                "UPDATE topic_publications
-                 SET kind=?2,source=?3,local_turn=?4,body=?5,phase='ready',instance_id=''
-                 WHERE id=?1",
-                params![
-                    publication,
-                    KIND,
-                    input.id,
-                    local,
-                    cause.notice(&input.text, false, spanish)
-                ],
-            )?;
+        if told {
+            return Ok(());
         }
-        return Ok(());
+        // Whoever holds that row can no longer send it.
+        conn.execute(
+            "UPDATE topic_publications SET phase='retired' WHERE id=?1",
+            [publication],
+        )?;
     }
     conn.execute(
         "INSERT OR IGNORE INTO topic_publications
@@ -266,13 +255,15 @@ pub(super) fn general_on(
 }
 
 impl Store {
-    /// The original already has its durable notice for this turn.
-    pub(crate) fn uncertain_notice_retained(&self, id: &str, local: i64) -> Result<bool> {
+    /// The original is uncertain and has its durable notice, of this turn or of
+    /// one before it.
+    pub(crate) fn uncertain_notice_retained(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM topic_publications
-             WHERE kind=?1 AND source=?2 AND local_turn=?3)",
-            params![KIND, id, local],
+            "SELECT EXISTS(SELECT 1 FROM topic_publications p
+             JOIN interaction_instructions i ON i.id=p.source AND i.phase='uncertain'
+             WHERE p.kind=?1 AND p.source=?2 AND p.phase<>'retired')",
+            params![KIND, id],
             |row| row.get(0),
         )?)
     }

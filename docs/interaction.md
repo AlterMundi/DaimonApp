@@ -1467,11 +1467,19 @@ the journal's own sends. After a restart a notice known not sent is sent; one
 whose send has an unknown outcome is not repeated.
 
 A message to a Claude-served general has one notice in all, this one or the
-one that no turn took it (`docs/silence-supervision.md`). If it was refused
-first and that notice was not sent yet, the same row now says how the turn
-ended; if it was sent, nothing is added. If the owner proves later that the
+one that no turn took it (`docs/silence-supervision.md`). A notice never
+changes what it says. If the message was refused first and nobody had reserved
+that notice to send it, it is retired and this one is written in its place, in
+the same transaction. If the first was sent, no second follows: the person was
+already told to look at that message. If its send stayed uncertain, no second
+follows either: the person may not have received it, and it is seen in the app
+like any uncertain send and is not repeated. If the owner proves later that the
 session never received the message, this notice still stands and no other is
 written.
+
+A topic's original can go on its way again after its cut, when the owner proves
+that its session never received it. A notice not sent yet then waits: it is
+sent if that turn is cut too, and retired if a turn takes the message.
 
 `input reconcile-claude-terminated-writer INSTRUCTION`
 accepts the same proof (a failed turn, its unit gone and its broker's socket
