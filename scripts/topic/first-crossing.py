@@ -172,7 +172,7 @@ class Topic:
             asked = releases.entry(kept.get('ran') or releases.current()[0], 'rollback-check', self.at / 'entry.json', '--for', '1')
             if asked.returncode:
                 now = releases.current()
-                releases.keep(self.at, {**kept, 'refused': {'release': now[0], 'since': now[1], 'why': f'{why}. The release of before cannot take it', 'stopped': True}})
+                releases.keep(self.at, {**kept, 'refused': {'release': now[0], 'since': now[1], 'why': f'{why}. The release of before cannot take it'}})
                 return f'{self.name}: {why}. It stays STOPPED: the release of before cannot take what the other wrote: {asked.stdout.strip()[-600:]}', 1
         for p in (*self.files(), *(releases.UNITS / f'{u}.service' for u in self.units)):
             releases.put(p, (self.old / p.name).read_text().replace(f'{releases.RELEASES}/current/', f'{releases.RELEASES}/{before}/'))

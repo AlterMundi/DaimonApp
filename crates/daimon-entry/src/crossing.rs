@@ -64,9 +64,6 @@ pub(crate) struct Refused {
     /// When `current` was set to it, in seconds.
     since: i64,
     why: String,
-    /// Nobody could take the conversation: it was left stopped.
-    #[serde(default)]
-    stopped: bool,
 }
 
 /// The crossing, as this entry sees it.
@@ -237,8 +234,7 @@ impl Crossing {
     /// A release from before projects was refused here for what is open for
     /// them, and nothing else: this one waits for that, and then crosses.
     pub(crate) fn waits_for_projects(&self) -> Result<(), String> {
-        let waits =
-            |r: &Refused| !r.stopped && r.why.contains(crate::rollback::GOES_BACK_BY_ITSELF);
+        let waits = |r: &Refused| r.why.contains(crate::rollback::GOES_BACK_BY_ITSELF);
         if !self.stays().as_ref().is_some_and(waits) {
             return Ok(());
         }

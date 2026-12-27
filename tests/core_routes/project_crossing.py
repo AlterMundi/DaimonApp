@@ -35,7 +35,7 @@ X7. a project's commission ends and the entry is killed before its answer is in
     once, and nothing is done again.
 X8. a person's message is passed on to a project while this release is tried,
     which then does not open. What was begun is not left behind in silence: the
-    Topic is stopped with its alert, a person closes the work, and the earlier
+    Topic does not attend, with its alert, a person closes the work, and the earlier
     one serves. The message is not done again, and what became of it is told.
 
 usage: project_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
@@ -233,12 +233,12 @@ class Topic:
         summed(at.parent)
         return at
 
-    def serves(self, release):
+    def serves(self, release, seconds=120):
         """This release serves, and has opened."""
         def there():
             with contextlib.suppress(OSError, ValueError):
                 return self.health().get('running') == release and self.record().get('opened') == release
-        wait(f'{release} serves', there, 120)
+        wait(f'{release} serves', there, seconds)
 
     def health(self):
         """What the entry that runs now says of its release; each start has its own address."""
@@ -318,7 +318,7 @@ def closed_by_a_person(route):
         topic.kill()
         wait('the refusal', lambda: topic.record().get('refused'), 120)
         refused = topic.record()['refused']
-        assert not refused['stopped'] and 'open work' in refused['why'], refused
+        assert refused['release'] == 'earlier' and 'open work' in refused['why'], refused
         done = topic.act('later', 'close-projects', 'judge', 'it does not start')
         assert done.returncode == 0, done
         topic.serves('earlier')
@@ -408,8 +408,8 @@ def tried_with_a_project(route):
         topic.breaks_now()
         assert topic.record().get('opened') == 'earlier', 'it opened before this could look'
         topic.kill()
-        wait('it is stopped', lambda: (topic.record().get('refused') or {}).get('stopped'), 120)
-        assert 'open work' in topic.record()['refused']['why'], topic.record()
+        wait('no release can take it', lambda: (topic.record().get('silent') or {}).get('no'), 120)
+        assert 'open work' in topic.record()['silent']['why'], topic.record()
         told = lambda: [p for p in map(json.loads, topic.alerts.read_text().splitlines()) if 'cannot take' in p['summary']]  # noqa: E731
         wait('it is alerted', lambda: topic.alerts.exists() and told(), 30)  # after its record
         assert len({p['incident_id'] for p in told()}) == 1, told()
@@ -439,7 +439,7 @@ def silent(route):
         alerts = [p for p in map(json.loads, topic.alerts.read_text().splitlines()) if 'times in a row' in p['summary']]
         assert alerts and len({p['incident_id'] for p in alerts}) == 1, alerts
         (at / 'silent').unlink()
-        topic.serves('earlier')
+        topic.serves('earlier', 700)  # the pause has grown by then
         judge.say('Second [fixture:reply=two]')
         wait('its answer', lambda: 'two' in given(judge), 60)
         assert given(judge).count('one') == 1 and 'silent' not in topic.record(), topic.record()

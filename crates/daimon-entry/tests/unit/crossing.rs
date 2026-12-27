@@ -147,9 +147,9 @@ fn a_release_refused_for_open_work_of_projects_is_still_wanted() {
         "own left it: open work; {}",
         crate::rollback::GOES_BACK_BY_ITSELF
     );
-    let wanted = |why: &str, stopped: bool| {
+    let wanted = |why: &str| {
         let dir = tempfile::tempdir().unwrap();
-        let refused = json!({"release": "other", "since": 0, "why": why, "stopped": stopped});
+        let refused = json!({"release": "other", "since": 0, "why": why});
         let record = json!({"opened": "own", "ran": "own", "refused": refused});
         let this = between(dir.path(), "exit 1", &record);
         assert!(!this.wanted());
@@ -159,7 +159,6 @@ fn a_release_refused_for_open_work_of_projects_is_still_wanted() {
         assert_eq!(kept["ran"], "own", "the rest of the record stays");
         this.wanted()
     };
-    assert!(wanted(&why, false));
-    assert!(!wanted(&why, true));
-    assert!(!wanted("its session did not stay open", false));
+    assert!(wanted(&why));
+    assert!(!wanted("its session did not stay open"));
 }
