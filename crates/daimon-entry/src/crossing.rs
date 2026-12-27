@@ -20,7 +20,6 @@
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,10 +30,14 @@ use daimon_core::{Core, Stands};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{Flag, pause, rollback};
+use crate::{Flag, media, pause, rollback};
 
 /// Where `start-topic` keeps the record.
 const RECORD: &str = "DAIMON_RELEASE_RECORD";
+/// How long another release may take to say whether it reads a pause, and how
+/// much it may write: it copies the store, as `releases.py` lets it.
+const SAYS_WITHIN: Duration = Duration::from_secs(5 * 60);
+const SAYS_AT_MOST: u64 = 64 * 1024;
 /// The status this process ends with to be started again by `current`.
 pub(crate) const CROSSES: i32 = 75;
 /// How long a release that is tried has to get to serve, and then its session
@@ -92,6 +95,7 @@ pub(crate) struct Crossing {
     paused: OnceLock<(Arc<Flag>, PathBuf)>,
     /// The last one asked in a pause whether it reads it.
     asked: Arc<Mutex<Option<Asked>>>,
+    says_within: Duration,
 }
 
 /// What a release that `current` names said of the pause.
@@ -226,6 +230,7 @@ impl Crossing {
             serves: AtomicBool::new(false),
             paused: OnceLock::new(),
             asked: Arc::default(),
+            says_within: SAYS_WITHIN,
         }))
     }
 
@@ -267,29 +272,23 @@ impl Crossing {
             reads: None,
         });
         // It opens the store in a copy: beside it, as start-topic has it.
-        let mut ask = Command::new(of.0.join("bin/daimon-entry"));
-        ask.arg("takes-over").arg(config).stdin(Stdio::null());
+        let mut ask = media::tied(&of.0.join("bin/daimon-entry").to_string_lossy());
+        ask.arg("takes-over").arg(config);
         if let Some(beside) = self.record.parent() {
             ask.env("TMPDIR", beside);
         }
-        let answer = self.asked.clone();
+        let (answer, within) = (self.asked.clone(), self.says_within);
         std::thread::spawn(move || {
-            let said = ask.output().map_err(|e| e.to_string()).and_then(|done| {
-                let said = serde_json::from_slice::<Value>(&done.stdout);
-                said.map_err(|e| e.to_string())
-            });
-            let state = said.map(|said| said["state"].as_u64());
-            if !matches!(state, Ok(Some(_))) {
-                eprintln!(
-                    "daimon-entry: whether the next release reads a pause is not known: {state:?}"
-                );
+            // Also of one that does not take this Topic, and so ends badly.
+            let said = media::ran(ask, SAYS_AT_MOST, within, &media::Stopped::default());
+            let said = said.and_then(|(said, _)| serde_json::from_slice::<Value>(&said).ok());
+            let state = said.and_then(|said| said["state"].as_u64());
+            if state.is_none() {
+                eprintln!("daimon-entry: the next release does not say whether it reads a pause");
             }
             let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(answer) = answer.as_mut().filter(|a| a.of == of) {
-                answer.reads = state
-                    .ok()
-                    .flatten()
-                    .map(|n| n >= u64::from(rollback::STATE));
+                answer.reads = state.map(|n| n >= u64::from(rollback::STATE));
             }
         });
         None

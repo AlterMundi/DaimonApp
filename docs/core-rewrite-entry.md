@@ -427,9 +427,9 @@ review must be done before it is switched on in production:
 
 ## Everything paused for a time (`global_stop`)
 
-`global_stop = true` in the Gateway's `[engine_flag]` lets the person pause every
-conversation of this host with `/stop all` in Telegram. It is off by default, and is
-turned on only when every entry runs a release that reads the pause
+`global_stop`, in the Gateway's `[engine_flag]`, names the folder of the releases and lets the
+person pause every conversation of this host with `/stop all` in Telegram. It is off by default,
+and stays off while a release that could serve, the way back too, does not read the pause
 ([session-stop.md](session-stop.md)).
 The way back to an earlier release with a pause's work open is tried by
 `tests/core_routes/pause_rollback.py`, with that release's own programs; that no Topic
@@ -1522,8 +1522,10 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   The entry that serves holds it, as it does when it is not at rest, serves the person meanwhile, and crosses at its first rest after the pause ends.
   `use` succeeds, and says which Topics wait and until when, as `status` and `/v1/health` do. An entry that ends in the pause is started by
   the earlier `start-topic`, which gives its own release up and starts the one before: that entry takes this back in `STATE/release.json`, and holds it as before.
-  *Limit:* where the release that serves was itself still being tried, that `start-topic` finds nobody who can take the Topic: it stays stopped,
-  with its alert, and `use` again, once the pause is over, starts it.
+  *Limit:* where the release that serves was itself still being tried and its entry ends, that `start-topic` finds nobody who can take the Topic: it stays
+  stopped, with its alert, and neither the end of the pause nor `use` starts it. Once the pause is over, both of these do, in this order, and what
+  came meanwhile is answered: `daimon-release use OLD` again, and then `systemctl --user start daimon-N`. `/stop all` is off while such
+  a release is installed when the Gateway starts, so only one installed after that can lead here.
 - **A release changes what an earlier one would read wrong without an error**:
   it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back.
 - **The first crossing** of a Topic whose files name a release:

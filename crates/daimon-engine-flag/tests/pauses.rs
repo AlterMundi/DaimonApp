@@ -113,6 +113,9 @@ fn an_entry_answers_for_its_own_and_one_that_is_gone_is_known_by_its_lock() {
         all.map(|a| (a.name, a.said, a.served)).collect()
     };
     let nobody = (two.to_string(), None, false);
+    let all = s.pause_answers("tg:1").unwrap();
+    let processes: Vec<_> = all.iter().map(|a| a.process).collect();
+    assert_eq!(processes, [Some(std::process::id()), None]);
     assert_eq!(served(&s), [("Garden".into(), None, true), nobody.clone()]);
     for (state, detail) in [(PauseState::Stopping, "a turn"), (PauseState::Stopped, "")] {
         s.answer_pause("tg:1", &one, (state, detail), 20).unwrap();

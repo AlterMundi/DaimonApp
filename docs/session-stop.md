@@ -14,10 +14,17 @@ two others: the Stop of 2026-12-08, which held everything for 51 minutes, the
 person's messages with it, until somebody released it, and left the heartbeat dead
 for 17 hours (#1454); and the transaction of #1544, which never ran.
 
-- **Switch:** `global_stop = true` in the Gateway's `[engine_flag]`. It is off by
-  default. Off, `/stop all` stops nothing, not even its own topic, and says so. Turn
-  it on only when every entry runs a release that reads the pause
-  (`daimon-release status`): an earlier one does not stop.
+- **Switch:** `global_stop = "RELEASES"` in the Gateway's `[engine_flag]`, the folder of
+  the core's releases. It is off by default. Off, `/stop all` stops nothing, not even its
+  own topic, and says so. It is not to be switched on before every release that could
+  serve reads the pause, the way back too. The Gateway asks that itself, once at its start
+  and for 30 seconds at most (`RELEASES/current/scripts/topic/daimon-release reads-pause`):
+  while a release that `use` would accept does not read a pause, or that is not known, the
+  Gateway serves and the order stays off, and the answer to `/stop all` names those
+  releases. Take them out of the folder and start the Gateway again. Where `current` is itself
+  a release from before that question, it cannot answer: the order stays off, and is told as
+  not known, with no names. An earlier release that is installed after that start is not seen
+  until the next one; a Topic that runs it is told as not reached.
 - **Who:** the paired person alone, and only by their own message as the Bot API
   gave it. A forward, a bot, another allowed user, the owner socket, the app, a
   tool, a command, a session request or a repeated update writes nothing. This is
@@ -94,7 +101,8 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
 
 What the person sees: one message at once, and another when every entry has answered
 or after 60 seconds. It says how many stopped, by name which have not yet, which
-do not answer, and which have no process. Stopped is only what an entry saw end.
+do not answer, which the order does not reach because their release does not read it
+(also in the first message), and which have no process. Stopped is only what an entry saw end.
 
 `daimon-entry rollback-check` holds a move to a release that does not read the pause
 while it lasts, also when the order came with nobody serving the topic, and says

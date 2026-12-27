@@ -121,7 +121,7 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
     let store = dir.path().join("flag.sqlite");
     let mut flag = FlagStore::open(&store).unwrap();
     let read = Arc::new(Flag(Mutex::new(FlagStore::open(&store).unwrap())));
-    let crossing = Crossing {
+    let mut crossing = Crossing {
         own,
         link: link.clone(),
         record: topic.join("release.json"),
@@ -129,6 +129,7 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
         serves: AtomicBool::new(true),
         paused: OnceLock::new(),
         asked: Arc::default(),
+        says_within: Duration::from_secs(20),
     };
     let config = topic.join("entry.json");
     crossing.reads_pause(read, config.clone());
@@ -170,6 +171,30 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
     waits_for(&crossing, None, |w| w.is_some() && mute.exists());
     std::thread::sleep(Duration::from_millis(200));
     assert!(crossing.waits(None).is_some());
+
+    // One that does not take this Topic says it all the same.
+    points("core-new", r#"echo '{"ok": false, "state": 2}'; exit 1"#);
+    waits_for(&crossing, None, |w| w.is_none());
+    // One that never answers is ended, with what it started, and is not known.
+    crossing.says_within = Duration::from_millis(500);
+    points("core-stuck", "sleep 600 &\necho $! $$ >\"$2.pids\"\nwait");
+    assert!(crossing.waits(None).is_some());
+    let pids = dir.path().join("topic/entry.json.pids");
+    let by = Instant::now() + Duration::from_secs(20);
+    let gone = |pids: String| {
+        let mut all = pids.split_whitespace().map(|p| format!("/proc/{p}/stat"));
+        // A child of it may wait for whoever adopts it.
+        all.all(|p| std::fs::read_to_string(p).map_or(true, |s| s.contains(") Z ")))
+    };
+    while !std::fs::read_to_string(&pids).is_ok_and(|p| p.contains(' ') && gone(p)) {
+        assert!(Instant::now() < by, "it goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        crossing
+            .waits(None)
+            .is_some_and(|w| w.contains("core-stuck"))
+    );
 
     points("core-old", r#"echo '{"ok": true, "state": 1}'"#);
     assert!(held(crossing.waits(None).as_deref()));

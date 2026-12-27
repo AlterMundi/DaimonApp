@@ -36,7 +36,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         cross_engine,
         doors: Default::default(),
         old_engine_off: false,
-        global_stop: false,
+        global_stop: None,
         new_topic_door: None,
     }))
     .unwrap()
@@ -2604,7 +2604,7 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
                 cross_engine: false,
                 doors: Default::default(),
                 old_engine_off: false,
-                global_stop: false,
+                global_stop: None,
                 new_topic_door: None,
             }))
             .unwrap(),
@@ -2912,7 +2912,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             doors: Default::default(),
             new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
             old_engine_off: false,
-            global_stop: false,
+            global_stop: None,
         }))
         .unwrap()
         .into();
@@ -2974,7 +2974,7 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
             doors: Default::default(),
             new_topic_door: door,
             old_engine_off: false,
-            global_stop: false,
+            global_stop: None,
         }))
         .unwrap()
         .into();

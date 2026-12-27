@@ -409,8 +409,8 @@ WantedBy=default.target
         return subprocess.run([sys.executable, '-B', str(self.releases / release / 'scripts/topic/daimon-release'), *(args or ('use', release))], capture_output=True, text=True,
                               env=self.env, timeout=300)
 
-    def used(self, release):
-        done = self.use(release)
+    def used(self, release, *args):
+        done = self.use(release, *args)
         assert done.returncode == 0, done.stdout + done.stderr
 
     def model(self):

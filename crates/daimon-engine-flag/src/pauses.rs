@@ -12,8 +12,9 @@
 //! of Telegram and its number, compared whole (`Order` in the core).
 //!
 //! Beside it, what each entry says of it. An entry that says nothing is known
-//! by its writer's lock ([`FlagStore::served`]), never taken for stopped.
+//! by its writer's lock ([`FlagStore::holder`]), never taken for stopped.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -117,6 +118,9 @@ pub struct PauseAnswer {
     pub said: Option<(PauseState, String)>,
     /// Whether an entry serves it now.
     pub served: bool,
+    /// The process that does, where the kernel names it.
+    #[serde(skip)]
+    pub process: Option<u32>,
 }
 
 /// The name of a conversation, and the state and detail its entry wrote.
@@ -246,27 +250,27 @@ impl FlagStore {
                 .query_row(params![pause, conversation.as_str()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
+            let holder = self.holder(&conversation, &locks);
             all.push(PauseAnswer {
                 name: name.unwrap_or_else(|| conversation.to_string()),
                 // A state of another release is none that is known here.
                 said: state
                     .and_then(|s| crate::named(&s).ok())
                     .map(|s| (s, detail.unwrap_or_default())),
-                served: self.served(&conversation, &locks),
+                served: holder.is_some(),
+                process: holder.filter(|p| *p > 0),
                 conversation,
             });
         }
         Ok(all)
     }
 
-    /// Whether an entry holds the writer's lock of this conversation. Read,
+    /// The entry that holds the writer's lock of this conversation. Read,
     /// never taken: an entry that starts meanwhile would find it busy.
-    fn served(&self, key: &ConversationKey, locks: &[u64]) -> bool {
-        let store = self.conn.path().map(std::fs::canonicalize);
-        let Some(Ok(store)) = store else {
-            return false;
-        };
-        std::fs::metadata(writer_lock(&store, key)).is_ok_and(|m| locks.contains(&m.ino()))
+    fn holder(&self, key: &ConversationKey, locks: &Locks) -> Option<u32> {
+        let store = std::fs::canonicalize(self.conn.path()?).ok()?;
+        let lock = std::fs::metadata(writer_lock(&store, key)).ok()?;
+        locks.get(&lock.ino()).copied()
     }
 }
 
@@ -278,22 +282,28 @@ pub fn writer_lock(store: &std::path::Path, key: &ConversationKey) -> std::path:
     format!("{}.writer-{key}.lock", store.display()).into()
 }
 
+/// The process that holds each lock, by the inode; 0 where it is of another
+/// namespace.
+type Locks = BTreeMap<u64, u32>;
+
 /// The inodes that some process holds a lock on. The kernel gives the list in
 /// pieces, and a lock let go between two of them hides another that is held:
 /// what any of several readings shows counts.
-fn locked() -> Vec<u64> {
-    let mut held: Vec<u64> = (0..5).flat_map(|_| locks_now()).collect();
-    held.sort_unstable();
-    held.dedup();
-    held
+fn locked() -> Locks {
+    (0..5).flat_map(|_| locks_now()).collect()
 }
 
-fn locks_now() -> Vec<u64> {
+fn locks_now() -> Vec<(u64, u32)> {
     let all = std::fs::read_to_string("/proc/locks").unwrap_or_default();
     // `1: FLOCK  ADVISORY  WRITE 1234 09:02:5678 0 EOF`
     all.lines()
         .filter(|l| l.contains("FLOCK") && !l.contains("->"))
-        .filter_map(|l| l.split_whitespace().find(|w| w.matches(':').count() == 2))
-        .filter_map(|w| w.rsplit(':').next()?.parse().ok())
+        .filter_map(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            let at = words.iter().position(|w| w.matches(':').count() == 2)?;
+            let process = words.get(at.checked_sub(1)?)?.parse().unwrap_or(0);
+            let inode = words[at].rsplit(':').next()?.parse().ok()?;
+            Some((inode, process))
+        })
         .collect()
 }

@@ -27,6 +27,7 @@ usage: j_stop_all.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daim
 import contextlib
 import json
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -264,9 +265,19 @@ def foreign(x, ten):
     report('P6 a row from elsewhere is told to the person', counts)
 
 
+def releases(root):
+    """It is on where the release that serves says that all of them read a pause."""
+    scripts = root / 'releases/core-now/scripts/topic'
+    scripts.mkdir(parents=True)
+    for name in ('daimon-release', 'releases.py'):
+        shutil.copy(pathlib.Path(__file__).resolve().parents[2] / 'scripts/topic' / name, scripts)
+    (root / 'releases/current').symlink_to('core-now')
+    return f'global_stop = "{root}/releases"\n'
+
+
 def main():
     off()
-    x = rw.Rig(cross_engine=False, app=True, flag=lambda _: 'global_stop = true\n', settings={'ask_outside': True})
+    x = rw.Rig(cross_engine=False, app=True, flag=releases, settings={'ask_outside': True})
     topics = []
     try:
         x.kill()

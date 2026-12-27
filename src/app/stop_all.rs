@@ -6,6 +6,7 @@
 //! (`crates/daimon-entry/src/pause.rs`), and it ends by its date, also with
 //! nobody here.
 use super::*;
+use crate::installed::{Asked as Programs, GlobalStop, Runs};
 use crate::telegram::Update;
 use daimon_engine_flag::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState};
 use serde::{Deserialize, Serialize};
@@ -336,18 +337,43 @@ fn end(shared: &AppShared, update: &Update, now: u64) -> Result<String> {
     })
 }
 
+/// Nothing is stopped here, and why.
+fn off(shared: &AppShared, why: &GlobalStop) -> String {
+    let (mut spanish, mut english) = (
+        "Parar todo está apagado en este host. No paré nada, tampoco este Topic. Para parar este Topic: /stop".to_string(),
+        "Stopping everything is switched off on this host. Nothing was stopped, nor was this Topic. To stop this Topic: /stop".to_string(),
+    );
+    if let GlobalStop::Kept { unread, unknown } = why {
+        if !unread.is_empty() {
+            let of = unread.join(", ");
+            spanish.push_str(&format!("\nEstá apagado porque en este host hay versiones que podrían volver a usarse y no entienden esta orden: {of}. Sus Topics seguirían trabajando."));
+            english.push_str(&format!("\nIt is off because this host has releases that could be used again and do not understand this order: {of}. Their Topics would go on working."));
+        }
+        if !unknown.is_empty() {
+            let of = unknown.join(", ");
+            spanish.push_str(&format!(
+                "\nDe estas versiones no se sabe si la entienden: {of}."
+            ));
+            english.push_str(&format!(
+                "\nOf these releases it is not known whether they understand it: {of}."
+            ));
+        }
+        if unread.is_empty() && unknown.is_empty() {
+            spanish.push_str("\nEstá apagado porque no pude saber si todas las versiones de este host entienden esta orden.");
+            english.push_str("\nIt is off because I could not find out whether every release on this host understands this order.");
+        }
+    }
+    say(shared, &spanish, &english)
+}
+
 fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
     let shared = &app.shared;
     let flag = &shared.engine_flag;
-    if !flag.global_stop() {
+    if *flag.global_stop() != GlobalStop::On {
         if flag.enabled() {
             decided(shared, update, &PauseAsk::Refused, now)?;
         }
-        return Ok(say(
-            shared,
-            "Parar todo está apagado en este host. No paré nada, tampoco este Topic. Para parar este Topic: /stop",
-            "Stopping everything is switched off on this host. Nothing was stopped, nor was this Topic. To stop this Topic: /stop",
-        ));
+        return Ok(off(shared, flag.global_stop()));
     }
     let message = update.message.as_ref().context("No message")?;
     // From when the person sent it: read late, what is left of it counts.
@@ -387,9 +413,12 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
         _ => return before(shared, now),
     }
     // It stands from here on: whatever fails now, the answer says so.
+    let mut apart = None;
     let (spanish, english) = match flag.pause_answers(&id) {
         Ok(all) => {
-            let topics = all.iter().filter(|a| a.served).count();
+            let silent = Silent::of(&all);
+            let topics = all.iter().filter(|a| a.served).count() - silent.unread.len();
+            apart = silent.not_reached(shared);
             (
                 format!("los {topics} Topics"),
                 format!("the {topics} Topics"),
@@ -413,6 +442,9 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
             "I am stopping {english} that run on {host}, until {until}. Then they go on by themselves. Nothing is stopped on other hosts. If you write in a Topic, I answer you there. If a chain ran away, send /stop in that Topic before then: if not, it goes on after. To let all go on before: /resume all"
         ),
     );
+    if let Some(apart) = apart {
+        text.push_str(&format!("\n{apart}"));
+    }
     if !flag.old_engine_off() {
         text.push_str(&say(
             shared,
@@ -430,13 +462,56 @@ fn names<'a>(of: impl Iterator<Item = &'a PauseAnswer>, detail: bool) -> Option<
             _ => format!("#{}", a.name),
         })
         .collect();
+    listed(&all)
+}
+
+/// Those that are served and said nothing, by what their release knows.
+#[derive(Default)]
+struct Silent {
+    /// Their release goes on in a pause.
+    unread: Vec<String>,
+    /// Whether it does is not known.
+    unknown: Vec<String>,
+    /// It reads a pause, and nothing was heard of it.
+    quiet: Vec<String>,
+}
+
+impl Silent {
+    fn of(all: &[PauseAnswer]) -> Self {
+        let mut programs = Programs::default();
+        Self::by(all, |process| programs.of(process))
+    }
+
+    fn by(all: &[PauseAnswer], mut runs: impl FnMut(Option<u32>) -> Runs) -> Self {
+        let mut silent = Self::default();
+        for a in all.iter().filter(|a| a.served && a.said.is_none()) {
+            let named = |release: &str| format!("#{} ({release})", a.name);
+            match runs(a.process) {
+                Runs::Reads => silent.quiet.push(format!("#{}", a.name)),
+                Runs::Unread(release) => silent.unread.push(named(&release)),
+                Runs::Unknown(Some(release)) => silent.unknown.push(named(&release)),
+                Runs::Unknown(None) => silent.unknown.push(format!("#{}", a.name)),
+            }
+        }
+        silent
+    }
+
+    fn not_reached(&self, shared: &AppShared) -> Option<String> {
+        let of = listed(&self.unread)?;
+        let spanish = format!(
+            "No les llegó la orden y siguen trabajando, porque su versión no la entiende: {of}. Para parar uno: /stop en ese Topic."
+        );
+        let english = format!(
+            "The order did not reach these and they go on working, because their release does not understand it: {of}. To stop one: /stop in that Topic."
+        );
+        Some(say(shared, &spanish, &english))
+    }
+}
+
+/// The first of them, and how many more.
+fn listed(all: &[String]) -> Option<String> {
     let more = all.len().saturating_sub(NAMED);
-    let mut text = all
-        .iter()
-        .take(NAMED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut text = all[..all.len() - more].join(", ");
     if more > 0 {
         text.push_str(&format!(" +{more}"));
     }
@@ -445,6 +520,15 @@ fn names<'a>(of: impl Iterator<Item = &'a PauseAnswer>, detail: bool) -> Option<
 
 /// What each conversation said. Stopped is only what its entry saw end.
 fn told(shared: &AppShared, all: &[PauseAnswer], late: bool) -> String {
+    let silent = if late {
+        Silent::of(all)
+    } else {
+        Silent::default()
+    };
+    told_with(shared, all, &silent)
+}
+
+fn told_with(shared: &AppShared, all: &[PauseAnswer], silent: &Silent) -> String {
     use PauseState as S;
     let spanish = silence::spanish(shared);
     let state = |a: &PauseAnswer| a.said.as_ref().map(|(s, _)| *s);
@@ -467,10 +551,12 @@ fn told(shared: &AppShared, all: &[PauseAnswer], late: bool) -> String {
         "Not stopped yet",
         names(on(S::Stopping), true),
     );
-    if late {
-        let silent = all.iter().filter(|a| a.served && a.said.is_none());
-        line("No contestan", "They do not answer", names(silent, false));
-    }
+    line("No contestan", "They do not answer", listed(&silent.quiet));
+    line(
+        "No contestan, y no se sabe si su versión entiende la orden",
+        "They do not answer, and it is not known whether their release understands the order",
+        listed(&silent.unknown),
+    );
     line(
         "Te contestan a vos",
         "They answer you",
@@ -503,6 +589,7 @@ fn told(shared: &AppShared, all: &[PauseAnswer], late: bool) -> String {
         "With no process that serves them, asleep or down (whether something was left running there is not known)",
         names(all.iter().filter(|a| !a.served), false),
     );
+    lines.extend(silent.not_reached(shared));
     lines.join("\n")
 }
 

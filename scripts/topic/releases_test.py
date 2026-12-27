@@ -148,6 +148,24 @@ class Case(unittest.TestCase):
             if says:
                 self.assertEqual(left.call_args.args, ('core-new', self.at, 1, None))
 
+    def test_which_releases_that_could_serve_do_not_read_a_pause(self):
+        says = {'core-new': '{"ok": false, "state": 2}', 'core-old': '{"ok": false, "state": 1}', 'core-mute': '', 'core-odd': '{"state": "2"}', 'core-slow': None,
+                'core-damaged': '{"state": 1}', 'core-first': '{"state": 1}'}
+        for name in says:
+            for f in ('bin/daimon-entry', serves.RECORD, *(('scripts/topic/start-topic',) if name != 'core-first' else ())):
+                (self.root / name / f).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / name / f).write_text('')
+
+        def entry(release, *args, seconds):
+            self.assertEqual(args, ('takes-over', '/dev/null/entry.json'))
+            if says[release] is None:
+                raise subprocess.TimeoutExpired('x', seconds)
+            return mock.Mock(stdout=says[release])
+        out = io.StringIO()
+        with mock.patch.object(releases, 'entry', entry), mock.patch.object(serves, 'whole', lambda r: r == 'core-damaged' and 'not whole' or None), contextlib.redirect_stdout(out):
+            serves.reads_pause()
+        self.assertEqual(releases.json.loads(out.getvalue()), {'do_not_read': ['core-old'], 'not_known': ['core-mute', 'core-odd', 'core-slow']})
+
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):
             for name, store, unit, record in (('model', 0, 1, None), ('t60', 1, 1, None), ('t61', 1, 0, None), ('t62', 1, 1, '{"ran": "core-old"}'), ('t63', 1, 1, '{"opened": "core-old"}')):

@@ -14,6 +14,7 @@ mod execution;
 mod files;
 mod home_publisher;
 mod identity_prompt;
+mod installed;
 mod interaction;
 mod limits;
 mod model_registry;

@@ -430,7 +430,7 @@ impl Flag {
                 cross_engine: false,
                 doors: Default::default(),
                 old_engine_off: false,
-                global_stop: false,
+                global_stop: None,
                 new_topic_door: None,
             }))
             .unwrap();

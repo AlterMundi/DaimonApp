@@ -5,9 +5,23 @@ use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 use tempfile::{NamedTempFile, TempDir};
 
+/// What the serving release of a folder says of all of them.
+fn releases(at: &std::path::Path, says: &str) -> PathBuf {
+    let scripts = at.join("releases/core-now/scripts/topic");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("daimon-release"), format!("print('{says}')")).unwrap();
+    std::os::unix::fs::symlink("core-now", at.join("releases/current")).unwrap();
+    at.join("releases")
+}
+
 fn app(global_stop: bool) -> (App, NamedTempFile, TempDir, FlagStore) {
+    app_where(global_stop.then_some(r#"{"do_not_read": [], "not_known": []}"#))
+}
+
+fn app_where(says: Option<&str>) -> (App, NamedTempFile, TempDir, FlagStore) {
     let (mut app, db) = super::super::tests::sample_app();
     let dir = tempfile::tempdir().unwrap();
+    let global_stop = says.map(|says| releases(dir.path(), says));
     let path = dir.path().join("flag.sqlite");
     let shared = Arc::get_mut(&mut app.shared).unwrap();
     shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::En;
@@ -337,6 +351,75 @@ fn an_order_that_stands_says_so_though_nothing_could_be_counted() {
     );
 }
 
+/// It is configured, and one that could serve would go on: it stays off, the
+/// Gateway serves, and the person reads which one.
+#[test]
+fn it_stays_off_while_a_release_that_could_serve_does_not_read_it() {
+    for (says, words) in [
+        (
+            r#"{"do_not_read": ["core-old"], "not_known": []}"#,
+            "do not understand this order: core-old.",
+        ),
+        (
+            r#"{"do_not_read": [], "not_known": ["core-mute"]}"#,
+            "it is not known whether they understand it: core-mute.",
+        ),
+        ("usage", "I could not find out whether every release"),
+    ] {
+        let (app, _db, _dir, flag) = app_where(Some(says));
+        let text = said(&app, &message(1, "/stop all", json!({})));
+        assert!(
+            text.contains("switched off") && text.contains(words),
+            "{text}"
+        );
+        assert_eq!(flag.pause().unwrap(), None);
+    }
+}
+
+/// One of an earlier release is told as not reached, with that release; one
+/// that reads the order and is silent, or of which that is not known, is not.
+#[test]
+fn one_whose_release_does_not_read_it_is_told_as_not_reached() {
+    let (mut app, _db, _dir, _flag) = app(true);
+    let silent = |name: &str, process: Option<u32>| PauseAnswer {
+        conversation: ConversationKey::topic(100, 8),
+        name: name.into(),
+        said: None,
+        served: true,
+        process,
+    };
+    let all = [
+        silent("Old", Some(1)),
+        silent("Quiet", Some(2)),
+        silent("Mute", Some(3)),
+        silent("Nameless", None),
+    ];
+    let runs = |process| match process {
+        Some(1) => Runs::Unread("core-old".into()),
+        Some(2) => Runs::Reads,
+        Some(_) => Runs::Unknown(Some("core-mute".into())),
+        None => Runs::Unknown(None),
+    };
+    let silent = Silent::by(&all, runs);
+    let text = told_with(&app.shared, &all, &silent);
+    for line in [
+        "0 stopped on ",
+        "\nThey do not answer: #Quiet.\n",
+        "\nThey do not answer, and it is not known whether their release understands the order: #Mute (core-mute), #Nameless.\n",
+        "because their release does not understand it: #Old (core-old).",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::Es;
+    let text = told_with(&app.shared, &all, &silent);
+    assert!(
+        text.contains("No les llegó la orden y siguen trabajando")
+            && text.contains("\nNo contestan: #Quiet.\n"),
+        "{text}"
+    );
+}
+
 /// A subagent from before goes on beside the answer: the person is told, and how
 /// to end it.
 #[test]
@@ -347,6 +430,7 @@ fn what_goes_on_beside_an_answer_is_said() {
         name: "Topic".into(),
         said: Some((PauseState::Answering, detail.into())),
         served: true,
+        process: None,
     };
     let text = told(&app.shared, &[answers("review the docs")], false);
     assert!(

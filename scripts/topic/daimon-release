@@ -8,6 +8,9 @@
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 
+daimon-release reads-pause    which of the releases that `use` would accept do not read the person's pause of everything, and of which that is not known.
+                              By the Gateway, which leaves /stop all off while there is one ([engine_flag] global_stop)
+
 What serves is named by one link, `current`; there is no list, request nor other release for one Topic."""
 import concurrent.futures
 import datetime
@@ -26,6 +29,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
 
 RECORD = 'v1-acceptance-record.json'
+READS_PAUSE = 2  # STATE of crates/daimon-entry/src/rollback.rs since a release does
 
 
 def whole(release):
@@ -47,6 +51,26 @@ def whole(release):
     if not (at / 'scripts/topic/start-topic').is_file():
         return f'{release} is from before Topics followed `current`: it cannot serve them'
     return None
+
+
+def reads_pause():
+    """By their own word: a release that does not know the question is one of which it is not known."""
+    def of(release):
+        at = releases.RELEASES / release
+        if at.is_symlink() or not all((at / f).is_file() for f in ('bin/daimon-entry', RECORD, 'scripts/topic/start-topic')):
+            return None  # `use` takes none of these
+        try:  # of a configuration that is nowhere it says what it is, and no more
+            state = json.loads(releases.entry(release, 'takes-over', '/dev/null/entry.json', seconds=20).stdout)['state']
+            state = state if isinstance(state, int) else None
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            state = None
+        if state is not None and state >= READS_PAUSE or whole(release):
+            return None
+        return 'not_known' if state is None else 'do_not_read'
+    names = sorted(p.name for p in releases.RELEASES.iterdir() if p.is_dir())
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        said = dict(zip(names, pool.map(of, names), strict=True))
+    print(json.dumps({what: [n for n in names if said[n] == what] for what in ('do_not_read', 'not_known')}))
 
 
 def use(release):
@@ -203,6 +227,8 @@ if __name__ == '__main__':
     match sys.argv[1:]:
         case ['use', release]:
             use(release)
+        case ['reads-pause']:
+            reads_pause()
         case ['status', *more] if more in ([], ['--json']):
             status(bool(more))
         case _:
