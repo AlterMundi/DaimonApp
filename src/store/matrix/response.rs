@@ -281,13 +281,15 @@ fn leg_order(leg: &Value) -> (u8, String) {
 /// the state of each recipient, and in `_mailbox` who the whole audience is
 /// (only the send's own complete answer tells, whenever it arrives; a direct
 /// reply has the one recipient of its parent), whether a report named somebody
-/// else, and whether a read was made after the send's deadline. The result is
+/// else, and whether a read began after the send's deadline. The result is
 /// the same in whatever order the reports arrive, also repeated.
+/// `read_began_ms` is when the read was asked for, before the mailbox was
+/// looked at: when it is recorded says nothing of what it could see. `None` is
+/// the send's own answer.
 fn join_mailbox_report(
     handling: &mut Value,
     mut report: Value,
-    from_send: bool,
-    now_ms: i64,
+    read_began_ms: Option<i64>,
 ) -> Result<()> {
     validate_mailbox_delivery(&report["delivery"], &handling["intent"])?;
     let complete = report
@@ -296,7 +298,7 @@ fn join_mailbox_report(
         .and_then(|complete| complete.as_bool())
         .context("Invalid owner-host response receipt")?;
     anyhow::ensure!(
-        !complete || from_send || direct_parent(&handling["intent"]),
+        !complete || read_began_ms.is_none() || direct_parent(&handling["intent"]),
         "Invalid owner-host response receipt"
     );
     let legs = |delivery: &Value| delivery["recipients"].as_array().cloned();
@@ -310,7 +312,8 @@ fn join_mailbox_report(
     let late_read = facts["late_read"] == true
         || handling["intent"]["effect_not_after_ms"]
             .as_i64()
-            .is_some_and(|deadline| deadline <= now_ms);
+            .zip(read_began_ms)
+            .is_some_and(|(deadline, began)| deadline <= began);
     let mut conflict = facts["conflict"] == true;
     let mut seen = std::collections::BTreeMap::<String, Value>::new();
     for leg in legs(&handling["outcome"]["delivery"])
@@ -366,7 +369,8 @@ fn mailbox_view(handling: &Value) -> (&'static str, Option<&'static str>) {
         && legs.iter().all(|leg| leg["state"] == "entregado");
     let done = match legs.iter().all(leg_terminal) {
         true if known => Some("all_terminal"),
-        // The send commits no other recipient after its own deadline.
+        // Nothing was pending in a read begun after the send's deadline. It
+        // proves nothing of who else there is: it only ends the reading.
         true if facts["late_read"] == true => Some("audience_unknown"),
         _ => None,
     };
@@ -592,12 +596,11 @@ impl Store {
         send: &str,
         outcome: Option<Value>,
     ) -> Result<Value> {
-        let now = chrono::Utc::now().timestamp_millis();
-        self.record_matrix_response_outcome(human, entry, id, send, outcome, true, now)
+        self.record_matrix_response_outcome(human, entry, id, send, outcome, None)
     }
     /// Read-only inspection outcome (`--response-status`). It never supplies a
     /// group send's initial complete audience, even if the send crashed while
-    /// `submitting`.
+    /// `submitting`. `began_ms` is a moment before the mailbox was asked.
     pub(crate) fn matrix_response_inspection(
         &self,
         human: i64,
@@ -605,11 +608,10 @@ impl Store {
         id: &str,
         send: &str,
         outcome: Option<Value>,
+        began_ms: i64,
     ) -> Result<Value> {
-        let now = chrono::Utc::now().timestamp_millis();
-        self.record_matrix_response_outcome(human, entry, id, send, outcome, false, now)
+        self.record_matrix_response_outcome(human, entry, id, send, outcome, Some(began_ms))
     }
-    #[allow(clippy::too_many_arguments)]
     fn record_matrix_response_outcome(
         &self,
         human: i64,
@@ -617,8 +619,7 @@ impl Store {
         id: &str,
         send: &str,
         outcome: Option<Value>,
-        from_send: bool,
-        now_ms: i64,
+        read_began_ms: Option<i64>,
     ) -> Result<Value> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -645,7 +646,7 @@ impl Store {
                         || mailbox_report(&previous["outcome"]["delivery"]),
                     "Invalid owner-host response receipt"
                 );
-                join_mailbox_report(&mut previous, result, from_send, now_ms)?;
+                join_mailbox_report(&mut previous, result, read_began_ms)?;
             } else {
                 let intent = &previous["intent"];
                 let parent = &intent["parent"];

@@ -40,13 +40,21 @@ fn leg_of<'a>(status: &'a Value, recipient: &str) -> &'a Value {
         .unwrap()
 }
 
-/// What a read-only `--response-status` of a group reply records at `at`.
-fn read(s: &Store, e: SessionKey, id: &str, send: &str, report: Option<Value>, at: i64) -> Value {
+/// What a read-only `--response-status` of a group reply, begun at `began`,
+/// records.
+fn read(
+    s: &Store,
+    e: SessionKey,
+    id: &str,
+    send: &str,
+    report: Option<Value>,
+    began: i64,
+) -> Value {
     let report = report.map(|mut r| {
         r["audience_complete"] = json!(false);
         r
     });
-    s.record_matrix_response_outcome(100, e, id, send, report, false, at)
+    s.record_matrix_response_outcome(100, e, id, send, report, Some(began))
         .unwrap()
 }
 
@@ -335,6 +343,59 @@ fn partial_commit_without_initial_send_answer_is_never_proved() {
         claim_response_receipt_on(&s.conn.lock().unwrap(), &selection, deadline).unwrap(),
         None
     );
+}
+
+/// A read begun before the deadline saw one recipient; the send committed the
+/// other one, and its answer was lost. Whenever that read is recorded, the reply
+/// is read once more, and the other one is seen.
+#[test]
+fn a_read_begun_before_the_deadline_never_ends_the_reading() {
+    use super::super::inbox::claim_response_receipt_on;
+
+    let (_f, s, e, owner, id, revision) = setup();
+    let prepared = call(&s, e, &owner, reply(&id, &revision)).unwrap();
+    let intent = &prepared["intent"];
+    let send = intent["send_id"].as_str().unwrap();
+    // A deadline already past: what is recorded now is recorded after it.
+    let deadline = Utc::now().timestamp_millis() - 1000;
+    s.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE interaction_matrix_inbox
+             SET handling=json_set(handling, '$.intent.effect_not_after_ms', ?1)
+             WHERE message_id=?2",
+            params![deadline, id],
+        )
+        .unwrap();
+    s.matrix_response_outcome(100, e, &id, send, None).unwrap();
+    let report = |legs| {
+        let mut report = mailbox_outcome(send, &id, legs);
+        report["audience_complete"] = json!(false);
+        Some(report)
+    };
+    let first = || leg("first@medusa", "entregado", false, None);
+    let inspect = |legs, began| {
+        s.matrix_response_inspection(100, e, &id, send, report(legs), began)
+            .unwrap()
+    };
+    let crossed = inspect(json!([first()]), deadline - 1);
+    assert!(crossed["handling"]["receipt_done"].is_null());
+    let selection = s
+        .matrix_inbox_selection(100, e, owner.source.clone(), &owner.channel_id)
+        .unwrap();
+    assert!(
+        claim_response_receipt_on(&s.conn.lock().unwrap(), &selection, deadline)
+            .unwrap()
+            .is_some()
+    );
+    let second = |state, retrying| leg("second@medusa", state, retrying, None);
+    let seen = inspect(json!([first(), second("enviado", true)]), deadline);
+    assert!(seen["handling"]["receipt_done"].is_null());
+    assert_eq!(seen["handling"]["outcome"]["pending_count"], 1);
+    let ended = inspect(json!([first(), second("entregado", false)]), deadline);
+    assert_eq!(ended["handling"]["receipt_done"], "audience_unknown");
+    assert_eq!(ended["handling"]["phase"], "submitted");
 }
 
 #[test]
@@ -744,7 +805,7 @@ fn the_order_of_the_reports_changes_nothing() {
                 let (from_send, legs) = &reports[at];
                 let report = legs.clone().map(|legs| mailbox_outcome(send, &id, legs));
                 status = if *from_send {
-                    s.record_matrix_response_outcome(100, e, &id, send, report, true, deadline)
+                    s.matrix_response_outcome(100, e, &id, send, report)
                         .unwrap()
                 } else {
                     read(&s, e, &id, send, report, deadline)

@@ -119,6 +119,7 @@ pub(super) async fn response_tool(
     } else {
         "--respond"
     };
+    let began = chrono::Utc::now().timestamp_millis();
     let result = tokio::select! {
         biased;
         _=closed.cancelled()=>None,
@@ -128,7 +129,7 @@ pub(super) async fn response_tool(
     let recorded = if prepared["inspect"] == true {
         app.shared
             .store
-            .matrix_response_inspection(human, key, id, send, result)
+            .matrix_response_inspection(human, key, id, send, result, began)
     } else {
         app.shared
             .store
@@ -764,6 +765,7 @@ pub(super) async fn refresh_heartbeat_response_receipt(
     let send = intent["send_id"]
         .as_str()
         .context("Retained response send identity missing")?;
+    let began = chrono::Utc::now().timestamp_millis();
     let result = tokio::select! {
         biased;
         _=app.shared.shutdown.cancelled()=>return Ok(()),
@@ -777,6 +779,7 @@ pub(super) async fn refresh_heartbeat_response_receipt(
                 &message,
                 send,
                 Some(receipt),
+                began,
             )
         })
         .inspect_err(|_| {

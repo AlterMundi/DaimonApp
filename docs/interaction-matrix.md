@@ -474,8 +474,8 @@ completion or human hearing.
 For group mailbox delivery reports (`{send_id, state, recipients, echo}`) only
 facts are kept, and the phase is computed from them: the furthest state each
 recipient reached (`enviado` < `legacy_*` < `fallo` < `entregado`), who the whole
-audience is, whether a report named somebody else, and whether a read was made
-after the send's deadline. The audience comes only from the send's own complete
+audience is, whether a report named somebody else, and whether a read began
+after the send's deadline (when it was asked for, not when it was recorded). The audience comes only from the send's own complete
 answer (`--respond`), whenever it is recorded, or from the parent of a direct
 reply; a read (`--response-status`) can omit recipients. So the order in which
 reports arrive changes nothing. `recipient_copy_proved` needs the audience, all of
@@ -491,7 +491,7 @@ non-terminal response intents per logical entry are admitted, each at most
 128KiB including its receipt; the remaining original rows hold only bounded
 latest deferral metadata. A mailbox reply is
 no longer read, and leaves the 32, when `receipt_done` says so: `all_terminal`
-(the whole audience is known and no leg is pending) or `audience_unknown` (read
+(the whole audience is known and no leg is pending) or `audience_unknown` (a read begun
 after the send's deadline with nothing pending, and nobody can tell whether a
 recipient is missing). Its intent stays inspectable and immutable and is never
 replayed, and a later answer of the send is still joined. These bounds are not reset by restart, pause/resume
