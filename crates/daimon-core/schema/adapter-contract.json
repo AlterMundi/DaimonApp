@@ -674,6 +674,13 @@
               },
               "type": "array"
             },
+            "reading": {
+              "description": "The ids of those whose end the model has to read in a native turn\nthat still runs (1.28). While a report names one the core does not\ntell it, however long that takes: the next report has it in `told`,\nor in neither where that turn was cut.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "tasks": {
               "description": "The pending tasks, as the harness describes them.",
               "items": {

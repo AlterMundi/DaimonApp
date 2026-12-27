@@ -41,6 +41,7 @@ fn background(s: &mut Sim, sid: &SessionId, on: bool, told: bool) {
     s.event(
         sid,
         AdapterEvent::Background {
+            reading: Vec::new(),
             tasks: one(on, TASK),
             ids: one(on, "t1"),
             ended: Vec::new(),

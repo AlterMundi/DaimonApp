@@ -1838,6 +1838,11 @@ impl Core {
         if native_wake && hooked && hook_due {
             return;
         }
+        // The harness's model still reads what ended, or the clock tells it
+        // now: that result takes this wake.
+        if native_wake && self.end_comes(conversation, resume.due) {
+            return;
+        }
         // A step that ended under reconciliation since it was armed (a
         // recovered turn, say) waits for a human.
         if self.resume_record(conversation).is_none() {
@@ -2140,7 +2145,7 @@ impl Core {
                 note: None,
             };
         match op {
-            ControllerOp::History(ask) => self.recall_now(&conv.id, sid, &ask),
+            ControllerOp::History(ask) => self.recall_now(&conv.id, sid, turn, &ask),
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
                 match self.set_goal_inner(&conv.id, objective, session_author) {

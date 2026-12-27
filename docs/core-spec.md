@@ -985,7 +985,7 @@ provider.
 and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
 adapter now would cut or lose something, answered with `rests` and what runs, in
 words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest;
-1.28 the `history` controller call. 1.18 to 1.20 are of no release.
+1.28 the `history` controller call and `reading` in `background`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 
@@ -1022,7 +1022,14 @@ stopped.
   private messages or, where the home is their own private chat
   (`CoreConfig::shown_to`), only their own words answered there, or none and
   is on the goal with nobody else's words before it (a request that does not
-  record whose words it stands on counts as another's). What a turn wrote before
+  record whose words it stands on counts as another's, and so do words only
+  presumed to be the person's). The call has the reader of the turn it names,
+  while that one runs: with none, or one that is over, it reads as anybody
+  does. The reader is looked at again as the read ends, and what was read for
+  one person alone is not given if somebody else's words came meanwhile, nor to
+  another worker. The text a session began with may quote what was said before
+  it and names no audience, so it is for the paired person alone, whole or in
+  the list. What a turn wrote before
   it was cut is for whoever could read what it was asked. Known limit: an answer of the
   daimon that quotes private words is for everyone in that chat, so a later
   turn on another's request can find the quote.

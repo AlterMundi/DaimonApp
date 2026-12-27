@@ -561,7 +561,9 @@ def said_before(route, before):
             x.restart()
         said = ask('Which sessions?', 'sessions')
         assert f'- {first} (archived), on {before}' in said and 'its quota is over' in said, said
-        assert 'telegram.sqlite3' in said and 'the native session old-1' in said, said
+        # The text it began with may quote anybody, and others may be in this chat.
+        assert 'telegram.sqlite3' in said and 'the native session old-1' not in said, said
+        assert 'one person alone' in said, said
         said = ask('What of the balloon?', 'balloon')
         assert 'Nothing found' in said and 'telegram.sqlite3' in said, said
 
@@ -569,10 +571,17 @@ def said_before(route, before):
 def said_before_the_move(route):
     """What the person wrote in their private chat, which a move keeps as
     theirs alone and with no date: found there, and not where the topic is of
-    a group."""
+    a group. The same with the text that the move began its session with."""
     def told(chat):
         def key(root):
-            return {'id': f'{chat}:8', 'name': 'Moved', 'harness': route}
+            path = root / 'seed.md'
+            path.write_text('- human: the ferry is the Halcyon')
+            path.chmod(0o600)
+            return {'id': f'{chat}:8', 'name': 'Moved', 'harness': route, 'seed_file': str(path)}
+
+        def ask(what, how):
+            x.say(f'{what} [fixture:history={how}]')
+            return ''.join(wait(f'the answer to {what}', lambda: settled(x, what) and x.texts(what)))
         with mock.patch.object(j_files, 'CHAT', chat), Topic(
                 thread=8, conversation=key, adapter=lambda _: entry_adapter(BIN, route)) as x:
             x.say('The ferry leaves from the Señorial pier [fixture:reply=I keep the pier in mind]')
@@ -586,10 +595,9 @@ def said_before_the_move(route):
                                   "WHERE kind = 'original'", (json.dumps({'kind': 'human', 'id': '100'}),))
                 assert done.rowcount == 1, done.rowcount
             x.start()
-            what = 'Where from?'
-            x.say(f'{what} [fixture:history=senorial pier]')
-            return ''.join(wait('the answer', lambda: settled(x, what) and x.texts(what)))
-    theirs, shared = told(100), told(CHAT)
+            return ask('Where from?', 'senorial pier'), ask('Which sessions?', 'sessions')
+    (theirs, began), (shared, shared_began) = told(100), told(CHAT)
+    assert 'the Halcyon' in began and 'the Halcyon' not in shared_began, (began, shared_began)
     assert 'The ferry leaves from the Señorial pier' in theirs and '- no date, human:' in theirs, theirs
     assert 'one person alone' not in theirs and '1970' not in theirs, theirs
     assert 'The ferry' not in shared and '1 more here are for one person alone' in shared, shared

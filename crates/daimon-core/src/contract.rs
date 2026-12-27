@@ -1265,6 +1265,12 @@ pub enum AdapterEvent {
         /// started the task. The core tells the others.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         told: Vec<String>,
+        /// The ids of those whose end the model has to read in a native turn
+        /// that still runs (1.28). While a report names one the core does not
+        /// tell it, however long that takes: the next report has it in `told`,
+        /// or in neither where that turn was cut.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reading: Vec<String>,
     },
     /// The harness compacted the native session's context by itself: earlier
     /// messages are now its own summary (1.13, #1802). The core gives the

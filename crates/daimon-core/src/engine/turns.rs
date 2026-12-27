@@ -237,9 +237,9 @@ impl Core {
             }
             AdapterEvent::ControllerCall {
                 call,
+                turn,
                 op: ControllerOp::History(ask),
-                ..
-            } => self.recall(sid, call, ask),
+            } => self.recall(sid, call, turn.as_ref(), ask),
             AdapterEvent::ControllerCall { call, turn, op } => {
                 let reply = if self.link(sid).caps().controller_tools {
                     self.controller_op(sid, turn.as_ref(), Some(call.0.as_str()), op)
@@ -293,7 +293,13 @@ impl Core {
                 ids,
                 ended,
                 told,
-            } => self.on_background(sid, tasks, &ids, &ended, &told),
+                reading,
+            } => {
+                if let Some(link) = self.links.get_mut(sid) {
+                    link.reading = reading;
+                }
+                self.on_background(sid, tasks, &ids, &ended, &told);
+            }
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
             AdapterEvent::RestoreRequest { request } => self.restore(sid, request),
             AdapterEvent::Restored { request, bytes } => self.on_restored(sid, &request, bytes),
