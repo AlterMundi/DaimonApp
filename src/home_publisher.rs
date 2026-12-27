@@ -117,10 +117,10 @@ fn current_grant(path: &Path, now: i64) -> Option<()> {
             .bytes()
             .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
         && value.get("authorization").is_some_and(Value::is_string)
+        // None: it stands until it is revoked.
         && value
             .get("expires")
-            .and_then(Value::as_i64)
-            .is_some_and(|expires| expires > now))
+            .is_none_or(|expires| expires.as_i64().is_some_and(|expires| expires > now)))
     .then_some(())
 }
 
@@ -165,6 +165,12 @@ mod tests {
         // No grant: no override at all.
         assert!(selected.codex_overrides(topic, home, 1_000).is_none());
         let path = dir.path().join("63.json");
+        grant(&path, 2_000, 0o600);
+        // One with no end stands until it is revoked.
+        let mut lasting: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        lasting.as_object_mut().unwrap().remove("expires");
+        std::fs::write(&path, lasting.to_string()).unwrap();
+        assert!(selected.codex_overrides(topic, home, i64::MAX).is_some());
         grant(&path, 2_000, 0o600);
         let overrides = selected.codex_overrides(topic, home, 1_000).unwrap();
         assert_eq!(overrides.len(), 2);

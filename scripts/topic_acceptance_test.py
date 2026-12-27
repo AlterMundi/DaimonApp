@@ -524,8 +524,8 @@ class Report(unittest.TestCase):
         (self.dir / 'codex/config.toml').unlink()
         self.assertEqual(judge('dmk')[:2], ('unknown', False))
         # In the core, one with no current grant of this topic is not there.
-        for expires, there in ((time.time() + 600, True), (1, False)):
-            (grants / '8.json').write_text(json.dumps({'expires': expires}))
+        for ends, there in (({'expires': time.time() + 600}, True), ({'expires': 1}, False), ({}, True)):
+            (grants / '8.json').write_text(json.dumps(ends))
             for chat in (100, 101):
                 home = {'name': 'home', 'custody': {'kind': 'home_publisher', 'chat_id': chat, 'grants': str(grants)}}
                 self.assertEqual(judge('dmk', home)[1], there and chat == 100)
