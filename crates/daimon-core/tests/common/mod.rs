@@ -11,7 +11,7 @@ use daimon_core::contract::{
 };
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::ids::{
-    ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp, TurnId,
+    ConversationId, HarnessName, HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId,
 };
 use daimon_core::model::{
     Audience, Author, EarlyStop, Embodiment, InputKind, ResultPart, ReturnAddress, Surface,
@@ -42,6 +42,10 @@ pub struct Sim {
     pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
     /// Checks the core cancelled.
     pub unwatched: Vec<u64>,
+    /// Reads of the record the host was asked for and did not answer.
+    pub reads: Vec<(SessionId, RequestId, Box<daimon_core::history::Recall>)>,
+    /// Leaves them so, until [`Self::read_now`].
+    pub hold_reads: bool,
 }
 
 pub fn caps() -> Capabilities {
@@ -104,6 +108,8 @@ impl Sim {
             seq: 0,
             watches: Vec::new(),
             unwatched: Vec::new(),
+            reads: Vec::new(),
+            hold_reads: false,
         };
         sim.drain();
         sim
@@ -128,9 +134,19 @@ impl Sim {
             seq: u32::try_from(now).unwrap(),
             watches: Vec::new(),
             unwatched: Vec::new(),
+            reads: Vec::new(),
+            hold_reads: false,
         };
         sim.drain();
         sim
+    }
+
+    /// The reads that were held end now.
+    pub fn read_now(&mut self) {
+        for (session, call, recall) in std::mem::take(&mut self.reads) {
+            self.core.recalled(&session, call, recall.run());
+        }
+        self.drain();
     }
 
     pub fn t(&mut self) -> Timestamp {
@@ -152,7 +168,8 @@ impl Sim {
     }
 
     pub fn drain(&mut self) {
-        for e in self.core.take_effects() {
+        let mut effects = std::collections::VecDeque::from(self.core.take_effects());
+        while let Some(e) = effects.pop_front() {
             match e {
                 Effect::Start { session, harness } => self.started.push((session, harness)),
                 Effect::Send { session, request } => {
@@ -167,6 +184,19 @@ impl Sim {
                     check,
                     watch,
                 } => self.watches.push((conversation, check, watch)),
+                Effect::Recall {
+                    session,
+                    call,
+                    recall,
+                } if self.hold_reads => self.reads.push((session, call, recall)),
+                Effect::Recall {
+                    session,
+                    call,
+                    recall,
+                } => {
+                    self.core.recalled(&session, call, recall.run());
+                    effects.extend(self.core.take_effects());
+                }
                 Effect::Unwatch { check } => self.unwatched.push(check),
             }
         }

@@ -674,6 +674,13 @@
               },
               "type": "array"
             },
+            "reading": {
+              "description": "The ids of those whose end the model has to read in a native turn\nthat still runs (1.28). While a report names one the core does not\ntell it, however long that takes: the next report has it in `told`,\nor in neither where that turn was cut.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "tasks": {
               "description": "The pending tasks, as the harness describes them.",
               "items": {
@@ -1683,6 +1690,20 @@
             "until_ms"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HistoryAsk",
+          "description": "Read what was said in this conversation before, in any of its sessions\n(1.28). It changes nothing, and names no other conversation.",
+          "properties": {
+            "op": {
+              "const": "history",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1860,6 +1881,29 @@
             "messages"
           ],
           "type": "object"
+        },
+        {
+          "description": "The answer to [`ControllerOp::History`] (1.28).",
+          "properties": {
+            "read": {
+              "description": "It was read; else `text` says why not.",
+              "type": "boolean"
+            },
+            "reply": {
+              "const": "history",
+              "type": "string"
+            },
+            "text": {
+              "description": "In words, as the model reads it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "read",
+            "text"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1978,6 +2022,40 @@
         "objective",
         "revision"
       ],
+      "type": "object"
+    },
+    "HistoryAsk": {
+      "description": "What to read of the conversation's record (1.28): one of the three, or\nnone for the list of its sessions.",
+      "properties": {
+        "offset": {
+          "description": "Where an earlier answer said that it goes on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query": {
+          "description": "Words to look for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "description": "A session to read, by the id the list gives.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn": {
+          "description": "A turn to read whole, by the id a search gives.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "HoldCondition": {

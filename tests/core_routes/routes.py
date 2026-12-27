@@ -31,8 +31,8 @@ ROUTES = {
     'acp-muse': ('daimon-acp-adapter', 'muse', 'muse'),
 }
 
-# Routes run only when named (conformance.py TARGET agy-sdk): not yet in the
-# soak or the journeys. Antigravity over its SDK runtime (#1789): the adapter
+# Routes run only when named (journeys.py TARGET agy-sdk): not yet in the
+# soak. Antigravity over its SDK runtime (#1789): the adapter
 # runs itself as the relay, and the relay runs the fake localharness.
 NAMED_ROUTES = {
     'agy-sdk': ('daimon-agy-sdk-adapter', 'sdk', 'localharness'),

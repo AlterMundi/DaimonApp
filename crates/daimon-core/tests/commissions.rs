@@ -11,7 +11,7 @@ use daimon_core::contract::{
     ControllerRefusal, ControllerReply, Request, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::engine::{Ended, Incoming, Watch};
-use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
+use daimon_core::ids::{HumanId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, DeliveryKind,
     InputKind, InterruptCause, RefusalReason, ReportState, ReturnAddress, Surface, TurnResult,
@@ -1359,6 +1359,185 @@ fn what_the_harness_told_is_not_told_again() {
         assert_eq!(next(&mut s, &sid).is_none(), told);
         let open = s.obs().consultations;
         assert!(open.iter().all(|c| c.state != ConsultationState::Open));
+    }
+}
+
+/// The harness's own run that reads the end of a task may take longer than the
+/// core waits for it: the core says nothing meanwhile, nor after it completed;
+/// where it was cut, or its worker went away, the core tells it, once.
+#[test]
+fn an_end_being_read_in_a_long_native_run_is_told_once() {
+    for goal in [false, true] {
+        for ends in ["completed", "cut", "worker gone"] {
+            let mut s = with(listing(true));
+            let sid = s.conversation("c1", "alpha");
+            s.say("c1", "review it");
+            let (turn, _) = s.start(&sid);
+            let one = json!({ "tasks": ["review"], "ids": ["t1"] });
+            background(&mut s, &sid, one);
+            s.complete(&sid, &turn, "a subagent reviews it");
+            if goal {
+                let t = s.t();
+                let what = "ship it".to_string();
+                s.core.set_goal(t, &c("c1"), what, human()).unwrap();
+                s.drain();
+                s.advance(1_000);
+            }
+            assert!(next(&mut s, &sid).is_none(), "it waits for the task");
+            let end = json!({ "task": "review", "id": "t1", "status": "failed" });
+            background(&mut s, &sid, json!({ "tasks": [], "ended": [end] }));
+            background(&mut s, &sid, json!({ "tasks": [], "reading": ["t1"] }));
+            for _ in 0..3 {
+                s.advance(config().wait_background_grace_ms + 1);
+                let given = next(&mut s, &sid);
+                assert!(given.is_none(), "{ends}, goal {goal}: {given:?}");
+            }
+            match ends {
+                "completed" => background(&mut s, &sid, json!({ "tasks": [], "told": ["t1"] })),
+                "cut" => background(&mut s, &sid, json!({ "tasks": [] })),
+                _ => {
+                    s.exit(&sid);
+                    s.boot(&sid);
+                }
+            }
+            s.advance(1);
+            let given = next(&mut s, &sid);
+            let about = |g: &Option<(TurnId, TurnInput)>| {
+                g.as_ref().is_some_and(|(_, i)| i.text.contains("«review»"))
+            };
+            assert_eq!(about(&given), ends != "completed", "{ends}: {given:?}");
+            if let Some((turn, _)) = given {
+                s.complete(&sid, &turn, "seen");
+            }
+            for _ in 0..3 {
+                s.advance(config().wait_background_grace_ms + 1);
+                let again = next(&mut s, &sid);
+                assert!(!about(&again), "{ends}: {again:?}");
+                if let Some((turn, _)) = again {
+                    s.complete(&sid, &turn, "on");
+                }
+            }
+        }
+    }
+}
+
+/// However long the harness's own run reads the end of a task, the core gives
+/// it to no second one: past the longest turn the person is told of it, once.
+/// The run may still finish, at the limit or after, and nothing is given; where
+/// it is cut or its worker goes away, the core gives the end, once.
+#[test]
+fn an_end_read_for_longer_than_a_turn_may_last_is_marked_and_given_to_nobody_else() {
+    let limit = config().wait_background_grace_ms + config().turn_max_ms + 1;
+    let stalls = "has not finished in 12 hours";
+    for ends in ["at the limit", "after the mark", "cut", "worker gone"] {
+        let mut s = with(listing(true));
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "review it");
+        let (turn, _) = s.start(&sid);
+        let one = json!({ "tasks": ["review"], "ids": ["t1"] });
+        background(&mut s, &sid, one);
+        s.complete(&sid, &turn, "a subagent reviews it");
+        assert!(next(&mut s, &sid).is_none(), "it waits for the task");
+        let end = json!({ "task": "review", "id": "t1", "status": "failed" });
+        background(&mut s, &sid, json!({ "tasks": [], "ended": [end] }));
+        background(&mut s, &sid, json!({ "tasks": [], "reading": ["t1"] }));
+        s.advance(limit);
+        if ends != "at the limit" {
+            for _ in 0..3 {
+                let given = next(&mut s, &sid);
+                assert!(given.is_none(), "{ends}: {given:?}");
+                s.advance(limit);
+            }
+            assert_eq!(shown(&s, stalls), 1, "{ends}");
+            let open = s.obs().consultations;
+            let end = open[0].commission.as_ref().and_then(|m| m.ended.as_ref());
+            assert!(end.unwrap().stalled.is_some(), "{open:?}");
+        }
+        match ends {
+            "cut" => background(&mut s, &sid, json!({ "tasks": [] })),
+            "worker gone" => {
+                s.exit(&sid);
+                s.boot(&sid);
+            }
+            _ => background(&mut s, &sid, json!({ "tasks": [], "told": ["t1"] })),
+        }
+        s.advance(1);
+        let given = next(&mut s, &sid);
+        let lost = matches!(ends, "cut" | "worker gone");
+        assert_eq!(given.is_some(), lost, "{ends}: {given:?}");
+        if let Some((turn, input)) = given {
+            assert!(input.text.contains("«review»"), "{}", input.text);
+            s.complete(&sid, &turn, "seen");
+        }
+        let open = s.obs().consultations;
+        assert!(open.iter().all(|c| c.state != ConsultationState::Open));
+        s.advance(limit);
+        assert!(next(&mut s, &sid).is_none(), "{ends}: once");
+    }
+}
+
+/// A task that one person asked for in private is told to nobody else as it
+/// stalls, whoever wrote last, and never by its name; with two people here, and
+/// one of them in private, nobody is told. It is marked all the same.
+#[test]
+fn a_stall_tells_nobody_of_private_work() {
+    for other in [false, true] {
+        let mut s = with(listing(true));
+        let sid = s.conversation("c1", "alpha");
+        let only = Audience::Human {
+            id: HumanId::new("100"),
+        };
+        let from = Surface::Telegram;
+        s.say_as(
+            "c1",
+            "between us",
+            from,
+            InputKind::Text,
+            human(),
+            only.clone(),
+        );
+        let (turn, _) = s.start(&sid);
+        let one = json!({ "tasks": ["the secret plan"], "ids": ["t1"] });
+        background(&mut s, &sid, one);
+        s.complete(&sid, &turn, "it runs");
+        let end = json!({ "task": "the secret plan", "id": "t1", "status": "done" });
+        background(&mut s, &sid, json!({ "tasks": [], "ended": [end] }));
+        background(&mut s, &sid, json!({ "tasks": [], "reading": ["t1"] }));
+        let by = if other {
+            Author::Human {
+                id: HumanId::new("200"),
+            }
+        } else {
+            human()
+        };
+        s.say_as(
+            "c1",
+            "to all",
+            from,
+            InputKind::Text,
+            by,
+            Audience::Everyone,
+        );
+        s.serve(&sid, "answered to all");
+        for _ in 0..2 {
+            s.advance(config().wait_background_grace_ms + config().turn_max_ms + 1);
+        }
+        let all = s.obs().deliveries;
+        assert!(all.iter().all(|d| !d.text.contains("secret")), "{all:?}");
+        let told: Vec<_> = all
+            .iter()
+            .filter(|d| d.text.contains("has not finished"))
+            .collect();
+        assert_eq!(told.len(), usize::from(!other), "{told:?}");
+        for d in told {
+            assert_eq!(d.audience, only);
+        }
+        let open = s.obs().consultations;
+        let end = open[0].commission.as_ref().and_then(|m| m.ended.as_ref());
+        assert!(end.unwrap().stalled.is_some(), "{open:?}");
+        background(&mut s, &sid, json!({ "tasks": [], "told": ["t1"] }));
+        s.advance(1);
+        assert!(next(&mut s, &sid).is_none(), "nothing is given twice");
     }
 }
 

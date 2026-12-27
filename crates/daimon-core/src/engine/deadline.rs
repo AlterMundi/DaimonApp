@@ -413,15 +413,21 @@ impl Core {
     }
 
     /// Tells the conversation's human, once per conversation, that a text
-    /// was kept and where to read it; it waits like a late text.
+    /// was kept and where to read it.
     fn tell_kept(&mut self, conversation: &ConversationId) {
-        let late = format!("kept:{conversation}");
-        let told = self
-            .state
-            .deliveries
-            .values()
-            .any(|d| d.late.as_ref() == Some(&late));
-        if told {
+        self.tell_apart(
+            conversation,
+            &format!("kept:{conversation}"),
+            "[A background report was kept and not sent: I cannot tell for certain which request it belongs to. Read it in `kept_texts` of this conversation, at GET /v1/observe of the daimon's entry. Later ones are added there without another notice.]".into(),
+        );
+    }
+
+    /// Tells a conversation's human, once for each `id`, of something that
+    /// ran apart from their requests; it waits like a late text. The delivery
+    /// is the record that it was told: with no safe address there is none.
+    pub(super) fn tell_apart(&mut self, conversation: &ConversationId, id: &str, text: String) {
+        let told = |d: &Delivery| d.late.as_deref() == Some(id);
+        if self.state.deliveries.values().any(told) {
             return;
         }
         let Some((address, audience)) = self.kept_told_at(conversation) else {
@@ -435,9 +441,9 @@ impl Core {
             0,
             1,
             DeliveryKind::Notice,
-            "[A background report was kept and not sent: I cannot tell for certain which request it belongs to. Read it in `kept_texts` of this conversation, at GET /v1/observe of the daimon's entry. Later ones are added there without another notice.]".into(),
+            text,
         );
-        self.mark_late(&delivery, conversation, late);
+        self.mark_late(&delivery, conversation, id.to_string());
     }
 
     /// Where that notice is safe. With something private here the report may
@@ -540,7 +546,7 @@ impl Core {
 }
 
 /// A duration as a person reads it.
-fn span(ms: u64) -> String {
+pub(super) fn span(ms: u64) -> String {
     let (n, unit) = match ms {
         7_200_000.. => (ms / 3_600_000, "hour"),
         60_000.. => (ms / 60_000, "minute"),

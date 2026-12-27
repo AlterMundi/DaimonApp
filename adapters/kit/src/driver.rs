@@ -221,7 +221,8 @@ pub enum Native {
     /// where the harness names it.
     Woken(Option<String>),
     /// The harness gave the model the end of this background task to read, by
-    /// its id. The core is told once the native turn that read it completed.
+    /// its id. The core is told that it is being read, and that it was once
+    /// the native turn that read it completed.
     Told(String),
     /// The harness's own background work now, as it describes each task;
     /// empty when none is left. The core parks a goal that would continue
@@ -1852,7 +1853,7 @@ impl<B: Backend> Driver<B> {
                     self.sync_pending = Some((revision, None));
                 }
             }
-            Request::Relocate { workspace } => match self.b.relocate(&mut self.kit, &workspace) {
+            Request::Relocate { workspace } => match self.relocated(&workspace) {
                 Ok(()) => {
                     self.journal.workspace.clone_from(&workspace);
                     self.workspace = Root::of(Path::new(&workspace)).ok();
@@ -1899,6 +1900,7 @@ impl<B: Backend> Driver<B> {
                             (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                         }
                         ControllerReply::WhichMessage { messages } => (false, which(messages)),
+                        ControllerReply::History { read, text } => (*read, text.clone()),
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
                 }
@@ -2678,6 +2680,7 @@ impl<B: Backend> Driver<B> {
             Native::Told(id) => {
                 if !self.told.contains(&id) {
                     self.told.push(id);
+                    self.tell_background(Vec::new(), Vec::new());
                 }
             }
             Native::Woken(tool) => {
@@ -2769,8 +2772,9 @@ impl<B: Backend> Driver<B> {
                 // A turn that was cut may not have taken what it read: the
                 // core tells it then.
                 let told = std::mem::take(&mut self.told);
-                if matches!(end, End::Completed) && !told.is_empty() {
-                    self.tell_background(Vec::new(), told);
+                if !told.is_empty() {
+                    let read = matches!(end, End::Completed);
+                    self.tell_background(Vec::new(), if read { told } else { Vec::new() });
                 }
                 let of_a_turn = self.in_turn() || self.result_due;
                 self.ended(&end);
@@ -2790,7 +2794,7 @@ impl<B: Backend> Driver<B> {
                 self.tools.clear();
                 self.outside_over();
                 self.woken.clear();
-                self.told.clear();
+                self.read_by_nobody();
                 self.result_due = false;
                 self.restore_let_go("the harness ended before it was given");
             }
@@ -2844,7 +2848,22 @@ impl<B: Backend> Driver<B> {
             ids,
             ended,
             told,
+            reading: self.told.clone(),
         });
+    }
+
+    fn relocated(&mut self, workspace: &str) -> Result<(), String> {
+        let moved = self.b.relocate(&mut self.kit, workspace);
+        self.read_by_nobody();
+        moved
+    }
+
+    /// The process whose turn read of ended tasks is gone: the core tells of
+    /// them.
+    fn read_by_nobody(&mut self) {
+        if !std::mem::take(&mut self.told).is_empty() {
+            self.tell_background(Vec::new(), Vec::new());
+        }
     }
 
     /// The turn's account refused its prompt before any work.
@@ -3359,6 +3378,7 @@ impl<B: Backend> Driver<B> {
                     }
                 },
                 "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+                "history" => ControllerOp::History(crate::mcp::history_ask(args)),
                 other => {
                     let _ =
                         reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));

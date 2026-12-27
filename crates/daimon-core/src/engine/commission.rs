@@ -1338,7 +1338,12 @@ impl Core {
                 |e| e.due,
             );
             let due = if untold { self.now } else { due };
-            m.ended = Some(TaskEnd { evidence, due });
+            let stalled = m.ended.as_ref().and_then(|e| e.stalled);
+            m.ended = Some(TaskEnd {
+                evidence,
+                due,
+                stalled,
+            });
             self.put_consultation(c);
         }
         if self.live_turn_of(conversation).is_none() {
@@ -1433,8 +1438,12 @@ impl Core {
             return;
         }
         if let Some(end) = c.commission.as_ref().and_then(|m| m.ended.clone()) {
+            let task = c.commission.as_ref().and_then(|m| m.task.as_ref());
             if end.due > self.now {
                 return;
+            }
+            if self.still_reads(&c.from, task) {
+                return self.reading_stalls(c.clone());
             }
             // A goal that waited for it wakes with this result, which says
             // more than that nothing runs any more: one turn, not two.
@@ -1457,6 +1466,58 @@ impl Core {
                 "the harness process that ran it is gone, and it with it; how far it got is not known",
             );
         }
+    }
+
+    /// The harness's own run that reads the end of this task lasts more than a
+    /// turn may. That is no proof that its model was not told: it is marked,
+    /// and nobody else is given the end while that run lives. A person is told
+    /// once, where that discloses nothing ([`Core::tell_apart`]) and without
+    /// the task's name: the mark is not the proof that they were.
+    fn reading_stalls(&mut self, mut c: Consultation) {
+        let now = self.now;
+        let limit = self.config.turn_max_ms;
+        let Some(end) = c.commission.as_mut().and_then(|m| m.ended.as_mut()) else {
+            return;
+        };
+        if end.stalled.is_none() {
+            if now < end.due.plus(limit) {
+                return;
+            }
+            end.stalled = Some(now);
+            self.put_consultation(c.clone());
+        }
+        let long = super::deadline::span(limit);
+        self.tell_apart(
+            &c.from,
+            &format!("stall:{}", c.id),
+            format!(
+                "[A background task ended, and the harness's own run that reads of it has not finished in {long}. I give its result to nobody else meanwhile, so that it is not worked on twice. If that run is cut or its process ends, I give it then.]"
+            ),
+        );
+    }
+
+    /// Whether the harness's model reads the end of a task (`None`: of any) in
+    /// a native turn that still runs, however long it does.
+    fn still_reads(&self, conversation: &ConversationId, task: Option<&String>) -> bool {
+        let session = (self.state.conversations.get(conversation)).and_then(|c| c.session.as_ref());
+        let reading = session
+            .map(|sid| self.link(sid).reading)
+            .unwrap_or_default();
+        task.map_or(!reading.is_empty(), |t| reading.contains(t))
+    }
+
+    /// Whether what ended in the background is still read by the harness's
+    /// model ([`Self::still_reads`]), or is told by the core at its next look.
+    /// What is read of a task that has no record here, and so would be marked
+    /// by nobody, holds a goal no longer than a turn may last.
+    pub(super) fn end_comes(&self, conversation: &ConversationId, due: Timestamp) -> bool {
+        let told_now = |c: &Consultation| {
+            let end = c.commission.as_ref().and_then(|m| m.ended.as_ref());
+            end.is_some_and(|e| e.due <= self.now)
+        };
+        let within = self.now < due.plus(self.config.turn_max_ms);
+        within && self.still_reads(conversation, None)
+            || self.harness_work(conversation).iter().any(told_now)
     }
 
     /// The harness told the model itself of the end of these tasks, by their

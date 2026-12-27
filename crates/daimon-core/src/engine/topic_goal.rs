@@ -13,7 +13,7 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use crate::model::{
-    AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus,
+    Attempt, AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus,
     ON_ANOTHERS_WORDS, Obligation, ObligationState, Original, PEER_MESSAGES, PersonAsked, Phase,
     Receipts, Report, ReportState, ResolveAction, ReturnAddress, Turn, TurnKind, TurnState,
     Visibility, WordsOf,
@@ -22,6 +22,7 @@ use crate::model::{
 use super::Core;
 use super::control::{Authority, goal_view};
 use super::queue::Incoming;
+use super::recall::known_author;
 
 /// What is said beside a refusal whose message is given again.
 pub const GIVEN_AGAIN: &str = "\n[core: that was refused only because the turn that asked for it read something else too. The person's message is given to you again, alone, in a turn of its own, and that turn settles it: do nothing about it here, and do not ask them to repeat it.]";
@@ -485,34 +486,75 @@ impl Core {
         conversation: &ConversationId,
         turn: Option<&Turn>,
     ) -> Option<Author> {
+        let persons = |o: &Original| self.words_of_the_person(o);
+        self.last_heard(conversation, turn, persons, |o| self.words_of_another(o))
+    }
+
+    /// The same for who may read what is private. A request that does not
+    /// record whose words it stands on counts as another's too, and so does
+    /// what is only presumed to be the person's: only their own message, by an
+    /// author the door knew, makes what follows theirs again.
+    pub(super) fn may_act_for_another(&self, turn: &Turn) -> bool {
+        let unknown = |o: &Original| {
+            let consultation = || self.state.consultations.get(o.consultation.as_ref()?);
+            let request = match &o.author {
+                Author::Session { .. } => true,
+                Author::Conversation { .. } => consultation().is_some_and(|c| c.request == o.id),
+                // As the old engine's requests came.
+                Author::Module { name } => name.starts_with("session_request "),
+                _ => false,
+            };
+            let asked_on = || self.state.originals.get(consultation()?.original.as_ref()?);
+            let presumed = !known_author(o) || asked_on().is_some_and(|o| !known_author(o));
+            let whose = request && !self.words_of_the_person(o) || presumed;
+            whose.then(|| o.effective_author())
+        };
+        let persons = |o: &Original| self.human_authority(o) && known_author(o);
+        let heard = |o: &Original| self.words_of_another(o).or_else(|| unknown(o));
+        self.last_heard(&turn.conversation, Some(turn), persons, heard)
+            .is_some()
+    }
+
+    /// Whoever `another` says that wrote the words that are not the person's
+    /// (`persons`), up to `turn`, if they came after or with the person's last
+    /// ones.
+    fn last_heard(
+        &self,
+        conversation: &ConversationId,
+        turn: Option<&Turn>,
+        persons: impl Fn(&Original) -> bool,
+        another: impl Fn(&Original) -> Option<Author>,
+    ) -> Option<Author> {
         let mut turns: Vec<&Turn> = (self.state.turns.values())
             .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
             .filter(|t| turn.is_none_or(|now| (t.started_at, &t.id) <= (now.started_at, &now.id)))
             .collect();
         turns.sort_by(|a, b| (b.started_at, &b.id).cmp(&(a.started_at, &a.id)));
-        // A steer nobody said was read, or not sent, may have been heard.
-        let on_the_way: Vec<_> = (self.state.attempts.values())
-            .filter(|a| a.via == AttemptVia::Steer)
-            .filter(|a| !matches!(a.state, AttemptState::NotSent | AttemptState::Incorporated))
-            .collect();
+        let on_the_way: Vec<_> = self.on_the_way().collect();
         for t in turns {
             let original = |o: &OriginalId| self.state.originals.get(o);
-            let persons =
-                (t.originals.iter().filter_map(original)).any(|o| self.words_of_the_person(o));
+            let theirs = (t.originals.iter().filter_map(original)).any(&persons);
             let sent = on_the_way.iter().filter(|a| a.turn == t.id);
             let others = (t.originals.iter().chain(sent.map(|a| &a.original)))
                 .filter_map(original)
-                .filter(|o| !self.words_of_the_person(o))
-                .filter_map(|o| Some((o.receipts.reception, self.words_of_another(o)?)))
+                .filter(|o| !persons(o))
+                .filter_map(|o| Some((o.receipts.reception, another(o)?)))
                 .max_by_key(|(at, _)| *at);
             if let Some((_, by)) = others {
                 return Some(by);
             }
-            if persons {
+            if theirs {
                 return None;
             }
         }
         None
+    }
+
+    /// The steers nobody said were read, or not sent: they may have been heard.
+    pub(super) fn on_the_way(&self) -> impl Iterator<Item = &Attempt> {
+        (self.state.attempts.values())
+            .filter(|a| a.via == AttemptVia::Steer)
+            .filter(|a| !matches!(a.state, AttemptState::NotSent | AttemptState::Incorporated))
     }
 
     /// What a consultation opened in `turn` stands on besides the person's

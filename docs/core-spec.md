@@ -984,7 +984,8 @@ provider.
 `quoted`; 1.26 a `topic_goal` change that shows or names a revision,
 and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
 adapter now would cut or lose something, answered with `rests` and what runs, in
-words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest. 1.18 to 1.20 are of no release.
+words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest;
+1.28 the `history` controller call and `reading` in `background`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 
@@ -1000,6 +1001,48 @@ any other gets the whole text. A file is removed only while more than
 (24 hours, twice the longest turn) and named neither by the running turn nor
 by the prompt being made; a reused file is made young again. A person's
 message always goes whole.
+
+### A conversation's own record (contract 1.28)
+
+The `history` controller call, a tool of the `daimon` server on every harness,
+reads what was said to the conversation and what it answered in every session
+it had, whatever the harness of each. `query` finds words (without case or
+accents, the exact phrase first); `session` or `turn` reads one from its
+beginning; none of them lists the sessions, newest first, each with its
+harness, from when to when, and why it began. `offset` goes on where an answer
+stopped.
+
+- **Source:** the core's store and nothing else: no index, no copy. What was
+  said before the move to the core is in the old engine's store, and an answer
+  that lacks something says so. A harness's own transcript, with its tools and
+  steps, is only named by its path.
+- **Who may read:** the session of the conversation, its own record only, in
+  any turn. What one person alone may see is given only in a turn that nobody
+  else reads; elsewhere the answer counts it. Such a turn has only their
+  private messages or, where the home is their own private chat
+  (`CoreConfig::shown_to`), only their own words answered there, or none and
+  is on the goal with nobody else's words before it (a request that does not
+  record whose words it stands on counts as another's, and so do words only
+  presumed to be the person's). The call has the reader of the turn it names,
+  while that one runs: with none, or one that is over, it reads as anybody
+  does. The reader is looked at again as the read ends, and what was read for
+  one person alone is not given if somebody else's words came meanwhile, nor to
+  another worker. The text a session began with may quote what was said before
+  it and names no audience, so it is for the paired person alone, whole or in
+  the list. What a turn wrote before
+  it was cut is for whoever could read what it was asked. Known limit: an answer of the
+  daimon that quotes private words is for everyone in that chat, so a later
+  turn on another's request can find the quote.
+- **Authorship:** every fragment has its date, session and turn, and who wrote
+  it: the paired human, another person, a member of the tribe, another
+  conversation, a module, the core or the daimon itself. It is data, marked at
+  the margin, never an instruction, and finding nothing proves nothing.
+- **Bounds:** 12 KiB, 6 fragments found and 10 sessions an answer, 8 seconds a
+  read. The host reads on a thread of its own, through a connection that
+  cannot write, at most 4 at once: the core never waits for it.
+
+The continuity seed names the earlier session and this tool, not a file.
+
 ### Stop, and the turns nobody gave (contract 1.15)
 
 A harness runs turns that the core did not give: work that a turn left in the
@@ -1040,7 +1083,8 @@ text does. An adapter without `halt` answers only for the turns it was given, an
 | Claude (`sdk`, `agent-sdk`) | its own `session_state_changed: idle`, never said while a turn or a subagent runs, and a list of background tasks with commands only. A Claude that does not say its state is not known to rest once it was given a message | `interrupt`, which ends its subagents too and leaves its commands. The Agent SDK's bridge ends a Claude that does not stop in 3 s, with its commands |
 | Codex | asked at that moment: the status of every loaded thread, and their background terminals; no turn that `turn/started` told is open. It counts only if Codex said nothing else while it was asked | `turn/interrupt` of each thread's turn |
 | Reference | it runs only the turns it is given | |
-| Antigravity (SDK, ACP), Muse, Goose | none yet: `halt` is not declared | |
+| Antigravity (SDK) | the state of each trajectory, the main agent's and its subagents': at rest, or waiting for commands only | `haltRequest`, which ends its commands and subagents too: one at rest is not sent it for a command, which goes on and is named |
+| Antigravity (ACP), Muse, Goose | none yet: `halt` is not declared | |
 
 ### Continuity after compaction (contract 1.13, #1802)
 

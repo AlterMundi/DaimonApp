@@ -29,6 +29,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod files;
+pub mod history;
 pub mod host;
 pub mod ids;
 pub mod lease;
