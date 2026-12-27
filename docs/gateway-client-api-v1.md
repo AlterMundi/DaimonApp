@@ -292,7 +292,22 @@ and `more`. Additively, `?before=SEQ` (`LocalClient.stream(before=SEQ)`,
 sequence (`before=0`: the newest events), still oldest first, with `before`
 (the page's first sequence) and `earlier` (older events exist); `after` and
 `more` keep their meaning, so a client follows from that page's `after`.
-`before` and a non-zero `after` together are refused. `topic` is the owner's
+`before` and a non-zero `after` together are refused. `instructions` tells where
+the instructions a page names stand now, as `{ID: {status, local_turn}}`:
+the events are the history and record each phase once, so their last phase may
+be past. `status` is one word of a closed list (`instructionStatus` in the
+schema), decided once by the provider, and a reader combines nothing: `taken`
+(the new core took the original; it was sent, although this engine settles it
+as `cancelled`), then `carried` (it was never sent itself and a later packet
+that was taken in carried it, `Store::late_context_status`; it does not say
+that it was answered), then `received` (its session has it and works on it),
+then the phase of the instruction. A word the reader does not know is shown as
+not known. `local_turn` is the turn it is bound to now, or null. The receipt,
+list, trace and Telegram reads of the web adapter carry the same
+`instructions`; the phase of a route is read only for an instruction that no
+read has named (`GatewayClientV1.status`).
+`?instructions=ID,ID` (at most
+128) returns only that, for instructions already read. `topic` is the owner's
 topic identity when the event's session is one of the owner's bindings. It has
 the permission of `original.list` and reads the journal read-only. The owner
 socket also serves `input stream SEQ` (forward only).
@@ -314,11 +329,16 @@ the integrating conversation's stream; selecting a topic makes no network read.
   human and peer originals and replies in capture order (`seq`), a turn's reply
   after the originals of that turn (a steer recorded after the reply still
   precedes it), statuses not as bubbles but as the original's existing
-  delivery label (an instruction's phase, linked through `input_id` and
-  `local_turn`; a turn's status decides whether an accepted original still
+  delivery label (where its instruction stands, taken only from
+  `instructions` and read again every 30 seconds, while the page is seen, for
+  those that still wait, are uncertain or that the new core has; its turn comes
+  from there too; a turn's status decides whether an accepted original still
   waits), and only originals that still wait last. An original whose ended
   turn left delivery uncertain keeps its place and label; an unsent original
-  followed by a later reply was carried as late context and waits for nothing.
+  that a later packet carried shows as received and waits for nothing; one that
+  was not carried stays held, and keeps its place once later replies follow it.
+  Nothing that comes later in the topic changes the status of an original with
+  an instruction.
   Authored originals (goal rounds, session returns), other topics and the
   integrating conversation's own items are hidden. A trailing Coverage
   declaration is metadata, as in the per-topic reader. At most 60 messages
@@ -327,7 +347,18 @@ the integrating conversation's stream; selecting a topic makes no network read.
 - **Exact events on demand.** Listen, Continue reading (an event keeps 4000
   characters) and the reply to the latest request question resolve the
   message in the per-topic history (`interaction/sessions/{id}`) only when
-  pressed, and then use its existing part reads and Listen source.
+  pressed, and then use its existing part reads and Listen source. That
+  history does not have what the new core wrote: a message of it that fills the
+  4000 characters says that it is cut, and offers no Continue reading.
+- **What opens.** A topic opens when it has a destination or when the stream has
+  a message of it that the page shows, also one born in the new core, which has no
+  per-topic history; without a destination it is read only. Its last activity,
+  for the order and the 24 hours of the list, is the later of the observed
+  conversation and the latest message the page shows, by its own time.
+  It is an estimate: the provider takes the latest time among the last 20 shown
+  messages of each session, and some that the page folds or drops when it draws
+  them (a duplicate report, joined requests, a reply with only its Coverage line
+  or only tabs and line breaks) can count.
 - **Compatibility.** The Raw view, and every topic view when `stream.events` is
   unavailable (an older Gateway or dashboard, a refused or invalid page),
   keep the per-topic history reads. The composer's "To <topic>" destination
@@ -365,10 +396,14 @@ access decision; the publisher only selects the actor and destination.
    is the granted topic, that the topic is still the paired human's binding at
    the same native generation, and that the paired human is still authorized.
    It then reads the being's private `dm.home-dac-publisher/v1` binding
-   (loopback Home DAC base, home, daimon actor, token) and requires Home's
+   (loopback Home DAC base, home, daimon actor, plus either `token` or an
+   absolute private `credential_file` containing `{actor,token}`) and requires Home's
    `/access/self` readback to name that daimon actor in that Home. It checks the
    grant and topic again immediately before forwarding one Home DAC action with
-   the worker's expected revision and idempotency key.
+   the worker's expected revision and idempotency key. When supported by the
+   Home publish schema, Gateway adds the bound decimal `<chat_id>-<thread_id>`
+   to the edition. It omits provenance for non-topics and legacy schemas.
+   The caller cannot set or override the field.
 4. Home decides readers and validates the publication. `hiddenOn` (`web`,
    `holodeck`) is the owner's per-surface filter from daimon-home #17: Home web
    projects the `publications` surface and the Holodeck house the

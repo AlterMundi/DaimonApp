@@ -411,6 +411,7 @@ class Provider:
             owned=[v for v in inventory['items'] if v['human']==self.human and v['session'] not in archived]
             if inventory['truncated']:
                 raise ProviderUnavailable('Session inventory exceeds qualified bound')
+            told=self.stream_activity(db,[v['session'] for v in owned])
             quota=observed_codex_weekly(db,directory)
             def runtime_view(runtime):
                 if not isinstance(runtime,dict):
@@ -459,11 +460,14 @@ class Provider:
                          'error':None,'marker':'⚙' if execution=='working' else ''}
                 items.append({'id':ident,'topic_ref':self.logical_topic_ref(self.human,row['session'],chat,topic),
                     'runtime':runtime,'audio_key':row['key'],'title':row['title_summary'] or 'Untitled session',
-                    'last_activity_at':row['last_observed_conversation_at'],'observed_at':row['observed_at'],
+                    # Two sources until no topic of this being runs on the old engine:
+                    # then the observed one goes away and the stream's stays.
+                    'last_activity_at':max((at for at in (row['last_observed_conversation_at'],told.get(row['session'])) if at),default=None),'observed_at':row['observed_at'],
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
                     'human_action_pending':bool(requests and requests['pending']) or row['waiting_for_human'] is True,
                     'results_review':'unknown','result_available':available,'destination':destinations.get(row['key']),
-                    'view_available':portable_view,
+                    # The stream has its conversation: it can be read without a destination.
+                    'view_available':portable_view or row['session'] in told,
                     'result_revision':result_revision(latest_result[0]) if latest_result else None,
                     'latest_reply':entry_latest if chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id'] else latest_replies.get(row['key']),
                     'background':background_work(row.get('background')),
@@ -793,6 +797,66 @@ class Provider:
             raise ValueError('Invalid conversation input identity')
         return ident
 
+    INSTRUCTION_READ = 128  # An address of that many identities stays under 5 KiB.
+
+    def instructions_now(self, named, db=None):
+        """Where these instructions of the paired owner stand: {id: {status, local_turn}}.
+
+        The instruction is the only source of an original's current status:
+        the stream records each phase once, so its last one may be past, and
+        Gateway can clear or change the turn it is bound to. Its status is said
+        here once, in one word (instructionStatus in the contract), so that no
+        reader has to combine these facts. The first that applies:
+        taken: Gateway handed the original to the new core. It settles it as
+        cancelled and keeps the receipt in `new_core_journal`; it was sent.
+        carried: a later packet took in the original that was never sent
+        itself. Gateway decides it in Store::late_context_status, one original
+        at a time; this reads the same receipt and packet for a whole page.
+        This copy goes away with that engine.
+        received: the native session has it and works on it, although Gateway
+        settles its phase only when the turn ends. Its condition is Gateway's
+        own (DIRECT_PORTABLE_TELEGRAM_OUTCOME): the turn is of this same
+        session, human, generation, harness and native thread.
+        Otherwise, its phase.
+        """
+        named = sorted({value for value in named if isinstance(value, str)})
+        if not named:
+            return {}
+        if db is None:
+            with closing(readonly(self.receiver['db_path'])) as db:
+                return self.instructions_now(named, db)
+        return {row[0]: {'status': row[1], 'local_turn': row[2]} for row in db.execute(f'''SELECT i.id,CASE
+                WHEN json_type(i.doc,'$.new_core_journal')='object' THEN 'taken'
+                WHEN EXISTS(SELECT 1 FROM interaction_instructions p
+                    WHERE p.id=json_extract(i.doc,'$.late_context.instruction')
+                      AND (p.phase='accepted' OR json_extract(p.doc,'$.native_input_accepted')=1)) THEN 'carried'
+                WHEN i.phase='submitting' AND json_extract(i.doc,'$.native_input_accepted')=1
+                    AND EXISTS(SELECT 1 FROM turns t
+                      JOIN conversation_entry_generations g ON g.session_id=t.session_id AND g.generation=t.execution_generation
+                      WHERE t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=i.session_id
+                        AND t.from_user_id=json_extract(i.doc,'$.human_id') AND t.status='running'
+                        AND t.execution_harness=json_extract(i.doc,'$.target_execution.harness')
+                        AND t.native_thread_id=json_extract(i.doc,'$.native_thread')) THEN 'received'
+                ELSE i.phase END,json_extract(i.doc,'$.local_turn')
+            FROM interaction_instructions i WHERE i.id IN ({','.join('?' * len(named))})
+              AND json_extract(i.doc,'$.human_id')=?''', (*named, self.human))}
+
+    def routed_now(self, routes):
+        return self.instructions_now(route.get('instruction') for route in routes if isinstance(route, dict))
+
+    def input_instructions(self, *values):
+        """Every instruction an original names: its route and each one it could be tried again with."""
+        return self.routed_now(route for value in values for route in (value.get('routing'), *(value.get('recoveries') or [])))
+
+    def input_now(self, value):
+        """The receipt of a written original. A failed read here says nothing about the writing."""
+        value = self.decorate_input(value)
+        try:
+            value['instructions'] = self.input_instructions(value)
+        except (sqlite3.Error, OSError):
+            pass
+        return value
+
     def conversation_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63 - 1:
             raise ValueError('Invalid input history cursor')
@@ -802,10 +866,12 @@ class Provider:
         for item in page['items']:
             self.decorate_input(item,page.get('routing_choices'),page['entry_binding'],page['binding'])
             self.retire_voice_capture(item, page["entry_binding"])
+        page['instructions'] = self.input_instructions(*page['items'])
         return page
 
     def conversation_input_status(self, ident):
         value = self.decorate_input(self.presentation(f'input status {self.input_id(ident)}'))
+        value['instructions'] = self.input_instructions(value)
         self.retire_voice_capture(value)
         return value
 
@@ -874,7 +940,9 @@ class Provider:
             return False
 
     def conversation_input_trace(self, ident):
-        return self.presentation(f'input trace {self.trace_id(ident)}')
+        value = self.presentation(f'input trace {self.trace_id(ident)}')
+        value['instructions'] = self.routed_now(value.get('routes') or [])
+        return value
 
     def conversation_input_trace_results(self, ident, instruction, before):
         if type(before) is not int or not 0 <= before <= 2**63-1:
@@ -900,6 +968,31 @@ class Provider:
     STREAM = 'daimon.gateway-stream/v1'
     STREAM_PAGE = 256
 
+    # Statuses that the page shows as messages (HANDOFFS and the acknowledgement in integrator-stream.js).
+    SHOWN_HANDOFFS = ('handoff_acknowledgement', 'portable_handoff_input', 'portable_report_request', 'handoff_request')
+
+    def stream_activity(self, db, sessions):
+        """{session: when its latest message that the page shows was written}, whichever engine wrote it.
+
+        The latest by its own time: a delivery settled late is recorded late, with
+        the time it was written. The last 20 are enough for that, and spare
+        reading the whole stream for each list.
+        """
+        told = {}
+        try:
+            for session in sessions:
+                at = db.execute(f"""SELECT MAX(at) FROM (SELECT at FROM integrator_stream
+                    WHERE human_id=? AND session_id=? AND trim(coalesce(text,''))<>'' AND CASE kind
+                        WHEN 'original' THEN json_extract(doc,'$.role') IN ('human','peer')
+                        WHEN 'reply' THEN coalesce(json_extract(doc,'$.internal'),0)=0
+                        ELSE source='topic_publications' AND json_extract(doc,'$.kind') IN ({','.join('?' * len(self.SHOWN_HANDOFFS))}) END
+                    ORDER BY seq DESC LIMIT 20)""", (self.human, session, *self.SHOWN_HANDOFFS)).fetchone()[0]
+                if at is not None:
+                    told[session] = timestamp(at)
+        except sqlite3.OperationalError:  # A Gateway without the stream: only its own activity is known.
+            return {}
+        return told
+
     def integrator_stream(self, after=0, limit=STREAM_PAGE, before=None):
         """stream.events: the paired owner's integrator stream after a sequence.
 
@@ -913,6 +1006,9 @@ class Provider:
         sequence (before=0: the newest events), still oldest first; its
         before is the page's first sequence and earlier tells whether older
         events exist. after and more keep their meaning for following.
+
+        instructions tells where the instructions the page names stand now;
+        the events are the history and stay as recorded.
         """
         if type(after) is not int or not 0 <= after <= 2**63 - 1:
             raise ValueError('Invalid stream cursor')
@@ -938,28 +1034,55 @@ class Provider:
                     newest = rows[-1]['seq'] if rows else max(before - 1, 0)
                     later = db.execute('SELECT 1 FROM integrator_stream WHERE human_id=? AND seq>? LIMIT 1',
                                        (self.human, newest)).fetchone() is not None
+                docs = {}
+                for row in rows[:limit]:
+                    try:
+                        doc = json.loads(row['doc']) if row['doc'] is not None else None
+                    except ValueError:
+                        doc = None
+                    docs[row['seq']] = doc if isinstance(doc, dict) else None
+                now = self.instructions_now([doc.get('instruction') for doc in docs.values() if doc], db)
             except sqlite3.OperationalError:
                 raise ProviderUnavailable('Integrator stream unavailable') from None
         items = []
         for row in rows[:limit]:
-            try:
-                doc = json.loads(row['doc']) if row['doc'] is not None else None
-            except ValueError:
-                doc = None
             items.append({'seq': row['seq'], 'topic': topics.get(row['session_id']),
                           'session_id': row['session_id'], 'kind': row['kind'], 'source': row['source'],
                           'key': row['source_key'], 'at': row['at'], 'text': row['text'],
-                          'doc': doc if isinstance(doc, dict) else None})
+                          'doc': docs[row['seq']]})
         if before is not None:
-            return {'schema': self.STREAM, 'items': items, 'after': newest, 'more': later,
+            return {'schema': self.STREAM, 'items': items, 'instructions': now, 'after': newest, 'more': later,
                     'before': items[0]['seq'] if items else before, 'earlier': earlier}
-        return {'schema': self.STREAM, 'items': items, 'after': items[-1]['seq'] if items else after,
-                'more': len(rows) > limit}
+        return {'schema': self.STREAM, 'items': items, 'instructions': now,
+                'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
+
+    def stream_instructions(self, named):
+        """stream.events for instructions already read: only where they stand now."""
+        if not named or len(named) > self.INSTRUCTION_READ:
+            raise ValueError('Invalid instruction selection')
+        for ident in named:
+            self.input_id(ident)
+        if not self.authorized(self.human):
+            raise ProviderUnavailable('Integrator stream is not available for this account')
+        return {'schema': self.STREAM, 'instructions': self.instructions_now(named)}
 
     def conversation_telegram_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63-1 or direction not in ('before','after'):
             raise ValueError('Invalid Telegram observation cursor')
-        return self.presentation(f'input telegram-list {before} {direction}')
+        page = self.presentation(f'input telegram-list {before} {direction}')
+        # Its portable phase is that of the instruction in the topic it was written in.
+        updates = [item['sequence'] for item in page['items'] if item.get('portable_phase') is not None]
+        with closing(readonly(self.receiver['db_path'])) as db:
+            named = dict(db.execute(f'''SELECT s.update_id,i.id FROM interaction_sources s
+                JOIN interaction_instructions i ON i.input_id=s.id
+                JOIN sessions w ON w.id=i.session_id AND w.chat_id=s.origin_chat AND w.thread_id=s.origin_thread
+                WHERE s.human_id=? AND s.channel LIKE 'telegram:%'
+                  AND s.update_id IN ({','.join('?' * len(updates))})''', (self.human, *updates))) if updates else {}
+            page['instructions'] = self.instructions_now(named.values(), db)
+        for item in page['items']:
+            if item['sequence'] in named:
+                item['instruction'] = named[item['sequence']]
+        return page
 
     def conversation_trace_text(self, ident, source, offset):
         max_offset = 65536 if source == 'claude-reply' else 32768
@@ -1307,7 +1430,7 @@ class Provider:
                 if not existing:
                     raise SubmissionRefused(refusal.reason) from None
             raise
-        return self.decorate_input(value)
+        return self.input_now(value)
 
     CLIENT_SURFACES = ('telegram', 'daimonapp-web', 'holodeck', 'voice')
     CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
@@ -1448,7 +1571,7 @@ class Provider:
                 or not isinstance(body['binding'], str) or not re.fullmatch('[a-f0-9]{64}', body['binding'])
                 or not isinstance(body['selector'], str) or not 1 <= len(body['selector']) <= 128):
             raise ValueError('Select one destination for this original message')
-        return self.decorate_input(self.presentation('input route '+json.dumps({**body, 'id':ident})))
+        return self.input_now(self.presentation('input route '+json.dumps({**body, 'id':ident})))
 
     def conversation_input_retry(self, ident, body, *, paired=False):
         import re
@@ -1458,7 +1581,7 @@ class Provider:
             raise ValueError('Select one saved, definitely-unsent route')
         self.input_id(body['instruction'])
         prefix = 'input retry-human ' if paired is True else 'input retry '
-        return self.decorate_input(self.presentation(prefix+json.dumps({**body, 'id':ident})))
+        return self.input_now(self.presentation(prefix+json.dumps({**body, 'id':ident})))
 
     @staticmethod
     def check_capture_questions(value):
@@ -1614,7 +1737,7 @@ class Provider:
                 raise ProviderUnavailable('Original conversation binding changed')
             if capabilities.get('voice_paired_actor') == 'v1':
                 prefix = 'input voice submit-human '
-        value = self.decorate_input(self.presentation(prefix + json.dumps(metadata)))
+        value = self.input_now(self.presentation(prefix + json.dumps(metadata)))
         self.retire_voice_capture(value)
         if archive_pending:
             value['media_retention'] = {'state':'pending', 'original_retained':True,

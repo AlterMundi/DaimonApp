@@ -7,7 +7,7 @@
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),assert=require('node:assert/strict');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const web=path.resolve(__dirname,'../dashboard/web');
-const scripts=['markdown-it.min.js','markdown.js','reply-listen.js','integrator-stream.js','session-workspace.js'];
+const scripts=['markdown-it.min.js','markdown.js','reply-listen.js','gateway-client.js','integrator-stream.js','session-workspace.js'];
 const page=`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/assets/style.css"></head><body><main id="conversation"><section class="conversation-panel">
 <div id="conversation-timeline" class="conversation-timeline"></div><div id="compose-bar"></div></section></main>

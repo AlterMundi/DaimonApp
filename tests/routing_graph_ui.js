@@ -1,6 +1,6 @@
 "use strict";
 const assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
-const context={window:{}};vm.createContext(context);vm.runInContext(fs.readFileSync("dashboard/web/routing_graph.js","utf8"),context);
+const context={window:{GatewayClientV1:require("../dashboard/web/gateway-client.js")}};vm.createContext(context);vm.runInContext(fs.readFileSync("dashboard/web/routing_graph.js","utf8"),context);
 const {Timeline,preview}=context.window.RoutingGraph;
 const model=new Timeline();
 const input={id:"first",text:"Original <script>literal</script>",phase:"accepted"};
@@ -41,5 +41,8 @@ discovery.input({id:"input-later",text:"Earlier input",phase:"accepted"});
 discovery.trace({id:"input-later",routes:[{...route,results:[{...firstResult,source:"delivery:found-later"}]}]});
 assert.equal(discovery.nodes.get("delivery:found-later").lane,discovery.nodes.get("route:instruction-one").lane);
 assert(![...discovery.lanes.keys()].some(key=>key.startsWith("unlinked:")),"Resolved sources leave no duplicate placeholder lane");
+const standing=new Timeline();
+standing.trace({...input,instructions:{"instruction-one":{status:"carried",local_turn:null}},routes:[{...route,transport_phase:"retained_unsent"}]});
+assert.equal(standing.nodes.get("route:instruction-one").status,"carried","Where its instruction stands, not the route's phase");
 model.reset();assert.equal(model.nodes.size,0);assert.equal(model.edges.size,0);
 console.log("PASS routing timeline: exact text, voice/correction, late result, declared incorporation, stable identities, separate sessions, reset; no inferred input link or effects.");
