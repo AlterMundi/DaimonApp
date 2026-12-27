@@ -343,6 +343,7 @@ mod tests {
             spanish: true,
             general: Some(ENTRY),
             general_quota_resumes: false,
+            general_projected: false,
         };
         let now = Utc::now().timestamp();
         app.shared

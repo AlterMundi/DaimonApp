@@ -85,6 +85,9 @@ pub(crate) struct NoticeVoice {
     /// A message of the general that Claude refused for its usage limit goes on
     /// by itself once after the reset.
     pub(crate) general_quota_resumes: bool,
+    /// The general conversation is shown in its Telegram topic, so a message
+    /// written in the app may be quoted there.
+    pub(crate) general_projected: bool,
 }
 
 /// The one notice of a failure episode: what happened and what the human can
@@ -317,7 +320,7 @@ impl Store {
                 noticed.push(key);
             }
         }
-        for key in super::unsent_messages::tell_on(&tx, human, now, voice)? {
+        for key in super::unsent_messages::tell_on(&tx, human, now, voice, &self.instance_id)? {
             if !noticed.contains(&key) {
                 noticed.push(key);
             }
@@ -395,6 +398,7 @@ mod tests {
             spanish: true,
             general: None,
             general_quota_resumes: false,
+            general_projected: false,
         }
     }
 
@@ -773,6 +777,7 @@ mod tests {
                     spanish,
                     general: general.then_some(key),
                     general_quota_resumes: false,
+                    general_projected: false,
                 };
                 let now = Utc::now().timestamp();
                 let observe = || {

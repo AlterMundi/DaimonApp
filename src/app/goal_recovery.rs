@@ -170,6 +170,11 @@ pub(super) fn tell_failing_topics(
         general_quota_resumes: shared.config.interaction.as_ref().is_some_and(|cfg| {
             cfg.claude_quota_resume_enabled() && cfg.claude_quota_resume_topics.all
         }),
+        general_projected: shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| super::topic_publications::enabled(shared, cfg.entry(), human)),
     };
     let now = Utc::now().timestamp();
     match shared

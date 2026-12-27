@@ -355,6 +355,42 @@ pub(in crate::store) fn general_earlier_originals_on(
         .collect())
 }
 
+/// An original `c` of a Claude-served general that Claude refused for its usage
+/// limit before any work and that Gateway may still take up again once. Only the
+/// writer that captured it does, which each reader asks besides.
+const QUOTA_CONTINUATION_OPEN: &str = "c.retired=0 AND c.phase='claude_rejected'
+    AND json_type(c.doc,'$.portable')='object'
+    AND json_extract(c.doc,'$.subscription_limit.window') IN ('five_hour','seven_day')
+    AND json_type(c.doc,'$.quota_continuation') IS NULL
+    AND NOT EXISTS(SELECT 1 FROM conversation_inputs later
+      WHERE later.session_id=c.session_id AND later.rowid>c.rowid
+        AND json_type(later.doc,'$.portable')='object')";
+/// How long after and before the reset it is looked for, in seconds, and how
+/// many times its capacity is read after it.
+const QUOTA_PAST: i64 = 86_400;
+const QUOTA_AHEAD: i64 = 691_200;
+const QUOTA_OBSERVATIONS: i64 = 4;
+
+/// Whether this writer may still take up the original by itself.
+pub(in crate::store) fn quota_continuation_open_on(
+    conn: &Connection,
+    id: &str,
+    writer: &str,
+    now: i64,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=?1 AND c.instance_id=?2
+               AND {QUOTA_CONTINUATION_OPEN}
+               AND json_extract(c.doc,'$.subscription_limit.resets_at')
+                   BETWEEN ?3-{QUOTA_PAST} AND ?3+{QUOTA_AHEAD}
+               AND COALESCE(json_extract(c.doc,'$.quota_observations.count'),0) < {QUOTA_OBSERVATIONS})"
+        ),
+        params![id, writer, now],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn recover_retired_writer(conn: &Connection, writer: &str) -> Result<()> {
     conn.execute(
         "UPDATE turns SET status='failed',completed_at=?2
@@ -612,22 +648,18 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn
             .query_row(
+                &format!(
                 "SELECT c.id,json_extract(c.doc,'$.subscription_limit.window'),
                         json_extract(c.doc,'$.subscription_limit.resets_at'),t.native_thread_id
                  FROM conversation_inputs c JOIN sessions s ON s.id=c.session_id
                  LEFT JOIN turns t ON t.id=c.local_turn
                  WHERE s.chat_id=?1 AND s.thread_id=?2 AND c.human_id=?3 AND c.instance_id=?5
-                   AND c.retired=0 AND c.phase='claude_rejected'
-                   AND json_type(c.doc,'$.portable')='object'
-                   AND json_extract(c.doc,'$.subscription_limit.window') IN ('five_hour','seven_day')
-                   AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4-86400 AND ?4
-                   AND json_type(c.doc,'$.quota_continuation') IS NULL
-                   AND COALESCE(json_extract(c.doc,'$.quota_observations.count'),0) < 4
+                   AND {QUOTA_CONTINUATION_OPEN}
+                   AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4-{QUOTA_PAST} AND ?4
+                   AND COALESCE(json_extract(c.doc,'$.quota_observations.count'),0) < {QUOTA_OBSERVATIONS}
                    AND COALESCE(json_extract(c.doc,'$.quota_observations.last'),0) <= ?4-300
-                   AND NOT EXISTS(SELECT 1 FROM conversation_inputs later
-                       WHERE later.session_id=c.session_id AND later.rowid>c.rowid
-                         AND json_type(later.doc,'$.portable')='object')
-                 ORDER BY c.rowid DESC LIMIT 1",
+                 ORDER BY c.rowid DESC LIMIT 1"
+                ),
                 params![entry.chat_id, entry.thread_id, human, now, self.instance_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -648,21 +680,17 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn
             .query_row(
+                &format!(
                 "SELECT c.id,json_extract(c.doc,'$.subscription_limit.window'),
                         json_extract(c.doc,'$.subscription_limit.resets_at'),t.native_thread_id
                  FROM conversation_inputs c JOIN sessions s ON s.id=c.session_id
                  JOIN turns t ON t.id=c.local_turn AND t.native_thread_id IS NOT NULL
                  WHERE s.chat_id=?1 AND s.thread_id=?2 AND c.human_id=?3 AND c.instance_id=?5
-                   AND c.retired=0 AND c.phase='claude_rejected'
-                   AND json_type(c.doc,'$.portable')='object'
-                   AND json_extract(c.doc,'$.subscription_limit.window') IN ('five_hour','seven_day')
-                   AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4+1 AND ?4+691200
-                   AND json_type(c.doc,'$.quota_continuation') IS NULL
+                   AND {QUOTA_CONTINUATION_OPEN}
+                   AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4+1 AND ?4+{QUOTA_AHEAD}
                    AND COALESCE(json_extract(c.doc,'$.quota_failover_probe'),0) <= ?4-300
-                   AND NOT EXISTS(SELECT 1 FROM conversation_inputs later
-                       WHERE later.session_id=c.session_id AND later.rowid>c.rowid
-                         AND json_type(later.doc,'$.portable')='object')
-                 ORDER BY c.rowid DESC LIMIT 1",
+                 ORDER BY c.rowid DESC LIMIT 1"
+                ),
                 params![entry.chat_id, entry.thread_id, human, now, self.instance_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )

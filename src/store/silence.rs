@@ -1479,6 +1479,7 @@ mod tests {
                     spanish: true,
                     general: None,
                     general_quota_resumes: false,
+                    general_projected: false,
                 },
             )?;
             Ok(())

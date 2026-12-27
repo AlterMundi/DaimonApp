@@ -50,7 +50,18 @@ impl General {
         }
     }
 
+    /// A message written in Telegram, with its running turn.
     fn human(&self) -> (ConversationInput, i64) {
+        let input = self.queued(true);
+        let local = self
+            .store
+            .begin_portable_turn(&input, &request(self.key, "Work"))
+            .unwrap();
+        (input, local)
+    }
+
+    /// A message in the queue whose turn has not begun.
+    fn queued(&self, telegram: bool) -> ConversationInput {
         let binding = self
             .store
             .execution_binding(self.key, 100)
@@ -61,6 +72,9 @@ impl General {
             embodiment_id: "embodiment:fixture".into(),
         };
         let id = Uuid::new_v4().to_string();
+        if telegram {
+            self.store.general_telegram_origin(&id, 700).unwrap();
+        }
         let (input, _) = self
             .store
             .capture_portable_turn(
@@ -81,11 +95,7 @@ impl General {
                 .conversation_input_claim_queue_start(100, &id)
                 .unwrap()
         );
-        let local = self
-            .store
-            .begin_portable_turn(&input, &request(self.key, "Work"))
-            .unwrap();
-        (input, local)
+        input
     }
 
     fn human_completes(&self) {
@@ -389,6 +399,10 @@ fn a_proven_unsent_notice_stays_so_when_the_store_opens() {
 }
 
 fn guard(general: &General, resumes: bool) -> usize {
+    guard_shown(general, resumes, false)
+}
+
+fn guard_shown(general: &General, resumes: bool, projected: bool) -> usize {
     general
         .store
         .turn_failure_guard_prepare(
@@ -399,6 +413,7 @@ fn guard(general: &General, resumes: bool) -> usize {
                 spanish: true,
                 general: Some(general.key),
                 general_quota_resumes: resumes,
+                general_projected: projected,
             },
         )
         .unwrap()
@@ -498,17 +513,87 @@ fn each_message_refused_in_an_episode_is_told_once() {
     assert_eq!(publish(&general), Vec::<String>::new());
 }
 
-/// A message still queued when the Gateway stopped never got its turn.
+/// The first message of a general, still in the queue when the Gateway stopped:
+/// it has no turn, and there is no other one either.
 #[test]
-fn a_message_that_a_restart_dropped_is_told_once() {
+fn a_first_message_that_a_restart_dropped_is_told_once() {
     let general = General::new();
-    general.human_completes();
-    general.human();
+    let input = general.queued(true);
     let general = general.restarted();
     assert_eq!(guard(&general, false), 1);
-    assert_eq!(publish(&general).len(), 1);
+    let told = publish(&general);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Hace falta que lo mandes de nuevo"));
     let general = general.restarted();
     assert_eq!(guard(&general, false), 0);
+    assert_eq!(publish(&general), Vec::<String>::new());
+    // Its record is its own: ended, with no native session, and no failure.
+    let conn = general.store.conn.lock().unwrap();
+    let (prompt, status, native): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT t.prompt,t.status,t.native_thread_id FROM topic_publications p
+             JOIN turns t ON t.id=p.local_turn WHERE p.source='original:'||?1",
+            [&input.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((prompt.as_str(), status.as_str()), ("Work", "cancelled"));
+    assert_eq!(native, None);
+    let turns: i64 = conn
+        .query_row("SELECT count(*) FROM turns", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(turns, 1);
+}
+
+/// What the person wrote in the app is not copied to Telegram unless the
+/// general is shown there, neither when the notice is written nor when it would
+/// be sent. The same refusal of a Telegram message is told there.
+#[test]
+fn a_message_of_the_app_is_not_quoted_in_telegram_without_its_projection() {
+    let refused = json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"});
+    for (telegram, projected) in [(false, false), (false, true), (true, false)] {
+        let case = format!("{telegram} {projected}");
+        let general = General::new();
+        let input = general.queued(telegram);
+        let local = general
+            .store
+            .begin_portable_turn(&input, &request(general.key, "Work"))
+            .unwrap();
+        general
+            .store
+            .finish_portable_turn(&input, local, &refused)
+            .unwrap();
+        let sends = telegram || projected;
+        assert_eq!(
+            guard_shown(&general, false, projected),
+            usize::from(sends),
+            "{case}"
+        );
+        // Turned on later, the projection sends nothing of before.
+        assert_eq!(guard_shown(&general, false, true), 0, "{case}");
+        let claimed = general
+            .store
+            .topic_publication_claim(general.key, 100)
+            .unwrap();
+        assert_eq!(claimed.is_some(), sends, "{case}");
+        if let Some(claimed) = claimed {
+            // A notice that is not direct is sent only while the projection
+            // is still selected.
+            assert_eq!(claimed.direct, telegram, "{case}");
+        }
+        let kept: i64 = general
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM topic_publications WHERE source='original:'||?1",
+                [&input.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1, "{case}");
+    }
 }
 
 #[test]
@@ -540,41 +625,102 @@ fn a_message_the_person_stopped_or_that_may_have_arrived_is_not_called_refused()
     assert_eq!(guard(&general, false), 0);
 }
 
-/// Refused for the usage limit: it waits only where something takes it up
-/// again; elsewhere the person has to send it again.
-#[test]
-fn a_message_that_waits_for_quota_says_so() {
-    for (resumes, says) in [
-        (true, "se retoma solo cuando haya cupo"),
-        (false, "Hace falta que lo mandes de nuevo"),
-    ] {
-        let general = General::new();
-        let (input, local) = general.human();
-        assert!(
-            general
-                .store
-                .expose_portable_turn(
-                    &input,
-                    local,
-                    &general.body,
-                    &prepared(&general.native),
-                    None
-                )
-                .unwrap()
-        );
+fn refuse_for_quota(general: &General) -> ConversationInput {
+    let (input, local) = general.human();
+    assert!(
         general
             .store
-            .finish_portable_turn(
+            .expose_portable_turn(
                 &input,
                 local,
-                &json!({"phase":"subscription_limited","sessionId":general.native,
-                    "workObserved":false,"terminalObserved":true,"limit":{"window":"five_hour",
-                        "resets_at":Utc::now().timestamp()+3600}}),
+                &general.body,
+                &prepared(&general.native),
+                None
             )
-            .unwrap();
-        assert_eq!(guard(&general, resumes), 1);
+            .unwrap()
+    );
+    general
+        .store
+        .finish_portable_turn(
+            &input,
+            local,
+            &json!({"phase":"subscription_limited","sessionId":general.native,
+                "workObserved":false,"terminalObserved":true,"limit":{"window":"five_hour",
+                    "resets_at":Utc::now().timestamp()+3600}}),
+        )
+        .unwrap();
+    input
+}
+
+const WAITS: &str = "Antes de mandarlo de nuevo fijate en qué quedó este mensaje";
+const AGAIN: &str = "Hace falta que lo mandes de nuevo";
+
+/// Refused for the usage limit: it waits only where this same Gateway can take
+/// it up again, and then the person is told to look before writing it again.
+#[test]
+fn a_message_waits_for_quota_only_while_its_writer_can_take_it_up() {
+    let due = |general: &General| {
+        general
+            .store
+            .due_general_claude_quota_failover(general.key, 100, Utc::now().timestamp())
+            .unwrap()
+            .is_some()
+    };
+    for (case, resumes, restart, later, waits) in [
+        ("open", true, false, false, true),
+        ("switched off", false, false, false, false),
+        ("another writer", true, true, false, false),
+        ("a later message", true, false, true, false),
+    ] {
+        let mut general = General::new();
+        let input = refuse_for_quota(&general);
+        if restart {
+            general = general.restarted();
+        }
+        if later {
+            general.queued(true);
+        }
+        assert_eq!(due(&general), !restart && !later, "{case}");
+        assert_eq!(guard(&general, resumes), 1, "{case}");
         let told = publish(&general);
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains(says), "{told:?}");
+        assert_eq!(told.len(), 1, "{case} {told:?}");
+        assert_eq!(told[0].contains(WAITS), waits, "{case} {told:?}");
+        assert_eq!(told[0].contains(AGAIN), !waits, "{case} {told:?}");
+        assert!(!told[0].contains("no hay respuesta"), "{case} {told:?}");
+        drop(input);
     }
+}
+
+/// Written while it could wait and still not sent when the Gateway restarts:
+/// the notice says what holds then. One already taken up again says nothing.
+#[test]
+fn an_unsent_quota_notice_follows_what_becomes_of_the_message() {
+    let general = General::new();
+    refuse_for_quota(&general);
+    assert_eq!(guard(&general, true), 1);
+    let general = general.restarted();
+    guard(&general, true);
+    let told = publish(&general);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(AGAIN), "{told:?}");
+
+    let general = General::new();
+    let input = refuse_for_quota(&general);
+    assert_eq!(guard(&general, true), 1);
+    let resets: i64 = general
+        .store
+        .conversation_input_read(100, general.key, &input.id)
+        .unwrap()
+        .subscription_limit
+        .unwrap()
+        .resets_at
+        .unwrap();
+    assert!(
+        general
+            .store
+            .requeue_general_claude_quota(&input.id, 100, resets, resets)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(publish(&general), Vec::<String>::new());
 }

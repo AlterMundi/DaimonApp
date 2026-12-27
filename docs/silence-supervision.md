@@ -59,9 +59,14 @@ episode was told before it. For an original of a topic that is this supervisor's
 line (known unsent, Gateway delivers it again by itself). In a Claude-served
 general nothing sends it again, so the guard writes a notice for each message
 (`src/store/unsent_messages.rs`), quoted, that says so and asks for it again; one
-refused for the usage limit says that it waits, where the quota continuation is
-on for every topic. It is written once per message, never again after a restart,
-and retired if the message was taken before it was sent. It is not written for a
+refused for the usage limit that the same Gateway can still take up again says
+that it waits, without promising it, and asks to look at what became of the
+message before writing it again. It is written once per message, never again
+after a restart, corrected if what it says stops holding before it is sent, and
+retired if the message was taken before that. A message written in Telegram is
+told there; one written in the app is quoted in Telegram only where the general
+is shown there (`telegram_entry_projection`), and otherwise its notice stays in
+the app. It is not written for a
 message that a Stop of the person ended or one that may have reached the session.
 Automatic inputs have only the episode's notice. An original in an open circuit
 says "los últimos intentos en esta sesión fallaron" only while the circuit's
