@@ -353,6 +353,19 @@ class Case(unittest.TestCase):
             host.look(at, record, None)
         self.assertEqual((record['state'], record['seen']), ('served', 0))
 
+    def test_what_waits_behind_a_turn_of_one_that_took_something_is_no_failure(self):
+        """Seen when a Topic moved: its harness took the first message, and a turn of ten minutes held the next ones in the queue."""
+        host, queued = self.host(), ('original', {'phase': {'phase': 'queued'}})
+        for name, taken, state in (('t60', 6000, 'served'), ('t61', 4000, 'open')):  # what it took before it opened last says nothing of now
+            at, clock = self.at(name), [1000000.0]
+            self.core(at, queued, ('original', {'phase': {'phase': 'accepted'}, 'receipts': {'incorporation': taken}}))
+            record = {**NEW(f'100:{name[1:]}', 'x'), 'state': 'open', 'opened': [5]}
+            with mock.patch.object(host, 'tell') as tell, mock.patch.object(open_topic.time, 'time', lambda: clock[0]):
+                host.look(at, record, None)
+                clock[0] += open_topic.TAKES + 1
+                host.look(at, record, None)
+            self.assertEqual((record['state'], tell.called), (state, state == 'open'))
+
     def test_one_with_a_goal_or_used_lately_is_not_stopped_and_one_unreadable_does_not_stop_the_rest(self):
         now, long_ago = time.time(), time.time() - 30 * 86400
         for name, turn, goal in (('t60', long_ago, None), ('t61', now, None), ('t62', long_ago, 'active'), ('t63', long_ago, 'done'), ('t64', None, None)):
