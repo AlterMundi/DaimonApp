@@ -510,6 +510,14 @@ class Moves:
                   if r['goal'] and harness != 'claude']
         return harness, session, reads, found, g['sessions']
 
+    def clear(self, key):
+        """Takes its goals off, and gives the reads for the export. The clear says nothing of a goal that Claude keeps in its own transcript: that was read apart."""
+        cleared = self.continuity('goal-clear', key)['reads']
+        _, _, reads, left, _ = self.goals(key)
+        if left:
+            raise Stays('its goal is still there after its clear')
+        return {**reads, **cleared}
+
     def copies(self, session):
         return [p for root in self.known['transcripts'].get('claude', []) for p in pathlib.Path(root).glob(f'*/{session}.jsonl')]
 
@@ -764,9 +772,7 @@ class Moves:
             if goals:
                 r['cleared'] = True  # from here it may be: what is told is its text
                 self.keep(r)
-                reads = self.continuity('goal-clear', key)['reads']
-                if self.goals(key)[3]:
-                    raise Stays('its goal is still there after its clear')
+                reads = self.clear(key)
                 self.bundle(key, reads, bundle)
             self.step(r, 'export')
             said = json.loads(self.movable(bundle).stdout)

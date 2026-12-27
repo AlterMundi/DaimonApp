@@ -485,6 +485,14 @@ class Which(unittest.TestCase):
         with self.assertRaisesRegex(Stays, 'not there'):
             self.moves.goals(KEY)
 
+    def test_the_clear_of_the_gateways_goal_does_not_lose_what_was_read_of_claudes(self):
+        """Seen live: the Gateway kept its note of a goal that Claude had ended long before; the export had no read of Claude's and refused."""
+        self.claude({'status': 'cleared', 'objective': 'Plant'})
+        asked, plain = [], self.moves.continuity
+        self.moves.continuity = lambda what, key: asked.append(what) or ({'reads': {}} if what == 'goal-clear' else plain(what, key))
+        self.assertEqual(self.moves.clear(KEY), {'s1': {'goal': {'status': 'cleared', 'objective': 'Plant'}}})
+        self.assertEqual(asked, ['goal-clear', 'goals'])
+
     stop = None
 
     phase = None
