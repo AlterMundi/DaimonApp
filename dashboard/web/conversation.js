@@ -1057,7 +1057,8 @@ window.Conversation = (() => {
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
     let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
     let telegramNewest=0,telegramLoaded=false,telegramReading=false;
-    // A Telegram message says its delivery on itself, beside the phase of its input.
+    // A Telegram message says its delivery on itself, beside the phase of its
+    // input.
     const telegramText=value=>{
       const route={instruction:value.instruction,phase:value.portable_phase};
       return undelivered(route) ? portableDeliveryText(statusOf(route),value.native_tool_declined,value.subscription_limit) : portableDeliveryText(statusOf(route));
@@ -1076,7 +1077,16 @@ window.Conversation = (() => {
       rejected:"Saved · the session did not receive this message",
       cancelled:"Saved · sending cancelled",
     })[phase];
-    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? `Telegram input retained (${value.phase}). Inspect its routing path for delivery evidence.${value.ordering_unknown?" Historical capture order unavailable.":""}${!value.received_at?" Historical capture time unavailable.":""}` : value.retired ? "Saved from an earlier conversation binding."
+    // One without a route says only what its own row proves: a hold or a doubt.
+    // Handled or journaled proves that it was kept, not that a session has it.
+    const retainedText=phase=>({
+      undetermined:portableDeliveryText("uncertain"),
+      uncertain:portableDeliveryText("uncertain"),
+      rollout_held:portableDeliveryText("retained_unsent"),
+      stop_held:"Saved · not sent, this conversation was stopped",
+      closed_by_move:"Saved · closed without being processed",
+    })[phase]??"";
+    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? retainedText(value.phase) : value.retired ? "Saved from an earlier conversation binding."
       // Gateway may take it up again after the limit or not: say what holds in both.
       : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit,value.target==="claude"&&["claude_rejected","retained_unsent"].includes(value.phase))
       : (limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) ? routeText(value.routing)
@@ -1590,7 +1600,7 @@ window.Conversation = (() => {
           for(let n=0;n<4 && more;n++){const page=await telegramPage(telegramNewest,"after");more=!!page?.more;if(n===3 && more)refreshAgain=true;}
           if(owned===inputGeneration)await telegramPage();
         }
-        if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order. Historical inputs without that order are labelled separately.";
+        if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order.";
       }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";if(e.status===401)failed(e);}
       finally{telegramReading=false;}
     }
