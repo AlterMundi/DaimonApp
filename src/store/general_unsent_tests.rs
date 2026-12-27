@@ -805,3 +805,37 @@ fn the_telegram_origin_lasts_while_a_notice_is_owed() {
     general.human_completes();
     assert_eq!(reactions_expire(&general), 0);
 }
+
+/// With Telegram out of it, the app reads what its own message's card needs to
+/// say what to do: the fields of `tests/conversation_ui.js`.
+#[test]
+fn the_app_reads_what_became_of_its_own_message() {
+    let read = |general: &General, id: &str| {
+        let page = general
+            .store
+            .conversation_input_page(100, general.key, 0, true)
+            .unwrap();
+        let items = page["items"].as_array().unwrap();
+        let item = items.iter().find(|item| item["id"] == id).unwrap();
+        assert_eq!(item["target"], "claude");
+        assert_eq!(item["retired"], false);
+        assert_eq!(item["preview"], "Work");
+        assert_eq!(item["routing"], Value::Null);
+        (
+            item["phase"].as_str().unwrap().to_owned(),
+            item["subscription_limit"].is_object(),
+        )
+    };
+    // The first message, cut before its turn.
+    let general = General::new();
+    let first = general.queued(false);
+    let general = general.restarted();
+    assert_eq!(guard(&general), 0);
+    assert_eq!(read(&general, &first.id), ("retained_unsent".into(), false));
+    let general = General::new();
+    let limited = refuse_for_quota(&general);
+    assert_eq!(
+        read(&general, &limited.id),
+        ("claude_rejected".into(), true)
+    );
+}
