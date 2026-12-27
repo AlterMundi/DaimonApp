@@ -71,7 +71,12 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
 - **The end:** its date, also where nothing was running to see it. A clock that is
   set back does not lengthen it. A turn that was cut with an observed end is given
   again, once, saying that it was cut, and in a turn of its own, with what the same turn
-  had and nothing else: never with a new message. One whose end is not known, as when its entry died before or
+  had and nothing else: never with a new message. The turn is marked so as it starts
+  (`Turn::closed`), and until its end nothing is offered to it, or one answer would be
+  that of both: what the person writes meanwhile has its own turn after it. A step of a
+  goal gives no message again and takes messages in as ever, also the one after a cut. A
+  turn that an earlier release stored has no mark and takes them in; that release reads a
+  store of this one and leaves the mark out. One whose end is not known, as when its entry died before or
   after the order, stays uncertain, is told and is not given again. Requests between
   conversations stay open and go on.
 - **`/stop` in a topic during it is a fence:** what the pause had cut there and began

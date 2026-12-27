@@ -18,12 +18,18 @@ and this release finds the project's history as it was and finishes what was
 open, once. A Stop is one for all, whichever release it is made or lifted in.
 Where this release does not open, scripts/topic/start-topic gives the topic
 back with nothing of this kept from it.
+
+And a turn that gives again what a pause of everything cut, which this release
+marks in the store: the earlier entry reads it, ends that turn, and answers what
+was written meanwhile.
 """
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
 import pathlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -36,6 +42,7 @@ from j_direct import child  # noqa: E402
 from j_files import BIN, wait  # noqa: E402
 import project_conversations as kept  # noqa: E402
 from project_checks import CRITERION, entries, given, prompts, running  # noqa: E402
+import topic_rows  # noqa: E402
 
 OLD = [pathlib.Path(p).resolve() for p in sys.argv[3:]]
 
@@ -215,6 +222,36 @@ def not_opened(old, route):
         assert len(kept.returns(alpha, 'One')) == 1 and given(judge).count('two') == 1
 
 
+def cut_there_and_back(old, route):
+    with topic_rows.topic(route) as x:
+        x.say('Build [fixture:slow=6000,reply=BUILT]')
+        wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        time.sleep(1)
+        now = int(time.time() * 1000)
+        with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db, db:
+            db.execute("INSERT INTO pauses(id, person, at, number, until, since) VALUES('trial', '100', ?, 0, ?, ?)",
+                       (now // 1000 * 1000, now + 4000, now))
+        wait('it goes on after the end', lambda: topic_rows.given(x, 'paused everything') == 1, 40)
+        x.say('Weather [fixture:reply=SUNNY]', date=int(time.time()))
+        time.sleep(1)
+        with contextlib.closing(sqlite3.connect(x.root / 'entry' / 'core.sqlite', timeout=20)) as db:
+            turns = [json.loads(body) for [body] in db.execute("SELECT body FROM docs WHERE body LIKE '%\"closed\":true%'")]
+        [turn] = turns
+        assert len(turn['originals']) == 1 and topic_rows.given(x, 'Weather') == 0, turn
+        stop(x)
+        configure(x, old, route)
+        x.start(old / 'daimon-entry')
+        for word in 'BUILT', 'SUNNY':
+            wait(f'{word} from the earlier entry', lambda w=word: topic_rows.words(x, w), 60)
+        stop(x)
+        configure(x, BIN.resolve(), route)
+        x.start()
+        x.say('Third [fixture:reply=THREE]', date=int(time.time()))
+        wait('the answer after the way back', lambda: topic_rows.words(x, 'THREE'), 60)
+        for word in 'BUILT', 'SUNNY', 'THREE':
+            assert len(topic_rows.words(x, word)) == 1, word
+
+
 def follows_current(old):
     """One from before `current` (docs/core-rewrite-entry.md) is not given back to by start-topic."""
     return 'usage' in subprocess.run([str(old / 'daimon-entry'), 'takes-over'], capture_output=True, text=True, timeout=60).stderr
@@ -243,4 +280,7 @@ if __name__ == '__main__':
            for n, (old, route) in enumerate(((o, r) for o in OLD if follows_current(o) for r in ('claude-agent-sdk', 'codex')), 1)]
         + [(f'S{n} {old.parent.name} and this one share a Stop with the projects, {route}',
             lambda old=old, route=route: stopped_there_and_back(old, route))
+           for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)]
+        + [(f'P{n} {old.parent.name} reads a turn that goes on with what a pause cut, {route}',
+            lambda old=old, route=route: cut_there_and_back(old, route))
            for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)])

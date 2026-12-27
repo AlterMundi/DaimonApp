@@ -185,7 +185,8 @@ def answered_once(route):
 def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, window=12, pause=2, behind=0, writes=True):
     """The person pauses everything during a turn and writes in that topic.
     `stop_all_real.py` runs this with a real harness. The row is written here,
-    in the store of this installation, as the Gateway writes it. `behind`:
+    in the store of this installation, as the Gateway writes it: of the second
+    that Telegram gives. `behind`:
     a command of so many seconds is left in the background before, to end in
     the window; it writes one line a second, so its life is seen from outside.
     Not `writes`: the person says nothing in the window."""
@@ -217,11 +218,11 @@ def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, wi
     now = int(time.time() * 1000)
     until = now + window * 1000
     with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db, db:
-        db.execute("INSERT INTO pauses(id, person, at, until) VALUES('trial', '100', ?, ?)", (now, until))
+        db.execute("INSERT INTO pauses(id, person, at, number, until, since) VALUES('trial', '100', ?, 0, ?, ?)", (now // 1000 * 1000, until, now))
     wait('it stopped', lambda: stands() in ('stopped', 'mute'), window)
     note(f'its entry says {says()}; lines of the background: {ticked()}')
     if writes:
-        x.say(ask('Answer with this one word and nothing else: MEADOW', 'reply=MEADOW'))
+        x.say(ask('Answer with this one word and nothing else: MEADOW', 'reply=MEADOW'), date=int(time.time()))
         wait('the person is answered', lambda: words(x, 'MEADOW'), window)
         assert time.time() * 1000 < until, 'the answer came after the end: this shows nothing'
         note('the person was answered')

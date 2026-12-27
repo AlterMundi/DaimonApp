@@ -965,6 +965,11 @@ pub struct Turn {
     /// The pause of everything asked it to end ([`Turn::cut_by_pause`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_pause: bool,
+    /// It gives messages again, as what a pause cut: decided as it starts,
+    /// until its end, and no other comes into it, for its answer would be the
+    /// answer of both. One stored without this takes messages in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).

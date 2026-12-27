@@ -7,14 +7,14 @@ mod common;
 use common::{Sim, c, caps, config, human};
 use daimon_core::Store;
 use daimon_core::contract::{
-    AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, ControllerReply, Request,
-    SteerAck, TurnInput, WaitCondition,
+    AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, ControllerReply, RecoveredTurn,
+    Request, SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::engine::Paused;
 use daimon_core::ids::{Order, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Author, CommissionState, ConsultScope, GoalStatus, InterruptCause, Phase, TurnResult,
-    Visibility,
+    Author, CommissionState, ConsultScope, GoalStatus, InterruptCause, Phase, ResultPart,
+    TurnResult, Visibility,
 };
 
 const WINDOW: u64 = 15 * 60_000;
@@ -803,6 +803,112 @@ fn what_was_cut_is_given_in_its_own_turn_not_into_an_answer() {
     assert_eq!(phase(&s, &cut_one), Phase::Answered);
     s.advance(60_000);
     assert!(s.take_prepare(sid).is_none(), "once");
+}
+
+/// What waits for its own answer when a cut turn goes on is not steered into
+/// that one, however the pause ended, nor where the entry starts again before
+/// that turn is committed or while it runs: it has its own.
+#[test]
+fn a_new_message_never_shares_the_answer_of_what_was_cut() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Restart {
+        No,
+        BeforeItIsCommitted,
+        AsItRuns,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let restarts = [Restart::No, Restart::BeforeItIsCommitted, Restart::AsItRuns];
+    let all = (restarts.into_iter()).flat_map(|r| [(true, r), (false, r)]);
+    for (n, case) in all.enumerate() {
+        let (by_date, restart) = case;
+        let path = dir.path().join(n.to_string());
+        let again = |s: Sim| {
+            let now = s.now;
+            drop(s);
+            Sim::reopen(&path, config(), halts(), now)
+        };
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), halts());
+        let sid = s.conversation("c1", "alpha");
+        let second = Timestamp(s.now / 1_000 * 1_000);
+        let old = s.say_update("c1", "build it", second, 19);
+        let (turn, _) = s.start(&sid);
+        let end = s.t().plus(300);
+        s.pause("c1", Order::telegram(second, 20), end);
+        s.advance(50);
+        let new = s.say_update("c1", "and the weather?", second, 21);
+        if by_date {
+            until(&mut s, end);
+        } else {
+            resumed(&mut s, "c1", Order::telegram(second, 22));
+        }
+        cut(&mut s, &sid, &turn);
+        rests(&mut s, &sid, None, &[]);
+        if restart == Restart::BeforeItIsCommitted {
+            s = again(s);
+            s.boot(&sid);
+        }
+        let (goes_on, inputs) = s.start(&sid);
+        assert_eq!(inputs.len(), 1, "{case:?}: {inputs:?}");
+        assert_eq!(inputs[0].original, old, "{case:?}");
+        assert!(text(&inputs).contains("paused everything"), "{inputs:?}");
+        s.advance(1_000);
+        let given = steer(&mut s, &sid);
+        assert!(given.is_none(), "{case:?}, into what goes on: {given:?}");
+        assert_eq!(phase(&s, &new), Phase::Queued, "{case:?}");
+        if restart == Restart::AsItRuns {
+            s = again(s);
+            s.advance(1_000);
+            assert_eq!(phase(&s, &new), Phase::Queued, "{case:?}");
+            // Its harness ended it meanwhile.
+            let recovered = RecoveredTurn {
+                turn: goes_on,
+                attempts: vec![(inputs[0].attempt.clone(), SteerAck::Incorporated)],
+                outcome: Some(TurnResult::completed(vec![ResultPart {
+                    text: "built".into(),
+                    audience: None,
+                }])),
+                stopped_early: None,
+                given: None,
+            };
+            s.boot_with(&sid, vec![recovered]);
+            let given = steer(&mut s, &sid);
+            assert!(given.is_none(), "{case:?}, into what goes on: {given:?}");
+        } else {
+            s.complete(&sid, &goes_on, "built");
+        }
+        assert_eq!(phase(&s, &old), Phase::Answered, "{case:?}");
+        assert_ne!(phase(&s, &new), Phase::Answered, "{case:?}");
+        let (own, inputs) = s.start(&sid);
+        let given = (inputs.len(), text(&inputs));
+        assert_eq!(given, (1, "and the weather?"), "{case:?}");
+        // That one takes messages in, as any.
+        let now = s.t();
+        s.say_update("c1", "in Rome", now, 23);
+        assert!(steer(&mut s, &sid).is_some(), "{case:?}: an ordinary turn");
+        s.complete(&sid, &own, "sunny");
+        assert_eq!(phase(&s, &new), Phase::Answered, "{case:?}");
+    }
+}
+
+/// The goal's step after one that a pause cut gives no message again: whoever
+/// writes is heard in it, as in any.
+#[test]
+fn the_step_after_a_cut_one_hears_who_writes() {
+    let (mut s, ids) = sim(halts(), &["c1"]);
+    let sid = &ids[0];
+    goal(&mut s, "c1");
+    let turn = step(&mut s, sid).expect("a step");
+    let end = order(&mut s, &["c1"], 5_000);
+    cut(&mut s, sid, &turn);
+    rests(&mut s, sid, None, &[]);
+    until(&mut s, end);
+    s.advance(60_000);
+    let turn = step(&mut s, sid).expect("it goes on");
+    let asked = s.say("c1", "how far is it?");
+    let input = steer(&mut s, sid).expect("it is heard");
+    steered(&mut s, sid, &input);
+    s.complete(sid, &turn, "half");
+    assert_eq!(phase(&s, &asked), Phase::Answered);
 }
 
 /// The harness says only after its turn was cut that it had taken a message in.

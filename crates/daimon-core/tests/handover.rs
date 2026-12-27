@@ -897,3 +897,49 @@ fn work_after_a_move_is_not_from_before_the_last_stop() {
     let (_, inputs) = b.start(&sid);
     assert!(inputs.len() == 1 && inputs[0].original == o, "{inputs:?}");
 }
+
+/// A Topic whose turn gives again what a pause cut moves only after that turn,
+/// and what the person wrote meanwhile goes with it, for a turn of its own.
+#[test]
+fn what_waits_behind_a_cut_work_that_goes_on_moves_for_its_own_turn() {
+    let halts = daimon_core::contract::Capabilities {
+        halt: true,
+        ..caps()
+    };
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), halts.clone());
+    let sid = a.conversation("t", "alpha");
+    let old = a.say("t", "build it");
+    let (turn, _) = a.start(&sid);
+    let t = a.t();
+    let (order, until) = (daimon_core::ids::Order::core(t, u64::MAX), t.plus(5_000));
+    a.pause("t", order, until);
+    let cause = daimon_core::model::InterruptCause::Requested;
+    let result = daimon_core::model::TurnResult::interrupted(cause);
+    a.outcome(&sid, &turn, result);
+    let rests = AdapterEvent::Halted {
+        order: a.halts[&sid],
+        runs: None,
+        background: Vec::new(),
+    };
+    a.event(&sid, rests);
+    a.advance(6_000);
+    let (goes_on, inputs) = a.start(&sid);
+    assert!(inputs.len() == 1 && inputs[0].original == old, "{inputs:?}");
+    let new = a.say("t", "and the weather?");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    a.drain();
+    assert!(a.core.rest(&c("t")).unwrap().running_turn, "it ends first");
+    let steers = |r: &Request| matches!(r, Request::Steer { .. });
+    assert!(a.take_request(&sid, steers).is_none(), "into what goes on");
+    a.complete(&sid, &goes_on, "built");
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), halts);
+    b.now = a.now;
+    moves(&mut a, &mut b, "t", &sid);
+    let (own, inputs) = b.start(&sid);
+    assert!(inputs.len() == 1 && inputs[0].original == new, "{inputs:?}");
+    b.complete(&sid, &own, "sunny");
+    assert_eq!(b.outcome_of(&new), "settled");
+    b.advance(60_000);
+    assert!(b.take_prepare(&sid).is_none(), "once each");
+}

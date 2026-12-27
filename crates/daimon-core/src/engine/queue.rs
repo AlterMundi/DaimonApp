@@ -769,6 +769,9 @@ impl Core {
         }
         let trial = self.trial_starts(conv);
         let cut = self.last_was_cut(conv);
+        // The gate is the same for all of a batch.
+        let first = batch.first().and_then(|o| self.state.originals.get(o));
+        let closed = first.is_some_and(|o| matches!(self.gate(o), Gate::Again(_)));
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let (of, project) = self.project_for_turn(sid, conv, work);
@@ -858,6 +861,7 @@ impl Core {
             for_another: false,
             replaced_goal: None,
             for_pause: false,
+            closed,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -917,8 +921,9 @@ impl Core {
         if turn.interrupt_requested.is_some() {
             return;
         }
-        // Nor into one that gives a person's message again, alone.
-        if self.gives_again(turn) {
+        // Nor into one that gives a message again: the two would have one
+        // answer. An earlier release left the resume of a goal without a mark.
+        if turn.closed || self.gives_again(turn) {
             return;
         }
         // Only originals for the turn's own audience are steered into it.

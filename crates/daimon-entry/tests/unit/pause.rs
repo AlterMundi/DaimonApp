@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use daimon_core::contract::{
-    AdapterEvent, ControllerOp, Request, SteerAck, TurnInput, WaitCondition,
-};
+use daimon_core::contract::{AdapterEvent, ControllerOp, Request, SteerAck, WaitCondition};
 use daimon_core::engine::people_time;
 use daimon_core::ids::{AttemptId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -242,6 +240,7 @@ impl World {
             Steer(how) => self.steer(how),
             Late => {
                 if let Some((attempt, o, turn)) = self.late.pop() {
+                    self.of_one(&turn, [&o].into_iter());
                     self.given.entry(o).or_default().insert(turn);
                     self.steered(attempt, SteerAck::Incorporated);
                 }
@@ -402,10 +401,7 @@ impl World {
             return;
         }
         assert!(!vetoed && !self.s.core.stopped(&sim::c(TOPIC)), "a veto");
-        // What was cut goes with what the same turn had, and with nothing else.
-        let had = |i: &TurnInput| self.given.get(&i.original).and_then(BTreeSet::last);
-        let of_one = inputs.iter().all(|i| had(i) == had(&inputs[0]));
-        assert!(of_one, "one turn for {inputs:?}");
+        self.of_one(&turn, inputs.iter().map(|i| &i.original));
         for i in &inputs {
             self.may_work(&i.original, i.text.contains("paused everything"));
         }
@@ -424,6 +420,20 @@ impl World {
                 .event(&self.sid, AdapterEvent::Accepted { turn, attempt });
         }
         self.turn = Some(turn);
+    }
+
+    /// What was cut goes on with what the same turn had, and with nothing else,
+    /// from the start of a turn to its end.
+    fn of_one<'a>(&'a self, turn: &TurnId, more: impl Iterator<Item = &'a OriginalId>) {
+        let before = |o| {
+            self.given
+                .get(o)
+                .and_then(|all| all.range(..turn).next_back())
+        };
+        let has = self.given.iter().filter(|(_, all)| all.contains(turn));
+        let all: Vec<_> = has.map(|(o, _)| o).chain(more).collect();
+        let had: BTreeSet<_> = all.iter().map(|o| before(o)).collect();
+        assert!(had.len() < 2, "one turn, {turn:?}, for {all:?} of {had:?}");
     }
 
     /// Nothing but what the person wrote after the order in a pause, and
@@ -449,6 +459,7 @@ impl World {
             return;
         };
         let (attempt, o) = (input.attempt, input.original);
+        self.of_one(&turn, [&o].into_iter());
         match how {
             0 => {
                 self.given.entry(o).or_default().insert(turn);
@@ -498,6 +509,11 @@ impl World {
 
     /// What has to hold after anything that happens.
     fn holds(&mut self, act: Act) {
+        for (_, r) in &self.s.sent {
+            if let Request::Steer { turn, input } = r {
+                self.of_one(turn, [&input.original].into_iter());
+            }
+        }
         let (core, conv) = (&self.s.core, sim::c(TOPIC));
         let row = self.flag.with(|s| s.pause()).unwrap().unwrap();
         let row = row.filter(|r| r.holds(self.s.now));
@@ -636,11 +652,9 @@ fn sequence(seed: u64, back: bool) -> Vec<Act> {
     (0..80).map(one).collect()
 }
 
-/// Whatever happens, in whatever order: no work after a veto, one continuation
-/// at most of what a pause cut, the person's last word holds, and what they
-/// were told is what holds, also after a restart.
+/// What was found once, step by step.
 #[test]
-fn whatever_happens_the_persons_last_word_holds() {
+fn what_failed_once_holds() {
     // Cut by a pause, given again at its end, and stopped before it is taken,
     // or after it was refused.
     let cut = [Say, Local, Take, StopAll(20), Global(0), Look, End, Rest];
@@ -692,7 +706,9 @@ fn whatever_happens_the_persons_last_word_holds() {
     // A new message, and the end of the pause before the cut is seen.
     let and_new = [Say, Local, Take, StopAll(20), Global(0), Look, Say, Local];
     let ends_first = [ResumeAll, Global(0), Look, End, Rest, Take];
-    let found: [&[&[Act]]; 10] = [
+    let lifted = [Resume, Local, End, Rest, Take];
+    let taken_in = [Steer(0), Restart, Look, Steer(2), Late, End];
+    let found: [&[&[Act]]; 11] = [
         &[&cut, &taken, &stopped],
         &[&cut, &refused, &stopped],
         &[&kept, &resume_first],
@@ -702,11 +718,19 @@ fn whatever_happens_the_persons_last_word_holds() {
         &[&waited, &late_resume],
         &[&paused, &asked, &asked_again],
         &[&cut, &back, &stopped],
-        &[&and_new, &ends_first],
+        &[&and_new, &ends_first, &taken_in],
+        &[&and_new, &lifted, &taken_in],
     ];
     for acts in found {
         assert!(play(&acts.concat()).is_some(), "it never came");
     }
+}
+
+/// Whatever happens, in whatever order: no work after a veto, one continuation
+/// at most of what a pause cut, the person's last word holds, and what they
+/// were told is what holds, also after a restart.
+#[test]
+fn whatever_happens_the_persons_last_word_holds() {
     let set = |name| std::env::var(name).ok()?.parse().ok();
     let more = set("PAUSE_SEQUENCES").unwrap_or(20);
     let any = set("PAUSE_FROM").unwrap_or(Timestamp::now().0);
@@ -715,10 +739,14 @@ fn whatever_happens_the_persons_last_word_holds() {
         251_850, 252_095, 252_535, 252_960, 253_719, 254_081, 254_388, 2_227_234,
     ];
     let once = once.map(|n| 1_798_372_000_000 + n);
-    let steady = (1..=40).chain(once).map(|seed| (seed, false));
+    // And these where a new message came into what goes on.
+    let shared = [5_002, 5_091, 5_093, 5_119];
+    let steady = (1..=40).chain(once).chain(shared);
+    let steady = steady.map(|seed| (seed, false));
     let once = [369_127, 369_167, 369_335, 370_690, 371_675];
     let once = once.map(|n| 1_798_379_000_000 + n);
-    let set_back = (1..=40).chain(once).map(|seed| (seed, true));
+    let set_back = (1..=40).chain(once).chain([5_236, 5_520]);
+    let set_back = set_back.map(|seed| (seed, true));
     // One in four, so that most are held to the millisecond.
     let any = (any..any + more).map(|seed| (seed, seed % 4 == 0));
     let (mut failed, mut came, mut exact) = (Vec::new(), 0, 0);
