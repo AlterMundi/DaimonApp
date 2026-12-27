@@ -117,6 +117,18 @@ fn what_was_open_is_told_with_its_whole_answer() {
     assert_eq!(kept(&point, observed(&[old, sent, settled, next])), told);
 }
 
+/// A topic that moved goes on from the old engine's counter, past ten digits:
+/// what it gets since is told, and what was settled before is not.
+#[test]
+fn a_counter_past_ten_digits_tells_what_came_since() {
+    const LAST: u64 = 978_035_931_648;
+    let old = part(LAST, LAST - 1, LAST - 2, published());
+    let point = Point::after(OF, LAST, &observed(std::slice::from_ref(&old)));
+    let next = part(LAST + 3, LAST + 2, LAST + 1, published());
+    let told = [next.id.0.clone()];
+    assert_eq!(kept(&point, observed(&[old, next])), told);
+}
+
 /// The first start decides, by the core's sequence: a later start reads it,
 /// whatever ids were given since and however the clock moved.
 #[test]
