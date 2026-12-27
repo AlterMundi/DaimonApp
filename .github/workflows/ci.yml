@@ -564,6 +564,9 @@ jobs:
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Cargo's own install of the toolchain can meet a partial one and fail.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt || { rustup toolchain uninstall 1.95.0; rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt; }
       - name: Fetch the qualified receiving executable
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
@@ -648,6 +651,9 @@ jobs:
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Cargo's own install of the toolchain can meet a partial one and fail.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt || { rustup toolchain uninstall 1.95.0; rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt; }
       - name: Fetch the qualified receiving executable
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
@@ -689,6 +695,9 @@ jobs:
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Cargo's own install of the toolchain can meet a partial one and fail.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt || { rustup toolchain uninstall 1.95.0; rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt; }
       - name: Fetch the qualified receiving executable
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
@@ -734,6 +743,9 @@ jobs:
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Cargo's own install of the toolchain can meet a partial one and fail.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt || { rustup toolchain uninstall 1.95.0; rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt; }
       - name: Fetch the qualified receiving executable
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
@@ -1439,6 +1451,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Cargo's own install of the toolchain can meet a partial one and fail.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt || { rustup toolchain uninstall 1.95.0; rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt; }
       # Licences, advisories, bans and sources of the new crates (§7.8).
       # The release binary, not its action: that one builds an image from
       # Docker Hub, which can refuse the runner.
