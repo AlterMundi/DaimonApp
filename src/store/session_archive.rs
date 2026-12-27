@@ -569,7 +569,8 @@ mod tests {
                 params![format!("execution_root:{attempt}"), instruction.to_string()],
             )?;
             conn.execute(
-                "INSERT INTO incoming_updates(update_id,payload_json) VALUES(198,'{}')",
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(198,'{}','settled','fixture','test')",
                 [],
             )?;
             conn.execute(
