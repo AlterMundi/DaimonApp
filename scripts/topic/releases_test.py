@@ -331,7 +331,7 @@ class Answers(unittest.TestCase):
     def texts(self):
         return [releases.json.loads(c.args[0].data)['text'] for c in self.posts.call_args_list]
 
-    def test_a_certain_no_is_said_once_for_each_cause_and_opens_once_it_is_over(self):
+    def test_a_certain_no_is_said_once_and_opens_once_it_is_over(self):
         releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
         asked = ('core-old', 'takes-over')
         self.instead = {asked: self.says('no adapter of a')}
@@ -339,18 +339,20 @@ class Answers(unittest.TestCase):
         self.assertEqual(sum(c.args[0] for c in start.time.sleep.call_args_list), 3 * 600)
         self.assertEqual((self.count('not-opened'), self.count('takes-over'), self.count('keeps-ending')), (3, 3, 0))
         [first] = self.texts()
-        self.assertTrue('cannot attend' in first and 'no adapter of a' in first, first)
+        self.assertTrue('cannot attend' in first and 'whoever repairs it' in first and 'adapter' not in first and 'core-' not in first, first)
         with mock.patch.object(serves, 'ctl', lambda *_: 'active'):
             said = serves.look(('t60', self.at))
         self.assertTrue(said['state'].startswith('down: no release can take it') and 'The person was told' in said['why'], said)
-        # Another cause is said, and the first one, back again, is not. What is not known in between is not told at once.
-        for error, field, texts in (('b is not configured', True, 2), ('no adapter of a', True, 2), ('database is locked', False, 2), ('b is not configured', True, 2)):
+        # Another cause is for the alert alone, and what is not known in between is not told at once.
+        for error, field in (('b is not configured', True), ('database is locked', False), ('no adapter of a', True)):
             self.instead = {asked: self.says(error, field)}
-            self.assertEqual((self.started(2), len(self.texts())), ([1] * 2, texts), error)
+            self.assertEqual((self.started(2), len(self.texts())), ([1] * 2, 1), error)
+            if field:
+                self.assertIn(error, [a[2] for a in self.asked if a[1] == 'not-opened'][-1])
         self.assertNotIn('refused', releases.record(self.at))
         self.instead.clear()
         self.assertEqual(self.started(2), ['core-old'] * 2)
-        self.assertEqual(len(self.texts()), 3)
+        self.assertEqual(len(self.texts()), 2)
         self.assertIn('start again', self.texts()[-1])
         self.assertNotIn('silent', releases.record(self.at))
 

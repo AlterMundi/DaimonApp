@@ -73,7 +73,7 @@ U28. a release that does not open, and the store is busy when the one before is
     asked: it is not known, nothing stops it for good, there is one alert and
     one message, and it opens in the one before once the store is free.
 U29. as U28, and the one before proves that it cannot take the Topic: one alert
-    and one message say why, it is asked again, and with the file that it lacks
+    says why, and one message that it does not attend; it is asked again, and with the file that it lacks
     there again it opens by itself. A list of servers that is cut is not known,
     and opens too once it is whole.
 U30. what a launcher from before left stopped for good is asked again by the
@@ -922,11 +922,13 @@ def u29():
         wait('it is asked again', lambda: record(h, 't61')['silent']['times'] >= 4, 60)
         told, counts = status(h)
         [post] = posts(x, 61, 'I cannot attend')
-        assert 'which it does not have' in told['t61']['why'] and 'which it does not have' in str(post), (told, post)
+        assert 'which it does not have' in told['t61']['why'] and 'bin/' not in post, (told, post)
         assert counts['down'] == 1 and alerts(h, 'did not open') == [(1, 'open')], (counts, alerts(h, 'did not open'))
         away.rename(adapter)
         wait('it opens by itself', lambda: (h.health('t61') or {}).get('release', {}).get('did_not_open'), 60)
         wait('it answers', lambda: posts(x, 61, 'with its adapter'), 40)
+        # The same incident says how it is now: another release serves it, and this one did not open.
+        wait('its alert says so', lambda: alerts(h, 'did not open')[-1] == (2, 'open'), 40)
         # The same with a list of servers that is cut: it cannot be judged, and nobody says a no of it.
         listed = h.state / 'daimon-t61/mcp-servers.json'
         whole = listed.read_text()

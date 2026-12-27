@@ -1656,8 +1656,9 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   it again, and it asks the same, without an end: once what was wrong is repaired the Topic opens by itself. After a no it waits ten minutes, and tells it at once
   (`release_refused`). What is not known is asked again after 30 seconds; of a release that is tried it is one of the three tries. After five in a row (7.5 minutes where
   the first question has no answer; 18 at the very most) it is told too (`entry_ends`, which says how to choose another release), and from then on the pause doubles up to
-  the same ten minutes. `use` ends the pause. The alert stays open until the Topic opens. The person reads one message in the Topic for each thing that is wrong, with its
-  reason, and one when it starts again. A message is noted before it is sent: only one that surely was not sent (it made no connection, Telegram's limit, or the
+  the same ten minutes. `use` ends the pause. The alert stays open until the Topic opens. The person reads one message in the Topic that no release can
+  take it, or that it is not known, each once until it opens, and one when it starts again. None has the reason: that is in the alert (the same incident, with the last
+  one), in `status` and in the log. A message is noted before it is sent: only one that surely was not sent (it made no connection, Telegram's limit, or the
   relay's own `relay: not_sent`) is sent again, and one that may have arrived is never said to have been told, neither there nor in `status` (`silent` in `release.json`).
   What a person stopped or closed is not asked: its unit does not run, and nothing here starts it. A Topic that a launcher from before this left stopped
   (`stopped` in `refused`, which nothing writes any more) is started by the next tick of `open_topic.py`, if its unit is still enabled. Questions are asked only at a crossing: a release

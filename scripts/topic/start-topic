@@ -12,7 +12,8 @@ An answer is yes, no or not known (releases.py, `Silent`), and only a no leaves 
 is not known, nothing starts, and the same is asked again after a pause, without an end: what is wrong may be repaired, and it opens by itself. After a
 no the pause is ten minutes, and it is told at once. What is not known is asked again after 30 seconds, is told after five in a row, and from then on
 the pause grows up to those ten minutes; of a release that others can go on without, it is one of its three tries. There is one alert until the Topic
-opens, and one message there for each thing that is wrong, and one when it starts again. `use` ends the pause.
+opens, with the last reason. There, a person reads one message that no release can take it, one that it is not known, each once until it opens, and one
+when it starts again: none has the reason, which is for whoever repairs it (the alert, `daimon-release status` and the log). `use` ends the pause.
 
 Only what this wrote is asked again by itself. A Topic that a person stopped or closed has a unit that nobody starts: this does not run.
 
@@ -38,9 +39,9 @@ STARTS, HOUR = 5, 3600  # as the entry has them (crossing.rs)
 SILENT, PAUSE, LONGEST = 5, 30, 600  # a unit may have no RestartSec, and systemd gives up on one that starts five times in 10 seconds
 DOWN = ('No puedo arrancar: no logro saber si mi versión puede tomar esta conversación. Sigo probando solo; lo que escribas queda guardado.\n\n'
         'I cannot start: I cannot find out whether my version can take this conversation. I keep trying by myself; what you write is kept.')
-NOBODY = ('No puedo atender: ninguna versión que tengo puede tomar esta conversación como está. Vuelvo a probar solo cada diez minutos; lo que escribas queda '
-          'guardado.\n\nI cannot attend: no version I have can take this conversation as it is. I try again by myself every ten minutes; what you write is '
-          'kept.\n\n')
+NOBODY = ('No puedo atender: ninguna versión que tengo puede tomar esta conversación como está. Aviso a quien lo repara y vuelvo a probar solo cada diez '
+          'minutos; lo que escribas queda guardado.\n\nI cannot attend: no version I have can take this conversation as it is. I let whoever repairs it know, '
+          'and I try again by myself every ten minutes; what you write is kept.')
 BACK = ('Vuelvo a arrancar: una versión puede tomar esta conversación. Sigo con lo que quedó guardado.\n\n'
         'I start again: a version can take this conversation. I go on with what was kept.')
 
@@ -130,13 +131,14 @@ def choose(at, now):
 
 
 def silent(at, now, e):
-    """Counts this start, in which nothing could start, and says it: once for each thing that is wrong. How long to wait until it is asked again."""
+    """Counts this start, in which nothing could start, and says it: a no once and what is not known once, until it opens. How long to wait until it is
+    asked again."""
     kept, why, no = releases.record(at), str(e), isinstance(e, Nobody)
     kept.pop('refused', None)  # it was asked again
     last = kept.get('silent') or {}
     count = {'times': last.get('times', 0) + 1 if last.get('no') == no else 1, 'no': no, 'why': why, 'at': int(time.time()),
              'said': last.get('said') or {}}
-    of = why if no else ''  # what is not known is one thing, whatever kept it from being known
+    of = 'no' if no else 'not known'
 
     def keeps(told):
         count['told'] = told
@@ -150,7 +152,7 @@ def silent(at, now, e):
     if not count['told']:
         # Written before it is sent: whatever ends this meanwhile, it is not known whether it was said, and it is never said again.
         keeps('unknown')
-        told = tell(at, NOBODY + why[:300] if no else DOWN)
+        told = tell(at, NOBODY if no else DOWN)
         if not told:
             del count['said'][of]
         keeps(told)
