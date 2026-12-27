@@ -2224,6 +2224,8 @@ function boot(readOnly=false,standalone=false,options={}) {
     page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();const clip=clipOf(page);
     assert(options.copies.length&&options.copies.every(who=>who==="100"));
     assert.match(clip.status(),/A copy is also kept on this device/);assert.equal(clip.copy.hidden,false);
+    page.originals.set("clip",wordless({offered:false,why_not:"original_missing",asked:2,failure:null}));await page.ui.refresh();
+    assert.match(clip.status(),/no longer on the server.*The copy on this device is the only one left\. Press Save a copy/);assert.equal(clip.copy.hidden,false);
     page.failPage("TypeError");await page.ui.refresh();assert(!options.copies.includes("gone"),"A lost connection is not a lost access");
     page.failPage("Denied",401);await page.ui.refresh();assert.equal(options.copies.at(-1),"gone");page.ui.stop();
   }

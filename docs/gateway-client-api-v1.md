@@ -113,7 +113,8 @@ and says so on the card. It is that person's: every copy goes when their access
 ends or someone else comes in, after 30 days, and beyond 16 copies or 20 MiB,
 oldest first. It lives apart from the unfinished recordings, so it never holds
 up a new one. It stays when the server has lost its original: then it is the
-only one left.
+only one left, and the card says so. The page cannot see a sign-out made
+elsewhere: that one takes the copies the next time the page opens.
 
 ### Owner-local binding
 

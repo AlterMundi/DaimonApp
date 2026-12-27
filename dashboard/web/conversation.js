@@ -1145,7 +1145,7 @@ window.Conversation = (() => {
         owner_unreadable:" The conversation cannot take it right now. Check its status in a while.",not_configured:" No transcription service is set up for it.",
         attachment_missing:" A picture or file sent with it is gone, so it cannot be transcribed again.",live_receipt_missing:" It was transcribed while you spoke and those words did not arrive. It cannot be transcribed again.",
         live_voice:" Recover it from the voice conversation."}[again.why_not]||" It cannot be transcribed again now.";
-      return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}${held?" A copy is also kept on this device.":""}`;
+      return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}${!held?"":again.why_not==="original_missing"?" The copy on this device is the only one left. Press Save a copy to keep it.":" A copy is also kept on this device."}`;
     }
     function subscriptionLimitText(limit,untaken=false) {
       const window=limit.window==="five_hour" ? "5-hour usage limit"
