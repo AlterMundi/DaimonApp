@@ -469,16 +469,35 @@ intent to manufacture another attempt.
 `submitted` means a native authored outcome. It remains pending until native
 member receiving-copy receipts prove the distinct intended members' copies;
 `recipient_copy_proved` does not mean all-body uptake, model incorporation, task
-completion or human hearing. A weaker/failed later observation cannot erase the
-retained stronger proof. Complete native evidence stays in the SDK journal;
-controller status exposes bounded metadata and at most eight member summaries.
+completion or human hearing.
 
-Storage reuses one handling column per retained original. At most32response
-intents per logical entry are admitted, each at most128KiB including its receipt;
-the remaining original rows hold only bounded latest deferral metadata. These
-bounds are not reset by restart, pause/resume or source generations. Capacity
-leaves originals/intents inspectable rather than deleting history or resending.
-There is no new scheduler, reasoner, credential or model call in this adapter.
+For group mailbox delivery reports (`{send_id, state, recipients, echo}`) only
+facts are kept, and the phase is computed from them: the furthest state each
+recipient reached (`enviado` < `legacy_*` < `fallo` < `entregado`), who the whole
+audience is, whether a report named somebody else, and whether a read began
+after the send's deadline (when it was asked for, not when it was recorded). The audience comes only from the send's own complete
+answer (`--respond`), whenever it is recorded, or from the parent of a direct
+reply; a read (`--response-status`) can omit recipients. So the order in which
+reports arrive changes nothing. `recipient_copy_proved` needs the audience, all of
+it `entregado`, and no contradiction. Reports whose overall state contradicts
+their own legs are refused. A weaker or failed later observation of a member
+receipt cannot erase the retained stronger proof.
+Complete native evidence stays in the
+SDK journal; controller status exposes bounded metadata, at most eight
+recipient/member summaries, and failure counts across all legs.
+
+Storage reuses one handling column per retained original. At most 32 active
+non-terminal response intents per logical entry are admitted, each at most
+128KiB including its receipt; the remaining original rows hold only bounded
+latest deferral metadata. A mailbox reply is
+no longer read, and leaves the 32, when `receipt_done` says so: `all_terminal`
+(the whole audience is known and no leg is pending) or `audience_unknown` (a read begun
+after the send's deadline with nothing pending, and nobody can tell whether a
+recipient is missing). Its intent stays inspectable and immutable and is never
+replayed, and a later answer of the send is still joined. These bounds are not reset by restart, pause/resume
+or source generations. Capacity leaves originals/intents inspectable rather than
+deleting history or resending. There is no new scheduler, reasoner, credential
+or model call in this adapter.
 
 Batch review alone is not a response or permission to reinterpret peer speech as
 human instructions. Selected task/DMK/editorial

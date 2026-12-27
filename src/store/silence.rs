@@ -1478,6 +1478,7 @@ mod tests {
                 &crate::store::NoticeVoice {
                     spanish: true,
                     general: None,
+                    general_projected: false,
                 },
             )?;
             Ok(())
@@ -1525,8 +1526,8 @@ mod tests {
                 other => panic!("unexpected outcome {other:?} at failure {n}"),
             }
             if n == 4 {
-                // The topic's one failure-episode notice is the status of both
-                // originals: neither gets a second line of its own.
+                // The topic's one failure-episode notice stands for neither
+                // message of the person: each gets one line of its own.
                 let silent = s.silent_originals(
                     100,
                     &supervision_cutoff,
@@ -1534,8 +1535,9 @@ mod tests {
                     16,
                     false,
                 )?;
-                assert!(silent.is_empty(), "{silent:?}");
+                assert_eq!(silent.len(), 2, "{silent:?}");
                 for original in [&first, &second] {
+                    assert!(s.original_status_claim(&original.id, 100, "circuit_open", at)?);
                     assert!(!s.original_status_claim(&original.id, 100, "circuit_open", at)?);
                 }
             }
@@ -1564,11 +1566,11 @@ mod tests {
         for original in [&first, &second] {
             assert_eq!(
                 store.original_status(&original.id)?.unwrap().0,
-                "turn_failure_notice"
+                "circuit_open"
             );
             assert_eq!(
                 store.original_delivery_status(&original.id, 100, None)?["supervision"]["status"],
-                "turn_failure_notice"
+                "circuit_open"
             );
         }
         // Automatic redelivery is withheld while open; the originals stay retained.

@@ -83,8 +83,8 @@ function boot(readOnly=false,standalone=false,options={}) {
       if(options.telegramDenied)throw Object.assign(Error('Telegram observation denied'),{status:403});
       const before=Number(url.searchParams.get('before')),after=url.searchParams.get('direction')==='after';
       const rows=[...telegramOriginals.values()].filter(v=>after?v.sequence>before:!before||v.sequence<before).sort((a,b)=>after?a.sequence-b.sequence:b.sequence-a.sequence);
-      const items=rows.slice(0,8).map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:v);requests.push({telegram:true,body});
-      return {schema:'telecodex.telegram-input-list/v1',binding:'fixture',items,cursor:items.at(-1)?.sequence||0,newest:Math.max(0,...items.map(v=>v.sequence)),more:rows.length>8};
+      const items=rows.slice(0,8).map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v});requests.push({telegram:true,body});
+      return {schema:'telecodex.telegram-input-list/v1',instructions:Object.fromEntries(items.filter(v=>v.stands).map(v=>[v.instruction,v.stands])),binding:'fixture',items,cursor:items.at(-1)?.sequence||0,newest:Math.max(0,...items.map(v=>v.sequence)),more:rows.length>8};
     }
     if(url.pathname.endsWith('/trace/original')) {
       const id=decodeURIComponent(url.pathname.split('/').at(-3)),offset=Number(url.searchParams.get('offset'));
@@ -96,7 +96,8 @@ function boot(readOnly=false,standalone=false,options={}) {
       const id=decodeURIComponent(url.pathname.split('/').at(-2)),original=originals.get(id)||telegramOriginals.get(id);
       requests.push({trace:id,body});
       return {schema:'telecodex.conversation-trace/v1',id,text:original.longTrace?original.text.slice(0,2):original.text,text_next_offset:original.longTrace?2:null,phase:original.phase,read_only:true,
-        routes:[{label:'Alpha',instruction:'retained-instruction',requests:['parent-request'],relation:{kind:'amends'},transport_phase:'accepted',forwarded_original:'Exact correction <script>literal</script>',target_available:true,results:[]}],
+        ...(original.stands?{instructions:{[original.routing.instruction]:original.stands}}:original.instructions?{instructions:original.instructions}:{}),
+        routes:[{label:'Alpha',instruction:original.stands?original.routing.instruction:'retained-instruction',requests:['parent-request'],relation:{kind:'amends'},transport_phase:original.stands?original.routing.phase:'accepted',forwarded_original:'Exact correction <script>literal</script>',target_available:true,results:[]}],
         evidence:'Receiver-retained original; native acceptance is not incorporation.'};
     }
     if (url.pathname === "/interaction/tasks") return {binding:"fixture",items:[...humanTasks.values()],cursor:humanTasks.size,more:false};
@@ -147,7 +148,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
       const selected=rows.slice(0,8);
-      const snapshot={binding:"fixture",csrf:"synthetic",routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
+      const snapshot={binding:"fixture",csrf:"synthetic",instructions:Object.fromEntries(selected.filter(v=>v.stands).map(v=>[v.routing.instruction,v.stands])),routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
       if (heldInputs && (!heldInputs.direction || heldInputs.direction===direction)) {const held=heldInputs;heldInputs=undefined;held.started();await held.promise;}
       return snapshot;
     }
@@ -283,6 +284,10 @@ function boot(readOnly=false,standalone=false,options={}) {
     context.window.AvatarWorkshopUI={mount:()=>({bind(){},reset(){},speechLevel:v=>activity.levels.push(v)})};
     context.window.WebRtcNativeAudio={watchElement(element,hooks){activity.element=element;activity.hooks=hooks;
       return {clear(){activity.clears++;hooks.onActivity(0);}};}};
+  }
+  if(options.companion){
+    context.document.documentElement={dataset:{conversationLegacyAvatar:"true"}};
+    context.window.ConversationCompanion={mount:()=>new Proxy({update:patch=>Object.assign(options.companion,patch)},{get:(value,key)=>value[key]||(()=>{})})};
   }
   vm.runInContext(fs.readFileSync("dashboard/web/reply-listen.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/conversation.js", "utf8"), context);
@@ -1650,7 +1655,35 @@ function boot(readOnly=false,standalone=false,options={}) {
   await telegramChat.ui.refresh();
   assert.equal(telegramLane.children.length,telegramCount);
   assert.equal(telegramBubble.children[2].textContent,'Claude Code reached its usage limit. Your message is saved.');
+  // Without a route it says a hold or a doubt, and otherwise nothing. What an
+  // earlier read said does not stay.
+  const {portable_phase:_,subscription_limit:_limit,...unrouted}=telegramChat.telegramOriginals.get('telegram:42');
+  for(const [phase,said] of [['undetermined','Saved · delivery unconfirmed'],['journaled',''],['processing',''],['stop_held','Saved · not sent, this conversation was stopped'],
+    ['rollout_held','Saved · waiting to send'],['handled',''],['closed_by_move','Saved · closed without being processed'],['journaled',''],['undetermined','Saved · delivery unconfirmed']]){
+    telegramChat.telegramOriginals.set('telegram:42',JSON.parse(JSON.stringify({...unrouted,phase,portable_phase:null})));
+    await telegramChat.ui.refresh();
+    assert.equal(telegramBubble.children[2].textContent,said,phase);
+  }
+  // A route tells more than the row.
+  telegramChat.telegramOriginals.set('telegram:42',{...unrouted,phase:'undetermined',portable_phase:'accepted'});
+  await telegramChat.ui.refresh();assert.equal(telegramBubble.children[2].textContent,'Received by the session');
   assert(telegramChat.requests.filter(r=>r.telegram).every(r=>r.body===undefined),'Cross-surface observation never resubmits an original');telegramChat.ui.stop();
+  // A message written here that Claude did not take, with Telegram out of it:
+  // its own card says what to do, also when its turn never began.
+  const untaken=boot(false,true,{telegramDenied:true,capture:true});await untaken.ui.refresh();
+  const untakenLane=untaken.nodes.get('#conversation-timeline');
+  const untakenStatus=(id,phase,subscription_limit=null)=>{
+    untaken.capturedInput({id,preview:'Work',phase,subscription_limit,target:'claude',local_turn:null,routing:null,retired:false,received_at:'2024-01-01T00:00:06Z'});
+    return untakenLane.children.find(card=>card.dataset.timelineKey==='input:'+id).children[2].textContent;
+  };
+  for(const phase of ['retained_unsent','claude_rejected']){
+    assert.match(untakenStatus('untaken-'+phase,phase),/Your message is saved, but it is not sent by itself\. Send it again\./);
+  }
+  const untakenLimit=untakenStatus('untaken-limit','claude_rejected',{window:null,resets_at:null});
+  assert.match(untakenLimit,/reached its usage limit\. Your message is saved, but it may not be sent by itself\. Check for a reply here before sending it again\./);
+  assert.doesNotMatch(untakenStatus('untaken-limit','claude_replied'),/before sending it again|Send it again/);
+  assert(untaken.requests.every(r=>r.body===undefined),'Showing it sends nothing');untaken.ui.stop();
+
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
   const retainedReplies=telegramDenied.nodes.get('#conversation-timeline').children.length;
@@ -2315,6 +2348,139 @@ function boot(readOnly=false,standalone=false,options={}) {
   heldQueued.release();await queuedPost;
   assert.match(earlyCard.children[1].textContent,/#Alpha: saved; waiting for this session/);
   assert.equal(earlyBox.hidden,true,"An older-started queued route response still proves immutable destination selection");
+  // Where the instruction stands decides what is said, not the route's phase.
+  const routedEarly=earlierPost.originals.get("early-route");
+  for(const [phase,stands,said] of [["cancelled",{status:"taken"},/sent to this session/],
+    ["cancelled",{status:"queued"},/saved; waiting for this session/],["retained_unsent",{status:"cancelled"},/not sent; withdrawn/]]){
+    earlierPost.originals.set("early-route",{...routedEarly,stands,routing:{...routedEarly.routing,phase}});
+    await earlierPost.ui.refresh();
+    assert.match(earlyCard.children[1].textContent,said);
+  }
+  earlierPost.originals.set("early-route",routedEarly);
+  // Every status in every place that shows it, while the route's own phase says
+  // each of the others.
+  {
+    const {STATUSES}=require("../dashboard/web/gateway-client.js");
+    const said={
+      taken:["sent to this session. Work may continue.","Received by the session"],
+      carried:["received as context; not sent as a separate request.","Received as context; not sent as a separate request"],
+      received:["sent to this session. Work may continue.","Received by the session"],
+      queued:["saved; waiting for this session.","Saved · waiting for the session"],
+      submitting:["sending to this session…","Sending to the session…"],
+      steering:["sending to this session…","Waiting for the session to pick up this message"],
+      retained_unsent:["saved; not sent.","Saved · waiting to send"],
+      accepted:["sent to this session. Work may continue.","Received by the session"],
+      uncertain:["delivery unconfirmed. Check status.","Saved · delivery unconfirmed"],
+      rejected:[undefined,"Saved · the session did not receive this message"],
+      cancelled:["not sent; withdrawn.","Saved · sending cancelled"],
+      "a word of a later provider":["its status is not known here.","Saved · its status is not known here"],
+    };
+    assert.deepEqual(Object.keys(said).slice(0,-1).sort(),[...STATUSES].sort());
+    const waiting=["queued","submitting","steering"],undelivered=["retained_unsent","uncertain","rejected"];
+    const phases=STATUSES.slice(3),limit={window:null,resets_at:null},limited=/reached its usage limit/;
+    for(const [word,[route,telegram]] of Object.entries(said))for(const phase of phases){
+      const why=`${word} against ${phase}`,shown={},ui=boot(false,true,{companion:shown}),panel=boot(),stands={status:word,local_turn:null};
+      const original={id:"placed",text:"Placed",sequence:1,phase:"routed",stands,binding:"fixture",recoveries:[{instruction:"i-placed",label:"Alpha"}],
+        routing:{target:{thread_id:7},label:"Alpha",instruction:"i-placed",phase}};
+      const written={id:"telegram:7",text:"Written there",preview:"Written there",phase:"completed",portable_phase:phase,instruction:"i-telegram",stands,
+        sequence:7,capture_order:7,received_at:"2024-01-01T00:00:05.500Z",origin_kind:"telegram",read_only:true};
+      ui.originals.set("placed",original);ui.telegramOriginals.set("telegram:7",written);panel.originals.set("placed",original);
+      await ui.ui.refresh();await panel.ui.refresh();
+      const lane=ui.nodes.get("#conversation-timeline").children;
+      const card=lane.find(c=>c.dataset.timelineKey==="input:placed"),there=lane.find(c=>c.dataset.timelineKey==="input:telegram:7");
+      const status=card.children.find(c=>c.className==="reply-status"),text=status.textContent;
+      if(route)assert.equal(text,"#Alpha: "+route,why);else assert.match(text,/^#Alpha: /,why);
+      const bubble=there.children.find(c=>c.className==="reply-status");
+      assert.equal(bubble.textContent,telegram,why);
+      const inside=(from,test)=>{for(const child of from.children||[]){if(test(child))return child;const found=inside(child,test);if(found)return found;}};
+      const saved=panel.nodes.get("#conversation-inputs").children[0];
+      assert.equal(saved.children[1].textContent,text,"Your messages: "+why);
+      const path=inside(saved,n=>n.className==="routing-trace");
+      path.open=true;await path.children[3].handlers.click();
+      assert.equal(path.children[2].children[1].children[1].textContent,text,"Routing path: "+why);
+      const retry=inside(saved,n=>n.textContent==="Try again with #Alpha");
+      assert.equal(!!retry,word==="retained_unsent","Recovery: "+why);
+      assert.equal(shown.routing,waiting.includes(word),"Activity: "+why);
+      // Why it was not delivered is told only while it stands undelivered.
+      for(const [notice,reason] of [[{native_tool_declined:false,subscription_limit:limit},limited],[{subscription_limit:null,native_tool_declined:true},/session ended without a reply/]]){
+        ui.originals.set("placed",{...original,routing:{...original.routing,...notice}});
+        ui.telegramOriginals.set("telegram:7",{...written,...notice});await ui.ui.refresh();
+        for(const [now,plain] of [[status.textContent,text],[bubble.textContent,telegram]])
+          if(undelivered.includes(word))assert.match(now,reason,"Notice: "+why);else assert.equal(now,plain,"Notice: "+why);
+      }
+      ui.ui.stop();panel.ui.stop();
+    }
+    // A recording's confirmation is a read like any other.
+    for(const [phase,status,said] of [["cancelled","taken",/sent to this session/],["retained_unsent","carried",/received as context/]]){
+      const voice=boot(false,false,{capture:true});await voice.ui.refresh();
+      voice.capturedInput({id:"spoken",text:"Spoken",binding:"fixture",phase:"routed",sequence:1,voice:{},instructions:{"i-spoken":{status}},
+        routing:{target:{thread_id:7},label:"Alpha",instruction:"i-spoken",phase}});
+      assert.match(voice.nodes.get("#conversation-inputs").children[0].children[1].textContent,said);voice.ui.stop();
+    }
+    // What the routing path reads changes the whole message, not only its text.
+    {
+      const read=boot(),held={id:"held",text:"Held",binding:"fixture",sequence:1,phase:"routed",stands:{status:"retained_unsent"},
+        recoveries:[{instruction:"i-held",label:"Alpha"}],routing:{target:{thread_id:7},label:"Alpha",instruction:"i-held",phase:"retained_unsent"}};
+      read.originals.set("held",held);await read.ui.refresh();
+      const card=read.nodes.get("#conversation-inputs").children[0],deep=(from,test)=>{for(const n of from.children||[]){if(test(n))return n;const found=deep(n,test);if(found)return found;}};
+      const again=deep(card,n=>n.textContent==="Try again with #Alpha");assert.equal(again.hidden,false);
+      read.originals.set("held",{...held,stands:{status:"carried"}});
+      const path=deep(card,n=>n.className==="routing-trace");path.open=true;await path.children[3].handlers.click();
+      assert.match(card.children[1].textContent,/received as context/);
+      assert.equal(again.hidden,true,"Nothing is left to try again");read.ui.stop();
+    }
+    // A message without a direct route: each place it could be tried again
+    // with stands for itself.
+    {
+      const sent=boot(),recoveries=[{instruction:"i-one",label:"Alpha"},{instruction:"i-two",label:"Beta"}];
+      const say=async(one,two)=>{sent.originals.set("sent",{id:"sent",text:"Sent",binding:"fixture",sequence:1,phase:"accepted",recoveries,
+        instructions:{"i-one":{status:one},"i-two":{status:two}}});await check.handlers.click();};
+      sent.originals.set("sent",{id:"sent",text:"Sent",binding:"fixture",sequence:1,phase:"accepted",recoveries});await sent.ui.refresh();
+      const card=sent.nodes.get("#conversation-inputs").children[0],deep=(from,test)=>{for(const n of from.children||[]){if(test(n))return n;const found=deep(n,test);if(found)return found;}};
+      const again=deep(card,n=>n.textContent==="Try again with #Alpha"),check=deep(card,n=>/^Check/.test(n.textContent)&&n.handlers?.click);
+      await say("retained_unsent","retained_unsent");assert.equal(again.textContent,"Try again with #Alpha");
+      await say("carried","retained_unsent");assert.equal(again.hidden,false);assert.equal(again.textContent,"Try again with #Beta","The other one still waits");
+      const path=deep(card,n=>n.className==="routing-trace");path.open=true;
+      sent.originals.set("sent",{...sent.originals.get("sent"),instructions:{"i-two":{status:"carried"}}});await path.children[3].handlers.click();
+      assert.equal(again.hidden,true,"The routing path alone says it");
+      await say("carried","taken");assert.equal(again.hidden,true);
+      await again.handlers.click();assert.equal(sent.recoveryPosts.length,0,"Nothing is sent again");
+      sent.ui.stop();
+    }
+    // A read that started earlier and ends later does not undo a newer one.
+    const late=boot(),routing={target:{thread_id:7},label:"Alpha",instruction:"i-late",phase:"queued"};
+    late.originals.set("late",{id:"late",text:"Late",sequence:1,phase:"routed",routing,stands:{status:"queued"}});
+    await late.ui.refresh();
+    const old=late.holdInputs("before"),slow=late.ui.refresh();await old.entered;
+    late.originals.set("late",{id:"late",text:"Late",sequence:1,phase:"routed",routing,instructions:{"i-late":{status:"carried"}}});
+    const lateCard=late.nodes.get("#conversation-inputs").children[0];
+    const check=[];(function visit(n){if(/^Check/.test(n?.textContent||"")&&n.handlers?.click)check.push(n);n?.children?.forEach(visit);})(lateCard);
+    await check[0].handlers.click();
+    assert.match(lateCard.children[1].textContent,/received as context/);
+    old.release();await slow;
+    assert.match(lateCard.children[1].textContent,/received as context/,"The older read changes nothing");
+    late.ui.stop();
+  }
+  // Only the lookup reads a route's own phase to say where an original stands:
+  // the rest are the merges of a card's snapshots, which decide what is kept.
+  {
+    const own=/(?:\brout(?:e|ing)|\bcontrol|\br)\??\.phase\b|transport_phase|portable_phase|["']phase["']\s*\]|\binstructions\??\.(?:get|\[)/;
+    const allowed={
+      "gateway-client.js":["return route?.transport_phase ?? route?.phase;"],
+      "integrator-stream.js":["const now = instructions.get(original.instruction);","const known = instructions.get(id);",/^if \(phase && \(waiting \|\| SETTLED_LABELS\.has\(phase\)\)\) original\.portable_phase = phase;$/],
+      "session-workspace.js":["const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);"],
+      "conversation.js":["const known=instructions.get(id);",
+        "const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);",
+        "const route={instruction:value.instruction,phase:value.portable_phase};",
+        /^if\(value\.routing && \(!card\.value\.routing \|\| \(value\.routing\.phase==="accepted" && /,
+        /^else if\(card\.value\.routing\.phase==="accepted"\)value=/],
+    };
+    const found=[];
+    for(const file of fs.readdirSync("dashboard/web").filter(name=>name.endsWith(".js")))
+      for(const line of fs.readFileSync("dashboard/web/"+file,"utf8").split("\n").map(text=>text.trim().replace("window.GatewayClientV1.status(value.instructions?.[route.instruction],route)","")))
+        if(own.test(line)&&!line.startsWith("//")&&!(allowed[file]||[]).some(rule=>rule.test?rule.test(line):rule===line))found.push(file+": "+line.slice(0,160));
+    assert.deepEqual(found,[],"Use the lookup (GatewayClientV1.status)");
+  }
   assert.equal(earlyCard.children[2].children[2].hidden,false,"The retained route also carries its reply source");
   const monitor=boot();monitor.originals.set('monitor-original',{id:'monitor-original',text:'Correct Alpha',sequence:1,phase:'accepted'});
   await monitor.ui.refresh();

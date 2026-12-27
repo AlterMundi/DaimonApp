@@ -172,18 +172,23 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
                         // A goal control can select the integrating return on an
                         // already-running direct turn. Its opted-in source-topic
                         // projection still uses this same canonical publication.
-                        if !shared
-                            .store
-                            .workflow_native_visible(publication.local_turn)?
+                        // The notice of a message is not output of its turn.
+                        if !publication.source.starts_with("original:")
+                            && !shared
+                                .store
+                                .workflow_native_visible(publication.local_turn)?
                         {
                             return Ok(false);
                         }
                         if (!handoff
                             && !enabled(shared, key, human)
                             && (!publication.direct
-                                || shared
-                                    .store
-                                    .conversation_turn_return(publication.local_turn)?))
+                                // A notice of the person's own Telegram
+                                // message answers it where it was written.
+                                || (!publication.source.starts_with("original:")
+                                    && shared
+                                        .store
+                                        .conversation_turn_return(publication.local_turn)?)))
                             || !shared
                                 .store
                                 .topic_publication_reserve(publication.id, part)?

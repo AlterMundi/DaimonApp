@@ -90,16 +90,6 @@ pub(super) fn claude_rejected_before_work(turn: &str) -> String {
     )
 }
 
-/// The worker's own word that it wrote nothing of a committed original: it
-/// ended before the write, or its draft never reached Enter.
-fn proven_unsubmitted(outcome: &Value) -> bool {
-    outcome["phase"] == "not_submitted"
-        && matches!(
-            outcome["reason"].as_str(),
-            Some("gateway_submission_not_recorded" | "console_draft_not_submitted")
-        )
-}
-
 /// A committed original that its Claude worker never wrote is as unsent as one
 /// refused before the commit: it is retained for the ordinary redelivery,
 /// instead of staying `rejected`, which nothing reads again (#1921). Its turn
@@ -3088,6 +3078,10 @@ impl Store {
                                     AND json_extract(root.doc,'$.'||boundary.value||'.native')=exposed.native_thread_id
                                     AND json_extract(root.doc,'$.'||boundary.value||'.turn')=exposed.id
                               )
+                              -- So does a console loop-guard stop of the same session.
+                              AND NOT EXISTS (SELECT 1 FROM bot_state guard
+                                  WHERE guard.key='claude_loop_guard_stop:'||exposed.id
+                                    AND guard.value=json_quote(exposed.native_thread_id))
                               -- A later settled writer in the same session and scope
                               -- proves continuity independently of earlier reply outcomes.
                               AND NOT EXISTS (
@@ -3135,6 +3129,11 @@ impl Store {
                         OR (i.phase IN ('rejected','uncertain')
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id))
+               -- A console loop-guard stop of this exact session is a confirmed
+               -- interrupt boundary, also for a turn with no root instruction.
+               ) OR EXISTS(SELECT 1 FROM bot_state guard
+                    WHERE guard.key='claude_loop_guard_stop:'||ranked.id
+                      AND guard.value=json_quote(ranked.native_thread_id)
                ))))
                AND scope IS NOT NULL
              ORDER BY id DESC LIMIT 8",
@@ -5522,7 +5521,7 @@ impl Store {
             if phase == Phase::Rejected {
                 super::model_activation::refund_on(&tx, local)?;
             }
-            if phase == Phase::Rejected && limit.is_none() && proven_unsubmitted(outcome) {
+            if phase == Phase::Rejected && limit.is_none() && super::proven_unsubmitted(outcome) {
                 retain_unsubmitted_claude_on(&tx, &input.id, local)?;
             }
             if phase == Phase::Uncertain
@@ -5668,7 +5667,7 @@ impl Store {
                 failure["cause"].as_str(),
                 failure["detail"].as_str().unwrap_or_default(),
             )?;
-        } else if proven_unsubmitted(outcome) {
+        } else if super::proven_unsubmitted(outcome) {
             // The worker ended before it wrote the original: the human is told
             // so, and what follows from the phase it is in now.
             super::original_delivery::record_failure_on(
@@ -5817,6 +5816,7 @@ impl Store {
             "Routed result writer changed");
         if reply.is_none() {
             super::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+            super::retain_claude_loop_guard_stop_on(&tx, local, outcome)?;
         }
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",

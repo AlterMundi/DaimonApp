@@ -28,8 +28,10 @@ if __name__ == '__main__':
     own_manager.own()
 UNITS = pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / 'systemd/user'
 ENTRY = r'''
-import http.server, json, os, pathlib, socketserver, sqlite3, subprocess, sys, threading, time
+import http.server, json, os, pathlib, signal, socketserver, sqlite3, subprocess, sys, threading, time
 at = pathlib.Path(sys.argv[1]).parent
+deaf = (at / 'deaf').exists()  # a TERM waits until the test takes that away
+if deaf: signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
 WORKS = {'turn': ('turn', {'state': 'running'}, {'state': 'finished'}), 'continuation': ('turn', {'state': 'preparing'}, {'state': 'finished'}),
          'send': ('delivery', {'state': 'sending', 'since': 1}, {'state': 'published'})}
 def keep(kind, id, state):
@@ -52,6 +54,7 @@ adapter = None if (at / 'no-adapter').exists() else subprocess.Popen([str(at / '
 (at / 'up').write_text(str(os.getpid()))
 while True:
     time.sleep(0.005)
+    if deaf and not (at / 'deaf').exists(): deaf = signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM]) and False
     if (at / 'begin').exists():
         kind, first, last = WORKS[(at / 'begin').read_text()]
         (at / 'begin').unlink()
@@ -124,6 +127,7 @@ class Case(unittest.TestCase):
             db.execute("INSERT INTO docs VALUES ('conversation', 'c', ?)", (json.dumps({'id': 'c', 'harness': 'reference', 'session': 's'}),))
             db.execute("INSERT INTO docs VALUES ('session', 's', ?)", (json.dumps({'id': 's', 'native_session': 'a-native-session'}),))
         UNITS.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(self.forgotten)
         for unit in (self.unit, self.relay):
             self.addCleanup((UNITS / f'{unit}.service').unlink)
         (UNITS / f'{self.relay}.service').write_text('[Service]\nExecStart=/bin/sleep 1000\n[Install]\nWantedBy=default.target\n')
@@ -185,6 +189,11 @@ class Case(unittest.TestCase):
         ctl('disable', self.unit, self.relay)
         ctl('stop', self.unit, self.relay)
         ctl('reset-failed', self.unit, self.relay)
+
+    def forgotten(self):
+        """The manager lets go of a unit some time after its file is away, and `guard` takes one that is there for a Topic."""
+        ctl('daemon-reload')
+        until(lambda: self.unit not in ctl('list-units', '--all', '--plain', '--no-legend', f'{self.unit}*'))
 
     def pids(self):
         return [ctl('show', '-p', 'MainPID', '--value', u) for u in (self.unit, self.relay)]
@@ -355,7 +364,7 @@ REAL --user --wait --collect --quiet /bin/systemctl --user daemon-reload; exec R
 
     def test_only_one_that_owes_a_start_is_started(self):
         ctl('stop', self.unit, self.relay)
-        for owed, down in ((None, True), ('', True), ('1 1\n', True), ('restart:0\n', False)):
+        for owed, down in ((None, True), ('', True), ('1 1\n', True), ('restart\n', False)):
             with self.subTest(owed=owed):
                 if owed is not None:
                     (self.at / 'stopping').write_text(owed)
@@ -421,6 +430,34 @@ h = o.Host.__new__(o.Host); h.troubles = []; h.releases = pathlib.Path({str(self
         self.assertFalse((self.at / 'stopping').exists())
         self.nothing_is_left()
 
+    def test_one_that_was_told_to_end_and_has_not_yet_is_owed_a_start_until_another_one_runs(self):
+        """Its TERM reaches it long after the act. Whoever looks meanwhile neither says that it goes on nor starts anything."""
+        (self.at / 'release.json').write_text('{"opened": 1}')
+        for act in ('--close', '--halt'):
+            with self.subTest(act=act):
+                (self.at / 'deaf').touch()
+                ctl('stop', self.unit)
+                self.start()
+                main, owed = self.pids()[0], self.at / 'stopping'
+                code, said = self.deploy(act)
+                self.assertEqual((code, self.pids()[0], owed.read_text().split()), (5, main, ['restart']), said)
+                for look in (self.again, lambda: self.deploy('--open')[1], self.again):
+                    self.assertIn('not known', look())
+                    self.assertEqual((self.pids()[0], owed.read_text().split()), (main, ['restart']))
+                (self.at / 'deaf').unlink()
+                until(lambda: self.pids()[0] == '0')
+                self.assertEqual(self.again(), '[]')
+                self.assertNotIn(self.pids()[0], ('0', main))
+                self.assertNotEqual(self.pids()[1], '0')
+                self.assertFalse(owed.exists())
+                self.nothing_is_left()
+
+    def test_one_that_was_not_told_to_end_goes_on_as_it_is(self):
+        """What closes it died before its signal: nothing is started again."""
+        before = self.pids()
+        (self.at / 'stopping').write_text('restart\n')
+        self.assertEqual((self.again(), self.pids(), (self.at / 'stopping').exists()), ('[]', before, False))
+
     def test_what_cannot_be_taken_away_is_said_and_stays_owed(self):
         """The condition of a stop of before: its file cannot be removed, or systemd is not told that it was."""
         for tool, text, runs in (('rm', '[[ "$*" = *closing.conf* ]] && exit 1; exec REAL "$@"\n', False),
@@ -432,10 +469,10 @@ h = o.Host.__new__(o.Host); h.troubles = []; h.releases = pathlib.Path({str(self
                 (UNITS / f'{self.unit}.service.d').mkdir()
                 (UNITS / f'{self.unit}.service.d/closing.conf').write_text('[Service]\nExecCondition=/bin/false\n')
                 ctl('daemon-reload')
-                (self.at / 'stopping').write_text('restart:0\n')
+                (self.at / 'stopping').write_text('restart\n')
                 self.tool(tool, text)
                 self.assertIn('could not be taken away', self.again())
-                self.assertEqual((self.pids(), (self.at / 'stopping').read_text().split()), (before, ['restart:0']))
+                self.assertEqual((self.pids(), (self.at / 'stopping').read_text().split()), (before, ['restart']))
                 (self.home / 'tools' / tool).unlink()
                 self.assertEqual(self.again(), '[]')
                 self.assertNotIn('0', self.pids())
@@ -444,7 +481,7 @@ h = o.Host.__new__(o.Host); h.troubles = []; h.releases = pathlib.Path({str(self
 
     def test_one_that_does_not_run_after_its_start_is_said_and_stays_owed(self):
         ctl('stop', self.unit, self.relay)
-        (self.at / 'stopping').write_text('restart:0\n')
+        (self.at / 'stopping').write_text('restart\n')
         self.tool('systemctl', '[[ "$*" = *" start "* ]] && exit 0; exec REAL "$@"\n')
         self.assertIn('not known', self.again())
         self.assertTrue((self.at / 'stopping').exists())

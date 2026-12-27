@@ -113,14 +113,15 @@ jobs:
         env:
           PYTHONPATH: .matrix-sdk/src:.matrix-sdk
       # The --members reader replays adopted records through the SDK's own
-      # tribe membership registry, which the pinned SDK above predates.
+      # tribe membership registry, which the pinned SDK above predates; the
+      # group mailbox's delivery report (#2054) comes from the same SDK.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-matrix
           ref: ac6551ad564ea81619916bd54648e2c54fb73602
           path: .matrix-sdk-membership
       - name: Qualify the adopted tribe membership reader
-        run: python -B tests/matrix_execution.py AdoptedMembersTests -v
+        run: python -B tests/matrix_execution.py AdoptedMembersTests MailboxResponseReceiptTests -v
         env:
           PYTHONPATH: .matrix-sdk-membership/src:.matrix-sdk-membership
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1294,7 +1295,7 @@ jobs:
       matrix:
         part: [journeys-old, journeys-new, parity-new, kit, stop-pool, agent-sdk, soak, rollback]
     env:
-      EARLIER_RELEASE: 26805a6121ea7a88ca7e7e53b570231447afc05c
+      EARLIER_RELEASE: 3e3fb9e998e0b53d581a6cc79aad6eb06f25d960
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
       # condition holds, so this only lengthens a real failure.

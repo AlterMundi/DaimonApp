@@ -50,7 +50,7 @@ esac
 exec $real "$@"
 '''.replace('$real_sleep SLEEP', 'SLEEP')
 ACTS = {'close idle': '--close', 'close busy': '--close', 'close send': '--close', 'close dies': '--close', 'halt idle': '--halt', 'halt busy': '--halt', 'halt send': '--halt',
-        'halt dies': '--halt', 'halt between': '--halt', 'open fails': '--open', 'again down': '--again', 'again stopped': '--again'}
+        'halt dies': '--halt', 'halt between': '--halt', 'open fails': '--open', 'again down': '--again', 'again stopped': '--again', 'again told': '--again'}
 
 
 def fixture():
@@ -112,12 +112,22 @@ def fixture():
                 shutil.copy(q.UNITS / f'{unit}.service', self.at / f'{unit}.service.next')
             q.ctl('start', self.unit)
 
+        told = None
+
         def owes(self, how):
+            if how == 'told':  # to end, by a stop of before, and its signal has not reached it
+                (self.at / 'deaf').touch()
+                q.ctl('stop', self.unit)
+                self.start()
+                self.told = self.pids()[0]
+                os.kill(int(self.told), signal.SIGTERM)
+                (self.at / 'stopping').write_text('restart\n')
+                return
             held = q.UNITS / f'{self.unit}.service.d'
             held.mkdir()
             (held / 'closing.conf').write_text('[Service]\nExecCondition=/bin/false\n')
             q.ctl('daemon-reload')
-            lines = ['restart:0']
+            lines = ['restart']
             if how == 'down':
                 q.ctl('stop', self.unit, self.relay)
                 q.ctl('disable', self.unit, self.relay)
@@ -170,11 +180,15 @@ def fixture():
                 self.assertEqual((up, (self.at / 'stopping').exists()), (['0', '0'], False), said)
                 self.assertTrue(self.act == '--halt' or self.enabled() == [False, False], said)
             elif code == 0 and self.act == '--again':
-                self.assertTrue('0' not in up and all(self.enabled()) and not (self.at / 'stopping').exists(), said)
+                self.assertTrue('0' not in up and self.told is None and all(self.enabled()) and not (self.at / 'stopping').exists(), said)
             elif code in (1, 3) and self.act != '--open':  # it goes on, and owes nothing
                 self.assertFalse((self.at / 'stopping').exists(), said)
                 q.until(lambda: '0' not in self.pids())
             self.quiet()
+            if self.told:
+                self.assertEqual((self.pids()[0], (self.at / 'stopping').exists()), (self.told, True), said)
+                (self.at / 'deaf').unlink()
+                q.until(lambda: self.pids()[0] != self.told)
             # A thing that was stopped by a person after an act that is settled is not started: see quiet_stop_test.py.
             self.again()
             last = self.again()

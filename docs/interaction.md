@@ -1364,6 +1364,11 @@ earlier completed turn in the same scope can preserve that session for the next
 original. This does not retry the rejected root, clear a hold, or make an
 uncertain outcome safe to replay.
 
+A Claude turn the console loop guard stopped (the worker's interrupted
+outcome with reason `console_loop_guard_stopped`, its cancelled list and the
+same session) is a confirmed interrupt boundary, also for a turn with no root
+instruction such as a heartbeat delivery: the next turn resumes that session.
+
 The original with the resume failure is never sent to the replacement
 automatically. The Gateway logs the failed continuation reason and local turn.
 Codex also supports an
@@ -3662,6 +3667,24 @@ for a different selection is an error. A batch has at most 100 items, and a
 The state is the `session_archive` table (one row per session id). The
 receipts are the append-only `session_archive_receipts` journal. Both survive
 a restart and are carried by continuity (contract item C2).
+
+An explicit owner decision can end one unresolved Claude draft attempt while
+archiving its topic. Use the local owner socket only:
+
+```sh
+daimon-gateway --control PROFILE topics archive --chat CHAT --request-id ID \
+  --dismiss-unknown-attempt INSTRUCTION_UUID --reason OWNER_DECISION -- THREAD
+```
+
+The option counts only before `--reason`. After it, the same words are part of
+the reason and dismiss nothing.
+
+The exact retained Telegram instruction must belong to the owner and topic,
+match the last failed turn with an unconfirmed Claude draft, and have no
+recorded native acceptance or in-progress rollout claim. Other unsettled work
+still refuses the archive. Dismissal and archive commit together. The receipt
+records the owner, decision, attempt, and unknown preservation; it does not
+claim non-delivery. Neither archiving nor restoring resubmits that original.
 
 Default lists omit archived sessions: controller `targets` and capabilities,
 `topics list`, and the observer candidate and inventory views. A

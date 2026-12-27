@@ -162,6 +162,7 @@ pub(in crate::store) fn claim_response_receipt_on(
                  AND native=?5 AND owner=?6 AND channel=?7
                  AND json_extract(handling, '$.phase') IN ('submitting','submitted','uncertain')
                  AND json_type(handling, '$.intent')='object'
+                 AND json_extract(handling, '$.receipt_done') IS NULL
                  AND json_extract(handling, '$.intent.effect_not_after_ms')<=?8
                  AND COALESCE(json_extract(handling, '$._receipt_checks.at_ms'), 0)
                      <=?8-CASE json_extract(handling, '$._receipt_checks.count')
