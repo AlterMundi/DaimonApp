@@ -135,7 +135,7 @@ quiet_stop() {
     [ $code = 0 ] && break
   done
   [ $code = 0 ] || return $code
-  systemctl --user stop daimon-$N daimon-$N-relay
+  systemctl --user stop daimon-$N daimon-$N-relay 2>/dev/null  # an opening that failed took its units away
   down
 }
 # One that was asked before, by who did not live to see it, comes to its end first.
