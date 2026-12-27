@@ -1572,15 +1572,14 @@ class CoreTopicStateIO(unittest.TestCase):
                 ('sleep-kept-q',5,'queued','{"target_execution":{"harness":"claude"}}');''')
         self.database.commit()
         self.state_root = self.root / 'local-state'
-        (self.state_root / 'daimon-engine-flag').mkdir(parents=True)
-        self.flag_path = self.state_root / 'daimon-engine-flag' / 'flag-rewrite.sqlite'
+        self.state_root.mkdir(parents=True)
+        self.flag_path = self.root / 'flag-rewrite.sqlite'
         with sqlite3.connect(self.flag_path) as flag:
             flag.executescript('''CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
                     revision INTEGER DEFAULT 1, position INTEGER DEFAULT 0, changed_at INTEGER DEFAULT 0);
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
                     entry TEXT, kind TEXT, dedup TEXT, payload TEXT, at INTEGER, taken_by TEXT, applied INTEGER DEFAULT 0);''')
-            flag.execute("INSERT INTO meta VALUES('old_store', ?)", (json.dumps(str(self.path)),))
             flag.execute("INSERT INTO meta VALUES('old_engine_off', 'false')")
             flag.executemany("INSERT INTO owners(conversation, engine) VALUES(?, 'new')",
                              [('100:7',), ('100:8',), ('100:9',)])
@@ -1613,8 +1612,10 @@ class CoreTopicStateIO(unittest.TestCase):
 
     def serve_core(self, name, conv_id, routes, *, delay=0.0):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        hits = []
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self_h):
+                hits.append(self_h.path)
                 if delay:
                     time.sleep(delay)
                 answer = routes.get(self_h.path)
@@ -1640,15 +1641,14 @@ class CoreTopicStateIO(unittest.TestCase):
             'conversation': {'id': conv_id, 'name': name, 'harness': 'claude'},
             'status': f'127.0.0.1:{port}',
             'flag_store': str(self.flag_path),
-            'app_stream': {'store': str(self.path)},
         }))
-        return port
+        return hits
 
     def test_core_topics_override_old_thread_and_unreachable_core_never_holds_list(self):
         recent_ms = int((self.now - 30) * 1000)
         reset_at = int(self.now) + 7200
         # Core 100:7 serves compact /v1/health topic status (active goal + running turn + tools + runtime).
-        self.serve_core('active', '100:7', {
+        hits7 = self.serve_core('active', '100:7', {
             '/v1/health': {
                 'ok': True,
                 'topic': {
@@ -1674,24 +1674,22 @@ class CoreTopicStateIO(unittest.TestCase):
                 },
             },
         })
-        # Core 100:8 is an older release without health.topic -> falls back to /v1/observe (paused goal).
-        self.serve_core('paused', '100:8', {
+        # Core 100:8 is an older release without health.topic -> unknown, not fresh, and never asks /v1/observe.
+        hits8 = self.serve_core('no-topic', '100:8', {
             '/v1/health': {'ok': True, 'harness': {'harness': 'codex'}},
-            '/v1/observe': {
-                'conversations': [{'id': '100:8', 'harness': 'codex', 'stopped': False,
-                                   'stop_state': None, 'failed_opens': 0, 'failures_held': None}],
-                'goals': [{'conversation': '100:8', 'status': 'paused', 'revision': 5}],
-                'turns': [],
-                'originals': [{'conversation': '100:8', 'outcome': 'settled',
-                               'author': {'kind': 'human', 'id': '100'},
-                               'receipts': {'reception': recent_ms}}],
-                'deliveries': [],
-            },
+            '/v1/observe': {'conversations': [{'id': '100:8'}]},
         })
         # Core 100:9 hangs for 2.5 s -> exceeds 0.4 s timeout, must become unknown & not fresh without delaying the list.
         self.serve_core('silent', '100:9', {'/v1/health': {'ok': True}}, delay=2.5)
+        # Without a configured flag_store, there is no new core and everything stays as before.
+        unconfigured = activity.read_core_states(None, core_state_root=self.state_root, timeout=0.4, cache_ttl=0)
+        self.assertEqual((unconfigured['new_owners'], unconfigured['entries'], unconfigured['old_engine_off']),
+                         (set(), {}, False))
+        self.assertEqual(hits7, [])
+        self.assertEqual(hits8, [])
+
         started = time.monotonic()
-        core_states = activity.read_core_states(self.database, core_state_root=self.state_root,
+        core_states = activity.read_core_states(self.flag_path, core_state_root=self.state_root,
                                                 timeout=0.4, cache_ttl=0)
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 1.5, 'Parallel short timeout prevents a hanging core from holding the list')
@@ -1709,13 +1707,13 @@ class CoreTopicStateIO(unittest.TestCase):
         self.assertEqual(t7['runtime']['harness'], 'claude')
         self.assertEqual(t7['runtime']['weekly_available_percent'], 62.0)
         self.assertAlmostEqual(t7['last_observed_conversation_at'], recent_ms / 1000.0, places=2)
-        # 100:8: older core entry via /v1/observe -> paused goal rev 5, idle, fresh, no invented model/tools.
+        # 100:8: older core entry without health.topic -> unknown, not fresh, never old thread's facts, never /v1/observe.
+        self.assertEqual(hits8, ['/v1/health'])
         t8 = items['100:8']
         self.assertEqual((t8['engine'], t8['fresh'], t8['execution'], t8['goal_state'], t8['goal_revision']),
-                         ('new', True, 'idle', 'paused', 5))
-        self.assertIsNone(t8['tools_running'])
-        self.assertIsNone(t8['waiting_for_human'])
-        self.assertEqual(t8['runtime'], {'harness': 'codex'})
+                         ('new', False, 'unknown', 'unknown', None))
+        self.assertIsNone(t8['last_observed_conversation_at'])
+        self.assertIsNone(t8['runtime'])
         # 100:9: core did not answer -> unknown, not fresh, never old thread's blocked/idle.
         t9 = items['100:9']
         self.assertEqual((t9['engine'], t9['fresh'], t9['execution'], t9['goal_state'], t9['goal_revision']),
@@ -1725,22 +1723,38 @@ class CoreTopicStateIO(unittest.TestCase):
         # 100:10: old-engine Topic unchanged.
         t10 = items['100:10']
         self.assertEqual((t10['fresh'], t10['execution'], t10['goal_state']), (True, 'working', 'active'))
-        # Counts reflect core active_goal (100:7) + old active_goal (100:10) = 2, and 100:9 is unknown.
+        # Counts reflect core active_goal (100:7) + old active_goal (100:10) = 2; 100:8 and 100:9 are unknown.
         self.assertEqual(view['counts']['active_goal'], 2)
-        # Telegram activity status text for core Topic uses core state, never old thread.
-        card7 = activity.core_status_line(core_states['states']['100:7'], self.now)
-        self.assertIn('Working', card7)
-        self.assertIn('Goal · active', card7)
-        self.assertIn('Tools running', card7)
-        card9 = activity.core_status_line(core_states['states'].get('100:9'), self.now)
-        self.assertIn('unavailable', card9.lower())
+        # Telegram activity status text uses configured language labels (EN and ES), never English for ES.
+        card7_en = activity.core_status_line(core_states['states']['100:7'], self.now, labels=activity.CARD_LABELS['en'])
+        self.assertIn('Working', card7_en)
+        self.assertIn('Goal · active (r43)', card7_en)
+        self.assertIn('Tools running', card7_en)
+        card7_es = activity.core_status_line(core_states['states']['100:7'], self.now, labels=activity.CARD_LABELS['es'])
+        self.assertIn('Trabajando', card7_es)
+        self.assertIn('Objetivo · activo (r43)', card7_es)
+        self.assertIn('Usando herramientas', card7_es)
+        self.assertNotIn('Working', card7_es)
+        self.assertNotIn('Goal', card7_es)
+        card9_en = activity.core_status_line(core_states['states'].get('100:9'), self.now, labels=activity.CARD_LABELS['en'])
+        self.assertIn('unavailable', card9_en.lower())
+        card9_es = activity.core_status_line(core_states['states'].get('100:9'), self.now, labels=activity.CARD_LABELS['es'])
+        self.assertIn('no disponible', card9_es.lower())
+        self.assertNotIn('unavailable', card9_es.lower())
+        # Entry listing shares the states cache TTL: removing entry.json does not trigger a re-read within TTL.
+        cached1 = activity.read_core_states(self.flag_path, core_state_root=self.state_root, timeout=0.4, cache_ttl=10)
+        count_after_first = len(hits7)
+        (self.state_root / 'daimon-active' / 'entry.json').unlink()
+        cached2 = activity.read_core_states(self.flag_path, core_state_root=self.state_root, timeout=0.4, cache_ttl=10)
+        self.assertEqual(len(hits7), count_after_first)
+        self.assertEqual(cached1['states']['100:7'], cached2['states']['100:7'])
 
     def test_sleeping_old_engine_topic_reports_kept_originals_when_old_engine_off(self):
         with sqlite3.connect(self.flag_path) as flag:
             flag.execute("UPDATE meta SET value='true' WHERE key='old_engine_off'")
             flag.execute("INSERT INTO journal(conversation, applied) VALUES('100:11', 0)")
             flag.commit()
-        core_states = activity.read_core_states(self.database, core_state_root=self.state_root,
+        core_states = activity.read_core_states(self.flag_path, core_state_root=self.state_root,
                                                 timeout=0.4, cache_ttl=0)
         view = activity.topic_activity_inventory(self.database, self.snapshot, now=self.now,
                                                  core_states=core_states)

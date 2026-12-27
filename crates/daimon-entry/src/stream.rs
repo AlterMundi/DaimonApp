@@ -111,25 +111,28 @@ impl Row {
 }
 
 /// Whether an id was made by this core (`PREFIX-SPACE0000000000`), not
-/// translated from another engine by a handover.
+/// translated from another engine by a handover. The number is padded to ten
+/// digits and longer once it needs more, as a counter that a handover
+/// continued does from its first id.
 pub(crate) fn made_here(id: &str, space: &str) -> bool {
     id.split_once('-').is_some_and(|(prefix, rest)| {
         !prefix.is_empty()
             && prefix.bytes().all(|b| b.is_ascii_lowercase())
-            && rest
-                .strip_prefix(space)
-                .is_some_and(|n| n.len() == 10 && n.bytes().all(|b| b.is_ascii_digit()))
+            && rest.strip_prefix(space).is_some_and(|n| {
+                n.bytes().all(|b| b.is_ascii_digit())
+                    && (n.len() == PADDED || n.len() > PADDED && !n.starts_with('0'))
+            })
     })
 }
 
-/// The number of an id of the core, from its sequence.
+/// The number of an id of the core, from its sequence: all its digits.
 pub(crate) fn number(id: &str) -> Option<u64> {
-    let digits = id.get(id.len().checked_sub(10)?..)?;
-    digits
-        .bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| digits.parse().ok())?
+    let digits = &id[id.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+    (digits.len() >= PADDED).then(|| digits.parse().ok())?
 }
+
+/// The digits an id's number is padded to (`Core::next_id`).
+const PADDED: usize = 10;
 
 fn bounded(text: &str) -> String {
     text.chars().take(TEXT_BOUND).collect()

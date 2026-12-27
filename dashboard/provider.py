@@ -372,11 +372,10 @@ class Provider:
             raise ProviderUnavailable('Command list unavailable')
         return {key: result[key] for key in ('harness', 'available', 'native')}
 
-    def _core_states(self, db):
+    def _core_states(self):
         ef = self.receiver.get('engine_flag') or {}
         return read_core_states(
-            db,
-            flag_store=ef.get('store') or self.config.get('flag_store'),
+            ef.get('store'),
             core_state_root=self.config.get('core_state_root'),
             old_engine_off=ef.get('old_engine_off'),
         )
@@ -420,7 +419,7 @@ class Provider:
         from .session_view import result_revision
         directory=self.config.get('activity_state_dir')
         with closing(readonly(self.receiver['db_path'])) as db:
-            core_states=self._core_states(db)
+            core_states=self._core_states()
             inventory=(read_topic_inventory(db,Path(directory)/'topics.json',core_states=core_states)
                        if directory else topic_activity_inventory(db,{},core_states=core_states))
             # Archived sessions (#1561) stay in the store but leave the default list.
@@ -572,9 +571,7 @@ class Provider:
                        if profile.get('chat_id')==selected['chat_id']
                        and row.get('topic_id')==selected['thread_id']),None)
         key=f"{selected['chat_id']}:{selected['thread_id']}"
-        with closing(readonly(self.receiver['db_path'])) as db:
-            core_states=self._core_states(db)
-        if key in core_states['new_owners']:
+        if key in self._core_states()['new_owners']:
             return expected if expected in portable_harnesses else None
         try:
             receipt=self.presentation('input workspace')
@@ -720,7 +717,7 @@ class Provider:
             selected.setdefault(f"{profile['chat_id']}:{int(selector[1:])}",str(target['label'])[:128])
         directory=self.config.get('activity_state_dir')
         with closing(readonly(self.receiver['db_path'])) as db:
-            core_states=self._core_states(db)
+            core_states=self._core_states()
             inventory=(read_topic_inventory(db,Path(directory)/'topics.json',core_states=core_states)
                        if directory else topic_activity_inventory(db,{},core_states=core_states))
             owned={item['key']:item for item in inventory['items'] if item['human']==self.human}
@@ -729,7 +726,7 @@ class Provider:
             for key,label in selected.items():
                 item=owned.get(key,{})
                 chat,topic=map(int,key.split(':'))
-                requests=pending_requests(db,chat,topic,self.human) if item.get('session') else None
+                requests=pending_requests(db,chat,topic,self.human) if item.get('session') and item.get('engine')!='new' else None
                 items.append({'id':key,'label':label,'session':item.get('session'),
                     'observed_at':item.get('observed_at'),'fresh':item.get('fresh',False),
                     'execution':item.get('execution','unknown'),'goal_state':item.get('goal_state','unknown'),

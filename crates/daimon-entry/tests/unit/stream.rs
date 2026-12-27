@@ -52,6 +52,9 @@ fn row(kind: &'static str, key: &str, at: u64) -> Row {
 fn only_ids_this_core_made_are_its_own() {
     assert!(made_here("o-e0000000012", "e"));
     assert!(made_here("t-e0000000001", "e"));
+    // A counter that a handover continued needs more than the ten digits.
+    assert!(made_here("o-e10000000000", "e"));
+    assert!(made_here("o-e978035931744", "e"));
     // Translated by a handover from the old engine, or another space.
     for id in [
         "o-tg42",
@@ -60,10 +63,20 @@ fn only_ids_this_core_made_are_its_own() {
         "o-ret-x",
         "o-o0000000001",
         "o-e12",
+        "o-e00000000012",
+        "o-tg978035931744",
         "",
     ] {
         assert!(!made_here(id, "e"), "{id}");
     }
+}
+
+#[test]
+fn an_ids_number_is_read_whole() {
+    assert_eq!(number("o-e0000000012"), Some(12));
+    assert_eq!(number("o-e978035931744"), Some(978_035_931_744));
+    assert_eq!(number("d-pub7-0"), None);
+    assert_eq!(number(""), None);
 }
 
 #[test]

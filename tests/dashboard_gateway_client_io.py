@@ -529,13 +529,12 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                     ('stale-7',2,'queued','{"target_execution":{"harness":"claude"}}'),
                     ('kept-10',5,'queued','{"target_execution":{"harness":"claude"}}');''')
         state_root = self.root / 'local-state'
-        (state_root / 'daimon-engine-flag').mkdir(parents=True)
-        flag_path = state_root / 'daimon-engine-flag' / 'flag.sqlite'
+        state_root.mkdir(parents=True)
+        flag_path = self.root / 'flag.sqlite'
         with closing(sqlite3.connect(flag_path)) as flag, flag:
             flag.executescript('''CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL);
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, applied INTEGER DEFAULT 0);''')
-            flag.execute("INSERT INTO meta VALUES('old_store', ?)", (json.dumps(str(self.db)),))
             flag.execute("INSERT INTO meta VALUES('old_engine_off', 'true')")
             flag.executemany("INSERT INTO owners VALUES(?, 'new')", [('100:7',), ('100:9',)])
         now = time.time()
@@ -588,6 +587,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             },
         })
         self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1}
+        self.provider.receiver['engine_flag'] = {'store': str(flag_path)}
         self.config['activity_state_dir'] = str(activity_dir)
         self.config['core_state_root'] = str(state_root)
         # Old Gateway portable_status falsely says 100:7 is queued with goal_state unknown.

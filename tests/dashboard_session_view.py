@@ -343,6 +343,20 @@ class PortableHistory(unittest.TestCase):
                              [('assistant','Handoff from #Design\n\nInspect the rig.'),('assistant','Private result')])
             self.assertNotIn('input_id',report['items'][2])
             db.execute('DROP VIEW visible_portable_report_requests')
+            # The visibility of a request is costly and belongs to its own
+            # conversation: one read asks it once, and never for another one.
+            asked = []
+            db.create_function('asked_visible',2,lambda ident,owner: asked.append((ident,owner)) or 1)
+            db.execute("INSERT INTO topic_publications VALUES(6,'portable_report_request',2,21,10,2,'Other topic','sent')")
+            # A join with a correlated condition, as the Gateway's view is.
+            db.execute('''CREATE VIEW visible_portable_report_requests AS
+                SELECT p.* FROM topic_publications p JOIN turns t ON t.id=p.local_turn
+                WHERE p.kind='portable_report_request'
+                  AND EXISTS(SELECT 1 FROM turns o WHERE o.id=t.id AND asked_visible(p.id,p.session_id))''')
+            self.assertEqual(read_portable(db,20,10,'claude')['items'],report['items'])
+            self.assertEqual(asked,[(2,20)])
+            db.execute('DELETE FROM topic_publications WHERE id=6')
+            db.execute('DROP VIEW visible_portable_report_requests')
             db.execute("CREATE VIEW visible_portable_report_requests AS SELECT * FROM topic_publications WHERE id=3")
             self.assertEqual([item['text'] for item in read_portable(db,20,10,'claude')['items']],
                              ['Human 1','First','Human 5','Last'])
