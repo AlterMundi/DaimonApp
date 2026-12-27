@@ -372,9 +372,13 @@ fn an_answer_whose_coverage_grows_is_replayed_not_a_conflict() {
     assert_eq!(keys(&path).len(), 1);
 }
 
-fn turn(number: u32, continuation: bool, result: Option<TurnResult>) -> daimon_core::TurnView {
+fn turn(
+    number: u32,
+    continuation: bool,
+    result: Option<TurnResult>,
+) -> daimon_core::observe::TurnView {
     use daimon_core::ids::{ConversationId, SessionId, TurnId};
-    daimon_core::TurnView {
+    daimon_core::observe::TurnView {
         id: TurnId::new(format!("t-e{number:010}")),
         conversation: ConversationId::new("-1001:8"),
         session: SessionId::new("s-e0000000001"),

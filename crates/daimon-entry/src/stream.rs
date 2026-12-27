@@ -297,7 +297,7 @@ pub(crate) fn rows(
             _ => false,
         } && visible_to(&d.audience, human)
             && made_here(&d.id.0, space);
-        let running = |t| {
+        let running = |t: &daimon_core::ids::TurnId| {
             obs.turns
                 .iter()
                 .any(|x| x.id == *t && x.finished_at.is_none())
