@@ -11,6 +11,8 @@
 //   {type:"user", uuid}               the next streamed user message, same uuid
 //   control_request initialize        answered once the SDK initialized
 //   control_request interrupt         a fence, then query.interrupt() (see `stop`)
+//   control_request mcp_status        which servers Claude has connected, as it says it
+//   control_request mcp_reconnect     query.reconnectMcpServer(serverName)
 //   control_response                  the answer to a hook
 //   end of input                      hooks settle, the running turn ends (see `closeInput`)
 //
@@ -31,16 +33,17 @@
 //        agent-sdk-bridge.mjs --version --claude-executable PATH
 //
 // The claude arguments are the ones the adapter builds for the `sdk` profile
-// (session, MCP configuration, permission mode, identity, model, effort);
+// (session, MCP configuration, permission mode, identity, model, effort,
+// flag settings);
 // each becomes the corresponding SDK option. An argument it does not know
 // stops the bridge before anything starts.
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const STREAM_FLAGS = new Set(['-p', '--verbose', '--replay-user-messages', '--include-partial-messages',
   '--strict-mcp-config']);
@@ -80,8 +83,12 @@ export function parse(argv) {
       case '--plugin-dir': (o.plugins ??= []).push({ type: 'local', path: value() }); break;
       case '--permission-mode': o.permissionMode = value(); break;
       case '--append-system-prompt': o.append = value(); break;
+      // Identity first: the standing text replaces Claude Code's own prompt.
+      case '--system-prompt': o.system = value(); break;
       case '--model': o.model = value(); break;
       case '--effort': o.effort = value(); break;
+      // Flag-layer settings (the adapter's auto-memory choice): JSON.
+      case '--settings': o.settings = JSON.parse(value()); break;
       default:
         if (STREAM_FLAGS.has(a)) o.flags.add(a);
         else if (STREAM_VALUES.has(a)) value();
@@ -108,7 +115,11 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     ...(o.effort ? { effort: o.effort } : {}),
     // By default Claude records these words once and a resumed session goes on
     // with the old ones, so the owner's newer identity would not reach it.
-    systemPrompt: { type: 'preset', preset: 'claude_code', snapshot: false, ...(o.append ? { append: o.append } : {}) },
+    // Identity first gives the whole system prompt as text. A bare string
+    // would be recorded once, as a preset is by default: unrecorded, a resumed
+    // session takes the owner's newer text too.
+    systemPrompt: o.system !== undefined ? { type: 'custom', prompt: o.system, snapshot: false }
+      : { type: 'preset', preset: 'claude_code', snapshot: false, ...(o.append ? { append: o.append } : {}) },
     tools: { type: 'preset', preset: 'claude_code' },
     mcpServers,
     strictMcpConfig: true,
@@ -122,11 +133,74 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     includePartialMessages: true,
     // The adapter acknowledges an input by its replay, as in stream-JSON mode.
     extraArgs: { 'replay-user-messages': null },
+    // No settings of the seat, the user or the workspace: their hooks, key
+    // helpers, environment, instructions and servers conflict with ours (see
+    // `start` in src/sdk.rs). The adapter's own flag settings still apply.
     settingSources: [],
+    ...(o.settings ? { settings: o.settings } : {}),
     ...(o.plugins ? { plugins: o.plugins } : {}),
     hooks,
     ...(spawnClaude ? { spawnClaudeCodeProcess: spawnClaude } : {}),
   };
+}
+
+// A shell loop that waits holds the messages a person sends meanwhile until it
+// ends. As in the old engine's SDK turns (adapters/claude/wait-guard.mjs), such
+// a wait has at most this long, and one that was cut is refused if it is run
+// again in the same turn; in the background it is free.
+const WAIT_CAP_MS = 120_000;
+const LOOP_WAIT = /\b(?:while|until)\b[\s\S]*\bsleep\s+\d/;
+const WATCH = /\bgh\s+run\s+watch\b|\bgh\s+pr\s+checks\b[^;&|]*--watch\b|\btail\s+(?:-[A-Za-z]*f\b|--follow\b)|\bjournalctl\b[^;&|]*\s(?:-f|--follow)\b/;
+const SLEEP = /(?:^|[;&|(]\s*|\bdo\s+|\bthen\s+)sleep\s+(\d+(?:\.\d+)?)([smh]?)\b/;
+const UNIT = { '': 1, s: 1, m: 60, h: 3600 };
+
+/** Whether a Bash command line blocks on a wait rather than doing work. */
+export function blockingWait(command) {
+  if (typeof command !== 'string' || !command.trim()) return false;
+  if (LOOP_WAIT.test(command) || WATCH.test(command)) return true;
+  const sleep = SLEEP.exec(command);
+  return sleep !== null && Number(sleep[1]) * UNIT[sleep[2]] >= 30;
+}
+
+const key = command => command.trim().replace(/\s+/g, ' ');
+
+function cut(input) {
+  if (input.is_interrupt === true) return true;
+  if (Number.isFinite(input.duration_ms) && input.duration_ms >= WAIT_CAP_MS * 0.95) return true;
+  const text = JSON.stringify(input.tool_response ?? input.error ?? '');
+  return /"interrupted":true|\bTerminated\b|timed out|exit code 124\b/i.test(text);
+}
+
+/** The hooks that hold waits short; `turnEnded` lets a cut one run again.
+ * `bypass`: the permission mode asks for nothing. Only there does the guard
+ * permit the call it shortens, as Claude wants with a changed input: in
+ * another mode that would approve it, so the wait is left as it is. */
+export function waitGuard(bypass) {
+  const cutWaits = new Set();
+  const waits = ({ tool_name: name, tool_input: tool = {} }) =>
+    name === 'Bash' && tool.run_in_background !== true && blockingWait(tool.command);
+  const said = (fields) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } });
+  const before = async (input) => {
+    if (!waits(input)) return {};
+    const tool = input.tool_input;
+    if (cutWaits.has(key(tool.command))) {
+      return said({ permissionDecision: 'deny',
+        permissionDecisionReason: 'This identical blocking wait was already cut in this turn. Do not run it '
+          + 'again: check the state once without waiting, run the wait with run_in_background and continue '
+          + 'with other work, or finish this reply and say what is still pending.' });
+    }
+    // Without a timeout Bash has this one already.
+    if (!bypass || (tool.timeout ?? WAIT_CAP_MS) <= WAIT_CAP_MS) return {};
+    return said({ permissionDecision: 'allow', updatedInput: { ...tool, timeout: WAIT_CAP_MS },
+      additionalContext: `Blocking waits are capped at ${WAIT_CAP_MS / 1000} seconds so queued messages are not held.` });
+  };
+  const after = async (input) => {
+    if (waits(input) && cut(input)) cutWaits.add(key(input.tool_input.command));
+    return {};
+  };
+  const on = (f) => [{ matcher: 'Bash', hooks: [f] }];
+  return { hooks: { PreToolUse: on(before), PostToolUse: on(after), PostToolUseFailure: on(after) },
+    turnEnded: () => cutWaits.clear() };
 }
 
 /** Every process as [pid, parent, group, session]. */
@@ -276,10 +350,13 @@ async function run(o) {
     if (closed) return {};
     return new Promise((resolve) => { pending.set(id, resolve); });
   };
+  const guard = waitGuard(o.permissionMode === 'bypassPermissions');
   const hooks = {
-    PreToolUse: [{ hooks: [hook('tool')] }],
+    ...guard.hooks,
+    PreToolUse: [{ hooks: [hook('tool')] }, ...guard.hooks.PreToolUse],
     Stop: [{ hooks: [hook('stop')] }],
     UserPromptSubmit: [{ hooks: [hook('prompt')] }],
+    SessionStart: [{ matcher: 'compact', timeout: 60, hooks: Array.from({ length: 8 }, (_, n) => hook(`restore${n}`)) }],
   };
 
   // Streaming input. A message is `queued` here, then handed to the SDK; it
@@ -329,6 +406,7 @@ async function run(o) {
     if (m.type === 'assistant' || m.type === 'stream_event') running = true;
     if (m.type === 'result') {
       running = false;
+      guard.turnEnded();
       for (const u of [m.user_message_uuid, ...(m.user_message_uuids ?? [])]) unproven.delete(u);
     }
   };
@@ -423,12 +501,17 @@ async function run(o) {
       const sub = m.request?.subtype;
       if (sub === 'initialize') {
         q.initializationResult()
-          .then((init) => respond(id, { commands: init?.commands ?? [] }))
+          .then((init) => respond(id, { commands: init?.commands ?? [], models: init?.models ?? [],
+            claude_code_version: init?.claude_code_version }))
           .catch((e) => fail(id, e));
       } else if (sub === 'interrupt') {
         fences += 1;
         const unsent = queue.splice(0).map((x) => x.uuid);
         stops = stops.then(() => stop(id, unsent));
+      } else if (sub === 'mcp_status') {
+        q.mcpServerStatus().then((mcpServers) => respond(id, { mcpServers })).catch((e) => fail(id, e));
+      } else if (sub === 'mcp_reconnect') {
+        q.reconnectMcpServer(m.request.serverName).then(() => respond(id, {})).catch((e) => fail(id, e));
       } else {
         fail(id, `unsupported request ${sub}`);
       }
@@ -458,7 +541,19 @@ async function run(o) {
   process.exit(failed ? 1 : 0);
 }
 
-const isMain = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
+// Run as a program, also through a symlink (releases/daimon-core/current/...):
+// Node resolves this module to its real path, while argv[1] keeps the path
+// it was started with, so the two are compared as real paths.
+function startedAsProgram() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+const isMain = startedAsProgram();
 if (isMain) {
   let o;
   try {

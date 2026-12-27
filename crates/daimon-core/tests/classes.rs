@@ -149,20 +149,13 @@ fn f6_controller_outside_turns() {
     s.conversation("c1", "alpha");
     let token = s.core.controller_token(&c("c1")).unwrap();
     let t = s.t();
-    let r = s
-        .core
-        .controller(
-            t,
-            &token,
-            ControllerOp::GoalSet {
-                objective: "o".into(),
-            },
-        )
-        .unwrap();
+    let r = s.core.controller(t, &token, ControllerOp::GoalGet).unwrap();
+    // (A goal set here would start at once; a read keeps the session idle
+    // for the harness change.)
     assert!(matches!(r, ControllerReply::Ok { goal: Some(_), .. }));
     let t = s.t();
     s.core
-        .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+        .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
         .unwrap();
     let t = s.t();
     let r = s
@@ -403,6 +396,7 @@ impl SeqAttachment for Sim {
                         media_type: "image/png".into(),
                         bytes: 32 << 20,
                         digest: format!("d{i}"),
+                        kept_at: None,
                     }],
                     return_address: daimon_core::model::ReturnAddress {
                         surface: Surface::Telegram,
@@ -412,6 +406,7 @@ impl SeqAttachment for Sim {
                     audience: Audience::Everyone,
                     dedup: Some(format!("f{i}")),
                     envelope: None,
+                    wake: daimon_core::model::WakeClass::Evidence,
                 },
             )
             .unwrap();
@@ -494,39 +489,42 @@ fn f14_answer_from_the_originals() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack: daimon_core::contract::SteerAck::Declined,
+                unread: false,
             },
         );
     }
     s.complete(&sid, &t0, "first");
-    // One audience per turn: the two public originals together, the
-    // private one on its own.
-    let (t1, inputs) = s.start(&sid);
-    assert_eq!(
-        inputs
-            .iter()
-            .map(|i| i.original.clone())
-            .collect::<Vec<_>>(),
-        vec![tg.clone(), web.clone()]
-    );
-    s.outcome(
-        &sid,
-        &t1,
-        TurnResult::Completed {
-            parts: vec![
-                ResultPart {
-                    text: "for all".into(),
-                    audience: None,
-                },
-                ResultPart {
-                    text: "for 7 only".into(),
-                    audience: Some(Audience::Human {
-                        id: HumanId::new("7"),
-                    }),
-                },
-            ],
-            files: Vec::new(),
-        },
-    );
+    // One audience and one destination per turn (SabioAstra r3 #1797-3):
+    // the two public originals each in its own, the private one on its own.
+    for public in [&tg, &web] {
+        let (t1, inputs) = s.start(&sid);
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|i| i.original.clone())
+                .collect::<Vec<_>>(),
+            vec![public.clone()]
+        );
+        s.outcome(
+            &sid,
+            &t1,
+            TurnResult::Completed {
+                parts: vec![
+                    ResultPart {
+                        text: "for all".into(),
+                        audience: None,
+                    },
+                    ResultPart {
+                        text: "for 7 only".into(),
+                        audience: Some(Audience::Human {
+                            id: HumanId::new("7"),
+                        }),
+                    },
+                ],
+                files: Vec::new(),
+            },
+        );
+    }
     let (t2, inputs) = s.start(&sid);
     assert_eq!(
         inputs
@@ -617,6 +615,26 @@ fn f15_replies_before_projections() {
     assert_eq!(
         b.request(Timestamp(2_000), &WriteKind::Reply),
         Permit::NotBefore(Timestamp(5_000))
+    );
+}
+
+/// Review of #1777, round 2: projections at their share, then replies, never
+/// pass the announced capacity; the places kept for replies stay theirs.
+#[test]
+fn f15_every_write_counts_against_the_capacity() {
+    let mut b = SurfaceBudget::new(1_000, 10, 3);
+    let t = Timestamp(0);
+    for i in 0..3 {
+        let key = format!("card{i}");
+        assert_eq!(b.request(t, &WriteKind::Projection { key }), Permit::Now);
+    }
+    let replies = (0..8)
+        .filter(|_| b.request(t, &WriteKind::Reply) == Permit::Now)
+        .count();
+    assert_eq!(replies, 7, "writes past a capacity of ten");
+    assert_eq!(
+        b.request(t, &WriteKind::Reply),
+        Permit::NotBefore(Timestamp(1_000))
     );
 }
 

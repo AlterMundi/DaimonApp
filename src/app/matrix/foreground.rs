@@ -4,9 +4,9 @@ use crate::app::foreground::{WorkerTurn, execute_worker};
 use crate::interaction::{ForegroundEngine, InteractionConfig};
 use crate::store::{MatrixAuthor, WeOriginal, WePhase, WeSelection};
 
-struct ForegroundRun<'a> {
-    shared: &'a AppShared,
-    event: &'a str,
+pub(super) struct ForegroundRun<'a> {
+    pub shared: &'a AppShared,
+    pub event: &'a str,
 }
 
 impl Drop for ForegroundRun<'_> {
@@ -31,6 +31,9 @@ pub(super) async fn owner(
         return Ok(store.we_status(human, entry, id)?.unwrap_or(Value::Null));
     }
     if let Some(id) = args.strip_prefix("interrupt ") {
+        if super::commission::withdraw(app, cfg, id)? {
+            return Ok(json!({"event_id":id,"interruption_requested":true}));
+        }
         let active = app
             .shared
             .matrix_foreground_runs
@@ -56,6 +59,12 @@ pub(super) async fn owner(
     };
     anyhow::ensure!(raw.len() <= 4096, "Bounded Matrix selection required");
     let selected: WeSelection = serde_json::from_str(raw)?;
+    let config = cfg
+        .matrix_foreground(engine)
+        .context("Selected native foreground route is unavailable")?;
+    if let Some(conversation) = super::commission::runs_in(app, config)? {
+        return super::commission::start(app, cfg, engine, selected, None, conversation).await;
+    }
     run_selected(app, cfg, engine, selected, None).await
 }
 
@@ -72,6 +81,10 @@ pub(super) async fn run_selected(
     if let Some(existing) = store.we_status(human, entry, &selected.event_id)? {
         return Ok(existing);
     }
+    anyhow::ensure!(
+        !app.shared.engine_flag.old_engine_off(),
+        "The old engine is switched off: this Gateway starts no turn"
+    );
     let config = cfg
         .matrix_foreground(engine)
         .context("Selected native foreground route is unavailable")?;
@@ -114,8 +127,9 @@ pub(super) async fn run_selected(
             .matrix_foreground_runs
             .lock()
             .expect("Matrix foreground mutex poisoned");
-        let Some(attempt) =
-            store.we_start(human, entry, engine, source, observed, original, input)?
+        let Some(attempt) = store.we_start(
+            human, entry, engine, source, observed, original, input, None,
+        )?
         else {
             return store
                 .we_status(human, entry, &id)?
@@ -384,7 +398,56 @@ fn worker_body(source: &MatrixAuthor, status: &Value) -> Result<Value> {
     )
 }
 
-fn settle_return(outcome: Option<Value>, send_id: &str, thread: &str) -> (WePhase, Value) {
+/// The answer a body signed, as the body it was sent to has it: the exact
+/// message its delivery names, with that delivery's receipt.
+pub(super) async fn signed_reply(
+    sender: &MatrixTransportConfig,
+    by: &str,
+    thread: &str,
+    delivery: &Value,
+    cursor: Option<String>,
+) -> Result<WeOriginal> {
+    let named = |field: &str| {
+        delivery[field]
+            .as_str()
+            .filter(|raw| uuid::Uuid::parse_str(raw).is_ok_and(|id| id.to_string() == *raw))
+            .map(str::to_owned)
+    };
+    let selection = WeSelection {
+        event_id: named("message_id").context("Missing signed reply identity")?,
+        author: by.to_owned(),
+        thread_id: thread.to_owned(),
+        cursor,
+    };
+    let receipt = named("receipt_event_id").context("Missing signed reply receipt")?;
+    let source = super::body_of(sender)?;
+    let (observed, _) = authenticate_foreground_body(sender, &source).await?;
+    let reply: WeOriginal = serde_json::from_value(
+        host_command_mode(
+            sender,
+            &json!({"source":source,"body":observed,"original":selection}),
+            Some("--we-read"),
+        )
+        .await?,
+    )?;
+    anyhow::ensure!(
+        reply.schema == "daimon-gateway.matrix-we-original/v1"
+            && reply.event_id == selection.event_id
+            && reply.author == selection.author
+            && reply.thread_id == selection.thread_id
+            && reply.receipt_event_id == receipt
+            && !reply.text.trim().is_empty()
+            && reply.text.len() <= 16384,
+        "Authenticated Matrix reply differs from the selected return",
+    );
+    Ok(reply)
+}
+
+pub(super) fn settle_return(
+    outcome: Option<Value>,
+    send_id: &str,
+    thread: &str,
+) -> (WePhase, Value) {
     fn uuid_field(value: &Value) -> bool {
         value
             .as_str()

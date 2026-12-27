@@ -234,6 +234,7 @@ impl Kit {
     /// The harness now runs with these plugins: writes the report.
     pub fn plugins_applied(&self, plugins: &Plugins) {
         if !self.args.plugins.is_empty() {
+            // `report` adds the harness, as for every report.
             self.report(REPORT, &json!({ "plugins": plugins.report }));
         }
     }

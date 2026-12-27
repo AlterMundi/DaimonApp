@@ -334,6 +334,10 @@ pub(super) async fn activate_control(
         .as_str()
         .context("Retained goal attempt unavailable")?
         .to_owned();
+    if app.shared.engine_flag.old_engine_off() {
+        app.shared.store.goal_control_finish(human, entry, id, &attempt, "known_unsent", &json!({"error":"The old engine is switched off; no goal mutation submitted","automatic_retry":false}))?;
+        return app.shared.store.goal_control_read(human, entry, id);
+    }
     let admission_attempt = attempt.clone();
     let shared = app.shared.clone();
     let selected = id.to_owned();
@@ -450,7 +454,7 @@ pub(super) async fn activate_control(
         // This is a retained goal control, not a second human message/update.
         if handle.sender.send(QueuedTurn{
             request:TurnRequest{session_key:target.key,from_user_id:human,prompt:"Continue the explicitly authorized native goal. Use its native state and accounting.".into(),runtime_instructions:None,attachments:vec![],review_mode:None,override_search_mode:None},
-            chat_kind:if target.key.chat_id<0{"supergroup"}else{"private"}.into(),update_id:None,conversation_input:None,workflow_return:None,tribu_admission:None,general_tribu:None,general_quota:None,general_goal:None,goal:Some(activation(control)),nexus:None,merge:None,stop_resume:None,interaction:None,admission_epoch:epoch,flag_return:None,
+            chat_kind:if target.key.chat_id<0{"supergroup"}else{"private"}.into(),update_id:None,conversation_input:None,workflow_return:None,tribu_admission:None,general_tribu:None,general_quota:None,general_goal:None,goal:Some(activation(control)),nexus:None,merge:None,stop_resume:None,interaction:None,admission_epoch:epoch,flag_return:None,heartbeat_fence:None,
         }).is_err() {
             app.shared.store.goal_control_finish(human,entry,id,&attempt,"known_unsent",&json!({"error":"Selected collector admission closed before queuing","automatic_retry":false}))?;
         }

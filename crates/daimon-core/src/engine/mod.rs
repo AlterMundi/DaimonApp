@@ -11,13 +11,28 @@
 //! An operation that fails leaves the state as it was committed: the core
 //! reloads from the store and drops the pending effects.
 
+mod arbiter;
 mod brake;
+mod commission;
+pub mod continuity;
 mod control;
 mod deadline;
 mod files;
+mod halt;
+mod hand_over;
 mod handover;
+mod held;
+mod module;
+pub mod progress;
 mod queue;
+mod restart;
+mod sessions;
+pub mod status_line;
+mod topic_goal;
+pub use topic_goal::GIVEN_AGAIN;
+mod topics;
 mod turns;
+mod wait;
 mod words;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,26 +45,42 @@ use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
-    SessionId, Timestamp, TurnId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, Listened,
+    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
-    Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
-    Original, Phase, Session, Turn,
+    Attempt, BindingState, Consultation, ConsultationState, Conversation, Delivery, DeliveryState,
+    Goal, Hold, ModuleRecord, Original, Phase, ProgressText, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
-pub use control::{ControllerToken, NewConversation};
+pub use arbiter::{ArbiterQuota, ArbiterUse};
+pub use commission::{Blocked, Ended, Settled};
+pub(crate) use control::renewed_key;
+pub use control::{
+    ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
+};
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
-    WriterYield,
+    ReturnKey, WriterYield,
+};
+pub use held::HeldRequest;
+pub use module::{
+    BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
+    ModuleRefusal, ModuleSet,
 };
 pub use queue::{Incoming, Received};
+pub use turns::people_time;
+pub use wait::{Watch, look};
 
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
+    /// Whether this entry's Telegram writer keeps one progress message per
+    /// turn (#1931): it can edit a message, and take the answer out of it.
+    /// Without, each text of a running turn is a message of its own.
+    pub progress_message: bool,
     /// How long a turn may stay silent (no text, tool, acknowledgement or
     /// call from its adapter) before the core asks it to stop and, without
     /// an outcome, records it uncertain. Evidence of work starts it again.
@@ -73,11 +104,29 @@ pub struct CoreConfig {
     /// The longest retry delay of a `retained_unsent` original. The retry
     /// is never abandoned.
     pub retry_backoff_max_ms: u64,
-    /// How long the owner waits for a consultation.
+    /// When a commission (a consultation, or external work) is checked first,
+    /// if nobody closed it. Each further check comes twice as late.
     pub consultation_deadline_ms: u64,
+    /// The checks of one commission over its whole life: at the last one it
+    /// is `blocked`, shown to the human, and not checked again.
+    pub commission_checks: u32,
     /// A consultation may name a conversation this core does not serve: the
     /// host asks it through the other engine (#1728). Off by default.
     pub outside_consult: bool,
+    /// This core's conversations may change the goal of others without the
+    /// person's message behind each change. On by default: the person's
+    /// standing grant is for every conversation of theirs, and only they
+    /// take it from one.
+    pub coordinates: bool,
+    /// This core serves the daimon's general conversation: what the paired
+    /// person asks in a message of theirs there may also resume a goal they
+    /// paused in its own topic. Off by default.
+    pub general: bool,
+    /// Requests one conversation has open at once with others: the next one
+    /// waits, in order, and is sent by itself when one closes.
+    pub open_requests_limit: usize,
+    /// What each conversation may ask of an arbiter here (`c-arbiter`).
+    pub arbiter_quota: ArbiterQuota,
     /// Sessions open only with a verified identity binding (F11).
     pub require_binding: bool,
     /// Sessions serve only with a passing conformance record (R4).
@@ -86,6 +135,11 @@ pub struct CoreConfig {
     /// new external result, before it pauses (the loop brake, #1636):
     /// continuations of a goal no human set, and rounds of consultations.
     pub automatic_limit: u32,
+    /// How long after each failed turn a conversation held for its failed
+    /// automatic turns (#1833) tries one thing that waits, the last wait
+    /// repeated: a failure that ends by itself needs no person to go on.
+    /// Empty: only a person does.
+    pub failure_trials_ms: Vec<u64>,
     /// Consultations in one chain, each opened while serving the one before
     /// (#1679). The next one is refused; the questions are still answered.
     pub consult_chain_limit: u32,
@@ -112,6 +166,32 @@ pub struct CoreConfig {
     /// conversations to each other (M4) never issue the same id. Empty by
     /// default.
     pub id_space: String,
+    /// The first re-check after a continuation that ran no tool: the goal
+    /// waits this long, doubling with each such continuation in a row, up to
+    /// `wait_backoff_max_ms` (the loop brake stays the last resort). Zero:
+    /// no back-off, only the brake.
+    pub wait_backoff_ms: u64,
+    /// See `wait_backoff_ms`.
+    pub wait_backoff_max_ms: u64,
+    /// How long the harness's own turn is given after its background work
+    /// ended before the core continues the goal itself.
+    pub wait_background_grace_ms: u64,
+    /// The longest a goal waits for the harness's background work: it is
+    /// checked again then, whatever the harness reported (a process that
+    /// died without its worker reports nothing more).
+    pub wait_background_max_ms: u64,
+    /// An entry that journals what arrives for the conversation (its human's
+    /// messages, also one whose voice is still being written down, and a
+    /// Stop) before the core sees it: the goal a session change carried, and
+    /// every active goal a restart recovers (the entry replays its journal
+    /// beside the recovered workers), is not continued until the entry says
+    /// that nothing of the conversation waits there
+    /// ([`Core::ingress_accounted`]), so neither the human nor a Stop is
+    /// overtaken by it. False (no journal): it goes on at once.
+    pub ingress_gate: bool,
+    /// The owner's files that direct this conversation, given back after a
+    /// compaction.
+    pub direction: Option<std::sync::Arc<dyn crate::direction::Direction>>,
 }
 
 impl Default for CoreConfig {
@@ -124,10 +204,17 @@ impl Default for CoreConfig {
             retry_backoff_ms: 30_000,
             retry_backoff_max_ms: 60 * 60 * 1000,
             consultation_deadline_ms: 30 * 60 * 1000,
+            commission_checks: 4,
             outside_consult: false,
+            coordinates: true,
+            general: false,
+            open_requests_limit: 20,
+            arbiter_quota: ArbiterQuota::default(),
             require_binding: false,
             require_conformance: false,
+            progress_message: false,
             automatic_limit: 50,
+            failure_trials_ms: [30, 60, 120, 360].map(|m| m * 60 * 1000).into(),
             consult_chain_limit: 5,
             human_goal_limit: 500,
             idle_limit: 5,
@@ -138,6 +225,12 @@ impl Default for CoreConfig {
             progress_keep: 8,
             adapter: AdapterConfig::default(),
             id_space: String::new(),
+            wait_backoff_ms: 60_000,
+            wait_backoff_max_ms: 30 * 60 * 1000,
+            wait_background_grace_ms: 10 * 60 * 1000,
+            wait_background_max_ms: 2 * 60 * 60 * 1000,
+            ingress_gate: false,
+            direction: None,
         }
     }
 }
@@ -171,6 +264,22 @@ pub enum Effect {
         /// Start a new worker afterwards.
         restart: bool,
     },
+    /// Check a wait's condition once, off the core's thread
+    /// ([`look`]), and report it with [`Core::watched`].
+    Watch {
+        /// The conversation that waits.
+        conversation: ConversationId,
+        /// The check's number, given back in the report.
+        check: u64,
+        /// What to check.
+        watch: Watch,
+    },
+    /// Cancel that check: its report is not taken. The host still reports
+    /// its end ([`Core::watched`]), which a stop waits for.
+    Unwatch {
+        /// The check's number.
+        check: u64,
+    },
 }
 
 /// A passing conformance run, recorded per harness version and profile (R4).
@@ -198,8 +307,12 @@ pub(crate) struct State {
     pub consultations: BTreeMap<ConsultationId, Consultation>,
     pub goals: BTreeMap<ConversationId, Goal>,
     pub holds: BTreeMap<HoldId, Hold>,
+    /// Topics conversations asked to create (#1778).
+    pub topics: BTreeMap<TopicCreationId, TopicCreation>,
     pub bindings: BTreeMap<String, BindingState>,
     pub conformance: BTreeMap<String, ConformanceRecord>,
+    /// Module records (#1823), by `module@conversation`.
+    pub modules: BTreeMap<String, ModuleRecord>,
     pub counter: u64,
     /// (conversation, surface dedup key) → original; rebuilt at load.
     pub dedup: HashMap<(ConversationId, String), OriginalId>,
@@ -219,14 +332,38 @@ pub(crate) struct Indexes {
     pub retained: BTreeSet<OriginalId>,
     /// Live turns (preparing, running, recovering).
     pub live_turns: BTreeSet<TurnId>,
+    /// Turns whose progress message may hold a status line (#1931).
+    pub lined: BTreeSet<TurnId>,
     /// Deliveries covering each original.
     pub covering: HashMap<OriginalId, BTreeSet<DeliveryId>>,
+    /// Deliveries of each turn.
+    pub of_turn: HashMap<TurnId, BTreeSet<DeliveryId>>,
     /// Deliveries still pending.
     pub pending: BTreeSet<DeliveryId>,
+    /// Answers that also stand in a progress message, by the delivery that
+    /// carries them now (#1931).
+    pub moved: HashMap<DeliveryId, BTreeSet<DeliveryId>>,
+    /// Consultations still open: what the clock checks.
+    pub asked: BTreeSet<ConsultationId>,
+    /// Requests of other entries whose commission has a check date here.
+    pub owed: BTreeSet<OriginalId>,
 }
 
 impl Indexes {
+    fn consultation(&mut self, c: &Consultation, add: bool) {
+        if add && c.state == ConsultationState::Open {
+            self.asked.insert(c.id.clone());
+        } else {
+            self.asked.remove(&c.id);
+        }
+    }
+
     fn original(&mut self, o: &Original, add: bool) {
+        if add && o.commission.as_ref().is_some_and(|m| m.check_at.is_some()) {
+            self.owed.insert(o.id.clone());
+        } else {
+            self.owed.remove(&o.id);
+        }
         match &o.phase {
             Phase::Queued => {
                 if add {
@@ -258,6 +395,11 @@ impl Indexes {
         } else if !add {
             self.live_turns.remove(&t.id);
         }
+        if add && t.status_line.as_ref().is_some_and(|l| l.message.is_some()) {
+            self.lined.insert(t.id.clone());
+        } else {
+            self.lined.remove(&t.id);
+        }
     }
 
     fn delivery(&mut self, d: &Delivery, add: bool) {
@@ -274,10 +416,30 @@ impl Indexes {
                 }
             }
         }
+        if let Some(t) = &d.turn {
+            if add {
+                (self.of_turn.entry(t.clone()).or_default()).insert(d.id.clone());
+            } else if let Some(set) = self.of_turn.get_mut(t) {
+                set.remove(&d.id);
+                if set.is_empty() {
+                    self.of_turn.remove(t);
+                }
+            }
+        }
         if add && d.state == DeliveryState::Pending {
             self.pending.insert(d.id.clone());
         } else if !add {
             self.pending.remove(&d.id);
+        }
+        if let Some(ProgressText::Moved { to }) = &d.progress {
+            if add {
+                (self.moved.entry(to.clone()).or_default()).insert(d.id.clone());
+            } else if let Some(set) = self.moved.get_mut(to) {
+                set.remove(&d.id);
+                if set.is_empty() {
+                    self.moved.remove(to);
+                }
+            }
         }
     }
 }
@@ -295,34 +457,89 @@ pub(crate) struct Link {
     pub writer_yield: Option<(Option<String>, Option<String>, Timestamp)>,
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
-    pub ending: Option<Timestamp>,
+    pub ending: Option<Listened>,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
     /// Its process, once the host tried to end it and could not see that it
     /// and all it started have ended, and since when.
-    pub unended: Option<(u32, Timestamp)>,
+    pub unended: Option<(u32, Listened)>,
     /// The human who waits for that end was told that it takes long.
     pub end_told: bool,
-    /// Its turn is over and a steer of it has no answer yet: how long that is
-    /// waited for.
-    pub steers_due: Option<Timestamp>,
+    /// Its turn is over and a steer of it has no answer yet: since when that
+    /// is waited for.
+    pub steers_since: Option<Listened>,
+    /// The harness's own background work, as this worker last reported it
+    /// (`None`: it never did).
+    pub background: Option<Vec<String>>,
+    /// The harness's id of each of them, where it gives them.
+    pub task_ids: Vec<String>,
+    /// A Stop asked its harness to end every turn (1.15).
+    pub halt: Option<Halt>,
+    /// It is ended by a Stop, for what it ran by itself.
+    pub stays_ended: bool,
+    /// The receipt of the continuity block a prepared turn carries (1.13):
+    /// given once that turn is committed.
+    pub reseed: Option<crate::model::Restoration>,
+    /// The request whose answer the harness is taking, and its receipt
+    /// (1.24).
+    pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
+    /// It was started then, anew or with the session it had: its next prompt
+    /// carries the owner's files as they are when it is prepared.
+    pub began: Option<(crate::model::RestoreCause, Timestamp)>,
+}
+
+/// What a harness was asked by a Stop, and what it answered.
+#[derive(Debug, Clone)]
+pub(crate) struct Halt {
+    /// The Stop it was asked for: only its answers count.
+    pub order: u64,
+    pub asked: Listened,
+    /// The work of its own that still runs, as the adapter names it.
+    pub runs: Option<String>,
+    /// The last answer is that no turn runs. The next may be another.
+    pub over: bool,
+    /// The commands in the background, as last told.
+    pub background: Vec<String>,
+    /// All that was told to run in the background since it was asked.
+    pub held: Vec<String>,
+}
+
+impl Halt {
+    pub(crate) fn hold(&mut self, tasks: &[String]) {
+        let new = tasks.iter().filter(|t| !self.held.contains(t)).cloned();
+        self.held.extend(new.collect::<Vec<_>>());
+    }
+}
+
+/// Work that was found after its conversation was told that it stopped.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Found {
+    /// As the adapter named it; none where a new worker did not say what its
+    /// harness runs.
+    pub what: Option<String>,
+    /// The worker was ended for it, and what its background held.
+    pub ended: Option<Vec<String>>,
 }
 
 impl Link {
     /// Since when its worker is to end, if its end was not observed yet.
-    pub(crate) fn leaving(&self) -> Option<Timestamp> {
+    pub(crate) fn leaving(&self) -> Option<Listened> {
         self.ending.or(self.unended.map(|(_, at)| at))
     }
 }
 
-/// A session that does not open (#1665).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Failures {
-    pub count: u32,
-    /// When it is tried again, with a new worker.
-    pub retry_at: Option<Timestamp>,
-    /// Its human was told.
-    pub told: bool,
+/// A goal the core continues by itself (not stored: see `recover`). After
+/// the core opened, or after a worker that served went away on its own, no
+/// stop hook is left to ask for the goal's next continuation: the core asks
+/// itself once, when the conversation is idle (`Core::resume_goal_turn`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resume {
+    /// Not before then: a refused resume is tried again later.
+    pub due: Timestamp,
+    /// Resumes refused before work in a row.
+    pub refused: u32,
+    /// The resume turn started for it, while it runs.
+    pub turn: Option<TurnId>,
 }
 
 impl Link {
@@ -340,27 +557,70 @@ pub struct Core {
     store: Store,
     pub(crate) config: CoreConfig,
     pub(crate) links: BTreeMap<SessionId, Link>,
+    /// The conversations that owe a count of cut trials and have nowhere to
+    /// tell it, until a person's message arrives (not stored).
+    pub(crate) nowhere: BTreeSet<ConversationId>,
     /// The sessions that did not open, and how often in a row (not stored).
-    pub(crate) failures: BTreeMap<SessionId, Failures>,
+    pub(crate) failures: BTreeMap<SessionId, crate::model::Failures>,
+    /// How many tools each live turn runs, by its adapter's last word (not
+    /// stored: a worker that opens says it again).
+    pub(crate) tools: BTreeMap<TurnId, u32>,
+    /// Texts to take out of a progress message now: their answer arrived
+    /// (not stored: derived). One whose answer may not have arrived costs a
+    /// pass nothing.
+    pub(crate) to_take_out: BTreeSet<DeliveryId>,
     /// Sessions whose last turn was lost: it may go on in its harness until
     /// a new worker opened (not stored: see `recover`).
     pub(crate) left: BTreeSet<SessionId>,
+    /// What was found at work after its conversation was told that it stopped,
+    /// until its person is told (not stored).
+    pub(crate) found: BTreeMap<ConversationId, Found>,
+    /// Sessions whose worker a Stop ended: the resume starts another (not
+    /// stored: a core that opens starts them all).
+    pub(crate) ended_by_stop: BTreeSet<SessionId>,
+    /// Sessions whose worker is to be replaced at rest (not stored:
+    /// [`Core::restart_at_rest`]).
+    pub(crate) restarts: BTreeSet<SessionId>,
+    /// The number of the last Stop an adapter was asked for (not stored: no
+    /// worker outlives the core that asked it).
+    pub(crate) halt_order: u64,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
     /// The handover a writer yield was asked for, by conversation (not
     /// stored: after a restart the yield is asked again).
     pub(crate) yield_requested: BTreeMap<ConversationId, String>,
+    /// Goals the core continues by itself once their conversation is idle
+    /// (not stored: `recover` derives them again).
+    pub(crate) resume: BTreeMap<ConversationId, Resume>,
+    /// When each conversation's latest turn that did work ended in this
+    /// process: that turn's stop hook may still ask (not stored: after a
+    /// restart no earlier worker's hook can ask).
+    pub(crate) hook_window: BTreeMap<ConversationId, Listened>,
+    /// Conversations whose carried goal waits for the entry to account for
+    /// what its journal holds ([`CoreConfig::ingress_gate`]; not stored: a
+    /// restart rebuilds it for every active goal, since the entry replays
+    /// its journal beside the recovered workers).
+    pub(crate) ingress_owed: BTreeSet<ConversationId>,
+    /// The checks and wake prompts of waiting goals (not stored: derived
+    /// from the goals' durable waits).
+    pub(crate) waits: wait::Waits,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
     pub(crate) now: Timestamp,
+    /// The listened clock. Stored in every commit, so never behind a moment
+    /// stored on it; it writes nothing by itself.
+    pub(crate) listened: Listened,
     ticks: u64,
     /// Nesting of [`Core::run`]: an operation made of public operations
     /// (as [`Core::apply_once`]) commits once, as one.
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Marks not kept yet, by name: every commit takes them along
+    /// ([`Core::owe_mark`]).
+    pub(crate) owed_marks: BTreeMap<String, String>,
     /// Files kept (or dropped, `None`) with it, by digest.
     pub(crate) file_writes: BTreeMap<String, Option<Vec<u8>>>,
     /// The directories files are read from, held (not stored).
@@ -373,6 +633,9 @@ pub struct Core {
     /// Bumped after every operation that changed something (a6).
     wake: std::sync::Arc<Wake>,
 }
+
+/// The key of the listened clock in the store.
+const LISTENED: &str = "listened_ms";
 
 /// Counters of the core's own work since it was opened (the latency
 /// benchmark reads them to tell CPU, disk and transport apart).
@@ -432,6 +695,7 @@ impl State {
             state.deliveries.insert(d.id.clone(), d);
         }
         for c in decode::<Consultation>(store, "consultation")? {
+            state.idx.consultation(&c, true);
             state.consultations.insert(c.id.clone(), c);
         }
         for g in decode::<Goal>(store, "goal")? {
@@ -440,11 +704,19 @@ impl State {
         for h in decode::<Hold>(store, "hold")? {
             state.holds.insert(h.id.clone(), h);
         }
+        for t in decode::<TopicCreation>(store, "topic")? {
+            state.topics.insert(t.id.clone(), t);
+        }
         for b in decode::<Keyed<BindingState>>(store, "binding")? {
             state.bindings.insert(b.key, b.value);
         }
         for r in decode::<Keyed<ConformanceRecord>>(store, "conformance")? {
             state.conformance.insert(r.key, r.value);
+        }
+        for m in decode::<ModuleRecord>(store, "module")? {
+            state
+                .modules
+                .insert(module::record_id(&m.conversation, &m.module), m);
         }
         state.counter = store
             .meta("counter")?
@@ -467,6 +739,8 @@ impl State {
             "consultation" => enc(self.consultations.get(&ConsultationId::new(id))),
             "goal" => enc(self.goals.get(&ConversationId::new(id))),
             "hold" => enc(self.holds.get(&HoldId::new(id))),
+            "topic" => enc(self.topics.get(&TopicCreationId::new(id))),
+            "module" => enc(self.modules.get(id)),
             "binding" => enc(self
                 .bindings
                 .get(id)
@@ -495,6 +769,9 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
+        // From 1: the clock of a turn that has none reads as 0.
+        let listened = store.meta(LISTENED)?.and_then(|v| v.parse().ok());
+        let listened = Listened(listened.unwrap_or(1));
         let outputs = config.adapter.outputs.as_ref();
         let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
@@ -502,17 +779,30 @@ impl Core {
             store,
             config,
             links: BTreeMap::new(),
+            nowhere: BTreeSet::new(),
             failures: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            to_take_out: BTreeSet::new(),
             left: BTreeSet::new(),
+            found: BTreeMap::new(),
+            ended_by_stop: BTreeSet::new(),
+            restarts: BTreeSet::new(),
+            halt_order: 0,
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
+            hook_window: BTreeMap::new(),
+            resume: BTreeMap::new(),
+            ingress_owed: BTreeSet::new(),
+            waits: wait::Waits::default(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
             now,
+            listened,
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            owed_marks: BTreeMap::new(),
             file_writes: BTreeMap::new(),
             output_root,
             workspaces: BTreeMap::new(),
@@ -520,7 +810,9 @@ impl Core {
             volatile: false,
             wake: std::sync::Arc::default(),
         };
+        core.see_all_taken_out();
         core.run(now, |core| {
+            core.adopt_turns();
             core.recover();
             Ok(())
         })?;
@@ -551,6 +843,9 @@ impl Core {
         }
         for d in self.state.deliveries.values() {
             fresh.delivery(d, true);
+        }
+        for c in self.state.consultations.values() {
+            fresh.consultation(c, true);
         }
         fresh == self.state.idx
     }
@@ -592,8 +887,14 @@ impl Core {
         let links = self.links.clone();
         let failures = self.failures.clone();
         let left = self.left.clone();
+        let found = self.found.clone();
+        let ended_by_stop = self.ended_by_stop.clone();
+        let restarts = self.restarts.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
+        let resume = self.resume.clone();
+        let waits = self.waits.clone();
+        let owed = self.ingress_owed.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -621,9 +922,16 @@ impl Core {
             self.links = links;
             self.failures = failures;
             self.left = left;
+            self.found = found;
+            self.ended_by_stop = ended_by_stop;
+            self.restarts = restarts;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
+            self.resume = resume;
+            self.waits = waits;
+            self.ingress_owed = owed;
             self.state = State::load(&self.store)?;
+            self.see_all_taken_out();
         }
         outcome
     }
@@ -679,14 +987,29 @@ impl Core {
                 body: self.state.body(kind, id)?,
             });
         }
-        let mut meta = vec![("counter", self.state.counter.to_string())];
+        let mut meta = vec![
+            ("counter", self.state.counter.to_string()),
+            (LISTENED, self.listened.0.to_string()),
+        ];
         meta.extend(
             self.meta_writes
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
-        self.store
-            .commit(&docs, &self.file_writes, &meta, &self.events)?;
+        // One this operation writes itself is not taken along.
+        let owed: Vec<_> = self
+            .owed_marks
+            .iter()
+            .map(|(name, value)| (control::mark_keys(name), value.as_str()))
+            .filter(|(keys, _)| !self.meta_writes.iter().any(|(k, _)| k == &keys[0]))
+            .collect();
+        let every = owed.len() == self.owed_marks.len();
+        let kept = self
+            .store
+            .commit(&docs, &self.file_writes, &meta, &self.events, &owed)?;
+        if kept && every {
+            self.owed_marks.clear();
+        }
         self.meta_writes.clear();
         self.file_writes.clear();
         self.dirty.clear();
@@ -728,7 +1051,22 @@ impl Core {
         self.state.sessions.insert(v.id.clone(), v);
     }
     pub(crate) fn put_original(&mut self, v: Original) {
+        if !self.state.originals.contains_key(&v.id) && v.wake == crate::model::WakeClass::Evidence
+        {
+            // Any inbound item wakes a waiting goal, except routine
+            // attention (#1823): its own turn runs, and the goal still waits.
+            self.inbound_arrived(&v.conversation);
+            self.message_came(&v);
+        }
+        self.store_original(v);
+    }
+    /// Stores an original without treating it as an arrival: a handover's
+    /// import restores history, which wakes no goal (#1823 review).
+    pub(crate) fn store_original(&mut self, v: Original) {
         self.dirty.insert(("original", v.id.0.clone()));
+        if v.author.is_human() {
+            self.nowhere.remove(&v.conversation);
+        }
         if let Some(key) = &v.dedup {
             self.state
                 .dedup
@@ -765,10 +1103,13 @@ impl Core {
             self.state.idx.delivery(&old, false);
         }
         self.state.idx.delivery(&v, true);
-        self.state.deliveries.insert(v.id.clone(), v);
+        let id = v.id.clone();
+        self.state.deliveries.insert(id.clone(), v);
+        self.see_taken_out(&id);
     }
     pub(crate) fn put_consultation(&mut self, v: Consultation) {
         self.dirty.insert(("consultation", v.id.0.clone()));
+        self.state.idx.consultation(&v, true);
         self.state.consultations.insert(v.id.clone(), v);
     }
     pub(crate) fn put_goal(&mut self, v: Goal) {
@@ -778,6 +1119,14 @@ impl Core {
     pub(crate) fn put_hold(&mut self, v: Hold) {
         self.dirty.insert(("hold", v.id.0.clone()));
         self.state.holds.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_topic(&mut self, v: TopicCreation) {
+        self.dirty.insert(("topic", v.id.0.clone()));
+        self.state.topics.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_module(&mut self, id: String, v: ModuleRecord) {
+        self.dirty.insert(("module", id.clone()));
+        self.state.modules.insert(id, v);
     }
     pub(crate) fn drop_hold(&mut self, id: &HoldId) {
         self.dirty.insert(("hold", id.0.clone()));

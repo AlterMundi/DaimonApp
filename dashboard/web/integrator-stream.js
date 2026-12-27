@@ -104,6 +104,9 @@
       if (!text.trim()) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "user", text, timestamp: event.at, more: text.length >= TEXT_BOUND };
+      // The new core records each original's own answered status: it alone
+      // completes it (daimon-entry app_stream).
+      if (event.source === "core_originals") item.core = true;
       const id = inputId(event, d);
       if (id) item.input_id = id;
       originals.set(key(d.input_id ?? event.key), item);
@@ -113,10 +116,13 @@
     for (const event of events) {
       const d = doc(event);
       if (event.kind === "status") {
-        if (event.source === "interaction_instructions") {
+        // A conversation the new core serves records the same phases and
+        // turn statuses under its own sources (daimon-entry app_stream).
+        if (event.source === "interaction_instructions" || event.source === "core_originals") {
           const original = originals.get(key(d.input_id));
           if (!original) continue;
           if (d.native_accepted === true) { original.native_accepted = true; continue; }
+          if (event.source === "core_originals" && d.published === true) original.published = true;
           if (typeof d.phase === "string") original.phase = d.phase;
           const turn = key(d.local_turn);
           if (turn && original.turn !== turn) {
@@ -147,7 +153,7 @@
               byTurn.get(turn).push(original);
             }
           }
-        } else if (event.source === "turns") {
+        } else if (event.source === "turns" || event.source === "core_turns") {
           const turn = key(d.local_turn);
           if (turn && typeof d.status === "string") turnStatus.set(turn, d.status);
         } else if (event.source === "topic_publications" && d.kind === "handoff_acknowledgement") {
@@ -178,7 +184,10 @@
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "assistant", text, timestamp: event.at, more: (event.text || "").length >= TEXT_BOUND };
       const turn = key(d.local_turn);
-      if (turn && event.source !== "topic_publications") { item.turn = turn; replyTurns.add(turn); }
+      // A core notice (a quota refusal, a stop) answers nothing: only an
+      // answer completes its turn's originals.
+      const answers = event.source !== "core_deliveries" || d.kind === "answer" || d.kind === "file";
+      if (turn && event.source !== "topic_publications" && answers) { item.turn = turn; replyTurns.add(turn); }
       if (d.console === true) item.console = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;
@@ -192,6 +201,25 @@
     for (const original of originals.values()) {
       const phase = original.phase, turn = original.turn;
       const running = turn !== undefined && turnStatus.get(turn) === "running";
+      if (original.core) {
+        // Completion is this original's own publication receipt, never a
+        // later reply, a shared turn or a notice; nothing else clears its
+        // pending work.
+        const published = original.published === true;
+        const waiting = !published && (WAITING.has(phase) || (running && (phase === "accepted" || phase === "uncertain")));
+        original.pending = waiting;
+        if (phase && (waiting || SETTLED_LABELS.has(phase))) original.portable_phase = phase;
+        if (phase === "uncertain" && !waiting) original.unconfirmed = true;
+        if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
+          const status = turn !== undefined ? turnStatus.get(turn) : undefined;
+          original.receipt = published ? "done"
+            : HELD_PHASES.has(phase) ? "held"
+            : FAILED_TURNS.has(status) ? "failed"
+            : STOPPED_TURNS.has(status) ? undefined
+            : original.native_accepted || (running && phase === "accepted") ? "working" : "received";
+        }
+        continue;
+      }
       let waiting = WAITING.has(phase) || (running && (phase === "accepted" || phase === "uncertain"));
       // Gateway can carry an unsent original into a later turn as late
       // context: a later reply means it no longer waits.

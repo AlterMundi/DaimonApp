@@ -90,6 +90,62 @@ pub fn relocate(path: &str, workspace: &str) -> Option<String> {
     Some(new.display().to_string())
 }
 
+/// How many stopped subagents a prompt names, and how much of the end of the
+/// history of each is read.
+const MAX_STOPPED: usize = 8;
+const TAIL: u64 = 1024 * 1024;
+
+/// The subagents of the session with this transcript whose last reply was a
+/// quota refusal, newest first, as the old engine told them after a cut:
+/// their work goes on from where it was, by a message to each.
+pub fn after_quota(transcript: &Path) -> String {
+    let folder = transcript.with_extension("").join("subagents");
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut agents: Vec<_> = files
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|f| {
+            let name = f.file_name().into_string().ok()?;
+            let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+            let plain = |b: u8| b.is_ascii_digit() || b.is_ascii_lowercase();
+            let named = (6..=64).contains(&id.len()) && id.bytes().all(plain);
+            named.then(|| {
+                (
+                    f.metadata().and_then(|m| m.modified()).ok(),
+                    id.to_string(),
+                    f.path(),
+                )
+            })
+        })
+        .collect();
+    agents.sort_by_key(|(changed, ..)| std::cmp::Reverse(*changed));
+    let stopped = agents
+        .into_iter()
+        .filter(|(.., path)| refused_for_quota(path) == Some(true));
+    let ids: Vec<String> = stopped.map(|(_, id, _)| id).take(MAX_STOPPED).collect();
+    if ids.is_empty() {
+        return String::new();
+    }
+    format!(
+        " [Background agents of this session stopped at that boundary: {}. Resume the ones whose results are still needed by sending each a short continuation with SendMessage to its agent ID, instead of starting that work again.]",
+        ids.join(", ")
+    )
+}
+
+/// Whether the last reply in this history is a quota refusal.
+fn refused_for_quota(path: &Path) -> Option<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(TAIL))).ok()?;
+    let mut end = Vec::new();
+    file.take(TAIL).read_to_end(&mut end).ok()?;
+    let rows = end.split(|b| *b == b'\n').rev();
+    let last = rows
+        .filter_map(|row| serde_json::from_slice::<serde_json::Value>(row).ok())
+        .find(|row| row["type"] == "assistant")?;
+    Some(last["error"] == "rate_limit")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

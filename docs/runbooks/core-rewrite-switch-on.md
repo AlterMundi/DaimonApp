@@ -30,9 +30,13 @@ FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
 ```sh
 W=/srv/development/debian/worktrees/core-rewrite-entry   # or a fresh worktree of master after the merge
 C=$(git -C $W rev-parse --short=8 HEAD)
+python3 -B $W/scripts/v1_acceptance.py --release HEAD || exit 1    # the commit's whole run passed on master
 (cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
   cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
 PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
+# The binaries say which commit they are of (git gives it to the build). One of a changed tree, or of
+# another commit, is not a release: no acceptance report can be made for it.
+python3 -B $W/scripts/v1_acceptance.py --release HEAD --bin /srv/development/debian/build/rewrite-entry-target/release || exit 1
 mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
 cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
 cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
@@ -67,7 +71,15 @@ Immediately after creation, before anyone writes in the topic:
 ```sh
 sqlite3 -readonly ~/.local/share/daimon-gateway/state.sqlite \
   "SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=$CHAT AND s.thread_id=$THREAD"   # 0
-$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new      # {"engine":"new","revision":0,...}
+# Write entry.json (step 4) first: the report reads it. It refuses until every row the topic uses is
+# shown or has the person's word (../ecosystem-capability-catalog.md, "The gate of a move").
+# A topic that Claude ever served: give --session every transcript of its Claude sessions, the copy in each
+# account's folder too (ACCOUNTS/*/projects/*/SESSION_ID.jsonl). Without them the report names each session
+# it did not read and does not set mcp_servers, so mcp-per-topic holds the move. Leave it out for another topic.
+python3 -B $W/scripts/topic_acceptance.py $KEY --entry $ST/entry.json --flag $PKG/bin/daimon-engine-flag \
+  --store ~/.local/share/daimon-gateway/state.sqlite --gateway $R/gateway.toml --out $ST/acceptance.json \
+  --session TRANSCRIPT...
+$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new $ST/acceptance.json      # {"engine":"new","revision":0,...}
 $PKG/bin/daimon-engine-flag "$FLAG" owner $KEY           # new, revision 0
 ```
 
@@ -130,7 +142,8 @@ EOF
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 (umask 077; head -c 32 /dev/urandom | base64 > $ST/relay.secret)systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
   --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD \
-  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log
+  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log \
+  --download-api http://127.0.0.1:8081
 systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
@@ -141,6 +154,61 @@ start the entry with a `PATH` that has `ffmpeg`. Pictures need nothing, but the
 relay must be of the same release as the entry (`downloadFile`, uploads) and have
 `--journal`, `--human` and `--secret-file`: it gives the entry, and nobody else, the
 files of the paired human's messages that wait there.
+
+Files over 20 MB (#1844, #1830): the cloud Bot API's getFile refuses them ("file is
+too big"), so the relay downloads from the host's local Bot API server
+(`--download-api http://127.0.0.1:8081`, same bot), whose getFile answers an
+absolute path that the relay copies, streamed, up to `--max-download` bytes
+(default 2 GiB); a local server answers getFile only once it has the whole file,
+so the relay waits up to `--getfile-timeout` (900 s). The entry's `max_file_bytes`
+(default 2 GiB) bounds it too. A
+file the harness is not given as is (a sound Codex does not take, any file over
+50 MB, a document or video) is kept in the workspace's `incoming/` (0600, named
+`<first 16 hex of its sha256>-<name>`), stays with its original in the core, and
+its message tells the session where it is and what it is; nothing is dropped.
+A copy changed in the workspace is never replaced (the next copy of the same
+file takes a free name), and never given as the file: when its original is gone
+too, the entry downloads it again only while its message waits and only if it is
+the same content, or tells the person, in both languages, that it was not kept
+(a transcript already written still arrives, never written down again).
+Downloads shorter than the size Telegram gives are asked again and never kept.
+`incoming_max_bytes` (default 50 GiB) bounds the copies: the oldest go once over
+it, never one younger than a day, one a message that waits needs (one that ended
+uncertain, which the person may send again, included), or one a person changed.
+A file an earlier run downloaded is only ever those bytes: downloaded again,
+other content is told as not read. A copy is never removed while a message
+takes it: choosing a copy until its receipt is written, and the last check
+before a removal, exclude each other. A copy is written first in `incoming/.gateway-staging/`, the entry's own; only
+what it left there goes after a day, never another file of `incoming/`. The
+bound is kept by a thread of its own: a Stop never waits for it.
+
+Going back to a release earlier than #1844 (entry and relay together):
+1. Quiesce ingress and stop the entry.
+2. Remove `max_file_bytes` and `incoming_max_bytes` from entry.json (the earlier
+   entry refuses them), keeping a copy of the file.
+3. Run `daimon-entry rollback-check $ST/entry.json` from this release. It
+   writes nothing (it reads a private copy of the store) and must answer
+   `{"ok":true,...}`: no original that waits (an uncertain one included)
+   carries a kept file, no receipt of this release waits (a file downloaded
+   and not yet decided, being written down, or kept), and no media item of
+   this conversation waits in the journal (claimed or not) unless the core
+   applied it or a receipt the earlier entry reads finished it: before its
+   first receipt only the journal names a downloaded file. Each store (the
+   journal, then the core) is opened read-only and snapshotted through SQLite
+   in one read transaction, its log included, so a checkpoint meanwhile hides
+   nothing; it is never initialized, and nothing is claimed or confirmed. What
+   it cannot inspect (an empty, unrelated or incomplete store, or a core log
+   without its store) is an error, never a pass. A durable publication hold
+   in `publications.sqlite` (#1829) also blocks: an earlier entry neither
+   enforces it in its admission nor can release it (the journal's own
+   trigger still refuses the parts it forbids). Never release a cutover's
+   hold to let a downgrade through; keep this release until that cutover
+   releases it.
+4. If it blocks: restore the kept entry.json, start this release, let those
+   messages settle (or the person decide an uncertain one), stop it and go
+   back to 2.
+5. Remove `--download-api`, `--max-download` and `--getfile-timeout` from the
+   relay unit, then switch both to the earlier release.
 
 `core` also takes `turn_deadline_ms` (how long a turn may stay silent, 30
 minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).
@@ -202,9 +270,32 @@ starts without it too.
 
 From that start a new consultation is refused, whatever the store allowed
 before. One that was already open (only with `cross_engine` on) is not closed:
-at its deadline (`consultation_deadline_ms`) the conversation is told that it
-expired without an answer. An answer the old engine still gives comes before
-that as the result of a session request.
+from its deadline (`consultation_deadline_ms`) on, the conversation is told that
+it is still open, and it can close it (`report`). An answer the old engine
+still gives is its result.
+
+### 4d. Its memory: the harvest from its first day (#1828)
+
+A topic that moved enters the daimon's memory harvest on the day it moves, once
+its entry has answered: one question per sleep, collected by the next sleep,
+written in the memory by hand (DMK's `consolidate --apply`). What was lived
+before the move is not harvested now: it stays in the old engine's store. It
+needs the DMK release whose changelog says that a moved Topic is asked only about
+what it lived in the new core; with an earlier one the question goes back
+to before the move and a memory can be written twice.
+
+1. In the harvest profile (`profile` in `sueno.json`), add to
+   `inventory[].entries`: `{"entry": "$ST/entry.json", "name": "NAME", "conversation": "$KEY"}`,
+   and to `transcript_roots` the native transcripts of its harness, if they are not there.
+2. In `sueno.json`, add `$ST/entry.json` to `watch.entries`, so that no sleep
+   starts while the person writes in it.
+3. `session_harvest.py status --profile PROFILE` reads the profile and changes
+   nothing. A profile it refuses holds every sleep: put the kept copy back.
+4. After the next sleep, its report (`state_dir/nights/DATE/report.md`) names the
+   topic, with the time its first question starts from: not before the move.
+
+To take it out, remove the pair from the profile (`entries`). Its answers
+stay, and its items not applied yet are held until it is there again.
 
 ## 5. Verify the requirements
 

@@ -18,9 +18,14 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, signed, soak_mark, strip, usage, working
 
+SAMPLE = pathlib.Path(__file__).resolve().parents[2] / 'adapters/claude-contract/tests/samples/claude-tasks.json'
+
+BEGAN = time.time()
 CONT = 'Continue working on the goal: '
+# A command given without a description: Claude Code describes it by all of it.
+SCRIPT = 'set -e\nmake all\necho "the end of the script"'
 
 
 def opts(argv):
@@ -35,6 +40,8 @@ def opts(argv):
         elif a == '--session-id':
             o['session'] = next(it)
         elif a == '--append-system-prompt':
+            o['identity'] = next(it)
+        elif a == '--system-prompt':  # identity first
             o['identity'] = next(it)
         elif a == '--mcp-config':
             o['mcp'] = next(it)
@@ -63,6 +70,9 @@ class Harness:
         self.o = opts(argv)
         self.state = pathlib.Path(state)
         (self.state / 'claude-argv.json').write_text(json.dumps(argv))
+        # The switches the adapter sets in Claude's environment.
+        switches = {k: v for k, v in os.environ.items() if k.startswith('CLAUDE_CODE_DISABLE_')}
+        (self.state / 'claude-switches.json').write_text(json.dumps(switches))
         self.cwd = os.getcwd()
         if self.cwd.endswith('#fail'):
             print('refusing this workspace', file=sys.stderr)
@@ -95,6 +105,7 @@ class Harness:
             if spec:
                 self.mcp = (spec['command'], spec.get('args', []))
         self.events = queue.Queue()
+        self.speaking = threading.Lock()
         self.deferred = []
 
     def entry(self, kind, content, **extra):
@@ -170,7 +181,7 @@ class Harness:
         if d.get('repeat_continuations'):
             self.native.record['repeat'] = True
         if d.get('tool_steps'):
-            self.native.record['tool_steps'] = True
+            self.native.record['tool_steps'] = d['tool_steps']
         if d.get('finish_after'):
             self.native.record['finish_after'] = int(d['finish_after'])
         earlier = len(self.native.record['history'])
@@ -183,9 +194,25 @@ class Harness:
         if d.get('busy_once') and self.native.once('busy', text):
             self.accepted(text)
             return self.refused('busy', False)
+        # The seat is busy (529) for the adapter's notice of cut work, once,
+        # after `busy-notice` seconds (a file in the seat).
+        notice = pathlib.Path(self.seat or '/nonexistent') / 'busy-notice'
+        if text.lstrip().startswith('<task-notification>') and notice.exists():
+            wait = float(notice.read_text() or 0)
+            notice.unlink()
+            self.accepted(text)
+            time.sleep(wait)
+            return self.refused('busy', False)
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
+        if d.get('compact') in ('ask', 'step', 'cut', 'back'):
+            self.restore(None, d['compact'])
+        elif d.get('compact') == 'sub':
+            self.restore(str(uuid.uuid4()))
+        if d.get('compact') and d['compact'] not in ('sub', 'cut'):
+            self.compacted()
+        self.told_usage(d)
         marks = set()
         self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
         self.soak('committed')
@@ -201,11 +228,13 @@ class Harness:
         if continuation and self.native.record.get('tool_steps'):
             self.work()
         consulted, hook = controller(self.mcp, d, text)
+        hook = signed(self.servers, d, hook)
         steered = []
         # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
         ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
-        delay = float(d.get('slow') or 40) / 1000.0
+        step = self.native.record.get('tool_steps') if continuation else 0  # how long its tool runs
+        delay = float(d.get('slow') or max(40, float(step or 0))) / 1000.0
         start = time.monotonic()
         self.soak('first_text')
         if not d.get('reply_empty'):
@@ -246,6 +275,7 @@ class Harness:
                                                       'prompt': [{'type': 'text', 'text': s}], 'source_uuid': self.sent})
                 self.accepted(s, steer=True, silent=bool(d.get('steer_silent')))
                 self.first_work(parse(s), s)
+                hook = hook or after_steer(self.mcp, d, text)
                 continue
             self.deferred.append(ev)
         if d.get('long_tool'):
@@ -256,6 +286,12 @@ class Harness:
         return done
 
     def work(self):
+        pass
+
+    def compacted(self):
+        pass
+
+    def told_usage(self, d):
         pass
 
     def tool(self, tool, started, message=None, refused=None):
@@ -351,6 +387,7 @@ class Sdk(Harness):
     def __init__(self, state, argv):
         super().__init__(state, argv)
         self.hooks = {}
+        self.shut = False      # its input closed
         self.n = 0
         self.sent = None       # the uuid of the user message read last
         self.consumed = []     # the uuids the running turn consumed
@@ -365,6 +402,7 @@ class Sdk(Harness):
         (self.state / 'claude-env.json').write_text(json.dumps(dict(os.environ)))
         (self.state / 'claude.pid').write_text(str(os.getpid()))
         self.wakes = []
+        self.waiting = {}
         self.end_first = False
         self.early = None
         self.use_servers(self.use_plugins())
@@ -372,9 +410,11 @@ class Sdk(Harness):
         def reader():
             for line in sys.stdin:
                 try:
-                    self.events.put(json.loads(line))
+                    ev = json.loads(line)
                 except ValueError:
-                    pass
+                    continue
+                if not self.of_servers(ev):
+                    self.events.put(ev)
             self.events.put('EOF')
         threading.Thread(target=reader, daemon=True).start()
 
@@ -407,7 +447,10 @@ class Sdk(Harness):
                 if own.exists():
                     servers |= json.loads(own.read_text())['mcpServers']
         free = lambda *rules: self.o['mode'] == 'bypassPermissions' or any(r in self.o['allowed'] for r in rules)  # noqa: E731
+        self.states = {name: self.connect(spec) for name, spec in servers.items()}
         for name, spec in servers.items():
+            if self.states[name] != 'connected':
+                continue
             if name == 'daimon' or 'url' in spec:
                 used[name] = {**spec, 'runs': free(f'mcp__{name}')}
                 continue
@@ -417,9 +460,39 @@ class Sdk(Harness):
                           'runs': [t for t in ('digest', 'other') if t in tools and free(f'mcp__{name}', f'mcp__{name}__{t}')]}
         (self.state / 'mcp-used.json').write_text(json.dumps(used))
 
+    @staticmethod
+    def connect(spec):
+        """How a server's connection ends: its `--down FILE` is there or not,
+        and after its `--slow SECONDS`."""
+        args = spec.get('args', [])
+        if '--slow' in args and time.time() < BEGAN + float(args[args.index('--slow') + 1]):
+            return 'pending'
+        down = '--down' in args and pathlib.Path(args[args.index('--down') + 1]).exists()
+        return 'failed' if down else 'connected'
+
+    def of_servers(self, ev):
+        """Answers what is asked of its MCP servers, also while a hook is
+        open; whether this was that. A server that failed stays so until it
+        is told to connect again."""
+        req = ev['request'] if ev.get('type') == 'control_request' else {}
+        if req.get('subtype') == 'mcp_reconnect':
+            self.states[req['serverName']] = self.connect(self.servers[req['serverName']])
+            if self.states[req['serverName']] == 'failed':
+                self.emit({'type': 'control_response', 'response': {
+                    'subtype': 'error', 'request_id': ev['request_id'], 'error': 'Connection closed'}})
+            else:
+                self.respond(ev['request_id'], {})
+        elif req.get('subtype') == 'mcp_status':
+            self.states |= {n: self.connect(self.servers[n]) for n, s in self.states.items() if s == 'pending'}
+            self.respond(ev['request_id'], {'mcpServers': [{'name': n, 'status': s} for n, s in self.states.items()]})
+        else:
+            return False
+        return True
+
     def emit(self, obj):
-        sys.stdout.write(json.dumps(obj) + '\n')
-        sys.stdout.flush()
+        with self.speaking:
+            sys.stdout.write(json.dumps(obj) + '\n')
+            sys.stdout.flush()
 
     def respond(self, rid, response):
         self.emit({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': response}})
@@ -428,6 +501,9 @@ class Sdk(Harness):
         ids = [k for k, v in self.hooks.items() if v == cb]
         if not ids:
             return {}
+        if self.shut:  # nobody can answer: Claude ends its turn, and runs no tool
+            return {} if cb != 'PreToolUse' else {'hookSpecificOutput': {
+                'permissionDecision': 'deny', 'permissionDecisionReason': 'the app closed its connection'}}
         self.n += 1
         rid = f'hook-{self.n}'
         self.emit({'type': 'control_request', 'request_id': rid, 'request': {
@@ -580,7 +656,7 @@ class Sdk(Harness):
         """The turn's result names the user messages it consumed."""
         ids, self.consumed = self.consumed, []
         named = {'user_message_uuid': ids[-1], 'user_message_uuids': ids} if ids else {}
-        self.emit({'type': 'result', 'session_id': self.session, **named, **fields})
+        self.emit({'type': 'result', 'session_id': self.session, 'modelUsage': {'fixture': {'contextWindow': 200000}}, **named, **fields})
 
     def tool(self, tool, started, message=None, refused=None):
         self.emit(super().tool(tool, started, message, refused))
@@ -602,30 +678,156 @@ class Sdk(Harness):
             self.early = (tool, d)
         else:
             self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
+            if d.get('sub_command'):
+                self.wakes.append((time.monotonic() + float(d['sub_command']) / 1000.0, f'sub-{tool}', {
+                    'owner': 'task-' + tool, 'description': SCRIPT}))
             self.tasks()
+
+    def compacted(self):
+        # As Claude Code 2.1 writes it after an automatic compaction.
+        self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
+                   'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
+
+    def restore(self, agent, how='ask'):
+        """The SessionStart hooks of a compaction, as Claude Code runs them:
+        it waits for all of them before the model goes on."""
+        ids = [k for k, v in self.hooks.items() if v == 'SessionStart']
+        ids = {'cut': ids[:1], 'back': ids[::-1]}.get(how, ids)
+        given = {}
+
+        def ask(k):
+            self.emit({'type': 'control_request', 'request_id': f'restore-{k}-{self.n}', 'request': {
+                'subtype': 'hook_callback', 'callback_id': k, 'input': {
+                    'hook_event_name': 'SessionStart', 'source': 'compact', 'session_id': self.session,
+                    'transcript_path': str(self.transcript), 'cwd': self.cwd, **({'agent_id': agent} if agent else {})}}})
+
+        def answered(wanted):
+            while not wanted <= given.keys():
+                ev = self.events.get()
+                if ev == 'EOF':
+                    sys.exit(0)
+                rid = (ev.get('response') or {}).get('request_id') if ev.get('type') == 'control_response' else None
+                if str(rid).startswith('restore-'):
+                    given[rid.split('-')[1]] = ev['response'].get('response') or {}
+                else:
+                    self.deferred.append(ev)
+
+        self.n += 1
+        for k in ids:
+            ask(k)
+            if how == 'step':
+                answered({k})
+        answered(set(ids))
+        self.native.restored([(given[k].get('hookSpecificOutput') or {}).get('additionalContext') for k in ids])
+
+    def told_usage(self, d):
+        # As Claude Code 2.1 sends it far from a limit: how much is used is in
+        # `unifiedWindows` alone (adapters/claude-contract/tests/samples).
+        windows = {{300: 'five_hour', 10080: 'seven_day'}[minutes]: {
+            'utilization': used / 100, 'resetsAt': resets, 'status': 'allowed'} for minutes, used, resets in usage(d)}
+        for name, w in list(windows.items())[:1]:
+            self.emit({'type': 'rate_limit_event', 'session_id': self.session, 'rate_limit_info': {
+                'status': 'allowed', 'resetsAt': w['resetsAt'], 'rateLimitType': name, 'overageStatus': 'rejected',
+                'overageDisabledReason': 'org_level_disabled', 'isUsingOverage': False, 'unifiedWindows': windows}})
+
+    def state_changed(self, state):
+        """As Claude Code 2.1.354 tells whoever asks for it: `running` from the
+        moment a task's end wakes it, `idle` once the turn gave its result. One
+        that does not know it (by workspace, #mute, or the file `mute` in the state
+        directory) says nothing."""
+        mute = self.cwd.endswith('#mute') or (self.state / 'mute').exists()
+        if os.environ.get('CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS') == '1' and not mute:
+            self.emit({'type': 'system', 'subtype': 'session_state_changed', 'state': state, 'session_id': self.session})
 
     def tasks(self):
         """What runs in the background now, as Claude Code lists it."""
         self.emit({'type': 'system', 'subtype': 'background_tasks_changed', 'session_id': self.session,
-                   'tasks': [{'task_id': 'task-' + w[1], 'task_type': 'local_bash', 'description': 'work'} for w in self.wakes]})
+                   'tasks': [{'task_id': w[2].get('task_id') or 'task-' + w[1],
+                              'task_type': w[2].get('task_type') or 'local_bash',
+                              'description': w[2].get('description') or 'work',
+                              **({'parent_task_id': w[2]['owner']} if w[2].get('owner') else {}),
+                              **({} if w[2].get('list_anon') else {'tool_use_id': w[1]})}
+                             for w in self.wakes if w[2].get('wake') != 'at_close'],
+                   **({'waiting_task_ids': list(self.waiting)} if self.waiting else {})})
 
-    def notified(self, tool, d):
+    def owned(self, tool, d, status='completed'):
+        """The end of a command a subagent started (`sub_command`), as 2.1.354
+        with SDK 0.3.332 says it (#1951): the frames name the subagent, the
+        session does not wake, and nobody hears of it when the subagent failed or
+        was stopped. One that ended its turn first waits (`waiting_task_ids`), and
+        goes on a few milliseconds after a list that names nothing."""
+        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session, 'task_id': 'task-' + tool,
+                   'owned_by_subagent': True, 'tool_use_id': tool, 'status': status,
+                   'summary': f'Background command "{SCRIPT}" completed (exit code 0)' if status == 'completed' else SCRIPT,
+                   'output_file': f'/tmp/fixture-tasks/{tool}.output'})
+        mark(self.state, 'command-over')
+        self.tasks()
+        if agent := self.waiting.pop(d['owner'], None):
+            time.sleep(0.01)
+            tool, d = agent
+            self.wakes.append((time.monotonic() + 1, tool, {**d, 'resumed': True}))
+            self.tasks()
+
+    def agent_ends(self, tool, d):
+        """A subagent ends its turn, or fails, and its command goes on."""
+        fails = bool(d.get('sub_fails'))
+        if not fails:
+            self.waiting['task-' + tool] = (tool, d)
+        self.notified(tool, d, 'failed' if fails else 'completed')
+        self.tasks()
+
+    def notified(self, tool, d, status='completed'):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}
         self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
-                   'task_id': 'task-' + tool, **named, 'status': 'completed'})
+                   'task_id': d.get('task_id') or 'task-' + tool, **named, 'status': status,
+                   'summary': 'done', 'output_file': f'/tmp/fixture-tasks/{tool}.output'})
+        if self.seat:  # what a check reads: this completion was sent (flushed)
+            with open(pathlib.Path(self.seat) / 'notified', 'a') as marker:
+                marker.write((d.get('task_id') or 'task-' + tool) + '\n')
 
-    def wake(self, tool, d):
+    def wake(self, tool, d, notified=False):
         """Its end wakes the session: a native turn nobody submitted."""
-        self.notified(tool, d)
+        if not notified:
+            self.notified(tool, d)
         if d.get('wake') == 'notice':
             return
+        deaf = d.get('deaf') or d.get('wake') == 'deaf'
+        mark(self.state, 'began')
+        # Its prompt is the notification, by the task's id and its tool call's.
+        # Without the call where Claude resumed it by itself (#1961).
+        named = '' if d.get('wake_anon') or d.get('resumed') else f'<tool-use-id>{tool}</tool-use-id>'
+        self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt':
+                       f'<task-notification>\n<task-id>{d.get("task_id") or "task-" + tool}</task-id>\n{named}\n'
+                       '<status>completed</status>\n<summary>done</summary>\n</task-notification>'})
+        if self.latched and not deaf:  # interrupted before its first word
+            self.latched = False
+            return self.interrupted()
+        self.latched = False
+        if self.nap(d.get('wake_late'), deaf):
+            return self.interrupted()
         self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
         if self.said:
             self.draft('Reading the result')
-            time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
+            if self.nap(d.get('wake_slow'), deaf):
+                return self.interrupted()
+            mark(self.state, 'said')
             self.answer_part(self.said)
         self.stop_hook(False)
         self.finished()
+
+    def left_over(self):
+        """A resumed Claude first tells itself of a command its last process
+        left (`leftover` in the seat): no model is asked, and the result of it
+        is empty and names no message (seen with 2.1.346, #1921)."""
+        left = pathlib.Path(self.seat or '/nonexistent') / 'leftover'
+        if not left.exists():
+            return
+        left.unlink()
+        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session, 'task_id': 'left',
+                   'status': 'stopped', 'summary': "didn't finish before the previous session ended"})
+        self.emit({'type': 'system', 'subtype': 'init', 'session_id': self.session,
+                   'capabilities': ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1']})
+        self.emit({'type': 'result', 'session_id': self.session, 'subtype': 'success', 'is_error': False, 'result': ''})
 
     def refused(self, kind, worked):
         if kind == 'quota':
@@ -638,6 +840,50 @@ class Sdk(Harness):
             self.result(subtype='success', is_error=True, api_error_status=429, result='limit')
         else:
             self.result(subtype='success', is_error=True, api_error_status=529, result='Overloaded')
+
+    def nap(self, ms, deaf=False):
+        """Its own turn works for this long; true once it is interrupted. A
+        deaf one answers the interrupt and goes on."""
+        ends = time.monotonic() + float(ms or 0) / 1000.0
+        while (left := ends - time.monotonic()) > 0:
+            try:
+                ev = self.events.get(timeout=left)
+            except queue.Empty:
+                break
+            if self.is_interrupt(ev):
+                if deaf:
+                    continue
+                return True
+            if ev == 'EOF':  # it goes on, and nobody can interrupt it
+                time.sleep(max(0, ends - time.monotonic()))
+                self.events.put(ev)
+                break
+            self.deferred.append(ev)
+        return False
+
+    def agents(self):
+        return [w for w in self.wakes if w[2].get('task_type') == 'local_agent']
+
+    def rests(self):
+        """As 2.1.354: never `idle` while a subagent works in the background."""
+        if not self.agents():
+            self.state_changed('idle')
+
+    def end_agents(self):
+        """An interrupt ends them, also with no turn; a command goes on."""
+        ended = [w for w in self.agents() if not w[2].get('deaf')]
+        self.wakes = [w for w in self.wakes if w not in ended]
+        for _, tool, d in ended:
+            self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
+                       'task_id': d.get('task_id') or 'task-' + tool, 'tool_use_id': tool, 'status': 'stopped', 'summary': 'stopped'})
+        theirs = {'task-' + w[1] for w in ended} | set(self.waiting)
+        self.waiting = {}
+        for w in [w for w in self.wakes if w[2].get('owner') in theirs]:
+            self.wakes.remove(w)
+            self.owned(*w[1:], status='stopped')
+        if ended:
+            (self.state / 'agent-interrupted').touch()
+            self.tasks()
 
     def interrupted(self):
         self.result(subtype='error_during_execution', is_error=True, errors=['interrupted'])
@@ -696,12 +942,27 @@ class Sdk(Harness):
             due = [w for w in self.wakes if w[0] <= time.monotonic()]
             for w in due:
                 self.wakes.remove(w)
-                self.tasks()
-                self.wake(*w[1:])
+                if w[2].get('owner'):
+                    self.owned(*w[1:])
+                    continue
+                if left := any(c[2].get('owner') == 'task-' + w[1] for c in self.wakes):
+                    self.agent_ends(*w[1:])
+                else:
+                    self.tasks()
+                if w[2].get('wake') != 'notice':
+                    self.state_changed('running')
+                self.wake(*w[1:], notified=left)
+                self.rests()
             ev = self.get(0.05 if self.wakes else 1.0)
             if ev is None:
                 continue
             if ev == 'EOF':
+                self.shut = True
+                for w in self.wakes:  # it had just begun when the input closed
+                    if w[2].get('wake') == 'at_close':
+                        if not w[2].get('wake_unsaid'):
+                            self.state_changed('running')
+                        self.wake(*w[1:])
                 return
             if ev.get('type') == 'control_request':
                 req = ev['request']
@@ -719,14 +980,27 @@ class Sdk(Harness):
                         for m in matchers:
                             for cb in m.get('hookCallbackIds', []):
                                 self.hooks[cb] = event
+                    # Where it runs and which hooks it was given, for the tests.
+                    self.native.record.update(cwd=os.getcwd(), hooks=sorted(set(self.hooks.values())))
+                    self.native.save()
                     if self.seat and (slow := pathlib.Path(self.seat) / 'slow-start').exists():
                         time.sleep(float(slow.read_text()))
-                    self.respond(ev['request_id'], {'commands': []})
+                    version = self.state / 'claude-version'  # a test's own, or the qualified one
+                    self.respond(ev['request_id'], {
+                        'commands': [{'name': 'compact'}, {'name': 'context'}], 'models': [
+                            {'value': 'default', 'resolvedModel': 'fixture-one'}, {'value': 'one', 'resolvedModel': 'fixture-one'},
+                            {'value': 'two'}],
+                        'claude_code_version': version.read_text() if version.exists() else json.loads(SAMPLE.read_text())['claude']})
                 elif req.get('subtype') == 'interrupt':
+                    self.end_agents()
                     self.receipt(ev)
+                    self.rests()
                 else:
                     self.respond(ev['request_id'], {})
                 continue
             text = self.is_steer(ev)
             if text is not None:
+                self.left_over()
+                self.state_changed('running')
                 self.turn(text)
+                self.rests()

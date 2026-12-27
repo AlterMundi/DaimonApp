@@ -3,9 +3,10 @@ use super::*;
 use crate::interaction::ForegroundEngine;
 use serde_json::Value;
 
-// Each entry may run one undispatched foreground turn at a time. Bound the
-// catalog without removing originals or uncertain effects.
-const MAX_REQUESTS: i64 = 64;
+// Each entry may run one undispatched foreground turn at a time, and have so
+// many requests that are not over: whoever loops is stopped, and a request that
+// ends makes room for another. No original is removed.
+const MAX_OPEN: i64 = 64;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +114,41 @@ pub(crate) fn valid_claude_scope(scope: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// A request a conversation of the new core runs (`new_core_conversation`):
+/// it survives a restart of the Gateway.
+pub(crate) struct WeCommission {
+    pub attempt: WeAttempt,
+    pub phase: WePhase,
+    pub engine: String,
+    /// `CHAT:THREAD`.
+    pub conversation: String,
+    pub source: MatrixAuthor,
+    pub original: WeOriginal,
+    /// The person's message in the app it carries; None: the operator chose it.
+    pub input: Option<String>,
+    /// Where the asked body, and the asking one, read the thread from.
+    pub cursor: Option<String>,
+    pub sender_cursor: Option<String>,
+    pub text: Option<String>,
+    /// The event of its conversation that ended it, and why when it was not
+    /// with a signed answer.
+    pub event: Option<String>,
+    pub reason: Option<String>,
+    /// What whoever asked has to be told still: their host did not take it.
+    pub owed: Option<String>,
+}
+
+impl WeCommission {
+    /// It is over, and what its conversation says still goes to whoever asked.
+    pub(crate) fn ended(&self) -> bool {
+        use WePhase::*;
+        matches!(self.phase, Delivered | ReturnUncertain | ResultRetained)
+    }
+}
+
+/// What a commission keeps through its phases.
+const COMMISSION: [&str; 3] = ["conversation", "cursor", "sender_cursor"];
+
 fn owns_writer(tx: &Connection, instance: &str) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?1)",
@@ -149,7 +185,13 @@ fn load(
 }
 
 fn view(request: &Request, mut phase: WePhase, mut result: Value, instance: &str) -> Value {
-    if instance != request.instance {
+    let conversation = result
+        .as_object_mut()
+        .and_then(|outcome| outcome.remove("conversation"));
+    let commissioned = conversation.is_some();
+    // A commission goes on in its conversation; only a return on its way when
+    // the Gateway ended is not known.
+    if instance != request.instance && !(commissioned && phase != WePhase::Returning) {
         phase = match phase {
             WePhase::Starting => WePhase::Rejected,
             WePhase::ProviderExposed => WePhase::ProviderUncertain,
@@ -165,7 +207,16 @@ fn view(request: &Request, mut phase: WePhase, mut result: Value, instance: &str
         .and_then(Value::as_str)
         .unwrap_or(ForegroundEngine::Claude.name());
     let native_session_id = result.as_object_mut().and_then(|outcome| {
-        outcome.remove("text");
+        // What could not go out signed stays readable by the operator.
+        if !(commissioned && phase == WePhase::ResultRetained) {
+            outcome.remove("text");
+        }
+        outcome.remove("cursor");
+        outcome.remove("sender_cursor");
+        outcome.remove("event");
+        if let Some(owed) = outcome.get_mut("owed") {
+            *owed = json!(true);
+        }
         outcome.remove("native_session_scope");
         outcome.remove("native_session_id")
     });
@@ -182,13 +233,18 @@ fn view(request: &Request, mut phase: WePhase, mut result: Value, instance: &str
         .or_else(|| {
             // Legacy Claude attempts used the allocated UUID for both identities.
             (engine == ForegroundEngine::Claude.name()
+                && !commissioned
                 && !matches!(phase, WePhase::Starting | WePhase::Rejected))
             .then_some(request.session_id.as_str())
         });
-    json!({"request_id":request.id,"input_id":request.original.event_id,
+    let mut said = json!({"request_id":request.id,"input_id":request.original.event_id,
         "engine":engine,"session_id":request.session_id,"native_session_id":native_session_id,
         "thread_id":request.original.thread_id,
-        "phase":phase,"result":result})
+        "phase":phase,"result":result});
+    if let Some(conversation) = conversation {
+        said["conversation"] = conversation;
+    }
+    said
 }
 
 impl Store {
@@ -218,6 +274,7 @@ impl Store {
         body: Value,
         original: WeOriginal,
         input: Option<&crate::store::ConversationInput>,
+        commission: Option<Value>,
     ) -> Result<Option<WeAttempt>> {
         anyhow::ensure!(
             original.schema == "daimon-gateway.matrix-we-original/v1"
@@ -277,14 +334,16 @@ impl Store {
             return Ok(None);
         }
         let (count, busy): (i64, i64) = tx.query_row(
-            "SELECT count(*), COALESCE(sum(CASE WHEN phase IN ('starting','provider_exposed','returning')
-                AND json_extract(doc,'$.instance')=?3 THEN 1 ELSE 0 END),0)
-                FROM interaction_matrix_requests WHERE human_id=?1 AND entry_session=?2 AND source_channel='/we'",
+            // A commission outlives the Gateway that took it; a turn does not.
+            "SELECT count(*), COALESCE(sum(json_extract(submission,'$.conversation') IS NULL),0)
+                FROM interaction_matrix_requests WHERE human_id=?1 AND entry_session=?2 AND source_channel='/we'
+                AND phase IN ('starting','provider_exposed','returning')
+                AND (json_extract(doc,'$.instance')=?3 OR json_extract(submission,'$.conversation') IS NOT NULL)",
             params![owner, session, self.instance_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         anyhow::ensure!(
-            count < MAX_REQUESTS && busy == 0,
+            count < MAX_OPEN && (busy == 0 || commission.is_some()),
             "Foreground Matrix destination is at capacity"
         );
         let entry_generation = presentation::entry_binding(&tx, owner, entry, session)?;
@@ -367,11 +426,18 @@ impl Store {
             request.current(&tx, owner, entry, session)?,
             "Foreground Matrix admission is fenced"
         );
+        let mut kept = commission.unwrap_or(Value::Null);
+        if engine != ForegroundEngine::Claude {
+            if kept.is_null() {
+                kept = json!({});
+            }
+            kept["engine"] = json!(engine.name());
+        }
         tx.execute(
             "INSERT INTO interaction_matrix_requests(id,human_id,entry_session,source_channel,source_event,doc,phase,created_at,submission,claude_input)
              VALUES(?1,?2,?3,'/we',?4,?5,'starting',?6,?7,?8)",
             params![request.id, owner, session, request.original.event_id, serde_json::to_string(&request)?, now_string(),
-                (engine != ForegroundEngine::Claude).then(|| json!({"engine":engine.name()}).to_string()),
+                (!kept.is_null()).then(|| kept.to_string()),
                 claude_input],
         )?;
         tx.commit()?;
@@ -383,6 +449,89 @@ impl Store {
             entry_session: session,
             original: request.original.event_id,
         }))
+    }
+
+    /// The commissions of `/we` that are not over, or are and whoever asked
+    /// has to be told something still.
+    pub(crate) fn we_commissions(&self, owner: i64) -> Result<Vec<WeCommission>> {
+        self.we_commissions_where(
+            owner,
+            "(phase IN ('starting','provider_exposed','returning')
+               OR json_extract(submission,'$.owed') IS NOT NULL) AND ?2=''",
+            "",
+        )
+    }
+
+    /// The commission that `original` began, over or not.
+    pub(crate) fn we_commission(&self, owner: i64, original: &str) -> Result<Option<WeCommission>> {
+        let found = self.we_commissions_where(owner, "source_event=?2", original)?;
+        Ok(found.into_iter().next())
+    }
+
+    fn we_commissions_where(
+        &self,
+        owner: i64,
+        which: &str,
+        original: &str,
+    ) -> Result<Vec<WeCommission>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query = conn.prepare(&format!(
+            "SELECT doc,phase,submission,claude_input,entry_session FROM interaction_matrix_requests
+             WHERE human_id=?1 AND source_channel='/we' AND {which}
+               AND json_extract(submission,'$.conversation') IS NOT NULL ORDER BY rowid"
+        ))?;
+        let rows = query
+            .query_map(params![owner, original], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(doc, phase, kept, input, entry_session)| {
+                let request: Request = serde_json::from_str(&doc)?;
+                let kept: Value = serde_json::from_str(&kept)?;
+                let text = |field: &str| kept[field].as_str().map(str::to_owned);
+                Ok(WeCommission {
+                    phase: serde_json::from_value(json!(phase))?,
+                    engine: text("engine")
+                        .unwrap_or_else(|| ForegroundEngine::Claude.name().to_owned()),
+                    conversation: text("conversation").context("A commission names who runs it")?,
+                    cursor: text("cursor"),
+                    sender_cursor: text("sender_cursor"),
+                    text: text("text"),
+                    event: text("event"),
+                    reason: text("reason"),
+                    owed: text("owed"),
+                    input,
+                    attempt: WeAttempt {
+                        id: request.id,
+                        session_id: request.session_id,
+                        resume: None,
+                        human_original: false,
+                        entry_session,
+                        original: request.original.event_id.clone(),
+                    },
+                    source: request.source,
+                    original: request.original,
+                })
+            })
+            .collect()
+    }
+
+    /// Whoever asked was told what they were owed (`told`), or will not be.
+    pub(crate) fn we_settle_owed(&self, attempt: &WeAttempt, told: bool) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE interaction_matrix_requests
+             SET submission=json_set(json_remove(submission,'$.owed'),'$.asker_told',json(?2))
+             WHERE id=?1 AND json_extract(submission,'$.owed') IS NOT NULL",
+            params![attempt.id, told.to_string()],
+        )? == 1)
     }
 
     /// Advance only one owner-held attempt from its exact previous phase.
@@ -417,14 +566,20 @@ impl Store {
         let Some((request, phase, retained)) = load(&tx, owner, session, &attempt.original)? else {
             return Ok(false);
         };
+        let commissioned = retained.get("conversation").is_some();
         if request.id != attempt.id
             || request.session_id != attempt.session_id
-            || request.instance != self.instance_id
+            || (request.instance != self.instance_id && !commissioned)
             || phase != previous
         {
             return Ok(false);
         }
-        if authorizes {
+        // The conversation that runs a commission has its own Stop.
+        if authorizes && commissioned {
+            if !owns_writer(&tx, &self.instance_id)? {
+                return Ok(false);
+            }
+        } else if authorizes {
             let Ok((bound, _)) = crate::store::presentation::entry_on(&tx, owner, entry) else {
                 return Ok(false);
             };
@@ -435,7 +590,9 @@ impl Store {
                 return Ok(false);
             }
         }
-        let outcome = if next == ProviderExposed {
+        let outcome = if next == ProviderExposed && commissioned {
+            json!({})
+        } else if next == ProviderExposed {
             let native_session = outcome["native_session_id"]
                 .as_str()
                 .filter(|id| {
@@ -455,12 +612,24 @@ impl Store {
             prepared
         } else if previous == Returning {
             // Retain the selected send UUID and model result alongside readback.
-            json!({"send_id":retained["send_id"],"text":retained["text"],"delivery":outcome})
+            let mut delivery = outcome;
+            let mut kept = json!({"send_id":retained["send_id"],"text":retained["text"]});
+            for field in ["event", "owed", "asker_told"] {
+                let said = delivery.as_object_mut().and_then(|d| d.remove(field));
+                if let Some(value) = said.or_else(|| retained.get(field).cloned()) {
+                    kept[field] = value;
+                }
+            }
+            kept["delivery"] = delivery;
+            kept
         } else {
             outcome
         };
         let mut outcome = outcome;
-        for field in ["native_session_id", "native_session_scope", "engine"] {
+        for field in ["native_session_id", "native_session_scope", "engine"]
+            .into_iter()
+            .chain(COMMISSION)
+        {
             if let Some(bound) = retained.get(field) {
                 outcome
                     .as_object_mut()

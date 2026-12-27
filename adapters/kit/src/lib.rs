@@ -15,9 +15,11 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod agreements;
 pub mod args;
 pub mod bridge;
 pub mod child;
+pub mod context;
 pub mod custody;
 pub mod driver;
 pub mod files;
@@ -30,9 +32,14 @@ pub mod render;
 pub mod servers;
 mod words;
 
+pub use agreements::WorkRecord;
 pub use args::{Args, Mode};
 pub use child::Proc;
-pub use driver::{Backend, End, Kit, Msg, Native, OpenReq, SteerAnswer, main_with};
+pub use driver::{
+    Backend, BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Runs, SteerAnswer,
+    UsageWindow, Waited, main_with,
+};
+pub use driver::{Handed, RESTORE_HOOK_S};
 pub use files::Picture;
 pub use journal::{JTurn, Journal};
-pub use servers::{CONTROLLER, Offer, Server, Transport};
+pub use servers::{CONTROLLER, HARNESSES, Offer, Server, Transport};

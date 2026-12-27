@@ -5,21 +5,34 @@
 //!
 //! | Directive | Behaviour |
 //! |---|---|
-//! | `reply=TEXT` | answer with TEXT |
-//! | `slow=MS` | answer after MS milliseconds |
-//! | `hold` | keep the turn running until interrupted |
+//! | `reply=TEXT` | answer with TEXT; `{FILE}` in it is a `script=` directive, which whoever receives the answer follows |
+//! | `slow=MS` | answer (or begin the `texts`) after MS milliseconds; in a goal's objective, each continuation |
+//! | `hold` | keep the turn running until interrupted; in a goal's objective, each continuation |
 //! | `parts=N` | answer in N parts |
 //! | `private=HUMAN` | add a part visible only to HUMAN |
-//! | `quota_once` | refuse before work with a quota reset, the first time |
+//! | `fail` | end the turn with an unknown outcome |
+//! | `quota_once` | refuse before work with a quota reset, the first time; `quota_once=MS`: that far away |
 //! | `busy_once` | refuse before work as busy, the first time |
 //! | `quota_after_work` | accept, do work, then run out of quota |
 //! | `crash_before_commit_once` | the worker dies at prepare, the first time |
 //! | `crash_after_accept_once` | the worker dies after accepting, the first time |
 //! | `lost_outcome_once` | accept, draft, then never send an outcome (and ignore interrupts), the first time |
-//! | `consult=CONV` / `arbiter=CONV` | consult another conversation, then say so |
+//! | `consult=CONV` / `consult=A+B` / `arbiter=CONV` | consult another conversation (or each of them), then say so |
 //! | `consulted_slow=MS` | the consulted side answers after MS |
 //! | `goal=OBJECTIVE` | set the session goal through the controller |
+//! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
+//! | `worker=LABEL\|PATH` | register external work whose end is the file PATH; `{FILE}` in the label is a `script=` directive, which the message of its end carries |
+//! | `person=WHAT/WHY` | open something that waits for the person |
+//! | `report=STATE` / `report=STATE:TEXT` | report the commission the input names as still open, or else the one the turn serves |
+//! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
+//! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
+//! | `hand_over` | with `consult`: no question of its own, the message as it came |
+//! | `consulted_script=FILE` | the consulted side follows the script FILE |
+//! | `topic_goal=TO/CHANGE` / `topic_goal=TO/set:OBJECTIVE` | change another conversation's goal (`pause`, `resume`, `clear`), or read it (`show`); `N?CHANGE` only at revision N |
+//! | `acts` | steered into a running turn, the input's own directives call their tools in it (without it a steered input only joins the answer) |
+//! | `held=TO\|SECONDS\|CONDITION...` | consult TO once all conditions hold, or never after SECONDS: `file:PATH`, `after:COMMISSION`, `any:COMMISSION`, `time:SECONDS` |
+//! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
 //! | `env_probe` | run a helper process with a stripped environment (F16) |
@@ -34,8 +47,17 @@
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
+//! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
+//! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
+//!
+//! A question whose words a test does not choose (another program's) carries no
+//! directive: `answers.json` in the state directory, `{"WORDS": "ANSWER"}`,
+//! answers whatever input contains WORDS. `directives.json`, `{"WORDS":
+//! "DIRECTIVES"}`, says what to do with an input that begins with WORDS, which
+//! stay as they were written wherever they are handed on.
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -52,13 +74,13 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
-    ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
-    SteerAck, TurnInput,
+    ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend, TurnFile,
-    TurnResult, Visibility,
+    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ReportState, ResultPart,
+    Spend, TurnFile, TurnResult, Visibility,
 };
 use serde::{Deserialize, Serialize};
 
@@ -72,16 +94,28 @@ struct Directives {
     hold: bool,
     parts: u32,
     private: Option<String>,
+    fail: bool,
     quota_once: bool,
+    quota_ms: Option<u64>,
     busy_once: bool,
     quota_after_work: bool,
     crash_before_commit_once: bool,
     crash_after_accept_once: bool,
     lost_outcome_once: bool,
     consult: Option<(String, ConsultScope)>,
+    goal_consult: Option<String>,
     consulted_slow: Option<u64>,
     goal: Option<String>,
     goal_clear: bool,
+    create_topic: Option<String>,
+    topic_goal: Option<String>,
+    acts: bool,
+    held: Option<String>,
+    workers: Vec<String>,
+    report: Option<String>,
+    person: Option<String>,
+    wait_files: Option<String>,
+    consulted_script: Option<String>,
     hook_delay_ms: Option<u64>,
     external: Option<String>,
     env_probe: bool,
@@ -97,12 +131,51 @@ struct Directives {
     finish_after: Option<u32>,
     steer_ack_late: bool,
     draft: Option<String>,
+    texts: Vec<String>,
+    typed: bool,
+    /// Consult with no question of its own.
+    hand_over: bool,
+    every_ms: Option<u64>,
+    linger_ms: Option<u64>,
+    tools: Option<u32>,
     file: Option<String>,
+    /// Work of the harness's own that outlives the turn by that long.
+    background_ms: Option<u64>,
+}
+
+/// The reasoning efforts the fixture takes (`--check-config`).
+pub const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+
+/// The profile that serves a deploy canary's conversation on the production
+/// entry: no model, no quota, and an answer that proves the whole way
+/// (docs/daimon-deploy.md, Canary).
+const CANARY: &str = "canary";
+const CANARY_EXPLANATION: &str = "Soy el topic de prueba de los despliegues: acá no converso. / This is the deploy test topic: I don't chat here.";
+
+/// The nonce daimon-deploy sent (`canary-` and 32 hexadecimal digits).
+fn canary_nonce(text: &str) -> Option<&str> {
+    text.match_indices("canary-").find_map(|(at, _)| {
+        let nonce = text.get(at..at + 39)?;
+        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+        nonce[7..].chars().all(hex).then_some(nonce)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn the_canary_finds_its_nonce_and_nothing_else() {
+    let nonce = format!("canary-{}", "0a".repeat(16));
+    assert_eq!(
+        canary_nonce(&format!("the canary-topic {nonce}.")),
+        Some(nonce.as_str())
+    );
+    assert_eq!(canary_nonce("canary-ñandú says canary-0a0a"), None);
 }
 
 fn parse(text: &str) -> Directives {
+    let text = &scripted(text);
     let mut d = Directives::default();
-    let mut rest = text;
+    let mut rest: &str = text;
     while let Some(start) = rest.find("[fixture:") {
         let after = &rest[start + 9..];
         let Some(end) = after.find(']') else { break };
@@ -116,7 +189,8 @@ fn parse(text: &str) -> Directives {
                 "hold" => d.hold = true,
                 "parts" => d.parts = value.parse().unwrap_or(1),
                 "private" => d.private = Some(value),
-                "quota_once" => d.quota_once = true,
+                "fail" => d.fail = true,
+                "quota_once" => (d.quota_once, d.quota_ms) = (true, value.parse().ok()),
                 "busy_once" => d.busy_once = true,
                 "quota_after_work" => d.quota_after_work = true,
                 "crash_before_commit_once" => d.crash_before_commit_once = true,
@@ -126,7 +200,18 @@ fn parse(text: &str) -> Directives {
                 "arbiter" => d.consult = Some((value, ConsultScope::Arbiter)),
                 "consulted_slow" => d.consulted_slow = value.parse().ok(),
                 "goal" => d.goal = Some(value),
+                "goal_consult" => d.goal_consult = Some(value),
                 "goal_clear" => d.goal_clear = true,
+                "worker" => d.workers.push(value),
+                "report" => d.report = Some(value),
+                "person" => d.person = Some(value),
+                "wait_files" => d.wait_files = Some(value),
+                "consulted_script" => d.consulted_script = Some(value),
+                "hand_over" => d.hand_over = true,
+                "create_topic" => d.create_topic = Some(value),
+                "topic_goal" => d.topic_goal = Some(value),
+                "acts" => d.acts = true,
+                "held" => d.held = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -141,8 +226,14 @@ fn parse(text: &str) -> Directives {
                 "consulted_private" => d.consulted_private = Some(value),
                 "private_only" => d.private_only = Some(value),
                 "steer_ack_late" => d.steer_ack_late = true,
-                "draft" => d.draft = Some(value),
+                "draft" => d.draft = Some(filled(&value)),
+                "texts" => d.texts = value.split('+').map(filled).collect(),
+                "typed" => d.typed = true,
+                "every" => d.every_ms = value.parse().ok(),
+                "tools" => d.tools = value.parse().ok(),
+                "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
+                "background" => d.background_ms = value.parse().ok(),
                 _ => {}
             }
         }
@@ -151,9 +242,145 @@ fn parse(text: &str) -> Directives {
     d
 }
 
+/// `A~900`: A, filled up to 900 characters.
+fn filled(text: &str) -> String {
+    match text.split_once('~') {
+        Some((text, n)) => format!("{text:x<0$}", n.parse().unwrap_or(0)),
+        None => text.into(),
+    }
+}
+
+/// The text with what its `script` directives name after it.
+fn scripted(text: &str) -> String {
+    let mut out = text.to_string();
+    for part in text.split("[fixture:script=").skip(1) {
+        if let Some((path, _)) = part.split_once(']')
+            && let Ok(script) = std::fs::read_to_string(path)
+        {
+            out.push_str(&script);
+        }
+    }
+    out
+}
+
+/// `{FILE}` as the `script=` directive that a directive cannot hold.
+fn as_script(text: &str) -> String {
+    text.replace('{', "[fixture:script=").replace('}', "]")
+}
+
+/// The calls a turn makes about its own external work and commissions.
+fn own_work(d: &Directives, inputs: &[TurnInput]) -> Vec<ControllerOp> {
+    let file = |path: &str| WaitCondition::File {
+        path: path.to_string(),
+    };
+    let mut ops: Vec<ControllerOp> = d
+        .workers
+        .iter()
+        .filter_map(|w| w.split_once('|'))
+        .map(|(label, path)| ControllerOp::Worker {
+            label: as_script(label),
+            on: file(path),
+            check_ms: None,
+            every_ms: Some(10_000),
+        })
+        .collect();
+    if let Some(paths) = &d.wait_files {
+        ops.push(ControllerOp::GoalWait {
+            reason: "files of the test".into(),
+            on: WaitCondition::All {
+                of: paths.split('|').map(file).collect(),
+            },
+            deadline_ms: None,
+            every_ms: Some(10_000),
+        });
+    }
+    if let Some((what, why)) = d.person.as_ref().and_then(|p| p.split_once('/')) {
+        ops.push(ControllerOp::ForPerson {
+            what: what.into(),
+            why: why.into(),
+        });
+    }
+    if let Some((to, asked)) = (d.topic_goal.as_ref()).and_then(|g| g.split_once('/')) {
+        let change = |change: &str| match change.split_once(':') {
+            Some((_, objective)) => TopicGoalChange::Set {
+                objective: objective.into(),
+            },
+            None if change == "show" => TopicGoalChange::Show,
+            None if change == "pause" => TopicGoalChange::Pause,
+            None if change == "resume" => TopicGoalChange::Resume,
+            None => TopicGoalChange::Clear,
+        };
+        // `N?CHANGE`: only while it is at revision N.
+        let asked = match asked
+            .split_once('?')
+            .and_then(|(n, c)| Some((n.parse().ok()?, c)))
+        {
+            Some((revision, then)) => TopicGoalChange::IfRevision {
+                revision,
+                then: Box::new(change(then)),
+            },
+            None => change(asked),
+        };
+        ops.push(ControllerOp::TopicGoal {
+            to: ConversationId::new(to),
+            change: asked,
+        });
+    }
+    if let Some(held) = &d.held {
+        let mut parts = held.split('|');
+        let to = ConversationId::new(parts.next().unwrap_or_default());
+        let ms = |s: &str| s.parse::<u64>().unwrap_or_default() * 1000;
+        let until_ms = parts.next().map_or(0, ms);
+        let when = parts
+            .filter_map(|p| p.split_once(':'))
+            .map(|(kind, of)| match kind {
+                "file" => HoldCondition::File { path: of.into() },
+                "time" => HoldCondition::Time { after_ms: ms(of) },
+                _ => HoldCondition::Commission {
+                    commission: of.into(),
+                    any: kind == "any",
+                },
+            })
+            .collect();
+        ops.push(ControllerOp::HeldConsult {
+            to,
+            question: "The held question".into(),
+            scope: ConsultScope::Conversation,
+            visibility: Visibility::Private,
+            when,
+            until_ms,
+        });
+    }
+    if let Some(report) = &d.report {
+        let (state, text) = report.split_once(':').unwrap_or((report, ""));
+        let state = match state {
+            "done" => ReportState::Done,
+            "blocked" => ReportState::Blocked,
+            "declined" => ReportState::Declined,
+            _ => ReportState::Progress,
+        };
+        ops.push(ControllerOp::Report {
+            commission: inputs
+                .iter()
+                .find_map(|i| commission_in(&i.text))
+                .unwrap_or_default(),
+            state,
+            text: text.to_string(),
+        });
+    }
+    ops
+}
+
+/// The commission an input names as still open for this conversation.
+fn commission_in(text: &str) -> Option<String> {
+    let (before, _) = text.split_once(", which is still open")?;
+    let (_, id) = before.rsplit_once("commission ")?;
+    Some(id.to_string())
+}
+
 fn strip(text: &str) -> String {
     let mut out = String::new();
-    let mut rest = text;
+    let mut rest: &str = text;
     while let Some(start) = rest.find("[fixture:") {
         out.push_str(&rest[..start]);
         match rest[start..].find(']') {
@@ -175,6 +402,9 @@ struct Received {
     attempt: AttemptId,
     via: String,
     text: String,
+    /// The model and effort options the worker was started with (#1825).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    options: Vec<String>,
 }
 
 /// One native turn.
@@ -211,6 +441,10 @@ struct NativeRecord {
     tool_steps: bool,
     #[serde(default)]
     finish_after: Option<u32>,
+    /// Background tasks that ran to their end in this native session, and
+    /// reported it (#1846): a worker ended under one never gets here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    background_ended: Vec<String>,
 }
 
 struct Current {
@@ -229,9 +463,12 @@ struct Current {
 
 enum Timer {
     Complete(TurnId),
+    Text(TurnId, u32),
     Hook(u64),
     Prepared(TurnId),
     Interrupted(TurnId),
+    /// A background task of the harness ends.
+    Background(String),
 }
 
 pub struct Fixture {
@@ -246,13 +483,28 @@ pub struct Fixture {
     record_path: Option<PathBuf>,
     lock: Option<File>,
     current: Option<Current>,
+    /// A person's Stop waits for the answer that no turn runs (1.15).
+    halted: Option<u64>,
     timers: Vec<(Instant, Timer)>,
     goal: GoalView,
+    /// What the goal's next continuation consults (`goal_consult`, #1778).
+    goal_consult: Option<String>,
     calls: HashMap<RequestId, TurnId>,
     seq: u64,
+    /// The `model=` and `effort=` options given (#1825).
+    options: Vec<String>,
 }
 
 impl Fixture {
+    /// Keeps the `model` and `effort` options it was given, in each record.
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options
+            .into_iter()
+            .filter(|o| o.starts_with("model=") || o.starts_with("effort="))
+            .collect();
+        self
+    }
+
     pub fn new(profile: Profile, state_dir: PathBuf, version: String, harness: String) -> Self {
         Self {
             harness,
@@ -266,14 +518,18 @@ impl Fixture {
             record_path: None,
             lock: None,
             current: None,
+            halted: None,
             timers: Vec::new(),
+            goal_consult: None,
             goal: GoalView {
                 objective: String::new(),
                 revision: 0,
                 status: None,
+                waiting: None,
             },
             calls: HashMap::new(),
             seq: 0,
+            options: Vec::new(),
         }
     }
 
@@ -327,6 +583,15 @@ impl Fixture {
             },
         });
         loop {
+            if self.current.is_none()
+                && let Some(order) = self.halted.take()
+            {
+                Self::emit(&AdapterEvent::Halted {
+                    order,
+                    runs: None,
+                    background: Vec::new(),
+                });
+            }
             let now = Instant::now();
             let wait = self
                 .timers
@@ -351,6 +616,7 @@ impl Fixture {
             for (_, timer) in due {
                 match timer {
                     Timer::Complete(turn) => self.complete(&turn),
+                    Timer::Text(turn, number) => self.text(&turn, number),
                     Timer::Hook(revision) => self.hook(revision),
                     Timer::Prepared(turn) => {
                         if self.current.as_ref().is_some_and(|c| c.turn == turn) {
@@ -358,6 +624,23 @@ impl Fixture {
                         }
                     }
                     Timer::Interrupted(turn) => self.confirm_interrupt(&turn),
+                    Timer::Background(task) => {
+                        self.record.background_ended.push(task.clone());
+                        self.persist();
+                        Self::emit(&AdapterEvent::Background {
+                            tasks: Vec::new(),
+                            ids: Vec::new(),
+                            told: vec![task.clone()],
+                            ended: vec![TaskEnded {
+                                id: Some(task.clone()),
+                                task,
+                                status: None,
+                                exit_code: None,
+                                path: None,
+                                untold: false,
+                            }],
+                        });
+                    }
                 }
             }
         }
@@ -383,10 +666,24 @@ impl Fixture {
                 *config,
                 &recovering,
             ),
-            Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
+            // The reference harness has no context to compact (1.13).
+            Request::Prepare { turn, inputs, .. } => self.prepare(turn, inputs),
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => self.interrupt(&turn),
+            // The fixture runs no tool: a committed turn is always at rest.
+            Request::InterruptAtRest { turn } if self.profile.caps.interrupt_at_rest => {
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.turn == turn && c.committed)
+                {
+                    self.interrupt(&turn);
+                }
+            }
+            // Nor does it compact, so it asks for nothing back.
+            Request::InterruptAtRest { .. } | Request::Restore { .. } => {}
+            Request::Halt { order, on } => self.halted = on.then_some(order),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 self.goal = goal;
@@ -428,14 +725,39 @@ impl Fixture {
                 request: _,
                 decision,
             } => match decision {
-                ContinuationDecision::Continue { turn } => {
+                ContinuationDecision::Continue { turn, .. } => {
+                    // A goal turn consults on its first continuation (#1778).
+                    let consult = self.goal_consult.take();
+                    let mut waiting = 0;
+                    if let Some(to) = consult {
+                        let call = RequestId::new(self.next("call"));
+                        self.calls.insert(call.clone(), turn.clone());
+                        waiting = 1;
+                        Self::emit(&AdapterEvent::ControllerCall {
+                            call,
+                            turn: Some(turn.clone()),
+                            op: ControllerOp::Consult {
+                                to: ConversationId::new(to),
+                                question: strip(&self.goal.objective),
+                                scope: ConsultScope::Conversation,
+                                visibility: Visibility::Private,
+                            },
+                        });
+                    }
+                    // Its objective says how long a step takes, whoever starts
+                    // it: this stop hook, or the core with its own prompt.
+                    let Directives { slow_ms, hold, .. } = parse(&self.goal.objective);
                     self.current = Some(Current {
                         turn: turn.clone(),
                         inputs: Vec::new(),
                         steered: Vec::new(),
-                        directives: Directives::default(),
+                        directives: Directives {
+                            slow_ms,
+                            hold,
+                            ..Directives::default()
+                        },
                         committed: true,
-                        waiting: 0,
+                        waiting,
                         consulted: None,
                         continuation: true,
                         lost: false,
@@ -450,10 +772,12 @@ impl Fixture {
                         committed: true,
                     });
                     self.persist();
-                    self.timers.push((
-                        Instant::now() + Duration::from_millis(30),
-                        Timer::Complete(turn),
-                    ));
+                    if !hold {
+                        self.timers.push((
+                            Instant::now() + Duration::from_millis(slow_ms.unwrap_or(30)),
+                            Timer::Complete(turn),
+                        ));
+                    }
                 }
                 ContinuationDecision::Refuse { .. } => {}
             },
@@ -472,6 +796,9 @@ impl Fixture {
                     }
                     if let ControllerReply::Refused { reason } = &reply {
                         c.consulted = Some(format!("refused:{reason:?}"));
+                    }
+                    if let ControllerReply::WhichMessage { messages } = &reply {
+                        c.consulted = Some(format!("refused:which of {}", messages.len()));
                     }
                 }
             }
@@ -517,6 +844,13 @@ impl Fixture {
         if let Ok(lock) = File::create(self.state_dir.join(format!("native-{safe}.lock"))) {
             let _ = lock.lock();
             self.lock = Some(lock);
+        }
+        // The models a harness lists, as the kit reports them: the lines of a
+        // file of the test. Without it this harness gives no list.
+        if let Ok(names) = std::fs::read_to_string(self.state_dir.join("harness-models")) {
+            let names: Vec<&str> = names.lines().collect();
+            let list = serde_json::json!({ "harness": self.harness, "models": names });
+            let _ = std::fs::write(self.state_dir.join("models.json"), list.to_string());
         }
         let path = self.state_dir.join(format!("native-{safe}.json"));
         self.record = load(&path).unwrap_or_else(|| NativeRecord {
@@ -569,7 +903,16 @@ impl Fixture {
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let directives = parse(&text);
+        // The deploy canary follows nothing it reads.
+        let directives = if self.profile.name == CANARY {
+            Directives::default()
+        } else {
+            parse(
+                &self
+                    .given("directives.json", |w| text.starts_with(w))
+                    .unwrap_or(text),
+            )
+        };
         if directives.repeat_continuations {
             self.record.repeat = true;
         }
@@ -589,7 +932,9 @@ impl Fixture {
                 turn,
                 result: TurnResult::RefusedBeforeWork {
                     reason: RefusalReason::Quota,
-                    reset: Some(daimon_core::ids::Timestamp::now().plus(600)),
+                    reset: Some(
+                        daimon_core::ids::Timestamp::now().plus(directives.quota_ms.unwrap_or(600)),
+                    ),
                 },
                 ran_tool: Some(false),
                 stopped_early: None,
@@ -661,6 +1006,7 @@ impl Fixture {
                 attempt: input.attempt.clone(),
                 via: "submit".into(),
                 text: input.text.clone(),
+                options: self.options.clone(),
             });
             attempts.push((input.attempt.clone(), SteerAck::Incorporated));
         }
@@ -698,6 +1044,16 @@ impl Fixture {
             self.current = Some(c);
             return;
         }
+        if c.directives.fail {
+            self.record_outcome(turn, &TurnResult::Uncertain);
+            Self::emit(&AdapterEvent::Outcome {
+                turn: turn.clone(),
+                result: TurnResult::Uncertain,
+                ran_tool: Some(true),
+                stopped_early: None,
+            });
+            return;
+        }
         if c.directives.quota_after_work && self.once("quota_after_work", &first) {
             let spend = Spend {
                 tokens: 1234,
@@ -706,6 +1062,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Work {
                 turn: turn.clone(),
                 spend,
+                tools: None,
             });
             let result = TurnResult::interrupted(InterruptCause::QuotaAfterWork {
                 observed_spend: spend.tokens,
@@ -719,7 +1076,10 @@ impl Fixture {
             });
             return;
         }
-        if let Some((to, scope)) = c.directives.consult.clone() {
+        let (asked, scope) = (c.directives.consult.clone()).unzip();
+        let asked = asked.unwrap_or_default();
+        for to in asked.split('+').filter(|to| !to.is_empty()) {
+            let scope = scope.unwrap_or(ConsultScope::Conversation);
             let call = RequestId::new(self.next("call"));
             self.calls.insert(call.clone(), turn.clone());
             c.waiting += 1;
@@ -732,19 +1092,39 @@ impl Fixture {
             if let Some(human) = &c.directives.consulted_private {
                 let _ = write!(question, " [fixture:private={human}]");
             }
+            if let Some(script) = &c.directives.consulted_script {
+                let _ = write!(question, " [fixture:script={script}]");
+            }
             if let Some(ms) = c.directives.consulted_slow {
                 let _ = write!(question, " [fixture:slow={ms}]");
             }
+            let mut visibility = Visibility::Private;
+            if c.directives.hand_over {
+                visibility = Visibility::Shared;
+            }
+            let to = ConversationId::new(to);
             Self::emit(&AdapterEvent::ControllerCall {
                 call,
                 turn: Some(turn.clone()),
-                op: ControllerOp::Consult {
-                    to: ConversationId::new(to),
-                    question,
-                    scope,
-                    visibility: Visibility::Private,
+                op: if c.directives.hand_over {
+                    ControllerOp::HandOver {
+                        to,
+                        message: None,
+                        scope,
+                        visibility,
+                    }
+                } else {
+                    ControllerOp::Consult {
+                        to,
+                        question,
+                        scope,
+                        visibility,
+                    }
                 },
             });
+        }
+        if let Some(to) = c.directives.goal_consult.clone() {
+            self.goal_consult = Some(to);
         }
         if let Some(objective) = c.directives.goal.clone() {
             let call = RequestId::new(self.next("call"));
@@ -766,6 +1146,26 @@ impl Fixture {
                 op: ControllerOp::GoalClear,
             });
         }
+        for op in own_work(&c.directives, &c.inputs) {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op,
+            });
+        }
+        if let Some(name) = c.directives.create_topic.clone() {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::CreateTopic { name },
+            });
+        }
         if c.directives.env_probe {
             c.hook_output = Some(self.run_hook());
         }
@@ -775,15 +1175,64 @@ impl Fixture {
                 text,
             });
         }
-        let hold = c.directives.hold;
-        let delay = c.directives.slow_ms.unwrap_or(40);
+        let hold = c.directives.hold || !c.directives.texts.is_empty();
+        let texts = c.directives.texts.len();
+        let slow = c.directives.slow_ms;
+        let delay = slow.unwrap_or(40);
         self.current = Some(c);
+        match slow {
+            _ if texts == 0 => {}
+            None => self.text(turn, 0),
+            Some(ms) => self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Text(turn.clone(), 0),
+            )),
+        }
         if !hold {
             self.timers.push((
                 Instant::now() + Duration::from_millis(delay),
                 Timer::Complete(turn.clone()),
             ));
         }
+    }
+
+    /// Completes one of the messages of `texts`, and sets when the next one, or
+    /// the end of the turn, comes.
+    fn text(&mut self, turn: &TurnId, number: u32) {
+        let Some(c) = self.current.as_ref().filter(|c| &c.turn == turn) else {
+            return;
+        };
+        let texts = &c.directives.texts;
+        let Some(text) = texts.get(number as usize) else {
+            return;
+        };
+        Self::emit(&AdapterEvent::Message {
+            turn: turn.clone(),
+            number,
+            text: text.clone(),
+        });
+        if c.directives.tools.is_some() {
+            Self::emit(&AdapterEvent::Work {
+                turn: turn.clone(),
+                spend: Spend::default(),
+                tools: c.directives.tools,
+            });
+        }
+        if let Some(next) = (texts.get(number as usize + 1)).filter(|_| c.directives.typed) {
+            Self::emit(&AdapterEvent::Progress {
+                turn: turn.clone(),
+                text: next.chars().take(next.chars().count() / 2).collect(),
+            });
+        }
+        let (after, next) = if number as usize + 1 < texts.len() {
+            let every = c.directives.every_ms.unwrap_or(100);
+            (every, Timer::Text(turn.clone(), number + 1))
+        } else {
+            let linger = c.directives.linger_ms.unwrap_or(40);
+            (linger, Timer::Complete(turn.clone()))
+        };
+        self.timers
+            .push((Instant::now() + Duration::from_millis(after), next));
     }
 
     /// Runs a helper the way a harness launches hooks: with its environment
@@ -823,12 +1272,14 @@ impl Fixture {
             Self::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Declined,
+                unread: false,
             });
         };
         if self.profile.steer != SteerMode::Incorporate {
             decline(input.attempt);
             return;
         }
+        let told = self.given("directives.json", |w| input.text.contains(w));
         let Some(c) = self
             .current
             .as_mut()
@@ -845,12 +1296,27 @@ impl Fixture {
             c.late_acks.push(input.attempt.clone());
         }
         c.steered.push(input.clone());
+        let acts = parse(told.as_deref().unwrap_or(&input.text));
+        if acts.acts {
+            for op in own_work(&acts, std::slice::from_ref(&input)) {
+                self.seq += 1;
+                let call = RequestId::new(format!("steered-{}", self.seq));
+                self.calls.insert(call.clone(), turn.clone());
+                c.waiting += 1;
+                Self::emit(&AdapterEvent::ControllerCall {
+                    call,
+                    turn: Some(turn.clone()),
+                    op,
+                });
+            }
+        }
         self.record.history.push(Received {
             turn: turn.clone(),
             original: input.original.0.clone(),
             attempt: input.attempt.clone(),
             via: "steer".into(),
             text: input.text.clone(),
+            options: self.options.clone(),
         });
         if let Some(t) = self.record.turns.iter_mut().find(|t| &t.turn == turn) {
             t.attempts
@@ -862,6 +1328,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack: SteerAck::Incorporated,
+                unread: false,
             });
         }
     }
@@ -927,20 +1394,53 @@ impl Fixture {
         vec![TurnFile {
             path: path.display().to_string(),
             name: name.clone(),
-            media_type: if name.contains(".png") {
-                "image/png".into()
-            } else {
-                "application/octet-stream".into()
-            },
+            media_type: match name.rsplit_once('.').map_or("", |(_, end)| end) {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "mp4" => "video/mp4",
+                "mov" => "video/quicktime",
+                "mp3" => "audio/mpeg",
+                "m4a" => "audio/mp4",
+                "wav" => "audio/wav",
+                _ => "application/octet-stream",
+            }
+            .into(),
             bytes,
             digest: daimon_core::files::digest(body),
             audience: None,
         }]
     }
 
+    /// What `answers.json` says to one of this turn's inputs.
+    fn given_answer(&self, c: &Current) -> Option<String> {
+        (c.inputs.iter()).find_map(|i| self.given("answers.json", |w| i.text.contains(w)))
+    }
+
+    /// What that file says of a text, by its WORDS (`says`).
+    fn given(&self, file: &str, says: impl Fn(&str) -> bool) -> Option<String> {
+        let file = std::fs::read_to_string(self.state_dir.join(file)).ok()?;
+        let said: HashMap<String, String> = serde_json::from_str(&file).ok()?;
+        said.into_iter().find(|(w, _)| says(w)).map(|(_, a)| a)
+    }
+
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
+        if self.profile.name == CANARY {
+            let asked = c.inputs.iter().find_map(|i| canary_nonce(&i.text));
+            return vec![ResultPart {
+                text: asked.map_or(CANARY_EXPLANATION.into(), |n| format!("Canary reply {n}")),
+                audience: None,
+            }];
+        }
         if c.continuation && parse(&self.goal.objective).reply_empty {
             return Vec::new();
+        }
+        if !c.directives.texts.is_empty() {
+            return (c.directives.texts.iter())
+                .map(|text| ResultPart {
+                    text: text.clone(),
+                    audience: None,
+                })
+                .collect();
         }
         let earlier = self
             .record
@@ -957,7 +1457,9 @@ impl Fixture {
                 self.record.continuations + 1
             )
         } else if let Some(reply) = &c.directives.reply {
-            reply.clone()
+            as_script(reply)
+        } else if let Some(answer) = self.given_answer(c) {
+            answer
         } else if let Some(consulted) = &c.consulted {
             format!("Consulting ({consulted}); I will answer when it returns.")
         } else {
@@ -1054,6 +1556,21 @@ impl Fixture {
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
+        if let Some(ms) = c.directives.background_ms {
+            // Started by the turn, it goes on after it (#1846): reported as
+            // the turn ends, before its outcome.
+            let task = format!("fixture task of {turn}");
+            Self::emit(&AdapterEvent::Background {
+                tasks: vec![task.clone()],
+                ids: vec![task.clone()],
+                ended: Vec::new(),
+                told: Vec::new(),
+            });
+            self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Background(task),
+            ));
+        }
         self.current = None;
         let ran_tool = continuation && self.record.tool_steps;
         if continuation {
@@ -1085,6 +1602,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Incorporated,
+                unread: false,
             });
         }
         if let Some(text) = external {

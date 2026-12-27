@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::journal::safe;
 use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport, Waited,
 };
 use daimon_core::contract::{
-    AdapterEvent, Capabilities, ControllerOp, ControllerReply, GoalView, InterruptSupport, Request,
-    TurnInput,
+    AdapterEvent, Capabilities, CompactionSupport, ControllerOp, ControllerReply, GoalView,
+    InterruptSupport, Request, TurnInput,
 };
 use daimon_core::ids::{AttemptId, ConversationId, RequestId};
 use daimon_core::model::Spend;
@@ -48,8 +48,9 @@ const SETTLE: Duration = Duration::from_secs(2);
 const GOAL_WAIT: Duration = Duration::from_secs(2);
 /// The one model of the Contributor subscription.
 const MODEL: &str = "muse-wonder-1.0-contributor";
-/// The entry's limit for the owner's words, and the kit's line.
-const MAX_IDENTITY_BYTES: usize = 16 * 1024 + 2 + daimon_adapter_kit::files::RULE.len();
+/// The kit's limit for the standing text (the owner's words, the body's
+/// orientation and block, the kit's line).
+const MAX_IDENTITY_BYTES: usize = daimon_adapter_kit::context::MAX_STANDING_BYTES;
 const PAGE: usize = 500;
 const MAX_PAGES: usize = 200;
 
@@ -168,8 +169,8 @@ fn start_refused(error: &Value) -> End {
     }
 }
 
-/// The items that are work of a turn. Reasoning, notices, compactions and the
-/// reminders Muse adds to each turn by itself are only signs of life.
+/// The items that are work of a turn. Reasoning, notices and the reminders
+/// Muse adds to each turn by itself are only signs of life.
 fn is_tool(item: &Value) -> bool {
     matches!(
         item["kind"].as_str(),
@@ -239,7 +240,7 @@ impl Muse {
         }
         self.shutdown(kit);
         let conversation = ConversationId::new(&self.conversation);
-        let mut offer = kit.mcp_servers("muse", &self.mcp, &conversation);
+        let mut offer = kit.mcp_servers(&self.mcp, &conversation);
         let args = self.serve_args(kit, &mut offer)?;
         let mut p = kit.spawn_tree(&args, cwd)?;
         let hello = kit
@@ -696,6 +697,10 @@ impl Muse {
             self.used |= over;
             return;
         }
+        // In a turn or between two; one that failed took nothing away.
+        if over && item["kind"] == "compaction" && item["outcome"] == "compacted" {
+            out.push(Native::Compacted);
+        }
         if is_tool(item) {
             self.track(id, item, over);
         }
@@ -917,8 +922,9 @@ fn ask_goal(kit: &mut Kit) -> Option<GoalView> {
     match kit.wait_msg(
         GOAL_WAIT,
         |m| matches!(m, Msg::Request(Request::Controller { call: c, .. }) if *c == call),
+        |_| false,
     ) {
-        Some(Msg::Request(Request::Controller {
+        Waited::Took(Msg::Request(Request::Controller {
             reply: ControllerReply::Ok { goal, .. },
             ..
         })) => goal,
@@ -940,6 +946,7 @@ impl Backend for Muse {
             work_receipt: true,
             controller_tools: true,
             attachments: IMAGES.map(String::from).to_vec(),
+            compaction: Some(CompactionSupport { at_once: false }),
             ..Capabilities::default()
         })
     }

@@ -5,12 +5,30 @@
 //! ```text
 //! daimon-engine-flag STORE owner KEY
 //! daimon-engine-flag STORE owners
-//! daimon-engine-flag STORE assign KEY old|new
+//! daimon-engine-flag STORE waiting
+//! daimon-engine-flag STORE opener-worked
+//! daimon-engine-flag STORE new-topics
+//! daimon-engine-flag STORE bot-write BOT
+//! daimon-engine-flag STORE bot-limited BOT SECONDS
+//! daimon-engine-flag acceptance
+//! daimon-engine-flag acceptance KEY REPORT
+//! daimon-engine-flag STORE birth KEY REPORT
+//! daimon-engine-flag STORE class KEY REPORT
+//! daimon-engine-flag STORE common KEY REPORT
+//! daimon-engine-flag STORE classes
+//! daimon-engine-flag STORE class-stop CLASS WHY
+//! daimon-engine-flag STORE class-go CLASS
+//! daimon-engine-flag STORE accepted ID REPORT
+//! daimon-engine-flag STORE assign KEY old
+//! daimon-engine-flag STORE assign KEY new REPORT
 //! daimon-engine-flag STORE handover KEY
 //! daimon-engine-flag STORE journal KEY
 //! daimon-engine-flag STORE history KEY
 //! daimon-engine-flag STORE obligations KEY
-//! daimon-engine-flag STORE begin KEY old|new LEASE_MS
+//! daimon-engine-flag STORE begin KEY old LEASE_MS
+//! daimon-engine-flag STORE begin KEY new LEASE_MS REPORT
+//! daimon-engine-flag STORE may-move SECONDS [KEY...]
+//! daimon-engine-flag STORE moves
 //! daimon-engine-flag STORE renew ID LEASE_MS
 //! daimon-engine-flag STORE at-rest ID
 //! daimon-engine-flag STORE writer ID none|not-declared|EVIDENCE
@@ -23,14 +41,38 @@
 //! daimon-engine-flag STORE abort ID REASON
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
+//! daimon-engine-flag STORE alert KEY DEDUP TEXT
 //! daimon-engine-flag STORE recover
 //! ```
+//!
+//! What gives a conversation to the new core (`assign KEY new`, `begin KEY
+//! new`, and the flip of such a handover) refuses without the conversation's
+//! acceptance report for this binary's commit (`scripts/topic_acceptance.py`).
+//! `begin KEY old`, `abort`, `stop` and `recover` never ask for one.
+//! `acceptance` alone prints what a report is made for; with KEY and REPORT it
+//! judges one and moves nothing. `birth` judges the report of a topic that was
+//! born on the new core, before its entry starts: a row not shown is open at its
+//! birth, and it refuses for one that moved, which this store says, or that the
+//! old engine served, which it reads in the store that the old engine named here.
+//!
+//! `class` says which class the topic of a report is of and judges it for all
+//! of that class in this release; `common` does it for a topic with no history,
+//! the class of one that a person opens. `accepted` gives a handover that began
+//! without a report its acceptance: that of the topic's class, or, with a report
+//! of its own (`--own`), the topic's alone.
+//!
+//! `alert` gives a conversation something to act on, as the alerts module's
+//! message: it waits in the journal of whichever engine owns it and begins a
+//! turn there. The same DEDUP is given once.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
-use daimon_engine_flag::{ConversationKey, Engine, FlagError, FlagStore, WriterEvidence};
+use daimon_engine_flag::acceptance::{self, Accepted};
+use daimon_engine_flag::{
+    BotBudget, ConversationKey, Engine, FlagError, FlagStore, WriterEvidence,
+};
 use serde_json::{Value, json};
 
 fn now() -> u64 {
@@ -56,6 +98,82 @@ fn value<T: serde::Serialize>(r: Result<T, FlagError>) -> Result<Value, String> 
         .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
 }
 
+/// The report at `args[n]`, judged for moving `key` to `to`: nothing for a
+/// move to the old engine.
+fn gate(
+    key: &ConversationKey,
+    to: Engine,
+    args: &[String],
+    n: usize,
+) -> Result<Option<Accepted>, String> {
+    if to == Engine::Old {
+        return Ok(None);
+    }
+    let path = args
+        .get(n)
+        .ok_or_else(|| acceptance::without_report(key.as_str()))?;
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    acceptance::accepted(key.as_str(), &report, now()).map(Some)
+}
+
+/// `acceptance`: what a report is made for, or the judgement of one.
+fn judged(args: &[String]) -> Result<Value, String> {
+    if args.len() == 1 {
+        return Ok(acceptance::wanted());
+    }
+    let key = ConversationKey::new(arg(args, 1)?);
+    serde_json::to_value(gate(&key, Engine::New, args, 2)?).map_err(|e| e.to_string())
+}
+
+/// The flip. A handover into the new core that did not begin under a report
+/// of this release does not flip; it can still be aborted.
+fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
+    match store.unaccepted(id, t).map_err(|e| e.to_string())? {
+        Some(why) => Err(format!(
+            "handover {id} does not flip: {why}; abort it and begin again, with a new report of this release"
+        )),
+        None => value(store.flip(id, now)),
+    }
+}
+
+/// The acceptance of the class of the topic that a report is of. `common`: of
+/// one with no history.
+fn classed(
+    store: &FlagStore,
+    key: &ConversationKey,
+    path: &str,
+    common: bool,
+) -> Result<Accepted, String> {
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let topic = acceptance::class(key.as_str(), &report, now())?;
+    if common && store.old_history(key)? > 0 {
+        return Err(format!(
+            "{key} is no common topic: the old engine served it"
+        ));
+    }
+    store
+        .class_accepted(topic, now())
+        .map_err(|e| e.to_string())
+}
+
+/// `birth`: the judgement of a topic that was born on the new core.
+fn birth(store: &FlagStore, key: &ConversationKey, path: &str) -> Result<Value, String> {
+    if !store.born(key).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "{key} was not born on the new core: it moves, with the report of a move"
+        ));
+    }
+    let served = store.old_history(key)?;
+    if served > 0 {
+        return Err(format!(
+            "{key} was not born on the new core: the old engine served it ({served}). It moves, with the report of a move"
+        ));
+    }
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let born = acceptance::born(key.as_str(), &report, now())?;
+    serde_json::to_value(born).map_err(|e| e.to_string())
+}
+
 fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     let t = now();
     let cmd = arg(args, 0)?;
@@ -63,20 +181,77 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     match cmd {
         "owner" => value(store.owner(&key()?)),
         "owners" => value(store.owners()),
+        "waiting" => value(store.waiting()),
+        // The opener of the topics born here (scripts/topic/open_topic.py):
+        // that it works, and its writes in the budget every entry shares.
+        "opener-worked" => value(store.opener_worked(now())),
+        "bot-write" => value(store.bot_write(arg(args, 1)?, now(), false, BotBudget::TELEGRAM)),
+        "bot-limited" => {
+            let until = now().saturating_add(num(args, 2)?.saturating_mul(1_000));
+            value(store.bot_rate_limited(arg(args, 1)?, until))
+        }
+        "birth" => birth(store, &key()?, arg(args, 2)?),
+        "class" => value(Ok(classed(store, &key()?, arg(args, 2)?, false)?)),
+        "common" => {
+            let accepted = classed(store, &key()?, arg(args, 2)?, true);
+            // Refused, the one of an earlier release does not stand for it.
+            let class = accepted.as_ref().ok().and_then(|a| a.class.as_deref());
+            store.common_topic(class).map_err(|e| e.to_string())?;
+            value(Ok(accepted?))
+        }
+        "classes" => value(store.classes()),
+        "class-stop" => value(store.class_stop(arg(args, 1)?, Some(arg(args, 2)?), t)),
+        "class-go" => value(store.class_stop(arg(args, 1)?, None, t)),
+        "accepted" => {
+            let id = arg(args, 1)?;
+            let path = arg(args, 2)?;
+            let key = store
+                .handover_named(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no handover {id} in progress"))?
+                .conversation;
+            let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let accepted = if acceptance::own(&report) {
+                acceptance::accepted(key.as_str(), &report, now())?
+            } else {
+                classed(store, &key, path, false)?
+            };
+            value(store.accept(id, &accepted, now()).map(|()| accepted))
+        }
         // A conversation created for an engine owns it from its creation
         // (refused once anything of it is recorded: that moves only by R2).
-        "assign" => value(store.assign(
-            &key()?,
-            Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?,
-            t,
-        )),
+        "assign" => {
+            let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
+            let accepted = gate(&key()?, to, args, 3)?;
+            value(store.assign_with(&key()?, to, now, accepted.as_ref()))
+        }
         "handover" => value(store.handover(&key()?)),
         "journal" => value(store.journal(&key()?)),
         "history" => value(store.history(&key()?)),
         "obligations" => value(store.obligation_events(&key()?)),
         "begin" => {
             let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
-            value(store.begin(&key()?, to, t, num(args, 3)?))
+            let lease = num(args, 3)?;
+            let accepted = gate(&key()?, to, args, 4)?;
+            value(store.begin_with(&key()?, to, t, lease, accepted.as_ref()))
+        }
+        // The mover (scripts/topic/open_topic.py): the conversations of the old
+        // engine that move at their next message for so long, and no other;
+        // and what became of the moves that began so.
+        "may-move" => {
+            let until = t.saturating_add(num(args, 1)?.saturating_mul(1_000));
+            let keys: Vec<_> = args[2..].iter().map(ConversationKey::new).collect();
+            value(store.may_move(&keys, until))
+        }
+        "moves" => value(store.moves_by_message()),
+        // The mover again, on each of its ticks: whether the old engine is
+        // switched off, and what this person said that waits for it.
+        "held" => {
+            let human = arg(args, 1)?.parse().map_err(|_| "HUMAN is no number")?;
+            store.mover_looked(t).map_err(|e| e.to_string())?;
+            let off = store.is_off().map_err(|e| e.to_string())?;
+            let held = if off { store.held(human) } else { Ok(Vec::new()) };
+            Ok(json!({"off": off, "held": held.map_err(|e| e.to_string())?}))
         }
         "renew" => value(store.renew(arg(args, 1)?, t, num(args, 2)?)),
         "at-rest" => value(store.at_rest(arg(args, 1)?, t)),
@@ -94,7 +269,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "positioned" => value(store.positioned(arg(args, 1)?, t)),
         "imported" => value(store.imported(arg(args, 1)?, t)),
         "verified" => value(store.verified(arg(args, 1)?, arg(args, 2)? == "clean", t)),
-        "flip" => value(store.flip(arg(args, 1)?, t)),
+        "flip" => flip(store, arg(args, 1)?, t),
         "release" => value(store.release(arg(args, 1)?, t)),
         "abort" => value(store.abort(arg(args, 1)?, arg(args, 2)?, t)),
         "stop" => value(store.stop(&key()?, t)),
@@ -112,6 +287,14 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             let payload: Value = serde_json::from_str(arg(args, 6)?).map_err(|e| e.to_string())?;
             value(store.admit(&key()?, receiving, entry, kind, arg(args, 5)?, &payload, t))
         }
+        "alert" => value(store.journal_for_owner(
+            &key()?,
+            daimon_engine_flag::EntryPoint::Alert,
+            daimon_engine_flag::IngressKind::Return,
+            arg(args, 2)?,
+            &json!({"module": "alerts", "kind": "alert", "dedup": arg(args, 2)?, "text": arg(args, 3)?}),
+            t,
+        )),
         "recover" => value(store.recover(t)),
         other => Err(format!("unknown command {other}")),
     }
@@ -123,9 +306,17 @@ fn main() {
         eprintln!("usage: daimon-engine-flag STORE COMMAND ...");
         std::process::exit(2);
     };
-    let result = FlagStore::open(Path::new(path))
-        .map_err(|e| e.to_string())
-        .and_then(|mut store| command(&mut store, &args[1..]));
+    let result = if path == "acceptance" {
+        judged(&args)
+    } else if args.get(1).is_some_and(|a| a == "new-topics") {
+        // Whether they open by themselves here, as `/v1/health` says it. A
+        // report asks it of the live store, before its release is installed.
+        value(FlagStore::read_only(Path::new(path)).and_then(|s| s.new_topics(now())))
+    } else {
+        FlagStore::open(Path::new(path))
+            .map_err(|e| e.to_string())
+            .and_then(|mut store| command(&mut store, &args[1..]))
+    };
     match result {
         Ok(v) => println!("{v}"),
         Err(e) => {

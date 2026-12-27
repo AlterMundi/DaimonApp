@@ -23,6 +23,19 @@ const FILE_BYTES: u64 = 64 * 1024;
 /// belongs to an earlier episode and is not shown.
 const FRESH_SLACK_SECONDS: i64 = 300;
 
+/// A resumed Claude console session that the pool could not place on the slot
+/// of the login that started it, so Claude Code's account-owner dialog would
+/// (or did) hold it. Nothing is ever chosen in that dialog.
+const OWNER_DIALOG: &str = "console_account_owner_dialog";
+/// What is true of that failure and what can be done about it.
+const OWNER_DIALOG_EXIT: &str = "\nThis session was started by a Claude login other than the one of \
+its current pool slot. The pool runs such a session on its owner's slot, and waits for that slot's \
+reset when it is limited; it failed here because it could not: the owner's login is in no pool slot \
+(pool journal: owner_outside_pool), or the owner or a slot's login could not be read and the pin was \
+kept (owner_unknown). Exits: `/new` in that topic starts a fresh native session there at once; or add \
+the owner's login to the pool (or repair the unreadable record), after which the next turn moves the \
+session to its owner's slot by itself.";
+
 /// Whether a general delivery id carries one of these alerts.
 pub(super) fn delivery(id: &str) -> bool {
     [KIND, super::identity_alerts::KIND].iter().any(|kind| {
@@ -262,6 +275,9 @@ work; otherwise answer with at most one short line.",
                     ""
                 },
             );
+            if alert.reason == OWNER_DIALOG {
+                out.push_str(OWNER_DIALOG_EXIT);
+            }
             if let Some(startup) = &evidence.startup {
                 out.push_str(&format!("\nConsole start failure: {startup}."));
             }
@@ -417,6 +433,18 @@ CLAUDE_EXITED=1
         assert!(!resolved.contains("CLAUDE_EXITED"));
         let bare = packet(&alert(TopicAlertStage::Open), &ConsoleEvidence::default());
         assert!(bare.contains("No console screen of this episode was retained."));
+        assert!(!bare.contains("owner_outside_pool"));
+        let mut owner = alert(TopicAlertStage::Open);
+        owner.reason = OWNER_DIALOG.into();
+        let owner = packet(&owner, &ConsoleEvidence::default());
+        for expected in [
+            "Failure reason: console_account_owner_dialog (its console could not start or a dialog held it)",
+            "the owner's login is in no pool slot",
+            "`/new` in that topic starts a fresh native session there at once",
+            "the next turn moves the session to its owner's slot by itself",
+        ] {
+            assert!(owner.contains(expected), "{expected} missing: {owner}");
+        }
         assert!(delivery(
             "topic_failure_alert:topic-failures-41-9001:open@1"
         ));

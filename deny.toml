@@ -16,6 +16,9 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    # webpki-roots (Mozilla's root certificates as data, through reqwest and
+    # rustls): a permissive data license, no copyleft or field restriction.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 

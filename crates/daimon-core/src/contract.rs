@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, Spend, TurnResult, Visibility,
+    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, ReportState, Spend, TurnResult,
+    Visibility,
 };
 
 /// A semantic version of the contract.
@@ -28,10 +29,16 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 10,
+    minor: 26,
 };
 
 impl ContractVersion {
+    /// Whether an adapter of this version reads the `note` of an allowed
+    /// continuation; an older one drops it.
+    pub(crate) fn reads_notes(self) -> bool {
+        (self.major, self.minor) >= (1, 17)
+    }
+
     /// True when an adapter declaring `self` can serve this core.
     pub fn compatible_with(self, core: ContractVersion) -> bool {
         self.major == core.major
@@ -94,6 +101,70 @@ pub struct Capabilities {
     /// was not written for (J4).
     #[serde(default)]
     pub part_audiences: bool,
+    /// The adapter can stop a turn at rest (1.11): once nothing that the turn
+    /// started still runs, so that no command, tool or work in the background
+    /// is cut ([`Request::InterruptAtRest`]). Without `steer`, the core
+    /// emulates a steer with it: a person's message that comes while a turn
+    /// runs ends that turn at rest, and runs at once in the next one, led by
+    /// [`DURING_TURN`].
+    #[serde(default)]
+    pub interrupt_at_rest: bool,
+    /// The adapter knows everything its harness runs, also a turn that nobody
+    /// gave it (work in the background woke it, a subagent goes on), stops it
+    /// and says when no turn runs (1.15, [`Request::Halt`]). Without it a
+    /// Stop answers only for the turns the core gave, and says so.
+    #[serde(default)]
+    pub halt: bool,
+    /// The adapter reports the harness's own background work (tasks,
+    /// subagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:
+    /// it does not, and the session is told so when it registers a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundSupport>,
+    /// The adapter reports the harness's own compactions
+    /// ([`AdapterEvent::Compacted`], 1.24). Absent: it does not, and nothing
+    /// is given back after one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSupport>,
+}
+
+/// What an adapter does about the harness's own compactions (1.24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CompactionSupport {
+    /// The harness waits after one for what the core gives back
+    /// ([`AdapterEvent::RestoreRequest`]), before the model goes on.
+    /// Otherwise the next prompt carries it.
+    pub at_once: bool,
+}
+
+/// What an adapter reports of the harness's own background work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackgroundSupport {
+    /// The harness reopens its native session when a task ends, so the model
+    /// hears of it by itself. Otherwise only the core tells it.
+    pub wakes: bool,
+}
+
+/// How one task of the harness ended, as the harness said it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TaskEnded {
+    /// The task, as it was described among the pending ones.
+    pub task: String,
+    /// Its id, as among the pending ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Its status, in the harness's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The harness told nobody and will not (1.16): the subagent that started
+    /// it was gone. The core does not wait for the harness to tell it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
+    /// Where its output is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -130,6 +201,156 @@ pub struct AdapterConfig {
     /// this text. Absent: the name is all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_identity: Option<String>,
+    /// What the entry knows of the body the session serves, for the base
+    /// context the adapter gives the harness after the standing identity.
+    /// Absent: the adapter gives the standing identity alone, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_context: Option<BaseContext>,
+}
+
+/// What the entry tells the adapter of the body a session serves, beside
+/// what the adapter knows itself (its harness, model and workspace and the
+/// conversation it opens). The adapter composes from it a short block after
+/// the standing identity, on open and on resume.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BaseContext {
+    /// The engine that serves the conversation, as the harness is told it.
+    pub engine: String,
+    /// The conversation's title, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_name: Option<String>,
+    /// The owner's DMK writer (a wrapper of `memoryctl.py`), where one is
+    /// configured. Kept for compatibility: the harness is never told a
+    /// wrapper; its DMK line follows the attributed write route
+    /// (`dmk_curate`) the adapter is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmk_writer: Option<String>,
+    /// Who the human paired with this daimon is: one person, whom each
+    /// client of the gateway knows by an identifier of its own (the owner's
+    /// file, else the entry's own paired identifier). Absent: nobody is
+    /// told apart as the paired human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human: Option<Box<PairedHuman>>,
+    /// The owner-configured display name of this body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The embodiment label of each harness's body (daimon-matrix
+    /// `embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,
+    /// derived by the entry from the owner's labels registry through the
+    /// being of the body's DMK binding, its `body_ref` host and the harness.
+    /// The adapter tells the one of the harness it runs, so the label follows
+    /// a harness switch, and only once it accepted that same DMK binding
+    /// (being and body) for the session; a harness without one, or whose
+    /// binding the adapter refuses, has none. Presentation and authorship,
+    /// never identity or authority.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, BodyLabel>,
+}
+
+/// A body's embodiment label and the DMK binding it was derived from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BodyLabel {
+    /// `<being>.<harness>@<host>`.
+    pub label: String,
+    /// The binding's being.
+    pub being_ref: String,
+    /// The binding's body.
+    pub body_ref: String,
+}
+
+/// The parts of an embodiment label as an owner once wrote them in an entry's
+/// configuration (`embodiment_label`). No longer a name source: the labels
+/// registry is the one; an entry only checks these against what it derives.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmbodimentLabel {
+    /// The being's registry name (`compaii`).
+    pub being: String,
+    /// The host (`itaca`).
+    pub host: String,
+    /// How an adapter's harness is written in the label where its own name
+    /// does not read as the harness (`{"adapter name": "label name"}`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub harnesses: std::collections::BTreeMap<String, String>,
+}
+
+impl EmbodimentLabel {
+    /// The label these parts make for the body running `harness`.
+    #[must_use]
+    pub fn of(&self, harness: &str) -> String {
+        let harness = self.harnesses.get(harness).map_or(harness, String::as_str);
+        format!("{}.{harness}@{}", self.being, self.host)
+    }
+}
+
+/// The human paired with a daimon, as its owner describes them: a name and
+/// the identifier each client knows them by.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PairedHuman {
+    /// How the harness names them. Absent: the owner named nobody, and
+    /// they are only "your paired human".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Each client's identifier of them.
+    pub identifiers: Vec<ClientIdentifier>,
+}
+
+/// One client's identifier of a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientIdentifier {
+    /// The client (`telegram`, `web`, `matrix`, ...: a surface's name).
+    pub client: String,
+    /// Its identifier of the person.
+    pub id: String,
+}
+
+impl PairedHuman {
+    /// Who wrote through `client` as `id`: this person, or somebody else.
+    pub fn resolve(&self, client: &str, id: &str) -> Box<Speaker> {
+        let paired = self
+            .identifiers
+            .iter()
+            .any(|c| c.client == client && c.id == id);
+        Box::new(Speaker {
+            client: client.into(),
+            identifier: id.into(),
+            paired,
+            member: false,
+            evidence: None,
+            name: self.name.clone().filter(|_| paired),
+        })
+    }
+}
+
+/// Who wrote a person's original, resolved by the core against the
+/// description of the paired human: the client it came through, that
+/// client's identifier, whether that identifier is the paired human's, and
+/// their name where it is and the owner named them (never guessed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Speaker {
+    /// The client (surface) it came through.
+    pub client: String,
+    /// That client's identifier of the writer, as the gateway authenticated
+    /// it; empty where the door recorded nobody (a member of the tribe).
+    pub identifier: String,
+    /// An unnamed member of the tribe wrote it (a Tribu mention): who is not
+    /// recorded, and it is never the paired human.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
+    /// The identifier is one of the paired human's.
+    pub paired: bool,
+    /// What the door said of the author: carried (authenticated by the
+    /// gateway) or presumed (written by default). Absent: not recorded, and
+    /// so never said to be authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::model::AuthorEvidence>,
+    /// The paired human's name; absent where the identifier is not theirs
+    /// or the owner named nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One original as handed to the harness.
@@ -148,6 +369,22 @@ pub struct TurnInput {
     /// Where a person wrote it (1.10, #1611). Absent: no person did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::model::Surface>,
+    /// What the client they wrote with said of itself and its device (1.23).
+    /// Absent: not known, never to be guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<Box<crate::model::ClientSurface>>,
+    /// Who that person is, where the owner described the paired human
+    /// ([`BaseContext::human`]). Absent: not described, or no person wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Box<Speaker>>,
+    /// Who wrote what that person only forwarded, and when (1.15): quoted
+    /// text and files, not theirs. Absent: they wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<String>,
+    /// What an input that carries a file replies to (1.25); a text's own quote
+    /// is in its kind. Absent: nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<String>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.
@@ -165,6 +402,28 @@ pub struct GoalView {
     pub revision: u64,
     /// Status; `None` when there is no goal.
     pub status: Option<GoalStatus>,
+    /// The goal is active and waits: `goal waiting: <reason>, wakes on
+    /// <condition>` ([`crate::model::GoalWait::describe`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+}
+
+/// The prompt of a goal continuation: what the harness reads when the core
+/// allows its stop hook to go on, and when the core resumes the goal itself
+/// (after a restart) in a turn of its own.
+pub fn continuation_prompt(objective: &str) -> String {
+    format!("Continue working on the goal: {objective}")
+}
+
+/// What leads a person's message that came while a turn ran, where the
+/// harness cannot take it into that turn: the core ended the turn at rest
+/// ([`Request::InterruptAtRest`]), with nothing it started cut, and runs the
+/// message in the next turn at once (1.11).
+pub const DURING_TURN: &str = "Este mensaje llegó durante un turno activo; el trabajo en curso no se interrumpió. Evaluálo y seguí según tus instrucciones previas y lo que te dice el mensaje.";
+
+/// A person's message as the harness reads it after [`DURING_TURN`].
+pub fn during_turn(text: &str) -> String {
+    format!("{DURING_TURN}\n\n{text}")
 }
 
 /// Why a continuation was refused.
@@ -186,6 +445,10 @@ pub enum ContinuationRefusal {
     /// The loop brake paused the conversation until a human message or a new
     /// external result (1.2, #1636).
     Braked,
+    /// The goal waits for a wake (background work of the harness, a timer or
+    /// a watch of the core, any inbound item): ending the native turn is
+    /// right, and something deterministic reopens it.
+    Waiting,
 }
 
 /// The core's answer to a continuation request.
@@ -196,6 +459,15 @@ pub enum ContinuationDecision {
     Continue {
         /// The continuation turn.
         turn: TurnId,
+        /// What the harness lost when it compacted its context, from the
+        /// core's record: given first in the continuation's prompt (1.13,
+        /// #1802). Absent: nothing to give.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
+        /// What the core says beside the goal, given last in the prompt
+        /// (1.17). Absent: nothing to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Do not continue.
     Refuse {
@@ -215,8 +487,29 @@ pub enum ControllerOp {
     },
     /// Clear (complete) the session's goal.
     GoalClear,
+    /// Pause the session's goal: no continuation runs until it is resumed
+    /// (by the session itself or the human).
+    GoalPause,
+    /// Resume the session's goal: a paused, waiting or braked goal goes on,
+    /// and the core continues it once the conversation may run.
+    GoalResume,
     /// Read the goal.
     GoalGet,
+    /// Park the active goal as waiting until a deterministic wake: no
+    /// continuation becomes a turn meanwhile (core `goal_wait`, #1790).
+    GoalWait {
+        /// Why, as shown to the human.
+        reason: String,
+        /// What wakes it, besides any inbound item.
+        #[serde(default)]
+        on: WaitCondition,
+        /// Wake anyway after this long (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        /// How often a polled condition is checked (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_ms: Option<u64>,
+    },
     /// Consult another conversation on behalf of the turn's original.
     Consult {
         /// The consulted conversation.
@@ -227,6 +520,191 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
+    },
+    /// Hand a message of the paired human over to another conversation, word
+    /// for word (1.26). A call of its own: an earlier core drops it, and never
+    /// sends another message than the one meant.
+    HandOver {
+        /// The conversation that gets it.
+        to: ConversationId,
+        /// Which message, by the id [`ControllerReply::WhichMessage`] gave.
+        /// Absent: the only one of theirs in the turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Its scope.
+        scope: ConsultScope,
+        /// Agreed visibility.
+        visibility: Visibility,
+    },
+    /// Register external work the session started (a CLI worker, a build, a
+    /// job): a commission to a worker of its own. Its end comes back as a
+    /// result, with a goal or without one, also after a restart.
+    Worker {
+        /// Its name, as shown.
+        label: String,
+        /// What marks its end.
+        on: WaitCondition,
+        /// When it is looked at first if it has not ended (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_ms: Option<u64>,
+        /// How often its mark is checked (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_ms: Option<u64>,
+    },
+    /// Say where a commission stands: one this conversation serves (whoever
+    /// asked is told), or one it asked for or started (it is settled).
+    Report {
+        /// Its id, as the core named it. Empty: the one the turn serves.
+        #[serde(default)]
+        commission: String,
+        /// Where it stands. Only `done` and `declined` close it.
+        state: ReportState,
+        /// In words: the result, what is missing, or why not.
+        #[serde(default)]
+        text: String,
+    },
+    /// Something waits for the person (1.17): a commission of this
+    /// conversation, blocked from the start and shown to them. `Report`
+    /// closes it; so can the person, alone.
+    ForPerson {
+        /// What they are asked to do, decide or give access to.
+        what: String,
+        /// What is blocked until then, and why.
+        why: String,
+    },
+    /// Create a topic on this conversation's surface, owned by this core from
+    /// its first moment (#1778). No human original is needed; the result
+    /// comes back to the conversation as an input.
+    CreateTopic {
+        /// The topic's name.
+        name: String,
+    },
+    /// Change another conversation's goal (1.21). The authority is a
+    /// person's, on whose message or goal the turn stands, or the scope the
+    /// owner gave this conversation. Its core applies the change and the
+    /// outcome comes back as a consultation's answer does. An earlier core
+    /// drops the call and changes nothing.
+    TopicGoal {
+        /// The other conversation.
+        to: ConversationId,
+        /// The change.
+        change: TopicGoalChange,
+    },
+    /// Consult another conversation once every condition holds (1.22),
+    /// decided by the core with no model turn. If they do not hold in time
+    /// nothing is sent and the caller is told. A call of its own and not a
+    /// field of `Consult`, so an earlier core drops it and never sends early.
+    HeldConsult {
+        /// Target conversation.
+        to: ConversationId,
+        /// The question.
+        question: String,
+        /// Consulted side's scope.
+        scope: ConsultScope,
+        /// Agreed visibility.
+        visibility: Visibility,
+        /// All of them must hold.
+        when: Vec<HoldCondition>,
+        /// It expires after this long (milliseconds; at most 7 days).
+        until_ms: u64,
+    },
+}
+
+/// A change one conversation asks of another's goal (1.21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum TopicGoalChange {
+    /// Set or replace it.
+    Set {
+        /// Objective.
+        objective: String,
+    },
+    /// Pause it.
+    Pause,
+    /// Resume it.
+    Resume,
+    /// Mark it complete.
+    Clear,
+    /// Change nothing: say what it is, with its revision (1.26).
+    Show,
+    /// Only while the goal is at this revision, so nobody undoes what they
+    /// have not read (1.26). An earlier core reads no such change and is
+    /// asked it in words.
+    IfRevision {
+        /// The revision the caller read.
+        revision: u64,
+        /// The change.
+        then: Box<TopicGoalChange>,
+    },
+}
+
+/// What a held consultation waits for (1.22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldCondition {
+    /// After this long.
+    Time {
+        /// Milliseconds.
+        after_ms: u64,
+    },
+    /// A systemd unit that is no longer active.
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager.
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that appears, or changes after the call.
+    File {
+        /// Absolute path.
+        path: String,
+    },
+    /// Another commission of the caller is done.
+    Commission {
+        /// Its id.
+        commission: String,
+        /// Closed in any way is enough.
+        #[serde(default)]
+        any: bool,
+    },
+}
+
+/// What wakes a goal parked by `goal_wait`, relative to the call; the core
+/// stores it as a [`crate::model::WakeOn`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// Only an inbound item or the deadline.
+    #[default]
+    Message,
+    /// After this long.
+    Time {
+        /// Milliseconds.
+        after_ms: u64,
+    },
+    /// A systemd unit that is no longer active.
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager.
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that appears or changes (absolute path).
+    File {
+        /// Path.
+        path: String,
+    },
+    /// Any of several conditions (of the ones above, not a message).
+    Any {
+        /// The conditions.
+        of: Vec<WaitCondition>,
+    },
+    /// All of several conditions, each at its own moment.
+    All {
+        /// The conditions.
+        of: Vec<WaitCondition>,
     },
 }
 
@@ -240,12 +718,37 @@ pub enum ControllerReply {
         goal: Option<GoalView>,
         /// A consultation opened by the call.
         consultation: Option<crate::ids::ConsultationId>,
+        /// A topic creation the call requested (#1778).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<crate::ids::TopicCreationId>,
+        /// What the session needs to know about it, in words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Refused, with a typed reason.
     Refused {
         /// Why.
         reason: ControllerRefusal,
     },
+    /// Refused: the call hands over a message of the person's and does not say
+    /// which one, or names none of these (1.26).
+    WhichMessage {
+        /// Those it can name.
+        messages: Vec<PersonMessage>,
+    },
+}
+
+/// A message of the paired human that a session can hand over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonMessage {
+    /// Its id.
+    pub id: String,
+    /// How it begins.
+    pub begins: String,
+    /// It is no message of this turn, but the one that the answer read in it
+    /// was asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
 }
 
 /// Why a controller call was refused.
@@ -275,6 +778,25 @@ pub enum ControllerRefusal {
     /// consultations as are allowed, each opened to serve the one before:
     /// answer it without forwarding it (1.7, #1679).
     ConsultationChainTooLong,
+    /// The call's arguments are not acceptable (for example a topic name
+    /// that is empty, too long or has control characters).
+    InvalidArguments,
+    /// The call needs an active goal and there is none.
+    NoGoal,
+    /// The call comes from a continuation of a goal revision that is no
+    /// longer current: the goal was replaced or cleared while the turn ran.
+    /// Nothing was changed (review of #1798, round 4).
+    GoalChanged,
+    /// Another conversation's goal changes only by a person's word or by the
+    /// scope the owner gave to coordinate, and the call has neither (1.21).
+    NoAuthority,
+    /// No commission of this conversation, asked or served, has that id; or
+    /// the turn serves none, or several, and the call names none.
+    NoCommission,
+    /// Only its writer may see the message, so it is not handed over (1.26).
+    PrivateMessage,
+    /// The message has no text to hand over: files, or a sticker (1.26).
+    NoText,
 }
 
 /// How the harness answered a steer.
@@ -379,6 +901,21 @@ pub enum Request {
         turn: TurnId,
         /// Originals.
         inputs: Vec<TurnInput>,
+        /// What the harness lost when it compacted its context, from the
+        /// core's record: the last exchanges with the human, their open
+        /// requests and the decisions they stated. Given before the inputs
+        /// (1.13, #1802). Absent: nothing to give.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
+    },
+    /// The answer to [`AdapterEvent::RestoreRequest`] (1.24): what the harness
+    /// lost when it compacted, given now.
+    Restore {
+        /// The request.
+        request: RequestId,
+        /// As in [`Request::Prepare`]. Absent: nothing is owed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
     },
     /// Second phase of submit: exposure is recorded; send to the model.
     Commit {
@@ -396,6 +933,28 @@ pub enum Request {
     Interrupt {
         /// Turn.
         turn: TurnId,
+    },
+    /// Contract 1.11, where `interrupt_at_rest` is declared: stop that turn
+    /// once the harness took its prompt (accepted) and nothing it started
+    /// still runs (no tool, command, subagent or work in the background that
+    /// a stop would cut, including what the harness was allowed to run and
+    /// has not reported yet, and daemons of its own turns), and not before. Where that
+    /// moment does not come, the turn ends by itself. A later
+    /// [`Request::Interrupt`] stops it at once.
+    InterruptAtRest {
+        /// Turn.
+        turn: TurnId,
+    },
+    /// Contract 1.15, where `halt` is declared: a person stopped the
+    /// conversation. Stop whatever turn the harness runs, whoever opened it,
+    /// and let none that it opens by itself go on, until `on` is false.
+    /// Answered by [`AdapterEvent::Halted`].
+    Halt {
+        /// The Stop this is of. Each Stop has another number for as long as
+        /// the worker lives, and the same one lets go of it.
+        order: u64,
+        /// False: the person resumed it.
+        on: bool,
     },
     /// Mirror the core goal.
     GoalSync {
@@ -510,6 +1069,10 @@ pub enum AdapterEvent {
         turn: TurnId,
         /// Spend so far.
         spend: Spend,
+        /// How many tools run now, for a person to see (1.16, optional).
+        /// Absent: the adapter does not say, and what it said stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<u32>,
     },
     /// A controller call.
     ControllerCall {
@@ -553,6 +1116,38 @@ pub enum AdapterEvent {
         attempt: AttemptId,
         /// Answer.
         ack: SteerAck,
+        /// The harness took it, and its model has not read it yet (1.12,
+        /// optional, #1795): until [`AdapterEvent::SteerRead`] says it did,
+        /// no words or notice of the turn answer its original. Absent: read
+        /// when it is incorporated.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread: bool,
+    },
+    /// The model read this steer (1.12, optional, #1795), before or after
+    /// its answer: from now the words and notices of its turn answer its
+    /// original, and nothing the turn said before.
+    SteerRead {
+        /// Attempt.
+        attempt: AttemptId,
+    },
+    /// Answer to [`Request::Halt`] (1.15), again each time it changes until
+    /// the halt is over: with `runs`, a turn that the core did not give, or a
+    /// subagent, is at work and was asked to stop. Without it, every kind of
+    /// work is known to be over: evidence of the harness now, never an
+    /// assumption, and only for now. An adapter that cannot tell says so in
+    /// `runs`.
+    Halted {
+        /// The Stop it answers: one of an earlier Stop says nothing of the
+        /// one that holds now.
+        order: u64,
+        /// What still runs, in words for a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<String>,
+        /// Work without a model that goes on in the background (a command):
+        /// a Stop does not end it, and a turn that its end opens is told
+        /// (`runs`) and stopped. It ends with the worker.
+        #[serde(default)]
+        background: Vec<String>,
     },
     /// The goal was mirrored.
     GoalSynced {
@@ -586,6 +1181,13 @@ pub enum AdapterEvent {
         /// quiet console is not evidence.
         evidence: Option<String>,
     },
+    /// Where the harness keeps the native session's transcript, once it is
+    /// known and whenever it moves: a later session of the conversation names
+    /// it in its continuity seed, so that the archived history can be read.
+    Transcript {
+        /// Its path.
+        path: String,
+    },
     /// The harness is ready to continue its goal (for example from a stop
     /// hook); the core decides.
     ContinuationRequest {
@@ -593,6 +1195,58 @@ pub enum AdapterEvent {
         request: RequestId,
         /// Goal revision the harness holds.
         goal_revision: u64,
+    },
+    /// The harness's own background work now (its background tasks),
+    /// sent whenever it changes; empty when none is left. A continuation
+    /// requested while some is pending parks the goal as waiting, and its end
+    /// wakes it: the harness's notification reopens the native turn.
+    Background {
+        /// The pending tasks, as the harness describes them.
+        tasks: Vec<String>,
+        /// The id of each of `tasks`, in the same order (1.14): two tasks may
+        /// be described alike. Empty where the harness gives none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+        /// Those that ended since the last report, where the harness says
+        /// how (1.14).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ended: Vec<TaskEnded>,
+        /// The ids of those whose end the harness itself told the model, in a
+        /// native turn that then completed (1.14), or tells the subagent that
+        /// started the task. The core tells the others.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        told: Vec<String>,
+    },
+    /// The harness compacted the native session's context by itself: earlier
+    /// messages are now its own summary (1.13, #1802). The core gives the
+    /// next prompt of the session a continuity block from its record.
+    /// Optional: an adapter that cannot tell never sends it.
+    Compacted {
+        /// The turn that ran when it happened, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
+    },
+    /// The harness compacted and waits, before its model goes on, for what
+    /// the core gives back (1.24): [`Request::Restore`]. An adapter that got
+    /// no answer in its own time lets the harness go on, and the next prompt
+    /// carries it.
+    RestoreRequest {
+        /// Names the answer.
+        request: RequestId,
+    },
+    /// The harness took all of what that request was answered (1.24): said
+    /// once the last part of it was handed over, never before.
+    Restored {
+        /// The request.
+        request: RequestId,
+        /// The bytes given, frames included.
+        bytes: u64,
+    },
+    /// What the latest compaction lost was not given before the model went
+    /// on (1.24): the next prompt carries it.
+    NotRestored {
+        /// Why, in words.
+        why: String,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

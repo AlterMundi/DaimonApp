@@ -29,6 +29,23 @@ pub(crate) struct ConsoleUnansweredReceipt {
     pub root_id: Uuid,
 }
 
+/// The outcome reason of an Antigravity prompt refused at exposure only
+/// because one of the messages proposed to join it changed meanwhile.
+pub(crate) const AGY_PROPOSAL_CHANGED: &str = "agy_batch_proposal_changed";
+
+/// An Antigravity exposure refused because a proposed message changed: the
+/// proposal alone is cancelled, and its root goes back to the queue.
+#[derive(Debug)]
+pub(crate) struct AgyProposalChanged;
+
+impl std::fmt::Display for AgyProposalChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A message proposed to join this prompt changed before exposure")
+    }
+}
+
+impl std::error::Error for AgyProposalChanged {}
+
 #[derive(Debug)]
 pub(crate) struct ClaudeContextUnavailable;
 
@@ -71,6 +88,52 @@ pub(super) fn claude_rejected_before_work(turn: &str) -> String {
                            AND json_extract(steer.doc,'$.local_turn')={turn}.id)
     )"
     )
+}
+
+/// The worker's own word that it wrote nothing of a committed original: it
+/// ended before the write, or its draft never reached Enter.
+fn proven_unsubmitted(outcome: &Value) -> bool {
+    outcome["phase"] == "not_submitted"
+        && matches!(
+            outcome["reason"].as_str(),
+            Some("gateway_submission_not_recorded" | "console_draft_not_submitted")
+        )
+}
+
+/// A committed original that its Claude worker never wrote is as unsent as one
+/// refused before the commit: it is retained for the ordinary redelivery,
+/// instead of staying `rejected`, which nothing reads again (#1921). Its turn
+/// is marked as never released, so the session goes on from the one before.
+/// Anything that speaks of exposure, a quota refusal or a correction taken
+/// along leaves it as it is.
+fn retain_unsubmitted_claude_on(tx: &Connection, id: &str, local: i64) -> Result<bool> {
+    let rejected = claude_rejected_before_work("t");
+    let attempt: Option<String> = tx
+        .query_row(
+            &format!(
+                "SELECT t.resident_attempt FROM turns t
+                 WHERE t.id=?1 AND t.execution_harness='claude' AND t.resident_attempt IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||t.id AND value=json_quote(?2))
+                   AND {rejected}"
+            ),
+            params![local, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(attempt) = attempt else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE interaction_instructions SET phase='retained_unsent',
+           doc=json_set(doc,'$.phase','retained_unsent','$.console_unreleased_attempt',?2,'$.native_thread',NULL)
+         WHERE id=?1 AND phase='rejected'",
+        params![id, attempt],
+    )?;
+    tx.execute(
+        "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+        params![format!("claude_console_unreleased:{local}"), attempt],
+    )?;
+    Ok(true)
 }
 
 pub(super) fn telegram_original_epoch(
@@ -154,6 +217,123 @@ fn newer_quota_original_on(conn: &Connection, id: &str) -> Result<bool> {
         [id],
         |r| r.get(0),
     )?)
+}
+
+/// The quota refusal `i` of turn `t` (an instruction and a turn) is armed for
+/// one automatic continuation nobody claimed yet. The probes, the claims, the
+/// notice and the status all read this, so they cannot disagree.
+const QUOTA_ARMED: &str = "t.session_id=i.session_id AND t.status='failed'
+    AND t.native_thread_id IS NOT NULL
+    AND t.execution_generation=(SELECT g.generation FROM conversation_entry_generations g
+                                WHERE g.session_id=i.session_id)
+    AND (CASE WHEN t.execution_harness='claude'
+         THEN i.phase IN ('rejected','uncertain')
+              AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
+                           json_extract(i.doc,'$.quota_recovery.arm.profile')) IS NOT NULL
+         ELSE i.phase='rejected' AND json_extract(i.doc,'$.quota_recovery.profile') IS NOT NULL
+              AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
+              AND json_extract(i.doc,'$.subscription_limit.window')='provider_tier' END)
+    AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
+    AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
+        JOIN interaction_sources x ON x.id=newer.input_id
+        WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
+          AND (x.channel='conversation' OR x.channel LIKE 'telegram:%'))";
+
+/// The capacity probes after the reset are bounded per harness.
+const QUOTA_PROBES_LEFT: &str = "coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)
+    <(CASE t.execution_harness WHEN 'claude' THEN 4 ELSE 24 END)";
+
+/// The last probe can still claim the continuation: its answer is accepted for
+/// 30 s, so until then the last one of all leaves it pending.
+const QUOTA_PROBE_OPEN: &str = "coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)
+    >=CAST(strftime('%s','now') AS INTEGER)-30";
+
+/// What the automatic continuation of a quota refusal does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuotaContinuation {
+    /// Nothing continues this input.
+    None,
+    /// It starts by itself once there is quota again, or is on its way.
+    Pending,
+    /// Its turn was accepted.
+    Done,
+}
+
+/// Whether the continuation of `prior` can still be claimed: armed, selected
+/// by the owner, and its human, session and admission are the ones it had.
+/// What passes by itself (a busy session, a held writer) is not read here.
+fn quota_continuation_armed_on(
+    conn: &Connection,
+    cfg: &crate::interaction::InteractionConfig,
+    prior: &Instruction,
+    writer: &str,
+) -> Result<bool> {
+    let Some((engine, _)) = cfg.portable_route(prior.target) else {
+        return Ok(false);
+    };
+    let topic = prior.target.thread_id;
+    let selected = match engine {
+        crate::interaction::ForegroundEngine::Claude => cfg.claude_quota_resume(topic),
+        engine => cfg.provider_quota_resume(engine, topic),
+    };
+    Ok(selected
+        && conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+                 JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+                 WHERE i.id=?1 AND t.execution_harness=?2 AND {QUOTA_ARMED})"
+            ),
+            params![prior.id, engine.harness().name()],
+            |row| row.get::<_, bool>(0),
+        )?
+        && !newer_quota_original_on(conn, &prior.id)?
+        && source_admitted_on(conn, prior, writer)?
+        && super::interaction::target_execution_allowed_on(conn, prior)?
+        && prior.admission_epoch.as_deref()
+            == Some(super::stopping::admission_epoch_on(conn, prior.target)?.as_str()))
+}
+
+/// What becomes of the quota continuation of one instruction, from the fact
+/// its claim reads and what is left of its probes and its day after the reset.
+pub(super) fn quota_continuation_on(
+    conn: &Connection,
+    cfg: &crate::interaction::InteractionConfig,
+    id: &str,
+    human: i64,
+    writer: &str,
+) -> Result<QuotaContinuation> {
+    let Some(prior) = super::interaction::instruction_on(conn, id, human)? else {
+        return Ok(QuotaContinuation::None);
+    };
+    let claim: Option<String> = conn.query_row(
+        "SELECT (SELECT next.phase FROM interaction_instructions next
+                 WHERE next.id=json_extract(i.doc,'$.quota_recovery.claim'))
+         FROM interaction_instructions i WHERE i.id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    match claim.as_deref() {
+        Some("queued" | "submitting" | "steering") => return Ok(QuotaContinuation::Pending),
+        Some("accepted") => return Ok(QuotaContinuation::Done),
+        _ => {}
+    }
+    let pending = quota_continuation_armed_on(conn, cfg, &prior, writer)?
+        && conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+                 JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
+                 WHERE i.id=?1 AND (json_extract(i.doc,'$.subscription_limit.resets_at')>?2
+                   OR (json_extract(i.doc,'$.subscription_limit.resets_at')>=?2-86400
+                       AND ({QUOTA_PROBES_LEFT} OR {QUOTA_PROBE_OPEN}))))"
+            ),
+            params![id, Utc::now().timestamp()],
+            |row| row.get::<_, bool>(0),
+        )?;
+    Ok(if pending {
+        QuotaContinuation::Pending
+    } else {
+        QuotaContinuation::None
+    })
 }
 
 /// Recheck the one-shot continuation against its frozen owner after admission.
@@ -461,24 +641,17 @@ impl Store {
             &format!("SELECT i.id,json_extract(i.doc,'$.subscription_limit.window'),
                     json_extract(i.doc,'$.subscription_limit.resets_at'),s.id,t.native_thread_id
              FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id
-             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=s.id
-             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
-               AND i.phase IN ('rejected','uncertain') AND t.status='failed'
-               AND t.native_thread_id IS NOT NULL
+               AND t.execution_harness='claude' AND {QUOTA_ARMED}
                AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
                    json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
-               AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND (?6 OR coalesce(json_extract(i.doc,'$.quota_recovery.{counter}'),0)<4)
+               AND (?6 OR {QUOTA_PROBES_LEFT})
                AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-300
                AND (CASE WHEN ?6
                     THEN json_extract(i.doc,'$.quota_recovery.arm') IS NULL
                          AND json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5+1 AND ?5+8*86400
                     ELSE json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5-86400 AND ?5 END)
-               AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
-                   JOIN interaction_sources x ON x.id=newer.input_id
-                   WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
-                     AND (x.channel='conversation' OR x.channel LIKE 'telegram:%'))
              ORDER BY i.sequence DESC LIMIT 1"),
             params![key.chat_id,key.thread_id,human,profile,Utc::now().timestamp(),failover],
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
@@ -580,28 +753,29 @@ impl Store {
             return Ok(None);
         };
         if prior.target != key
-            || !cfg.claude_quota_resume(key.thread_id)
-            || newer_quota_original_on(&tx, id)?
+            || !quota_continuation_armed_on(&tx, cfg, &prior, &self.instance_id)?
             || !current_on(&tx, &prior, &self.instance_id)?
         {
             return Ok(None);
         }
         let eligible = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
-             JOIN sessions s ON s.id=i.session_id AND t.session_id=s.id
-             JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
-             WHERE i.id=?1 AND i.phase IN ('rejected','uncertain') AND t.status='failed'
-               AND t.execution_harness='claude' AND t.native_thread_id=?3 AND s.busy=0
-               AND (?7 OR (coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
-                   json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
-                   AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30))
-               AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5
-               AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
-                   JOIN interaction_sources x ON x.id=newer.input_id
-                   WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
-                     AND (x.channel='conversation' OR x.channel LIKE 'telegram:%')))",
-            params![id,prior.local_turn,native,profile,reset,Utc::now().timestamp(),authorization.is_some()],|r|r.get::<_,bool>(0),
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
+             JOIN sessions s ON s.id=i.session_id
+             WHERE i.id=?1 AND t.native_thread_id=?3 AND s.busy=0
+               AND (?6 OR (coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
+                   json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4 AND {QUOTA_PROBE_OPEN}))
+               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5)"
+            ),
+            params![
+                id,
+                prior.local_turn,
+                native,
+                profile,
+                reset,
+                authorization.is_some()
+            ],
+            |r| r.get::<_, bool>(0),
         )?;
         let now = Utc::now().timestamp();
         let window = if failover {
@@ -733,27 +907,18 @@ impl Store {
         let now = Utc::now().timestamp();
         let candidate: Option<DueMuseQuota> = tx
             .query_row(
+                &format!(
                 "SELECT i.id,json_extract(i.doc,'$.subscription_limit.resets_at'),s.id,t.native_thread_id
              FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id
-             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=s.id
-             JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
-               AND i.phase='rejected' AND t.status='failed' AND t.execution_harness=?6
-               AND t.native_thread_id IS NOT NULL
-               AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
+               AND t.execution_harness=?6 AND {QUOTA_ARMED} AND {QUOTA_PROBES_LEFT}
                AND json_extract(i.doc,'$.quota_recovery.profile')=?4
-               AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<24
                AND coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)<=?5-
                    (CASE WHEN coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)<4
                     THEN 300 ELSE 3600 END)
-               AND json_extract(i.doc,'$.subscription_limit.window')='provider_tier'
                AND json_extract(i.doc,'$.subscription_limit.resets_at') BETWEEN ?5-86400 AND ?5
-               AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
-                   JOIN interaction_sources x ON x.id=newer.input_id
-                   WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
-                     AND (x.channel='conversation' OR x.channel LIKE 'telegram:%'))
-             ORDER BY i.sequence DESC LIMIT 1",
+             ORDER BY i.sequence DESC LIMIT 1"),
                 params![key.chat_id, key.thread_id, human, profile, now, harness.name()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -804,31 +969,23 @@ impl Store {
         };
         let harness = selected.harness();
         if prior.target != key
-            || !cfg.provider_quota_resume(selected, key.thread_id)
             || super::stopping::fenced_on(&tx, key)?
             || super::maintenance_writer_held_on(&tx, key)?
-            || newer_quota_original_on(&tx, id)?
+            || !quota_continuation_armed_on(&tx, cfg, &prior, &self.instance_id)?
             || !current_on(&tx, &prior, &self.instance_id)?
         {
             return Ok(None);
         }
         let now = Utc::now().timestamp();
         let eligible = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
-             JOIN sessions s ON s.id=i.session_id AND t.session_id=s.id
-             JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
-             WHERE i.id=?1 AND i.phase='rejected' AND t.status='failed'
-               AND t.execution_harness=?7 AND t.native_thread_id=?3 AND s.busy=0
-               AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id
-               AND json_extract(i.doc,'$.quota_recovery.profile')=?4
-               AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30
-               AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
-               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5
-               AND NOT EXISTS(SELECT 1 FROM interaction_instructions newer
-                   JOIN interaction_sources x ON x.id=newer.input_id
-                   WHERE newer.session_id=i.session_id AND newer.sequence>i.sequence
-                     AND (x.channel='conversation' OR x.channel LIKE 'telegram:%')))",
-            params![id, prior.local_turn, native, profile, reset, now, harness.name()],
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
+             JOIN sessions s ON s.id=i.session_id
+             WHERE i.id=?1 AND t.execution_harness=?6 AND t.native_thread_id=?3 AND s.busy=0
+               AND json_extract(i.doc,'$.quota_recovery.profile')=?4 AND {QUOTA_PROBE_OPEN}
+               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5)"
+            ),
+            params![id, prior.local_turn, native, profile, reset, harness.name()],
             |r| r.get::<_, bool>(0),
         )?;
         if !eligible || !(now - 86400..=now).contains(&reset) {
@@ -1059,6 +1216,9 @@ fn telegram_album_matches_on(
     }
     Ok(album_text(captions.iter().map(String::as_str)) == source.text)
 }
+
+mod agy_batch;
+use agy_batch::*;
 
 fn telegram_forward_on(conn: &Connection, source: &SourceInput) -> Result<Option<Value>> {
     let Some(update) = source
@@ -1376,6 +1536,76 @@ pub(super) fn controller_parent_eligible_steer_on(
             && paired_host_access_on(conn, input)?
             && current_on(conn, input, instance)?,
     )
+}
+
+/// The inputs of one routed portable controller turn, root first: the one
+/// rule for what the turn's tools list as its inputs and for what a session
+/// request may name as its parent. Beside the verified root, an input counts
+/// only as a current, accepted member of this very execution: the paired
+/// human's own input, bound by the same writer to the same local turn,
+/// native thread and route binding, and either a Claude steer accepted into
+/// the root's native turn or an Antigravity message that joined the root's
+/// prompt in its Stop generation and whose submission the native input
+/// confirmed. A proposed, unaccepted, stale or other-turn input is not one,
+/// and no input stands in for another.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn controller_turn_inputs_on(
+    conn: &Connection,
+    caller: SessionKey,
+    human: i64,
+    native: &str,
+    turn: &str,
+    local: i64,
+    instance: &str,
+) -> Result<Vec<Instruction>> {
+    let Some(root) = super::interaction::instruction_on(conn, turn, human)? else {
+        return Ok(Vec::new());
+    };
+    if !controller_parent_on(conn, &root, caller, human, native, turn, local, instance)? {
+        return Ok(Vec::new());
+    }
+    let ids = conn
+        .prepare(
+            "SELECT i.id FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+             WHERE i.session_id=?1 AND i.id<>?3 AND i.instance_id=?5
+               AND json_extract(i.doc,'$.local_turn')=?4
+             ORDER BY i.sequence",
+        )?
+        .query_map(
+            params![root.target_session, human, root.id, local, instance],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let anchor = format!("gateway:claude:{turn}");
+    let mut inputs = vec![root.clone()];
+    for id in ids {
+        let Some(input) = super::interaction::instruction_on(conn, &id, human)? else {
+            continue;
+        };
+        let same_execution = input.human_id == human
+            && input.target == root.target
+            && input.local_turn == Some(local)
+            && input.native_thread == root.native_thread
+            && input.target_execution == root.target_execution;
+        let steer =
+            input.phase == Phase::Accepted && input.native_turn.as_deref() == Some(anchor.as_str());
+        let joined = input
+            .target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness == Harness::Antigravity)
+            && input.phase == Phase::Submitting
+            && input.native_input_accepted
+            && input.admission_epoch.is_some()
+            && input.admission_epoch == root.admission_epoch;
+        if same_execution
+            && (steer || (joined && agy_batch_member_on(conn, &input)?))
+            && controller_parent_eligible_steer_on(conn, &input, instance)?
+        {
+            inputs.push(input);
+        }
+    }
+    Ok(inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2266,7 +2496,10 @@ impl Store {
                     t.resident_output_anchor
              FROM turns t JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
              WHERE t.status='running' AND t.resident_attempt IS NOT NULL AND i.phase='submitting'
-               AND t.session_id=i.session_id ORDER BY t.id",
+               AND t.session_id=i.session_id
+               AND NOT EXISTS(SELECT 1 FROM bot_state root WHERE root.key='execution_root:'||t.id
+                   AND json_extract(root.value,'$') IS NOT NULL AND json_extract(root.value,'$')<>i.id)
+             ORDER BY t.id",
         )?;
         let rows = statement.query_map([], |r| {
             Ok((
@@ -2311,6 +2544,14 @@ impl Store {
         if !receiving_binding_current_on(&tx, input, &self.instance_id)? {
             return Ok(false);
         }
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT instance_id FROM interaction_instructions WHERE id=?1",
+                [&input.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         let adopted = tx.execute(
             "UPDATE interaction_instructions SET instance_id=?1
              WHERE id=?2 AND phase='submitting' AND EXISTS(SELECT 1 FROM turns t
@@ -2349,6 +2590,27 @@ impl Store {
                     "UPDATE interaction_instructions SET instance_id=?2 WHERE id=?1",
                     params![id, self.instance_id],
                 )?;
+            }
+            // One collector owns the attempt and every message submitted in
+            // it: the originals that joined the root's prompt move with it.
+            if let Some(local) = input.local_turn {
+                for joined in agy_batch_on(&tx, input, local)? {
+                    anyhow::ensure!(
+                        joined.phase == Phase::Submitting
+                            && joined.target_execution == input.target_execution
+                            && joined.native_thread == input.native_thread
+                            && joined.admission_epoch == input.admission_epoch,
+                        "Joined original changed its owner, turn or execution binding"
+                    );
+                    anyhow::ensure!(
+                        tx.execute(
+                            "UPDATE interaction_instructions SET instance_id=?2
+                             WHERE id=?1 AND phase='submitting' AND instance_id IS ?3",
+                            params![joined.id, self.instance_id, previous],
+                        )? == 1,
+                        "Joined original is owned by another writer"
+                    );
+                }
             }
         }
         tx.commit()?;
@@ -2437,6 +2699,9 @@ pub(crate) struct RoutedStartupEvidence<'a> {
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
     /// The pending migration continuity seed this Claude turn carries.
     pub continuity: Option<&'a super::ContinuitySeed>,
+    /// The ids of the Antigravity messages proposed to join this prompt, in
+    /// capture order (`propose_routed_portable_batch`).
+    pub joined: &'a [String],
 }
 
 impl Store {
@@ -3517,6 +3782,36 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
+        // The messages proposed for this prompt join the turn only here, with
+        // its root: each exact one still queued, unbound, admitted and in this
+        // Stop generation, in capture order. Otherwise the prompt is not
+        // submitted, and nothing was bound that a restart could strand.
+        if !evidence.joined.is_empty() && harness != Harness::Antigravity {
+            anyhow::bail!("Only an Antigravity prompt takes joined messages");
+        }
+        let mut after = current.sequence;
+        let mut proposal_changed = false;
+        for id in evidence.joined {
+            let joined = super::interaction::instruction_on(&tx, id, input.human_id)?
+                .filter(|joined| joined.sequence > after);
+            let Some(joined) = joined else {
+                proposal_changed = true;
+                break;
+            };
+            if !agy_batch_member_current_on(&tx, &current, &joined, &self.instance_id)? {
+                proposal_changed = true;
+                break;
+            }
+            after = joined.sequence;
+            for phase in [Phase::Queued, Phase::Submitting] {
+                super::interaction::transport_on(&tx, id, input.human_id, local, phase, None)?;
+            }
+        }
+        if proposal_changed {
+            // An invalid proposal cancels only itself: nothing of this
+            // exposure is written, and the prompt that carries it is not sent.
+            return Err(AgyProposalChanged.into());
+        }
 
         if let Some(resume) = evidence.claude_goal_resume {
             tx.execute(
@@ -3562,6 +3857,39 @@ impl Store {
             params![path, now_string(), key.chat_id, key.thread_id, human],
         )? == 1, "Selected topic workspace owner changed");
         Ok(())
+    }
+
+    /// The prompt of `root`'s Antigravity turn with the human's messages
+    /// that queued behind it, each with its header and client-surface line,
+    /// within the rendered budget; and the ids of those messages, which join
+    /// the turn only when it is exposed.
+    pub(crate) fn propose_routed_portable_batch(
+        &self,
+        root: &Instruction,
+        prompt: &str,
+    ) -> Result<(String, Vec<String>)> {
+        let proposal = propose_agy_batch_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            root,
+            &self.instance_id,
+        )?;
+        let mut rendered = prompt.to_owned();
+        let mut joined = Vec::new();
+        for next in proposal {
+            let segment = format!(
+                "\n\n{AGY_JOINED_MESSAGE}\n{}",
+                crate::client_surface::prefixed(
+                    self.interaction_client_surface(&next.id, next.human_id)?,
+                    &next.text,
+                )
+            );
+            if rendered.len() + segment.len() > AGY_BATCH_BUDGET {
+                break;
+            }
+            rendered.push_str(&segment);
+            joined.push(next.id);
+        }
+        Ok((rendered, joined))
     }
 
     pub(crate) fn routed_telegram_forward(&self, source: &SourceInput) -> Result<Option<Value>> {
@@ -3981,6 +4309,20 @@ impl Store {
 
     /// Record incorporation separately from result settlement. Preparation and
     /// transport commitment alone supply no native acceptance evidence.
+    /// The inputs of a routed portable controller turn, root first, under
+    /// the one membership rule its session requests are admitted by.
+    pub(crate) fn routed_portable_controller_inputs(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        local: i64,
+    ) -> Result<Vec<Instruction>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        controller_turn_inputs_on(&conn, caller, human, native, turn, local, &self.instance_id)
+    }
+
     pub(crate) fn record_routed_input_acceptance(
         &self,
         input: &Instruction,
@@ -4024,6 +4366,19 @@ impl Store {
             super::topic_publications::handoff_running_on(&tx, input, local)?;
             if let Some(entry) = projection_entry {
                 super::topic_publications::accepted_portable_original_on(&tx, input, local, entry)?;
+            }
+            for joined in agy_batch_on(&tx, &current, local)? {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',json('true'))
+                     WHERE id=?1 AND phase='submitting'
+                     AND coalesce(json_extract(doc,'$.native_input_accepted'),0)=0",
+                    [&joined.id],
+                )?;
+                if let Some(entry) = projection_entry {
+                    super::topic_publications::accepted_portable_original_on(
+                        &tx, &joined, local, entry,
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -4780,6 +5135,12 @@ impl Store {
             current.local_turn == Some(local),
             "Retained routed attempt changed"
         );
+        // A root never exposed only because its batch proposal changed, and
+        // still authorized on its own, goes back to the queue.
+        let proposal_changed = current.phase == Phase::Queued
+            && outcome["phase"] == "not_submitted"
+            && outcome["reason"] == AGY_PROPOSAL_CHANGED
+            && current_on(&tx, &current, &self.instance_id)?;
         if closed_resident {
             let attempt = outcome["residentAttempt"]
                 .as_str()
@@ -4975,6 +5336,12 @@ impl Store {
                 Phase::Accepted,
                 Some(&anchor),
             )?;
+            // The messages that joined this turn's prompt were answered with
+            // it: they are accepted before the result's returns are reserved,
+            // so the answer reaches each request it covers.
+            let accepted = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+                .context("Routed input missing")?;
+            settle_batch_on(&tx, &accepted, local, projection_entry)?;
             let mut followups = Vec::new();
             let mut covered_steers = 0;
             if let Some(results) = outcome["steerResults"].as_array() {
@@ -5155,6 +5522,9 @@ impl Store {
             if phase == Phase::Rejected {
                 super::model_activation::refund_on(&tx, local)?;
             }
+            if phase == Phase::Rejected && limit.is_none() && proven_unsubmitted(outcome) {
+                retain_unsubmitted_claude_on(&tx, &input.id, local)?;
+            }
             if phase == Phase::Uncertain
                 && outcome["phase"] == "uncertain"
                 && outcome["reason"] == "native_tool_declined_without_reply"
@@ -5263,6 +5633,25 @@ impl Store {
                 }
             }
         }
+        // The messages that joined this turn's prompt settle as the root did
+        // when the turn took it (answered, interrupted or uncertain). Any
+        // other joined message goes back to the queue as if it never joined.
+        let mut settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Routed input missing")?;
+        // It is restored exactly as a joined message is: queued, unbound,
+        // with its own document and place in the order. The ordinary pass
+        // at the end of the turn offers it again, oldest first, with a
+        // fresh proposal. A fenced (stopped) root stays retained.
+        if proposal_changed && settled.phase == Phase::RetainedUnsent {
+            tx.execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1 AND phase='retained_unsent'",
+                [&input.id],
+            )?;
+            requeue_joined_on(&tx, &current)?;
+            settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+                .context("Routed input missing")?;
+        }
+        settle_batch_on(&tx, &settled, local, projection_entry)?;
         // Gateway's own account of a turn it could not finish: the stage and
         // certainty come from the exposure receipt this transaction reads.
         if let Some(failure) = outcome.get(crate::interaction::delivery_failure::OUTCOME_KEY) {
@@ -5271,17 +5660,24 @@ impl Store {
                 _ if current.native_input_accepted => "native_turn",
                 _ => "native_submission",
             };
-            let record = crate::interaction::delivery_failure::record(
+            super::original_delivery::record_failure_on(
+                &tx,
+                &input.id,
+                input.human_id,
                 stage,
                 failure["cause"].as_str(),
                 failure["detail"].as_str().unwrap_or_default(),
-                current.phase,
-                current.native_input_accepted,
-                Some(local),
-            );
-            tx.execute(
-                "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
-                params![input.id, record.to_string()],
+            )?;
+        } else if proven_unsubmitted(outcome) {
+            // The worker ended before it wrote the original: the human is told
+            // so, and what follows from the phase it is in now.
+            super::original_delivery::record_failure_on(
+                &tx,
+                &input.id,
+                input.human_id,
+                "native_submission",
+                None,
+                outcome["reason"].as_str().unwrap_or_default(),
             )?;
         }
         if current.phase == Phase::Queued {
@@ -5297,6 +5693,14 @@ impl Store {
                     // Held for capacity or a busy console; shown to the human.
                     | "claude_pinned_subscription_scope_unavailable"
                     | "claude_pinned_subscription_unavailable"
+                    // Held until the slot of the login that owns the session has room.
+                    | "claude_owner_subscription_unavailable"
+                    // Held until a move to that owner's slot is allowed.
+                    | "claude_owner_move_unavailable"
+                    // Held: a move found its console's end unconfirmed; nothing moved.
+                    | "console_stop_unconfirmed"
+                    // Held: the session's history is not proven; nothing ran or moved.
+                    | "claude_continuation_history_unverified"
                     // Held for an owner configuration fix; the session is kept.
                     | "claude_resume_scope_unproved"
                     | "claude_subscription_pool_unavailable"
@@ -5442,6 +5846,9 @@ impl Store {
         Ok(deliveries)
     }
 }
+
+#[cfg(test)]
+mod agy_batch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6345,6 +6752,15 @@ mod tests {
                 .unwrap()
         );
         let observed_reset = Utc::now().timestamp() + 600;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET resident_attempt='attempt-1' WHERE id=?1",
+                [local],
+            )
+            .unwrap();
         store.finish_routed_portable(&input, local, &json!({
             "phase":"subscription_limited","limit":{"window":"seven_day","resets_at":observed_reset},
             "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
@@ -6455,6 +6871,125 @@ mod tests {
             );
             return;
         }
+        // A read error after the refusal was settled. What the notice and the
+        // status say comes from the fact the claim reads.
+        store
+            .original_delivery_record_failure(&input.id, 100, "dispatch", "disk I/O error")
+            .unwrap();
+        let outlook = |cfg: &InteractionConfig| {
+            use crate::interaction::delivery_failure::{human_text, notice_kind};
+            let status = store
+                .original_delivery_status(&input.id, 100, Some(cfg))
+                .unwrap();
+            assert_eq!(status["failure"]["certainty"], "possibly_submitted");
+            let action = status["next_action"].as_str().unwrap().to_owned();
+            let kind = notice_kind(&action, "possibly_submitted");
+            (
+                action,
+                human_text(true, "Design", kind, None, Some(observed_reset)),
+                human_text(false, "Design", kind, None, Some(observed_reset)),
+            )
+        };
+        let continues = |cfg: &InteractionConfig| {
+            let (action, es, en) = outlook(cfg);
+            assert_eq!(action, "continues_after_quota_reset");
+            assert!(es.contains("quedó programada para seguir"), "{es}");
+            assert!(en.contains("scheduled to go on by itself"), "{en}");
+            // The way out is part of it, an hour after the reset.
+            let at = chrono::DateTime::from_timestamp(observed_reset + 3600, 0).unwrap();
+            let at = crate::limits::people_time(at)
+                .format("%d/%m %H:%M")
+                .to_string();
+            assert!(es.contains(&format!("Si el {at}")) && es.contains("escribí acá de nuevo"));
+            assert!(en.contains(&at) && en.contains("write here again"), "{en}");
+            assert!(!es.contains("No lo reenvío") && !en.contains("not resent"));
+        };
+        let stays = |cfg: &InteractionConfig| {
+            let (action, es, en) = outlook(cfg);
+            assert_eq!(action, "kept_uncertain_never_replayed");
+            assert!(
+                es.contains("No lo reenvío") && en.contains("not resent"),
+                "{es}"
+            );
+            assert!(!es.contains("por su cuenta") && !en.contains("by itself"));
+        };
+        continues(&cfg);
+        // The owner did not select this topic: nothing claims it.
+        let mut unselected = cfg.clone();
+        unselected.claude_quota_resume_topics = Default::default();
+        stays(&unselected);
+        // Its probes after the reset ran out.
+        let set = |reset: i64, probes: i64| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,
+                 '$.subscription_limit.resets_at',?2,'$.quota_recovery.probes',?3) WHERE id=?1",
+                    params![input.id, reset, probes],
+                )
+                .unwrap();
+        };
+        let past = Utc::now().timestamp() - 1;
+        let probed = |ago: i64| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,
+                     '$.quota_recovery.last_probe',?2) WHERE id=?1",
+                    params![input.id, Utc::now().timestamp() - ago],
+                )
+                .unwrap();
+        };
+        let due = || {
+            store
+                .due_claude_quota_original(key, 100, "selected-profile")
+                .unwrap()
+        };
+        set(past, 3);
+        assert!(due().is_some());
+        // The fourth and last one is out: its answer can still claim.
+        continues(&cfg);
+        // It found no quota: nothing claims, and none is left.
+        probed(31);
+        stays(&cfg);
+        assert!(
+            store
+                .claim_claude_quota_original(&cfg, key, &input.id, "selected-profile", past)
+                .unwrap()
+                .is_none()
+        );
+        probed(301);
+        assert!(due().is_none());
+        set(observed_reset, 0);
+        // A later message of the human takes its place.
+        let mut later = raw.clone();
+        later["update_id"] = json!(44);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(44,?1,'received',?2,?3)",
+                params![later.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+        stays(&cfg);
+        assert_eq!(
+            store.quota_continuation(&cfg, &input.id, 100).unwrap(),
+            QuotaContinuation::None
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM incoming_updates WHERE update_id=44", [])
+            .unwrap();
+        continues(&cfg);
         assert!(
             store
                 .due_claude_quota_original(key, 100, "selected-profile")
@@ -6570,7 +7105,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE interaction_instructions SET doc=json_set(doc,
-            '$.subscription_limit.resets_at',?2) WHERE id=?1",
+            '$.subscription_limit.resets_at',?2,'$.quota_recovery.probes',3) WHERE id=?1",
                 params![input.id, reset],
             )
             .unwrap();
@@ -6594,10 +7129,19 @@ mod tests {
                 .0,
             input.id
         );
+        assert!(
+            store
+                .claim_claude_quota_original(&unselected, key, &input.id, "selected-profile", reset)
+                .unwrap()
+                .is_none()
+        );
+        continues(&cfg);
         let next = store
             .claim_claude_quota_original(&cfg, key, &input.id, "selected-profile", reset)
             .unwrap()
             .unwrap();
+        // On its way: still what the notice said.
+        continues(&cfg);
         assert_ne!(next.id, input.id);
         assert_eq!(next.requests, input.requests);
         let author = store.interaction_author(&next.id, 100).unwrap().unwrap();
@@ -6688,6 +7232,7 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].origin, source.origin);
         assert_eq!(replies[0].internal, Some(false));
+        assert_eq!(outlook(&cfg).0, "continued_after_quota_reset");
     }
 
     #[test]
@@ -7062,7 +7607,10 @@ mod tests {
             (phase.as_str(), profile.as_deref()),
             ("rejected", Some("agy:fixture"))
         );
-        assert!(store.quota_continuation_bound(&input.id).unwrap());
+        assert_eq!(
+            store.quota_continuation(&cfg, &input.id, 100).unwrap(),
+            QuotaContinuation::Pending
+        );
         // Nothing is due before the reset, nor for another harness or profile.
         let due = |profile: &str, harness: Harness| {
             store

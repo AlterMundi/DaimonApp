@@ -35,6 +35,22 @@ pub(super) fn empty_topic_profile_on(
         .transpose()
 }
 
+/// A title as a selector compares it: trimmed, runs of whitespace as one
+/// space, without case.
+/// The title a topic of this human shows (its catalog's, else its session's).
+const TOPIC_TITLE: &str = "SELECT COALESCE(json_extract(b.value,'$.name.value'), s.session_title)
+     FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+     LEFT JOIN bot_state b ON b.key='topic_catalog:'||s.chat_id||':'||s.thread_id
+     WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1";
+
+fn title_key(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn topic_selector(topic: i64, title: Option<String>) -> String {
     title
         .filter(|name| selectable_title(name))
@@ -46,12 +62,20 @@ fn topic_selector(topic: i64, title: Option<String>) -> String {
 /// selected live through matrix_request, which refuses a bare label shared
 /// with a local topic.
 fn selectable_title(name: &str) -> bool {
+    !name.chars().any(char::is_whitespace) && selectable_whole_title(name)
+}
+
+/// The same rule for a whole title read as a selector, whose words may be
+/// separated by spaces ("Wiggle Stash"): a string shaped like a stable
+/// selector (`tN`) or the entry alias (`general`) is never read as a title,
+/// also when no topic has that id (#1815 review).
+fn selectable_whole_title(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.eq_ignore_ascii_case("general")
-        && !name.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>')
-        })
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>'))
         && name
             .strip_prefix('t')
             .or_else(|| name.strip_prefix('T'))
@@ -80,7 +104,9 @@ pub(super) fn creation_scope_for_update(
                 OR json_extract(doc,'$.context.empty_profile') IS NOT NULL)",
         params![topic, message.chat.id], |r| r.get(0),
     ).optional()?;
+    // What a person forwards is quoted: it is no Stop (#1930).
     let control = id.is_some()
+        && update.forwarded_origin.is_none()
         && message
             .text
             .as_deref()
@@ -131,14 +157,68 @@ impl Store {
         interaction_profile_on(&conn, base)
     }
 
+    /// The targets a selector names: the profile's own selector (a stable
+    /// `tID` or a one-token name), else a target's display title read whole,
+    /// as `interaction_target_labels` shows it ("Wiggle Stash"): compared
+    /// without case and with runs of spaces as one. A selector shaped like a
+    /// stable `tN` or `general` is never read as a title, also when it
+    /// resolves to nothing (`selectable_whole_title`). A title only selects
+    /// among the profile's targets, so it grants nothing a stable selector
+    /// would not; several targets with the same title are all returned (the
+    /// caller asks to clarify).
+    pub fn interaction_select(
+        &self,
+        cfg: &InteractionConfig,
+        selector: &str,
+    ) -> Result<Vec<SessionKey>> {
+        let named = cfg.resolve(selector);
+        let wanted = title_key(selector);
+        if !named.is_empty() || !selectable_whole_title(&wanted) {
+            return Ok(named);
+        }
+        Ok(self
+            .interaction_target_labels(cfg)?
+            .into_iter()
+            .filter(|label| label["display_name"].as_str().map(title_key) == Some(wanted.clone()))
+            .filter_map(|label| {
+                let topic = label["stable_selector"]
+                    .as_str()?
+                    .strip_prefix('t')?
+                    .parse()
+                    .ok()?;
+                cfg.target(topic)
+            })
+            .collect())
+    }
+
+    /// Whether the selector is the own title of the integrating entry's
+    /// topic, compared as [`Store::interaction_select`] compares the
+    /// targets'. Its stable name stays `general`.
+    pub(crate) fn interaction_entry_titled(
+        &self,
+        cfg: &InteractionConfig,
+        selector: &str,
+    ) -> Result<bool> {
+        let wanted = title_key(selector);
+        if !selectable_whole_title(&wanted) {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let entry = cfg.entry();
+        let title: Option<String> = conn
+            .query_row(
+                TOPIC_TITLE,
+                params![entry.chat_id, entry.thread_id, cfg.human_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(title.is_some_and(|title| title_key(&title) == wanted))
+    }
+
     pub fn interaction_target_labels(&self, cfg: &InteractionConfig) -> Result<Vec<Value>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut title = conn.prepare_cached(
-            "SELECT COALESCE(json_extract(b.value,'$.name.value'), s.session_title)
-             FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-             LEFT JOIN bot_state b ON b.key='topic_catalog:'||s.chat_id||':'||s.thread_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1",
-        )?;
+        let mut title = conn.prepare_cached(TOPIC_TITLE)?;
         // Archived sessions stay routable for human input but are not offered.
         let archived = super::session_archive::archived_threads_on(&conn, cfg.chat_id)?;
         cfg.targets
@@ -1534,6 +1614,22 @@ pub(crate) fn interaction_profile_on(
             });
         }
     }
+    // Born on the new engine (#1778): the paired human's too, with no native
+    // thread in this store that discovery could find.
+    let mut born = conn.prepare("SELECT s.thread_id,s.session_title FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN bot_state b ON b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id WHERE s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=?2 AND s.thread_id>0 AND s.thread_id!=?3 ORDER BY s.thread_id")?;
+    let rows = born.query_map(params![base.human_id, base.chat_id, base.topic_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    for row in rows {
+        let (topic_id, title) = row?;
+        if !cfg.targets.iter().any(|t| t.topic_id == topic_id) {
+            cfg.targets.push(Target {
+                topic_id,
+                name: topic_selector(topic_id, title),
+                harness: None,
+            });
+        }
+    }
     if base.discover_owned_sessions {
         // Discovery is local metadata only: never enumerate unrelated native
         // history, start workers, or grant a client access to new targets.
@@ -1959,6 +2055,7 @@ mod tests {
             matrix_inbox_channel: None,
             matrix_mailbox_observation: None,
             matrix_publication: None,
+            matrix_publication_socket: None,
             targets: vec![Target {
                 name: "Selected".into(),
                 topic_id: 2,
@@ -2067,6 +2164,7 @@ mod tests {
             matrix_inbox_channel: None,
             matrix_mailbox_observation: None,
             matrix_publication: None,
+            matrix_publication_socket: None,
             targets: vec![Target {
                 name: "Explicit".into(),
                 topic_id: 10,
@@ -2737,6 +2835,7 @@ mod tests {
             matrix_inbox_channel: None,
             matrix_mailbox_observation: None,
             matrix_publication: None,
+            matrix_publication_socket: None,
             targets: vec![Target {
                 name: "Alpha".into(),
                 topic_id: 7,

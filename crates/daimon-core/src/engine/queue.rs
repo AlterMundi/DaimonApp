@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
 use super::{Core, Effect, binding_key};
-use crate::contract::{Request, TurnInput};
+use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
+use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
-    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
-    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
-    SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
+    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
+    Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
+    Shown, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -40,6 +40,10 @@ pub struct Incoming {
     /// The surface's envelope (crosscheck 7f).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SurfaceEnvelope>,
+    /// Its wake class (#1823): only `Evidence` starts the loop brake's count
+    /// again, lifts a goal's brake and ends a goal's wait. Absent: evidence.
+    #[serde(default)]
+    pub wake: WakeClass,
 }
 
 /// The result of receiving an original.
@@ -53,7 +57,7 @@ pub struct Received {
 
 /// What the model reads after the input of the turn that follows one that was
 /// cut: only the harness's own history, if it kept it, says how far that got.
-const CUT_BEFORE: &str = "\n[The turn before this one was cut and may be partly done. It is not repeated for you: check before you repeat anything that has effects.]";
+pub(crate) const CUT_BEFORE: &str = "\n[The turn before this one was cut and may be partly done: how far it got is not known. It is not repeated for you: check before you repeat anything that has effects.]";
 
 /// Scheduling class: human originals and consultation returns (which carry
 /// a human obligation) go first.
@@ -61,11 +65,30 @@ fn first_class(o: &Original) -> bool {
     o.author.is_human() || o.refers_to.is_some()
 }
 
+/// Where an original's answer goes: its surface and conversation. One per
+/// turn, as one audience is: a turn's answer is one text, and an answer
+/// meant for the app is never also posted to Telegram, nor the reverse
+/// (`SabioAstra` r3 #1797-3).
+fn destination(o: &Original) -> (Surface, &str) {
+    (
+        o.return_address.surface,
+        o.return_address.conversation.as_str(),
+    )
+}
+
 /// A request of another engine's conversation never shares a turn: its answer
 /// returns to that conversation alone (#1694). One of this core's has that
 /// conversation's own audience, which already keeps it apart.
 fn alone(o: &Original) -> bool {
     matches!(o.author, Author::Session { .. })
+}
+
+/// Where an original's answer is read: its surface and conversation there.
+fn place(o: &Original) -> (Surface, String) {
+    (
+        o.return_address.surface,
+        o.return_address.conversation.clone(),
+    )
 }
 
 /// The files one turn brings together, as the harnesses take them in one prompt
@@ -76,14 +99,18 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
     let (mut files, mut bytes) = (0, 0_u64);
     move |o| {
         let first = files == 0;
-        files += o.attachments.len();
-        bytes = o
-            .attachments
-            .iter()
-            .fold(bytes, |n, a| n.saturating_add(a.bytes));
-        first || o.attachments.is_empty() || (files <= FILES && bytes <= BYTES)
+        let given = o.given().count();
+        files += given;
+        bytes = o.given().fold(bytes, |n, a| n.saturating_add(a.bytes));
+        first || given == 0 || (files <= FILES && bytes <= BYTES)
     }
 }
+
+/// What the model reads after a message of a person's that is given again.
+const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, call goal_resume now with `conversation` (goal_get is refused here, and not needed) and say what came of it. If it does not, resume nothing. Do nothing else of it again, with any tool.]";
+
+/// How much of what a person wrote after a message given again goes with it.
+const SINCE: usize = 16 * 1024;
 
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
@@ -100,10 +127,16 @@ impl Core {
         now: crate::ids::Timestamp,
         incoming: Incoming,
     ) -> Result<Received, CoreError> {
-        self.run(now, |core| core.receive_inner(incoming))
+        self.run(now, |core| {
+            let received = core.receive_inner(incoming)?;
+            if !received.duplicate {
+                core.arbiter_quota(&received.original);
+            }
+            Ok(received)
+        })
     }
 
-    fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
+    pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
         self.conversation(&incoming.conversation)?;
         if let Some(key) = &incoming.dedup {
             if let Some(existing) = self
@@ -117,8 +150,15 @@ impl Core {
                 });
             }
         }
-        self.outside_input(&incoming.conversation, &incoming.author);
+        // Routine attention never resets the count or lifts a brake: only
+        // the evidence a goal waits for does (#1823, design §9.3).
+        if incoming.wake == WakeClass::Evidence {
+            self.outside_input(&incoming.conversation, &incoming.author);
+        }
         let id = OriginalId::new(self.next_id("o"));
+        // A person's message owes its surface the reaction of its final
+        // stage until the surface confirms it (review of #1777, round 2).
+        let shown = matches!(incoming.author, Author::Human { .. }).then(Shown::default);
         let original = Original {
             id: id.clone(),
             conversation: incoming.conversation.clone(),
@@ -129,10 +169,12 @@ impl Core {
             attachments: incoming.attachments,
             return_address: incoming.return_address,
             audience: incoming.audience,
+            wake: incoming.wake,
             receipts: Receipts {
                 reception: self.now,
                 incorporation: None,
                 publication: None,
+                shown,
             },
             obligation: Some(Obligation {
                 owner: incoming.conversation.clone(),
@@ -145,6 +187,8 @@ impl Core {
             declined_by: Vec::new(),
             dedup: incoming.dedup,
             envelope: incoming.envelope,
+            commission: None,
+            again: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -188,7 +232,9 @@ impl Core {
     pub(crate) fn pump(&mut self) {
         let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
         for id in ids {
+            self.halt(&id);
             self.confirm_stop(&id);
+            self.settle_cuts(&id);
             self.pump_conversation(&id);
         }
     }
@@ -200,6 +246,8 @@ impl Core {
     pub(crate) fn may_run(&self, id: &ConversationId) -> bool {
         let conv = self.state.conversations.get(id);
         self.live_turn_of(id).is_some()
+            || self.checks_out(id)
+            || self.halting(id).is_some()
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
                     || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
@@ -208,7 +256,8 @@ impl Core {
     }
 
     /// What [`Core::may_run`] waits for, in words for a person.
-    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+    #[must_use]
+    pub fn waits_for(&self, id: &ConversationId) -> String {
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());
         let harness = conv.and_then(|c| c.harness.as_ref());
@@ -226,13 +275,21 @@ impl Core {
             )
         } else if self.live_turn_of(id).is_some() {
             "the current turn was asked to stop and it has not ended".into()
+        } else if self.checks_out(id) {
+            "a check for its goal's wait is still running".into()
+        } else if let Some((_, halt)) = self.halting(id) {
+            let own = halt.runs.clone();
+            own.unwrap_or(format!(
+                "the {harness} worker has not said yet that no turn runs"
+            ))
         } else {
             "the last turn has not said whether it took a message".into()
         }
     }
 
     /// A requested stop is confirmed once nothing of the conversation can
-    /// still run. Only then is the human told it stopped.
+    /// still run. Only then is the human told it stopped. It holds only while
+    /// that does: with a new worker, or work seen, it is to be confirmed anew.
     fn confirm_stop(&mut self, id: &ConversationId) {
         let Some(mut conv) = self.state.conversations.get(id).cloned() else {
             return;
@@ -240,20 +297,37 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        if stop.confirmed_at.is_some() || self.may_run(id) {
+        let rests = !self.may_run(id);
+        if stop.confirmed_at.is_some() == rests {
             return;
         }
-        stop.confirmed_at = Some(self.now);
+        let again = stop.said;
+        let resume = stop.resume.take_if(|_| rests);
+        stop.said |= !rests;
+        stop.confirmed_at = rests.then_some(self.now);
+        let (by, evidence) = (Some(stop.by.clone()), stop.evidence);
         self.put_conversation(conv);
         self.emit(EventKind::StopChanged {
             conversation: id.clone(),
             stopped: true,
+            by,
+            evidence,
         });
-        self.notice_home(
-            id,
-            Vec::new(),
-            "Stopped. Nothing more runs in this conversation until you resume it.".into(),
-        );
+        if !rests {
+            return; // Nothing the human does not know.
+        }
+        if !again || self.found.contains_key(id) {
+            let mut text = self.stopped_text(id);
+            if resume.is_some() {
+                text.push_str(" I resume it now, as you asked.");
+            }
+            self.notice_home(id, Vec::new(), text);
+        }
+        if let Some(by) = resume
+            && self.resume_as(self.now, id, by).is_ok()
+        {
+            self.halt(id); // let go of before it is given anything
+        }
     }
 
     /// This running turn declined a steer of it.
@@ -281,17 +355,23 @@ impl Core {
         // on until it is gone, also where nobody asked for a stop (a deadline).
         // So may a steer that has no answer yet.
         let link = self.link(&sid);
-        let busy = link.leaving().is_some() || link.steers_due.is_some();
+        let busy = link.leaving().is_some() || link.steers_since.is_some();
         if session.state != SessionState::Open || !link.opened || busy {
             return;
         }
         if let Some(turn) = self.live_turn(&sid) {
             if turn.state == TurnState::Running {
                 self.offer_steers(&conv.id, &sid, &turn);
+                self.steer_by_rest(&conv.id, &sid, &turn);
             }
             return;
         }
-        if conv.stop.is_some() || self.held(&conv.id, &sid) {
+        if conv.stop.is_some() {
+            // A stop ends the goal's loop too: a resume waits for no one.
+            self.resume.remove(id);
+            return;
+        }
+        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -299,7 +379,12 @@ impl Core {
         }
         let separate = !self.link(&sid).caps().part_audiences;
         let batch = self.next_batch(&conv.id, separate);
-        if !batch.is_empty() {
+        if batch.is_empty() {
+            if self.trial_due(&conv) && !self.resume.contains_key(id) {
+                self.arm_resume(id);
+            }
+            self.resume_goal_turn(&conv.id, &sid);
+        } else {
             self.start_turn(&sid, &conv.id, &batch);
         }
     }
@@ -399,7 +484,7 @@ impl Core {
 
     /// A return, or a request of another engine's conversation, kept in the
     /// queue by the loop brake (#1636, #1694).
-    fn waits_for_input(&self, o: &Original) -> bool {
+    pub(crate) fn waits_for_input(&self, o: &Original) -> bool {
         waits_on_brake(o)
             && self
                 .state
@@ -417,6 +502,14 @@ impl Core {
             .filter(|o| !self.waits_for_input(o))
             .collect();
         queued.sort_by(|a, b| admission(a).cmp(&admission(b)));
+        // Held for its failed turns: nothing of these, or the first when a
+        // trial is due.
+        let trial = queued.first().map(|o| o.id.clone());
+        queued.retain(|o| !self.waits_on_failures(o));
+        if queued.is_empty() {
+            let due = (self.state.conversations.get(conv)).is_some_and(|c| self.trial_due(c));
+            return trial.filter(|_| due).into_iter().collect();
+        }
         if separate {
             let lead = queued
                 .iter()
@@ -446,14 +539,72 @@ impl Core {
         let mut fits = files_fit();
         class
             .iter()
-            .filter(|o| o.audience == lead.audience && !alone(o))
+            .filter(|o| {
+                o.audience == lead.audience
+                    && destination(o) == destination(lead)
+                    && !alone(o)
+                    && o.again.is_some() == lead.again.is_some()
+            })
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
     }
 
+    /// The one decision of whether an original carries the paired human's
+    /// authority: a person's original that is not an unnamed member of the
+    /// tribe (a Tribu mention, also one an earlier release kept under the
+    /// paired human's identifier) and, where the owner described the paired
+    /// human, whose identifier on its client is theirs. Every consumer of
+    /// that authority asks this: the turn's authority to consult, a
+    /// consultation's link back to its human original (also one opened by an
+    /// earlier release), the corrections a return carries, and the decisions
+    /// the record after a compaction keeps.
+    pub(crate) fn human_authority(&self, o: &Original) -> bool {
+        let Author::Human { id } = &o.author else {
+            return false;
+        };
+        // What they forward is somebody else's words.
+        if o.tribe_member() || o.forwarded().is_some() {
+            return false;
+        }
+        self.config
+            .adapter
+            .base_context
+            .as_ref()
+            .and_then(|b| b.human.as_ref())
+            .is_none_or(|h| h.resolve(o.surface.client(), id.as_str()).paired)
+    }
+
+    /// Who wrote a person's original, where the owner described the paired
+    /// human: the client, its identifier, and the name only where that
+    /// identifier is the paired human's.
+    pub(crate) fn speaker(&self, o: &Original) -> Option<Box<crate::contract::Speaker>> {
+        let Author::Human { id } = &o.author else {
+            return None;
+        };
+        let evidence = o.envelope.as_ref().and_then(|e| e.author);
+        // A member of the tribe, unnamed: never resolved against the paired
+        // human, whatever identifier an earlier entry wrote, nor left to the
+        // author label.
+        if o.tribe_member() {
+            return Some(Box::new(crate::contract::Speaker {
+                client: o.surface.client().into(),
+                identifier: String::new(),
+                paired: false,
+                member: true,
+                evidence: None,
+                name: None,
+            }));
+        }
+        let human = self.config.adapter.base_context.as_ref()?.human.as_ref()?;
+        let mut speaker = human.resolve(o.surface.client(), id.as_str());
+        // Carried only where the door said so: absence is never evidence.
+        speaker.evidence = evidence;
+        Some(speaker)
+    }
+
     pub(crate) fn input_for(o: &Original, attempt: &AttemptId) -> TurnInput {
-        let author = match &o.author {
+        let author = match &o.effective_author() {
             Author::Human { id } => format!("human:{id}"),
             Author::Module { name } => format!("module:{name}"),
             Author::Conversation { id } => format!("conversation:{id}"),
@@ -462,6 +613,7 @@ impl Core {
                 name,
                 request,
                 parent,
+                ..
             } => {
                 let from = name
                     .as_ref()
@@ -479,18 +631,50 @@ impl Core {
             attempt: attempt.clone(),
             author,
             place: Some(format!(
-                "{:?} {} {:?}",
-                o.return_address.surface, o.return_address.conversation, o.audience
+                "{} conversation {}, read by {}",
+                o.return_address.surface.client(),
+                o.return_address.conversation,
+                match &o.audience {
+                    Audience::Everyone => "everyone there".to_string(),
+                    Audience::Human { id } => format!("human:{id} only"),
+                    Audience::Conversation { id } => format!("conversation {id} only"),
+                }
             )),
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
+            client: (o.envelope.as_ref())
+                .filter(|_| matches!(o.author, Author::Human { .. }))
+                .and_then(|e| e.client.clone().map(Box::new)),
+            speaker: None,
+            forwarded: o.forwarded().map(str::to_owned),
+            quoted: o.envelope.as_ref().and_then(|e| e.quoted.clone()),
             kind: o.kind.clone(),
             text: o.text.clone(),
-            attachments: o.attachments.clone(),
+            // One the surface kept for the session to open by its path, which
+            // the text names, is not given as is (#1844).
+            attachments: o.given().cloned().collect(),
         }
     }
 
     fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
+        // What was queued goes first; the stop hook at its end asks for the
+        // goal's continuation, so the core need not resume it. Routine
+        // attention leaves a timed wait as it was (#1823): the hook's request
+        // after it is refused until the wait is over, and the core's own
+        // retry still runs when it is due.
+        let routine = !batch.is_empty()
+            && batch.iter().all(|o| {
+                self.state
+                    .originals
+                    .get(o)
+                    .is_some_and(|o| o.wake == WakeClass::Routine)
+            });
+        let timed = self.resume.get(conv).is_some_and(|r| r.due > self.now);
+        if !(routine && timed) {
+            self.resume.remove(conv);
+        }
+        let trial = self.trial_starts(conv);
         let cut = self.last_was_cut(conv);
+        let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();
         for oid in batch {
@@ -506,13 +690,35 @@ impl Core {
                 state: AttemptState::Pending,
                 evidence: Vec::new(),
             });
-            inputs.push(Self::input_for(&o, &aid));
+            let mut input = Self::input_for(&o, &aid);
+            input.speaker = self.speaker(&o);
+            let at = o.receipts.reception;
+            if o.author.is_human() && rested.iter().any(|(from, to)| *from <= at && at <= *to) {
+                input.text = during_turn(&input.text);
+            }
+            if o.again.is_some() {
+                input.text.push_str(AGAIN);
+            }
+            if let Some(note) = self.commission_note(&o) {
+                input.text.push_str(&note);
+            }
+            inputs.push(input);
             o.attempts.push(aid);
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
         }
+        if let Some(last) = inputs.last_mut()
+            && let Some(since) = self.wrote_since(batch)
+        {
+            last.text.push_str(&since);
+        }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
+        }
+        if let Some(last) = inputs.last_mut()
+            && let Some(note) = self.taken_off_note(conv, &turn_id)
+        {
+            last.text.push_str(&note);
         }
         self.put_turn(Turn {
             id: turn_id.clone(),
@@ -523,21 +729,35 @@ impl Core {
             state: TurnState::Preparing,
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
+            clock: TurnClock::at(self.listened),
             interrupt_requested: None,
+            rest_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
             stopped_early: None,
             refused: Vec::new(),
+            unread: Vec::new(),
+            read: Vec::new(),
+            heard: Vec::new(),
+            messages: 0,
+            status_line: None,
+            trial,
+            for_another: false,
+            replaced_goal: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
             conversation: conv.clone(),
         });
+        // After a native compaction the turn begins with what the harness
+        // lost, from the record (1.13, #1802).
+        let continuity = self.continuity_with(sid, &turn_id, true);
         self.send(
             sid,
             Request::Prepare {
                 turn: turn_id,
                 inputs,
+                continuity,
             },
         );
     }
@@ -582,32 +802,79 @@ impl Core {
         {
             return;
         }
+        // Nor into a turn asked to stop: what follows its interruption gets
+        // the next turn (SabioAstra r6 #1797-2).
+        if turn.interrupt_requested.is_some() {
+            return;
+        }
+        // Nor into one that gives a person's message again, alone.
+        if self.gives_again(turn) {
+            return;
+        }
         // Only originals for the turn's own audience are steered into it.
         let lead = turn
             .originals
             .first()
             .and_then(|o| self.state.originals.get(o));
-        // A person's original is never steered into a turn that serves an
-        // internal item (a session-request instruction, a return): each gets
-        // its own turn, as in the old engine, so an internal answer never
-        // becomes the reply to a person (M5 finding 2).
-        if lead.is_some_and(|o| !first_class(o)) {
-            return;
-        }
+        // A person's original is steered only into a turn whose words are
+        // already said at the person's place: every internal item of it (not
+        // only the lead) is answered there, none at an internal address and
+        // none a request that never shares a turn. The harness says every
+        // completed part while the turn runs, the last one too, and each goes
+        // to every person of the turn, so an internal answer otherwise
+        // becomes the reply to a person (M5 finding 2): such a person waits
+        // for a turn of their own. A return of the conversation's own
+        // consultation, told at its home, is one such item: a person writing
+        // there is not left queued behind its run.
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
+        // Nor into a turn whose answer goes elsewhere (SabioAstra r3 #1797-3).
+        // A continuation starts with no originals: its destination is the one
+        // of the first original offered to it (SabioAstra r4 #1797-2), fixed
+        // before any acknowledgement, as its audience is.
+        let first_offered = || {
+            self.state
+                .attempts
+                .values()
+                .filter(|a| a.turn == turn.id && matches!(a.via, AttemptVia::Steer))
+                .filter_map(|a| self.state.originals.get(&a.original))
+                .min_by(|a, b| admission(a).cmp(&admission(b)))
+        };
+        let mut turn_destination = lead.or_else(first_offered).map(|o| {
+            let (surface, conversation) = destination(o);
+            (surface, conversation.to_owned())
+        });
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
             .filter(|o| {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
+                    && o.again.is_none()
                     && !self.waits_for_input(o)
+                    && !self.waits_on_failures(o)
                     && o.audience == turn_audience
+                    && !self.answered_elsewhere(turn, o)
+                    && turn_destination
+                        .as_ref()
+                        .is_none_or(|(surface, conversation)| {
+                            destination(o) == (*surface, conversation.as_str())
+                        })
                     && !self.declined(o, &turn.id)
             })
             .cloned()
             .collect();
         candidates.sort_by(|a, b| admission(a).cmp(&admission(b)));
+        if turn_destination.is_none() {
+            turn_destination = candidates.first().map(|o| {
+                let (surface, conversation) = destination(o);
+                (surface, conversation.to_owned())
+            });
+            candidates.retain(|o| {
+                turn_destination
+                    .as_ref()
+                    .is_some_and(|(s, c)| destination(o) == (*s, c.as_str()))
+            });
+        }
         for mut o in candidates {
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {
@@ -621,7 +888,11 @@ impl Core {
                     kind: EvidenceKind::Exposed,
                 }],
             });
-            let input = Self::input_for(&o, &aid);
+            let mut input = Self::input_for(&o, &aid);
+            input.speaker = self.speaker(&o);
+            if let Some(note) = self.commission_note(&o) {
+                input.text.push_str(&note);
+            }
             o.attempts.push(aid);
             let oid = o.id.clone();
             self.put_original(o);
@@ -636,9 +907,180 @@ impl Core {
         }
     }
 
+    /// Whether a turn gives a person's message again, only for them to resume
+    /// a goal they paused.
+    pub(super) fn gives_again(&self, turn: &Turn) -> bool {
+        let again =
+            |o: &OriginalId| (self.state.originals.get(o)).is_some_and(|o| o.again.is_some());
+        turn.originals.iter().any(again)
+    }
+
+    /// What the person wrote in the conversation after the first of the
+    /// messages that `batch` gives again, read already or still to come: any
+    /// of it may take that message back.
+    fn wrote_since(&self, batch: &[OriginalId]) -> Option<String> {
+        let given: Vec<&Original> = (batch.iter())
+            .filter_map(|o| {
+                self.state
+                    .originals
+                    .get(self.state.originals.get(o)?.again.as_ref()?)
+            })
+            .collect();
+        let first = given.iter().copied().min_by_key(|o| admission(o))?;
+        let mut since: Vec<&Original> = (self.state.originals.values())
+            .filter(|o| o.conversation == first.conversation && o.again.is_none())
+            .filter(|o| admission(o) > admission(first) && self.human_authority(o))
+            .filter(|o| given.iter().all(|g| g.id != o.id))
+            .collect();
+        since.sort_by_key(|o| std::cmp::Reverse(admission(o)));
+        let (mut said, mut size) = (Vec::new(), 0);
+        for o in &since {
+            size += o.text.len();
+            if size > SINCE {
+                said.push("> [earlier or longer ones are left out here]".into());
+                break;
+            }
+            said.push(format!("> {}", o.text.replace('\n', "\n> ")));
+        }
+        said.reverse();
+        (!said.is_empty()).then(|| {
+            format!(
+                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{}",
+                said.join("\n\n")
+            )
+        })
+    }
+
+    /// Whether a running turn serves an internal item answered elsewhere
+    /// than this original's place: at an internal address, as a request
+    /// that never shares a turn, or at another place.
+    fn answered_elsewhere(&self, turn: &Turn, o: &Original) -> bool {
+        turn.originals
+            .iter()
+            .filter_map(|id| self.state.originals.get(id))
+            .filter(|i| !first_class(i))
+            .any(|i| {
+                alone(i) || i.return_address.surface == Surface::Internal || place(i) != place(o)
+            })
+    }
+
+    /// The emulated steer (contract 1.11): where the harness cannot take a
+    /// message into a running turn but can end one at rest, a person's
+    /// original that comes while a turn runs (received after it started) asks
+    /// that turn, once, to end as soon as nothing it started still runs. The
+    /// original stays queued and
+    /// is the next turn's, led by [`DURING_TURN`]; nothing that turn started
+    /// is cut, and the goal it served goes on after it as after any turn.
+    /// Only a person's own message asks: a consultation's return, a request
+    /// of another conversation or a module's event waits for the end, as
+    /// before. A stopped or held conversation, or a turn already asked to
+    /// stop, asks nothing.
+    fn steer_by_rest(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
+        let caps = self.link(sid).caps();
+        if caps.steer
+            || !caps.interrupt_at_rest
+            || caps.interrupt != Some(InterruptSupport::Native)
+            || turn.rest_requested.is_some()
+            || turn.interrupt_requested.is_some()
+        {
+            return;
+        }
+        let stopped = self.state.conversations.get(conv);
+        if stopped.is_none_or(|c| c.stop.is_some()) || self.held(conv, sid) {
+            return;
+        }
+        if !self.may_rest(conv, &turn.id) {
+            return;
+        }
+        let Some(asker) = self
+            .queued_of(conv)
+            .filter(|o| {
+                &o.conversation == conv
+                    && o.phase == Phase::Queued
+                    && o.author.is_human()
+                    && o.refers_to.is_none()
+                    && o.consultation.is_none()
+                    && !self.waits_for_input(o)
+                    // Came while it ran: one queued before it started was left
+                    // out of it on purpose (another audience, too many files)
+                    // and waits for its own turn.
+                    && o.receipts.reception > turn.started_at
+            })
+            .min_by(|a, b| admission(a).cmp(&admission(b)))
+            .map(|o| o.id.clone())
+        else {
+            return;
+        };
+        let mut t = turn.clone();
+        t.rest_requested = Some(self.now);
+        self.put_turn(t);
+        self.emit(EventKind::RestRequested {
+            turn: turn.id.clone(),
+            original: asker,
+        });
+        self.send(
+            sid,
+            Request::InterruptAtRest {
+                turn: turn.id.clone(),
+            },
+        );
+    }
+
+    /// Whether ending this turn at rest keeps every obligation and all known
+    /// work (#1791 review r2). Only a turn of persons' own messages of this
+    /// conversation is ended for a correction: one that answers a
+    /// consultation or a request of another conversation, integrates a
+    /// consultation's return or handles a module's event owes its result
+    /// elsewhere, and that result is not given up for a correction; it ends
+    /// by itself and the message runs after it. And only once the harness took
+    /// every prompt of the turn (accepted): a turn stopped before that ran
+    /// nothing of them, and the next turn would carry the correction alone as
+    /// if their work went on. Until then the request waits; the acceptance
+    /// asks it again.
+    fn may_rest(&self, conv: &ConversationId, turn: &TurnId) -> bool {
+        let attempts = self.attempts_of(turn);
+        let mut carried = attempts.iter().filter(|a| a.state != AttemptState::NotSent);
+        carried.all(|a| {
+            let own = self.state.originals.get(&a.original).is_some_and(|o| {
+                &o.conversation == conv
+                    && o.author.is_human()
+                    && o.consultation.is_none()
+                    && o.refers_to.is_none()
+            });
+            let taken = a.via != AttemptVia::Submit || a.state != AttemptState::ExposedUnconfirmed;
+            own && taken
+        })
+    }
+
+    /// The turns of a conversation that the core asked to end at rest and
+    /// that ended with nothing cut: by themselves, or stopped at rest. Their
+    /// spans: a person's message received within one came during a turn
+    /// whose work went on (`DURING_TURN`).
+    fn rested_spans(&self, conv: &ConversationId) -> Vec<(Timestamp, Timestamp)> {
+        self.state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conv && t.rest_requested.is_some())
+            .filter(|t| t.interrupt_requested.is_none())
+            .filter_map(|t| match &t.state {
+                TurnState::Finished {
+                    result:
+                        TurnResult::Completed { .. }
+                        | TurnResult::Interrupted {
+                            cause: InterruptCause::Requested,
+                            ..
+                        },
+                    at,
+                } => Some((t.started_at, *at)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The address a conversation's own notices and continuations go to: the
     /// surface of its latest human original, in admission order.
-    pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
+    #[must_use]
+    pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()
@@ -675,13 +1117,33 @@ impl Core {
     /// about, so that a handover waits for it (it may cover no original).
     /// About given originals, it is for their audience (one per turn), so a
     /// private one stays private. An item between conversations has no human
-    /// audience of its own.
+    /// audience of its own. One longer than a message of its surface holds is
+    /// written as ordered parts, as a turn's text is: it is always deliverable.
+    #[allow(clippy::needless_pass_by_value)] // each caller hands over what it made for it
     pub(crate) fn notice(
         &mut self,
         conversation: Option<&ConversationId>,
         address: ReturnAddress,
         covers: Vec<OriginalId>,
         text: String,
+    ) {
+        let texts = match address.surface.text_limit() {
+            Some(limit) => crate::segment::segments(&text, limit),
+            None => vec![text],
+        };
+        let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+        for (part, text) in (0..).zip(texts) {
+            self.notice_part(conversation, &address, &covers, text, (part, parts));
+        }
+    }
+
+    fn notice_part(
+        &mut self,
+        conversation: Option<&ConversationId>,
+        address: &ReturnAddress,
+        covers: &[OriginalId],
+        text: String,
+        (part, parts): (u32, u32),
     ) {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
@@ -695,11 +1157,11 @@ impl Core {
             id: id.clone(),
             conversation: conversation.cloned(),
             turn: None,
-            covers,
-            destination: address,
+            covers: covers.to_vec(),
+            destination: address.clone(),
             audience,
-            part: 0,
-            parts: 1,
+            part,
+            parts,
             kind: DeliveryKind::Notice,
             text,
             file: None,
@@ -714,10 +1176,13 @@ impl Core {
             created_at: self.now,
             late: None,
             said: None,
+            progress: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id,
             state: "pending".into(),
+            by: None,
+            reason: None,
         });
     }
 

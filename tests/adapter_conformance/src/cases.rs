@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use daimon_core::contract::{
-    Capabilities, ControllerOp, ControllerRefusal, ControllerReply, InterruptSupport,
+    Capabilities, ControllerOp, ControllerRefusal, ControllerReply, DURING_TURN, InterruptSupport,
 };
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, Timestamp};
 use daimon_core::model::{
@@ -126,6 +126,11 @@ pub fn all_cases() -> Vec<Case> {
             name: "interrupt_affects_one_turn",
             needs: |c| c.interrupt.is_some(),
             run: interrupt_one,
+        },
+        Case {
+            name: "steer_emulated_by_a_stop_at_rest",
+            needs: |c| !c.steer && c.interrupt_at_rest,
+            run: steer_by_rest,
         },
         Case {
             name: "relocate_settles_only_when_confirmed",
@@ -744,12 +749,15 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         "the other conversation's turn was touched: {}",
         t2.state
     );
-    ensure!(
-        o.deliveries
-            .iter()
-            .any(|d| d.kind == DeliveryKind::Notice && d.text.starts_with("Stopped")),
-        "human not shown the stop"
-    );
+    // Once the harness says that nothing else runs either (1.15).
+    x.wait(
+        "human not shown the stop",
+        Duration::from_secs(5),
+        |o: &Observation| {
+            let mut told = o.deliveries.iter();
+            told.any(|d| d.kind == DeliveryKind::Notice && d.text.starts_with("Stopped"))
+        },
+    )?;
     if c.interrupt == Some(InterruptSupport::EndWorker) {
         let t1 = o
             .turns
@@ -770,6 +778,57 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .map_err(|e| e.to_string())?;
     x.apply();
     x.wait_outcome(&held, "settled")?;
+    Ok(())
+}
+
+/// Contract 1.11: a person's message during a turn ends it at rest, never
+/// while a tool runs, and runs next with the framing.
+fn steer_by_rest(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    let framed = |o: &Observation| {
+        answers(o, "c1", DeliveryKind::Answer)
+            .iter()
+            .any(|t| t.contains(DURING_TURN))
+    };
+    // A tool runs for 1.5 s: the stop waits for its end, so the turn is not
+    // cut. (The reference fixture runs no tool and is always at rest.)
+    let tool = x.say("c1", "Long one [fixture:long_tool,slow=1500]")?;
+    x.wait("running", Duration::from_secs(5), |o| {
+        o.turns.iter().any(|t| t.state == "running")
+    })?;
+    x.idle(400)?;
+    let during = x.say("c1", "Meanwhile")?;
+    x.wait_outcome(&during, "settled")?;
+    let o = x.obs();
+    ensure!(
+        framed(&o),
+        "the message ran without the framing: {:?}",
+        answers(&o, "c1", DeliveryKind::Answer)
+    );
+    let first = x.original(&tool).outcome;
+    if p == "rest" {
+        ensure!(
+            first == "interrupted",
+            "the turn at rest was not stopped: {first}"
+        );
+    } else {
+        ensure!(first == "settled", "the running tool was cut: {first}");
+    }
+    // At rest (no tool): it is stopped, and the message runs at once.
+    let hold = x.say("c1", "Hold [fixture:hold]")?;
+    x.wait("holding", Duration::from_secs(5), |o| {
+        o.turns
+            .iter()
+            .any(|t| t.state == "running" && t.originals.contains(&hold))
+    })?;
+    x.idle(300)?;
+    let now = x.say("c1", "Now")?;
+    x.wait_outcome(&now, "settled")?;
+    ensure!(
+        x.original(&hold).outcome == "interrupted",
+        "the held turn was not stopped at rest: {}",
+        x.original(&hold).outcome
+    );
     Ok(())
 }
 
@@ -802,19 +861,27 @@ fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .relocate(Timestamp::now(), &c1, refused)
         .map_err(|e| e.to_string())?;
     x.apply();
-    x.idle(300)?;
+    // Each move may restart the harness in the new workspace and, unless
+    // confirmed, again in the old one: the unanswered move above holds its
+    // confirmation window first. Generous bounds for a loaded runner; what
+    // is waited for is the adapter's answer, never a settlement by time.
+    x.wait("the refusal answered", Duration::from_secs(30), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.id == c1 && c.relocating_to.is_none())
+    })?;
     let v = x
         .obs()
         .conversations
         .into_iter()
         .find(|c| c.id == c1)
         .ok_or("c1")?;
-    ensure!(v.workspace == home, "settled on failure");
+    ensure!(v.workspace == home, "settled on failure: {}", v.workspace);
     x.core()
         .relocate(Timestamp::now(), &c1, moved.clone())
         .map_err(|e| e.to_string())?;
     x.apply();
-    x.wait("relocated", Duration::from_secs(5), |o| {
+    x.wait("relocated", Duration::from_secs(30), |o| {
         o.conversations
             .iter()
             .any(|c| c.id.as_str() == "c1" && c.workspace == moved && c.relocating_to.is_none())
@@ -881,9 +948,9 @@ fn stale_capability(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             Timestamp::now(),
             &c1,
             HarnessName::new("reference-b"),
-            Author::Human {
+            Some(Author::Human {
                 id: HumanId::new(HUMAN),
-            },
+            }),
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -1111,6 +1178,12 @@ fn stale_or_paused_goal(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let human = Author::Human {
         id: HumanId::new(HUMAN),
     };
+    let old = x
+        .obs()
+        .goals
+        .iter()
+        .find(|g| g.conversation.as_str() == "c1")
+        .map(|g| g.revision);
     x.core()
         .set_goal(
             Timestamp::now(),
@@ -1122,7 +1195,12 @@ fn stale_or_paused_goal(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     x.apply();
     x.idle(1_000)?;
     let o = x.obs();
-    let stale = continuation_turns(&o, "c1");
+    let stale = o
+        .turns
+        .iter()
+        .filter(|t| t.continuation && t.conversation.as_str() == "c1")
+        .filter(|t| old.is_some() && t.goal_revision == old)
+        .count();
     // A continuation may follow the new revision; none may carry the old one.
     let events = x
         .core()
@@ -1130,9 +1208,15 @@ fn stale_or_paused_goal(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .events_after(0, 100_000)
         .map_err(|e| e.to_string())?;
     let refused_stale = events.iter().any(|(_, e)| matches!(&e.kind, daimon_core::events::EventKind::ContinuationDecided { decision, .. } if decision == "StaleRevision"));
+    // The new revision may go on first (a goal set goes on): then the old
+    // hook's request finds the conversation busy, or never comes.
+    let new_went_on = o
+        .turns
+        .iter()
+        .any(|t| t.continuation && t.conversation.as_str() == "c1" && t.goal_revision != old);
     ensure!(
-        refused_stale && stale == 0,
-        "a stale continuation was not refused ({stale} continuation turns)"
+        (refused_stale || new_went_on) && stale == 0,
+        "a stale continuation was not refused ({stale} continuation turns of the old revision)"
     );
     x.core()
         .pause_goal(Timestamp::now(), &ConversationId::new("c1"), &human)
@@ -1254,7 +1338,17 @@ fn answer_each_surface(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             id: HumanId::new("200"),
         },
     )?;
-    for id in [&first, &tg, &web] {
+    // Without a steer, a stop at rest ends the first turn for them (1.11).
+    if !c.steer && c.interrupt_at_rest {
+        x.wait("the first turn over", Duration::from_secs(10), |o| {
+            o.originals
+                .iter()
+                .any(|x| x.id == first && matches!(x.outcome.as_str(), "settled" | "interrupted"))
+        })?;
+    } else {
+        x.wait_outcome(&first, "settled")?;
+    }
+    for id in [&tg, &web] {
         x.wait_outcome(id, "settled")?;
     }
     let o = x.obs();

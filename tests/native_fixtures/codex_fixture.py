@@ -19,10 +19,11 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, signed, soak_mark, strip, usage, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
+BACK_KEY, BACK_HASH = '/<session-flags>/config.toml:session_start:0:0', 'sha256:fixture-compacted'
 
 
 def merge(below, above):
@@ -65,13 +66,19 @@ class AppServer:
         self.cwd = os.getcwd()
         # One command hook before each tool, as `-c hooks.PreToolUse=...`
         # gives it: it runs only in a thread that trusts its hash.
-        self.hook = None
+        self.hook = self.back_hook = None
         for a in argv:
             # A Codex without hooks: the state directory says so.
-            if a.startswith('hooks.PreToolUse=') and not (pathlib.Path(state) / 'no-hooks').exists():
-                self.hook = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
-        self.trusted = False
+            if a.startswith('hooks.') and not (pathlib.Path(state) / 'no-hooks').exists():
+                command = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
+                if a.startswith('hooks.PreToolUse='):
+                    self.hook = command
+                elif a.startswith('hooks.SessionStart=[{matcher="compact",') and 'additionalContextLimit=0' in a:
+                    self.back_hook = command
+        self.trusted = self.back_trusted = False
         self.steps = 0
+        self.left = []  # what turns left running: until when, whether a subagent, how
+        self.own = None  # the turn that one of those opened: until when, itself, how
         # Its home also holds an API key, billed per use: only the ChatGPT
         # login and the built-in provider keep a thread off it (#1633).
         self.chatgpt_only = 'forced_login_method="chatgpt"' in argv
@@ -152,6 +159,10 @@ class AppServer:
         if not self.chatgpt_only or params.get('modelProvider') != 'openai':
             return 'this thread could use the API key: a route billed per use'
         config = params.get('config') or {}
+        # What the thread was configured with, for the checks.
+        (self.state / 'codex-thread-params.json').write_text(json.dumps(
+            {'sandbox': params.get('sandbox'), 'features': config.get('features'),
+             'memories': config.get('memories')}))
         user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
         servers = merge(merge(user, project), config.get('mcp_servers') or {})
         if (config.get('features') or {}).get('plugins') is not False:
@@ -165,8 +176,11 @@ class AppServer:
             self.mcp = (spec['command'], spec.get('args', []))
         state = (params.get('config') or {}).get('hooks.state') or {}
         self.trusted = state.get(HOOK_KEY, {}).get('trusted_hash') == HOOK_HASH
+        self.back_trusted = state.get(BACK_KEY, {}).get('trusted_hash') == BACK_HASH
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
+        # Without one, the fixture's own configuration has no full access.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
+        self.servers = servers
         self.use_servers(servers, self.ask)
         if params.get('cwd'):
             self.cwd = params['cwd']
@@ -177,6 +191,12 @@ class AppServer:
         free = a.get('readOnlyHint') or (a.get('destructiveHint') is False and a.get('openWorldHint') is False)
         return 'MCP tool call requires approval, but approval policy is never' if self.ask and not free else None
 
+    def unapproved(self, tool):
+        """As `refuses`, for a server of the list: its own approval counts."""
+        spec = self.servers['dmk_curate' if tool.get('name') == 'dmk_remember' else 'matrix_chat']
+        mode = (spec.get('tools') or {}).get(tool.get('name'), {}).get('approval_mode', spec.get('default_tools_approval_mode'))
+        return None if mode == 'approve' else self.refuses(tool)
+
     def interrupted(self, turn):
         """The input closed under a running turn: stored, never reported."""
         turn['status'] = 'interrupted'
@@ -186,7 +206,8 @@ class AppServer:
     # ---- the session --------------------------------------------------
     def run(self):
         while True:
-            msg = self.get(1.0)
+            msg = self.get(0.05 if (self.left or self.own) and not self.deferred else 1.0)
+            self.own_turn()
             if msg is None:
                 continue
             if msg == 'EOF':
@@ -199,9 +220,16 @@ class AppServer:
                 self.experimental = (p.get('capabilities') or {}).get('experimentalApi') is True
                 self.ok(msg, {'userAgent': 'codex-fixture'})
             elif method == 'hooks/list':
-                hooks = [{'key': HOOK_KEY, 'eventName': 'preToolUse', 'command': self.hook, 'source': 'sessionFlags',
-                          'currentHash': HOOK_HASH, 'trustStatus': 'untrusted'}] if self.hook else []
+                hooks = [{'key': key, 'eventName': event, 'command': command, 'source': 'sessionFlags',
+                          'currentHash': digest, 'trustStatus': 'untrusted'} for key, event, command, digest in (
+                              (HOOK_KEY, 'preToolUse', self.hook, HOOK_HASH),
+                              (BACK_KEY, 'sessionStart', self.back_hook, BACK_HASH)) if command]
                 self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
+            elif method == 'model/list':
+                self.ok(msg, {'data': [{'id': m, 'model': m, 'hidden': m == 'two'} for m in ('one', 'two')], 'nextCursor': None})
+            elif method == 'skills/list':
+                skills = [{'name': 'fixture-skill', 'description': 'd', 'scope': 'user', 'enabled': True, 'path': '/s', 'pluginId': None}]
+                self.ok(msg, {'data': [{'cwd': cwd, 'skills': skills, 'errors': []} for cwd in p['cwds']]})
             elif method == 'config/read':
                 # A project not trusted yet is a layer, not in effect.
                 user, project, _ = self.ambient(p.get('cwd') or self.cwd)
@@ -263,6 +291,7 @@ class AppServer:
                             self.native.record['told'].append(entry['value'])
                 self.images(p)
                 self.native.record.setdefault('models', []).append(p.get('model'))
+                self.native.record.setdefault('efforts', []).append(p.get('effort'))
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
                 tid = str(uuid.uuid4())
                 late, self.late = self.late, None
@@ -271,15 +300,77 @@ class AppServer:
                 else:
                     self.ok(msg, {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
                 self.turn(tid, text, late=late)
-            elif self.goal_control(msg):
+            elif self.goal_control(msg) or self.asked_what_runs(msg, method, p):
                 pass
             elif method == 'turn/interrupt':
-                # A turn that already ended (or an automatic one being stopped).
+                # A turn that already ended (or an automatic one being stopped),
+                # or a subagent's, by its own thread and turn.
                 self.ok(msg, {})
+                agent = p.get('threadId')
+                if self.own and p.get('turnId') == self.own[1]['id'] and not self.own[2].get('deaf'):
+                    turn, self.own = self.own[1], None
+                    self.finish(turn, 'interrupted')
+                if p.get('turnId') == f'turn-of-{agent}' and any(w[1] == agent and not w[2].get('deaf') for w in self.left):
+                    self.left = [w for w in self.left if w[1] != agent]
+                    (self.state / 'agent-interrupted').write_text(agent)
+                    self.emit({'method': 'turn/completed', 'params': {
+                        'threadId': agent, 'turn': {'id': p['turnId'], 'status': 'interrupted', 'items': []}}})
             elif method == 'turn/steer':
                 self.fail(msg, 'no active turn')
             else:
                 self.fail(msg, f'unknown method {method}')
+
+    def asked_what_runs(self, msg, method, p):
+        """As codex-cli 0.177.4 answers: a command that a turn left running
+        shows in its thread's background terminals and not in its status; a
+        subagent is a loaded thread of its own. A Codex without these methods:
+        the file `no-lists` in the state directory."""
+        if (self.state / 'no-lists').exists():
+            return False
+        agents = [w[1] for w in self.left if w[1]]
+        if method == 'thread/loaded/list':
+            self.ok(msg, {'data': [self.thread['id'], *agents], 'nextCursor': None})
+        elif method == 'thread/read':
+            works = p['threadId'] in agents or self.own and p['threadId'] == self.thread['id']
+            kind = {'type': 'active', 'activeFlags': []} if works else {'type': 'idle'}
+            self.ok(msg, {'thread': {'id': p['threadId'], 'status': kind}})
+        elif method == 'thread/backgroundTerminals/list':
+            between = self.state / 'starts-between'  # a subagent's turn, after its thread was read
+            if between.exists():
+                between.unlink()
+                self.agent({}, 60)
+            mine = [w for w in self.left if not w[1] and p['threadId'] == self.thread['id']]
+            self.ok(msg, {'data': [{'itemId': 'i', 'processId': '1', 'command': 'sleep 600'} for _ in mine], 'nextCursor': None})
+        else:
+            return False
+        return True
+
+    def agent(self, d, seconds):
+        """A subagent begins to work, on a thread of its own."""
+        agent = f'agent-{uuid.uuid4()}'
+        self.left.append((time.monotonic() + seconds, agent, d))
+        self.emit({'method': 'turn/started', 'params': {
+            'threadId': agent, 'turn': {'id': f'turn-of-{agent}', 'status': 'inProgress', 'items': []}}})
+
+    def own_turn(self):
+        """What was left running ends; with `wake=turn` it opens a turn that
+        nobody submitted, which says its report after `wake_slow`."""
+        now = time.monotonic()
+        over = [w for w in self.left if w[0] <= now]
+        self.left = [w for w in self.left if w[0] > now]
+        for _, agent, d in over:
+            if d.get('wake') == 'turn' and not self.own:
+                turn = {'id': str(uuid.uuid4()), 'status': 'inProgress', 'items': []}
+                self.thread['turns'].append(turn)
+                self.own = (now + float(d.get('wake_slow') or 0) / 1000.0, turn, d)
+                mark(self.state, 'began')
+                self.note('thread/status/changed', {'status': {'type': 'active', 'activeFlags': []}})
+                self.note('turn/started', {'turn': {'id': turn['id'], 'status': 'inProgress', 'items': []}})
+        if self.own and self.own[0] <= now:
+            (_, turn, d), self.own = self.own, None
+            mark(self.state, 'said')
+            self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': d.get('wake_text') or 'Background report', 'phase': 'final_answer'})
+            self.finish(turn, 'completed')
 
     def goal_control(self, msg):
         """thread/goal/set and thread/goal/clear, answered at once (also
@@ -325,25 +416,90 @@ class AppServer:
             return True
         return False
 
+    def subagent(self, turn):
+        """A subagent of this turn, as codex-cli 0.177.4 tells its client:
+        the parent's spawn and followup are its own tool items; the
+        subagent's status, turns, drafts, commentary and answers come in its
+        own thread, named by each notification's threadId."""
+        sub = str(uuid.uuid4())
+        parent = self.thread['id']
+
+        def of_sub(method, params):
+            self.emit({'method': method, 'params': {'threadId': sub, **params}})
+
+        def call(tool):
+            item = {'type': 'collabAgentToolCall', 'id': str(uuid.uuid4()), 'tool': tool,
+                    'senderThreadId': parent, 'receiverThreadIds': [sub], 'status': 'completed'}
+            self.note('item/started', {'turnId': turn['id'], 'item': {**item, 'status': 'inProgress'}})
+            self.item(turn, item)
+
+        def activity(kind):
+            self.item(turn, {'type': 'subAgentActivity', 'id': str(uuid.uuid4()), 'kind': kind,
+                             'agentThreadId': sub, 'agentPath': '/root/reviewer'})
+
+        def works(n, commentary, answer):
+            tid = str(uuid.uuid4())
+            of_sub('thread/status/changed', {'status': {'type': 'active', 'activeFlags': []}})
+            of_sub('turn/started', {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
+            of_sub('item/agentMessage/delta', {'turnId': tid, 'itemId': f'c{n}', 'delta': commentary})
+            of_sub('item/completed', {'turnId': tid, 'item': {'type': 'agentMessage', 'id': f'c{n}', 'text': commentary, 'phase': 'commentary'}})
+            of_sub('item/started', {'turnId': tid, 'item': {'type': 'commandExecution', 'id': f'x{n}'}})
+            of_sub('item/completed', {'turnId': tid, 'item': {'type': 'commandExecution', 'id': f'x{n}', 'status': 'completed'}})
+            of_sub('item/agentMessage/delta', {'turnId': tid, 'itemId': f'a{n}', 'delta': answer})
+            of_sub('item/completed', {'turnId': tid, 'item': {'type': 'agentMessage', 'id': f'a{n}', 'text': answer, 'phase': 'final_answer'}})
+            of_sub('thread/status/changed', {'status': {'type': 'idle'}})
+            of_sub('turn/completed', {'turn': {'id': tid, 'status': 'completed', 'items': []}})
+            activity('completed')
+
+        call('spawnAgent')
+        activity('started')
+        of_sub('thread/started', {'thread': {'id': sub}})
+        works(1, 'Subagent progress: checking the curves', 'Subagent verdict one')
+        call('sendInput')
+        activity('interacted')
+        works(2, 'Subagent progress: recomputing', 'Subagent verdict two')
+
     def item(self, turn, item):
         turn['items'].append(item)
         self.save()
         self.note('item/completed', {'turnId': turn['id'], 'item': item, 'completedAtMs': int(time.time() * 1000)})
 
+    def allowed(self, turn, tool):
+        """The PreToolUse hook's answer to a call."""
+        if not (self.hook and self.trusted):
+            return True
+        r = subprocess.run(['/bin/sh', '-c', self.hook], capture_output=True, text=True, env={}, input=json.dumps({
+            'session_id': self.thread['id'], 'turn_id': turn['id'], 'hook_event_name': 'PreToolUse',
+            'tool_name': 'Bash', 'tool_input': {'command': 'true'}, 'tool_use_id': tool}))
+        out = json.loads(r.stdout).get('hookSpecificOutput', {}) if r.stdout.strip() else {}
+        return out.get('permissionDecision') != 'deny'
+
+    def early_tool(self, turn, text):
+        """One call around a steer's answer and read, recorded as `early`
+        with whether it ran."""
+        time.sleep(0.2)  # what came before reached the adapter
+        tool = f'early-{uuid.uuid4()}'
+        ran = self.allowed(turn, tool)
+        if ran:
+            self.note('item/started', {'turnId': turn['id'], 'item': {'type': 'commandExecution', 'id': tool}})
+        self.note('thread/tokenUsage/updated', {'turnId': turn['id'], 'tokenUsage': {}})
+        if ran:
+            self.item(turn, {'type': 'commandExecution', 'id': tool, 'status': 'completed'})
+        name = strip(text).split('\n\n')[-1].split(': ', 1)[-1][:40]
+        self.native.record.setdefault('effects', []).append({'early': ran, 'for': name, 't': time.time()})
+        self.native.save()
+        time.sleep(0.2)
+
     def first_work(self, turn, d, text):
         """As codex-cli 0.177.4 does: a refused call is no item, and the
         step's token usage comes after its parallel hooks."""
-        def allowed(tool):
-            if not (self.hook and self.trusted):
-                return True
-            r = subprocess.run(['/bin/sh', '-c', self.hook], capture_output=True, text=True, env={}, input=json.dumps({
-                'session_id': self.thread['id'], 'turn_id': turn['id'], 'hook_event_name': 'PreToolUse',
-                'tool_name': 'Bash', 'tool_input': {'command': 'true'}, 'tool_use_id': tool}))
-            out = json.loads(r.stdout).get('hookSpecificOutput', {}) if r.stdout.strip() else {}
-            return out.get('permissionDecision') != 'deny'
+        allowed = lambda tool: self.allowed(turn, tool)  # noqa: E731
 
         def start(tools, step):
             tools = [f'{t}-{uuid.uuid4()}' for t in tools]
+            # The hook has its own way to the adapter. A real model thinks for
+            # longer than what Codex said before the call takes to get there.
+            time.sleep(0.2)
             ran = [t for t in tools if allowed(t)]
             for t in ran:
                 self.note('item/started', {'turnId': turn['id'], 'item': {'type': 'commandExecution', 'id': t}})
@@ -424,6 +580,42 @@ class AppServer:
                 return self.finish(turn, 'failed', err)
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
         soak_mark(self.state, d, 'committed')
+        if limits := [{'usedPercent': used, 'windowDurationMins': minutes, 'resetsAt': resets}
+                      for minutes, used, resets in usage(d)]:
+            told = {'limitId': 'codex', 'primary': limits[0], 'secondary': (limits + [None])[1]}
+            self.note('account/rateLimits/updated', {'rateLimits': told})
+            # Of one model alone: not the account's.
+            self.note('account/rateLimits/updated', {'rateLimits': {
+                'limitId': 'premium', 'primary': {**limits[0], 'usedPercent': 1}, 'secondary': None}})
+        if d.get('compact') == 'sub':
+            # A subagent's thread: no hook runs there.
+            sub = str(uuid.uuid4())
+            self.emit({'method': 'thread/started', 'params': {'thread': {'id': sub}}})
+            self.emit({'method': 'item/completed', 'params': {'threadId': sub, 'turnId': 's', 'item': {
+                'type': 'contextCompaction', 'id': str(uuid.uuid4())}}})
+            self.emit({'method': 'thread/compacted', 'params': {'threadId': sub, 'turnId': 's'}})
+        elif d.get('compact'):
+            # Codex 0.177 reports a compaction as an item, then the older notice.
+            times = 2 if d['compact'] == 'twice' else 1
+            for _ in range(times):
+                item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
+                self.note('item/started', {'turnId': tid, 'item': item})
+                self.item(turn, item)
+                self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
+            if d['compact'] == 'cut':
+                # Nobody reads what the hook prints.
+                read, write = os.pipe()
+                os.close(read)
+                subprocess.run(['/bin/sh', '-c', self.back_hook], stdout=write, stderr=subprocess.DEVNULL, env={}, text=True,
+                               input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact'}))
+                os.close(write)
+            elif d['compact'] in ('ask', 'step', 'back', 'twice') and self.back_hook and self.back_trusted:
+                for _ in range(times):
+                    r = subprocess.run(['/bin/sh', '-c', self.back_hook], capture_output=True, text=True, env={},
+                                       input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact',
+                                                         'session_id': self.thread['id'], 'cwd': self.cwd}))
+                    out = json.loads(r.stdout or '{}').get('hookSpecificOutput') or {}
+                    self.native.restored([out.get('additionalContext')])
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:
@@ -440,13 +632,15 @@ class AppServer:
                            'params': {'threadId': self.thread['id'], 'turnId': tid, 'itemId': kind}})
             (self.state / 'approval.json').write_text(json.dumps([self.get(5) for _ in range(2)]))
         consulted, hook = controller(self.mcp, d, text, self.refuses)
+        hook = signed(self.servers, d, hook, self.unapproved)
         steered, scripted = [], []
         # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
         ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         # The runner's own turn lasts long enough for a client's interrupt to
         # land on a loaded machine; one never interrupted still completes.
-        delay = float(d.get('slow') or (2000 if automatic else 40)) / 1000.0
+        step = self.thread.get('tool_steps') if text.startswith('Continue working on the goal: ') else 0
+        delay = float(d.get('slow') or (2000 if automatic else max(40, float(step or 0)))) / 1000.0
         start = time.monotonic()
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
@@ -456,6 +650,14 @@ class AppServer:
         if d.get('aside'):
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': aside(d), 'phase': 'commentary'})
         self.first_work(turn, d, text)
+        if d.get('background'):
+            seconds = float(d['background']) / 1000.0
+            if d.get('task_type') == 'local_agent':
+                self.agent(d, seconds)
+            else:
+                self.left.append((time.monotonic() + seconds, None, d))
+        if d.get('subagent'):
+            self.subagent(turn)
         command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}
         if d.get('long_tool'):
             self.note('item/started', {'turnId': tid, 'item': command})
@@ -494,11 +696,22 @@ class AppServer:
                 s = ''.join(i.get('text', '') for i in p.get('input', []))
                 steered.append(s)
                 self.native.received('steer', s)
-                turn['items'].append({'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]})
-                self.save()
-                if not d.get('steer_silent'):
-                    self.ok(msg, {'turnId': tid})
-                self.first_work(turn, parse(s), s)
+                # Taken now, read at the model's next step: `said_before_read`
+                # completes a message written before that step. `steer_seq`
+                # orders the answer (ack), the read, a message (said) and a
+                # tool call (tool), e.g. `read+tool+ack` (review r2 of #1795).
+                sd = parse(s)
+                seq = sd.get('steer_seq') or ('ack+said+read' if sd.get('said_before_read') else 'ack+read')
+                for step in seq.split('+'):
+                    if step == 'ack' and not d.get('steer_silent'):
+                        self.ok(msg, {'turnId': tid})
+                    elif step == 'said':
+                        self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': 'Still on it', 'phase': 'commentary'})
+                    elif step == 'read':
+                        self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]})
+                    elif step == 'tool':
+                        self.early_tool(turn, s)
+                self.first_work(turn, sd, s)
                 continue
             self.deferred.append(msg)
         if d.get('long_tool'):
@@ -508,7 +721,7 @@ class AppServer:
         if d.get('repeat_continuations'):
             self.thread['repeat'] = True
         if d.get('tool_steps'):
-            self.thread['tool_steps'] = True
+            self.thread['tool_steps'] = d['tool_steps']
         if d.get('finish_after'):
             self.thread['finish_after'] = int(d['finish_after'])
         if text.startswith('Continue working on the goal: '):

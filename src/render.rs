@@ -73,6 +73,21 @@ pub fn render_markdown_to_html(input: &str) -> String {
     }
 }
 
+/// What a person reads of a message in Telegram's HTML.
+pub fn plain(html: &str) -> String {
+    let mut plain = String::new();
+    let mut in_tag = false;
+    for character in html.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(character),
+            _ => {}
+        }
+    }
+    html_escape::decode_html_entities(&plain).into_owned()
+}
+
 pub fn split_text(input: &str, max_chars: usize) -> Vec<String> {
     if input.chars().count() <= max_chars {
         return vec![input.to_string()];

@@ -4,12 +4,14 @@
 //! These are plain data. The rules that change them live in
 //! [`crate::engine`]; this module only says what each object is.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
-    OriginalId, SessionId, Timestamp, TurnId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, Listened,
+    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 
 /// Where an original came from and where its answer goes.
@@ -26,6 +28,19 @@ pub enum Surface {
     Matrix,
     /// Inside the core: module returns and consultations between conversations.
     Internal,
+}
+
+impl Surface {
+    /// The client's name, as an owner's description of a person names it
+    /// (`telegram`, `web`, `matrix`, `internal`).
+    pub fn client(self) -> &'static str {
+        match self {
+            Surface::Telegram => "telegram",
+            Surface::Web => "web",
+            Surface::Matrix => "matrix",
+            Surface::Internal => "internal",
+        }
+    }
 }
 
 /// The return address of an original: the place its answer is promised to.
@@ -75,6 +90,18 @@ pub enum Author {
         /// read it from its own record. Shown and kept; it gives the
         /// receiver no authority of a human's (#1634).
         parent: Option<HumanParent>,
+        /// How many consultations led to the request on the sender's side
+        /// (#1783 review): the chain-length limit holds across entries.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        depth: u32,
+        /// The request is an arbiter consultation (#1783 review): the turn
+        /// that serves it answers once, with no goal and no forwarding.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        arbiter: bool,
+        /// Whose words the sender asks it on, as its own core read them: the
+        /// receiver acts for the same. Absent: its own, or not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<WordsOf>,
     },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
@@ -84,6 +111,33 @@ pub enum Author {
     /// The core itself.
     Core,
 }
+
+/// Whose words a request stands on.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WordsOf {
+    /// The paired person's own message.
+    Person,
+    /// Somebody else's, or what the person only forwarded.
+    Another,
+}
+
+/// The author an unnamed member of the tribe is recorded as (a Tribu
+/// mention, whose door names no author): a person, never the paired human,
+/// whose identifiers never include it. Kept as a plain human identifier so an
+/// earlier release reads the record too, and never as the paired human.
+pub const TRIBE_MEMBER: &str = "tribe-member";
+
+/// The module name of what the heartbeat brings of other people's and
+/// daimons' messages: evidence written by them, so what a conversation does
+/// on it is on another's words, never on the paired person's.
+pub const PEER_MESSAGES: &str = "heartbeat messages";
+
+/// The end of the name of a module whose words come of somebody else's, not
+/// the paired person's.
+pub const ON_ANOTHERS_WORDS: &str = ", on somebody else's words";
 
 impl Author {
     /// True for a human author: human originals go first.
@@ -156,12 +210,19 @@ pub struct Attachment {
     pub bytes: u64,
     /// Content digest.
     pub digest: String,
+    /// Where the surface kept it for the session to open with its own tools,
+    /// when its harness is not given it as is (#1844): a type it does not
+    /// take, or larger than it is given. The original's text names it there;
+    /// the turn does not carry it. Absent: given with the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<String>,
 }
 
 /// What a surface gave with an original beyond its text and files (review
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
-/// what it would lose. The core never reads it.
+/// what it would lose. The core reads only `author`, `forwarded`, `quoted`,
+/// `client` and `taken_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -176,9 +237,115 @@ pub struct SurfaceEnvelope {
     pub files: Vec<serde_json::Value>,
     /// The surface's own payload, as received (Telegram: the update).
     pub raw: serde_json::Value,
+    /// Whether the door carried the author's identifier (`carried`) or the
+    /// entry wrote its paired human by default (`presumed`: a DaimonApp
+    /// submission without an author, a Telegram update without `from`). A
+    /// Tribu mention has none: its author is [`TRIBE_MEMBER`]. Absent: not recorded (an original kept before this
+    /// field, or a door that does not say), never taken as carried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorEvidence>,
+    /// Who wrote what the author only forwarded, and when: the text and the
+    /// files are quoted, not the author's words. Absent: not a forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<String>,
+    /// What a message that carries a file replies to (a text's own quote is
+    /// its kind, [`InputKind::QuotedReply`]). Absent: nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<String>,
+    /// What the client that sent it said of itself. Absent: the door carried
+    /// nothing of it (Telegram never does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientSurface>,
+    /// When the door took it, where the entry received it later (it was not
+    /// running). Absent: not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<Timestamp>,
+}
+
+/// The client a person wrote from and its class of device, in the client's
+/// own words (docs/gateway-client-api-v1.md, "Client surface"): context, never
+/// authority, and never guessed from anything else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientSurface {
+    /// `daimonapp-web`, `holodeck`, `voice`, `telegram`.
+    pub surface: String,
+    /// `phone`, `tablet`, `desktop`, `headset`. Absent: it did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+impl ClientSurface {
+    /// As a client reported it; only plain names are taken, as they go into
+    /// the prompt.
+    #[must_use]
+    pub fn reported(said: &serde_json::Value) -> Option<Self> {
+        let name = |field: &str| {
+            let plain = |c: char| c.is_ascii_lowercase() || c == '-';
+            said[field]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(plain))
+                .map(str::to_owned)
+        };
+        Some(Self {
+            surface: name("surface")?,
+            device: name("device"),
+        })
+    }
+}
+
+/// Who wrote a forwarded Telegram message, and when, from the origin the
+/// Gateway keeps beside it (`forwarded_origin`).
+fn forwarded(origin: &serde_json::Value) -> Option<String> {
+    let origin = origin.as_object()?;
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+    let user = &origin.get("sender_user").cloned().unwrap_or_default();
+    let chat = origin
+        .get("sender_chat")
+        .or_else(|| origin.get("chat"))
+        .cloned()
+        .unwrap_or_default();
+    let full = [&user["first_name"], &user["last_name"]]
+        .into_iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut by = Some(full)
+        .filter(|name| !name.is_empty())
+        .or_else(|| origin.get("sender_user_name").and_then(text))
+        .or_else(|| text(&chat["title"]))
+        .unwrap_or_else(|| "somebody the surface does not name".into());
+    if let Some(name) = user["username"].as_str().or(chat["username"].as_str()) {
+        by = format!("{by} (@{name})");
+    }
+    if let Some(at) = origin.get("date").and_then(serde_json::Value::as_u64) {
+        let at = crate::ids::Timestamp(at.saturating_mul(1000)).rfc3339();
+        by = format!("{by}, {} {} UTC", &at[..10], &at[11..16]);
+    }
+    Some(by)
+}
+
+/// What a door said of an original's author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorEvidence {
+    /// The door carried the author's identifier, as the gateway authenticated
+    /// it.
+    Carried,
+    /// The door carried none: the entry wrote its paired human by default.
+    Presumed,
 }
 
 impl SurfaceEnvelope {
+    /// The envelope of an original whose door keeps no payload of its own:
+    /// only what it said of the author.
+    #[must_use]
+    pub fn author(evidence: AuthorEvidence) -> Self {
+        Self {
+            author: Some(evidence),
+            ..Self::default()
+        }
+    }
+
     /// A Telegram update's envelope: its chat type, whether it is a forum
     /// topic's message, and every file it refers to.
     #[must_use]
@@ -211,6 +378,11 @@ impl SurfaceEnvelope {
             forum_topic: m["is_topic_message"] == true || m["chat"]["is_forum"] == true,
             files,
             raw: update.clone(),
+            author: None,
+            forwarded: forwarded(&update["forwarded_origin"]),
+            quoted: None,
+            client: None,
+            taken_at: None,
         }
     }
 }
@@ -224,6 +396,21 @@ pub struct Receipts {
     pub incorporation: Option<Timestamp>,
     /// When the last part of its answer was published.
     pub publication: Option<Timestamp>,
+    /// What the person's surface shows on it (review of #1777, round 2):
+    /// `Some` for every person's message received since this was recorded,
+    /// with the last stage the surface confirmed it shows. A message whose
+    /// stage is final and not the one shown is still owed its reaction,
+    /// after any restart, until the surface confirms it. `None`: nothing is
+    /// owed (another author, or a message from before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Shown>,
+}
+
+/// The stage a surface last confirmed it shows on a person's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Shown {
+    /// The stage; `None` before the first final one is confirmed.
+    pub stage: Option<crate::observe::ReceiptStage>,
 }
 
 /// The queue phase of an original (A.3 Queue).
@@ -372,6 +559,12 @@ pub struct Original {
     pub return_address: ReturnAddress,
     /// Who may see its answer.
     pub audience: Audience,
+    /// Its wake class (#1823): whether it is the outside evidence a waiting
+    /// or braked goal waits for. Written only when routine, so an evidence
+    /// original stays byte-identical to one written before the class
+    /// existed, and one read from before it is evidence, as it was.
+    #[serde(default, skip_serializing_if = "WakeClass::is_evidence")]
+    pub wake: WakeClass,
     /// Receipts.
     pub receipts: Receipts,
     /// Its answer obligation; `None` for internal returns, which carry a
@@ -395,6 +588,95 @@ pub struct Original {
     /// The surface's envelope, from ingress (crosscheck 7f).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SurfaceEnvelope>,
+    /// A request of a conversation of another entry: where its commission
+    /// stands here, once a turn served it. The consultation is the asking
+    /// entry's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission: Option<Commission>,
+    /// The person's message this one is again: given alone, because it asked
+    /// for what only a turn of theirs alone may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<OriginalId>,
+}
+
+/// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
+///
+/// - `Evidence`: the outside fact a waiting or braked goal waits for (a
+///   human's message, a CI result a goal asked for). It starts the loop
+///   brake's count again, lifts a goal's brake and ends a goal's wait, as
+///   every outside input did before the class existed.
+/// - `Routine`: attention the core is told about on a schedule (a heartbeat,
+///   a report digest, a journaled alert or mailbox return). It runs as its
+///   own outside-asked turn, and never resets the count, lifts a brake or
+///   ends a wait: a goal that waited before it still waits after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeClass {
+    /// Outside evidence (the default, and every original stored before).
+    #[default]
+    Evidence,
+    /// Routine attention.
+    Routine,
+}
+
+impl WakeClass {
+    /// Whether it is evidence (serde's skip test).
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_evidence(&self) -> bool {
+        *self == WakeClass::Evidence
+    }
+}
+
+impl Original {
+    /// When it was written, as far as is known: when the door took it, or
+    /// when the core received it.
+    pub fn written_at(&self) -> Timestamp {
+        let received = self.receipts.reception;
+        let taken = self.envelope.as_ref().and_then(|e| e.taken_at);
+        taken.map_or(received, |at| at.min(received))
+    }
+
+    /// Who wrote it and when, where its author only forwarded it.
+    pub fn forwarded(&self) -> Option<&str> {
+        self.envelope.as_ref()?.forwarded.as_deref()
+    }
+
+    /// Written by an unnamed member of the tribe: recorded as
+    /// [`TRIBE_MEMBER`], or a Tribu mention an earlier entry kept under the
+    /// paired human's identifier (on Matrix, under a `tribu:` key). Never
+    /// the paired human, wherever its author is told again (the next prompt,
+    /// a steer, the record after a compaction, a consultation).
+    pub fn tribe_member(&self) -> bool {
+        match &self.author {
+            Author::Human { id } => {
+                id.as_str() == TRIBE_MEMBER
+                    || (self.surface == Surface::Matrix
+                        && self
+                            .dedup
+                            .as_deref()
+                            .is_some_and(|d| d.starts_with("tribu:")))
+            }
+            _ => false,
+        }
+    }
+
+    /// Its author as the record tells it: a member of the tribe as
+    /// [`TRIBE_MEMBER`], whatever identifier an earlier entry kept.
+    pub fn effective_author(&self) -> Author {
+        if self.tribe_member() {
+            Author::Human {
+                id: crate::ids::HumanId::new(TRIBE_MEMBER),
+            }
+        } else {
+            self.author.clone()
+        }
+    }
+
+    /// The files its turn carries: all but those the surface kept for the
+    /// session to open by their path (#1844).
+    pub fn given(&self) -> impl Iterator<Item = &Attachment> {
+        self.attachments.iter().filter(|a| a.kept_at.is_none())
+    }
 }
 
 /// How an attempt reached the harness.
@@ -521,10 +803,21 @@ pub struct Turn {
     pub state: TurnState,
     /// When it started.
     pub started_at: Timestamp,
-    /// When the core stops waiting for its outcome.
+    /// The date the core stops waiting for its outcome if it stays silent and
+    /// the host is not held. Not measured on ([`Turn::clock`] is), and
+    /// written because earlier releases need it.
     pub deadline: Timestamp,
+    /// What its time is measured from.
+    #[serde(default)]
+    pub clock: TurnClock,
     /// When an interrupt was requested and why, if one was.
     pub interrupt_requested: Option<(Timestamp, InterruptReason)>,
+    /// When the core asked it to end at rest for a person's message that
+    /// came meanwhile, where the harness cannot take one into a running turn
+    /// (contract 1.11, emulated steer). Asked once; nothing is stopped by it
+    /// before the turn is at rest, and it may end by itself first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_requested: Option<Timestamp>,
     /// Latest progress drafts (bounded).
     pub progress: Vec<String>,
     /// Consultations opened from this turn.
@@ -537,6 +830,87 @@ pub struct Turn {
     /// outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Option<String>>,
+    /// Steers it took whose model has not read them yet (1.12, #1795): its
+    /// words and notices do not answer them yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<OriginalId>,
+    /// Steers its model read before the harness acknowledged them: its words
+    /// and notices answer them from that read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<OriginalId>,
+    /// For each steer its model read, how many messages the turn had
+    /// completed then: only those after it may answer it (#1795 review r6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heard: Vec<(OriginalId, u32)>,
+    /// How many messages the turn completed while it ran (`message`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub messages: u32,
+    /// The status line of its progress message (#1931).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_line: Option<StatusLine>,
+    /// It tried whether a conversation held for its failed turns works again
+    /// (#1833): what it left cut is told when the hold ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trial: bool,
+    /// As it ended, the conversation acted for somebody else than the paired
+    /// person ([`crate::engine::Core`]'s `acts_for`): so does its answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_another: bool,
+    /// The objective this step of the goal was for, once another goal took its
+    /// place while nobody knew how the step ended: a notice names this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_goal: Option<String>,
+}
+
+/// The last line of a turn's progress message: state, time and tools (#1931).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StatusLine {
+    /// When it was last written.
+    pub at: Timestamp,
+    /// The message that may hold it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// A message that is gone, or takes no edit: it gets none. Empty: one
+    /// that was sent for the line and whose id never came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never: Option<String>,
+}
+
+/// The moments a turn's time is measured from, on the listened clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnClock {
+    /// It started.
+    pub started: Listened,
+    /// It last showed work.
+    pub worked: Listened,
+    /// It was asked to stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<Listened>,
+    /// Which of its times was over then, if that is why and it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<TimeOver>,
+}
+
+/// What a turn stopped at its deadline had reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeOver {
+    /// It showed no work for as long as it may.
+    Silence,
+    /// The limit of a whole turn, still at work.
+    Limit,
+}
+
+impl TurnClock {
+    /// Of a turn that starts then.
+    pub(crate) fn at(now: Listened) -> Self {
+        Self {
+            started: now,
+            worked: now,
+            stopped: None,
+            over: None,
+        }
+    }
 }
 
 impl Turn {
@@ -751,6 +1125,9 @@ pub enum DeliveryState {
     Sending {
         /// Since when.
         since: Timestamp,
+        /// The message it is added to by an edit, which may be repeated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edits: Option<String>,
     },
     /// Acknowledged by the surface.
     Published {
@@ -764,12 +1141,35 @@ pub enum DeliveryState {
     Uncertain {
         /// Since when.
         since: Timestamp,
+        /// Which attempt, from the core's own sequence: a delivery sent
+        /// again and lost again is another one. 0 on one written by an
+        /// earlier release or carried from the old engine.
+        #[serde(default, skip_serializing_if = "no_revision")]
+        revision: u64,
     },
     /// An uncertain delivery the human settled or dismissed.
     Resolved {
         /// The action.
         action: ResolveAction,
     },
+}
+
+impl DeliveryState {
+    /// The name of an uncertain attempt, which its resolution must carry
+    /// (`resolve_delivery`). With the time, so that two attempts an earlier
+    /// release wrote, which have no revision, differ too.
+    #[must_use]
+    pub fn attempt(&self) -> Option<String> {
+        match self {
+            Self::Uncertain { since, revision } => Some(format!("{revision}-{}", since.0)),
+            _ => None,
+        }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn no_revision(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One destination and one published part, with its own receipt.
@@ -813,6 +1213,123 @@ pub struct Delivery {
     /// (#1687).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<u32>,
+    /// Where it stands in its turn's one progress message (#1931); none is a
+    /// message of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressText>,
+}
+
+/// A text of a turn's progress message (#1931).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "place", rename_all = "snake_case")]
+pub enum ProgressText {
+    /// It is there, or is to be added.
+    Stands,
+    /// It is to be added, and may be there: an edit that adds it was made,
+    /// and nobody knows whether it arrived.
+    Tried {
+        /// The message.
+        message: String,
+    },
+    /// It begins a new message: the one before it takes no edit.
+    Opens,
+    /// It proved to be the answer, which has its own message: it is taken
+    /// out once that one is published.
+    Moved {
+        /// The delivery that carries the answer.
+        to: DeliveryId,
+    },
+    /// Taken out.
+    Gone,
+}
+
+/// Where a topic creation stands (#1778). It follows a delivery's rule: it
+/// is marked `creating` before it is posted, and one that was posted
+/// without an answer is never posted again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TopicCreationState {
+    /// Asked; not yet posted.
+    Requested,
+    /// Posted to the surface; no answer yet.
+    Creating {
+        /// Since when.
+        since: Timestamp,
+    },
+    /// Created on the surface (its identity is known) and its owner not
+    /// recorded yet: never posted again; only the owner's record is retried.
+    Posted {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When the surface confirmed it.
+        at: Timestamp,
+        /// Why the last record of its owner failed, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assign_error: Option<String>,
+    },
+    /// Created, and owned by this core.
+    Created {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When.
+        at: Timestamp,
+    },
+    /// Not created: the surface refused it, or a Stop withdrew it before it
+    /// was posted.
+    Failed {
+        /// Why, as the surface said it.
+        reason: String,
+    },
+    /// Posted and the answer was lost: it may exist. Never posted again.
+    Uncertain {
+        /// Since when.
+        since: Timestamp,
+    },
+}
+
+impl TopicCreationState {
+    /// True once nothing more happens to it.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Created { .. } | Self::Failed { .. } | Self::Uncertain { .. }
+        )
+    }
+}
+
+/// A topic a conversation asked the core to create on its own surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TopicCreation {
+    /// Identifier.
+    pub id: TopicCreationId,
+    /// The conversation that asked.
+    pub conversation: ConversationId,
+    /// The surface it is created on (the asking conversation's).
+    pub surface: Surface,
+    /// The topic's name.
+    pub name: String,
+    /// The call that asked, within its turn or session: the same call
+    /// asked again is the same creation.
+    pub call: String,
+    /// The turn that asked, if one ran.
+    pub turn: Option<TurnId>,
+    /// State.
+    pub state: TopicCreationState,
+    /// When it was asked.
+    pub created_at: Timestamp,
+    /// The conversation was told how it ended.
+    #[serde(default)]
+    pub told: bool,
+    /// The conversation was told it was created but its owner could not
+    /// be recorded yet (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_unowned: bool,
+    /// A Stop of its conversation came while it was being posted (review of
+    /// #1779, round 2): if the surface's answer then proves it was never
+    /// posted, it is withdrawn, not asked again (a Resume in between
+    /// included). A confirmed or uncertain post keeps its own outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_while_posting: bool,
 }
 
 /// The consulted side's scope.
@@ -864,8 +1381,24 @@ pub struct Consultation {
     pub to: ConversationId,
     /// Reference to the original it is made for.
     pub original: Option<OriginalId>,
-    /// The effective author (the human behind the request).
+    /// The effective author (the human behind the request). With neither
+    /// `original` nor `goal_revision`, a human here is somebody whose words
+    /// give no authority: what comes of it is theirs too
+    /// ([`Consultation::another`]).
     pub effective_author: Author,
+    /// Asked on the person's `original`, but where somebody else was heard
+    /// too or since: who. What comes of it is no ground of the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_for: Option<Author>,
+    /// The message of the person's that it hands over word for word, to go
+    /// once to each conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<OriginalId>,
+    /// Whoever answered had heard somebody else, not the paired person, in
+    /// that turn or since the person wrote there: an answer is no better
+    /// ground than what it was made on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_for: Option<Author>,
     /// Where the return goes.
     pub return_to: ConversationId,
     /// Agreed visibility.
@@ -913,6 +1446,298 @@ pub struct Consultation {
     /// return says so after the authored `answer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// Where it stands as a commission. Absent: asked, with no word yet (or
+    /// one an earlier release closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission: Option<Commission>,
+    /// Whoever asked withdrew it, by its own word: what still comes for it is
+    /// not given. Written with that word and never cleared. One closed with
+    /// `declined` before a withdrawal existed was only closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+    /// What is asked is this change of the other conversation's goal, which
+    /// its core applies (`question` says it in words).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_change: Option<crate::contract::TopicGoalChange>,
+    /// The same, where it is one of 1.26 (`Show`, `IfRevision`): apart, so an
+    /// earlier release still opens this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_ask: Option<crate::contract::TopicGoalChange>,
+    /// The paired person asked for that change in a message of theirs to the
+    /// daimon's general conversation: only then does it lift their pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_asked: Option<PersonAsked>,
+    /// The messages of the paired person in the turn that asked to resume a
+    /// goal: if only what else it read refuses it, they are given again,
+    /// alone. In the turn that read a goal too, for the one its answer opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_turn: Vec<OriginalId>,
+}
+
+/// Who asked the general conversation for something, and through where, for
+/// the conversation it is done in to say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonAsked {
+    /// The paired person's name, where the owner gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The client they wrote from (`telegram`, `daimonapp-web`, `holodeck`).
+    pub through: String,
+    /// When they wrote it: a pause of theirs that came later holds.
+    #[serde(default)]
+    pub at: Timestamp,
+}
+
+impl PersonAsked {
+    /// As a topic shows it: `Ada, through Telegram`.
+    #[must_use]
+    pub fn told(&self) -> String {
+        let who = self.name.as_deref().unwrap_or("your paired human");
+        let through = match self.through.as_str() {
+            "telegram" => "Telegram",
+            "web" | "daimonapp-web" => "DaimonApp",
+            "holodeck" => "Holodeck",
+            other => other,
+        };
+        format!("{who}, through {through}")
+    }
+}
+
+impl Consultation {
+    /// The last result its owner was given, closed or not.
+    pub fn last_return(&self) -> Option<&OriginalId> {
+        match &self.state {
+            ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+                Some(original)
+            }
+            ConsultationState::Open => self.commission.as_ref()?.returns.last(),
+        }
+    }
+
+    /// What it asks of the other conversation's goal, if that is what it asks.
+    pub fn goal_asked(&self) -> Option<&crate::contract::TopicGoalChange> {
+        self.goal_change.as_ref().or(self.goal_ask.as_ref())
+    }
+
+    /// Where it stands.
+    pub fn stand(&self) -> CommissionState {
+        match (&self.commission, &self.state) {
+            (Some(m), _) => m.state,
+            (None, ConsultationState::Returned { .. }) => CommissionState::Done,
+            (None, _) => CommissionState::Asked,
+        }
+    }
+
+    /// The external work or the condition it waits for, when nobody was
+    /// asked: a commission of the conversation to a worker of its own.
+    pub fn wait(&self) -> Option<&Wait> {
+        self.commission.as_ref()?.wait.as_ref()
+    }
+
+    /// What it asks once its wait is over, while it is held.
+    pub fn held(&self) -> Option<&Held> {
+        self.commission.as_ref()?.held.as_ref()
+    }
+}
+
+/// Work handed over and not forgotten: what a consultation records beyond its
+/// question and answer. The consultation is the record of whoever asked; a
+/// request of another entry, whose consultation lives there, keeps the
+/// executor's side on its original ([`Original::commission`]).
+///
+/// Only `done` and `declined` close it. An answer without a report is given
+/// to whoever asked and leaves it open.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Commission {
+    /// Where it stands.
+    pub state: CommissionState,
+    /// The name of a worker of the conversation's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// What marks the end of external work (a file, a unit, a task of the
+    /// harness), or what the conversation waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
+    /// The harness's id of its task, when this is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The commission the worker was registered for: its end is told with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<String>,
+    /// What was reported, oldest first; never dropped, since each one is an
+    /// event for whoever asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Report>,
+    /// The results given to whoever asked, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<OriginalId>,
+    /// What they said, on the copy whoever served it takes along in a
+    /// handover: the originals belong to whoever asked, who may be elsewhere.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texts: BTreeMap<OriginalId, String>,
+    /// The checks made since it was asked. Never set back: the limit holds
+    /// over its whole life.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub checks: u32,
+    /// When the last of them came due, for whoever asked: a reminder sent from
+    /// outside the core belongs to that date and to no later moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<Timestamp>,
+    /// The next check, on an original (a consultation's is its `deadline`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_at: Option<Timestamp>,
+    /// A task of the harness ended: how, and when its owner is told unless
+    /// the harness does it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<TaskEnd>,
+    /// The person took it off their list by themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_off: Option<TakenOff>,
+    /// What is asked once its wait is over, while it is held (its question is
+    /// the consultation's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+}
+
+/// A request not sent yet, which waits for its conditions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Held {
+    /// The conversation it is for.
+    pub to: ConversationId,
+    /// Which of the wait's conditions are other commissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<After>,
+    /// Which of them, if any, is that the conversation has fewer requests
+    /// open at once than its bound (`CoreConfig::open_requests_limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<usize>,
+}
+
+/// A condition on another commission of the same conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct After {
+    /// Its place in the wait.
+    pub condition: usize,
+    /// The commission.
+    pub commission: ConsultationId,
+    /// Closed in any way is enough; otherwise it must be done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any: bool,
+}
+
+/// The person closed a blocked commission alone. The conversation learns of
+/// it with its next turn, and is not woken for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TakenOff {
+    /// When.
+    pub at: Timestamp,
+    /// The turn that carried the word. One that never did its work did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<TurnId>,
+}
+
+/// Where a commission stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CommissionState {
+    /// Asked (or started); no word yet.
+    #[default]
+    Asked,
+    /// An answer came without a report: given, not closed.
+    Answered,
+    /// Reported to go on.
+    Progress,
+    /// It needs something or someone, or its checks ran out.
+    Blocked,
+    /// Finished. Closes it.
+    Done,
+    /// It will not be done. Closes it.
+    Declined,
+}
+
+impl CommissionState {
+    /// Only these close a commission.
+    pub fn closes(self) -> bool {
+        matches!(self, Self::Done | Self::Declined)
+    }
+
+    /// Its stored name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Asked => "asked",
+            Self::Answered => "answered",
+            Self::Progress => "progress",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+/// What the `report` tool says of a commission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportState {
+    /// It goes on.
+    Progress,
+    /// Finished and checked.
+    Done,
+    /// It needs something or someone.
+    Blocked,
+    /// It will not be done.
+    Declined,
+}
+
+impl From<ReportState> for CommissionState {
+    fn from(state: ReportState) -> Self {
+        match state {
+            ReportState::Progress => Self::Progress,
+            ReportState::Done => Self::Done,
+            ReportState::Blocked => Self::Blocked,
+            ReportState::Declined => Self::Declined,
+        }
+    }
+}
+
+/// One report on a commission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Report {
+    /// What it says.
+    pub state: ReportState,
+    /// In words.
+    pub text: String,
+    /// When.
+    pub at: Timestamp,
+    /// The turn that serves the commission, when it was made there: it goes
+    /// with that turn's answer, as one result. Absent: it went by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Said while the conversation acted for somebody else than the paired
+    /// person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_another: bool,
+    /// Declined because a person paused that goal then, and nobody but them
+    /// may ask to resume it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_paused_at: Option<Timestamp>,
+}
+
+impl Report {
+    /// As whoever asked reads it.
+    pub fn line(&self) -> String {
+        let state = CommissionState::from(self.state).as_str();
+        let sep = if self.text.is_empty() { "" } else { " " };
+        format!("[report: {state}]{sep}{}", self.text)
+    }
+}
+
+/// How a task of the harness ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskEnd {
+    /// The evidence.
+    pub evidence: String,
+    /// When its owner is told, unless the harness did.
+    pub due: Timestamp,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -941,6 +1766,33 @@ pub struct Spend {
     pub seconds: u64,
 }
 
+impl Consultation {
+    /// Whose words it was asked on, when they are not the paired person's.
+    pub fn another(&self) -> Option<&Author> {
+        let anothers = self.original.is_none()
+            && self.goal_revision.is_none()
+            && matches!(
+                self.effective_author,
+                Author::Human { .. }
+                    | Author::Module { .. }
+                    | Author::Session {
+                        words: Some(WordsOf::Another),
+                        ..
+                    }
+            );
+        let anothers = anothers.then_some(&self.effective_author);
+        self.also_for.as_ref().or(anothers)
+    }
+
+    /// Whose words it was asked on, for whoever is asked.
+    pub fn words(&self) -> Option<WordsOf> {
+        match self.another() {
+            Some(_) => Some(WordsOf::Another),
+            None => self.original.as_ref().map(|_| WordsOf::Person),
+        }
+    }
+}
+
 /// A per-session goal (A.3 Goal). The core stores and mirrors it and never
 /// schedules work for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -967,12 +1819,206 @@ pub struct Goal {
     pub updated_by: Author,
     /// When.
     pub updated_at: Timestamp,
+    /// When it was last set or resumed, by whoever `updated_by` says. Absent:
+    /// not since the core runs goals on every harness, so one with no stop
+    /// hook does not start it by itself ([`Goal::updated_at`] also moves with
+    /// the session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<Timestamp>,
     /// The brake, the adapter's or the core's, stopped continuing this
     /// revision (repetition or spend without progress). The goal keeps its
     /// status: only an explicit decision completes it; a human message or a
     /// new external result lifts it (#1636).
     #[serde(default)]
     pub braked: Option<Brake>,
+    /// The goal waits: it stays active (its authority, revision and native
+    /// mirror are an active goal's), but no continuation is turned into a
+    /// turn until something wakes it: any inbound item, the end of the
+    /// harness's background work, or a timer or watch of the core. Durable:
+    /// a waiting goal resumes as waiting after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<GoalWait>,
+    /// A wake not yet taken by a turn: what woke the goal, bound to the
+    /// revision it woke at. Stored, so neither a restart nor a turn refused
+    /// before work loses it; a new revision (a new goal, a pause) voids it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<GoalWake>,
+}
+
+impl Goal {
+    /// Paused, and by a person: only they lift it.
+    pub fn paused_by_person(&self) -> bool {
+        self.status == GoalStatus::Paused && self.paused_by.as_ref().is_some_and(Author::is_human)
+    }
+}
+
+/// What woke a goal, until a turn takes it ([`Goal::woken`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWake {
+    /// The goal revision it woke at: only a continuation of that revision
+    /// takes it.
+    pub revision: u64,
+    /// What woke it.
+    pub evidence: String,
+    /// Why it had waited.
+    pub reason: String,
+    /// Not before then: after its background work the harness's own turn
+    /// comes first.
+    pub due: Timestamp,
+    /// The harness's own notification reopens the native turn, so a
+    /// continuation the harness asks for takes it too.
+    #[serde(default)]
+    pub native: bool,
+    /// The core's turn that carries it, once one started. A turn that ended
+    /// without taking it (withdrawn, refused before work, lost in a restart)
+    /// leaves it to the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Armed because the goal became eligible to go on (set, replaced or
+    /// resumed), not because a wait ended: its continuation is the plain
+    /// one, and only a harness with a native goal runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eligible: bool,
+}
+
+/// A wait: why, on what and until when. The one record of every wait, a
+/// goal's ([`Goal::waiting`]) and one of the conversation itself, which needs
+/// no goal ([`Commission::wait`]), read by the one checker of `engine::wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Wait {
+    /// Why, as shown to the human.
+    pub reason: String,
+    /// What wakes it, besides any inbound item (a goal's).
+    pub on: WakeOn,
+    /// The other conditions, when it waits on several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<WakeOn>,
+    /// With several conditions: all of them, not the first one that holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// The conditions that held already, by their place, with the evidence:
+    /// one that held once is not asked again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met: Vec<(usize, String)>,
+    /// A file that was there before the wait began counts too: it marks the
+    /// end of a worker, which may come before its registration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing: bool,
+    /// It wakes then anyway, whatever the condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
+    /// How often a polled condition (unit, file) is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
+    /// Who parked it.
+    pub by: WaitBy,
+    /// Since when.
+    pub since: Timestamp,
+}
+
+/// A goal's wait, as it was named first.
+pub type GoalWait = Wait;
+
+/// Who parked a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitBy {
+    /// The harness reported background work at a continuation request.
+    Harness,
+    /// The model called `goal_wait`.
+    Model,
+    /// The core backed off after a continuation that made no progress, or
+    /// re-checks a wait whose wake can no longer come.
+    Core,
+}
+
+/// What wakes a waiting goal. Every condition is checked by the core or
+/// reported by the harness: never by a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WakeOn {
+    /// Only an inbound item (a human message, a session request, a
+    /// consultation's result, a message of the core) or the deadline.
+    Message,
+    /// The end of the harness's own background work (its background
+    /// tasks): the harness's notification reopens the native turn.
+    Background {
+        /// The tasks pending, as the harness describes them.
+        tasks: Vec<String>,
+    },
+    /// A time.
+    Time {
+        /// When.
+        at: Timestamp,
+    },
+    /// A systemd unit that is no longer active (inactive, failed or gone).
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager (`systemctl --user`).
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that exists and was modified after the wait began.
+    File {
+        /// Absolute path.
+        path: String,
+    },
+}
+
+impl WakeOn {
+    /// A short description, as shown to the human.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Message => "a message or a result".into(),
+            Self::Background { tasks } if tasks.is_empty() => {
+                "the end of the harness's background work".into()
+            }
+            Self::Background { tasks } => format!(
+                "the end of the harness's background work ({})",
+                tasks.join("; ")
+            ),
+            Self::Time { at } => format!("time {}", short_time(*at)),
+            Self::Unit { unit, user } => format!(
+                "unit {unit}{} no longer active",
+                if *user { " (user)" } else { "" }
+            ),
+            Self::File { path } => format!("file {path} present or changed"),
+        }
+    }
+}
+
+impl Wait {
+    /// Its conditions, each with its place.
+    pub fn conditions(&self) -> impl Iterator<Item = (usize, &WakeOn)> {
+        std::iter::once(&self.on).chain(&self.also).enumerate()
+    }
+
+    /// Its conditions, as shown to the human.
+    pub fn awaited(&self) -> String {
+        let each: Vec<String> = self.conditions().map(|(_, on)| on.describe()).collect();
+        each.join(if self.all { " and " } else { " or " })
+    }
+
+    /// The line shown to the human: `goal waiting: <reason>, wakes on
+    /// <condition>`.
+    pub fn describe(&self) -> String {
+        let deadline = self
+            .deadline
+            .map(|d| format!(" or at {}", short_time(d)))
+            .unwrap_or_default();
+        format!(
+            "goal waiting: {}, wakes on {}{deadline} or any message",
+            self.reason,
+            self.awaited()
+        )
+    }
+}
+
+/// A time to the second, UTC (`2026-12-20T10:00:00Z`).
+pub(crate) fn short_time(t: Timestamp) -> String {
+    let full = t.rfc3339();
+    full.get(..19).map_or(full.clone(), |s| format!("{s}Z"))
 }
 
 /// A brake on one goal revision (review B4, M3-1).
@@ -1100,6 +2146,134 @@ pub struct Session {
     pub external_writes: bool,
     /// A relocation the adapter has not confirmed yet.
     pub relocating_to: Option<String>,
+    /// When the harness last compacted the native context, until a prompt
+    /// carried the continuity block that repairs it (1.13, #1802).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<Timestamp>,
+    /// Where the harness keeps the native session's transcript, as the
+    /// adapter told it: named in the seed of the session that follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    /// Where it worked last, kept once archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// The session it took the conversation back from (`Core::bind_session`),
+    /// until a prompt carried what happened meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_after: Option<BoundAfter>,
+    /// What this native session was given back after its latest compactions,
+    /// oldest first (1.24, #1914).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restorations: Vec<Restoration>,
+    /// Why what the compaction pending now lost was not given at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_restored: Option<String>,
+}
+
+/// What a session that was bound again did not see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BoundAfter {
+    /// The session that served meanwhile.
+    pub session: SessionId,
+    /// When the owner bound it.
+    pub at: Timestamp,
+}
+
+/// The receipt of what a session was given back after a compaction: it is
+/// read without asking any model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Restoration {
+    /// Why it was owed.
+    #[serde(default, skip_serializing_if = "RestoreCause::is_compaction")]
+    pub cause: RestoreCause,
+    /// When the harness compacted or was started, or the session was bound.
+    pub compacted: Timestamp,
+    /// When this was given.
+    pub at: Timestamp,
+    /// By which way.
+    pub route: RestoreRoute,
+    /// The turn whose prompt carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Why it was not given at once, where the harness could have waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// It was bound again since, and was told from which session and what
+    /// happened meanwhile, whatever else was owed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_after: Option<BoundAfter>,
+    /// The revision of the goal it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<u64>,
+    /// The owner's files it names, with the digest of each as it was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RestoredFile>,
+    /// What was not given, or not whole, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
+    /// Its size.
+    pub bytes: u64,
+}
+
+/// Why the direction of the work was given again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreCause {
+    /// The harness compacted its context.
+    #[default]
+    Compacted,
+    /// The harness was started again with the session it had.
+    Restarted,
+    /// The session is new.
+    Opened,
+    /// The owner bound the conversation back to it.
+    Bound,
+}
+
+impl RestoreCause {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for this shape
+    const fn is_compaction(&self) -> bool {
+        matches!(self, Self::Compacted)
+    }
+}
+
+/// How what a compaction lost was given back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreRoute {
+    /// Before the model went on.
+    AtOnce,
+    /// With the next prompt.
+    NextPrompt,
+    /// Not at all: the harness compacted again before it was.
+    NotGiven,
+}
+
+/// A file of the owner's, and how much of it a session was given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RestoredFile {
+    /// Its path.
+    pub path: String,
+    /// The digest of what it held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// How much of it was given. All but [`FileGiven::Whole`] is among the
+    /// gaps too.
+    pub given: FileGiven,
+}
+
+/// How much of a file a session was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileGiven {
+    /// All its text.
+    Whole,
+    /// Its beginning.
+    Cut,
+    /// Its path alone.
+    Pointer,
+    /// Its path alone: it could not be read.
+    Unread,
 }
 
 /// A conversation stop requested by the human (C8).
@@ -1107,14 +2281,32 @@ pub struct Session {
 pub struct StopRecord {
     /// Who stopped it.
     pub by: Author,
+    /// What the door said of `by`, when it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<AuthorEvidence>,
     /// When the stop was requested; from then on it is durable and nothing
     /// new starts.
     pub at: Timestamp,
     /// When the stop was confirmed: the running turn's interrupt was
     /// acknowledged by its outcome or its worker was seen to end. Until then
     /// the human is told the conversation is stopping, not stopped.
+    /// Withdrawn again, with nothing said, whenever something may run after
+    /// all: a new worker whose harness was not asked yet, or work seen.
     #[serde(default)]
     pub confirmed_at: Option<Timestamp>,
+    /// It was confirmed before, and its human told: only what was found since
+    /// is told when it is confirmed again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub said: bool,
+    /// Its human resumed it while a new worker was asked again: done once
+    /// that one confirms, and withdrawn by another Stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Author>,
+    /// The goal revision this Stop paused (it was active when the Stop came):
+    /// the conversation's Resume resumes that goal too, unless it changed
+    /// since. A goal paused apart from the Stop stays paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_goal: Option<u64>,
 }
 
 /// The identity the conversation is served as (a being in one embodiment).
@@ -1165,6 +2357,20 @@ pub struct Conversation {
     /// certain: never published, shown by `observe` (#1680).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_texts: Vec<KeptText>,
+    /// The trials that left work cut while it was held for its failed turns,
+    /// each silent then (#1833): owed to its human as a count, until told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untold_cuts: Vec<TurnId>,
+    /// The surface it lives on, as its host configured it: where what it
+    /// makes on its own (a topic) is made, whoever wrote last or if nobody
+    /// has written yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_surface: Option<Surface>,
+    /// Its human was told that its session does not open, and not yet that one
+    /// opened (#1900). Of the conversation, not of one session or one run of
+    /// the entry: a renewed session, or the next start, may be what ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_closed: bool,
 }
 
 /// A text a native session wrote outside any turn, kept until the request
@@ -1204,10 +2410,46 @@ pub struct Automatic {
     pub turn: Option<TurnId>,
     /// The pause, until something new arrives.
     pub paused: Option<LoopPause>,
+    /// Automatic turns that failed in a row (#1833), and while held for them
+    /// when one thing that waits is tried.
+    #[serde(skip_serializing_if = "Failures::is_none")]
+    pub failures: Failures,
+    /// Held for them: what comes by itself waits until a person writes or
+    /// a turn completes. Apart from the pause: neither hides nor lifts the
+    /// other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing: Option<LoopPause>,
+    /// Steps of the goal and turns of a person in a row that were cut, with
+    /// none finished since: how far they got is not known. At the second an
+    /// active goal stops.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cuts: u32,
+    /// What the last continuation that ran no tool said, reduced to its
+    /// letters: one that says the same again made no progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl Automatic {
     fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Failures in a row: a session that does not open (#1665), or the automatic
+/// turns of a conversation (#1833).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Failures {
+    /// How many.
+    pub count: u32,
+    /// When it is tried again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<Timestamp>,
+}
+
+impl Failures {
+    fn is_none(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -1241,4 +2483,32 @@ pub enum BindingState {
         /// When.
         at: Timestamp,
     },
+}
+
+/// A module's record of a conversation (#1823, heartbeat design §9.2): its
+/// cursors, backlog, controls and health, bounded and versioned, changed
+/// only by [`crate::Core::commit_module`]. A conversation document: it moves
+/// with the conversation in a handover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleRecord {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The module.
+    pub module: String,
+    /// Increments on every commit.
+    pub revision: u64,
+    /// The ownership epoch of the last commit.
+    pub ownership_epoch: u64,
+    /// The configuration digest of the last commit.
+    pub config_digest: String,
+    /// The control generation of the last commit.
+    pub control_generation: u64,
+    /// The batch pending, if any.
+    pub pending_batch: Option<String>,
+    /// New originals charged in the rolling window, oldest first.
+    pub charges: Vec<Timestamp>,
+    /// The module's own state.
+    pub body: serde_json::Value,
+    /// When it was last committed.
+    pub updated_at: Timestamp,
 }

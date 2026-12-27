@@ -9,9 +9,11 @@
 // accepted job is recorded in the workspace ledger with its job ID; the topic
 // worker delivers the saved package after the turn.
 import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { extname, isAbsolute, join, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { JOB_SCHEMA, parseAssetResult, recordJob } from './models.mjs';
 
 const LIMIT = 1024 * 1024;
@@ -234,4 +236,15 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main();
+// Run as a program, also through a symlink: Node resolves this module to its
+// real path while argv[1] keeps the path it was started with.
+function startedAsProgram() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (startedAsProgram()) await main();

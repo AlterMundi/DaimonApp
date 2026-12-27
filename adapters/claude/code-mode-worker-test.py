@@ -1298,6 +1298,9 @@ status = sys.argv[4]
 worker.Console.unit_status = lambda self: SimpleNamespace(
     stdout=status + "\n", returncode={"inactive": 4, "active": 0, "unknown": 1}[status])
 worker.Console.server_alive = lambda self: status == "active"
+# systemd and the process table agree with the unit status.
+worker.unit_ended = lambda name: status == "inactive"
+worker.native_processes = lambda native: status == "active"
 worker.main(sys.argv[3])
 """
             native = str(uuid4())
@@ -1575,6 +1578,9 @@ status = sys.argv[4]
 worker.Console.unit_status = lambda self: SimpleNamespace(
     stdout=status + "\n", returncode={"inactive": 4, "active": 0}[status])
 worker.Console.server_alive = lambda self: status == "active"
+# systemd and the process table agree with the unit status.
+worker.unit_ended = lambda name: status == "inactive"
+worker.native_processes = lambda native: status == "active"
 worker.main(sys.argv[3])
 """
             state = base / "17"
@@ -1672,7 +1678,10 @@ def stop():
 def start(command, workspace, env):
     events.append(["start", workspace, worker.cmw.workspace_transcript(config, str(old), native).exists()])
     running["alive"] = True
-console = SimpleNamespace(state=state, owned_server=lambda: True,
+worker.unit_ended = lambda name: not running["alive"]
+worker.native_processes = lambda native: running["alive"]
+console = SimpleNamespace(state=state, owned_server=lambda: True, name="fixture-console-unit",
+                          server_pid=lambda: 4242 if running["alive"] else None,
                           running_session=lambda: native, screen=lambda: "header\n" + "\u2500" * 20 + "\n\u276f \n" + "\u2500" * 20 + "\nfooter", paste=paste,
                           server_alive=lambda: running["alive"], working=lambda: False, stop=stop,
                           start=start, ready=lambda **_: True,
@@ -1721,6 +1730,75 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
             self.assertEqual(events, [["stop", str(old)], ["launch", native, True], ["start", str(new), False]])
             self.assertEqual((state / "workspace").read_text(), str(new))
             self.assertFalse((project / (native + ".jsonl")).exists())
+
+    def test_no_relocation_turn_moves_history_while_a_writer_may_live(self):
+        # Review round 5: tmux unreachable with the unit active and a live
+        # process, and a console that survives its stop. Nothing moves; the
+        # original is held with its reason and checked again at its next
+        # delivery (where test_console_restarts_... moves it).
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, config, old, new = map(Path, sys.argv[2:6])
+native, case = sys.argv[6], sys.argv[7]
+worker.cmw.account_verified = lambda *_: True
+worker.trust_workspace = lambda *_: None
+events = []
+(state / "workspace").write_text(str(old))
+running = {"alive": True, "tmux": case == "survives"}
+def stop():
+    events.append("stop")
+    running["tmux"] = running["alive"] = case == "survives"
+worker.unit_ended = lambda name: not running["alive"]
+worker.native_processes = lambda session: running["alive"]
+console = SimpleNamespace(state=state, owned_server=lambda: True, name="fixture-console-unit",
+                          server_pid=lambda: 4242 if running["tmux"] else None,
+                          running_session=lambda: native if running["tmux"] else None,
+                          screen=lambda: "header\n" + "\u2500" * 20 + "\n\u276f \n" + "\u2500" * 20 + "\nfooter",
+                          server_alive=lambda: running["tmux"], working=lambda: False, stop=stop,
+                          start=lambda *_: events.append("start"), ready=lambda **_: True,
+                          session_file=lambda: state / "native-session")
+start_frame = worker.cmw.frame(3)
+coordinates = {key: start_frame[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start_frame, coordinates,
+                outcome, console, False, None)
+(state / "events.json").write_text(json.dumps(events))
+"""
+        for case, expected_events in (("silent", []), ("survives", ["stop"])):
+            with self.subTest(case=case), TemporaryDirectory(prefix="claude-console-guard-") as root:
+                base = Path(root)
+                state, config, old, new = base / "state", base / "config", base / "old", base / "new"
+                for path in (state, config, old, new):
+                    path.mkdir()
+                native = str(uuid4())
+                project = config / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(old))
+                project.mkdir(parents=True)
+                (project / (native + ".jsonl")).write_text(json.dumps({"sessionId": native, "type": "user"}) + "\n")
+                coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+                child = subprocess.Popen(
+                    ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config), str(old),
+                     str(new), native, case], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+                with child:
+                    try:
+                        send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()),
+                                         text="Fixture original", humanOriginal=True, workspace=str(new),
+                                         resume={"sessionId": native, "scope": "a" * 64},
+                                         relocation={"sessionId": native, "from": str(old)}))
+                        self.assertEqual(read(child)["outcome"],
+                                         {"phase": "not_submitted", "reason": "console_stop_unconfirmed"})
+                        self.assertEqual(child.wait(timeout=4), 0)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                self.assertEqual(json.loads((state / "events.json").read_text()), expected_events)
+                self.assertTrue((project / (native + ".jsonl")).exists(), "the history did not move")
+                # No file touched: not even the new project directory exists.
+                self.assertFalse((config / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(new))).exists())
 
     def test_console_start_fault_settles_only_this_topic_as_not_submitted(self):
         # 2026-12-05: an adapter fault while (re)starting a console made every
@@ -3311,6 +3389,7 @@ class ConsolePoolFailover(unittest.TestCase):
         self.idle = "────────────────\n❯ \n────────────────\n  ⏵⏵ bypass permissions on\n"
         self.console = SimpleNamespace(working=lambda: False, screen=lambda: self.idle,
                                        stop=lambda: self.events.append("stop"),
+                                       stop_observed=lambda *_: self.events.append("stop") or True,
                                        owned_server=lambda: True, running_session=lambda: self.native)
 
     def offer(self, *_, **__):
@@ -3533,6 +3612,122 @@ class ConsolePoolFailover(unittest.TestCase):
         self.assertEqual(self.events, [])
         self.assertTrue(self.select(prior)[2])
         self.assertEqual(self.events[0], "stop")
+
+    def test_a_return_to_the_slot_gateway_last_saw_is_no_transition(self):
+        # The pool moved the session away, Gateway never received that move,
+        # and a move brings it back: the retained scope is already the
+        # target's. From = to is no transition, so none is reported.
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.target)}
+        member, scope, moved = self.select(prior, proved_handoff=True)
+        self.assertEqual((member["email"], scope), (self.target["email"], prior["scope"]))
+        self.assertFalse(moved)
+        self.assertNotIn("previousScope", member)
+        self.assertEqual(self.events, ["stop", ("hand_off", self.origin["email"], self.target["email"], self.native)])
+        # The same when the pool already committed the move and the turn restarts there.
+        member, scope, moved = self.select(prior, select=lambda *_, **__: {**self.target, "previousScope": prior["scope"]},
+                                           proved_handoff=True)
+        self.assertEqual((moved, scope), (False, prior["scope"]))
+        self.assertNotIn("previousScope", member)
+
+    def test_an_owner_move_is_required_like_a_quota_move(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        owner = {"reason": "claude_pool_owner_handoff",
+                 "handoff": {"from": self.origin, "to": self.target, "reason": "owner"}}
+        member, scope, moved = self.select(prior, select=lambda *_, **__: owner)
+        self.assertTrue(moved)
+        self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
+        self.assertEqual(self.events, ["stop", ("hand_off", self.origin["email"], self.target["email"], self.native)])
+        self.events.clear()
+        self.console.working = lambda: True
+        member, _, moved = self.select(prior, select=lambda *_, **__: owner)
+        self.assertEqual((member["reason"], moved, self.events), ("console_writer_busy", False, []))
+
+    def test_no_kind_of_move_commits_unless_the_writer_was_observed_gone(self):
+        # SabioAstra's case: systemctl stop fails and the console lives on.
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        self.console.stop_observed = lambda *_: self.events.append("stop") or False
+        for kind in ("quota", "headroom", "owner"):
+            self.events.clear()
+            offer = {"reason": "offer", "handoff": {"from": self.origin, "to": self.target, "reason": kind}}
+            member, _, moved = self.select(prior, select=lambda *_, **__: offer)
+            self.assertEqual((member, moved, self.events), ({"reason": "console_stop_unconfirmed"}, False, ["stop"]),
+                             kind)
+
+    def stop_evidence(self, *, show=None, populated=None, pgrep=1, alive=False, pid=None, raises=False):
+        """observed_stop against a fake systemd, cgroup tree and process table."""
+        root = Path(self.enterContext(TemporaryDirectory(prefix="cgroup-")))
+        group = "/user.slice/fixture.service"
+        if populated is not None:
+            (root / group.lstrip("/")).mkdir(parents=True)
+            (root / group.lstrip("/") / "cgroup.events").write_text(f"populated {populated}\nfrozen 0\n")
+        calls = []
+        def run(command, **_):
+            calls.append(command[0])
+            if command[0] == "systemctl" and command[2] == "show":
+                if raises:
+                    raise OSError("no bus")
+                code, text = show if isinstance(show, tuple) else (0, show)
+                return SimpleNamespace(returncode=code, stdout=text.replace("GROUP", group))
+            if command[0] == "pgrep":
+                return SimpleNamespace(returncode=pgrep, stdout="")
+            return SimpleNamespace(returncode=1, stdout="")  # systemctl stop failed
+        console = object.__new__(self.module.Console)
+        console.name = "fixture.service"
+        console.stop = lambda: run(["systemctl", "--user", "stop"])
+        console.server_alive, console.server_pid = (lambda: alive), (lambda: pid)
+        with patch.object(self.module.subprocess, "run", run), patch.object(self.module, "CGROUP_ROOT", root):
+            return console.stop_observed(self.native), calls
+
+    def test_a_writer_counts_as_gone_only_on_positive_evidence(self):
+        inactive = "LoadState=loaded\nActiveState=inactive\nControlGroup=GROUP\n"
+        # SabioAstra's case: stop fails, the unit is still active, tmux unreachable.
+        self.assertFalse(self.stop_evidence(show="LoadState=loaded\nActiveState=active\nControlGroup=GROUP\n",
+                                            populated=1)[0])
+        self.assertFalse(self.stop_evidence(show="LoadState=loaded\nActiveState=deactivating\nControlGroup=GROUP\n",
+                                            populated=1)[0])
+        # systemd unreachable: no answer, or an error.
+        self.assertFalse(self.stop_evidence(raises=True)[0])
+        self.assertFalse(self.stop_evidence(show=(1, ""))[0])
+        self.assertFalse(self.stop_evidence(show="LoadState=loaded\n")[0], "a partial answer")
+        # The unit inactive, but a child process left in its cgroup.
+        self.assertFalse(self.stop_evidence(show=inactive, populated=1)[0])
+        # A cgroup systemd names but nobody can read.
+        self.assertFalse(self.stop_evidence(show=inactive)[0])
+        # tmux answering is a live server, whatever systemd says.
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, alive=True)[0])
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, pid=4242)[0])
+        # A Claude process on this session outside the unit, or a process table pgrep could not scan.
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, pgrep=0)[0])
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, pgrep=2)[0])
+        # A clean stop: inactive (or failed, or unloaded), nothing left anywhere.
+        gone, calls = self.stop_evidence(show=inactive, populated=0)
+        self.assertTrue(gone)
+        self.assertEqual(calls, ["systemctl", "systemctl", "pgrep"])
+        self.assertTrue(self.stop_evidence(show="LoadState=loaded\nActiveState=failed\nControlGroup=\n")[0])
+        self.assertTrue(self.stop_evidence(show="LoadState=not-found\nActiveState=inactive\nControlGroup=\n")[0])
+
+    def test_an_unconfirmed_stop_holds_and_the_next_delivery_tries_again(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        observed = iter([False, True])
+        self.console.stop_observed = lambda *_: self.events.append("stop") or next(observed)
+        member, _, moved = self.select(prior)
+        self.assertEqual((member, moved), ({"reason": "console_stop_unconfirmed"}, False))
+        self.assertEqual(self.events, ["stop"])
+        # The held original's redelivery selects again; the stop is now observed.
+        member, _, moved = self.select(prior)
+        self.assertTrue(moved)
+        self.assertEqual(self.events, ["stop", "stop", ("hand_off", self.origin["email"], self.target["email"],
+                                                         self.native)])
+
+    def test_a_seat_proxy_adoption_copies_nothing_before_the_writer_is_observed_gone(self):
+        exported = []
+        profile = {"configurationDirectory": "/fixture/body", "workspace": "/fixture-ws"}
+        with patch.object(self.module, "proxy_route_origin", return_value=Path("/fixture/a")), \
+                patch.object(self.module, "observed_stop", return_value=False), \
+                patch.object(self.module.account_pool, "export_session", lambda *a, **_: exported.append(a)):
+            self.assertEqual(self.module.adopt_proxy_route(self.console, profile, self.native),
+                             "console_stop_unconfirmed")
+        self.assertEqual(exported, [])
 
     def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}
@@ -4715,6 +4910,10 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
 
         fake.stop, fake.start = stop, start
         fake.ready = lambda **_: True
+        fake.name = "fixture-console-unit"
+        # systemd and the process table agree with the fake server.
+        self.worker.unit_ended = lambda name: not running["alive"]
+        self.worker.native_processes = lambda native: running["alive"]
         return fake
 
     def transcript(self, config, workspace):
@@ -4799,6 +4998,56 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         self.assertTrue(self.transcript(self.served, self.old).is_file())
         self.assertEqual(json.loads(self.profile.read_text())["workspace"], str(self.old))
 
+    def test_settle_moves_no_history_while_tmux_is_silent_and_the_unit_lives(self):
+        # Review round 5: tmux unreachable (so not "stale"), the unit active
+        # and its process alive. The guard refuses whether or not tmux answers.
+        self.fake = self.make_console(alive=False)
+        self.worker.unit_ended = lambda name: False
+        self.worker.native_processes = lambda native: True
+        result = self.settle()
+        self.assertEqual((result["settled"], result["reason"]), (False, "console_stop_unconfirmed"))
+        self.assertTrue(self.transcript(self.served, self.old).is_file())
+        self.assertEqual(json.loads(self.profile.read_text())["workspace"], str(self.old))
+        # Checked again at the next request: with the writer gone, it moves.
+        self.worker.unit_ended = lambda name: True
+        self.worker.native_processes = lambda native: False
+        self.assertTrue(self.settle()["settled"])
+        self.assertTrue(self.transcript(self.served, self.new).is_file())
+
+    def test_the_writer_check_refuses_before_any_file_is_touched(self):
+        # The one check: the writer not observed gone and something to move.
+        # Refused with nothing touched, so effects false by construction.
+        self.fake = self.make_console(alive=False)
+        self.worker.unit_ended = lambda name: False
+        self.worker.native_processes = lambda native: True
+        def tree():
+            return sorted(str(p.relative_to(self.base)) for p in self.base.rglob("*")
+                          if "state" not in p.parts and p.name != "pool-state")
+        before = tree()
+        refused = self.settle()
+        self.assertEqual((refused["settled"], refused["reason"], refused["effects"]),
+                         (False, "console_stop_unconfirmed", False))
+        self.assertEqual(tree(), before)
+
+    def test_past_the_check_the_move_is_the_base_relocation(self):
+        # With the writer gone, relocate_history leaves the same files and
+        # returns the same results as cmw.relocate_everywhere on a twin fixture.
+        def run(relocate):
+            self.setUp()
+            self.fake = self.make_console(alive=False)
+            configs = self.worker.transcript_configs(json.loads(self.profile.read_text()), self.native)
+            results = [r for _, r in relocate(configs)]
+            key = re.sub(r"[^A-Za-z0-9-]", "-", str(self.base))
+            files = sorted(str(p.relative_to(self.base)).replace(key, "BASE").replace(self.native, "NATIVE") for p in self.base.rglob("*")
+                           if p.is_relative_to(self.served) or p.is_relative_to(self.earlier))
+            return results, files
+        guarded = run(lambda configs: self.worker.relocate_history(
+            self.fake, configs, str(self.old), str(self.new), self.native))
+        base = run(lambda configs: self.worker.cmw.relocate_everywhere(
+            configs, str(self.old), str(self.new), self.native))
+        self.assertEqual(guarded, base)
+        self.assertEqual(guarded[0][:2], ["relocated", "relocated"])
+
     def test_a_conflicting_earlier_slot_copy_is_kept_and_reported(self):
         self.transcript(self.earlier, self.new).parent.mkdir(parents=True)
         self.transcript(self.earlier, self.new).write_text("diverged\n")
@@ -4807,6 +5056,20 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         outcome = {item["config"]: item["result"] for item in result["transcripts"]}
         self.assertEqual(outcome[str(self.served)], "relocated")
         self.assertEqual(outcome[str(self.earlier)], "conflict")
+        self.assertTrue(self.transcript(self.earlier, self.old).is_file())
+        # SabioAstra's sequence (round 6): the console now runs in the new
+        # directory. A divergent secondary copy kept in the old one is not a
+        # move: later turns carrying the relocation and another settle pass
+        # without asking the installed console to end.
+        self.assertTrue(self.fake.server_alive())
+        self.worker.unit_ended = lambda name: False
+        self.worker.native_processes = lambda native: True
+        for _ in range(2):
+            moved = self.worker.relocate_history(self.fake, self.worker.transcript_configs(
+                json.loads(self.profile.read_text()), self.native), str(self.old), str(self.new), self.native)
+            self.assertEqual({config: result for config, result in moved}[str(self.served)], "already")
+        again = self.settle()
+        self.assertTrue(again["settled"], again)
         self.assertTrue(self.transcript(self.earlier, self.old).is_file())
 
     def test_settle_without_a_resident_console_moves_and_starts_nothing(self):
@@ -4874,6 +5137,9 @@ status = sys.argv[4]
 worker.Console.unit_status = lambda self: SimpleNamespace(
     stdout=status + "\n", returncode={"inactive": 4, "active": 0}[status])
 worker.Console.server_alive = lambda self: status == "active"
+# systemd and the process table agree with the unit status.
+worker.unit_ended = lambda name: status == "inactive"
+worker.native_processes = lambda native: status == "active"
 worker.Console.server_pid = lambda self: None
 if len(sys.argv) > 5:
     print(json.dumps(worker.settle_workspace(sys.argv[3], json.loads(sys.argv[5]))))
@@ -5012,6 +5278,10 @@ running = {"alive": True}
 class Fake:
     pass
 console = Fake()
+console.name = "fixture-console-unit"
+# systemd and the process table agree with the fake server.
+worker.unit_ended = lambda name: not running["alive"]
+worker.native_processes = lambda native: running["alive"]
 console.state = state
 def stop():
     events.append(["stop", (state / "workspace").read_text()])
@@ -5021,6 +5291,7 @@ def start(command, workspace, env):
     running["alive"] = True
 for name, value in dict(owned_server=lambda: True, running_session=lambda: native, screen=lambda: "header\n" + "\u2500" * 20 + "\n\u276f \n" + "\u2500" * 20 + "\nfooter",
                         paste=paste, server_alive=lambda: running["alive"], working=lambda: False,
+                        server_pid=lambda: 4242 if running["alive"] else None,
                         stop=stop, start=start, ready=lambda **_: True,
                         session_file=lambda: state / "native-session").items():
     setattr(console, name, value)
@@ -5116,6 +5387,145 @@ class ConsoleEntrypointTest(unittest.TestCase):
         receipt = json.loads(result.stdout)
         self.assertEqual(receipt["schema"], "daimon-gateway.claude-workspace-settle/v1")
         self.assertFalse(receipt["settled"])
+
+# Claude Code 2.1.346's account-owner dialogs, with the literal texts captured
+# from a synthetic session (no real slot). The worker only recognises them.
+OWNER_SCREEN_HEAD = ("\n ▐▛███▜▌   Claude Code v2.1.346\n▝▜█████▛▘  Opus 5.5 · Claude Team\n"
+                     "  ▘▘ ▝▝    /fixture-ws\n\n❯ synthetic dialog test: first message\n\n"
+                     "● synthetic dialog test: answer\n\n" + "─" * 80 + "\n")
+OWNER_ACCOUNT = "ai001@example.invalid (AlterMundi)"
+OWNER_PROMPT = "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+
+
+def owner_account_screen(account=OWNER_ACCOUNT, selected=0, title="This session belongs to another account"):
+    options = ["Exit Claude Code", "Change login", f"Copy to {account} and continue"]
+    lines = "\n".join(f"  {'❯' if index == selected else ' '} {label}" for index, label in enumerate(options))
+    return (OWNER_SCREEN_HEAD + f"  {title}\n\n"
+            f"  Started as    another account\n  Logged in as  {account}\n\n{lines}\n\n"
+            "  enter to confirm · esc to exit\n")
+
+
+def owner_confirm_screen(account=OWNER_ACCOUNT, selected=1):
+    options = ["Continue", "Go Back"]
+    lines = "\n".join(f"  {'❯' if index == selected else ' '} {label}" for index, label in enumerate(options))
+    return (OWNER_SCREEN_HEAD + f"  Copy this session to {account}?\n\n"
+            "  Continuing this conversation in a new account shares its history, including the files that "
+            "Claude read, with that account. Its organization's admins may be able to read it.\n\n"
+            f"{lines}\n\n  enter to confirm · esc to cancel\n")
+
+
+class ConsoleAccountOwnerDialog(unittest.TestCase):
+    """The worker recognises the account-owner dialog only to fail at once;
+    it never presses a key in it."""
+
+    def setUp(self):
+        self.module = load_console()
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="owner-dialog-")))
+
+    def console(self, screens):
+        console = object.__new__(self.module.Console)
+        console.state = self.root / "state"
+        console.state.mkdir(exist_ok=True, mode=0o700)
+        self.keys, self.captures = [], 0
+        def screen():
+            self.captures += 1
+            return screens[min(self.captures, len(screens)) - 1]
+        console.screen, console.key = screen, self.keys.append
+        return console
+
+    def test_only_the_dialog_as_the_last_thing_on_screen_is_recognised(self):
+        dialog = self.module.owner_dialog
+        self.assertTrue(dialog(owner_account_screen()))
+        self.assertTrue(dialog(owner_account_screen(selected=2)))
+        self.assertTrue(dialog(owner_confirm_screen()))
+        self.assertFalse(dialog(OWNER_SCREEN_HEAD + OWNER_PROMPT))
+        # A conversation whose text holds the dialog verbatim at its end: the
+        # live prompt below it says it is history.
+        for quoted in (owner_account_screen(), owner_confirm_screen(0)):
+            self.assertFalse(dialog(quoted + OWNER_PROMPT), quoted)
+            self.assertFalse(dialog(quoted + "\n● Noted.\n\n" + OWNER_PROMPT))
+        # Quoted during a turn: Claude's status line follows it.
+        self.assertFalse(dialog(owner_account_screen() + "\n✻ Thinking… (esc to interrupt)\n"))
+        # Its words without its footer, or under another title, are not it.
+        self.assertFalse(dialog(OWNER_SCREEN_HEAD + "● This session belongs to another account\n"))
+        self.assertFalse(dialog(owner_account_screen(title="This session was started elsewhere")))
+        # Far above the end, the same title is not the dialog drawn last.
+        far = owner_account_screen().replace("enter to confirm · esc to exit\n", "") + "\n".join(
+            f"● line {n}" for n in range(12)) + "\n  enter to confirm · esc to exit\n"
+        self.assertFalse(dialog(far))
+
+    def test_the_start_fails_at_once_and_presses_nothing(self):
+        for screen in (owner_account_screen(), owner_confirm_screen()):
+            console = self.console([screen])
+            began = time.monotonic()
+            with self.assertRaises(self.module.OwnerDialog):
+                console.ready(timeout=60)
+            self.assertLess(time.monotonic() - began, 2)
+            self.assertEqual(self.keys, [])
+            self.assertEqual(self.captures, 2, "two consecutive captures")
+            self.assertEqual((console.state / "last-screen.txt").read_text(), screen)
+
+    def test_a_dialog_seen_in_one_capture_only_is_not_acted_on(self):
+        console = self.console([owner_account_screen(), OWNER_SCREEN_HEAD + OWNER_PROMPT])
+        self.assertIs(console.ready(timeout=10), True)
+        self.assertEqual(self.keys, [])
+
+    def test_a_turn_that_meets_the_dialog_fails_with_its_reason_not_the_start_wait(self):
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, config, screen = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]).read_text()
+worker.cmw.account_verified = lambda *_: True
+worker.trust_workspace = lambda *_: None
+worker.launch_command = lambda *_: ["claude"]
+worker.session_code_mode = lambda *_: False
+worker.ensure_forwarder = lambda *_: None
+events, keys = [], []
+console = SimpleNamespace(state=state, screen=lambda: screen, key=keys.append, working=lambda: False,
+                          running_session=lambda: None, owned_server=lambda: True, server_alive=lambda: False,
+                          start=lambda *_: events.append("start"), stop=lambda: events.append("stop"),
+                          session_file=lambda: state / "native-session")
+console.ready = lambda **options: worker.Console.ready(console, **options)
+start_frame = worker.cmw.frame(3)
+coordinates = {key: start_frame[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": start_frame["workspace"], "subscriptionEmail": "ai001@example.invalid"},
+                "fixture-scope", config, {}, start_frame, coordinates, outcome, console, False, None)
+(state / "events.json").write_text(json.dumps({"events": events, "keys": keys}))
+"""
+        state, config, workspace = self.root / "state", self.root / "config", self.root / "workspace"
+        for path in (state, config, workspace):
+            path.mkdir(mode=0o700)
+        native = str(uuid4())
+        transcript = config / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(workspace)) / f"{native}.jsonl"
+        transcript.parent.mkdir(parents=True, mode=0o700)
+        transcript.write_text(json.dumps({"type": "session-owner", "accountUuid": str(uuid4())}) + "\n")
+        screen = self.root / "screen.txt"
+        screen.write_text(owner_account_screen())
+        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+        began = time.monotonic()
+        child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config),
+                                  str(screen)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        with child:
+            try:
+                send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()), text="Fixture original",
+                                 humanOriginal=True, workspace=str(workspace),
+                                 resume={"sessionId": native, "scope": "a" * 64}))
+                frame = read(child)
+                self.assertEqual(child.wait(timeout=20), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(frame["outcome"], {"phase": "not_submitted", "reason": "console_account_owner_dialog"})
+        seen = json.loads((state / "events.json").read_text())
+        self.assertEqual((seen["events"], seen["keys"]), (["start", "stop"], []))
+        self.assertFalse((state / "native-session").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

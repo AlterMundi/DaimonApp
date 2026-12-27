@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use daimon_core::contract::{
-    AdapterEvent, CONTRACT_VERSION, Capabilities, Descriptor, IdentityCheck, InterruptSupport,
-    NativeGoal, Request, TurnInput,
+    AdapterEvent, CONTRACT_VERSION, Capabilities, ContractVersion, Descriptor, IdentityCheck,
+    InterruptSupport, NativeGoal, Request, TurnInput,
 };
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::ids::{
@@ -25,11 +25,23 @@ pub struct Sim {
     pub now: u64,
     pub sent: Vec<(SessionId, Request)>,
     pub ended: Vec<SessionId>,
+    /// The number of the last Stop each worker was asked for.
+    pub halts: BTreeMap<SessionId, u64>,
     pub started: Vec<(SessionId, HarnessName)>,
+    /// The seed of every `open` the worker took, in order.
+    pub seeds: Vec<(SessionId, Option<String>)>,
+    /// The native session every `open` the worker took asked to resume.
+    pub resumed: Vec<(SessionId, Option<String>)>,
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
-    seq: u32,
+    /// The contract its adapters declare.
+    pub contract: ContractVersion,
+    pub seq: u32,
+    /// Conditions of waiting goals handed to the host, for the test to answer.
+    pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
+    /// Checks the core cancelled.
+    pub unwatched: Vec<u64>,
 }
 
 pub fn caps() -> Capabilities {
@@ -81,11 +93,17 @@ impl Sim {
             now: 1_000,
             sent: Vec::new(),
             ended: Vec::new(),
+            halts: BTreeMap::new(),
             started: Vec::new(),
+            seeds: Vec::new(),
+            resumed: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
+            contract: CONTRACT_VERSION,
             seq: 0,
+            watches: Vec::new(),
+            unwatched: Vec::new(),
         };
         sim.drain();
         sim
@@ -98,24 +116,37 @@ impl Sim {
             now,
             sent: Vec::new(),
             ended: Vec::new(),
+            halts: BTreeMap::new(),
             started: Vec::new(),
+            seeds: Vec::new(),
+            resumed: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
+            contract: CONTRACT_VERSION,
             // Never the keys of an earlier run: time moves faster than them.
             seq: u32::try_from(now).unwrap(),
+            watches: Vec::new(),
+            unwatched: Vec::new(),
         };
         sim.drain();
         sim
     }
 
     pub fn t(&mut self) -> Timestamp {
-        self.now += 10;
+        self.listens(10);
         Timestamp(self.now)
     }
 
-    pub fn advance(&mut self, ms: u64) {
+    /// Time goes by, and the core is told that its host listened meanwhile.
+    fn listens(&mut self, ms: u64) {
         self.now += ms;
+        self.core
+            .host_listened(std::time::Duration::from_millis(ms));
+    }
+
+    pub fn advance(&mut self, ms: u64) {
+        self.listens(ms);
         self.core.tick(Timestamp(self.now)).unwrap();
         self.drain();
     }
@@ -124,8 +155,19 @@ impl Sim {
         for e in self.core.take_effects() {
             match e {
                 Effect::Start { session, harness } => self.started.push((session, harness)),
-                Effect::Send { session, request } => self.sent.push((session, request)),
+                Effect::Send { session, request } => {
+                    if let Request::Halt { order, on: true } = request {
+                        self.halts.insert(session.clone(), order);
+                    }
+                    self.sent.push((session, request));
+                }
                 Effect::End { session, .. } => self.ended.push(session),
+                Effect::Watch {
+                    conversation,
+                    check,
+                    watch,
+                } => self.watches.push((conversation, check, watch)),
+                Effect::Unwatch { check } => self.unwatched.push(check),
             }
         }
     }
@@ -153,10 +195,14 @@ impl Sim {
                 },
             )
             .unwrap();
+        // Its host lives on Telegram, as an entry configures it.
+        self.core
+            .set_home_surface(t, &c(id), Surface::Telegram)
+            .unwrap();
         let t = self.t();
         let sid = self
             .core
-            .select_harness(t, &c(id), HarnessName::new(harness), human(), None)
+            .select_harness(t, &c(id), HarnessName::new(harness), Some(human()), None)
             .unwrap();
         self.drain();
         self.boot(&sid);
@@ -181,7 +227,7 @@ impl Sim {
             sid,
             AdapterEvent::Descriptor {
                 descriptor: Descriptor {
-                    contract: CONTRACT_VERSION,
+                    contract: self.contract,
                     harness,
                     version: self.version.clone(),
                     profile: "sim".into(),
@@ -208,7 +254,20 @@ impl Sim {
             .sent
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Open { .. }));
-        pos.map(|p| self.sent.remove(p)).is_some()
+        let Some((
+            _,
+            Request::Open {
+                seed,
+                native_session,
+                ..
+            },
+        )) = pos.map(|p| self.sent.remove(p))
+        else {
+            return false;
+        };
+        self.seeds.push((sid.clone(), seed));
+        self.resumed.push((sid.clone(), native_session));
+        true
     }
 
     pub fn event(&mut self, sid: &SessionId, event: AdapterEvent) {
@@ -243,6 +302,43 @@ impl Sim {
         author: Author,
         audience: Audience,
     ) -> OriginalId {
+        self.say_woken(
+            conv,
+            text,
+            surface,
+            kind,
+            author,
+            audience,
+            daimon_core::model::WakeClass::Evidence,
+        )
+    }
+
+    /// A module's routine attention (#1823): a heartbeat, a report digest.
+    pub fn routine(&mut self, conv: &str, text: &str) -> OriginalId {
+        self.say_woken(
+            conv,
+            text,
+            Surface::Internal,
+            InputKind::Text,
+            Author::Module {
+                name: "attention".into(),
+            },
+            Audience::Everyone,
+            daimon_core::model::WakeClass::Routine,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn say_woken(
+        &mut self,
+        conv: &str,
+        text: &str,
+        surface: Surface,
+        kind: InputKind,
+        author: Author,
+        audience: Audience,
+        wake: daimon_core::model::WakeClass,
+    ) -> OriginalId {
         self.seq += 1;
         let t = self.t();
         let r = self
@@ -264,6 +360,7 @@ impl Sim {
                     audience,
                     dedup: Some(format!("u{}", self.seq)),
                     envelope: None,
+                    wake,
                 },
             )
             .unwrap();
@@ -302,6 +399,7 @@ impl Sim {
                 audience: Audience::Everyone,
                 dedup: Some(format!("instruction:{dedup}")),
                 envelope: None,
+                wake: daimon_core::model::WakeClass::Evidence,
             },
         );
         self.drain();
@@ -361,9 +459,31 @@ impl Sim {
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Prepare { .. }))?;
         match self.sent.remove(pos).1 {
-            Request::Prepare { turn, inputs } => Some((turn, inputs)),
+            Request::Prepare { turn, inputs, .. } => Some((turn, inputs)),
             _ => None,
         }
+    }
+
+    /// The core's own continuation of the goal, when it started one (a goal
+    /// made eligible on an idle conversation goes on at once): prepared and
+    /// committed; its turn.
+    #[allow(dead_code)]
+    pub fn take_core_continuation(&mut self, sid: &SessionId) -> Option<TurnId> {
+        let pos = self.sent.iter().position(|(s, r)| {
+            s == sid
+                && matches!(r, Request::Prepare { inputs, .. }
+                    if inputs.iter().any(|i| i.author == "core"))
+        })?;
+        let Request::Prepare { turn, .. } = self.sent.remove(pos).1 else {
+            return None;
+        };
+        self.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+        let committed = self.take_request(
+            sid,
+            |r| matches!(r, Request::Commit { turn: t } if *t == turn),
+        );
+        assert!(committed.is_some(), "commit after prepared");
+        Some(turn)
     }
 
     pub fn take_request(

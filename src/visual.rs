@@ -163,7 +163,10 @@ pub fn attachments(db: &Path, selection: Option<&VisualSelection>) -> Result<Vec
         .collect()
 }
 
-fn retained_attachment(db: &Path, reference: &VisualReference) -> Result<LocalAttachment> {
+pub(crate) fn retained_attachment(
+    db: &Path,
+    reference: &VisualReference,
+) -> Result<LocalAttachment> {
     reference.validate(false)?;
     let path = image_path(db, &reference.image_sha256);
     let parent = std::fs::symlink_metadata(path.parent().context("Image directory unavailable")?)?;

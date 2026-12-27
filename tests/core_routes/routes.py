@@ -31,9 +31,17 @@ ROUTES = {
     'acp-muse': ('daimon-acp-adapter', 'muse', 'muse'),
 }
 
-def adapter_args(route, test_faults=True):
+# Routes run only when named (conformance.py TARGET agy-sdk): not yet in the
+# soak or the journeys. Antigravity over its SDK runtime (#1789): the adapter
+# runs itself as the relay, and the relay runs the fake localharness.
+NAMED_ROUTES = {
+    'agy-sdk': ('daimon-agy-sdk-adapter', 'sdk', 'localharness'),
+}
+ALL_ROUTES = {**ROUTES, **NAMED_ROUTES}
+
+def adapter_args(route, test_faults=True, target='.'):
     """The adapter's own configuration for a route: the fixture harness."""
-    _, profile, face = ROUTES[route]
+    _, profile, face = ALL_ROUTES[route]
     if profile == 'agent-sdk':
         cli = str(FIXTURES / 'claude_sdk_cli')
         args = ['--native', shutil.which('node') or 'node', '--native-arg', BRIDGE,
@@ -43,6 +51,12 @@ def adapter_args(route, test_faults=True):
                 '--env', 'DAIMON_FIXTURE_STATE={state_dir}',
                 '--option', f'agent-sdk={AGENT_SDK}',
                 '--option', f'claude={cli}']
+    elif face == 'localharness':
+        args = ['--native', os.path.abspath(program(target, route)), '--native-arg', '--relay',
+                '--native-arg', str(FIXTURES / 'localharness'),
+                '--version-arg', '--relay-version', '--version-arg', FIXTURE,
+                '--version-arg', 'version', '--version-arg', '{state_dir}',
+                '--env', 'DAIMON_FIXTURE_STATE={state_dir}', '--env', 'HOME={state_dir}']
     else:
         args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',
                 '--version-arg', 'version', '--version-arg', '{state_dir}']
@@ -56,12 +70,12 @@ def adapter_args(route, test_faults=True):
 
 
 def program(target, route):
-    return str(pathlib.Path(target) / ROUTES[route][0])
+    return str(pathlib.Path(target) / ALL_ROUTES[route][0])
 
 
 def entry_adapter(target, route):
     """The test entry's adapter entry for a route."""
-    return {'program': program(target, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}
+    return {'program': program(target, route), 'profile': ALL_ROUTES[route][1], 'args': adapter_args(route, target=target)}
 
 
 if __name__ == '__main__':

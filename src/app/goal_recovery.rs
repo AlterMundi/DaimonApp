@@ -27,6 +27,7 @@ pub(super) async fn run(app: App) {
     {
         return;
     }
+    let mut unopened = None;
     let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
     let mut muse_capacity = super::execution_status::WorkerCapacityCache::default();
     let mut agy_capacity = super::execution_status::WorkerCapacityCache::default();
@@ -71,16 +72,19 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Local holds remain pending");
         }
-        if super::goals::dispatch_gateway_goals(&app).await.is_err() {
+        // Switched off, nothing here continues by itself: it stays pending.
+        let off = app.shared.engine_flag.old_engine_off();
+        if !off && super::goals::dispatch_gateway_goals(&app).await.is_err() {
             tracing::warn!("Gateway goal continuations remain pending");
         }
-        if super::rollout_continuation::run_due(&app).await.is_err() {
+        if !off && super::rollout_continuation::run_due(&app).await.is_err() {
             tracing::warn!("Rollout continuations remain pending; no original replayed");
         }
-        if claude_enabled && recover_claude_quota(&app).await.is_err() {
+        if !off && claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
         }
-        if muse_enabled
+        if !off
+            && muse_enabled
             && recover_portable_quota(
                 &app,
                 crate::interaction::ForegroundEngine::Muse,
@@ -91,7 +95,8 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Muse quota continuation remains pending; no original replayed");
         }
-        if agy_enabled
+        if !off
+            && agy_enabled
             && recover_portable_quota(
                 &app,
                 crate::interaction::ForegroundEngine::Antigravity,
@@ -102,7 +107,7 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Antigravity quota continuation remains pending; no original replayed");
         }
-        if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
+        if !off && codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
@@ -118,18 +123,13 @@ pub(super) async fn run(app: App) {
                 tracing::warn!("Standing identity alerts remain pending");
             }
             // Repeatedly failing topics raise one incident and tell the human once.
-            let alerts = settings.alerts.as_ref();
-            match app
-                .shared
-                .store
-                .turn_failure_guard_prepare(human, alerts, Utc::now().timestamp())
+            tell_failing_topics(&app, human, settings.alerts.as_ref());
+            // With the old engine off: nobody opens the topics that wait.
+            if super::unopened::run(&app, human, settings.alerts.as_ref(), &mut unopened)
+                .await
+                .is_err()
             {
-                Ok(noticed) => {
-                    for key in noticed {
-                        super::topic_publications::wake(app.shared.clone(), key);
-                    }
-                }
-                Err(_) => tracing::warn!("Topic turn-failure observation remains pending"),
+                tracing::warn!("What waits with nobody to open it is not told yet");
             }
             // The daimon itself is told in its general conversation.
             if super::topic_failure_alerts::run(&app, human).await.is_err() {
@@ -153,13 +153,40 @@ pub(super) async fn run(app: App) {
     }
 }
 
+/// The failure notices and all-clears of the human's topics, in the configured
+/// language, each in its own thread.
+pub(super) fn tell_failing_topics(
+    app: &App,
+    human: i64,
+    alerts: Option<&crate::config::GoalRecoveryAlerts>,
+) {
+    let shared = &app.shared;
+    let voice = crate::store::NoticeVoice {
+        spanish: matches!(
+            shared.config.telegram.human_request_language,
+            crate::config::HumanRequestLanguage::Es
+        ),
+        general: shared.config.interaction.as_ref().map(|cfg| cfg.entry()),
+    };
+    let now = Utc::now().timestamp();
+    match shared
+        .store
+        .turn_failure_guard_prepare(human, alerts, now, &voice)
+    {
+        Ok(noticed) => {
+            for key in noticed {
+                super::topic_publications::wake(shared.clone(), key);
+            }
+        }
+        Err(_) => tracing::warn!("Topic turn-failure observation remains pending"),
+    }
+}
+
 async fn publish_alerts(
     app: &App,
     settings: &crate::config::GoalRecoveryAlerts,
     goals: bool,
 ) -> Result<()> {
-    use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if goals {
         app.shared.store.goal_recovery_alerts_prepare(settings)?;
     }
@@ -188,49 +215,75 @@ async fn publish_alerts(
             Utc::now().timestamp_millis(),
         )?;
     }
+    // One projection the service refuses does not hold the ones behind it.
+    let until = tokio::time::Instant::now() + Duration::from_secs(32);
+    let mut accepted = 0;
+    let mut refused = Ok(());
     for payload in app.shared.store.goal_recovery_alerts_due(settings)? {
         if app.shared.shutdown.is_cancelled() {
             return Ok(());
         }
-        let input = serde_json::to_vec(&payload)?;
-        anyhow::ensure!(input.len() <= 16384, "Safe alert projection exceeded bound");
-        let mut child = tokio::process::Command::new(&settings.command[0])
-            .args(&settings.command[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("Alert adapter input unavailable")?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("Alert adapter output unavailable")?;
-        let observed: Result<serde_json::Value> =
-            tokio::time::timeout(Duration::from_secs(8), async {
-                stdin.write_all(&input).await?;
-                drop(stdin);
-                let mut raw = Vec::new();
-                stdout.take(32769).read_to_end(&mut raw).await?;
-                anyhow::ensure!(raw.len() <= 32768, "Alert adapter response exceeded bound");
-                anyhow::ensure!(
-                    child.wait().await?.success(),
-                    "Alert adapter acceptance unavailable"
+        if accepted == 4 || tokio::time::Instant::now() >= until {
+            break;
+        }
+        match publish_alert(app, settings, &payload).await {
+            Ok(()) => accepted += 1,
+            Err(error) => {
+                tracing::warn!(
+                    incident = payload["incident_id"].as_str(),
+                    problem_code = payload["problem_code"].as_str(),
+                    "Alert not accepted: {error:#}"
                 );
-                Ok(serde_json::from_slice(&raw)?)
-            })
-            .await
-            .context("Alert adapter deadline exceeded")?;
-        // One deadline includes stdin, response and process exit. Upserts may replay exact content;
-        // native goal writes and Telegram delivery claims never use this path.
-        app.shared
-            .store
-            .goal_recovery_alert_accepted(&payload, &observed?)?;
+                refused = Err(error);
+            }
+        }
     }
-    Ok(())
+    refused
+}
+
+async fn publish_alert(
+    app: &App,
+    settings: &crate::config::GoalRecoveryAlerts,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let input = serde_json::to_vec(payload)?;
+    anyhow::ensure!(input.len() <= 16384, "Safe alert projection exceeded bound");
+    let mut child = tokio::process::Command::new(&settings.command[0])
+        .args(&settings.command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Alert adapter input unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Alert adapter output unavailable")?;
+    let observed: Result<serde_json::Value> = tokio::time::timeout(Duration::from_secs(8), async {
+        stdin.write_all(&input).await?;
+        drop(stdin);
+        let mut raw = Vec::new();
+        stdout.take(32769).read_to_end(&mut raw).await?;
+        anyhow::ensure!(raw.len() <= 32768, "Alert adapter response exceeded bound");
+        anyhow::ensure!(
+            child.wait().await?.success(),
+            "Alert adapter acceptance unavailable"
+        );
+        Ok(serde_json::from_slice(&raw)?)
+    })
+    .await
+    .context("Alert adapter deadline exceeded")?;
+    // One deadline includes stdin, response and process exit. Upserts may replay exact content;
+    // native goal writes and Telegram delivery claims never use this path.
+    app.shared
+        .store
+        .goal_recovery_alert_accepted(payload, &observed?)
 }
 
 async fn tick(app: &App, batch: usize) -> Result<()> {

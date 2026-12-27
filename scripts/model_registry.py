@@ -272,6 +272,11 @@ def plan(registry, catalogs, currency=None):
                              "action": "Move the topics using those efforts, then let the next pass move the family, "
                                        "or set the family by hand in the host registry (with a backup)."})
             continue
+        if version(pattern, best) < version(pattern, current) and "aliases" in catalog:
+            # An alias catalog (Claude) lists what its aliases resolve to, not every
+            # model the account may use: the alias pointing older is no proof that
+            # the current model is gone, so the family stays.
+            continue
         if version(pattern, best) < version(pattern, current):
             problems.append({"key": f"regressed:{name}", "severity": "warning", "code": "provider_error",
                              "summary": f"{name}: {current} is no longer offered by {family['harness']}; "

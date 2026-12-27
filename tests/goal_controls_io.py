@@ -281,6 +281,8 @@ def own_and_dormant_controls(binary):
         seen=j.cli(entry,'goal_inspect',{'selector':'Alpha'})
         args.update(selector='Alpha',target_binding=seen['target_binding'],input_ref=reference)
         args['plan'].update(expected=seen['snapshot'])
+        # The person's message can arrive as a steer after its input is listed.
+        j.wait(lambda:any(m.get('method')=='turn/steer' and 'Edit the current Alpha goal' in str(m.get('params')) for m in j.rpc))
         before=sum(m.get('method') in ('turn/start','turn/steer') for m in j.rpc)
         selected=j.cli(entry,'goal_prepare',args)['control']['id']
         done=j.cli(entry,'goal_execute',{'id':selected})

@@ -30,7 +30,7 @@ fn summary(reason: &str, fallback: bool) -> String {
     };
     format!("The standing identity file is invalid: {reason}. {served}")
         .chars()
-        .take(1500)
+        .take(280)
         .collect()
 }
 
@@ -76,7 +76,7 @@ impl Store {
                     "incident_id":incident,"operation_id":incident,"revision":1,
                     "receiving_scope":settings.receiving_scope,"phase":"standing_identity",
                     "resource_ref":settings.resource_ref,"severity":"error",
-                    "problem_code":"standing_identity_invalid",
+                    "problem_code":"dispatch_unresolved",
                     "summary":summary(&fault.reason, fallback),"action":HOW_TO_FIX,
                     "source_at":now,"updated_at":now,"processing_state":"open","work_preserved":true});
                 tx.execute(
@@ -221,7 +221,7 @@ mod tests {
         );
         let sent = outbox(&store);
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["problem_code"], "standing_identity_invalid");
+        assert_eq!(sent[0]["problem_code"], "dispatch_unresolved");
         assert_eq!(sent[0]["severity"], "error");
         assert!(
             sent[0]["summary"]

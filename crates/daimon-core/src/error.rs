@@ -41,10 +41,17 @@ pub enum CoreError {
     /// Only an uncertain original (or delivery) can be resolved.
     #[error("{0} is not uncertain")]
     NotUncertain(String),
+    /// The resolution names another attempt of this uncertain delivery: it
+    /// was settled and became uncertain again since someone looked.
+    #[error("{0}: uncertain again since that revision was read; look again, nothing changed")]
+    AnotherAttempt(DeliveryId),
     /// An operation an entry point asked for that the core does not know or
     /// refuses (an unknown control).
     #[error("refused: {0}")]
     Rejected(String),
+    /// A topic creation that cannot take that step (#1778).
+    #[error("topic creation {0} cannot take that step")]
+    TopicTransition(crate::ids::TopicCreationId),
     /// The external writer gave no evidence that it yielded (M4 handover):
     /// the conversation stays on its engine.
     #[error("conversation {0}: no evidence that the external writer yielded")]
@@ -59,4 +66,19 @@ pub enum CoreError {
     /// A delivery receipt arrived in a state that cannot take it.
     #[error("delivery {0} cannot take this receipt in its current state")]
     DeliveryTransition(DeliveryId),
+    /// A module commit was refused (#1823): a stale expectation, a spent
+    /// budget or an oversized record. Nothing was written.
+    #[error("module commit refused: {0}")]
+    ModuleRefused(crate::engine::ModuleRefusal),
+}
+
+impl CoreError {
+    /// The core could not write the record (the store, an encoding, a file):
+    /// nothing of the operation was kept, and the same record may land on a
+    /// later try. Every other error is the core's answer to the operation
+    /// itself (unknown, or not in a state that takes it), which a retry
+    /// cannot change (see [`crate::report`]).
+    pub fn unrecorded(&self) -> bool {
+        matches!(self, Self::Store(_) | Self::Encoding(_) | Self::Io(_))
+    }
 }

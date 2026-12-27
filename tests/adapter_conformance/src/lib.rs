@@ -109,6 +109,9 @@ impl Ctx {
             interrupt_grace_ms: 400,
             retry_backoff_ms: 300,
             consultation_deadline_ms: 15_000,
+            // The adapters' behaviour, not the core's pacing: a continuation
+            // that ran no tool is granted again at once.
+            wait_backoff_ms: 0,
             ..CoreConfig::default()
         };
         config.adapter.placeholders =
@@ -150,9 +153,9 @@ impl Ctx {
                 now,
                 &ConversationId::new(id),
                 HarnessName::new("reference"),
-                Author::Human {
+                Some(Author::Human {
                     id: HumanId::new(HUMAN),
-                },
+                }),
                 None,
             )
             .map_err(|e| e.to_string())?;
@@ -323,6 +326,7 @@ impl Ctx {
                     audience,
                     dedup: Some(format!("u{seq}")),
                     envelope: None,
+                    wake: daimon_core::model::WakeClass::Evidence,
                 },
             )
             .map_err(|e| e.to_string())?;

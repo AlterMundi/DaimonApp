@@ -215,6 +215,7 @@ fn the_seed_holds_the_checkpoint_the_goal_and_six_exchanges() {
         objective: "Ship it".into(),
         revision: 1,
         status: Some(GoalStatus::Active),
+        waiting: None,
     };
     let long = "c".repeat(9_000);
     let s = lean::seed(Some(&long), Some(&goal), &e);
@@ -321,4 +322,29 @@ fn a_job_is_forgotten_only_once_the_ledger_has_it_no_more() {
     write_jobs(dir.path(), &jobs);
     let again = gained(&mut of());
     assert_eq!(again.len(), 11, "the oldest: {again:?}");
+}
+
+/// As Muse 1.5.5 tells a compaction, seen live: an item that ends with its
+/// outcome, in a turn or between two. One that took nothing away is none.
+#[test]
+fn a_compaction_is_told_when_it_took_something_away() {
+    for running in [None, Some(TURN.to_string())] {
+        let mut muse = Muse {
+            running,
+            ..Muse::default()
+        };
+        let mut told = |method: &str, outcome: Value| {
+            let item = json!({ "itemId": "c1", "kind": "compaction", "turnId": TURN,
+                               "trigger": "auto", "outcome": outcome });
+            let mut out = Vec::new();
+            muse.item(method, &item, &mut out);
+            out.iter()
+                .filter(|n| matches!(n, daimon_adapter_kit::Native::Compacted))
+                .count()
+        };
+        assert_eq!(told("item/started", Value::Null), 0);
+        assert_eq!(told("item/completed", json!("failed")), 0);
+        assert_eq!(told("item/completed", json!("noop")), 0);
+        assert_eq!(told("item/completed", json!("compacted")), 1);
+    }
 }

@@ -23,13 +23,16 @@ native histories, and it switched without telling the human clearly.
 | Topic provider | Out of quota when | What the human sees | The saved original |
 |---|---|---|---|
 | Claude | every pool account is limited (`claude_account_limited`), or the single subscription reports `subscription_limited` | one notice with the reset (`provider_quota_wait`) | delivered to Claude by the ordinary delivery schedule once an account has room; selected topics also get the one-time continuation of [claude-subscription-continuation.md](claude-subscription-continuation.md) |
-| Codex (the general conversation) | a turn fails with `usageLimitExceeded` before any native work | one notice: saved, resumes automatically | continued once on the same Codex thread after the reset ([general_quota](#the-general-conversation-on-codex)) |
+| Codex (the general conversation) | a turn fails with `usageLimitExceeded` before any native work | one notice: saved, an automatic attempt after the expected reset | continued once on the same Codex thread after the reset ([general_quota](#the-general-conversation-on-codex)) |
 | Codex (a work topic) | the turn fails with the usage limit | Codex's own failure | stays with Codex |
 | Muse, Antigravity, Qwen, MiniMax, Goose | the adapter refuses with `provider_quota_exhausted` | one notice with the reset | stays saved; the owner-selected quota continuation of that adapter applies where configured, otherwise the human sends it again |
 
 The notice comes from `dashboard/alert_lexicon.json` (`provider_quota_wait`)
 in `telegram.human_request_language`. It is projected at most once per topic
-and reset.
+and reset. A notice that promises to continue also says from when to write again
+if there is no answer: nothing announces later that it did not happen.
+The reset can be an estimate (Codex that names none: one hour later), so the notice
+calls the time expected and the continuation an attempt.
 
 ## Evidence
 

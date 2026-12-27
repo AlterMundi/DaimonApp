@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use daimon_core::contract::TopicGoalChange;
 use daimon_core::host::HostHandle;
 use daimon_core::model::HumanParent;
 use daimon_engine_flag::{ConversationKey, Engine, request_content};
@@ -57,6 +58,23 @@ pub(crate) struct SessionRequest {
     /// journal was shown, or not, by the old engine.
     #[serde(default, rename = "report_to_topic")]
     pub visible: bool,
+    /// The sender's consultation chain (#1783 review): never what a caller
+    /// says, only what the ledger's record of the request says (`take`).
+    #[serde(skip)]
+    pub depth: u32,
+    #[serde(skip)]
+    pub arbiter: bool,
+    /// Whose words the sender asks it on, from that same record.
+    #[serde(skip)]
+    pub words: Option<daimon_core::model::WordsOf>,
+    /// The change of this conversation's goal it asks for, from that same
+    /// record.
+    #[serde(skip)]
+    pub goal: Option<TopicGoalChange>,
+    /// The person who asked the general conversation for that change, from
+    /// that same record.
+    #[serde(skip)]
+    pub person_asked: Option<daimon_core::model::PersonAsked>,
 }
 
 /// Opens the socket: mode 0600 in a directory only this user enters.
@@ -114,7 +132,7 @@ fn admit_peer(peer: Option<u32>) -> Result<(), String> {
 }
 
 /// The destination's direct admission, given back on every path.
-struct Admission<'a>(&'a Flag, u64);
+pub(crate) struct Admission<'a>(&'a Flag, u64);
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
         let _ = self.0.with(|s| s.release_direct(self.1));
@@ -124,7 +142,7 @@ impl Drop for Admission<'_> {
 /// The fence of everything that enters this conversation beside its journal
 /// (as `ledger::deliver`): refused while an earlier item waits there or the
 /// conversation is being moved. The old engine sends the request again.
-fn admission<'a>(config: &Config, flag: &'a Flag) -> Result<Admission<'a>, String> {
+pub(crate) fn admission<'a>(config: &Config, flag: &'a Flag) -> Result<Admission<'a>, String> {
     let key = ConversationKey::new(&config.conversation.id);
     match flag.with(|s| s.try_direct(&key, Engine::New, now())) {
         Some(Ok(Some(id))) => Ok(Admission(flag, id)),
@@ -152,9 +170,21 @@ fn exchange(
         .read_line(&mut line)
         .map_err(|_| "the request did not arrive whole")?;
     let request = read(&line)?;
-    check(config, &request)?;
+    take(handle, config, flag, &request)
+}
+
+/// Takes a request the ledger holds for this conversation, from the door or
+/// straight from the store (a conversation of this engine asking directly):
+/// the same checks and the same reception either way.
+pub(crate) fn take(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    request: &SessionRequest,
+) -> Result<String, String> {
+    check(config, request)?;
     let _admission = admission(config, flag)?;
-    let (owner, recorded, bound, settling) = flag
+    let (owner, recorded, bound, settling, behalf, before) = flag
         .with(|s| {
             let from = ConversationKey::new(&request.from);
             Ok::<_, daimon_engine_flag::FlagError>((
@@ -162,16 +192,19 @@ fn exchange(
                 s.obligation(&request.obligation)?,
                 s.bound_request(&request.obligation)?,
                 s.settling(&request.obligation)?,
+                s.on_behalf(&from, &request.obligation)?,
+                s.asked_before_moving(&request.obligation)?,
             ))
         })
         .and_then(Result::ok)
         .ok_or("the ledger cannot be read now")?;
     // A conversation of a new engine asks through the old one (#1728): its
-    // consultation is in the record the old engine wrote.
+    // consultation is in the record the old engine wrote. What it had asked
+    // before it moved has none, and is taken too: its asker waits for it.
     let (Engine::Old | Engine::New, Some(o)) = (owner, recorded) else {
         return Err("the old engine recorded no such request".into());
     };
-    if owner == Engine::New && !o.author["consultation"].is_string() {
+    if owner == Engine::New && !before && !o.author["consultation"].is_string() {
         return Err("the old engine recorded no such request".into());
     }
     if o.instruction != request.instruction
@@ -189,11 +222,41 @@ fn exchange(
     match o.state.as_str() {
         "withdrawn" => Err("the sender withdrew this request".into()),
         _ if settling => Err("a stop of the sender is settling".into()),
-        _ => match ingress::receive_request(handle, config, &request) {
+        // Asked directly by a conversation of this engine (#1783 review):
+        // no old engine applied `on_behalf` to the requester, so it is
+        // applied here, before the target executes: an earlier item of the
+        // requester's journal (its Stop) goes first.
+        _ if o.author["direct"] == true && !behalf => {
+            Err("earlier items of the sender come first".into())
+        }
+        _ => match ingress::receive_request(handle, config, &chained(request, &o.author)) {
             Some(Ok(original)) => Ok(original),
             Some(Err(e)) => Err(format!("not accepted: {e}")),
             None => Err("the core did not answer".into()),
         },
+    }
+}
+
+/// The request with the sender's chain its ledger record carries (#1783
+/// review): how many consultations led to it and whether it is an
+/// arbiter's. None recorded (the old engine's own): a first hop.
+fn chained(request: &SessionRequest, author: &Value) -> SessionRequest {
+    SessionRequest {
+        depth: author["depth"]
+            .as_u64()
+            .and_then(|d| u32::try_from(d).ok())
+            .unwrap_or(0),
+        arbiter: author["arbiter"] == true,
+        words: serde_json::from_value(author["words"].clone())
+            .ok()
+            .flatten(),
+        goal: serde_json::from_value(author["goal"].clone())
+            .ok()
+            .flatten(),
+        person_asked: serde_json::from_value(author["person_asked"].clone())
+            .ok()
+            .flatten(),
+        ..request.clone()
     }
 }
 
@@ -216,10 +279,9 @@ fn check(config: &Config, request: &SessionRequest) -> Result<(), String> {
     if request.text.trim().is_empty() {
         return Err("the request has no text".into());
     }
-    match &request.parent {
-        Some(p) if p.human.as_str() == config.human && !p.instruction.is_empty() => Ok(()),
-        _ => Err("the request stands on no original of the paired human".into()),
-    }
+    // A request needs no human original behind it (Nicolás, 2026-12-19):
+    // the one it names, if any, is shown and kept, and gives no authority.
+    Ok(())
 }
 
 #[cfg(test)]
@@ -359,7 +421,7 @@ mod tests {
             s.register_obligation(
                 &Obligation {
                     id: id.into(),
-                    requester: ConversationKey::new("100:7"),
+                    requester: ConversationKey::new(r["from"].as_str().unwrap_or_default()),
                     executor: ConversationKey::new("100:8"),
                     instruction: format!("i-{id}"),
                     author: json!({"kind": "session_request"}),
@@ -470,6 +532,68 @@ mod tests {
         entry.end();
     }
 
+    /// What a conversation had asked before it moved has no consultation of a
+    /// core: a Topic that opens after it takes it all the same. One recorded
+    /// in its name after the move, with none, is still refused.
+    #[test]
+    fn what_a_conversation_asked_before_it_moved_is_received_after() {
+        let dir = Dir::new("before");
+        record(&dir, &request("r1"));
+        dir.ledger(|s| s.assign(&ConversationKey::new("100:7"), Engine::New, 2));
+        let later = |s: &mut FlagStore| {
+            let mut o = s.obligation("r1")?.unwrap_or_else(|| panic!("no r1"));
+            (o.id, o.instruction) = ("r2".into(), "i-r2".into());
+            s.register_obligation(&o, 3)?;
+            let r = request("r2");
+            let text = r["text"].as_str().unwrap_or_default();
+            s.bind_request("r2", &request_content(text, &r["parent"], true))
+        };
+        dir.ledger(later);
+        let entry = Entry::start(&dir);
+        let answer = entry.ask(&request("r2"));
+        assert!(answer["refused"].is_string(), "{answer}");
+        let answer = entry.ask(&request("r1"));
+        assert!(answer["accepted"].is_string(), "{answer}");
+        assert_eq!(entry.observe().originals.len(), 1);
+        entry.end();
+    }
+
+    /// One it had made to itself before it moved is not taken for that: the
+    /// Gateway closes it with the cut ones (#2010).
+    #[test]
+    fn what_a_conversation_had_asked_of_itself_never_enters() {
+        let dir = Dir::new("own");
+        let mut own = request("r1");
+        own["from"] = json!("100:8");
+        record(&dir, &own);
+        dir.ledger(|s| {
+            s.assign(&ConversationKey::new("100:8"), Engine::New, 2)?;
+            assert!(s.asked_before_moving("r1")?);
+            Ok(())
+        });
+        let entry = Entry::start(&dir);
+        let answer = entry.ask(&own);
+        let why = "the request is not for this conversation";
+        assert_eq!(answer["refused"], why, "{answer}");
+        assert!(entry.observe().originals.is_empty());
+        entry.end();
+    }
+
+    /// No human original is needed behind a request (2026-12-19): one the
+    /// old engine recorded without a parent is received.
+    #[test]
+    fn a_request_without_a_human_original_is_received() {
+        let dir = Dir::new("orphan");
+        let mut r = request("r1");
+        r["parent"] = Value::Null;
+        record(&dir, &r);
+        let entry = Entry::start(&dir);
+        let answer = entry.ask(&r);
+        assert!(answer["accepted"].is_string(), "{answer}");
+        assert_eq!(entry.observe().originals.len(), 1);
+        entry.end();
+    }
+
     #[test]
     fn a_private_request_is_shown_to_nobody() {
         let dir = Dir::new("private");
@@ -540,6 +664,106 @@ mod tests {
         assert!(entry.ask(&request("r1"))["refused"].is_string());
         dir.ledger(|s| s.resolve_withdrawal("stop-1", 3));
         assert!(entry.ask(&request("r1"))["accepted"].is_string());
+        entry.end();
+    }
+
+    /// #1783 review: a request one conversation of this engine asked
+    /// directly waits while a Stop of its requester waits in the
+    /// requester's journal, as the old engine's `on_behalf` makes it wait:
+    /// the target never executes ahead of the requester's Stop.
+    #[test]
+    fn a_direct_request_waits_behind_a_stop_in_its_requesters_journal() {
+        use daimon_engine_flag::{EntryPoint, IngressKind};
+        let dir = Dir::new("on-behalf");
+        let from = ConversationKey::new("100:7");
+        let r = request("r1");
+        dir.ledger(|s| {
+            s.assign(&from, Engine::New, 1)?;
+            s.register_obligation(
+                &Obligation {
+                    id: "r1".into(),
+                    requester: from.clone(),
+                    executor: ConversationKey::new("100:8"),
+                    instruction: "i-r1".into(),
+                    author: json!({"kind": "session_request", "consultation": "c1", "direct": true}),
+                    state: "open".into(),
+                    epoch: String::new(),
+                },
+                1,
+            )?;
+            s.bind_request("r1", &request_content("Check the pull request.", &r["parent"], true))
+        });
+        let entry = Entry::start(&dir);
+        dir.ledger(|s| {
+            s.admit(
+                &from,
+                Engine::Old,
+                EntryPoint::Web,
+                IngressKind::Control,
+                "stop",
+                &json!({"op": "stop"}),
+                2,
+            )
+        });
+        let answer = entry.ask(&r);
+        assert!(answer["refused"].is_string(), "{answer}");
+        assert!(entry.observe().originals.is_empty());
+        let taken = dir.ledger(|s| s.claim_conversation(Engine::New, &from, 3, 50));
+        dir.ledger(|s| s.ack(Engine::New, taken[0].seq));
+        assert!(entry.ask(&r)["accepted"].is_string());
+        entry.end();
+    }
+
+    /// #1783 review: the chain a direct request's ledger record carries
+    /// reaches the original it becomes, whatever the caller says.
+    #[test]
+    fn a_direct_request_brings_its_chain_from_the_ledger() {
+        let dir = Dir::new("chain");
+        let from = ConversationKey::new("100:7");
+        let r = request("r1");
+        dir.ledger(|s| {
+            s.assign(&from, Engine::New, 1)?;
+            s.register_obligation(
+                &Obligation {
+                    id: "r1".into(),
+                    requester: from.clone(),
+                    executor: ConversationKey::new("100:8"),
+                    instruction: "i-r1".into(),
+                    author: json!({"kind": "session_request", "consultation": "c1",
+                        "direct": true, "depth": 3, "arbiter": true,
+                        "words": "another"}),
+                    state: "open".into(),
+                    epoch: String::new(),
+                },
+                1,
+            )?;
+            s.bind_request(
+                "r1",
+                &request_content("Check the pull request.", &r["parent"], true),
+            )
+        });
+        let entry = Entry::start(&dir);
+        let mut forged = r.clone();
+        forged["depth"] = json!(0);
+        assert!(
+            entry.ask(&forged)["refused"].is_string(),
+            "a caller says no chain"
+        );
+        assert!(entry.ask(&r)["accepted"].is_string());
+        let view = entry.observe();
+        assert!(
+            matches!(
+                view.originals[0].author,
+                Author::Session {
+                    depth: 3,
+                    arbiter: true,
+                    words: Some(daimon_core::model::WordsOf::Another),
+                    ..
+                }
+            ),
+            "{:?}",
+            view.originals[0].author
+        );
         entry.end();
     }
 

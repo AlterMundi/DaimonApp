@@ -55,6 +55,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("coordination graph")
         || args.starts_with("hold ")
         || args.starts_with("rollout ")
+        || args.starts_with("maintenance ")
     {
         bail!("This owner control requires the local owner socket");
     }
@@ -94,6 +95,41 @@ fn rollout_args(selected: &str) -> Result<(&str, Uuid, Option<i64>)> {
     Ok((verb, Uuid::parse_str(id)?, window))
 }
 
+/// Parse `acquire|release CHAT THREAD CUTOVER_ID`.
+fn writer_hold_args(selected: &str) -> Result<(&str, SessionKey, &str)> {
+    const USAGE: &str = "Use maintenance writer-hold acquire|release CHAT THREAD CUTOVER_ID";
+    match selected.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [verb @ ("acquire" | "release"), chat, thread, id] => Ok((
+            *verb,
+            SessionKey {
+                chat_id: chat.parse().context(USAGE)?,
+                thread_id: thread.parse().context(USAGE)?,
+            },
+            *id,
+        )),
+        _ => bail!(USAGE),
+    }
+}
+
+/// `maintenance writer-hold acquire|release CHAT THREAD CUTOVER_ID`, kept
+/// out of `command`'s own frame (its debug stack is already near the limit).
+#[inline(never)]
+fn maintenance_writer_hold(app: &App, human: i64, selected: &str) -> Result<Value> {
+    let cfg = routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Maintenance owner mismatch");
+    let (verb, key, id) = writer_hold_args(selected)?;
+    if verb == "acquire" {
+        app.shared.store.maintenance_writer_hold_acquire(
+            key,
+            id,
+            &format!("owner-socket:human:{human}"),
+            chrono::Utc::now().timestamp_millis(),
+        )
+    } else {
+        app.shared.store.maintenance_writer_hold_release(key, id)
+    }
+}
+
 /// The conversation an owner-socket command names by `CHAT THREAD`.
 fn owner_socket_conversation(args: &str) -> Option<SessionKey> {
     let rest = [
@@ -109,6 +145,17 @@ fn owner_socket_conversation(args: &str) -> Option<SessionKey> {
     let chat_id = parts.next()?.parse().ok()?;
     let thread_id = parts.next()?.parse().ok()?;
     Some(SessionKey { chat_id, thread_id })
+}
+
+/// Its own function, so that the profile is not a local of `command`, whose
+/// poll frame every owner command pays for.
+fn delivery_status(app: &App, human: i64, id: &str) -> Result<Value> {
+    let store = &app.shared.store;
+    let cfg = match &app.shared.config.interaction {
+        Some(base) => Some(store.interaction_profile(base)?),
+        None => None,
+    };
+    store.original_delivery_status(id, human, cfg.as_ref())
 }
 
 pub(super) async fn command(
@@ -139,7 +186,7 @@ pub(super) async fn command(
         None => None,
     };
     if let Some(selected) = args.strip_prefix("rollout ") {
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Rollout owner mismatch");
         let (verb, id, window) = rollout_args(selected)?;
         let result = app
@@ -147,15 +194,22 @@ pub(super) async fn command(
             .store
             .portable_rollout_control(verb, id, window)?;
         if verb == "cancel" {
-            super::backend::recover_rollout_originals(app).await;
+            boxed(|| super::backend::recover_rollout_originals(app)).await;
         }
         return Ok(result);
     }
+    // The attributed maintenance writer hold (#1829). Deliberately outside
+    // the direct admission above: it only places or lifts this engine's own
+    // fence row, and a cutover must be able to lift it while the
+    // conversation's destination is elsewhere. A human Stop is never touched.
+    if let Some(selected) = args.strip_prefix("maintenance writer-hold ") {
+        return maintenance_writer_hold(app, human, selected);
+    }
     if let Some(selected) = args.strip_prefix("hold ") {
-        return super::session_requests::owner_hold(app, human, selected).await;
+        return boxed(|| super::session_requests::owner_hold(app, human, selected)).await;
     }
     if args == "arbiter usage" || args.starts_with("arbiter usage ") {
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Arbiter usage owner mismatch");
         let limit = match args.strip_prefix("arbiter usage ") {
             Some(raw) => raw.trim().parse::<usize>()?,
@@ -164,7 +218,7 @@ pub(super) async fn command(
         return app.shared.store.arbiter_usage_log(human, limit);
     }
     if args == "coordination graph" || args.starts_with("coordination graph ") {
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Coordination graph owner mismatch");
         let raw = args.strip_prefix("coordination graph ").unwrap_or("{}");
         anyhow::ensure!(
@@ -180,19 +234,24 @@ pub(super) async fn command(
         )?)?);
     }
     if let Some(selected) = args.strip_prefix("quota arm ") {
-        return goal_recovery::owner_arm_claude_quota(app, human, selected).await;
+        return boxed(|| goal_recovery::owner_arm_claude_quota(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("quota continue-armed ") {
-        return goal_recovery::owner_continue_claude_arm(app, human, selected).await;
+        return boxed(|| goal_recovery::owner_continue_claude_arm(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("goal ") {
-        return goal_controls::owner_command(app, human, selected).await;
+        return boxed(|| goal_controls::owner_command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("controller ") {
-        return controller::command(app, human, selected).await;
+        return boxed(|| controller::command(app, human, selected)).await;
+    }
+    // #1785: a conversation the new core owns reaches the general's duties
+    // here, with no turn of this engine (new_core_controller.rs).
+    if let Some(selected) = args.strip_prefix("new-core controller ") {
+        return boxed(|| super::new_core_controller::command(app, human, selected)).await;
     }
     if let Some(selection) = args.strip_prefix("topics interrupt-turn ") {
-        let cfg = super::routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(
             cfg.human_id == human,
             "Topic interruption requires its owner"
@@ -230,14 +289,17 @@ pub(super) async fn command(
         let worker = app.workers.lock().await.get(&key).cloned();
         let requested = if let Some(worker) = worker {
             let cancel = worker.cancel.lock().expect("cancel mutex poisoned");
-            let token = cancel.as_ref().filter(|token| !token.is_cancelled());
-            if let Some(token) = token
+            // The worker may already run a later turn than the named one.
+            let stop = cancel
+                .as_ref()
+                .filter(|stop| !stop.is_cancelled() && stop.turn() == Some(local_turn));
+            if let Some(stop) = stop
                 && app
                     .shared
                     .store
                     .owned_topic_turn_running(key, human, local_turn)?
             {
-                token.cancel();
+                stop.order(|turn| app.shared.store.mark_person_stopped(turn));
                 true
             } else {
                 false
@@ -253,18 +315,16 @@ pub(super) async fn command(
         || args == "topics archived"
         || args.starts_with("topics archived ")
     {
-        return Box::pin(super::session_archive::owner_command(
-            app,
-            human,
-            &args["topics ".len()..],
-        ))
+        return boxed(|| {
+            super::session_archive::owner_command(app, human, &args["topics ".len()..])
+        })
         .await;
     }
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);
     }
     if let Some(selected) = args.strip_prefix("topics workspace settle ") {
-        return super::workspace_migration::settle(app, human, selected).await;
+        return boxed(|| super::workspace_migration::settle(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
@@ -282,7 +342,7 @@ pub(super) async fn command(
             handoff: Uuid,
         }
         let request: Renewal = serde_json::from_str(raw)?;
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         let key = crate::models::SessionKey::new(cfg.chat_id, Some(request.topic));
         anyhow::ensure!(
             cfg.human_id == human
@@ -332,7 +392,7 @@ pub(super) async fn command(
         let [chat, thread] = fields.as_slice() else {
             bail!("Expected topics own-goal-allowed CHAT THREAD");
         };
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
         anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
         let reason = if cfg.arbiter(key).is_some() {
@@ -354,7 +414,7 @@ pub(super) async fn command(
         let [chat, thread] = fields.as_slice() else {
             bail!("Expected topics own-goal-withdraw CHAT THREAD");
         };
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
         let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
         let withdrawn = app
@@ -454,10 +514,10 @@ pub(super) async fn command(
             .thread_control_notices(human, native, after);
     }
     if let Some(selected) = args.strip_prefix("creation ") {
-        return creation::owner_command(app, human, selected).await;
+        return boxed(|| creation::owner_command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("workflow ") {
-        return workflows::owner_command(app, human, selected).await;
+        return boxed(|| workflows::owner_command(app, human, selected)).await;
     }
     if args == "general deliveries" {
         return general::owner_status(app, human);
@@ -471,7 +531,7 @@ pub(super) async fn command(
         let [chat, thread, input] = fields.as_slice() else {
             bail!("Expected input reconcile-general-original CHAT THREAD INPUT_UUID");
         };
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         let key = SessionKey::new(chat.parse()?, Some(thread.parse()?));
         anyhow::ensure!(
             cfg.human_id == human && key == cfg.entry(),
@@ -486,7 +546,7 @@ pub(super) async fn command(
             .context("General no longer uses Claude")?;
         let store = &app.shared.store;
         let target = store.general_unconfirmed_original(human, key, input)?;
-        let proof = super::silence::console_control(
+        let proof = boxed(|| super::silence::console_control(
             profile,
             "--console-lifecycle",
             Some(json!({
@@ -494,7 +554,7 @@ pub(super) async fn command(
                 "workspace": target.workspace, "sessionId": target.native,
                 "inputId": input, "originalText": target.text, "attemptFinishedUnix": target.finished_unix
             })),
-        )
+        ))
         .await?;
         if proof["state"] != "original_not_observed" {
             return Ok(
@@ -506,16 +566,16 @@ pub(super) async fn command(
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("owner-action ") {
-        return private_projection::owner(app, human, selected).await;
+        return boxed(|| private_projection::owner(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("heartbeat ") {
-        return heartbeat::owner(app, human, selected).await;
+        return boxed(|| heartbeat::owner(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("observer ") {
         return observer::owner_command(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("matrix ") {
-        return matrix::owner(app, human, selected).await;
+        return boxed(|| matrix::owner(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("presentation ") {
         if selected.starts_with("part ") {
@@ -529,7 +589,7 @@ pub(super) async fn command(
         return presentation::owner_read(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("requests ") {
-        return conversation_requests::command(app, human, selected).await;
+        return boxed(|| conversation_requests::command(app, human, selected)).await;
     }
     if let Some(raw) = args.strip_prefix("input retain-codex-final ") {
         #[derive(serde::Deserialize)]
@@ -589,7 +649,7 @@ pub(super) async fn command(
             &worker.transport.source,
         )?;
         if fresh {
-            routing::dispatch(app, &instruction.id, human).await?;
+            boxed(|| routing::dispatch(app, &instruction.id, human)).await?;
         }
         let current = app
             .shared
@@ -604,111 +664,122 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input recover-retained-telegram ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        let (recovered, phase) = routing::recover_retained_telegram(app, human, &id).await?;
+        let (recovered, phase) =
+            boxed(|| routing::recover_retained_telegram(app, human, &id)).await?;
         return Ok(json!({"instruction": id, "recovered": recovered, "phase": phase}));
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-closed-claude-resident ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--closed-resident-outcome",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(app, human, &id, "--closed-resident-outcome")
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-terminal-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(app, human, &id, "--console-terminal-receipt")
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-unreleased-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_unreleased_claude_console(app, human, &id, false).await;
+        return boxed(|| {
+            super::foreground::recover_unreleased_claude_console(app, human, &id, false)
+        })
+        .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-draft ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_unreleased_claude_console(app, human, &id, true).await;
+        return boxed(|| {
+            super::foreground::recover_unreleased_claude_console(app, human, &id, true)
+        })
+        .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-claude-console-correction ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-correction-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--console-correction-receipt",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-unanswered-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--console-unanswered-receipt",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-interrupt ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-interrupt-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--console-interrupt-receipt",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-aborted-collector ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--aborted-collector-boundary",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--aborted-collector-boundary",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-terminated-writer ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--terminated-writer-boundary",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--terminated-writer-boundary",
+            )
+        })
         .await;
     }
     if let Some(selected) = args.strip_prefix("input late-originals ") {
-        return super::late_originals::command(app, human, selected).await;
+        return boxed(|| super::late_originals::command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("input circuit ") {
         if let Some(topic) = selected.strip_prefix("check ") {
-            return Box::pin(super::silence::check_command(app, topic)).await;
+            return boxed(|| super::silence::check_command(app, topic)).await;
         }
         return super::silence::command(app, selected);
     }
@@ -720,18 +791,15 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input delivery ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return app.shared.store.original_delivery_status(&id, human);
+        return delivery_status(app, human, &id);
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-goal ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-goal-boundary",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(app, human, &id, "--console-goal-boundary")
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
@@ -749,16 +817,16 @@ pub(super) async fn command(
     {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(app, human, &id, receipt).await;
+        return boxed(|| super::foreground::recover_claude_console(app, human, &id, receipt)).await;
     }
     if let Some(selected) = args.strip_prefix("input ") {
         // Boxed: the input command's future is large, and callers that await
         // this dispatcher inline (tests' block_on, owner routes) keep it off
         // their stack.
-        return Box::pin(conversation_inputs::command(app, human, selected)).await;
+        return boxed(|| conversation_inputs::command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("attach-active ") {
-        return goals::attach_active(app, human, selected).await;
+        return boxed(|| goals::attach_active(app, human, selected)).await;
     }
     if !app.shared.config.codex.shared_app_server {
         bail!(
@@ -788,7 +856,7 @@ pub(super) async fn command(
         };
         let op = app.shared.store.stop_read(human, &id)?;
         if app.shared.store.stop_arm_restart(human, &id)? {
-            maintenance_notice(app, &op, "before", "Restarting after coordinated Stop. Your active work will continue from retained history when the service returns.").await;
+            boxed(|| maintenance_notice(app, &op, "before", "Restarting after coordinated Stop. Your active work will continue from retained history when the service returns.")).await;
         }
         let mut result = public_status(app, &op);
         result["restart"] = json!(
@@ -835,14 +903,14 @@ pub(super) async fn command(
             .store
             .stop_latest(human)?
             .context("No Stop operation to resume")?;
-        return resume(app, human, &id).await;
+        return boxed(|| resume(app, human, &id)).await;
     }
     if let Some(id) = args.strip_prefix("status ") {
         let op = app.shared.store.stop_read(human, id.trim())?;
         return Ok(public_status(app, &op));
     }
     if let Some(id) = args.strip_prefix("resume ") {
-        return resume(app, human, id.trim()).await;
+        return boxed(|| resume(app, human, id.trim())).await;
     }
     bail!(
         "Usage: /stop status ID | /stop resume ID | /stop restart ID | /stop release ID. Bare /stop stops this topic's turn; /stop all is disabled."
@@ -1443,7 +1511,17 @@ pub(super) async fn start_control_socket(
     app: App,
     inherited_owner: Option<tokio::net::UnixListener>,
 ) -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    serve_control_socket(app, inherited_owner, super::control_places::Places::new()).await
+}
+
+#[cfg(unix)]
+async fn serve_control_socket(
+    app: App,
+    inherited_owner: Option<tokio::net::UnixListener>,
+    places: super::control_places::Places,
+) -> Result<()> {
+    use super::control_places::{self, TRANSFER};
+    use tokio::io::AsyncWriteExt;
     let Some(config) = app.shared.config.session_control.clone() else {
         return Ok(());
     };
@@ -1452,46 +1530,63 @@ pub(super) async fn start_control_socket(
         None => crate::control_client::bind_owner(&config.socket_path).await?,
     };
     let uid = unsafe { libc::geteuid() };
-    let capacity = Arc::new(tokio::sync::Semaphore::new(4));
     let telegram = app.shared.config.telegram.external_polling.then(|| {
         Arc::new(Mutex::new(super::telegram_ingress::TelegramGateway::new(
             app.clone(),
         )))
     });
     tokio::spawn(async move {
-        loop {
-            let (stream, _) = match listener.accept().await {
+        while let Some(connection) = places.connection().await {
+            let (mut stream, _) = match listener.accept().await {
                 Ok(value) => value,
                 Err(_) => break,
             };
             if !stream.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
                 continue;
             }
-            let permit = match capacity.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
+            let places = places.clone();
             let app = app.clone();
             let human = config.human_id;
             let telegram = telegram.clone();
             tokio::spawn(async move {
-                let _permit = permit;
-                let (read, mut write) = stream.into_split();
+                let _connection = connection;
                 let limit = if telegram.is_some() {
                     crate::tele_daimon::INGRESS_FRAME_LIMIT
                 } else {
                     262144
                 };
-                let mut reader = BufReader::new(read.take(limit + 1));
-                let mut raw = Vec::new();
-                let reply = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    reader.read_until(b'\n', &mut raw),
+                let received = tokio::time::timeout(
+                    TRANSFER,
+                    control_places::receive(&stream, limit as usize),
                 )
-                .await
-                {
-                    Ok(Ok(n)) if n > 0 && n as u64 <= limit => {
-                        match serde_json::from_slice::<Value>(&raw) {
+                .await;
+                let request = match &received {
+                    Ok(Ok(raw)) if !raw.is_empty() && (raw.len() as u64) < limit => {
+                        Some(serde_json::from_slice::<Value>(raw))
+                    }
+                    _ => None,
+                };
+                let n = received.map_or(0, |raw| raw.map_or(0, |raw| raw.len() + 1));
+                // Read, and only now a place: a client that sends nothing, or
+                // does not take its answer, keeps none from the others, and
+                // what cannot be served does not wait for one.
+                let mut place = None;
+                if let Some(Ok(request)) = &request {
+                    place = if control_places::of_transport(request) {
+                        places.transport().await
+                    } else {
+                        places.work().await
+                    };
+                    if place.is_none() && !control_places::reads_busy(request) {
+                        // Its newline unread: reset, as it always was.
+                        return;
+                    }
+                }
+                control_places::settle(&stream);
+                let reply = match request {
+                    Some(Ok(_)) if place.is_none() => control_places::busy(),
+                    Some(request) => {
+                        match request {
                             Ok(v) if v.get("telegram_ingress").is_some() => {
                                 let result = async {
                                     let gateway = telegram
@@ -1608,7 +1703,8 @@ pub(super) async fn start_control_socket(
                         .to_vec();
                 }
                 bytes.push(b'\n');
-                let _ = write.write_all(&bytes).await;
+                drop(place);
+                let _ = tokio::time::timeout(TRANSFER, stream.write_all(&bytes)).await;
             });
         }
     });
@@ -1620,6 +1716,30 @@ pub(super) async fn start_control_socket(app: App) -> Result<()> {
         bail!("Owner-local session control requires Unix");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod writer_hold_args_tests {
+    use super::writer_hold_args;
+
+    #[test]
+    fn writer_hold_takes_exactly_a_verb_a_conversation_and_a_cutover() {
+        let (verb, key, id) = writer_hold_args("acquire 160773344 352477 cutover-1829:x").unwrap();
+        assert_eq!(
+            (verb, key.chat_id, key.thread_id, id),
+            ("acquire", 160773344, 352477, "cutover-1829:x")
+        );
+        assert_eq!(writer_hold_args("release -5 0 c").unwrap().0, "release");
+        for refused in [
+            "acquire 1 2",
+            "drop 1 2 c",
+            "acquire one 2 c",
+            "release 1 2 c extra",
+            "",
+        ] {
+            assert!(writer_hold_args(refused).is_err(), "{refused}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1703,5 +1823,126 @@ mod global_stop_guard_tests {
         assert!(text.contains("/stop release 01a253e9-dde6-7042-a62d-a4ce58e4d16c"));
         assert!(text.contains("/stop resume 01a253e9-dde6-7042-a62d-a4ce58e4d16c"));
         assert!(held_notice(None).contains("/stop release"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod control_socket_tests {
+    use super::super::control_places::Places;
+    use super::*;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn served(places: Places) -> (tempfile::TempDir, tempfile::NamedTempFile, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("owner.sock");
+        let (mut app, db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared)
+            .unwrap()
+            .config
+            .session_control = Some(crate::config::SessionControlConfig {
+            socket_path: socket.clone(),
+            human_id: 100,
+        });
+        serve_control_socket(app, None, places).await.unwrap();
+        (root, db, socket)
+    }
+
+    /// What a client that writes `request` reads, to the end.
+    async fn asked(socket: &std::path::Path, request: &[u8]) -> std::io::Result<String> {
+        let mut stream = UnixStream::connect(socket).await?;
+        stream.write_all(request).await?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await?;
+        Ok(answer)
+    }
+
+    /// Review of #1935: earlier clients take any `ok: false` for final and ask
+    /// again on a reset. Busy is said only to one that says it reads it.
+    #[tokio::test]
+    async fn a_busy_socket_resets_the_clients_that_do_not_read_busy() {
+        let places = Places::of(0, Duration::from_secs(4));
+        let (_root, _db, socket) = served(places.clone()).await;
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(places.work().await.unwrap());
+        }
+        let command = json!({"command":"topics list 1","nonce":null});
+        let mut long = command.clone();
+        long["padding"] = json!("x".repeat(200_000));
+        let envelope = json!({"sessions_telegram":{"operation":"status"}});
+        for earlier in [&command, &long, &envelope] {
+            let error = asked(&socket, format!("{earlier}\n").as_bytes())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        let mut current = command.clone();
+        current["accepts"] = json!(["busy"]);
+        let answer = asked(&socket, format!("{current}\n").as_bytes()).await;
+        let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+        assert_eq!(
+            (&answer["ok"], &answer["busy"]),
+            (&json!(false), &json!(true))
+        );
+        // This release's client, in the words the callers of earlier ones know.
+        let error = crate::control_client::request(&socket, command.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("Connection reset"),
+            "{error:?}"
+        );
+        // What cannot be served is answered, and waits for no place.
+        let answer = asked(&socket, b"not json\n").await.unwrap();
+        assert!(answer.contains("Invalid control request"), "{answer}");
+        held.clear();
+        let answer = asked(&socket, format!("{command}\n").as_bytes()).await;
+        assert!(answer.unwrap().contains("\"ok\":true"));
+    }
+
+    /// #1928: past four connections the socket dropped the rest unread. With
+    /// eight clients that send nothing and eight that never read an answer,
+    /// twenty more at once are all answered, before the silent ones time out.
+    #[tokio::test]
+    async fn more_than_four_clients_at_once_are_all_answered() {
+        let (_root, _db, socket) = served(Places::new()).await;
+        let request = b"{\"command\":\"topics list 1\"}\n";
+        let started = std::time::Instant::now();
+        let mut idle = Vec::new();
+        for n in 0..16 {
+            let mut stream = UnixStream::connect(&socket).await.unwrap();
+            if n % 2 == 1 {
+                stream.write_all(request).await.unwrap();
+            }
+            idle.push(stream);
+        }
+        let clients: Vec<_> = (0..20)
+            .map(|_| {
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    let mut stream = UnixStream::connect(&socket).await.unwrap();
+                    stream.write_all(request).await.unwrap();
+                    let mut answer = String::new();
+                    BufReader::new(stream).read_line(&mut answer).await.unwrap();
+                    serde_json::from_str::<Value>(&answer).unwrap()
+                })
+            })
+            .collect();
+        for client in clients {
+            let answer = client.await.unwrap();
+            assert_eq!(answer["ok"], true, "{answer}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // One that sends nothing is told so, not reset.
+        let mut answer = String::new();
+        BufReader::new(idle.remove(0))
+            .read_line(&mut answer)
+            .await
+            .unwrap();
+        assert!(answer.contains("Control request unavailable"), "{answer}");
     }
 }

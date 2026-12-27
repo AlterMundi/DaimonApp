@@ -930,6 +930,10 @@ async fn poll(app: &App) -> Result<()> {
     }
     flush(&app.shared).await?;
     let cfg = config(&app.shared)?;
+    // Switched off: its requests wait where they are.
+    if app.shared.engine_flag.old_engine_off() {
+        return Ok(());
+    }
     let pending = cfg
         .call("pending", &json!({"listener_id":cfg.listener_id}))
         .await?;

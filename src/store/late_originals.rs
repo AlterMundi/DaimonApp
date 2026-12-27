@@ -11,6 +11,7 @@
 //! receipt (`$.late_context`) and is never selected again, neither by the
 //! live delivery loop nor by owner recovery.
 
+use super::original_delivery::DELIVERY_STOPPED;
 use super::*;
 use crate::interaction::{Instruction, ReturnRoute, SourceInput};
 use serde_json::{Value, json};
@@ -68,7 +69,7 @@ pub(crate) struct LateHeader<'a> {
     pub human: Option<&'a str>,
 }
 
-fn utc_minute(raw: &str) -> String {
+pub(crate) fn utc_minute(raw: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|at| {
             at.with_timezone(&Utc)
@@ -171,7 +172,7 @@ fn late_originals_on(
     let mut stmt = conn.prepare(&format!(
         "SELECT i.id,s.created_at,json_extract(i.doc,'$.text') FROM interaction_instructions i
          {LATE_SOURCES}
-         WHERE {LATE_ELIGIBLE} AND i.session_id=?2 AND julianday(s.created_at)<=julianday(?3)
+         WHERE {LATE_ELIGIBLE} AND NOT ({DELIVERY_STOPPED}) AND i.session_id=?2 AND julianday(s.created_at)<=julianday(?3)
            AND (?4 IS NULL OR julianday(s.created_at)>=julianday(?4))
          ORDER BY julianday(s.created_at),i.sequence"
     ))?;
@@ -234,7 +235,7 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "SELECT i.session_id,t.chat_id,t.thread_id,t.session_title,count(*),min(s.created_at),max(s.created_at)
              FROM interaction_instructions i {LATE_SOURCES}
-             WHERE {LATE_ELIGIBLE} AND julianday(s.created_at)<=julianday(?2)
+             WHERE {LATE_ELIGIBLE} AND NOT ({DELIVERY_STOPPED}) AND julianday(s.created_at)<=julianday(?2)
                AND (?3 IS NULL OR julianday(s.created_at)>=julianday(?3))
              GROUP BY i.session_id ORDER BY min(julianday(s.created_at))"
         ))?;
@@ -410,7 +411,7 @@ impl Store {
     /// (known unsent) and are due for another delivery attempt.
     pub(crate) fn late_packets_unsent(&self, human: i64) -> Result<Vec<(String, SessionKey)>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT i.id,t.chat_id,t.thread_id FROM late_original_packets p
              JOIN interaction_instructions i ON i.id=p.instruction
              JOIN sessions t ON t.id=i.session_id
@@ -419,8 +420,9 @@ impl Store {
                AND json_extract(i.doc,'$.native_turn') IS NULL
                AND coalesce(json_extract(i.doc,'$.native_input_accepted'),0)=0
                AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?2))
+               AND NOT ({DELIVERY_STOPPED})
              ORDER BY p.created_at LIMIT 16",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![human, now_string()], |row| {
             Ok((row.get(0)?, SessionKey::new(row.get(1)?, Some(row.get(2)?))))
         })?;
@@ -716,7 +718,7 @@ mod tests {
             let late = store.late_context_status(id)?.unwrap();
             assert_eq!(late["instruction"], json!(packet.id));
             assert_eq!(late["state"], "delivered_as_late_context");
-            let status = store.original_delivery_status(id, 100)?;
+            let status = store.original_delivery_status(id, 100, None)?;
             assert_eq!(status["late_context"]["packet_incorporated"], false);
             let conn = store.conn.lock().unwrap();
             assert!(!super::super::interaction::recover_on(

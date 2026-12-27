@@ -53,7 +53,9 @@ def rate_limit_stops_every_writer():
 def a_refused_draft_is_retired():
     """A draft the surface refuses for good (400) is tried once, never again
     while it is the latest, and the final reply takes the next free write of
-    the chat (one write per second per chat)."""
+    the chat. When that write is free is the pace's to say
+    (daimon-test-entry, `a_reply_waits_one_interval_after_a_draft`): here the
+    time between both is mostly the turn's own."""
     convs = [{'id': 'topic', 'harness': 'reference', 'telegram': list(A)}]
     e = Entry(ENTRY, ADAPTER, profile='one-audience', conversations=convs, pacing_ms=1000)
     try:
@@ -66,11 +68,8 @@ def a_refused_draft_is_retired():
             writes = list(e.bot.writes)
         drafts = [w for w in writes if w['x_method'] == 'sendMessageDraft']
         assert len(drafts) == 1 and drafts[0]['x_refused'] == 400, [(w['text'], w['x_refused']) for w in drafts]
-        reply = next(w for w in writes if w['x_method'] == 'sendMessage' and w.get('x_kind') == 'answer')
-        # The draft took the chat's write at t; the reply goes in the next
-        # free one, not later.
-        gap = reply['t'] - drafts[0]['t']
-        assert gap < 1.6, f'the reply came {gap:.2f} s after the refused draft'
+        paced = [(w['x_method'], w.get('x_kind')) for w in writes if w['x_method'] in ('sendMessage', 'sendMessageDraft')]
+        assert paced[:2] == [('sendMessageDraft', None), ('sendMessage', 'answer')], paced
     finally:
         e.close()
 

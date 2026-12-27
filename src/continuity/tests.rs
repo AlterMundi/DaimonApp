@@ -565,6 +565,25 @@ fn bot_state_is_selected_by_the_writer_identifier() {
         put(format!("goal_intent:{}:{}", key.chat_id, key.thread_id));
         put(format!("heartbeat_control:{HUMAN}:{}", session(key)));
     }
+    // Families the live store holds (2026-12-22): a reattachment receipt
+    // of this topic's instruction is its own; the private projection's
+    // retained input and adapter are the body's, never carried.
+    let instruction = "instr-mine";
+    // Only the selection is under test: the source row is not needed.
+    side.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    side.execute(
+        "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id) \
+         VALUES(?1,'src-mine',?2,1,'uncertain','{}','i')",
+        rusqlite::params![instruction, session(mine)],
+    )
+    .unwrap();
+    put(format!("original_reattach:{instruction}"));
+    put("original_reattach:instr-elsewhere".into());
+    put(format!("private_projection_input:100:{}", session(general)));
+    put(format!(
+        "private_projection_adapter:100:{}",
+        session(general)
+    ));
     // Turn 7 belongs to the general: a topic numbered 7 must not take it.
     put("goal_turn:7".into());
     put("goal_turn:99999".into());
@@ -590,6 +609,9 @@ fn bot_state_is_selected_by_the_writer_identifier() {
         let mut own = expected(key, t);
         if key == general {
             own.insert("goal_turn:7".into());
+        }
+        if key == mine {
+            own.insert(format!("original_reattach:{instruction}"));
         }
         assert!(
             own.is_subset(&keys),
@@ -737,16 +759,73 @@ fn a_clip_retired_after_its_attributed_transcript_is_absent_unless_preserved() {
     });
     let with = |dir: &Path| {
         let mut out = Vec::new();
-        export_each(&db, &db, selector, &Value::Null, Some(dir), |b| {
-            out.push(b);
-            Ok(())
-        })
+        export_each(
+            &db,
+            &db,
+            selector,
+            &Value::Null,
+            Media {
+                archive: Some(dir),
+                missing: None,
+            },
+            |b| {
+                out.push(b);
+                Ok(())
+            },
+        )
         .unwrap();
         out.remove(0)
     };
     std::fs::create_dir(&archive).unwrap();
     // Not in the archive either: a contractual loss.
     assert_eq!(with(&archive)["losses"][0]["item"], "voice_clip");
+    // Already missing before the move, by an exact list with its date: it
+    // travels with that said, and verifies. Another digest or another capture
+    // in the list covers nothing.
+    let list = |id: &str, sha: &str| AlreadyMissing {
+        measured_at: "2026-12-24T13:55:00Z".into(),
+        items: vec![MissingClip {
+            id: id.into(),
+            sha256: sha.into(),
+        }],
+    };
+    let listed = |missing: &AlreadyMissing| {
+        let mut out = Vec::new();
+        let media = Media {
+            archive: Some(&archive),
+            missing: Some(missing),
+        };
+        export_each(&db, &db, selector, &Value::Null, media, |b| {
+            out.push(b);
+            Ok(())
+        })
+        .unwrap();
+        out.remove(0)
+    };
+    for wrong in [list(&o.voice, "00"), list("other", &sha(CLIP))] {
+        assert_eq!(listed(&wrong)["losses"][0]["gone"], true);
+    }
+    let known = listed(&list(&o.voice, &sha(CLIP)));
+    assert_eq!(known["losses"], json!([]));
+    let said = known["absent"].as_array().unwrap();
+    assert!(said.iter().any(|a| {
+        a["ref"] == json!(o.voice)
+            && a["has_text"] == true
+            && a["missing_since_before"] == "2026-12-24T13:55:00Z"
+    }));
+    let verified = |b: &Value| {
+        verify_with(b, &db, &db, true, Some(&archive), &Value::Null).unwrap()
+            ["store_restored_exactly"]
+            .clone()
+    };
+    assert_eq!(verified(&known), true);
+    assert_eq!(verified(&with(&archive)), false);
+    // A list with no date, or of the future, is no list.
+    let path = root.path().join("missing.json");
+    for at in ["", "2999-01-01T00:00:00Z"] {
+        std::fs::write(&path, json!({"measured_at": at, "items": []}).to_string()).unwrap();
+        assert!(AlreadyMissing::read(&path).is_err());
+    }
     // Kept by the archive under its digest: absent, not lost.
     std::fs::write(archive.join(sha(CLIP)), CLIP).unwrap();
     let archived = with(&archive);
@@ -811,7 +890,7 @@ fn a_native_goal_is_unknown_without_the_adapter_read_and_the_seed_is_carried() {
             thread: topic.thread_id,
         }),
         &read,
-        None,
+        Media::default(),
         |b| {
             bundles.push(b);
             Ok(())
@@ -1035,7 +1114,7 @@ fn an_empty_adapter_goal_read_on_both_sides_is_not_verified() {
             "tokenBudget": null, "tokensUsed": 1, "timeUsedSeconds": 1}}}),
     ] {
         let mut bundles = Vec::new();
-        export_each(&db, &db, selector, &invalid, None, |b| {
+        export_each(&db, &db, selector, &invalid, Media::default(), |b| {
             bundles.push(b);
             Ok(())
         })
@@ -1062,7 +1141,7 @@ fn an_empty_adapter_goal_read_on_both_sides_is_not_verified() {
     // The explicit "no goal" stays an observation and verifies.
     let none = json!({NATIVE: {"goal": null}});
     let mut bundles = Vec::new();
-    export_each(&db, &db, selector, &none, None, |b| {
+    export_each(&db, &db, selector, &none, Media::default(), |b| {
         bundles.push(b);
         Ok(())
     })
@@ -1093,7 +1172,7 @@ fn every_codex_goal_state_verifies_and_a_transition_is_a_mismatch() {
     };
     let export = |goals: &Value| {
         let mut bundles = Vec::new();
-        export_each(&db, &db, selector, goals, None, |b| {
+        export_each(&db, &db, selector, goals, Media::default(), |b| {
             bundles.push(b);
             Ok(())
         })

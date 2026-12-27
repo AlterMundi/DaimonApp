@@ -573,8 +573,11 @@ pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
     if let Some(native) = migration.native_session.as_deref() {
         request["sessionId"] = json!(native);
     }
-    store.record_workspace_settle(&id, key, human, session, None)?;
-    // Nothing reached the console unless the worker ran: withdraw the fence.
+    // A fence already there belongs to an earlier attempt, which may have
+    // moved history before it died: no refusal of this attempt withdraws it.
+    let placed = store.record_workspace_settle(&id, key, human, session, None)?;
+    // Nothing reached the console unless the worker ran: withdraw the fence
+    // this attempt placed.
     let spawned = tokio::process::Command::new(&worker.worker_command[0])
         .args(&worker.worker_command[1..position])
         .args(["--console-workspace-settle", profile])
@@ -587,7 +590,9 @@ pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
-            store.withdraw_workspace_settle(&id)?;
+            if placed {
+                store.withdraw_workspace_settle(&id)?;
+            }
             return Err(error).context("Could not start the console worker");
         }
     };
@@ -619,7 +624,7 @@ pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
     let console: Value = serde_json::from_slice(&output.stdout)?;
     if console["settled"] == true && console["transcriptInWorkspace"] != false {
         store.record_workspace_settle(&id, key, human, session, Some(&console))?;
-    } else if console["settled"] == false && console["effects"] == false {
+    } else if withdraws_on_refusal(placed, &console) {
         // A refusal before any effect leaves abort available.
         store.withdraw_workspace_settle(&id)?;
     }
@@ -628,4 +633,31 @@ pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
         .context("Migration record unavailable")?;
     value["console"] = console;
     Ok(value)
+}
+
+/// A refusal before any effect of this attempt withdraws the fence, but only
+/// the one this attempt placed: a fence already there when it began stays,
+/// whatever the refusal says, until a retry finishes the move.
+fn withdraws_on_refusal(placed: bool, console: &Value) -> bool {
+    placed && console["settled"] == false && console["effects"] == false
+}
+
+#[cfg(test)]
+mod settle_fence_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_withdraws_only_the_fence_this_attempt_placed() {
+        let refused =
+            json!({"settled": false, "reason": "console_stop_unconfirmed", "effects": false});
+        // First attempt refused: its own fence is withdrawn, abort allowed.
+        assert!(withdraws_on_refusal(true, &refused));
+        // A retry after an earlier attempt died mid-move: the fence stays.
+        assert!(!withdraws_on_refusal(false, &refused));
+        assert!(!withdraws_on_refusal(
+            true,
+            &json!({"settled": false, "effects": true})
+        ));
+        assert!(!withdraws_on_refusal(true, &json!({"settled": true})));
+    }
 }

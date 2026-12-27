@@ -3,6 +3,17 @@
     "AdapterConfig": {
       "description": "Everything the adapter needs to reach its own services, given explicitly\n(never taken from the harness's ambient environment; F16).",
       "properties": {
+        "base_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BaseContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the entry knows of the body the session serves, for the base\ncontext the adapter gives the harness after the standing identity.\nAbsent: the adapter gives the standing identity alone, as before."
+        },
         "outputs": {
           "description": "A directory of this session alone where the adapter keeps a copy of the\nfiles its turns made until the core has them (1.9, #1555). Absent: it\nnames them where they are, in the workspace.",
           "type": [
@@ -256,6 +267,15 @@
               "$ref": "#/$defs/Spend",
               "description": "Spend so far."
             },
+            "tools": {
+              "description": "How many tools run now, for a person to see (1.16, optional).\nAbsent: the adapter does not say, and what it said stands.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "turn": {
               "$ref": "#/$defs/TurnId",
               "description": "Turn."
@@ -391,12 +411,69 @@
             "event": {
               "const": "steered",
               "type": "string"
+            },
+            "unread": {
+              "description": "The harness took it, and its model has not read it yet (1.12,\noptional, #1795): until [`AdapterEvent::SteerRead`] says it did,\nno words or notice of the turn answer its original. Absent: read\nwhen it is incorporated.",
+              "type": "boolean"
             }
           },
           "required": [
             "event",
             "attempt",
             "ack"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model read this steer (1.12, optional, #1795), before or after\nits answer: from now the words and notices of its turn answer its\noriginal, and nothing the turn said before.",
+          "properties": {
+            "attempt": {
+              "$ref": "#/$defs/AttemptId",
+              "description": "Attempt."
+            },
+            "event": {
+              "const": "steer_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer to [`Request::Halt`] (1.15), again each time it changes until\nthe halt is over: with `runs`, a turn that the core did not give, or a\nsubagent, is at work and was asked to stop. Without it, every kind of\nwork is known to be over: evidence of the harness now, never an\nassumption, and only for now. An adapter that cannot tell says so in\n`runs`.",
+          "properties": {
+            "background": {
+              "default": [],
+              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and a turn that its end opens is told\n(`runs`) and stopped. It ends with the worker.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "event": {
+              "const": "halted",
+              "type": "string"
+            },
+            "order": {
+              "description": "The Stop it answers: one of an earlier Stop says nothing of the\none that holds now.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runs": {
+              "description": "What still runs, in words for a person.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "order"
           ],
           "type": "object"
         },
@@ -509,6 +586,24 @@
           "type": "object"
         },
         {
+          "description": "Where the harness keeps the native session's transcript, once it is\nknown and whenever it moves: a later session of the conversation names\nit in its continuity seed, so that the archived history can be read.",
+          "properties": {
+            "event": {
+              "const": "transcript",
+              "type": "string"
+            },
+            "path": {
+              "description": "Its path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The harness is ready to continue its goal (for example from a stop\nhook); the core decides.",
           "properties": {
             "event": {
@@ -530,6 +625,133 @@
             "event",
             "request",
             "goal_revision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness's own background work now (its background tasks),\nsent whenever it changes; empty when none is left. A continuation\nrequested while some is pending parks the goal as waiting, and its end\nwakes it: the harness's notification reopens the native turn.",
+          "properties": {
+            "ended": {
+              "description": "Those that ended since the last report, where the harness says\nhow (1.14).",
+              "items": {
+                "$ref": "#/$defs/TaskEnded"
+              },
+              "type": "array"
+            },
+            "event": {
+              "const": "background",
+              "type": "string"
+            },
+            "ids": {
+              "description": "The id of each of `tasks`, in the same order (1.14): two tasks may\nbe described alike. Empty where the harness gives none.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "tasks": {
+              "description": "The pending tasks, as the harness describes them.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "told": {
+              "description": "The ids of those whose end the harness itself told the model, in a\nnative turn that then completed (1.14), or tells the subagent that\nstarted the task. The core tells the others.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "event",
+            "tasks"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness compacted the native session's context by itself: earlier\nmessages are now its own summary (1.13, #1802). The core gives the\nnext prompt of the session a continuity block from its record.\nOptional: an adapter that cannot tell never sends it.",
+          "properties": {
+            "event": {
+              "const": "compacted",
+              "type": "string"
+            },
+            "turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The turn that ran when it happened, if any."
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness compacted and waits, before its model goes on, for what\nthe core gives back (1.24): [`Request::Restore`]. An adapter that got\nno answer in its own time lets the harness go on, and the next prompt\ncarries it.",
+          "properties": {
+            "event": {
+              "const": "restore_request",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "Names the answer."
+            }
+          },
+          "required": [
+            "event",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness took all of what that request was answered (1.24): said\nonce the last part of it was handed over, never before.",
+          "properties": {
+            "bytes": {
+              "description": "The bytes given, frames included.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "event": {
+              "const": "restored",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "The request."
+            }
+          },
+          "required": [
+            "event",
+            "request",
+            "bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What the latest compaction lost was not given before the model went\non (1.24): the next prompt carries it.",
+          "properties": {
+            "event": {
+              "const": "not_restored",
+              "type": "string"
+            },
+            "why": {
+              "description": "Why, in words.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "why"
           ],
           "type": "object"
         },
@@ -577,6 +799,13 @@
         "digest": {
           "description": "Content digest.",
           "type": "string"
+        },
+        "kept_at": {
+          "description": "Where the surface kept it for the session to open with its own tools,\nwhen its harness is not given it as is (#1844): a type it does not\ntake, or larger than it is given. The original's text names it there;\nthe turn does not carry it. Absent: given with the original.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "media_type": {
           "description": "Media type.",
@@ -653,6 +882,110 @@
         }
       ]
     },
+    "AuthorEvidence": {
+      "description": "What a door said of an original's author.",
+      "oneOf": [
+        {
+          "const": "carried",
+          "description": "The door carried the author's identifier, as the gateway authenticated\nit.",
+          "type": "string"
+        },
+        {
+          "const": "presumed",
+          "description": "The door carried none: the entry wrote its paired human by default.",
+          "type": "string"
+        }
+      ]
+    },
+    "BackgroundSupport": {
+      "description": "What an adapter reports of the harness's own background work.",
+      "properties": {
+        "wakes": {
+          "description": "The harness reopens its native session when a task ends, so the model\nhears of it by itself. Otherwise only the core tells it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "wakes"
+      ],
+      "type": "object"
+    },
+    "BaseContext": {
+      "description": "What the entry tells the adapter of the body a session serves, beside\nwhat the adapter knows itself (its harness, model and workspace and the\nconversation it opens). The adapter composes from it a short block after\nthe standing identity, on open and on resume.",
+      "properties": {
+        "conversation_name": {
+          "description": "The conversation's title, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "description": "The owner-configured display name of this body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dmk_writer": {
+          "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured. Kept for compatibility: the harness is never told a\nwrapper; its DMK line follows the attributed write route\n(`dmk_curate`) the adapter is given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engine": {
+          "description": "The engine that serves the conversation, as the harness is told it.",
+          "type": "string"
+        },
+        "human": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PairedHuman"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who the human paired with this daimon is: one person, whom each\nclient of the gateway knows by an identifier of its own (the owner's\nfile, else the entry's own paired identifier). Absent: nobody is\ntold apart as the paired human."
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/BodyLabel"
+          },
+          "description": "The embodiment label of each harness's body (daimon-matrix\n`embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,\nderived by the entry from the owner's labels registry through the\nbeing of the body's DMK binding, its `body_ref` host and the harness.\nThe adapter tells the one of the harness it runs, so the label follows\na harness switch, and only once it accepted that same DMK binding\n(being and body) for the session; a harness without one, or whose\nbinding the adapter refuses, has none. Presentation and authorship,\nnever identity or authority.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "engine"
+      ],
+      "type": "object"
+    },
+    "BodyLabel": {
+      "additionalProperties": false,
+      "description": "A body's embodiment label and the DMK binding it was derived from.",
+      "properties": {
+        "being_ref": {
+          "description": "The binding's being.",
+          "type": "string"
+        },
+        "body_ref": {
+          "description": "The binding's body.",
+          "type": "string"
+        },
+        "label": {
+          "description": "`<being>.<harness>@<host>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "being_ref",
+        "body_ref"
+      ],
+      "type": "object"
+    },
     "Capabilities": {
       "description": "Declared capabilities (A.3 Descriptor).",
       "properties": {
@@ -667,12 +1000,39 @@
           },
           "type": "array"
         },
+        "background": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackgroundSupport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The adapter reports the harness's own background work (tasks,\nsubagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:\nit does not, and the session is told so when it registers a worker."
+        },
+        "compaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompactionSupport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The adapter reports the harness's own compactions\n([`AdapterEvent::Compacted`], 1.24). Absent: it does not, and nothing\nis given back after one."
+        },
         "controller_tools": {
           "description": "The session can make controller calls.",
           "type": "boolean"
         },
         "external_writer": {
           "description": "Another writer can type into the native session; the adapter reports\nsuch input as an attributed original after the fact.",
+          "type": "boolean"
+        },
+        "halt": {
+          "default": false,
+          "description": "The adapter knows everything its harness runs, also a turn that nobody\ngave it (work in the background woke it, a subagent goes on), stops it\nand says when no turn runs (1.15, [`Request::Halt`]). Without it a\nStop answers only for the turns the core gave, and says so.",
           "type": "boolean"
         },
         "identity_readback": {
@@ -689,6 +1049,11 @@
             }
           ],
           "description": "How a turn is stopped. Required: an adapter without it is refused."
+        },
+        "interrupt_at_rest": {
+          "default": false,
+          "description": "The adapter can stop a turn at rest (1.11): once nothing that the turn\nstarted still runs, so that no command, tool or work in the background\nis cut ([`Request::InterruptAtRest`]). Without `steer`, the core\nemulates a steer with it: a person's message that comes while a turn\nruns ends that turn at rest, and runs at once in the next one, led by\n[`DURING_TURN`].",
+          "type": "boolean"
         },
         "native_goal": {
           "anyOf": [
@@ -736,6 +1101,58 @@
       ],
       "type": "object"
     },
+    "ClientIdentifier": {
+      "additionalProperties": false,
+      "description": "One client's identifier of a person.",
+      "properties": {
+        "client": {
+          "description": "The client (`telegram`, `web`, `matrix`, ...: a surface's name).",
+          "type": "string"
+        },
+        "id": {
+          "description": "Its identifier of the person.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "client",
+        "id"
+      ],
+      "type": "object"
+    },
+    "ClientSurface": {
+      "description": "The client a person wrote from and its class of device, in the client's\nown words (docs/gateway-client-api-v1.md, \"Client surface\"): context, never\nauthority, and never guessed from anything else.",
+      "properties": {
+        "device": {
+          "description": "`phone`, `tablet`, `desktop`, `headset`. Absent: it did not say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "surface": {
+          "description": "`daimonapp-web`, `holodeck`, `voice`, `telegram`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "surface"
+      ],
+      "type": "object"
+    },
+    "CompactionSupport": {
+      "description": "What an adapter does about the harness's own compactions (1.24).",
+      "properties": {
+        "at_once": {
+          "description": "The harness waits after one for what the core gives back\n([`AdapterEvent::RestoreRequest`]), before the model goes on.\nOtherwise the next prompt carries it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "at_once"
+      ],
+      "type": "object"
+    },
     "ConsultScope": {
       "description": "The consulted side's scope.",
       "oneOf": [
@@ -761,9 +1178,23 @@
         {
           "description": "Continue as this turn.",
           "properties": {
+            "continuity": {
+              "description": "What the harness lost when it compacted its context, from the\ncore's record: given first in the continuation's prompt (1.13,\n#1802). Absent: nothing to give.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "decision": {
               "const": "continue",
               "type": "string"
+            },
+            "note": {
+              "description": "What the core says beside the goal, given last in the prompt\n(1.17). Absent: nothing to say.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -833,6 +1264,11 @@
           "const": "braked",
           "description": "The loop brake paused the conversation until a human message or a new\nexternal result (1.2, #1636).",
           "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "The goal waits for a wake (background work of the harness, a timer or\na watch of the core, any inbound item): ending the native turn is\nright, and something deterministic reopens it.",
+          "type": "string"
         }
       ]
     },
@@ -893,6 +1329,32 @@
           "type": "object"
         },
         {
+          "description": "Pause the session's goal: no continuation runs until it is resumed\n(by the session itself or the human).",
+          "properties": {
+            "op": {
+              "const": "goal_pause",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Resume the session's goal: a paused, waiting or braked goal goes on,\nand the core continues it once the conversation may run.",
+          "properties": {
+            "op": {
+              "const": "goal_resume",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Read the goal.",
           "properties": {
             "op": {
@@ -902,6 +1364,49 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Park the active goal as waiting until a deterministic wake: no\ncontinuation becomes a turn meanwhile (core `goal_wait`, #1790).",
+          "properties": {
+            "deadline_ms": {
+              "description": "Wake anyway after this long (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "every_ms": {
+              "description": "How often a polled condition is checked (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "on": {
+              "$ref": "#/$defs/WaitCondition",
+              "default": {
+                "kind": "message"
+              },
+              "description": "What wakes it, besides any inbound item."
+            },
+            "op": {
+              "const": "goal_wait",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why, as shown to the human.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "reason"
           ],
           "type": "object"
         },
@@ -935,6 +1440,222 @@
             "question",
             "scope",
             "visibility"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Hand a message of the paired human over to another conversation, word\nfor word (1.26). A call of its own: an earlier core drops it, and never\nsends another message than the one meant.",
+          "properties": {
+            "message": {
+              "description": "Which message, by the id [`ControllerReply::WhichMessage`] gave.\nAbsent: the only one of theirs in the turn.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "hand_over",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/ConsultScope",
+              "description": "Its scope."
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "The conversation that gets it."
+            },
+            "visibility": {
+              "$ref": "#/$defs/Visibility",
+              "description": "Agreed visibility."
+            }
+          },
+          "required": [
+            "op",
+            "to",
+            "scope",
+            "visibility"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Register external work the session started (a CLI worker, a build, a\njob): a commission to a worker of its own. Its end comes back as a\nresult, with a goal or without one, also after a restart.",
+          "properties": {
+            "check_ms": {
+              "description": "When it is looked at first if it has not ended (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "every_ms": {
+              "description": "How often its mark is checked (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "label": {
+              "description": "Its name, as shown.",
+              "type": "string"
+            },
+            "on": {
+              "$ref": "#/$defs/WaitCondition",
+              "description": "What marks its end."
+            },
+            "op": {
+              "const": "worker",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "label",
+            "on"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Say where a commission stands: one this conversation serves (whoever\nasked is told), or one it asked for or started (it is settled).",
+          "properties": {
+            "commission": {
+              "default": "",
+              "description": "Its id, as the core named it. Empty: the one the turn serves.",
+              "type": "string"
+            },
+            "op": {
+              "const": "report",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/ReportState",
+              "description": "Where it stands. Only `done` and `declined` close it."
+            },
+            "text": {
+              "default": "",
+              "description": "In words: the result, what is missing, or why not.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something waits for the person (1.17): a commission of this\nconversation, blocked from the start and shown to them. `Report`\ncloses it; so can the person, alone.",
+          "properties": {
+            "op": {
+              "const": "for_person",
+              "type": "string"
+            },
+            "what": {
+              "description": "What they are asked to do, decide or give access to.",
+              "type": "string"
+            },
+            "why": {
+              "description": "What is blocked until then, and why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "what",
+            "why"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Create a topic on this conversation's surface, owned by this core from\nits first moment (#1778). No human original is needed; the result\ncomes back to the conversation as an input.",
+          "properties": {
+            "name": {
+              "description": "The topic's name.",
+              "type": "string"
+            },
+            "op": {
+              "const": "create_topic",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Change another conversation's goal (1.21). The authority is a\nperson's, on whose message or goal the turn stands, or the scope the\nowner gave this conversation. Its core applies the change and the\noutcome comes back as a consultation's answer does. An earlier core\ndrops the call and changes nothing.",
+          "properties": {
+            "change": {
+              "$ref": "#/$defs/TopicGoalChange",
+              "description": "The change."
+            },
+            "op": {
+              "const": "topic_goal",
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "The other conversation."
+            }
+          },
+          "required": [
+            "op",
+            "to",
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Consult another conversation once every condition holds (1.22),\ndecided by the core with no model turn. If they do not hold in time\nnothing is sent and the caller is told. A call of its own and not a\nfield of `Consult`, so an earlier core drops it and never sends early.",
+          "properties": {
+            "op": {
+              "const": "held_consult",
+              "type": "string"
+            },
+            "question": {
+              "description": "The question.",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/ConsultScope",
+              "description": "Consulted side's scope."
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "Target conversation."
+            },
+            "until_ms": {
+              "description": "It expires after this long (milliseconds; at most 7 days).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "visibility": {
+              "$ref": "#/$defs/Visibility",
+              "description": "Agreed visibility."
+            },
+            "when": {
+              "description": "All of them must hold.",
+              "items": {
+                "$ref": "#/$defs/HoldCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "op",
+            "to",
+            "question",
+            "scope",
+            "visibility",
+            "when",
+            "until_ms"
           ],
           "type": "object"
         }
@@ -982,6 +1703,41 @@
           "const": "consultation_chain_too_long",
           "description": "The question this turn serves already comes from a chain of as many\nconsultations as are allowed, each opened to serve the one before:\nanswer it without forwarding it (1.7, #1679).",
           "type": "string"
+        },
+        {
+          "const": "invalid_arguments",
+          "description": "The call's arguments are not acceptable (for example a topic name\nthat is empty, too long or has control characters).",
+          "type": "string"
+        },
+        {
+          "const": "no_goal",
+          "description": "The call needs an active goal and there is none.",
+          "type": "string"
+        },
+        {
+          "const": "goal_changed",
+          "description": "The call comes from a continuation of a goal revision that is no\nlonger current: the goal was replaced or cleared while the turn ran.\nNothing was changed (review of #1798, round 4).",
+          "type": "string"
+        },
+        {
+          "const": "no_authority",
+          "description": "Another conversation's goal changes only by a person's word or by the\nscope the owner gave to coordinate, and the call has neither (1.21).",
+          "type": "string"
+        },
+        {
+          "const": "no_commission",
+          "description": "No commission of this conversation, asked or served, has that id; or\nthe turn serves none, or several, and the call names none.",
+          "type": "string"
+        },
+        {
+          "const": "private_message",
+          "description": "Only its writer may see the message, so it is not handed over (1.26).",
+          "type": "string"
+        },
+        {
+          "const": "no_text",
+          "description": "The message has no text to hand over: files, or a sticker (1.26).",
+          "type": "string"
         }
       ]
     },
@@ -1013,9 +1769,27 @@
               ],
               "description": "The goal after the call."
             },
+            "note": {
+              "description": "What the session needs to know about it, in words.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "reply": {
               "const": "ok",
               "type": "string"
+            },
+            "topic": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TopicCreationId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A topic creation the call requested (#1778)."
             }
           },
           "required": [
@@ -1038,6 +1812,27 @@
           "required": [
             "reply",
             "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused: the call hands over a message of the person's and does not say\nwhich one, or names none of these (1.26).",
+          "properties": {
+            "messages": {
+              "description": "Those it can name.",
+              "items": {
+                "$ref": "#/$defs/PersonMessage"
+              },
+              "type": "array"
+            },
+            "reply": {
+              "const": "which_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "messages"
           ],
           "type": "object"
         }
@@ -1145,6 +1940,13 @@
             }
           ],
           "description": "Status; `None` when there is no goal."
+        },
+        "waiting": {
+          "description": "The goal is active and waits: `goal waiting: <reason>, wakes on\n<condition>` ([`crate::model::GoalWait::describe`]).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1152,6 +1954,95 @@
         "revision"
       ],
       "type": "object"
+    },
+    "HoldCondition": {
+      "description": "What a held consultation waits for (1.22).",
+      "oneOf": [
+        {
+          "description": "After this long.",
+          "properties": {
+            "after_ms": {
+              "description": "Milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "after_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A systemd unit that is no longer active.",
+          "properties": {
+            "kind": {
+              "const": "unit",
+              "type": "string"
+            },
+            "unit": {
+              "description": "Unit name.",
+              "type": "string"
+            },
+            "user": {
+              "default": false,
+              "description": "The user's manager.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "unit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file that appears, or changes after the call.",
+          "properties": {
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "Absolute path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Another commission of the caller is done.",
+          "properties": {
+            "any": {
+              "default": false,
+              "description": "Closed in any way is enough.",
+              "type": "boolean"
+            },
+            "commission": {
+              "description": "Its id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "commission",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "commission"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "HumanId": {
       "description": "A human participant as known to the transport that admitted them.",
@@ -1366,6 +2257,52 @@
       "description": "An immutable input: a human message, a module return, a consultation.",
       "type": "string"
     },
+    "PairedHuman": {
+      "additionalProperties": false,
+      "description": "The human paired with a daimon, as its owner describes them: a name and\nthe identifier each client knows them by.",
+      "properties": {
+        "identifiers": {
+          "description": "Each client's identifier of them.",
+          "items": {
+            "$ref": "#/$defs/ClientIdentifier"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "How the harness names them. Absent: the owner named nobody, and\nthey are only \"your paired human\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "identifiers"
+      ],
+      "type": "object"
+    },
+    "PersonMessage": {
+      "description": "A message of the paired human that a session can hand over.",
+      "properties": {
+        "begins": {
+          "description": "How it begins.",
+          "type": "string"
+        },
+        "earlier": {
+          "description": "It is no message of this turn, but the one that the answer read in it\nwas asked for.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Its id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "begins"
+      ],
+      "type": "object"
+    },
     "ProbeResult": {
       "description": "Result of `probe`.",
       "properties": {
@@ -1514,6 +2451,31 @@
         }
       ]
     },
+    "ReportState": {
+      "description": "What the `report` tool says of a commission.",
+      "oneOf": [
+        {
+          "const": "progress",
+          "description": "It goes on.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Finished and checked.",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "It needs something or someone.",
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "It will not be done.",
+          "type": "string"
+        }
+      ]
+    },
     "Request": {
       "description": "Gateway → adapter.",
       "oneOf": [
@@ -1580,6 +2542,13 @@
         {
           "description": "First phase of submit: prepare; nothing reaches the model yet.",
           "properties": {
+            "continuity": {
+              "description": "What the harness lost when it compacted its context, from the\ncore's record: the last exchanges with the human, their open\nrequests and the decisions they stated. Given before the inputs\n(1.13, #1802). Absent: nothing to give.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "inputs": {
               "description": "Originals.",
               "items": {
@@ -1600,6 +2569,31 @@
             "op",
             "turn",
             "inputs"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The answer to [`AdapterEvent::RestoreRequest`] (1.24): what the harness\nlost when it compacted, given now.",
+          "properties": {
+            "continuity": {
+              "description": "As in [`Request::Prepare`]. Absent: nothing is owed.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "restore",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "The request."
+            }
+          },
+          "required": [
+            "op",
+            "request"
           ],
           "type": "object"
         },
@@ -1659,6 +2653,49 @@
           "required": [
             "op",
             "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.11, where `interrupt_at_rest` is declared: stop that turn\nonce the harness took its prompt (accepted) and nothing it started\nstill runs (no tool, command, subagent or work in the background that\na stop would cut, including what the harness was allowed to run and\nhas not reported yet, and daemons of its own turns), and not before. Where that\nmoment does not come, the turn ends by itself. A later\n[`Request::Interrupt`] stops it at once.",
+          "properties": {
+            "op": {
+              "const": "interrupt_at_rest",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.15, where `halt` is declared: a person stopped the\nconversation. Stop whatever turn the harness runs, whoever opened it,\nand let none that it opens by itself go on, until `on` is false.\nAnswered by [`AdapterEvent::Halted`].",
+          "properties": {
+            "on": {
+              "description": "False: the person resumed it.",
+              "type": "boolean"
+            },
+            "op": {
+              "const": "halt",
+              "type": "string"
+            },
+            "order": {
+              "description": "The Stop this is of. Each Stop has another number for as long as\nthe worker lives, and the same one lets go of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op",
+            "order",
+            "on"
           ],
           "type": "object"
         },
@@ -1811,6 +2848,51 @@
       "description": "One native session of a conversation at one revision.",
       "type": "string"
     },
+    "Speaker": {
+      "description": "Who wrote a person's original, resolved by the core against the\ndescription of the paired human: the client it came through, that\nclient's identifier, whether that identifier is the paired human's, and\ntheir name where it is and the owner named them (never guessed).",
+      "properties": {
+        "client": {
+          "description": "The client (surface) it came through.",
+          "type": "string"
+        },
+        "evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthorEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the door said of the author: carried (authenticated by the\ngateway) or presumed (written by default). Absent: not recorded, and\nso never said to be authenticated."
+        },
+        "identifier": {
+          "description": "That client's identifier of the writer, as the gateway authenticated\nit; empty where the door recorded nobody (a member of the tribe).",
+          "type": "string"
+        },
+        "member": {
+          "description": "An unnamed member of the tribe wrote it (a Tribu mention): who is not\nrecorded, and it is never the paired human.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "The paired human's name; absent where the identifier is not theirs\nor the owner named nobody.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paired": {
+          "description": "The identifier is one of the paired human's.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "client",
+        "identifier",
+        "paired"
+      ],
+      "type": "object"
+    },
     "Spend": {
       "description": "Budget and accounting of a goal.",
       "properties": {
@@ -1873,11 +2955,161 @@
         }
       ]
     },
+    "TaskEnded": {
+      "description": "How one task of the harness ended, as the harness said it.",
+      "properties": {
+        "exit_code": {
+          "description": "Its exit code.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Its id, as among the pending ones.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Where its output is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Its status, in the harness's word.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task": {
+          "description": "The task, as it was described among the pending ones.",
+          "type": "string"
+        },
+        "untold": {
+          "description": "The harness told nobody and will not (1.16): the subagent that started\nit was gone. The core does not wait for the harness to tell it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
     "Timestamp": {
       "description": "Milliseconds since the Unix epoch.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "TopicCreationId": {
+      "description": "A topic a conversation asked the core to create on its surface (#1778).",
+      "type": "string"
+    },
+    "TopicGoalChange": {
+      "description": "A change one conversation asks of another's goal (1.21).",
+      "oneOf": [
+        {
+          "description": "Set or replace it.",
+          "properties": {
+            "change": {
+              "const": "set",
+              "type": "string"
+            },
+            "objective": {
+              "description": "Objective.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change",
+            "objective"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Pause it.",
+          "properties": {
+            "change": {
+              "const": "pause",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Resume it.",
+          "properties": {
+            "change": {
+              "const": "resume",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Mark it complete.",
+          "properties": {
+            "change": {
+              "const": "clear",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Change nothing: say what it is, with its revision (1.26).",
+          "properties": {
+            "change": {
+              "const": "show",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Only while the goal is at this revision, so nobody undoes what they\nhave not read (1.26). An earlier core reads no such change and is\nasked it in words.",
+          "properties": {
+            "change": {
+              "const": "if_revision",
+              "type": "string"
+            },
+            "revision": {
+              "description": "The revision the caller read.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "then": {
+              "$ref": "#/$defs/TopicGoalChange",
+              "description": "The change."
+            }
+          },
+          "required": [
+            "change",
+            "revision",
+            "then"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "TurnFile": {
       "description": "A file a turn made (contract 1.9, #1555). The digest binds the content:\nthe core sends exactly these bytes or none.",
@@ -1947,6 +3179,24 @@
           "description": "Author label for the prompt.",
           "type": "string"
         },
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientSurface"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the client they wrote with said of itself and its device (1.23).\nAbsent: not known, never to be guessed."
+        },
+        "forwarded": {
+          "description": "Who wrote what that person only forwarded, and when (1.15): quoted\ntext and files, not theirs. Absent: they wrote it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/InputKind",
           "description": "Input kind."
@@ -1961,6 +3211,24 @@
             "string",
             "null"
           ]
+        },
+        "quoted": {
+          "description": "What an input that carries a file replies to (1.25); a text's own quote\nis in its kind. Absent: nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speaker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Speaker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who that person is, where the owner described the paired human\n([`BaseContext::human`]). Absent: not described, or no person wrote it."
         },
         "surface": {
           "anyOf": [
@@ -2100,6 +3368,127 @@
           "const": "shared",
           "description": "The human of the owner may see the consulted text.",
           "type": "string"
+        }
+      ]
+    },
+    "WaitCondition": {
+      "description": "What wakes a goal parked by `goal_wait`, relative to the call; the core\nstores it as a [`crate::model::WakeOn`].",
+      "oneOf": [
+        {
+          "description": "Only an inbound item or the deadline.",
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "After this long.",
+          "properties": {
+            "after_ms": {
+              "description": "Milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "after_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A systemd unit that is no longer active.",
+          "properties": {
+            "kind": {
+              "const": "unit",
+              "type": "string"
+            },
+            "unit": {
+              "description": "Unit name.",
+              "type": "string"
+            },
+            "user": {
+              "default": false,
+              "description": "The user's manager.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "unit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file that appears or changes (absolute path).",
+          "properties": {
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "Path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Any of several conditions (of the ones above, not a message).",
+          "properties": {
+            "kind": {
+              "const": "any",
+              "type": "string"
+            },
+            "of": {
+              "description": "The conditions.",
+              "items": {
+                "$ref": "#/$defs/WaitCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "of"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "All of several conditions, each at its own moment.",
+          "properties": {
+            "kind": {
+              "const": "all",
+              "type": "string"
+            },
+            "of": {
+              "description": "The conditions.",
+              "items": {
+                "$ref": "#/$defs/WaitCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "of"
+          ],
+          "type": "object"
         }
       ]
     }

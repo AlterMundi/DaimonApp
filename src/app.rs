@@ -33,6 +33,8 @@ mod attention;
 mod auth;
 mod backend;
 mod claude_status;
+#[cfg(unix)]
+mod control_places;
 pub(crate) mod controller;
 mod conversation_inputs;
 mod conversation_requests;
@@ -62,6 +64,8 @@ mod late_originals;
 #[cfg(unix)]
 mod native_account;
 mod native_recovery;
+mod new_core;
+mod new_core_controller;
 mod nexus;
 mod observer;
 mod original_delivery;
@@ -113,6 +117,7 @@ mod topic_failure_alerts;
 mod topic_publications;
 mod tribu;
 mod turns;
+mod unopened;
 mod voice;
 mod workflows;
 mod workspace_migration;
@@ -151,6 +156,14 @@ use crate::{
 };
 
 use self::{auth::*, presentation::*, support::*, turns::*};
+
+/// A future built on the heap, in this frame and not in its caller's. An async
+/// function with many branches otherwise keeps room for the future of every
+/// branch in its own poll frame, in a debug build also when it is boxed there.
+#[inline(never)]
+fn boxed<F: std::future::Future>(future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(future())
+}
 
 #[derive(Clone)]
 pub struct App {
@@ -248,7 +261,7 @@ impl Drop for CommandActivity {
 #[derive(Clone)]
 struct SessionWorkerHandle {
     sender: mpsc::UnboundedSender<QueuedTurn>,
-    cancel: Arc<StdMutex<Option<CancellationToken>>>,
+    cancel: stop_orders::CancelSlot,
     steer: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
 }
 
@@ -312,6 +325,10 @@ struct QueuedTurn {
     /// A retained external return's stable id (`engine_flag_returns.dedup`):
     /// the worker records its exposure and outcome on that row.
     flag_return: Option<String>,
+    /// A heartbeat return's pass (#1823 review): its submission is admitted
+    /// only under the ownership epoch and migration hold generation the
+    /// pass that selected it began with.
+    heartbeat_fence: Option<heartbeat::fence::Epoch>,
     request: TurnRequest,
     chat_kind: String,
     update_id: Option<i64>,
@@ -609,7 +626,13 @@ impl App {
             .with_shared_app_server(config.codex.shared_app_server)
             .with_session_profiles(config.codex.session_profiles.clone())
             .with_home_publisher(config.codex.home_publisher.clone())
-            .with_standing_identity(config.identity_prompt.clone());
+            .with_standing_identity(config.identity_prompt.clone())
+            .with_turns_refused(
+                config
+                    .engine_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.old_engine_off),
+            );
         for profile in &config.codex.session_profiles {
             let adoption: Result<()> = async {
                 let Some(session) = store.get_session(profile.key())? else {
@@ -666,6 +689,7 @@ impl App {
         }
         .unwrap_or(0);
         let engine_flag = crate::engine_flag::EngineFlag::open(config.engine_flag.as_ref())?;
+        engine_flag.name_store(&config.db_path)?;
         Ok(Self {
             shared: Arc::new(AppShared {
                 heartbeat_loop: StdMutex::new(None),
@@ -1014,7 +1038,9 @@ impl App {
                     .store
                     .set_explicit_session_title(topic_key, &created.name)?;
             }
-            self.prepare_new_topic(topic_key, user.tg_user_id, Some(&created.name));
+            if !self.born_on_the_new_engine(topic_key, user.tg_user_id, &created.name) {
+                self.prepare_new_topic(topic_key, user.tg_user_id, Some(&created.name));
+            }
             return Ok(());
         }
         if message.forum_topic_closed.is_some() || message.forum_topic_reopened.is_some() {
@@ -2673,12 +2699,13 @@ impl App {
                     });
                 }
                 BridgeCommand::Unsupported { command } => {
-                    self.send_status(
-                        message.chat.id,
-                        message.message_thread_id,
-                        &format!("{command} is not applicable in Telegram."),
-                    )
-                    .await?;
+                    let text = match command.as_str() {
+                        "/resume" => "This topic is still on the former engine, which has no /resume. /stop resume lets retained work go on.".to_owned(),
+                        "/renew" => "This topic is still on the former engine, which has no /renew. /new opens a new session here.".to_owned(),
+                        _ => format!("{command} is not applicable in Telegram."),
+                    };
+                    self.send_status(message.chat.id, message.message_thread_id, &text)
+                        .await?;
                 }
             },
         }
@@ -3011,6 +3038,42 @@ impl App {
         if let Err(error) = prepared {
             tracing::warn!(chat = key.chat_id, topic = key.thread_id, %error,
                 "New topic keeps the receiving defaults directory");
+        }
+    }
+
+    /// A topic the paired human just opened goes to the new engine when the
+    /// flag takes new topics and somebody opens them (#1778). What they write there waits in the
+    /// journal for its entry, which `scripts/topic/open_topic.py` opens. One
+    /// that this configuration names stays here, and so does one whose owner
+    /// cannot be recorded: it is served as always.
+    fn born_on_the_new_engine(&self, key: SessionKey, user: i64, name: &str) -> bool {
+        let flag = &self.shared.engine_flag;
+        let named = |cfg: &crate::interaction::InteractionConfig| {
+            key.thread_id == cfg.topic_id
+                || cfg.targets.iter().any(|t| t.topic_id == key.thread_id)
+                || cfg.arbiter(key).is_some()
+        };
+        let works = || {
+            flag.takes_new_topics().unwrap_or_else(|error| {
+                tracing::warn!("New topic stays on this engine: {error:#}");
+                false
+            })
+        };
+        let takes = self.shared.config.interaction.as_ref().is_some_and(|cfg| {
+            cfg.chat_id == key.chat_id && cfg.human_id == user && key.thread_id > 0 && !named(cfg)
+        }) && works();
+        if !takes {
+            return false;
+        }
+        match flag.born_there(key, name) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    topic = key.thread_id,
+                    "New topic stays on this engine: {error:#}"
+                );
+                false
+            }
         }
     }
 
@@ -3651,7 +3714,12 @@ impl App {
         } else {
             stopping::input_epoch(&self.shared, request.session_key)?
         };
-        let handle = self.worker_for(request.session_key).await?;
+        // Attaching to a native turn that already runs starts none.
+        let handle = if goal.as_ref().is_some_and(|g| g.attach_turn.is_some()) {
+            self.worker_for_start(request.session_key, None).await?
+        } else {
+            self.worker_for(request.session_key).await?
+        };
         let queued_media = !request.attachments.is_empty()
             && handle
                 .cancel
@@ -3687,6 +3755,7 @@ impl App {
             .sender
             .send(QueuedTurn {
                 flag_return: None,
+                heartbeat_fence: None,
                 request,
                 chat_kind: chat_kind.to_string(),
                 update_id,
@@ -3878,6 +3947,10 @@ impl App {
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
+        anyhow::ensure!(
+            !self.shared.engine_flag.old_engine_off(),
+            "The old engine is switched off: this Gateway starts no turn"
+        );
         self.worker_for_start(key, None).await
     }
 
@@ -3967,6 +4040,16 @@ impl App {
                     shared: shared.clone(),
                     workers,
                 };
+                // Switched off: nothing left on a recovered turn's queue starts
+                // another one. Its retained original stays as it is.
+                if shared.engine_flag.old_engine_off()
+                    && turn.goal.as_ref().is_none_or(|g| g.attach_turn.is_none())
+                {
+                    if let Some(id) = turn.interaction.as_deref() {
+                        routing::release_unstarted(&app, key, id, turn.request.from_user_id, &tx);
+                    }
+                    continue;
+                }
                 if let Some(id) = turn.interaction.as_deref()
                     && shared
                         .store
@@ -3990,7 +4073,8 @@ impl App {
                 // queued instruction into it under the existing correlation.
                 let (turn, capacity) = if turn.interaction.is_some() {
                     let wait_cancel = CancellationToken::new();
-                    *cancel.lock().expect("cancel mutex poisoned") = Some(wait_cancel.clone());
+                    *cancel.lock().expect("cancel mutex poisoned") =
+                        Some(stop_orders::TurnStop::new(wait_cancel.clone()));
                     let wait = shared.worker_budget.acquire(key, &wait_cancel);
                     tokio::pin!(wait);
                     loop {
@@ -4059,25 +4143,49 @@ impl App {
                         .ok()
                         .map(|r| (id.clone(), r.attempts))
                 });
-                let (registration, result) = match routing::begin(&shared, &turn) {
-                    Ok(registration) => {
-                        let result = match capacity {
-                            Ok(lease) => {
-                                process_turn(
-                                    app.clone(),
-                                    cancel.clone(),
-                                    steer.clone(),
-                                    turn,
-                                    registration.clone(),
-                                    lease,
-                                )
-                                .await
-                            }
-                            Err(error) => Err(error),
-                        };
-                        (registration, result)
+                // A queued heartbeat return is admitted under its pass before
+                // its first possible inventory write and stays admitted
+                // through the final accounting below (#1823 review r2).
+                let heartbeat_admission = match (&turn.workflow_return, turn.heartbeat_fence) {
+                    (Some(_), Some(pass)) => Some(heartbeat::fence::admit_worker(
+                        &shared.engine_flag,
+                        &shared.store,
+                        pass,
+                    )),
+                    _ => None,
+                };
+                let heartbeat_refused = match &heartbeat_admission {
+                    None | Some(Ok(heartbeat::fence::WorkerAdmission::Admitted { .. })) => None,
+                    Some(Ok(heartbeat::fence::WorkerAdmission::HeldUnsent { .. })) => {
+                        Some(anyhow::Error::new(heartbeat::fence::Fenced::MigrationHold))
                     }
-                    Err(error) => (None, Err(error)),
+                    Some(Ok(heartbeat::fence::WorkerAdmission::Moved)) => {
+                        Some(anyhow::Error::new(heartbeat::fence::Fenced::OwnedElsewhere))
+                    }
+                    Some(Err(error)) => Some(anyhow!("Heartbeat fence unreadable: {error:#}")),
+                };
+                let (registration, result) = match heartbeat_refused {
+                    Some(refused) => (None, Err(refused)),
+                    None => match routing::begin(&app, &turn, &tx) {
+                        Ok(registration) => {
+                            let result = match capacity {
+                                Ok(lease) => {
+                                    process_turn(
+                                        app.clone(),
+                                        cancel.clone(),
+                                        steer.clone(),
+                                        turn,
+                                        registration.clone(),
+                                        lease,
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error),
+                            };
+                            (registration, result)
+                        }
+                        Err(error) => (None, Err(error)),
+                    },
                 };
                 *cancel.lock().expect("cancel mutex poisoned") = None;
                 *steer.lock().expect("steer mutex poisoned") = None;
@@ -4095,18 +4203,22 @@ impl App {
                     );
                 }
                 if let Some((id, attempt)) = workflow_return_id {
-                    let phase = if result.as_ref().err().is_some_and(|e| {
-                        e.is::<crate::codex::NativeInputNotSubmitted>()
-                            || e.is::<crate::store::WorkflowReturnSuperseded>()
-                    }) {
-                        "retained_unsent"
-                    } else {
-                        "uncertain"
-                    };
-                    let _ = shared
-                        .store
-                        .workflow_native_outcome_attempt(&id, attempt, phase, None);
+                    let phase = heartbeat::fence::worker_return_phase(
+                        heartbeat_admission.as_ref(),
+                        &result,
+                    );
+                    if let Some(phase) = phase
+                        && let Err(error) = shared
+                            .store
+                            .workflow_native_outcome_attempt(&id, attempt, phase, None)
+                    {
+                        // The row keeps its earlier phase; transfer reads the
+                        // row itself, never this intent (review r3).
+                        tracing::warn!(return_id = %id, phase, "Heartbeat return outcome not recorded: {error:#}");
+                    }
                 }
+                // The final accounting is written: a handover may reach rest.
+                drop(heartbeat_admission);
                 if let Some(id) = flag_return_id {
                     flag_return_outcome(&shared, &id, &result);
                 }
@@ -4187,16 +4299,20 @@ impl App {
     }
 
     async fn interrupt_session(&self, key: SessionKey) -> bool {
-        let handle = self.workers.lock().await.get(&key).cloned();
-        let Some(handle) = handle else {
-            return false;
-        };
-        if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
-            cancel.cancel();
-            true
-        } else {
-            false
-        }
+        self.interrupt_worker(key).await.is_some()
+    }
+
+    /// Stop what the worker of `key` runs now. Every caller carries a
+    /// person's order.
+    async fn interrupt_worker(&self, key: SessionKey) -> Option<stop_orders::TurnStop> {
+        let handle = self.workers.lock().await.get(&key).cloned()?;
+        let stop = handle
+            .cancel
+            .lock()
+            .expect("cancel mutex poisoned")
+            .clone()?;
+        stop.order(|turn| self.shared.store.mark_person_stopped(turn));
+        Some(stop)
     }
 
     async fn render_history_page(

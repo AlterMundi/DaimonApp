@@ -10,7 +10,7 @@ use daimon_core::Store;
 use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::events::EventKind;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
-use daimon_core::ids::{HarnessName, HumanId};
+use daimon_core::ids::{HarnessName, HumanId, OriginalId};
 use daimon_core::model::{
     Audience, Delivery, DeliveryKind, DeliveryState, InputKind, ObligationState, RefusalReason,
     ResolveAction, Surface, TurnFile, TurnResult,
@@ -199,8 +199,10 @@ fn an_unconfirmed_file_is_told_once_kept_and_never_sent_again_by_itself() {
         }
         assert!(matches!(p.one().state, DeliveryState::Uncertain { .. }));
         assert!(p.kept(&f).is_some());
-        let told =
-            "[I cannot confirm that m.glb arrived. It is kept and not sent again by itself.]";
+        // In Spanish and in English: the core does not know the
+        // conversation's language (the `BrainStorm` conversation, 2026-12-20).
+        let told = "[No puedo confirmar que m.glb haya llegado. Queda guardado y no lo vuelvo a enviar por mi cuenta.]\n\
+                    [I cannot confirm that m.glb arrived. It is kept and not sent again by itself.]";
         assert_eq!(p.notices(), [told], "restart: {restart}");
         let pending = p.s.core.pending_deliveries(Surface::Telegram);
         assert!(pending.iter().all(|d| d.kind != DeliveryKind::File));
@@ -210,7 +212,19 @@ fn an_unconfirmed_file_is_told_once_kept_and_never_sent_again_by_itself() {
             (ResolveAction::Dismissed, false),
         ] {
             let t = p.s.t();
-            p.s.core.resolve_delivery(t, &d.id, action).unwrap();
+            let by = daimon_core::model::Author::Module {
+                name: "test".into(),
+            };
+            let attempt = p.one().state.attempt().unwrap();
+            p.s.core
+                .resolve_delivery(
+                    t,
+                    (&d.id, &attempt),
+                    action,
+                    by,
+                    "looked at Telegram".into(),
+                )
+                .unwrap();
             assert_eq!(p.kept(&f).is_some(), kept);
             if kept {
                 p.sending(&d);
@@ -290,6 +304,7 @@ fn a_turn_takes_the_files_that_fit() {
         media_type: "image/png".into(),
         bytes,
         digest: format!("sha256:{n}"),
+        kept_at: None,
     };
     let mut sent = Vec::new();
     let sizes = [(5 << 20), 1, 3 << 20, 2 << 20, 1, 1, 1, 1, 1, 1, 1, 1];
@@ -310,6 +325,7 @@ fn a_turn_takes_the_files_that_fit() {
             audience: Audience::Everyone,
             dedup: None,
             envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
         };
         sent.push(p.s.core.receive(t, incoming).unwrap().original);
     }
@@ -322,7 +338,14 @@ fn a_turn_takes_the_files_that_fit() {
             p.s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
         {
             let (attempt, ack) = (input.attempt, SteerAck::Declined);
-            p.s.event(&sid, AdapterEvent::Steered { attempt, ack });
+            p.s.event(
+                &sid,
+                AdapterEvent::Steered {
+                    attempt,
+                    ack,
+                    unread: false,
+                },
+            );
         }
         p.s.complete(&sid, &turn, "ok");
         let (next, inputs) = p.s.start(&sid);
@@ -333,6 +356,168 @@ fn a_turn_takes_the_files_that_fit() {
     p.s.complete(&sid, &turn, "ok");
     assert_eq!(turns, [1, 2, 8, 1]);
     assert!(p.s.core.attached().is_empty());
+}
+
+/// #1844: a file the surface kept for the session to open by its path stays
+/// with its original (its bytes are needed until it settles) and is not given
+/// to the harness, nor counted in what a turn brings together.
+#[test]
+fn a_kept_file_stays_with_its_original_and_is_not_given() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let file = |n: usize, kept_at: Option<&str>| daimon_core::model::Attachment {
+        name: format!("{n}.m4a"),
+        media_type: "audio/mp4".into(),
+        bytes: 90 << 20,
+        digest: format!("sha256:{n}"),
+        kept_at: kept_at.map(Into::into),
+    };
+    let mut sent = Vec::new();
+    for attachments in [
+        vec![file(1, Some("/w/incoming/1.m4a"))],
+        vec![file(2, Some("/w/incoming/2.m4a"))],
+    ] {
+        let t = p.s.t();
+        let incoming = daimon_core::engine::Incoming {
+            conversation: c("a"),
+            author: human(),
+            surface: Surface::Telegram,
+            kind: InputKind::File,
+            text: "[kept at /w/incoming]".into(),
+            attachments,
+            return_address: daimon_core::model::ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: "a".into(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            dedup: None,
+            envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
+        };
+        sent.push(p.s.core.receive(t, incoming).unwrap().original);
+    }
+    p.s.drain();
+    assert_eq!(p.s.core.attached().len(), 2, "kept until they settle");
+    let (turn, mut inputs) = p.s.start(&sid);
+    while let Some(Request::Steer { input, .. }) =
+        p.s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    {
+        inputs.push(input);
+    }
+    assert!(
+        inputs.iter().all(|i| i.attachments.is_empty()),
+        "{inputs:?}"
+    );
+    let given: Vec<_> = inputs.iter().map(|i| &i.original).collect();
+    assert_eq!(
+        given,
+        sent.iter().collect::<Vec<_>>(),
+        "neither waits for a turn of its own"
+    );
+    p.s.complete(&sid, &turn, "ok");
+}
+
+/// The review of #1850 round 2 (Sabio Astra), finding 1: an original whose
+/// turn ended uncertain (or in reconciliation) still waits for the human,
+/// who may send it again: its kept file is protected from eviction and from
+/// a downgrade until that decision, and no longer after a dismissal.
+#[test]
+fn a_kept_file_of_an_uncertain_original_waits_for_the_human() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let t = p.s.t();
+    let incoming = daimon_core::engine::Incoming {
+        conversation: c("a"),
+        author: human(),
+        surface: Surface::Telegram,
+        kind: InputKind::File,
+        text: "[kept at /w/incoming]".into(),
+        attachments: vec![daimon_core::model::Attachment {
+            name: "1.m4a".into(),
+            media_type: "audio/mp4".into(),
+            bytes: 90 << 20,
+            digest: "sha256:1".into(),
+            kept_at: Some("/w/incoming/1.m4a".into()),
+        }],
+        return_address: daimon_core::model::ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: "a".into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: None,
+        envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
+    };
+    let sent = p.s.core.receive(t, incoming).unwrap().original;
+    p.s.drain();
+    let (turn, _) = p.s.start(&sid);
+    p.s.outcome(&sid, &turn, daimon_core::model::TurnResult::Uncertain);
+    p.s.drain();
+    assert_eq!(
+        p.s.core.kept_waiting(),
+        vec![sent.clone()],
+        "kept for a resend"
+    );
+    assert!(p.s.core.attached().contains("sha256:1"), "not evicted");
+    let t = p.s.t();
+    let dismissed = daimon_core::model::ResolveAction::Dismissed;
+    p.s.core.resolve(t, &sent, dismissed).unwrap();
+    p.s.drain();
+    assert!(p.s.core.kept_waiting().is_empty(), "settled by the human");
+    assert!(p.s.core.attached().is_empty());
+}
+
+/// A voice original is never let go without its text: one that nobody wrote
+/// down keeps its sound after it settles; one with its transcript, and any
+/// other file, do not hold theirs.
+#[test]
+fn a_voice_that_nobody_wrote_down_keeps_its_sound_for_good() {
+    for (name, kind, kept) in [
+        ("voice.ogg", InputKind::File, true),
+        ("voice.ogg", InputKind::VoiceTranscript, false),
+        ("song.ogg", InputKind::File, false),
+    ] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        let t = p.s.t();
+        let incoming = daimon_core::engine::Incoming {
+            conversation: c("a"),
+            author: human(),
+            surface: Surface::Telegram,
+            kind,
+            text: "[kept at /w/incoming]".into(),
+            attachments: vec![daimon_core::model::Attachment {
+                name: name.into(),
+                media_type: "audio/ogg".into(),
+                bytes: 9000,
+                digest: "sha256:1".into(),
+                kept_at: Some("/w/incoming/1.ogg".into()),
+            }],
+            return_address: daimon_core::model::ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: "a".into(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            dedup: None,
+            envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
+        };
+        let sent = p.s.core.receive(t, incoming).unwrap().original;
+        p.s.drain();
+        assert!(p.s.core.attached().contains("sha256:1"));
+        let (turn, _) = p.s.start(&sid);
+        p.s.outcome(&sid, &turn, daimon_core::model::TurnResult::Uncertain);
+        p.s.drain();
+        let t = p.s.t();
+        let dismissed = daimon_core::model::ResolveAction::Dismissed;
+        p.s.core.resolve(t, &sent, dismissed).unwrap();
+        p.s.drain();
+        assert!(p.s.core.kept_waiting().is_empty(), "settled");
+        assert_eq!(p.s.core.attached().contains("sha256:1"), kept, "{name}");
+    }
 }
 
 #[test]
@@ -377,8 +562,9 @@ fn a_refused_file_stays_refused_for_a_late_steer() {
     p.s.outcome(&sid, &turn, done("Done", vec![outside]));
     p.acknowledge(&attempt, SteerAck::Incorporated);
     assert_eq!(p.one().audience, private);
+    // One place: it is told there once.
     let told = "[Not sent. x: it is outside the workspace.]";
-    assert_eq!(p.notices().iter().filter(|n| *n == told).count(), 2);
+    assert_eq!(p.notices().iter().filter(|n| *n == told).count(), 1);
 }
 
 #[test]
@@ -403,15 +589,16 @@ fn a_file_waits_for_a_steer_that_may_be_of_its_turn() {
         }
         p.acknowledge(&attempt, ack);
         p.acknowledge(&attempt, ack);
-        let web = p.files_to(Surface::Web);
+        // The steer shares the turn's place: the file sent there answers it
+        // too, and is never sent twice.
+        let web = p.files_for(&steer);
         if ack == SteerAck::Declined {
             assert!(web.is_empty());
         } else {
             assert_eq!(web.len(), 1, "{:?}", p.notices());
-            assert_eq!(web[0].covers, [steer]);
-            p.publish(&web[0]);
+            p.publish_pending(&web[0]);
         }
-        assert_eq!(p.files_to(Surface::Telegram).len(), 1);
+        assert_eq!(p.all(DeliveryKind::File).len(), 1);
         assert_eq!(p.kept(&f), None, "bytes nobody needs are still kept");
     }
 }
@@ -444,7 +631,7 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     assert_eq!((p.s.outcome_of(&steer), told(&p)), ("unanswered".into(), 1));
     let o = p.s.original(&steer);
     assert_eq!(o.obligation.unwrap().state, ObligationState::Released);
-    assert!(p.files_to(Surface::Web).is_empty());
+    assert!(p.files_for(&steer).is_empty());
 }
 
 /// Review of #1711, round 7: sending a message again retires its earlier
@@ -480,7 +667,7 @@ fn a_steer_sent_again_is_answered_by_its_last_attempt_only() {
             File => done("", vec![f.clone()]),
         };
         p.s.outcome(&sid, &turn, result);
-        for d in p.files_to(Surface::Telegram) {
+        for d in p.files_besides(&steer) {
             p.publish(&d);
         }
         p.restart();
@@ -505,7 +692,7 @@ fn a_steer_sent_again_is_answered_by_its_last_attempt_only() {
         let web: Vec<Delivery> = p.s.obs().deliveries;
         let web: Vec<&Delivery> = web
             .iter()
-            .filter(|d| d.destination.surface == Surface::Web && d.kind != DeliveryKind::Notice)
+            .filter(|d| d.covers.contains(&steer) && d.kind != DeliveryKind::Notice)
             .collect();
         let [answer] = web[..] else {
             panic!("{first:?}: {web:?}");
@@ -537,10 +724,10 @@ fn a_late_word_about_another_turn_does_not_end_the_wait_for_a_steer() {
     p.acknowledge(&cut, SteerAck::Incorporated);
     assert!(p.s.take_prepare(&sid).is_none());
     p.acknowledge(&attempt, SteerAck::Incorporated);
-    let [file] = &p.files_to(Surface::Web)[..] else {
+    let [file] = &p.files_for(&steer)[..] else {
         panic!("{:?}", p.notices());
     };
-    assert_eq!(file.covers, [steer]);
+    assert!(file.covers.contains(&steer));
     assert!(p.s.take_prepare(&sid).is_some());
 }
 
@@ -569,10 +756,11 @@ fn a_late_steer_of_a_turn_without_an_answer_for_it_is_never_accepted() {
             })
             .collect();
         assert_eq!(phases, ["unanswered"]);
-        let of_web = |d: &Delivery| d.destination.surface == Surface::Web;
+        let of_web = |d: &Delivery| d.covers.contains(&steer);
         let told: Vec<Delivery> = p.s.obs().deliveries.into_iter().filter(of_web).collect();
         let without = told.iter().filter(|d| d.text.contains("has no answer"));
-        assert_eq!((without.count(), told.len()), (1, 1 + usize::from(refused)));
+        // A refused file is told once at the place, with the turn's answer.
+        assert_eq!((without.count(), told.len()), (1, 1));
     }
 }
 
@@ -585,8 +773,8 @@ fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
         let sid = p.sid.clone();
         let f = file_at(&p.ws().join("f.glb"), b"the first");
         let g = file_at(&p.ws().join("g.glb"), b"the second");
-        let publish = |p: &mut Place| {
-            for d in p.files_to(Surface::Telegram) {
+        let publish = |p: &mut Place, steer: &OriginalId| {
+            for d in p.files_besides(steer) {
                 if d.state == DeliveryState::Pending {
                     p.publish(&d);
                 }
@@ -597,7 +785,7 @@ fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
         let (steer, _) = p.steer();
         let files = older.then(|| f.clone()).into_iter().collect();
         p.s.outcome(&sid, &first, done("Done", files));
-        publish(&mut p);
+        publish(&mut p, &steer);
         p.restart();
         let t = p.s.t();
         p.s.core
@@ -615,15 +803,15 @@ fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
         p.s.advance(600);
         let attempt = p.offered();
         p.s.outcome(&sid, &second, done("", vec![g.clone()]));
-        publish(&mut p);
+        publish(&mut p, &steer);
         p.restart();
         assert_eq!(p.kept(&f), None);
         assert!(p.kept(&g).is_some(), "with the older file: {older}");
         p.acknowledge(&attempt, SteerAck::Incorporated);
-        let web = p.files_to(Surface::Web);
+        let web = p.files_for(&steer);
         assert_eq!(web.len(), 1, "{:?}", p.notices());
         assert_eq!(web[0].file.as_ref().unwrap().digest, g.digest);
-        p.publish(&web[0]);
+        p.publish_pending(&web[0]);
         assert_eq!(
             (p.kept(&g), p.s.outcome_of(&steer)),
             (None, "settled".into())
@@ -644,7 +832,7 @@ fn a_steer_of_a_replaced_session_keeps_no_file() {
     p.publish(&p.one());
     let t = p.s.t();
     p.s.core
-        .select_harness(t, &c("a"), HarnessName::new("other"), human(), None)
+        .select_harness(t, &c("a"), HarnessName::new("other"), Some(human()), None)
         .unwrap();
     assert_eq!(
         (p.kept(&f), p.s.outcome_of(&steer)),
@@ -671,7 +859,7 @@ fn a_resolved_steer_keeps_no_file() {
     assert_eq!(p.kept(&f), None);
     p.acknowledge(&attempt, SteerAck::Incorporated);
     assert_eq!(p.s.outcome_of(&steer), "resolved");
-    assert!(p.files_to(Surface::Web).is_empty());
+    assert!(p.files_for(&steer).is_empty());
 }
 
 #[test]

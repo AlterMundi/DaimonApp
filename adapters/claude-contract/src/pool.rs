@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use daimon_adapter_kit::Args;
+use daimon_adapter_kit::{Args, UsageWindow};
 use daimon_core::model::RefusalReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,6 +41,10 @@ pub struct Session<'a> {
     pub started: bool,
     /// Claude does nothing that its end would cut: it may move.
     pub idle: bool,
+    /// Claude has subagents or commands in the background, or is inside a
+    /// native turn of its own (one its background work woke): an early move
+    /// waits until it is not.
+    pub busy: bool,
     /// A person wrote what it is about to answer (the pool's breaker).
     pub human: bool,
 }
@@ -52,6 +56,27 @@ pub struct Session<'a> {
 struct Out {
     account: String,
     until: u64,
+}
+
+/// A move that is due while Claude works (#1794): its work is cut, the
+/// session moves, and the work is taken up again on the new seat.
+pub struct Cut {
+    /// `headroom` (an early move, past the pool's threshold) or `quota` (the
+    /// seat is out).
+    pub why: String,
+    /// The slots, as the pool names them (never the account).
+    pub from: String,
+    pub to: String,
+}
+
+/// The seat a turn takes.
+pub struct Taken {
+    /// Claude must start again: another seat, or its work was cut.
+    pub moved: bool,
+    /// The history the seat holds.
+    pub transcript: Option<String>,
+    /// How much of the seat's plan is used.
+    pub usage: Vec<UsageWindow>,
 }
 
 /// Where Claude runs.
@@ -75,6 +100,57 @@ pub struct Pool {
     kept: PathBuf,
     /// The last turn got no seat while Claude worked: its message comes again.
     held_up: bool,
+}
+
+/// The plan's windows, as the provider and the pool name them.
+fn minutes(window: &str) -> Option<u64> {
+    match window {
+        "five_hour" => Some(300),
+        "seven_day" => Some(10_080),
+        _ => None,
+    }
+}
+
+/// How much of a window is used, in percent: all of it where it was refused
+/// without saying.
+fn used(window: &Value) -> Option<f64> {
+    let used = window["utilization"].as_f64().map(|u| u * 100.0);
+    used.or((window["status"] == "rejected").then_some(100.0))
+}
+
+/// The plan's windows a `rate_limit_event` tells of. It says how much of each
+/// is used in `unifiedWindows`, and in its own fields only near a limit; an
+/// earlier version had those fields alone.
+pub fn told(info: &Value) -> Vec<UsageWindow> {
+    let of =
+        |name: &str, w: &Value| UsageWindow::now(minutes(name), used(w), w["resetsAt"].as_u64());
+    match info["unifiedWindows"].as_object() {
+        Some(all) => all.iter().filter_map(|(name, w)| of(name, w)).collect(),
+        None => (info["rateLimitType"]
+            .as_str()
+            .and_then(|name| of(name, info)))
+        .into_iter()
+        .collect(),
+    }
+}
+
+/// What the pool knows of the seat's windows, from every session on it.
+fn usage(windows: &Value) -> Vec<UsageWindow> {
+    let mut all: Vec<UsageWindow> = windows
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, w)| {
+            Some(UsageWindow {
+                minutes: minutes(name)?,
+                used_percent: used(w),
+                resets_at: w["resetsAt"].as_u64()?,
+                seen_at: w["observedAt"].as_u64()?,
+            })
+        })
+        .collect();
+    all.sort_by_key(|w| w.minutes);
+    all
 }
 
 /// Variables that would take Claude off the seat's own login, to a key, a
@@ -112,6 +188,11 @@ fn ask(broker: &str, file: &str, request: &Value) -> Option<String> {
 }
 
 impl Pool {
+    /// The slot of the seat it runs on, as the pool names it.
+    pub fn slot(&self) -> Option<&str> {
+        self.seat.as_ref().map(|s| s.slot.as_str())
+    }
+
     /// The pool the owner selected, if any. The harness's environment then
     /// keeps only the seat's own way to pay.
     pub fn configured(args: &mut Args, native: &str) -> Result<Option<Self>, String> {
@@ -247,12 +328,20 @@ impl Pool {
 
     /// Takes the session's seat for a turn and puts it in the harness's
     /// environment, once what the provider said of it is recorded. Returns
-    /// whether the seat is another one than before, and the history it holds.
+    /// whether Claude must start again, and the history the seat holds.
+    ///
+    /// Called at a turn boundary only. Where a move is due while Claude works,
+    /// `cut` ends Claude with its background work first (#1794), once what
+    /// ran is kept: where it cannot be, nothing is cut and the turn is
+    /// refused before work. The seat is
+    /// then asked for again, for a Claude that runs nothing, and the history
+    /// is copied only once no process writes it.
     pub fn take(
         &mut self,
         args: &mut Args,
         session: &Session<'_>,
-    ) -> Result<(bool, Option<String>), Refusal> {
+        cut: impl FnOnce(&Cut) -> Result<(), String>,
+    ) -> Result<Taken, Refusal> {
         // Claude files a history under the directory it really runs in.
         let workspace = std::fs::canonicalize(session.workspace)
             .unwrap_or_else(|_| session.workspace.to_path_buf());
@@ -262,23 +351,46 @@ impl Pool {
         let human = (!self.held_up || session.idle || !session.human).then_some(session.human);
         self.held_up = false;
         let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
-                           "idle": session.idle, "human": human });
-        let answer = match self.recall() {
-            Ok(()) => self
-                .tell(&take)
-                .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" })),
-            Err(e) => {
-                eprintln!("which seats are out: {}: {e}", self.kept.display());
-                json!({ "refused": "what is known of the seats cannot be read" })
+                           "idle": session.idle, "busy": session.busy, "human": human });
+        let mut answer = self.answer(&take);
+        let mut was_cut = false;
+        if let (Some(why), Some(to)) = (answer["cut"].as_str(), answer["to"].as_str()) {
+            let from = answer["from"].as_str().unwrap_or("its seat");
+            let c = Cut {
+                why: why.into(),
+                from: from.into(),
+                to: to.into(),
+            };
+            eprintln!(
+                "rotating seat: {} on {} -> {}; its work is cut and resumed",
+                if c.why == "quota" {
+                    "quota exhausted"
+                } else {
+                    "quota nearly used"
+                },
+                c.from,
+                c.to
+            );
+            if let Err(e) = cut(&c) {
+                // What runs could not be kept: nothing is ended for the move,
+                // and the turn gets no seat until it can be.
+                eprintln!("no Claude seat: the work a move would cut cannot be kept: {e}");
+                self.held_up = !session.idle;
+                return Err((RefusalReason::Unavailable, None));
             }
-        };
+            was_cut = true;
+            // The breaker counted this turn already: the second ask leaves it out.
+            let again = json!({ "native": session.native, "home": self.home, "workspace": workspace,
+                                "started": session.started, "idle": true, "busy": false, "human": null });
+            answer = self.answer(&again);
+        }
         let text = |field: &str| answer[field].as_str().map(String::from);
         let (Some(slot), Some(directory), Some(account)) =
             (text("slot"), text("directory"), text("account"))
         else {
             let why = answer["refused"].as_str().unwrap_or("no directory");
             eprintln!("no Claude seat: {why}");
-            self.held_up = !session.idle;
+            self.held_up = !session.idle && !was_cut;
             let reset = answer["resetsAt"].as_u64().map(|s| s * 1000);
             return Err(if reset.is_some() || !session.idle {
                 (RefusalReason::Quota, reset)
@@ -308,6 +420,23 @@ impl Pool {
             args.env.push((CONFIG_DIR.into(), seat.directory.clone()));
             self.seat = Some(seat);
         }
-        Ok((moved, answer["transcript"].as_str().map(String::from)))
+        Ok(Taken {
+            moved: moved || was_cut,
+            transcript: answer["transcript"].as_str().map(String::from),
+            usage: usage(&answer["windows"]),
+        })
+    }
+
+    /// The broker's answer for a seat, or why there is none.
+    fn answer(&mut self, take: &Value) -> Value {
+        match self.recall() {
+            Ok(()) => self
+                .tell(take)
+                .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" })),
+            Err(e) => {
+                eprintln!("which seats are out: {}: {e}", self.kept.display());
+                json!({ "refused": "what is known of the seats cannot be read" })
+            }
+        }
     }
 }

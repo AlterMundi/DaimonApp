@@ -12,7 +12,14 @@ impl Store {
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS goal_recovery_alert_outbox(
              producer TEXT NOT NULL,incident TEXT NOT NULL,revision INTEGER NOT NULL,
-             payload TEXT NOT NULL,receipt TEXT,PRIMARY KEY(producer,incident,revision));",
+             payload TEXT NOT NULL,receipt TEXT,PRIMARY KEY(producer,incident,revision));
+             -- Codes outside the Alerts contract, retained by earlier releases:
+             -- never accepted, so nothing the service holds changes.
+             UPDATE goal_recovery_alert_outbox SET payload=json_set(payload,'$.problem_code',
+               CASE json_extract(payload,'$.problem_code')
+                 WHEN 'session_repetition_loop' THEN 'worker_stopped' ELSE 'dispatch_unresolved' END)
+             WHERE receipt IS NULL AND json_extract(payload,'$.problem_code') IN
+               ('session_repetition_loop','standing_identity_invalid','global_stop_reverted');",
             )?;
         Ok(())
     }
@@ -107,7 +114,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         // A resolution cannot overtake an unconfirmed open acceptance. Exact
         // content replay is safe under the established Alerts upsert contract.
-        let mut q=conn.prepare("SELECT payload FROM goal_recovery_alert_outbox a WHERE producer=?1 AND receipt IS NULL AND json_extract(payload,'$.receiving_scope')=?2 AND json_extract(payload,'$.resource_ref')=?3 AND NOT EXISTS(SELECT 1 FROM goal_recovery_alert_outbox old WHERE old.producer=a.producer AND old.incident=a.incident AND old.revision<a.revision AND old.receipt IS NULL) ORDER BY rowid LIMIT 4")?;
+        let mut q=conn.prepare("SELECT payload FROM goal_recovery_alert_outbox a WHERE producer=?1 AND receipt IS NULL AND json_extract(payload,'$.receiving_scope')=?2 AND json_extract(payload,'$.resource_ref')=?3 AND NOT EXISTS(SELECT 1 FROM goal_recovery_alert_outbox old WHERE old.producer=a.producer AND old.incident=a.incident AND old.revision<a.revision AND old.receipt IS NULL) ORDER BY rowid LIMIT 64")?;
         let raw = q
             .query_map(
                 params![
@@ -144,6 +151,45 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projection_the_contract_refuses_is_repaired_and_the_ones_behind_it_are_due() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let settings = GoalRecoveryAlerts {
+            command: vec!["synthetic-adapter".into()],
+            human_id: 100,
+            producer_id: "p".into(),
+            receiving_scope: "s".into(),
+            resource_ref: "r".into(),
+            after_seconds: 600,
+        };
+        for (incident, code) in [("a", "session_repetition_loop"), ("b", "quota_exhausted")] {
+            let payload = json!({"schema":"daimon-alerts/v1","producer_id":"p","incident_id":incident,
+                "revision":1,"receiving_scope":"s","resource_ref":"r","problem_code":code});
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO goal_recovery_alert_outbox VALUES('p',?1,1,?2,NULL)",
+                    params![incident, payload.to_string()],
+                )
+                .unwrap();
+        }
+        drop(store);
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let due = store.goal_recovery_alerts_due(&settings).unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[0]["problem_code"], "worker_stopped");
+        assert_eq!(due[1]["problem_code"], "quota_exhausted");
+        // The repaired text is still the one its acceptance is written on.
+        store
+            .goal_recovery_alert_accepted(&due[0], &due[0])
+            .unwrap();
+        assert_eq!(store.goal_recovery_alerts_due(&settings).unwrap(), due[1..]);
+    }
+
     #[test]
     fn alerts_retain_exact_content_and_order_across_restart_and_resolution() {
         let file = tempfile::NamedTempFile::new().unwrap();

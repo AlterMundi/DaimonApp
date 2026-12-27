@@ -28,7 +28,11 @@ standard library (the selector also imports the release's own `dashboard/` and
   `gateway/carry/` (for example `claude-owner-profile.json` and
   `teledaimon.toml`) are copied into each release with the same substitution.
   `daimon-deploy gateway adopt` creates both from the serving profile. It prints
-  any path that still points outside the release root.
+  any path that still points outside the release root. The DMK recall bindings
+  of the being's harness bodies are carried files too (`agy-dmk.json`,
+  `codex-dmk.json`, `claude-dmk.json`): every release has them, and new-core
+  topics name them through `current/` ([DMK of a
+  topic](core-rewrite-entry.md#dmk-of-a-topic-one-body-per-harness)).
 - **Copies outside the release.** A profile path outside the release that names
   a file the release ships (for example another directory's
   `scripts/matrix_operator.py`) serves that copy instead of the tag. The build logs
@@ -101,7 +105,10 @@ A Gateway deploy runs these steps in order:
    TeleDaimon adapter identity, the coordination graph, Alerts, resident worker
    adoption, Codex turn continuity, a fresh Activity readback and unchanged
    protected PIDs. If verification fails, the selector restores the exact previous
-   drop-in and the predecessor (exit 70). Its receipt is
+   drop-in and the predecessor (exit 70). The failed candidate has 15 s to end
+   after SIGTERM; then its main process, and nothing else, is killed. Resident
+   workers run in their own units and stay. A normal roll keeps the unit's own
+   stop time (`TimeoutStopSec`). Its receipt is
    `<release>/rolling-selection-receipt.json`. The tool then checks that
    `/proc/<pid>/exe` is the release binary.
 7. **Recover** cut work (`cut_recovery.py recover`). An instruction known to be
@@ -152,6 +159,12 @@ A Gateway deploy runs these steps in order:
 
 `daimon-deploy gateway rollback --launch` selects `previous` through the same
 selector, watches it and swaps the links.
+
+It also works when the serving Gateway hangs. If that Gateway answers nothing for
+30 s (silence, or only `busy`), no fence is asked of it, and it has the same 15 s
+to end before its main process is killed (`predecessor_silent` and
+`predecessor_killed` in the receipt). A running portable turn without a resident
+binding still refuses the rollback.
 
 TeleDaimon (`daimon-deploy teledaimon deploy [--tag T]`, default: the current
 Gateway release) writes one owned drop-in that sorts last, compare-and-swap. It
@@ -234,6 +247,23 @@ on a storeless Goose slot at exposure: the instruction stayed `retained_unsent`
 with `adapter_preparation_failed` and the log showed "Unconfirmed native worker
 frame". Where no free slot exists, the cheapest existing route
 can be named instead (it then costs that route's quota per canary).
+
+On a host whose old engine is switched off (`[engine_flag] old_engine_off`,
+docs/core-rewrite-entry.md) that route has no worker to run. Give the target's
+Topic to the new core instead, with its own production entry
+([docs/core-rewrite-entry.md](core-rewrite-entry.md)) on the reference adapter:
+`"adapter": {"program": ".../daimon-reference-adapter", "profile": "canary",
+"args": []}` and `"harness": "reference"`. It calls no model and no
+network, and answers the nonce, or one explanation to anyone else. The target
+stays in `[[interaction.targets]]`, with no harness of its own. A Topic that
+already ran the echo moves like any other (docs/core-rewrite-entry.md), at its
+person's next message, with a model whose adapter has that profile: the gate
+reads in the slot's command that it never had an MCP server. The tool needs
+no other setting: an `integrator_answer` carrying the nonce verifies the way
+through the Gateway's door, the flag journal, the entry and back to the app,
+and the receipt says `served_by: new_core`. That answer is shown in the app
+only, so `require_publication` fails such a target.
+`tests/core_journeys/j_shutdown.py` (row C) runs this tool against it.
 
 Without `[gateway.canary]` every receipt says `not_configured`. That is never
 counted as a pass: the deploy goes on with the watch alone and records

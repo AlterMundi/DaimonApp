@@ -132,14 +132,17 @@ impl Store {
     }
 
     /// Writes documents, files (`None` drops one), meta values and events in
-    /// one transaction.
+    /// one transaction. `owed` goes with them, each value under the first of
+    /// its keys that takes it and never over one that is there; a store that
+    /// refuses all of them refuses nothing else. Whether every one is kept.
     pub(crate) fn commit(
         &mut self,
         docs: &[DocWrite],
         files: &BTreeMap<String, Option<Vec<u8>>>,
         meta: &[(&str, String)],
         events: &[CoreEvent],
-    ) -> Result<(), CoreError> {
+        owed: &[([String; 2], &str)],
+    ) -> Result<bool, CoreError> {
         if self.fail_commits > 0 && self.pass_commits > 0 {
             self.pass_commits -= 1;
         } else if self.fail_commits > 0 {
@@ -149,7 +152,7 @@ impl Store {
                 Some("injected write failure".into()),
             )));
         }
-        let tx = self.conn.transaction()?;
+        let mut tx = self.conn.transaction()?;
         let mut bytes = 0;
         for doc in docs {
             bytes += doc.body.as_ref().map_or(0, String::len);
@@ -187,12 +190,35 @@ impl Store {
                 params![event.at.0 as i64, body],
             )?;
         }
+        let mut kept = true;
+        for (keys, value) in owed {
+            let mut taken = false;
+            for key in keys {
+                // Its own savepoint: what refuses it undoes only it.
+                let own = tx.savepoint()?;
+                let wrote = own.execute(
+                    "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO NOTHING",
+                    params![key, value],
+                );
+                if wrote.is_ok() {
+                    own.commit()?;
+                    taken = true;
+                    break;
+                }
+                drop(own);
+                if tx.is_autocommit() {
+                    // The failure (a full disk) ended the whole transaction.
+                    wrote?;
+                }
+            }
+            kept &= taken;
+        }
         tx.commit()?;
         self.stats.commits += 1;
         self.stats.docs += docs.len() as u64;
         self.stats.events += events.len() as u64;
         self.stats.bytes += bytes as u64;
-        Ok(())
+        Ok(kept)
     }
 
     /// What this store wrote since it was opened.

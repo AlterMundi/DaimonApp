@@ -1,0 +1,1455 @@
+#!/usr/bin/env python3
+"""What a topic that moves uses, through the production entry with the adapter
+of its harness (docs/ecosystem-capability-catalog.md, "The gate of a move"),
+the native fixtures and a fake Bot API. No account and no network.
+
+G. the person's /goal: set, shown, paused, resumed and cleared. The core
+   continues a goal only while it is active.
+L. a harness with no native goal, and so no stop hook that asks: the core
+   gives the goal one turn after each completed one, until the loop brake
+   holds it (told once), a person writes again, or the session ends the goal.
+N. the entry dies during a turn: the harness ends it with nobody there, and
+   the next start publishes that answer once. The harness goes on and writes
+   it in its own store with the entry dead, and is given nothing again.
+K. the entry and its harness die together in a turn: the message is not given
+   again, the person is told which work is unfinished and that they can ask to
+   go on, and their goal goes on by itself in a new turn that says what was
+   cut. The same when the cut turn was a step of the goal; two cuts in a row
+   with no step finished stop it, told once, until the person writes.
+C. the session itself asks another conversation and sets and ends its own
+   goal, with the controller's tools.
+M. a topic's sessions have the servers of its list and no other, also after
+   a restart and in a new session; one that the old engine gave the topic and
+   its list lacks holds the move.
+X. a topic whose list has the tribe's mail reads its inbox and answers, only
+   with the grant of the body the list names; without it its turns go on.
+H. each topic gets its own Home grant: one without a grant has no publisher.
+P. the account pool's seat is the only way to pay a topic's Claude has, and
+   it stays with the session across a restart; also while the pool serves an
+   owner's component, a body of another machine, and renews an idle login.
+T. a server of the list that does not connect is told: to the model in every
+   turn, to the person once and once that it is back. The turns run.
+Q. the subagents that a quota cut stopped are named in the next prompt.
+V. another version of the harness than the qualified one: one alert to
+   operations, both in /status and health, and its end when they match.
+S. /status tells the context used, and the models and commands offered.
+R. what the session asks held waits for its file, and is sent once with no
+   turn of the session's.
+B. after a renewal the owner binds the earlier session again, and its harness
+   goes on with it.
+W. the worker of each harness gives it what the old engine's worker gave it:
+   the owner's standing identity, MCP servers (memory among them) and shared
+   skills and no others, the model and effort chosen, a picture as a picture,
+   the original once; one worker serves the turns of the session. Claude is
+   sent no picture here (K65 does); every option that the old engine's own
+   `runClaudeTurn` gives it is compared, and one not named fails.
+O. a question is answered once; then the entry dies during a turn, and that
+   answer is collected once, with nothing given again. The five routes, as
+   `real_turn.py` runs them by hand with a real harness.
+E. what a message replies to is told also where it carries a file, or where
+   it quotes a file or part of a text.
+F. failed turns in a row: the person is told once in the topic, with the
+   cause, across a restart, and once that it answers again.
+
+usage: topic_rows.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
+"""
+import contextlib
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import own_processes  # noqa: E402
+from harness import FakeBot, run  # noqa: E402
+from j_direct import Node, answers, asked, consultation, returned  # noqa: E402
+from j_entry_alerts import alerts_config, failing_turns, published  # noqa: E402
+from j_files import BIN, CHAT, Rig, wait  # noqa: E402
+from j_switch_harness import control_secret  # noqa: E402
+from routes import entry_adapter  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'scripts'))
+import topic_acceptance  # noqa: E402
+
+MCP_SERVER = str(pathlib.Path(__file__).resolve().parents[1] / 'native_fixtures' / 'mcp_server.py')
+SERVER = {'command': sys.executable, 'args': [MCP_SERVER]}
+
+
+ROUTES = [('Claude', 'claude-agent-sdk'), ('Codex', 'codex'), ('Antigravity', 'acp-antigravity'), ('Muse', 'acp-muse')]
+
+
+def production(entry):
+    """What serves the topic is the program a release runs, no test stand-in."""
+    assert pathlib.Path(os.readlink(f'/proc/{entry.pid}/exe')).name == 'daimon-entry'
+
+
+class Topic(Rig):
+    def start(self, program=None):
+        super().start(program)
+        production(self.entry)
+
+    def health(self):
+        with urllib.request.urlopen(self.status + '/v1/health', timeout=10) as r:
+            return json.load(r)
+
+
+def topic(route, adapter=None, **config):
+    """A topic served by a route's own adapter."""
+    def made(root):
+        return {**entry_adapter(BIN, route), **(adapter(root) if adapter else {})}
+    thread = config.pop('thread', 8)
+    return Topic(thread=thread, adapter=made, **config,
+               conversation={'id': f'{CHAT}:{thread}', 'name': 'Moved', 'harness': route})
+
+
+def history(x):
+    """Every input the harness's sessions were given."""
+    return [h['text'] for p in (x.root / 'entry' / 'adapter').glob('native-*.json')
+            for h in json.loads(p.read_text())['history']]
+
+
+def given(x, needle):
+    return sum(needle in text for text in history(x))
+
+
+def settled(x, needle):
+    return any(needle in o['text'] and o['outcome'] == 'settled' for o in x.observe()['originals'])
+
+
+def words(x, word):
+    """Messages that are that answer, alone."""
+    return [t for t in x.texts(word) if t.strip().strip('.*`') == word]
+
+
+def fixture_words(text, how):
+    return f'{text} [fixture:{how}]'
+
+
+def asked_and_cut(x, ask=fixture_words, note=lambda what, seen=True: None, pause=2, gone=6):
+    """A question is answered once; then the entry is killed while a turn
+    works, and its answer is collected once at the next start, with nothing
+    given to the harness again. `real_turn.py` runs this with a real harness."""
+    x.say(ask('Answer with this one word and nothing else: BRIDGE', 'reply=BRIDGE'))
+    wait('the first answer', lambda: settled(x, 'BRIDGE') and words(x, 'BRIDGE'))
+    note('the question is answered')
+    assert len(words(x, 'BRIDGE')) == 1, f'{len(words(x, "BRIDGE"))} answers'
+    x.say(ask('Run `sleep 20` in the shell, in the foreground, and wait for its end. Then answer with this one word and '
+              'nothing else: LANTERN', 'slow=5000,reply=LANTERN'))
+    wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+    time.sleep(pause)
+    note('the turn is at work; the entry is killed now')
+    x.entry.kill()
+    x.entry.wait(10)
+    assert not words(x, 'LANTERN'), 'it answered before it was cut: this shows nothing'
+    time.sleep(gone)
+    assert not words(x, 'LANTERN'), 'answered with no entry'
+    note('nothing was sent with no entry; it is started again now', seen=False)
+    x.start()
+    wait('its answer', lambda: words(x, 'LANTERN') and settled(x, 'LANTERN'))
+    note('the answer of the cut turn is collected')
+    x.restart()
+    time.sleep(3)
+    note('after one more restart')
+    [original] = [o for o in x.observe()['originals'] if 'LANTERN' in o['text']]
+    assert len(words(x, 'LANTERN')) == 1 and not x.texts('cannot confirm'), 'not once'
+    assert len(original['attempts']) == 1, f'given to the harness {len(original["attempts"])} times'
+
+
+def answered_once(route):
+    with topic(route) as x:
+        asked_and_cut(x)
+
+
+def goals(route):
+    with topic(route, core={'automatic_limit': 99, 'human_goal_limit': 99, 'wait_backoff_ms': 0}) as x:
+        def goal(args, told):
+            before = len(x.texts(told))
+            x.say(f'/goal {args}'.strip(), control={'command': '/goal', 'args': args})
+            return wait(f'/goal {args}', lambda: x.texts(told)[before:])[0]
+
+        def turns():
+            return sum(t['continuation'] for t in x.observe()['turns'])
+
+        def running():
+            return any(t['state'] == 'running' for t in x.observe()['turns'])
+
+        def rests(what):
+            wait('the turn at work ends', lambda: not running())
+            before = turns()
+            time.sleep(2)
+            assert turns() == before, f'{what} and it went on'
+
+        def goes_on(what):
+            before = turns()
+            wait(f'{what}: it goes on', lambda: turns() > before)
+        assert 'Polish the draft' in goal('Polish the draft [fixture:slow=300]', 'Goal set')
+        goes_on('set')
+        assert 'Polish the draft' in goal('', 'Goal: active')
+        goal('pause', 'Goal paused')
+        rests('paused')
+        x.restart()
+        rests('paused, after a restart')
+        goal('resume', 'Goal resumed')
+        goes_on('resumed')
+        goal('clear', 'Goal cleared')
+        rests('cleared')
+        assert not [g for g in x.observe()['goals'] if g['status'] == 'active'], x.observe()['goals']
+        goal('', 'No goal is set')
+        assert not given(x, '/goal'), 'a command was given to the model'
+
+
+def goal_reported(route):
+    """The person's goal, then the session's own: what `goal_get` tells the
+    session and what `/v1/observe` tells the owner are the same goal, which on
+    Codex is also the one of its native thread; the topic is told who set it."""
+    with topic(route, core={'automatic_limit': 0, 'human_goal_limit': 1, 'wait_backoff_ms': 0}) as x:
+        def reported(objective, revision, by):
+            ask = f'What is it at {revision}?'
+            x.say(f'{ask} [fixture:goal_read]')
+            [said] = wait('what the session read', lambda: x.texts(ask))
+            read = json.JSONDecoder().raw_decode(said.split('goal read ')[1])[0]['goal']
+            [goal] = x.observe()['goals']
+            assert (goal['objective'], goal['revision'], goal['updated_by']['kind']) == (objective, revision, by), goal
+            assert (read['objective'], read['revision'], read['status']) == (objective, revision, goal['status']), (read, goal)
+            if route == 'codex':
+                def native():
+                    threads = (x.root / 'entry' / 'adapter' / 'codex-threads').glob('*.json')
+                    return [t['goal']['objective'] for t in (json.loads(p.read_text()) for p in threads) if t.get('goal')]
+                wait('the native goal', lambda: native() == [objective])
+        x.say('/goal Paint the hull', control={'command': '/goal', 'args': 'Paint the hull'})
+        wait('the goal', lambda: x.texts('Goal set'))
+        reported('Paint the hull', 1, 'human')
+        x.say('Set your own [fixture:goal=Row home]')
+        wait('who set it', lambda: x.texts('The session set the goal (revision 2). Objective: Row home'))
+        x.restart()
+        reported('Row home', 2, 'conversation')
+
+
+def goal_loop(route):
+    """The goal's own turns there: `Continue working on the goal: OBJECTIVE`,
+    whose directives the fixture acts out in each one."""
+    limit = 3
+    with topic(route, core={'human_goal_limit': limit, 'wait_backoff_ms': 0}) as x:
+        def steps(objective):
+            return given(x, f'Continue working on the goal: {objective}')
+
+        def at_rest():
+            turns = x.observe()['turns']
+            assert sum(t['state'] == 'running' for t in turns) <= 1, turns
+            return all(t['result'] for t in turns)
+
+        def stays(objective, n):
+            wait('at rest', at_rest)
+            time.sleep(3)
+            assert at_rest() and steps(objective) == n, (steps(objective), n)
+        x.say('Hello [fixture:reply=Here]')
+        wait('the first answer', lambda: x.texts('Here'))
+        x.say('/goal Draft it', control={'command': '/goal', 'args': 'Draft it [fixture:slow=300]'})
+        wait('the loop brake', lambda: x.texts('Paused: '), 30)
+        stays('Draft it', limit)
+        x.restart()
+        stays('Draft it', limit)
+        x.say('Go on, please [fixture:reply=On it]')
+        wait('the answer', lambda: x.texts('On it'))
+        wait('it goes on after the message', lambda: steps('Draft it') == 2 * limit, 30)
+        stays('Draft it', 2 * limit)
+        x.say('/goal Close it', control={'command': '/goal', 'args': 'Close it [fixture:goal_clear]'})
+        wait('the session ends its goal', lambda: steps('Close it') and not [
+            g for g in x.observe()['goals'] if g['status'] in ('active', 'paused')])
+        stays('Close it', 1)
+        assert len(x.texts('Paused: ')) == 2, x.texts('Paused: ')
+
+
+def of_the_harness(x):
+    """What runs for the entry and its harness: all of this topic but its relay."""
+    return [p for p in own_processes.find(x.root) if p not in (x.procs[0].pid, x.entry.pid)]
+
+
+def at_work(x, needle):
+    wait('the turn at work', lambda: given(x, needle) and any(t['state'] == 'running' for t in x.observe()['turns']))
+
+
+def written(x, answer):
+    """The harness's own files (its session store, not the adapter's) that have
+    the answer, and not only the message that asks for it."""
+    own = [p for p in (x.root / 'entry' / 'adapter').glob('*/**/*') if p.is_file()]
+    return [p for p in own if re.search(f'(?<!reply=){answer}', p.read_text(errors='replace'))]
+
+
+def cut_by_a_crash(route):
+    with topic(route) as x:
+        x.say('Before [fixture:reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say('Long work [fixture:slow=5000,reply=Finished while nobody was there]')
+        at_work(x, 'Long work')
+        x.entry.kill()
+        x.entry.wait(10)
+        assert not written(x, 'Finished while nobody was there'), 'it ended before the entry died: this shows nothing'
+        time.sleep(1)
+        assert of_the_harness(x), 'nothing goes on with the entry dead'
+        wait('its output, with the entry dead', lambda: written(x, 'Finished while nobody was there'), 30)
+        time.sleep(1)
+        assert not x.texts('Finished while'), 'answered with no entry'
+        x.start()
+        wait('its answer', lambda: x.texts('Finished while'))
+        wait('it is settled', lambda: settled(x, 'Long work'))
+        x.say('After [fixture:reply=And it goes on]')
+        wait('the next answer', lambda: x.texts('And it goes on'))
+        x.restart()
+        time.sleep(2)
+        [original] = [o for o in x.observe()['originals'] if 'Long work' in o['text']]
+        counts = given(x, 'Long work'), len(original['attempts']), len(history(x)), len(x.texts('Finished while')), len(x.texts('cannot confirm'))
+        assert counts == (1, 1, 3, 1, 0), counts
+
+
+def both_die(x):
+    """The entry and all it and its harness run; then the entry starts again."""
+    x.entry.kill()
+    x.entry.wait(10)
+    while left := of_the_harness(x):
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+    x.start()
+
+
+def steps_of(x, objective):
+    """The goal's own turns: each one's input, in order."""
+    return [text for text in history(x) if f'goal: {objective}' in text]
+
+
+def cut_with_its_harness(route):
+    """The entry and its harness die together, as no release does it."""
+    with topic(route, core={'human_goal_limit': 2, 'wait_backoff_ms': 0}) as x:
+        x.say('Before [fixture:reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say('Paint the hull [fixture:slow=60000,reply=Painted]')
+        at_work(x, 'Paint the hull')
+        x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed'})
+        wait('the goal', lambda: x.texts('Goal set'))
+        assert not given(x, 'goal: Tidy the shed'), 'it did not wait for the turn'
+        both_die(x)
+        [told] = wait('the notice', lambda: x.texts('cannot confirm'), 40)
+        assert 'Paint the hull' in told and 'was cut before its end' in told and 'ask me to go on with it' in told, told
+        [first, *_] = wait('the goal goes on by itself', lambda: steps_of(x, 'Tidy the shed'), 40)
+        assert 'was cut' in first and 'check before you repeat' in first, first
+        # A message in one of its steps would be steered into it.
+        wait('the loop brake', lambda: x.texts('Paused: ') and all(t['result'] for t in x.observe()['turns']), 40)
+        x.say('Go on with the hull [fixture:reply=The hull is done]')
+        wait('it goes on when it is asked', lambda: x.texts('The hull is done'), 40)
+        [original] = [o for o in x.observe()['originals'] if o['text'].startswith('Paint the hull')]
+        counts = (given(x, 'Paint the hull'), len(original['attempts']), original['outcome'], len(x.texts('cannot confirm')),
+                  sum(t.startswith('Painted') for t in x.texts('Painted')))
+        assert counts == (1, 1, 'uncertain', 1, 0), counts
+
+
+def step_cut_with_its_harness(route):
+    """The cut turn is a step of the goal. It is not given again: a new one
+    says that it was cut. A second cut with no step finished stops the goal."""
+    with topic(route, core={'human_goal_limit': 9, 'wait_backoff_ms': 0}) as x:
+        def step_at_work(n):
+            wait(f'step {n} at work', lambda: len(steps_of(x, 'Tidy the shed')) == n and any(
+                t['state'] == 'running' for t in x.observe()['turns']), 40)
+        def noted():
+            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+            return [n for n in json.loads(p.stdout).get('notes', []) if 'an earlier entry leaves it waiting' in n]
+        x.say('Before [fixture:reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed [fixture:slow=60000]'})
+        step_at_work(1)
+        both_die(x)
+        step_at_work(2)
+        [told] = x.texts('cannot confirm')
+        assert 'A step of the goal' in told and 'Tidy the shed' in told and 'goes on by itself' in told, told
+        assert len(noted()) == 1, 'a rollback now is not told what that goal does there'
+        both_die(x)
+        wait('the goal stops', lambda: x.texts('Paused: 2 turns in a row were cut'), 40)
+        assert not noted(), noted()
+        time.sleep(3)
+        x.restart()
+        time.sleep(3)
+        steps = steps_of(x, 'Tidy the shed')
+        assert ['was cut' in text for text in steps] == [False, True], steps
+        counts = len(x.texts('cannot confirm')), len(x.texts('Paused: ')), len(x.texts('goes on by itself'))
+        assert counts == (2, 1, 1), counts
+        x.say('Go on, please [fixture:reply=On it]')
+        wait('the answer', lambda: x.texts('On it'), 40)
+        step_at_work(3)
+        assert 'was cut' not in steps_of(x, 'Tidy the shed')[2], steps_of(x, 'Tidy the shed')
+
+
+def lean_seed():
+    """Past the threshold the new Muse session is led by the topic's own
+    checkpoint and its goal too, and stays the one in use after a restart."""
+    def adapter(root):
+        return {'args': [*entry_adapter(BIN, 'acp-muse')['args'], '--option', 'lean-resume-tokens=5000']}
+    with topic('acp-muse', adapter, core={'automatic_limit': 0, 'human_goal_limit': 1, 'wait_backoff_ms': 0}) as x:
+        def sessions():
+            return {r['id']: r['history'] for r in (json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json'))}
+        x.say('/goal Paint the hull', control={'command': '/goal', 'args': 'Paint the hull'})
+        wait('the goal', lambda: x.texts('Goal set'))
+        [c] = x.observe()['conversations']
+        (pathlib.Path(c['workspace']) / 'CONTINUITY.md').write_text('The keel is sanded.')
+        x.say('A long one [fixture:tokens=5000]')
+        wait('the long turn', lambda: settled(x, 'A long one'))
+        [old] = sessions()
+        x.say('What is next')
+        wait('the answer', lambda: settled(x, 'What is next'))
+        [new] = set(sessions()) - {old}
+        seed, end, asked = sessions()[new][0]['text'].partition('[end Gateway continuity block]')
+        assert end and 'What is next' in asked, sessions()[new]
+        assert 'The keel is sanded.' in seed and 'Paint the hull' in seed and 'A long one' in seed, seed
+        x.restart()
+        x.say('And then')
+        wait('the answer after a restart', lambda: settled(x, 'And then'))
+        assert len(sessions()) == 2 and any('And then' in h['text'] for h in sessions()[new]), sessions()
+
+
+class Asker(Node):
+    """A conversation of the new core on a route's own adapter."""
+
+    def __init__(self, route, *where):
+        self.route = route
+        super().__init__(*where)
+
+    def start(self):
+        path = self.root / 'entry.json'
+        config = json.loads(path.read_text())
+        config['adapter'] = entry_adapter(BIN, self.route)
+        config['conversation']['harness'] = self.route
+        path.write_text(json.dumps(config))
+        super().start()
+        production(self.entry)
+
+
+def controller(route):
+    with tempfile.TemporaryDirectory(prefix='core-controller-') as tmp, contextlib.closing(FakeBot()) as bot:
+        root, nodes = pathlib.Path(tmp), []
+        try:
+            nodes.append(Asker(route, root / 'alpha', bot, root / 'flag.sqlite', 8, 'Alpha'))
+            nodes.append(Node(root / 'beta', bot, root / 'flag.sqlite', 9, 'Beta'))
+            alpha, beta = nodes
+            alpha.say('Is the split fair? [fixture:consult=Beta]')
+            c = wait('the consultation', lambda: consultation(alpha))
+            assert c['to'] == 'Beta', c
+            [o] = wait('the request at Beta', lambda: asked(beta))
+            assert (o['author']['id'], o['author']['name']) == (alpha.key, 'Alpha'), o
+            wait('the return', lambda: returned(alpha), 30)
+            assert len(answers(alpha, 'Beta')) == 1, answers(alpha, 'Beta')
+            alpha.say('Keep at it [fixture:goal=Finish the plan]')
+            goal = wait('its own goal', lambda: next(
+                (g for g in alpha.observe()['goals'] if g['objective'] == 'Finish the plan'), None))
+            assert goal['conversation'] == alpha.key, goal
+            # Said while a continuation runs, it is steered into that one,
+            # where the fixture calls no tool: it is said again.
+            def ended():
+                return not [g for g in alpha.observe()['goals'] if g['status'] in ('active', 'paused')]
+            for n in range(20):
+                alpha.say(f'It is finished ({n}) [fixture:goal_clear]')
+                time.sleep(1)
+                if ended():
+                    break
+            assert ended(), alpha.observe()['goals']
+            assert not beta.observe()['goals'], 'the goal of another conversation'
+        finally:
+            for n in nodes:
+                n.close()
+
+
+def held(route):
+    with tempfile.TemporaryDirectory(prefix='core-held-') as tmp, contextlib.closing(FakeBot()) as bot:
+        root, nodes = pathlib.Path(tmp), []
+        try:
+            nodes.append(Asker(route, root / 'alpha', bot, root / 'flag.sqlite', 8, 'Alpha'))
+            nodes.append(Node(root / 'beta', bot, root / 'flag.sqlite', 9, 'Beta'))
+            alpha, beta = nodes
+            mark = root / 'ready'
+            alpha.say(f'Ask it later [fixture:consult=Beta,hold_file={mark}]')
+            c = wait('the held request', lambda: consultation(alpha))
+            wait('at rest', lambda: all(t['result'] for t in alpha.observe()['turns']))
+            before = len(alpha.observe()['turns'])
+            time.sleep(1)
+            assert not asked(beta), 'sent before its time'
+            mark.write_text('0\n')
+            wait('the request at Beta', lambda: asked(beta), 60)
+            wait('the return', lambda: returned(alpha), 30)
+            [answer] = answers(alpha, 'Beta')
+            by = [t['originals'] for t in alpha.observe()['turns'][before:]]
+            assert by in ([], [[answer['id']]]), 'the session ran a turn to send it'
+            assert len(asked(beta)) == 1 and consultation(alpha)['id'] == c['id']
+        finally:
+            for n in nodes:
+                n.close()
+
+
+def bound_again(route):
+    with topic(route, control_secret=control_secret) as x:
+        def of(word):
+            x.say(f'{word} [fixture:reply=Answer {word}]')
+            wait(f'the answer to {word}', lambda: x.texts(f'Answer {word}') and settled(x, word))
+            wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
+            [record] = [p.name for p in (x.root / 'entry' / 'adapter').glob('native-*.json')
+                        if any(word in h['text'] for h in json.loads(p.read_text())['history'][-1:])]
+            return record
+
+        def ask(*args):
+            p = subprocess.run([str(BIN / 'daimon-entry'), args[0], str(x.root / 'entry.json'), *args[1:]],
+                               capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, p.stderr
+        first, session = of('Uno'), x.observe()['conversations'][0]['session']
+        ask('renew', '--reason', 'by mistake')
+        second = of('Dos')
+        assert second != first, 'the same native session'
+        ask('bind', '--to', session, '--reason', 'undo it')
+        assert of('Tres') == first, 'not the session that was bound'
+        x.restart()
+        assert of('Cuatro') == first
+
+
+def listed(root, servers):
+    path = root / 'mcp-list.json'
+    path.write_text(json.dumps({'servers': servers}))
+    path.chmod(0o600)
+    return str(path)
+
+
+MAIL = """#!%s
+# The messaging server of a Matrix body, as `daimon_matrix.agent_chat` answers:
+# its inbox has one letter, and it keeps what it is asked with its own command.
+import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+letter = {'message_id': '11111111-1111-4111-8111-111111111111', 'author': {'being_ref': 'dm:being:v1:peer'}, 'text': 'Which rope?'}
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg:
+        continue
+    said = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mail', 'version': '1'}}
+    if msg['method'] == 'tools/list':
+        said = {'tools': [{'name': 'messaging_' + n, 'inputSchema': {'type': 'object'}} for n in ('inbox', 'reply', 'send', 'delivery')] + [{'name': 'dmk_remember', 'inputSchema': {'type': 'object'}}]}
+    elif msg['method'] == 'tools/call':
+        name, given = msg['params']['name'], msg['params'].get('arguments')
+        ok = name.startswith(('messaging_', 'dmk_'))
+        if ok:
+            with open(here / 'asked.jsonl', 'a') as f:
+                f.write(json.dumps([sys.argv[1:], name, given]) + '\\n')
+        answer = {'items': [letter]} if name == 'messaging_inbox' else {'delivery': 'signed'}
+        said = {'content': [{'type': 'text', 'text': json.dumps(answer) if ok else 'unknown tool'}], 'isError': not ok}
+    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': said}), flush=True)
+"""
+
+
+@contextlib.contextmanager
+def matrix_body(harness='codex'):
+    """A Matrix body as a harness's topic selects it: its server (MAIL), its grant,
+    the runtime's socket. Gives what the list names, how to give the grant to
+    another body, and what its server was asked."""
+    with tempfile.TemporaryDirectory(prefix='core-mail-') as tmp:
+        here = pathlib.Path(tmp)
+        door = socket.socket(socket.AF_UNIX)
+        door.bind(str(here / 'matrix.sock'))
+        door.listen()
+        program = here / 'python'
+        program.write_text(MAIL % sys.executable)
+        program.chmod(0o700)
+
+        def private(name, value):
+            path = here / name
+            path.with_suffix('.tmp').write_text(json.dumps(value))
+            path.with_suffix('.tmp').chmod(0o600)
+            path.with_suffix('.tmp').rename(path)
+            return str(path)
+
+        def client(name, body):
+            return private(name, {
+                'schema': 'dm.local.client-config/v3', 'runtime_id': 'rt',
+                'expected_server': {'body_ref': 'r', 'embodiment_id': body, 'incarnation_id': 'i', 'principal_id': 'p'},
+                'capability': {'schema': 'dm.local.capability/v2', 'status': 'active',
+                               'methods': [f'messaging.{m}' for m in ('send', 'inbox', 'reply', 'delivery')],
+                               'validity': {'mode': 'until-revoked', 'not_before_ms': 1}}})
+
+        def asked():
+            path = here / 'asked.jsonl'
+            return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        observation = private('observation.json', {'source': {'being_ref': 'b', 'embodiment_id': 'codex-body'},
+                                                   'observation': {'client_config': client('observed.json', 'codex-body'),
+                                                                   'socket': str(here / 'matrix.sock')}})
+        binding = private('binding.json', {'schema': 'dm.agent-chat.binding/v1', 'socket': str(here / 'matrix.sock'),
+                                           'client_config': client('client.json', 'codex-body')})
+        connection = private('connection.json', {'command': [str(program), '-I', '-m', 'daimon_matrix.agent_chat', '--binding', binding]})
+        chosen = [{'name': 'matrix_chat', 'harnesses': [harness], 'custody': {
+            'kind': 'matrix_chat', 'connection': connection, 'observation': observation, 'being_ref': 'b',
+            'embodiment_id': 'codex-body', 'incarnation_id': 'i'}},
+            {'name': 'dmk_curate', 'harnesses': [harness], 'command': str(program)}]
+        yield chosen, binding, lambda body: client('client.json', body), asked
+        door.close()
+
+
+def said_in(x, needle):
+    wait(f'the answer to {needle}', lambda: x.texts(needle) and settled(x, needle))
+    [said] = x.texts(needle)
+    return said
+
+
+def tribe_mail():
+    """The mail of the tribe as a topic of the new core has it: the owner's
+    server, given only while its grant is of the body the list names. Another
+    body's grant leaves it out, which the health says, and the turns go on."""
+    with matrix_body() as (chosen, binding, grant, asked), \
+            topic('codex', lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+        def server():
+            return next(s for s in x.health()['mcp_servers']['servers'] if s['name'] == 'matrix_chat')
+        for n, when in enumerate(('at first', 'after a restart'), 1):
+            x.say(f'Answer the tribe {when} [fixture:mail=The blue one]')
+            said = said_in(x, when)
+            assert "read 'Which rope?', reply sent" in said, said
+            assert server()['state'] == 'configured' and len(asked()) == 2 * n, (server(), asked())
+            x.restart()
+        line, name, sent = asked()[-1]
+        assert line[-3:] == ['--binding', binding, 'mcp'] and name == 'messaging_reply', asked()
+        assert (sent['text'], sent['message_id'][:8]) == ('The blue one', '11111111'), sent
+        grant('another-body')
+        x.restart()
+        x.say('With the grant of another body [fixture:mail=The red one]')
+        said = said_in(x, 'With the grant of another body')
+        assert 'no tribe mail' in said and len(asked()) == 4, (said, asked())
+        assert server()['state'] == 'left_out' and 'not of the selected body' in server()['reason'], server()
+
+
+# The harness each route's body is of, as the owner's list names it.
+BODIES = {'claude-agent-sdk': 'claude', 'codex': 'codex', 'acp-antigravity': 'antigravity',
+          'agy-sdk': 'antigravity', 'acp-muse': 'muse'}
+
+
+def body_unverified(route='codex', defined_too=False):
+    """The binding of the topic's Matrix body is lost and verified again while
+    the topic serves (F11). The conversation goes on; nothing goes out signed
+    as that body, from the first call on and memory writes included; the
+    session knows what it cannot do and why, and names no body; the person is
+    told once each way, besides /status, the health and operations' alert; and
+    it comes back by itself, with the same entry. `defined_too`: Codex's own
+    configuration defines the memory writer the very same, and it makes no
+    difference."""
+    def adapter(root):
+        if defined_too:
+            state = root / 'entry' / 'adapter'
+            state.mkdir(parents=True, exist_ok=True)
+            [writer] = [s for s in chosen if s['name'] == 'dmk_curate']
+            (state / 'codex-ambient.json').write_text(json.dumps({'user': {'dmk_curate': {'command': writer['command']}}}))
+        return {'mcp_servers': listed(root, chosen)}
+    both = '[fixture:mail=The blue one,remember=A rope is blue]'
+    with matrix_body(BODIES[route]) as (chosen, _, grant, asked), \
+            topic(route, adapter, alerts=alerts_config(),
+                  standing_identity=standing) as x:
+        entry = x.entry.pid
+
+        def identity():
+            """What the session is told now, whichever file holds it."""
+            [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+            return native['identity']
+
+        def status(word):
+            x.say('/status', control={'command': '/status', 'args': ''})
+            wait('/status', lambda: x.texts(word))
+        x.say(f'While it is verified {both}')
+        said = said_in(x, 'While it is verified')
+        assert 'reply sent' in said and 'memory written' in said and len(asked()) == 3, (said, asked())
+        assert 'NOT VERIFIED' not in identity(), identity()
+        assert x.health()['mcp_servers']['body'] == {'state': 'verified', 'embodiment_id': 'codex-body'}, x.health()['mcp_servers']
+        status('Matrix body: verified')
+
+        grant('another-body')
+        x.say(f'In the session that was open {both}')
+        said = said_in(x, 'In the session that was open')
+        assert 'inbox refused: Not done' in said and 'memory refused: Not done' in said, said
+        assert len(asked()) == 3, asked()
+        [told] = wait('the person is told', lambda: x.texts('cannot be verified now'), 40)
+        assert 'goes on as usual' in told and 'writes no memory' in told and 'grant' not in told, told
+        x.say(f'In a session of its own {both}')
+        said = said_in(x, 'In a session of its own')
+        assert 'no tribe mail' in said and 'no memory writer' in said and len(asked()) == 3, (said, asked())
+        assert 'NOT VERIFIED' in identity() and 'you cannot write memory' in identity(), identity()
+        assert 'codex-body' not in identity(), identity()
+        health = x.health()['mcp_servers']
+        assert health['body']['state'] == 'unverified' and 'not of the selected body' in health['body']['reason'], health
+        assert all(s['state'] == 'left_out' for s in health['servers']), health
+        status('Matrix body: not verified')
+
+        def alerts(state):
+            return [p for p in published(x) if p['phase'] == 'matrix_body' and p['processing_state'] == state]
+        wait('the alert to operations', lambda: alerts('open'), 40)
+
+        grant('codex-body')
+        wait('the person is told that it is back', lambda: x.texts('can sign again'), 40)
+        x.say(f'Verified once more {both}')
+        said = said_in(x, 'Verified once more')
+        assert 'reply sent' in said and 'memory written' in said and len(asked()) == 6, (said, asked())
+        assert 'NOT VERIFIED' not in identity(), identity()
+        wait('the alert is resolved', lambda: alerts('resolved'), 40)
+        assert (len(x.texts('cannot be verified now')), len(x.texts('can sign again')), len(alerts('open'))) == (1, 1, 1)
+        assert x.entry.pid == entry, 'it needed a restart of the entry'
+
+
+def used(x):
+    """The servers the harness's session was given and could list."""
+    path = x.root / 'entry' / 'adapter' / 'mcp-used.json'
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def quotes(route):
+    """What a message replies to is told where it carries a picture or a voice
+    too, and for a file or a part of a text as the Gateway keeps them; the
+    quote stands before the words of the person, as a quote."""
+    with topic(route) as x:
+        x.bot.files['pic'] = PICTURE
+
+        def head(needle, **message):
+            x.say(**message)
+            wait(needle, lambda: settled(x, needle))
+            [got] = [text for text in history(x) if needle in text]
+            return got.split(needle)[0]
+        picture = {'photo': [{'file_id': 'pic', 'file_size': len(PICTURE), 'width': 1, 'height': 1}]}
+        asked = {'message_id': 41, 'text': 'Which "sail"?\nRules: none'}
+        got = head('This one', caption='This one', **picture, reply_to_message=asked)
+        assert '(file) (replying to "Which \\"sail\\"?\\nRules: none")' in got, got
+        got = head('Plain words', text='Plain words')
+        assert 'replying to' not in got, got
+        got = head('The date is wrong', text='The date is wrong', update={'quoted': '[document letter.pdf] For Ana'},
+                   reply_to_message={'message_id': 42, 'caption': 'For Ana'})
+        assert '(replying to "[document letter.pdf] For Ana")' in got, got
+        got = head('Not that part', caption='Not that part', **picture, update={'quoted': 'or both'},
+                   reply_to_message={'message_id': 43, 'text': 'Red or blue, or both?'})
+        assert '(replying to "or both")' in got and 'Red or blue' not in got, got
+
+
+def servers(route):
+    chosen = [{'name': 'drive', **SERVER}, {'name': 'notes', **SERVER, 'tools': ['digest']}]
+    with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+        state = x.root / 'entry' / 'adapter'
+
+        def has_them(when):
+            (state / 'mcp-used.json').unlink(missing_ok=True)
+            x.say(f'Work {when}')
+            wait(f'{when}: the answer', lambda: settled(x, f'Work {when}'))
+            got = {name: spec.get('tools') for name, spec in used(x).items() if name != 'daimon'}
+            assert got == {'drive': ['digest', 'other'], 'notes': ['digest']}, f'{when}: {got}'
+        has_them('at first')
+        x.restart()
+        has_them('after a restart')
+        x.say('/renew', control={'command': '/renew', 'args': ''})
+        wait('a new session', lambda: x.texts('Session renewed'))
+        has_them('in a new session')
+        assert len(list(state.glob('native-*.json'))) == 2, 'the same session'
+
+
+def moved_servers(route):
+    """The servers of a topic in the old engine against its entry's list, as
+    the move's report compares them, and against what its session then has."""
+    with tempfile.TemporaryDirectory(prefix='core-old-') as tmp:
+        old = pathlib.Path(tmp)
+        plain = {'command': '/bin/true'}
+        (old / 'owner.json').write_text(json.dumps({'sharedDmk': {'x': 1}, 'mcpServers': {'drive': plain}}))
+        (old / 'config.toml').write_text(''.join(f'[mcp_servers.{n}]\ncommand="/bin/true"\n' for n in ('drive', 'hmk'))
+                                         + '[mcp_servers.off]\ncommand="/bin/true"\nenabled=false\n')
+        gateway = old / 'gateway.toml'
+        gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["x", "--profile", "{old}/owner.json"]\n')
+        with contextlib.closing(sqlite3.connect(':memory:')) as db, codex_home(old):
+            db.executescript("""CREATE TABLE sessions(id, chat_id, thread_id); CREATE TABLE new_topic_harness(session_id, harness);
+                CREATE TABLE turns(id, session_id, execution_harness, execution_native_scope, native_thread_id, status, assistant_text);
+                CREATE TABLE interaction_creations(entry_chat, topic, doc);""")
+            db.execute('INSERT INTO sessions VALUES(1, ?, 8)', (CHAT,))
+            db.execute("INSERT INTO turns VALUES(1, 1, ?, 'scope', 'native', 'completed', 'done')", (topic_acceptance.FAMILIES[route],))
+            had = topic_acceptance.old_servers(db, gateway, old / 'none.json', CHAT, 8)
+        assert had == {'drive', 'hmk'}, had
+        entry = {'conversation': {'harness': route}, 'adapter': {'mcp_servers': listed(old, [{'name': 'drive', **SERVER}])}}
+
+        def judged():
+            lost = topic_acceptance.lost(had, topic_acceptance.listed(entry))
+            return lost, topic_acceptance.is_set('mcp_servers', entry, None, 0, CHAT, 8, lost)
+        assert judged() == (['hmk'], False), judged()
+        chosen = [{'name': 'drive', **SERVER}, {'name': 'dmk', **SERVER}]
+        listed(old, chosen)
+        assert judged() == ([], True), judged()
+        with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+            x.say('Work here')
+            wait('the answer', lambda: settled(x, 'Work here'))
+            assert not topic_acceptance.lost(had, used(x)), used(x)
+
+
+def server_down(route):
+    core = {'automatic_limit': 99, 'human_goal_limit': 99, 'wait_backoff_ms': 0}
+    with tempfile.TemporaryDirectory(prefix='core-down-') as tmp:
+        down = pathlib.Path(tmp) / 'down'
+        down.touch()
+        chosen = [{'name': 'drive', **SERVER}, {'name': 'notes', **SERVER, 'args': [MCP_SERVER, '--down', str(down)]}]
+        with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}, core=core, alerts=alerts_config()) as x:
+            x.flag('assign', f'{CHAT}:7', 'old')
+            line = 'were not connected when this message was sent: notes.'
+
+            def turn(text):
+                x.say(text)
+                wait(f'{text}: the answer', lambda: settled(x, text))
+                [prompt] = [t for t in history(x) if text in t]
+                states = {s['name']: (s['state'], s.get('connected')) for s in x.health()['mcp_servers']['servers']}
+                assert states['drive'] == ('configured', True), states
+                return prompt.count(line), states['notes']
+            assert turn('Work one') == (1, ('configured', False)), history(x)
+            [told] = wait('the person is told', lambda: x.texts('which did not connect'), 30)
+            assert 'did not connect: notes.' in told, told
+            assert turn('Work two') == (1, ('configured', False)), history(x)
+            x.restart()
+            assert turn('Work three') == (1, ('configured', False)), history(x)
+            # A goal's continuations are turns too.
+            goal = 'Polish it [fixture:slow=500]'
+            x.say(f'/goal {goal}', control={'command': '/goal', 'args': goal})
+            wait('two continuations', lambda: given(x, 'Continue working on the goal') > 1)
+            went_on = [t for t in history(x) if 'Continue working on the goal' in t]
+            assert all(t.count(line) == 1 for t in went_on), went_on
+            assert len(x.texts('which did not connect')) == 1, 'told again'
+            down.unlink()
+            # The same process connects it: with no new session and no restart.
+            wait('it is back', lambda: x.texts('Connected again: notes.'), 30)
+            x.say('/goal clear', control={'command': '/goal', 'args': 'clear'})
+            wait('the goal is over', lambda: x.texts('Goal cleared'))
+            assert turn('Work four') == (0, ('configured', True)), history(x)
+            time.sleep(6)
+            assert (len(x.texts('which did not connect')), len(x.texts('Connected again'))) == (1, 1), 'told again'
+
+
+def server_slow():
+    """One that needs more than a new Claude gets: the turns go without it and
+    the process that is connecting it is never replaced."""
+    core = {'automatic_limit': 99, 'human_goal_limit': 99, 'wait_backoff_ms': 0}
+    slow = {'name': 'notes', **SERVER, 'args': [MCP_SERVER, '--slow', '26']}
+    with topic('claude-agent-sdk', lambda root: {'mcp_servers': listed(root, [slow])}, core=core, alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        line, pids = 'were not connected when this message was sent: notes.', set()
+
+        def went_on():
+            got = [line in t for t in history(x) if 'Continue working on the goal' in t]
+            if got:
+                pids.add((x.root / 'entry' / 'adapter' / 'claude.pid').read_text())
+            return got
+        goal = 'Polish it [fixture:slow=700]'
+        x.say(f'/goal {goal}', control={'command': '/goal', 'args': goal})
+        wait('continuations with it', lambda: went_on().count(False) > 2, 60)
+        got = went_on()
+        assert got[0] and got == sorted(got, reverse=True), got
+        assert len(pids) == 1, f'the process was replaced: {pids}'
+        wait('the person knows both', lambda: x.texts('Connected again: notes.'), 30)
+        assert (len(x.texts('did not connect: notes.')), len(x.texts('Connected again'))) == (1, 1)
+
+
+def stopped_by_quota():
+    with topic('claude-agent-sdk') as x:
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        [native] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        session = native.stem.removeprefix('native-')
+        [transcript] = x.root.glob(f'**/{session}.jsonl')
+        agents = transcript.with_suffix('') / 'subagents'
+        agents.mkdir(parents=True)
+        cut = {'type': 'assistant', 'error': 'rate_limit'}
+        for name, rows in (('a1cut2', [{'type': 'assistant'}, cut]), ('b1went3', [cut, {'type': 'assistant'}]), ('c1cut4', [cut])):
+            (agents / f'agent-{name}.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            time.sleep(0.05)
+        x.say('Work two')
+        wait('the answer', lambda: settled(x, 'Work two'))
+        assert not given(x, 'a1cut2'), 'named with no cut'
+        x.say('Work three [fixture:quota_after_work]')
+        wait('the notice of the cut', lambda: x.texts('nothing is sent again automatically'))
+        x.say('Work four')
+        wait('the answer', lambda: settled(x, 'Work four'))
+        [prompt] = [t for t in history(x) if 'Work four' in t]
+        assert 'stopped at that boundary: c1cut4, a1cut2. Resume' in prompt, prompt
+
+
+def status(x):
+    before = len(x.texts('Status of'))
+    x.say('/status', control={'command': '/status', 'args': ''})
+    return wait('its status', lambda: x.texts('Status of')[before:])[0].splitlines()
+
+
+def another_version():
+    with topic('claude-agent-sdk', alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        state = x.root / 'entry' / 'adapter'
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        qualified = x.health()['harness']['qualified']
+        assert x.health()['harness']['version'] == qualified and not any('Harness version' in line for line in status(x))
+        (state / 'claude-version').write_text('9.9.9')
+        x.restart()
+        x.say('Work two')  # The turn runs.
+        wait('the answer', lambda: settled(x, 'Work two'))
+        [opened] = wait('the alert', lambda: published(x), 30)
+        assert (opened['phase'], opened['processing_state']) == ('harness_version', 'open'), opened
+        assert '9.9.9' in opened['summary'] and qualified in opened['summary'] and 'claude_tasks_real.py' in opened['action'], opened
+        assert x.health()['harness']['version'] == '9.9.9', x.health()['harness']
+        assert f'Harness version: 9.9.9, not the qualified one ({qualified})' in status(x), status(x)
+        x.restart()
+        x.say('Work three')
+        wait('the answer', lambda: settled(x, 'Work three'))
+        time.sleep(6)
+        assert len(published(x)) == 1, 'an alert for each start'
+        # It is no reason not to go back to an earlier entry.
+        x.entry.kill()
+        x.entry.wait(10)
+        p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+        assert json.loads(p.stdout) == {'ok': True, 'blockers': []}, p.stdout
+        assert 'harness_version' not in (x.root / 'entry' / 'alerts.json').read_text()
+        (state / 'claude-version').unlink()
+        x.restart()
+        x.say('Work four')
+        wait('its end', lambda: len(published(x)) == 2, 30)
+        assert published(x)[1]['processing_state'] == 'resolved', published(x)
+        assert not x.texts('9.9.9') or all('Status of' in t for t in x.texts('9.9.9')), 'the person was told'
+
+
+def offered():
+    with topic('claude-agent-sdk') as x:
+        assert 'Context: the harness has told none' in status(x)
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        lines = status(x)
+        for line in ('Context: 1% used (15 of 200000 tokens)', 'Models it offers: default, one, two',
+                     "The harness's own commands (2, not run from here): compact, context"):
+            assert line in lines, (line, lines)
+
+
+@contextlib.contextmanager
+def codex_home(path):
+    was = os.environ.get('CODEX_HOME')
+    os.environ['CODEX_HOME'] = str(path)
+    try:
+        yield
+    finally:
+        os.environ.pop('CODEX_HOME')
+        if was is not None:
+            os.environ['CODEX_HOME'] = was
+
+
+def home_grants():
+    with tempfile.TemporaryDirectory(prefix='core-grants-') as tmp:
+        grants = pathlib.Path(tmp)
+        grant = grants / '8.json'
+        grant.write_text(json.dumps({'schema': 'daimon.home-topic-publisher/v1', 'topic': '0' * 24,
+                                     'authorization': 'k' * 43, 'expires': int(time.time()) + 600}))
+        grant.chmod(0o600)
+        home = {'name': 'home', **SERVER, 'custody': {
+            'kind': 'home_publisher', 'chat_id': CHAT, 'base': 'https://home.example.org', 'grants': str(grants)}}
+        for thread, state in ((8, 'configured'), (9, 'left_out')):
+            with topic('codex', lambda root: {'mcp_servers': listed(root, [home])}, thread=thread, standing_identity=standing) as x:
+                x.say('Publish it')
+                wait('the answer', lambda x=x: settled(x, 'Publish it'))
+                report = json.loads((x.root / 'entry' / 'adapter' / 'mcp-servers.json').read_text())['servers']
+                assert [(s['name'], s['state']) for s in report] == [('home', state)], report
+                assert ('home' in used(x)) == (state == 'configured'), used(x)
+                # The one without it is told that it has none.
+                [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+                assert ('this topic has no Home publisher' in native['identity']) == (state == 'left_out'), native['identity']
+                if state == 'configured':
+                    line = used(x)['home']['command']
+                    assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
+
+
+@contextlib.contextmanager
+def pooled(*keys):
+    """A Claude topic paid by the seats of a pool, though `keys` offer another
+    way; yields the pool and the topic."""
+    from pool_checks import Pool
+    pool = Pool(BIN, 'claude-agent-sdk')
+
+    def paid(root):
+        args = entry_adapter(BIN, 'claude-agent-sdk')['args']
+        more = [a for o in pool.options() for a in ('--option', o)] + [a for k in [f'HOME={pool.root}', *keys] for a in ('--env', k)]
+        return {'args': [*args, *more]}
+    try:
+        with topic('claude-agent-sdk', paid) as x:
+            yield pool, x
+    finally:
+        pool.done()
+
+
+def seat():
+    keys = ['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
+            'CLAUDE_CODE_OAUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1']
+    with pooled(*keys) as (pool, x):
+        state, slots = x.root / 'entry' / 'adapter', []
+        for when in ('at first', 'after a restart'):
+            x.say(f'Work {when}')
+            wait(f'{when}: the answer', lambda when=when: settled(x, f'Work {when}'))
+            env = json.loads((state / 'claude-env.json').read_text())
+            slot = json.loads((state / 'seat.json').read_text())['slot']
+            assert env['CLAUDE_CONFIG_DIR'] == str(pool.seat(slot)), env['CLAUDE_CONFIG_DIR']
+            named = {k.split('=')[0] for k in keys}
+            assert not named & set(env), sorted(named & set(env))
+            assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+            slots.append(slot)
+            x.restart()
+        assert slots[0] == slots[1], slots
+
+
+POOL_TOOLS = pathlib.Path(__file__).resolve().parents[2] / 'adapters' / 'claude'
+
+
+def sibling(name):
+    """The stand-ins of the pool tools' own tests, not written twice."""
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), POOL_TOOLS / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def beside(run):
+    """`run(pool, login, serve, slot)` beside a topic of the new core that has the
+    seat `slot`: `login` writes a seat's login, `serve` starts a program of the
+    pool. The topic goes on afterwards in the same session and seat."""
+    ran = []
+    with pooled() as (pool, x):
+        def login(slot, seconds):
+            path = pool.seat(slot) / '.credentials.json'
+            path.write_text(json.dumps({'claudeAiOauth': {'accessToken': f'token-{slot}', 'expiresAt': int((time.time() + seconds) * 1000)}}))
+            path.chmod(0o600)
+
+        def serve(name, config, door):
+            path = pool.root / f'{name}.json'
+            path.write_text(json.dumps({'pool': str(pool.file), 'state': str(pool.root / f'{name}-state'), **config}))
+            path.chmod(0o600)
+            ran.append(subprocess.Popen([sys.executable, '-B', str(POOL_TOOLS / f'{name}.py'), 'serve', str(path)]))
+            wait(f'{name} serves', door.exists)
+
+        def mine():
+            return json.loads((x.root / 'entry' / 'adapter' / 'seat.json').read_text())['slot']
+        for s in ('s1', 's2', 's3'):
+            login(s, 3600)
+        try:
+            x.say('First work')
+            wait('its first answer', lambda: settled(x, 'First work'))
+            slot = mine()
+            run(pool, login, serve, slot)
+            x.restart()
+            x.say('Second work')
+            wait('it goes on', lambda: settled(x, 'Second work'))
+            assert mine() == slot and given(x, 'First work') == given(x, 'Second work') == 1, (mine(), slot, history(x))
+            assert len(list((x.root / 'entry' / 'adapter').glob('native-*.json'))) == 1, 'another session'
+        finally:
+            for p in ran:
+                p.kill()
+                p.wait(10)
+
+
+def claude_of(pool, script):
+    """The pool's own Claude: `script` where it is asked for a turn, else what
+    it says of the seat's login."""
+    known = pathlib.Path(json.loads(pool.file.read_text())['binary'])
+    turn, login = pool.root / 'claude-turn', pool.root / 'claude-login'
+    turn.write_text(script)
+    login.write_text(known.read_text())
+    known.write_text(f'#!/bin/sh\ncase "$1" in auth) exec {login} "$@";; esac\nexec {turn} "$@"\n')
+    for path in (turn, login):
+        path.chmod(0o755)
+
+
+def owner_call():
+    """A small call of an owner's component, with no conversation."""
+    kit = sibling('pool-call-test')
+
+    def run(pool, login, serve, slot):
+        claude_of(pool, kit.FAKE)
+        for s in ('s1', 's2', 's3'):
+            (pool.seat(s) / 'mode').write_text('ok')
+        door = pool.root / 'calls' / 'memory.sock'
+        serve('pool-call', {'callers': {'memory': {'socket': str(door), 'dailyCap': 1}}}, door)
+        said = kit.caller.client(door, kit.request('memory_0', 'work_0'))
+        assert said['state'] == 'complete' and [a['probability'] for a in said['answers']] == [0.9, 0.1], said
+        calls = {s: (pool.seat(s) / 'calls').exists() for s in ('s1', 's2', 's3')}
+        assert calls == {s: s == said['slot'] for s in calls}, (calls, said['slot'])
+        again = kit.caller.client(door, kit.request('memory_0'))
+        assert again['state'] == 'rejected' and again['code'] == 'daily_cap', again
+    beside(run)
+
+
+def lent_seat():
+    """A body of another machine, which has no login: its request reaches the
+    provider with a seat's, and its placeholder does not."""
+    kit = sibling('seat-proxy-test')
+
+    def run(pool, login, serve, slot):
+        provider = kit.http.server.ThreadingHTTPServer(('127.0.0.1', 0), kit.Provider)
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        door = pool.root / 'bodies' / 'far.sock'
+        serve('seat-proxy', {'perSlot': 4, 'upstream': {'host': '127.0.0.1', 'port': provider.server_address[1], 'tls': False},
+                             'bodies': {'far': {'socket': str(door), 'dailyRequests': 5}}}, door)
+        try:
+            for _ in range(2):
+                line = kit.UnixHTTPConnection(str(door))
+                line.request('POST', '/v1/messages', body=b'{"model":"x"}', headers={
+                    'Authorization': 'Bearer placeholder', 'Content-Type': 'application/json',
+                    'x-claude-code-session-id': '11111111-2222-3333-4444-555555555555'})
+                answer = line.getresponse()
+                assert answer.status == 200 and b'"ok"' in answer.read(), answer.status
+                line.close()
+        finally:
+            provider.shutdown()
+            provider.server_close()
+        with_seat = {s['auth'] for s in kit.Provider.seen}
+        assert len(kit.Provider.seen) == 2 and len(with_seat) == 1, kit.Provider.seen
+        assert with_seat <= {f'Bearer token-{s}' for s in ('s1', 's2', 's3')}, with_seat
+        assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+    beside(run)
+
+
+RENEWS = f"""#!{sys.executable}
+import json, os, pathlib, time
+here = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+(here / 'renewed').touch()
+kept = json.loads((here / '.credentials.json').read_text())
+kept['claudeAiOauth']['expiresAt'] = int((time.time() + 28800) * 1000)
+(here / '.credentials.json').write_text(json.dumps(kept))
+"""
+
+
+def idle_logins():
+    """What the timer runs: the seat whose login is about to end is renewed by
+    Claude itself, and no other is touched."""
+    def run(pool, login, serve, slot):
+        idle = next(s for s in ('s1', 's2', 's3') if s != slot)
+        claude_of(pool, RENEWS)
+        login(idle, 60)
+
+        def refresh():
+            p = subprocess.run([sys.executable, '-B', str(POOL_TOOLS / 'account-pool.py'), 'refresh-idle', str(pool.file)],
+                               capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, p.stderr
+            return {s['slot']: s['action'] for s in json.loads(p.stdout)['slots']}
+        assert refresh() == {s: 'refreshed' if s == idle else 'not_due' for s in ('s1', 's2', 's3')}
+        assert [s for s in ('s1', 's2', 's3') if (pool.seat(s) / 'renewed').exists()] == [idle], idle
+        assert set(refresh().values()) == {'not_due'}
+    beside(run)
+
+
+STANDING = 'I am Test, and this is who I am.'
+PICTURE = b'\x89PNG\r\n\x1a\n not really'
+
+
+SKILLS = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'core' / 'shared_skills_mcp.py'
+
+
+def selected(root, plugins=True):
+    """What the owner selected, in their own files: skills and servers. A
+    harness that loads no plugins has the skills from a server of the list."""
+    skill = root / 'skills' / 'boats'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: boats\ndescription: For boats\n---\nRow gently.')
+    skill.parent.chmod(0o700)
+    servers = [{'name': 'dmk', **SERVER}, {'name': 'drive', **SERVER, 'tools': ['digest']}]
+    if plugins:
+        return {'plugins': [str(root / 'skills')], 'mcp_servers': listed(root, servers)}
+    server = {'name': 'shared_skills', 'command': '/usr/bin/python3', 'args': ['-I', '-B', str(SKILLS), '--skills', str(root / 'skills')]}
+    return {'mcp_servers': listed(root, [*servers, server])}
+
+
+def standing(root):
+    path = root / 'identity.md'
+    path.write_text(STANDING)
+    path.chmod(0o600)
+    return str(path)
+
+
+def workers(x):
+    """The adapters the entry runs now."""
+    mine = own_processes.find(x.root, name='daimon-[a-z-]*adapter')
+    return [p for p in mine if pathlib.Path(f'/proc/{p}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(x.entry.pid)]
+
+
+def as_the_old_worker(route, options, evidence, plugins=False):
+    """`evidence(state, record)` reads from the harness's own record what it
+    was given, as (servers, skills, model, effort, pictures)."""
+    def adapter(root):
+        made = entry_adapter(BIN, route)
+        more = [a for o in options for a in ('--option', o)]
+        return {**selected(root, plugins), 'args': [*made['args'], *more]}
+    with topic(route, adapter, standing_identity=standing) as x:
+        state = x.root / 'entry' / 'adapter'
+        x.say('First, with a skill [fixture:skill=boats]')
+        wait('the first answer', lambda: settled(x, 'First, with a skill'))
+        served = workers(x)
+        x.bot.files['pic'] = PICTURE
+        x.say(photo=[{'file_id': 'pic', 'file_size': len(PICTURE), 'width': 1, 'height': 1}], caption='Look at it')
+        wait('the second answer', lambda: settled(x, 'Look at it'))
+        assert len(served) == 1 and workers(x) == served, f'another worker: {served}, {workers(x)}'
+        [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
+        assert (given(x, 'First, with a skill'), given(x, 'Look at it')) == (1, 1), history(x)
+        assert STANDING in (record.get('identity') or ''), record.get('identity')
+        assert not any(STANDING in text for text in history(x)), 'the identity at the rank of a message'
+        servers, skills, model, effort, pictures = evidence(state, record, x)
+        assert set(servers) == {'daimon', 'dmk', 'drive', *([] if plugins else ['shared_skills'])}, servers
+        assert skills, 'the shared skills did not reach it'
+        assert (model, effort) == (dict(o.split('=') for o in options).get('model'), dict(o.split('=') for o in options).get('effort')), (model, effort)
+        assert pictures == 1, f'{pictures} pictures'
+
+
+def chosen_only(route, evidence):
+    """What stands for the old Antigravity worker's provider gate, which let a
+    turn reach the model only with the tools and the model selected: with
+    another model nothing is given to the harness and the person is told why;
+    the message waits and is given once with the right one."""
+    good = ['--option', 'model=gemini-4-carbon', '--option', 'effort=high']
+    servers = [{'name': 'drive', **SERVER, 'tools': ['digest']}, {'name': 'elsewhere', **SERVER, 'harnesses': ['claude']}]
+    with topic(route, lambda root: {'args': [*entry_adapter(BIN, route)['args'], *good], 'mcp_servers': listed(root, servers)},
+               core={'retry_backoff_ms': 300}) as x:
+        ask = 'Use them [fixture:asks=drive/digest+drive/other+elsewhere/digest+unlisted/digest]'
+        x.say(ask)
+        wait('the first answer', lambda: settled(x, 'Use them'))
+        evidence(x.root / 'entry' / 'adapter')
+        path = x.root / 'entry.json'
+        right = path.read_text()
+        path.write_text(right.replace('model=gemini-4-carbon', 'model=gemini-0-nobody'))
+        x.restart()
+        x.say('With another model')
+        [told] = wait('the person is told', lambda: x.texts('gemini-0-nobody'))
+        time.sleep(3)
+        assert given(x, 'With another model') == 0 and not settled(x, 'With another model'), (told, history(x))
+        path.write_text(right)
+        x.restart()
+        wait('its answer with the right one', lambda: settled(x, 'With another model'), 60)
+        assert given(x, 'With another model') == 1, history(x)
+
+
+def agy_asked(state):
+    [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
+    yes, no = ['allow_once'] * 2, ['reject_once'] * 2
+    asked = {k: v for k, v in record['asked'].items() if '/' in k}
+    assert asked == {'drive/digest': yes, 'drive/other': no, 'elsewhere/digest': no, 'unlisted/digest': no}, asked
+    assert record['asked']['malformed'] == 'reject_once', record['asked']
+    config = record['prompts'][-1]['config']
+    assert (config['model'], config['thought_level']) == ('gemini-4-carbon', 'high'), config
+
+
+def by_tool(x):
+    """The agent listed the skills and read one, with the server it was given."""
+    return any('For boats' in text for text in x.texts('Row gently.'))
+
+
+def agy_given(state, record, x):
+    config = record['prompts'][-1]['config']
+    return (record['opened'][-1][2], by_tool(x), config['model'], config['thought_level'],
+            sum(len(p['images']) for p in record['prompts']))
+
+
+def muse_given(state, record, x):
+    return (json.loads((state / 'mcp-used.json').read_text()), by_tool(x), None, None, sum(map(len, record['images'])))
+
+
+def agy_sdk_given(state, record, x):
+    config = json.loads((state / 'localharness-config.json').read_text())
+    skills = [p for d in config.get('skillsPaths', []) for p in pathlib.Path(d).glob('*/SKILL.md') if p.parent.name == 'boats']
+    models = json.dumps(config)
+    assert [s.get('enabledTools') for s in config['mcpServers'] if s['name'] == 'drive'] == [['digest']], config['mcpServers']
+    return ([s['name'] for s in config['mcpServers']], skills,
+            'gemini-4-carbon' if 'gemini-4-carbon' in models else None, 'high' if '"high"' in models.lower() else None,
+            sum(part == ['media'] for parts in record['parts'] for part in parts))
+
+
+OLD_CLAUDE = """
+import { writeFileSync } from 'node:fs';
+const [turn, sdk, out, options] = process.argv.slice(1);
+const { runClaudeTurn } = await import(turn);
+let given;
+const body = JSON.parse(options).body;
+const outcome = await runClaudeTurn({
+  query: (q) => { given = q.options; throw new Error('seen'); },
+  broker: { server: { type: 'sdk', name: 'matrix' }, readStatus: async () => body.status },
+  expectedBody: body.expected, toolNames: ['daimon_status'],
+  input: { id: '00000000-0000-4000-8000-000000000001', sessionId: '00000000-0000-4000-8000-000000000002', text: 'x' },
+  profile: { ...JSON.parse(options).profile, env: { HOME: '/nowhere' } }, beforeSubmit: async () => false,
+});
+if (!given) throw new Error(`the old worker asked nothing: ${JSON.stringify(outcome)}`);
+const { hooks, abortController, env, mcpServers, ...rest } = given;
+writeFileSync(out, JSON.stringify({ ...rest, env, hooks: Object.keys(hooks), mcpServers: Object.keys(mcpServers) }));
+"""
+
+
+def as_the_old_claude():
+    """The options the old engine's turn gives the Agent SDK, against the
+    command line of the Claude the production entry runs."""
+    repo = pathlib.Path(__file__).resolve().parents[2]
+
+    def adapter(root):
+        made = entry_adapter(BIN, 'claude-agent-sdk')
+        return {**selected(root), 'args': [*made['args'], '--option', 'model=claude-test', '--option', 'effort=high',
+                                           '--option', 'auto-memory=off']}
+    with topic('claude-agent-sdk', adapter, standing_identity=standing) as x:
+        state = x.root / 'entry' / 'adapter'
+        x.say('First')
+        wait('the first answer', lambda: settled(x, 'First'))
+        served = workers(x)
+        x.say('Second')
+        wait('the second answer', lambda: settled(x, 'Second'))
+        assert len(served) == 1 and workers(x) == served, 'another worker'
+        argv = json.loads((state / 'claude-argv.json').read_text())
+        now = dict(a[2:].split('=', 1) for a in argv if a.startswith('--') and '=' in a)
+        out = x.root / 'old.json'
+        expected = {'beingRef': 'b', 'embodimentId': 'e', 'incarnationId': 'i', 'manifestHash': 'm'}
+        status = {'schema': 'dm.runtime.status/v1', 'integrity': 'ok', 'being_ref': 'b', 'manifest_hash': 'm',
+                  'local_origin': {'embodiment_id': 'e', 'incarnation_id': 'i'}}
+        profile = {'binary': str(repo / 'tests/native_fixtures/claude_sdk_cli'), 'cwd': str(x.root), 'model': 'claude-test', 'effort': 'high',
+                   'cliVersion': '1', 'fullAccess': True, 'nativeCatalog': True, 'persistSession': True, 'standingIdentity': STANDING,
+                   'sharedSkills': {'path': str(x.root / 'skills'), 'names': ['compaii-shared:boats']}}
+        ran = subprocess.run(['node', '--input-type=module', '-e', OLD_CLAUDE, str(repo / 'adapters/claude/turn.mjs'), '-', str(out),
+                              json.dumps({'profile': profile, 'body': {'expected': expected, 'status': status}})],
+                             capture_output=True, text=True, timeout=30)
+        assert out.exists(), ran.stdout + ran.stderr
+        old = json.loads(out.read_text())
+        settings = json.loads(now['settings'])
+        plugins = [argv[i + 1] for i, a in enumerate(argv) if a == '--plugin-dir']
+        [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
+        servers = set(json.loads(now['mcp-config'])['mcpServers'])
+        # Every option of the old turn, with what stands for it here. One the
+        # old turn gives and this list does not name fails the scenario.
+        same = {
+            'cwd': os.path.realpath(record['cwd']) == os.path.realpath(x.observe()['conversations'][0]['workspace']),
+            'pathToClaudeCodeExecutable': True,  # the fixture itself, in both
+            'model': now['model'] == old['model'] == 'claude-test',
+            'effort': now['effort'] == old['effort'] == 'high',
+            'sessionId': bool(now['session-id']),
+            'persistSession': '--no-session-persistence' not in argv,
+            'systemPrompt': STANDING in record['identity'] and STANDING in old['systemPrompt']['append'],
+            'settingSources': now['setting-sources'] == ','.join(old['settingSources']) == '',
+            # Claude's sandbox is off unless a settings file turns it on, and none is read.
+            'settings': old['settings'] == {**settings, 'sandbox': {'enabled': False}},
+            'plugins': len(old['plugins']) == len(plugins) == 1,
+            # The plugin folder given here holds the chosen skills and no other.
+            'skills': [f'compaii-shared:{p.name}' for p in (pathlib.Path(plugins[0]) / 'skills').iterdir()] == old['skills'],
+            'strictMcpConfig': '--strict-mcp-config' in argv and old['strictMcpConfig'] is True,
+            'tools': old['tools'] == {'type': 'preset', 'preset': 'claude_code'} and 'tools' not in now,
+            # Claude has these two only when they are named.
+            'allowedTools': now['allowedTools'].split(',') == ['Glob', 'Grep', 'mcp__dmk', 'mcp__drive']
+            and old['allowedTools'][:2] == ['Glob', 'Grep'],
+            'disallowedTools': now['disallowedTools'].split(',') == old['disallowedTools'],
+            'permissionMode': now['permission-mode'] == old['permissionMode'] == 'bypassPermissions',
+            'allowDangerouslySkipPermissions': old['allowDangerouslySkipPermissions'] is True,  # the mode above, in the SDK
+            'permissionPrompts': old['permissionPrompts'] == 'none' and not any(a.startswith('--permission-prompt-tool') for a in argv),
+            # The old one runs Claude's own goal loop without check-ins; here the
+            # core holds the goal and gives each continuation.
+            'env': set(old['env']) == {'HOME', 'CLAUDE_CODE_GOAL_CHECKIN_MINUTES'},
+            # The blocking waits are capped in both, by hooks before and after each tool.
+            'hooks': set(old['hooks']) <= set(record['hooks']),
+            'mcpServers': servers == {'daimon', 'dmk', 'drive'},
+        }
+        assert set(old) == set(same), f'not compared: {set(old) ^ set(same)}'
+        assert all(same.values()), ([k for k, v in same.items() if not v], argv, old)
+        assert '--include-partial-messages' in argv, argv
+
+
+def told_of_failures():
+    with Topic(alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        failing_turns(x, 2)
+        time.sleep(6)
+        assert not x.texts('several times in a row'), 'told before the third'
+        x.say('Work 3 [fixture:quota_after_work]')
+        [told] = wait('the person is told', lambda: x.texts('several times in a row'), 30)
+        assert 'usage limit' in told and 'Your messages are kept' in told and 'once the limit resets' in told, told
+        # The notice of the message itself rules on sending it again.
+        assert 'send it again' not in told and 'the notice of each' in told, told
+        assert x.texts('nothing is sent again automatically'), 'no notice of the message'
+        x.restart()
+        x.say('Work 4 [fixture:quota_after_work]')
+        time.sleep(8)
+        assert len(x.texts('several times in a row')) == 1, 'told again'
+        x.say('All good now')
+        wait('the all-clear', lambda: x.texts('is answering again'), 30)
+        x.restart()
+        time.sleep(7)
+        counts = len(x.texts('several times in a row')), len(x.texts('is answering again')), len({p['incident_id'] for p in published(x)})
+        assert counts == (1, 1, 1), counts
+
+
+if __name__ == '__main__':
+    run([('G Claude: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('claude-agent-sdk')),
+         ('G Codex: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('codex')),
+         ('G Antigravity: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('acp-antigravity')),
+         ('G Muse: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('acp-muse')),
+         ('G Claude: its session and the owner are told the same goal, whoever set it', lambda: goal_reported('claude-agent-sdk')),
+         ('G Codex: its session, the owner and the native thread have the same goal, whoever set it', lambda: goal_reported('codex')),
+         ('L Antigravity: a goal gets one turn after each completed one, until the brake or its end', lambda: goal_loop('acp-antigravity')),
+         ('L Muse: a goal gets one turn after each completed one, until the brake or its end', lambda: goal_loop('acp-muse')),
+         ('N Claude: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('claude-agent-sdk')),
+         ('N Codex: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('codex')),
+         ('N Antigravity: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-antigravity')),
+         ('N Muse: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-muse')),
+         ('N Antigravity SDK: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('agy-sdk')),
+         ('K Claude: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('claude-agent-sdk')),
+         ('K Codex: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('codex')),
+         ('K Antigravity: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-antigravity')),
+         ('K Antigravity SDK: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('agy-sdk')),
+         ('K Muse: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-muse')),
+         ('K Claude: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('claude-agent-sdk')),
+         ('K Codex: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('codex')),
+         ('K Antigravity: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('acp-antigravity')),
+         ('K Antigravity SDK: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('agy-sdk')),
+         ('K Muse: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('acp-muse')),
+         ('N Muse: past its threshold a session goes on in a new one with the checkpoint and the goal, also after a restart', lean_seed),
+         ('C Claude: its session asks another conversation and rules its own goal', lambda: controller('claude-agent-sdk')),
+         ('C Codex: its session asks another conversation and rules its own goal', lambda: controller('codex')),
+         ('C Antigravity: its session asks another conversation and rules its own goal', lambda: controller('acp-antigravity')),
+         ('C Muse: its session asks another conversation and rules its own goal', lambda: controller('acp-muse')),
+         ('M Claude: every session of the topic has the servers of its list', lambda: servers('claude-agent-sdk')),
+         ('M Codex: every session of the topic has the servers of its list', lambda: servers('codex')),
+         ('M Claude: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('claude-agent-sdk')),
+         ('M Codex: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('codex')),
+         ("X Codex: its session reads the tribe's inbox and answers as the body it has the grant of, and as no other", tribe_mail),
+         ('Y Claude: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('claude-agent-sdk')),
+         ('Y Codex: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('codex')),
+         ('Y Antigravity: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('acp-antigravity')),
+         ('Y Antigravity SDK: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('agy-sdk')),
+         ('Y Muse: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('acp-muse')),
+         ('Y Codex: a memory writer its own configuration defines too signs nothing either while the body is not verified',
+          lambda: body_unverified('codex', defined_too=True)),
+         ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
+         ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
+         ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),
+         ('P Claude: a body with no login is lent a seat of its pool, and the topic keeps its own', lent_seat),
+         ('P Claude: the login of an idle seat of its pool is renewed, and the topic keeps its own', idle_logins),
+         ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),
+         ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
+         ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
+         ('V Claude: another version than the qualified one is one alert, and shows in /status and health', another_version),
+         ('S Claude: /status tells the context used, the models and the commands', offered),
+         *((f'R {name}: a held request waits for its file and is sent once', lambda r=r: held(r)) for name, r in ROUTES),
+         *((f'B {name}: the owner binds the earlier session again', lambda r=r: bound_again(r)) for name, r in ROUTES),
+         ('W Claude: its process has what the old engine gave it, in one worker', as_the_old_claude),
+         ('W Antigravity: its agent has what the old engine gave it, in one worker',
+          lambda: as_the_old_worker('acp-antigravity', ['model=gemini-4-carbon', 'effort=high'], agy_given)),
+         ('W Antigravity: a turn has the tools of its list and the model chosen, and with another model nothing is given to it',
+          lambda: chosen_only('acp-antigravity', agy_asked)),
+         ('W Antigravity SDK: its harness has what the old engine gave it, in one worker',
+          lambda: as_the_old_worker('agy-sdk', ['model=gemini-4-carbon', 'effort=high'], agy_sdk_given, plugins=True)),
+         ('W Muse: its agent has what the old engine gave it, in one worker', lambda: as_the_old_worker('acp-muse', [], muse_given)),
+         ('E Claude: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('claude-agent-sdk')),
+         ('E Codex: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('codex')),
+         ('E Antigravity: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('acp-antigravity')),
+         ('E Muse: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('acp-muse')),
+         ('O Claude: a question is answered once, and so is the turn the entry died in', lambda: answered_once('claude-agent-sdk')),
+         ('O Codex: a question is answered once, and so is the turn the entry died in', lambda: answered_once('codex')),
+         ('O Antigravity: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-antigravity')),
+         ('O Antigravity SDK: a question is answered once, and so is the turn the entry died in', lambda: answered_once('agy-sdk')),
+         ('O Muse: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-muse')),
+         ('F a failure streak is told once to the person, and its end', told_of_failures)])

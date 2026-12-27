@@ -577,6 +577,25 @@ pub(super) async fn handle_socket(app: &App, request: &Value) -> Result<Value> {
             return Ok(json!({"id":old.id,"state":old.state,"duplicate":true}));
         }
     }
+    // #1785: the new core owns the Tribu conversation: the request is
+    // journaled for it (once, by its source id), never this engine's turn.
+    if super::new_core::owned_by_new(app, p.key()) {
+        if retry {
+            bail!("The new core owns this conversation; it never retries uncertain work");
+        }
+        let record = source(&app.shared, source_id)
+            .await?
+            .context("Tribu source no longer actionable")?;
+        return super::new_core::journal_tribe(app, p.key(), source_id, &record);
+    }
+    // Switched off, only a Claude-served general keeps it for later (its
+    // delivery journal); anywhere else it stays with its producer.
+    if app.shared.engine_flag.old_engine_off()
+        && (p.mode != TribuMode::Interaction
+            || super::general::claude(&app.shared, p.key()).is_none())
+    {
+        bail!("The old engine is switched off: the source was not taken");
+    }
     if p.mode == TribuMode::Interaction {
         if retry {
             bail!("Integrated ingress observes exact originals; it never retries uncertain work");
@@ -643,6 +662,7 @@ pub(super) async fn handle_socket(app: &App, request: &Value) -> Result<Value> {
             .sender
             .send(QueuedTurn {
                 flag_return: None,
+                heartbeat_fence: None,
                 request,
                 chat_kind: "private".into(),
                 update_id: None,

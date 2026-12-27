@@ -27,6 +27,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod acceptance;
+mod bot;
+mod commands;
+mod gateway;
 mod handover;
 mod intent;
 mod journal;
@@ -41,10 +45,19 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use bot::BotBudget;
+pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};
+pub use gateway::{
+    GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
+    stage_gateway_file,
+};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-pub use obligation::{EffectAdmission, Obligation, ObligationEvent, Request, request_content};
+pub use obligation::{
+    EffectAdmission, OVER_MATRIX, Obligation, ObligationEvent, Request, TakenConsultation,
+    request_content,
+};
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four
 // inputs from its records), `declared_disposition` the rule applied to a
@@ -53,7 +66,7 @@ pub use result::{
     Declaration, Disposition as EventKind, disposition as declared_disposition,
     rule as disposition, split as declaration,
 };
-pub use store::FlagStore;
+pub use store::{FlagStore, Held, canonical_key, explicit_key};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -128,6 +141,22 @@ impl fmt::Display for ConversationKey {
     }
 }
 
+/// What waits for a conversation of the new engine
+/// ([`FlagStore::waiting`]): counts, never what it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Waiting {
+    /// The conversation.
+    pub conversation: ConversationKey,
+    /// The new engine owns it since it was created: it never moved.
+    pub born_here: bool,
+    /// Journal items its entry has not applied.
+    pub items: u64,
+    /// When the oldest came (milliseconds).
+    pub since: u64,
+    /// The name it is registered under.
+    pub name: Option<String>,
+}
+
 /// Who owns a conversation now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owner {
@@ -182,6 +211,10 @@ pub enum FlagError {
         /// Where the handover is.
         at: Step,
     },
+    /// Its acceptance report does not speak for the conversation any more, or
+    /// a word of it served another move: the owner did not change.
+    #[error("{0} does not go to the new core: {1}")]
+    Unaccepted(String, String),
     /// The conditional write found owner, revision or position changed.
     #[error("conversation {0}: owner, revision or journal position changed; nothing was written")]
     Conflict(ConversationKey),
@@ -192,6 +225,13 @@ pub enum FlagError {
     /// An obligation or event id already names other content.
     #[error("obligation {0}: another content under the same id")]
     ObligationConflict(String),
+    /// A delivery handed to the Gateway under the same conversation and id
+    /// carries other content (#1785): nothing was written.
+    #[error("conversation {0}: delivery {1} was handed with other content")]
+    DeliveryConflict(ConversationKey, String),
+    /// A file of a Gateway delivery could not be staged or read whole.
+    #[error("gateway file: {0}")]
+    File(String),
     /// Verify was not clean: the conversation stays on its engine.
     #[error("conversation {0}: verify was not clean")]
     VerifyNotClean(ConversationKey),

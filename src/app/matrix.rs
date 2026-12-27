@@ -7,8 +7,10 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+pub(super) mod commission;
 mod foreground;
 mod members;
+mod publication;
 pub(super) use foreground::{authenticate_foreground_body, foreground_turn_body};
 pub(super) use members::historical_name;
 
@@ -85,6 +87,14 @@ pub(super) async fn response_tool(
         !closed.is_cancelled() && (!command.mutates() || !app.shared.shutdown.is_cancelled()),
         "Native response caller closed"
     );
+    // A reply is heartbeat producer state (#1823 review): prepared, sent and
+    // its outcome recorded under one direct admission taken under this
+    // engine's ownership and no migration hold. While it is held no handover
+    // reaches rest, so a send already started drains here with its actual
+    // receipt or its uncertainty, never resent to resolve it.
+    let flag = &app.shared.engine_flag;
+    let pass = super::heartbeat::fence::begin(flag, &app.shared.store, human, key)?;
+    let _admitted = super::heartbeat::fence::admit(flag, &app.shared.store, pass)?;
     let prepared = app.shared.store.matrix_response_prepare(
         human,
         key,
@@ -140,6 +150,7 @@ struct Inspect {
     inbox_next: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn tool(
     app: &App,
     key: SessionKey,
@@ -148,6 +159,7 @@ pub(super) async fn tool(
     args: Value,
     closed: &CancellationToken,
     prepare: bool,
+    written: Option<crate::interaction::SourceInput>,
 ) -> Result<Value> {
     let profile = super::routing::profile(&app.shared)?;
     if profile.entry() != key || profile.human_id != human || profile.matrix_transport.is_none() {
@@ -185,6 +197,11 @@ pub(super) async fn tool(
                 },
                 channel_id: channel.into(),
             };
+            // The shared cursor and its mailbox jobs are heartbeat producer
+            // state (#1823 review): read under a pass, retained only under
+            // the same ownership and hold.
+            let flag = &app.shared.engine_flag;
+            let pass = super::heartbeat::fence::begin(flag, &app.shared.store, human, key)?;
             let (selected, page) = tokio::select! {
                 biased;
                 _=closed.cancelled()=>bail!("Inbox read closed; retained cursor unchanged"),
@@ -198,12 +215,14 @@ pub(super) async fn tool(
             );
             // The same cursor serves the mailbox observation: mail read here
             // still becomes exactly one distribution job for the next admission.
-            return app.shared.store.matrix_inbox_retain_distributed(
-                &selected,
-                page,
-                profile.mailbox_observation(),
-                Utc::now().timestamp_millis(),
-            );
+            return super::heartbeat::fence::commit(flag, &app.shared.store, pass, || {
+                app.shared.store.matrix_inbox_retain_distributed(
+                    &selected,
+                    page,
+                    profile.mailbox_observation(),
+                    Utc::now().timestamp_millis(),
+                )
+            });
         }
         if args.receive_next
             && (args.receive_after.is_some()
@@ -305,7 +324,7 @@ pub(super) async fn tool(
         }
         _ => bail!("Explicit Matrix request relation required"),
     };
-    let selected = app.shared.store.interaction_matrix_prepare(
+    let selected = app.shared.store.interaction_matrix_prepare_of(
         key,
         human,
         native,
@@ -314,6 +333,7 @@ pub(super) async fn tool(
         &target.name,
         &target.destination,
         relation,
+        written,
         closed,
     )?;
     let id = selected["request"]["id"]
@@ -364,6 +384,32 @@ pub(super) async fn tool(
     }
 }
 
+/// The body a transport signs as.
+fn body_of(transport: &MatrixTransportConfig) -> Result<crate::store::MatrixAuthor> {
+    let MatrixDestination::Body {
+        being_ref,
+        embodiment_id,
+    } = &transport.source
+    else {
+        bail!("Native foreground source body required");
+    };
+    Ok(crate::store::MatrixAuthor {
+        being_ref: being_ref.clone(),
+        embodiment_id: embodiment_id.clone(),
+    })
+}
+
+/// The sending body's own host command: the origin's without its fixed
+/// destination (`--we-origin BODY`).
+fn sender_of(origin: &MatrixTransportConfig) -> Result<MatrixTransportConfig> {
+    let mut observe = origin.clone();
+    let end = observe.command.len().checked_sub(2);
+    observe
+        .command
+        .truncate(end.context("Missing origin option")?);
+    Ok(observe)
+}
+
 pub(super) async fn submit_claude_original(
     app: &App,
     cfg: &crate::interaction::InteractionConfig,
@@ -371,7 +417,7 @@ pub(super) async fn submit_claude_original(
     origin: &MatrixTransportConfig,
 ) -> Result<()> {
     use crate::interaction::ForegroundEngine;
-    use crate::store::{PrivateMatrixOrigin, WeOriginal, WeSelection};
+    use crate::store::{PrivateMatrixOrigin, WeSelection};
 
     let store = &app.shared.store;
     let selection = input
@@ -397,19 +443,13 @@ pub(super) async fn submit_claude_original(
         "Private Matrix sender changed"
     );
     let source = json!({"being_ref":being_ref,"embodiment_id":embodiment_id});
-    let mut observe = origin.clone();
-    observe.command.truncate(
-        observe
-            .command
-            .len()
-            .checked_sub(2)
-            .context("Missing origin option")?,
-    );
-    let receiver = &cfg
+    let observe = sender_of(origin)?;
+    let claude = cfg
         .claude_foreground
         .as_ref()
-        .context("Claude is unavailable")?
-        .transport;
+        .context("Claude is unavailable")?;
+    let runs_in = commission::runs_in(app, claude)?;
+    let receiver = &claude.transport;
     anyhow::ensure!(
         receiver.source == selection.recipient,
         "Private Matrix recipient changed"
@@ -489,39 +529,25 @@ pub(super) async fn submit_claude_original(
         thread_id: selection.thread_id.clone(),
         cursor: Some(receiver_cursor),
     };
+    if let Some(conversation) = runs_in {
+        let person = Some((input, sender_cursor.as_str()));
+        let engine = ForegroundEngine::Claude;
+        commission::start(app, cfg, engine, selected, person, conversation).await?;
+        return Ok(());
+    }
     let worker =
         foreground::run_selected(app, cfg, ForegroundEngine::Claude, selected, Some(input)).await?;
     if worker["phase"] != "delivered" || worker["thread_id"] != selection.thread_id {
         return Ok(());
     }
-    let delivery = &worker["result"]["delivery"];
-    let event = uuid(&delivery["message_id"]).context("Missing signed reply identity")?;
-    let result_receipt =
-        uuid(&delivery["receipt_event_id"]).context("Missing signed reply receipt")?;
-    let selection = WeSelection {
-        event_id: event,
-        author: recipient.clone(),
-        thread_id: selection.thread_id.clone(),
-        cursor: Some(sender_cursor),
-    };
-    let reply: WeOriginal = serde_json::from_value(
-        host_command_mode(
-            &observe,
-            &json!({"source":source,"body":body,"original":selection}),
-            Some("--we-read"),
-        )
-        .await?,
-    )?;
-    anyhow::ensure!(
-        reply.schema == "daimon-gateway.matrix-we-original/v1"
-            && reply.event_id == selection.event_id
-            && reply.author == selection.author
-            && reply.thread_id == selection.thread_id
-            && reply.receipt_event_id == result_receipt
-            && !reply.text.trim().is_empty()
-            && reply.text.len() <= 16384,
-        "Authenticated Matrix reply differs from the selected return",
-    );
+    let reply = foreground::signed_reply(
+        &observe,
+        recipient,
+        &selection.thread_id,
+        &worker["result"]["delivery"],
+        Some(sender_cursor),
+    )
+    .await?;
     store.conversation_private_matrix_record_reply(input.human, input.entry, &input.id, reply)
 }
 
@@ -557,6 +583,9 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
             .matrix_publication
             .as_ref()
             .context("Conversation publication is not configured")?;
+        if let Some(answer) = publication::moved(app, cfg, selected).await? {
+            return Ok(answer);
+        }
         if selected == "status" {
             return publication.descriptor();
         }
@@ -705,13 +734,19 @@ pub(super) async fn refresh_heartbeat_response_receipt(
     cfg: &crate::interaction::InteractionConfig,
     check: &crate::store::HeartbeatCheck,
     selection: &crate::store::MatrixInboxSelection,
+    epoch: super::heartbeat::fence::Epoch,
 ) -> Result<()> {
+    use super::heartbeat::fence;
     let transport = cfg
         .matrix_transport
         .as_ref()
         .context("Inbox host unavailable")?;
     let store = &app.shared.store;
-    let Some((message, intent)) = store.heartbeat_claim_response_receipt(check, selection)? else {
+    let flag = &app.shared.engine_flag;
+    let Some((message, intent)) = fence::commit(flag, &app.shared.store, epoch, || {
+        store.heartbeat_claim_response_receipt(check, selection)
+    })?
+    else {
         return Ok(());
     };
     let send = intent["send_id"]
@@ -723,7 +758,9 @@ pub(super) async fn refresh_heartbeat_response_receipt(
         result=host_command_mode(transport,&intent,Some("--response-status"))=>result,
     };
     if let Ok(receipt) = result {
-        store.matrix_response_outcome(cfg.human_id, cfg.entry(), &message, send, Some(receipt))?;
+        fence::commit(flag, &app.shared.store, epoch, || {
+            store.matrix_response_outcome(cfg.human_id, cfg.entry(), &message, send, Some(receipt))
+        })?;
     }
     Ok(())
 }

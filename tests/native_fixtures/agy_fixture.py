@@ -22,7 +22,7 @@ VALUES = {'model': ['gemini-4-neon', 'gemini-4-carbon'], 'thought_level': ['medi
 
 
 def held(what):
-    """Waits while the test holds this step of the account (a file in HOME)."""
+    """Waits while the test holds this step of the account or of a turn (a file in HOME)."""
     hold = pathlib.Path(os.environ.get('HOME', '/nowhere')) / f'hold-{what}'
     while hold.exists():
         hold.with_name(f'at-{what}').touch()
@@ -46,6 +46,7 @@ def usage():
 
 class Agy(Agent):
     QUOTA = 'You have exhausted your quota on this model.'
+    STEPS = True
 
     def __init__(self, state, argv):
         super().__init__(state, argv)
@@ -90,12 +91,26 @@ class Agy(Agent):
         category = params['configId'].removesuffix('-option')
         if params['value'] in VALUES[category]:
             self.config[category] = params['value']
+        slow = self.state / 'config-answer-slow-once'
+        if slow.exists():  # applied at once, answered later
+            wait = float(slow.read_text() or 1)
+            slow.unlink()
+            time.sleep(wait)
+        gone = self.state / 'config-exit-once'
+        if gone.exists():  # dies before it answers
+            gone.unlink()
+            self.native.save()
+            os._exit(0)
+        lost = self.state / 'config-answer-lost-once'
+        if lost.exists():  # applied, but its answer says otherwise
+            lost.unlink()
+            return self.fail(msg, 'Internal error')
         self.ok(msg, self.options())
 
     def prompt(self, msg, text):
         blocks = msg['params']['prompt']
         self.native.record.setdefault('prompts', []).append(
-            {'config': self.config, 'joined': self.awake, 'home': os.environ.get('HOME'),
+            {'config': dict(self.config), 'joined': self.awake, 'home': os.environ.get('HOME'),
              'paid': sorted(k for k in os.environ if 'API_KEY' in k),
              'images': [[b['mimeType'], hashlib.sha256(base64.b64decode(b['data'])).hexdigest()]
                         for b in blocks if b['type'] == 'image']})
@@ -131,6 +146,7 @@ class Agy(Agent):
         super().update(**u)
 
     def at_work(self, d):
+        held('work')
         tool = 'bg-' + uuid.uuid4().hex[:8]
         if d.get('background'):
             self.update(sessionUpdate='tool_call', toolCallId=tool, name='schedule', title='schedule', status='completed',
@@ -155,6 +171,12 @@ class Agy(Agent):
 
     def prompted(self, params, d):
         self.next.set()
+        if d.get('own_daemon'):
+            # #1791 review r5: after the turn, in a turn of its own, it asks to
+            # start a daemon, and tells nothing more of it.
+            self.native.record['own_daemon'] = self.permission(
+                'run_command', {'CommandLine': 'npm run dev', 'IsDaemon': True})
+            self.native.save()
         if d.get('background'):
             self.stop.clear()
             self.next = threading.Event()

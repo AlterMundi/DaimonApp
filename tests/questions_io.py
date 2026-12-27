@@ -204,6 +204,8 @@ class Journey:
                     owner.delivery_reply.wait(timeout=10)
                 if method == 'sendChatAction' and hasattr(owner, 'before_send_chat_action_reply'):
                     owner.before_send_chat_action_reply(payload)
+                if method == 'setMyCommands':
+                    owner.command_menu = payload['commands']
                 if method in ('getMe', 'setMyCommands') and hasattr(owner, 'before_telegram_startup_reply'):
                     owner.before_telegram_startup_reply(method)
                 response = {'ok': True, 'result': result}
@@ -384,6 +386,9 @@ import_desktop_history=false
         except ValueError:
             return
         if not isinstance(body, dict) or result.get('id') != body.get('id'):
+            return
+        # Handed to the conversation's other engine: this store never holds it.
+        if result.get('phase') == 'journaled':
             return
         selected = getattr(self, 'web_bindings', {}).get(body.get('binding'))
         chat, thread = selected or self.web_entry()

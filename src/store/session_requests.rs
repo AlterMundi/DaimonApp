@@ -1206,6 +1206,35 @@ fn general_claude_parent_on(
     .is_ok_and(|input| input.id == turn && input.session == parent.target_session))
 }
 
+/// The source channel of the parent a request of a conversation of the new
+/// engine stands on when no message of the human is behind it.
+pub(crate) const NEW_ENGINE_CHANNEL: &str = "new-engine-conversation";
+/// The author kind of that parent: the conversation itself asks.
+const NEW_ENGINE_AUTHOR: &str = "new_engine_conversation";
+
+/// A parent retained for the requests of a conversation the new engine owns
+/// ([`Store::new_engine_parent`]): the human's message its turn serves, or the
+/// conversation itself. A request on it lets its target work with the access
+/// the target's own topic has, as the handoff of a goal round does, whatever
+/// opened the asking turn (as in the core, no human authority is needed
+/// to consult). It never makes the request the human's: the request's author
+/// stays the asking session. Only this store's own record says so, never
+/// anything the request carries.
+fn new_engine_parent_on(conn: &Connection, parent: &Instruction) -> Result<bool> {
+    let new = Some(crate::engine_flag::NEW_ENGINE);
+    if parent.phase != crate::interaction::TransportPhase::Accepted
+        || parent.native_thread.as_deref() != new
+        || parent.native_turn.as_deref() != new
+    {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_direct_parents WHERE instruction=?1)",
+        [&parent.id],
+        |row| row.get(0),
+    )?)
+}
+
 // One local helper may coordinate onward under its original human instruction.
 fn coordination_root_on(
     conn: &Connection,
@@ -1226,7 +1255,10 @@ fn coordination_root_with(
     let Some(author) = author_on(conn, &parent.input_id)? else {
         return Ok(Some(parent.clone()));
     };
-    if goal_root_on(conn, parent)? || general_delivery_root_on(conn, parent, &author)? {
+    if goal_root_on(conn, parent)?
+        || general_delivery_root_on(conn, parent, &author)?
+        || new_engine_parent_on(conn, parent)?
+    {
         return Ok(Some(parent.clone()));
     }
     if author["kind"] != "session_request" {
@@ -1271,7 +1303,10 @@ pub(super) fn paired_request_parent_on(conn: &Connection, child: &Instruction) -
     if author_on(conn, &child.input_id)?.is_some_and(|author| author["claude_goal"] == true) {
         return claude_goal_parent_on(conn, human, &immediate, child.target);
     }
-    if goal_round_parent_on(conn, &immediate, child)? {
+    if goal_round_parent_on(conn, &immediate, child)?
+        || (new_engine_parent_on(conn, &immediate)?
+            && immediate.admission_epoch == child.admission_epoch)
+    {
         return Ok(true);
     }
     let Some(parent) = coordination_root_on(conn, human, &immediate)? else {
@@ -1766,6 +1801,7 @@ impl Store {
             claude_goal,
             None,
             false,
+            None,
         )
     }
 
@@ -1806,6 +1842,7 @@ impl Store {
             false,
             None,
             true,
+            None,
         )
     }
 
@@ -1851,6 +1888,7 @@ impl Store {
             false,
             Some(arbiter),
             false,
+            None,
         )
     }
 
@@ -1873,6 +1911,7 @@ impl Store {
         claude_goal: bool,
         arbiter: Option<&crate::interaction::arbiter::ArbiterRequest>,
         across: bool,
+        ledger_open: Option<&[String]>,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         // Consult-only arbiter topics: refuse before any durable effect.
         let arbiter_policy = config.and_then(|cfg| cfg.arbiter(target));
@@ -1925,28 +1964,19 @@ impl Store {
         let tx = conn.transaction()?;
         let p = instruction_on(&tx, parent, human)?;
         let caller_owned = if let Some(local) = portable_local {
-            let root = instruction_on(&tx, turn, human)?;
-            let matches_root = p.id == root.id
-                || (p.phase == crate::interaction::TransportPhase::Accepted
-                    && p.local_turn == Some(local)
-                    && p.native_turn.as_deref() == Some(format!("gateway:claude:{turn}").as_str())
-                    && p.target_execution == root.target_execution
-                    && super::routed_portable::controller_parent_eligible_steer_on(
-                        &tx,
-                        &p,
-                        &self.instance_id,
-                    )?);
-            matches_root
-                && super::routed_portable::controller_parent_on(
-                    &tx,
-                    &root,
-                    caller,
-                    human,
-                    native,
-                    turn,
-                    local,
-                    &self.instance_id,
-                )?
+            // The parent is the request's own input, a current member of
+            // this execution under the rule its turn lists inputs by.
+            super::routed_portable::controller_turn_inputs_on(
+                &tx,
+                caller,
+                human,
+                native,
+                turn,
+                local,
+                &self.instance_id,
+            )?
+            .iter()
+            .any(|input| input.id == p.id)
         } else if native == crate::engine_flag::NEW_ENGINE {
             // A conversation of the new engine (#1728) has no native turn here:
             // its parent is the human original retained for it.
@@ -2021,8 +2051,14 @@ impl Store {
         let target_id: i64 = tx.query_row(
             "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
-             AND (?4 OR s.codex_thread_id IS NOT NULL)",
-            params![target.chat_id, target.thread_id, human, route.is_some()],
+             AND (?4 OR s.codex_thread_id IS NOT NULL
+                  OR EXISTS(SELECT 1 FROM bot_state b WHERE b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id))",
+            params![
+                target.chat_id,
+                target.thread_id,
+                human,
+                route.is_some()
+            ],
             |r| r.get(0),
         )?;
         let raw: String = tx.query_row(
@@ -2053,10 +2089,13 @@ impl Store {
         }) {
             let root_source = super::routing::source_on(&tx, &root.id, human)?;
             anyhow::ensure!(
-                goal_root_on(&tx, &root)? || paired_original_on(&tx, &root, &root_source)?,
+                goal_root_on(&tx, &root)?
+                    || new_engine_parent_on(&tx, &root)?
+                    || paired_original_on(&tx, &root, &root_source)?,
                 "The selected portable handoff requires a paired human original"
             );
         }
+        let asked_by_new_engine = new_engine_parent_on(&tx, &p)?;
         // A handoff between two topics of the paired human is visible by
         // default when the destination supports it (Codex-served or a portable
         // adapter with selected reports). `report_to_topic: false` remains a
@@ -2069,7 +2108,9 @@ impl Store {
                 anyhow::ensure!(
                     config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
                         && caller.chat_id == target.chat_id
-                        && (goal_parent.is_some() || paired_original_on(&tx, &p, &original)?),
+                        && (goal_parent.is_some()
+                            || asked_by_new_engine
+                            || paired_original_on(&tx, &p, &original)?),
                     "A selected topic report requires a paired local request and a supported receiving adapter"
                 );
                 true
@@ -2079,7 +2120,9 @@ impl Store {
                     && !onward
                     && config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
                     && caller.chat_id == target.chat_id
-                    && (goal_parent.is_some() || paired_original_on(&tx, &p, &original)?)
+                    && (goal_parent.is_some()
+                        || asked_by_new_engine
+                        || paired_original_on(&tx, &p, &original)?)
             }
         };
         let id = Uuid::new_v5(
@@ -2111,11 +2154,21 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        // A conversation of the new engine stands every request on the human
+        // original of its turn, and one original may drive a long goal with
+        // many sequential rounds (Ratios, 2026-12-20). The core bounds its own
+        // consultations (chain depth, loop brake, budget), so for it the limit
+        // is how many are still open on that original, as the ledger says
+        // (`ledger_open`), not how many it ever made: a returned or withdrawn
+        // one frees its place. This engine's own turns keep the lifetime
+        // bound of their original.
+        let open = ledger_open.map(serde_json::to_string).transpose()?;
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM interaction_session_requests
-             WHERE parent_instruction=?1 OR parent_instruction IN (
-                 SELECT target_instruction FROM interaction_session_requests WHERE parent_instruction=?1)",
-            [&root.id],
+             WHERE (parent_instruction=?1 OR parent_instruction IN (
+                 SELECT target_instruction FROM interaction_session_requests WHERE parent_instruction=?1))
+             AND (?2 IS NULL OR (phase='requested' AND id IN (SELECT value FROM json_each(?2))))",
+            params![&root.id, open],
             |r| r.get(0),
         )?;
         if existing.is_none() && count >= MAX_LOCAL_SESSION_DEPENDENCIES {
@@ -2242,6 +2295,22 @@ impl Store {
         let mut author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human, "human_parent":{"channel":original.channel,"input_ref":super::dialogue::source_reference(&original),"origin":original.origin}});
         if claude_goal {
             author["claude_goal"] = json!(true);
+        }
+        if original.channel == NEW_ENGINE_CHANNEL {
+            // The conversation asks on its own (a goal round, a heartbeat, a
+            // worker's end, another conversation): no human is named, in the
+            // one record every surface reads. Whose topics these are is the
+            // source's `human_id`, which only this store reads.
+            if let Some(author) = author.as_object_mut() {
+                author.remove("human_parent");
+                author.remove("authorized_human");
+            }
+            let name = author_on(&tx, &p.input_id)?.map(|a| a["name"].clone());
+            author["asked_by"] = json!({
+                "conversation": format!("{}:{}", caller.chat_id, caller.thread_id),
+                "name": name, "engine": "new core"
+            });
+            author["on_behalf_of"] = Value::Null;
         }
         if let Some(goal) = &goal_parent {
             // Attribution: the session's goal asked, under the human who set
@@ -2853,6 +2922,45 @@ impl Store {
         open_requests_on(&conn, caller)
     }
 
+    /// The open requests that a Topic left when it moved to the new core by
+    /// itself, oldest first: marked by the closing act, of the current
+    /// admission epoch (a Stop of the human since then withdrew the others).
+    pub(crate) fn moved_requests(&self) -> Result<Vec<MovedRequest>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT c.doc, i.doc, s.created_at, json_extract(i.doc,'$.moved.as')
+             FROM interaction_session_requests c
+             JOIN interaction_instructions i ON i.id=c.target_instruction
+             JOIN interaction_sources s ON s.id=i.input_id
+             WHERE c.phase='requested' AND json_extract(i.doc,'$.moved.as') IS NOT NULL
+             ORDER BY s.created_at, i.id",
+        )?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (call, instruction, at, fate) in rows {
+            let call: SessionRequest = serde_json::from_str(&call)?;
+            if current_epoch(&conn, call.human)? != call.epoch {
+                continue;
+            }
+            out.push(MovedRequest {
+                call,
+                instruction: serde_json::from_str(&instruction)?,
+                at,
+                started: fate != "asked",
+            });
+        }
+        Ok(out)
+    }
+
     /// Core M4 (review r11): whether a session request may still be sent
     /// (still `requested` here, or not this store's).
     pub(crate) fn engine_flag_request_open(&self, id: &str) -> Result<bool> {
@@ -2870,7 +2978,8 @@ impl Store {
     /// The human authority a request stands on (#1694), read from this
     /// store's own record, never from what the session wrote: the human
     /// original where its handoffs began, or the goal or general delivery
-    /// the human authorized. None when there is none, or it was withdrawn.
+    /// the human authorized; null for a conversation of the new engine that
+    /// asks on its own. None when there is none, or it was withdrawn.
     pub(crate) fn engine_flag_human_parent(&self, request: &str) -> Result<Option<Value>> {
         const PARENT: &str = "SELECT c.parent_instruction, c.human_id
              FROM interaction_session_requests c
@@ -2899,6 +3008,9 @@ impl Store {
                     next = of("target_instruction", &id)?;
                     continue;
                 }
+                // A conversation of the new engine asked on its own: known to
+                // this store, and on nobody's behalf.
+                Some(a) if a["kind"] == NEW_ENGINE_AUTHOR => return Ok(Some(Value::Null)),
                 Some(a) => {
                     (a["kind"] == "goal_continuation" || a["kind"] == GENERAL_DELIVERY_AUTHOR)
                         && a["authorized_human"].as_i64() == Some(human)
@@ -2985,8 +3097,13 @@ pub(crate) fn reconcile_requests_on(
             .optional()?;
         if let Some((phase, raw, human)) = row {
             let call: SessionRequest = serde_json::from_str(&raw)?;
+            // A Stop of this engine's topics does not stop a conversation of
+            // the new engine: its request is not withdrawn for it, it is told
+            // how it ended (`new_engine_standing`).
             if phase == "withdrawn"
-                || (phase == "requested" && current_epoch(tx, human)? != call.epoch)
+                || (phase == "requested"
+                    && call.caller_native != crate::engine_flag::NEW_ENGINE
+                    && current_epoch(tx, human)? != call.epoch)
             {
                 stale.push(id.clone());
             }
@@ -3044,19 +3161,45 @@ fn telegram_source_on(
 }
 
 impl Store {
-    /// The human original a request of a conversation the new engine serves
-    /// stands on (#1728): the paired human's own Telegram message in that
-    /// topic, retained here as its accepted parent. None when it is not one.
+    /// The inert session of a topic born on the new engine, bound to `human`
+    /// (see [`new_engine_anchor_on`]).
+    pub(crate) fn new_engine_anchor(
+        &self,
+        key: SessionKey,
+        human: i64,
+        defaults: &SessionDefaults,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        new_engine_anchor_on(&conn, key, human, defaults)
+    }
+
+    /// What a request of a conversation the new engine owns stands on here
+    /// (#1728), retained as its accepted parent: the paired human's own
+    /// Telegram message in that topic when the asking turn serves one
+    /// (`update`), else the conversation itself, one parent per admission
+    /// epoch, so the limit of open requests counts all it asked on its own.
+    /// None when the new engine does not own the caller (`anchor` is none)
+    /// and no message of the human is behind the request.
+    ///
+    /// `anchor`: one born on the new engine (a topic the new core created)
+    /// never had a session in this store, and the parent is retained against
+    /// one: it gets an inert anchor, with no native thread and a fresh start
+    /// forced, which no worker of this engine ever runs (the flag routes the
+    /// topic's input to the new engine). A session of another owner is never
+    /// taken over.
     pub(crate) fn new_engine_parent(
         &self,
         caller: SessionKey,
+        name: Option<&str>,
         human: i64,
-        update: i64,
+        update: Option<i64>,
         bot: i64,
+        anchor: Option<&SessionDefaults>,
     ) -> Result<Option<String>> {
         use crate::engine_flag::NEW_ENGINE;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        let epoch = current_epoch(&tx, human)?;
         let raw: Option<String> = tx
             .query_row(
                 "SELECT payload_json FROM incoming_updates WHERE update_id=?1",
@@ -3064,19 +3207,40 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(source) = raw
-            .map(|raw| telegram_source_on(&tx, &raw, caller, human, update, bot))
+        let of_human = raw
+            .zip(update)
+            .map(|(raw, update)| telegram_source_on(&tx, &raw, caller, human, update, bot))
             .transpose()?
-            .flatten()
-        else {
+            .flatten();
+        let own = of_human.is_none();
+        if own && anchor.is_none() {
             return Ok(None);
-        };
+        }
+        let source = of_human.unwrap_or_else(|| SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
+            tribu_source: None,
+            transcription: None,
+            channel: NEW_ENGINE_CHANNEL.into(),
+            event_id: format!("{}:{}:{epoch}", caller.chat_id, caller.thread_id),
+            update_id: None,
+            human_id: human,
+            target_sessions: vec![],
+            origin: crate::interaction::ReturnRoute {
+                chat_id: caller.chat_id,
+                thread_id: caller.thread_id,
+                message_id: None,
+            },
+            text: "Requests this conversation of the new core asks on its own.".into(),
+        });
+        if let Some(defaults) = anchor {
+            new_engine_anchor_on(&tx, caller, human, defaults)?;
+        }
         let (mut parent, fresh) =
             super::interaction::retain_direct_parent_on(&tx, &source, caller, &self.instance_id)?;
         parent.phase = crate::interaction::TransportPhase::Accepted;
         parent.native_thread = Some(NEW_ENGINE.into());
         parent.native_turn = Some(NEW_ENGINE.into());
-        let epoch = current_epoch(&tx, human)?;
         save_epoch(&tx, &mut parent, &epoch)?;
         tx.execute(
             "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
@@ -3088,9 +3252,207 @@ impl Store {
                 [&parent.id],
             )?;
         }
+        if own {
+            let author = json!({"kind": NEW_ENGINE_AUTHOR, "session": caller, "name": name});
+            tx.execute(
+                "INSERT OR IGNORE INTO interaction_session_authors VALUES(?1,?2)",
+                params![parent.input_id, author.to_string()],
+            )?;
+        }
         tx.commit()?;
         Ok(Some(parent.id))
     }
+
+    /// The request already admitted for a consultation of a conversation of
+    /// the new engine, with its target's instruction: the target it is bound
+    /// to, whatever its selector names now.
+    pub(crate) fn new_engine_admitted(
+        &self,
+        caller: SessionKey,
+        consultation: &str,
+    ) -> Result<Option<(SessionRequest, Instruction)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT doc FROM interaction_session_requests
+                 WHERE caller_chat=?1 AND caller_topic=?2
+                   AND json_extract(doc,'$.caller_native')=?3 AND json_extract(doc,'$.caller_turn')=?4",
+                params![
+                    caller.chat_id,
+                    caller.thread_id,
+                    crate::engine_flag::NEW_ENGINE,
+                    consultation
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let call: SessionRequest = serde_json::from_str(&raw)?;
+        let target = instruction_on(&conn, &call.target_instruction, call.human)?;
+        Ok(Some((call, target)))
+    }
+
+    /// How a request of a conversation of the new engine stands here: its
+    /// helper's results, and why it has none. None once it is no longer
+    /// requested.
+    pub(crate) fn new_engine_standing(&self, id: &str) -> Result<Option<NewEngineStanding>> {
+        use crate::interaction::TransportPhase as Phase;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT doc FROM interaction_session_requests WHERE id=?1 AND phase='requested'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let call: SessionRequest = serde_json::from_str(&raw)?;
+        let target = instruction_on(&conn, &call.target_instruction, call.human)?;
+        let results = conn
+            .prepare("SELECT doc FROM interaction_deliveries WHERE request_id=?1 ORDER BY rowid")?
+            .query_map([&target.id], |r| r.get::<_, String>(0))?
+            .map(|raw| Ok(serde_json::from_str(&raw?)?))
+            .collect::<Result<Vec<_>>>()?;
+        let running = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND status='running')",
+            [target.local_turn],
+            |r| r.get::<_, bool>(0),
+        )?;
+        let started = target.local_turn.is_some();
+        use NewEngineState as S;
+        let state = if let Some((_, _, detail, _)) = holds::gateway_result(&call) {
+            S::Decided(detail.into())
+        } else if current_epoch(&conn, call.human)? != call.epoch {
+            S::Decided(
+                if started {
+                    "The human's Stop of the old engine's topics cut it after it started. \
+                 Check what it did before asking again."
+                } else {
+                    "The human's Stop of the old engine's topics came before it started: \
+                 nothing ran. Ask again once the topic works again."
+                }
+                .into(),
+            )
+        } else {
+            // It carries no hold: it asks for none, and the hold of a quota
+            // refusal needs a parent bound to a turn of this engine, so that
+            // refusal decides it (above).
+            match target.phase {
+                Phase::Queued => S::Queued,
+                // Its Topic moved: it waits for its turn to be handed over.
+                Phase::Cancelled if target.moved.as_ref().is_some_and(|m| m["as"] == "asked") => {
+                    S::Queued
+                }
+                Phase::Submitting | Phase::Steering | Phase::Accepted if running => S::Working,
+                Phase::RetainedUnsent
+                    if super::portable_rollout::deferred_on(&conn, &target.id)? =>
+                {
+                    S::Queued
+                }
+                Phase::RetainedUnsent | Phase::Rejected => S::Ended(
+                    "It was refused before any work: nothing ran. Ask again, or ask another \
+                     topic."
+                        .into(),
+                ),
+                Phase::Cancelled if !started => S::Ended(
+                    "It was cancelled before it was sent: nothing ran. Ask again, or ask \
+                     another topic."
+                        .into(),
+                ),
+                Phase::Cancelled => S::Ended(
+                    "Its turn was interrupted: any work it did is unconfirmed. Check it before \
+                     asking again."
+                        .into(),
+                ),
+                Phase::Accepted => S::Ended(
+                    "The turn that took it ended without an answer to it. Check what it did \
+                     before asking again."
+                        .into(),
+                ),
+                Phase::Submitting | Phase::Steering | Phase::Uncertain => S::Ended(
+                    "Its turn was cut and it is not known whether it worked. Check what it did \
+                     before asking again."
+                        .into(),
+                ),
+            }
+        };
+        Ok(Some(NewEngineStanding {
+            call,
+            target,
+            results,
+            state,
+        }))
+    }
+}
+
+/// A request whose Topic moved before it was answered.
+pub(crate) struct MovedRequest {
+    pub(crate) call: SessionRequest,
+    pub(crate) instruction: Instruction,
+    /// When it was asked.
+    pub(crate) at: String,
+    /// The old engine took it, and how that ended is not known.
+    pub(crate) started: bool,
+}
+
+/// What [`Store::new_engine_standing`] reads.
+pub(crate) struct NewEngineStanding {
+    pub(crate) call: SessionRequest,
+    pub(crate) target: Instruction,
+    /// Its helper's results, oldest first; one may be an answer the ledger
+    /// did not get (a crash, or a failed write, right after it).
+    pub(crate) results: Vec<crate::interaction::Delivery>,
+    pub(crate) state: NewEngineState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NewEngineState {
+    /// Admitted, not started yet.
+    Queued,
+    Working,
+    /// Over with no answer; recovery may still take it up again.
+    Ended(String),
+    /// Over with no answer, by a decision.
+    Decided(String),
+}
+
+/// The inert session a conversation born on the new engine stands on here
+/// (see [`Store::new_engine_parent`]), made by its first request or its
+/// human's first message (#1917), whichever comes first: created once, only
+/// when the topic has no session at all, for its human; no native thread, a
+/// fresh start forced, no title. Nothing when one exists (of any owner: the
+/// parent's own checks then decide).
+fn new_engine_anchor_on(
+    tx: &Connection,
+    key: SessionKey,
+    human: i64,
+    defaults: &SessionDefaults,
+) -> Result<()> {
+    let now = now_string();
+    let add_dirs = serde_json::to_string(&path_vec_to_strings(&defaults.add_dirs))?;
+    tx.execute(
+        "INSERT INTO sessions(
+            chat_id, thread_id, session_title, codex_thread_id, force_fresh_thread, cwd, model, reasoning_effort,
+            session_prompt, sandbox_mode, approval_policy, search_mode, add_dirs_json, creator_user_id, busy,
+            last_assistant_text, created_at, updated_at)
+         SELECT ?1, ?2, NULL, NULL, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL, ?12, ?12
+         WHERE ?2 > 0 AND NOT EXISTS(SELECT 1 FROM sessions WHERE chat_id=?1 AND thread_id=?2)",
+        params![
+            key.chat_id,
+            key.thread_id,
+            defaults.cwd.display().to_string(),
+            defaults.model,
+            defaults.reasoning_effort,
+            defaults.session_prompt,
+            defaults.sandbox_mode,
+            defaults.approval_policy,
+            defaults.search_mode.as_codex_value(),
+            add_dirs,
+            human,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 /// Core M4 (review r11): open session requests (`requested`), of one
@@ -5776,6 +6138,241 @@ mod tests {
             .unwrap();
         assert_eq!(human_parent(&call.id), None);
         assert_eq!(human_parent(&onward.id), None);
+    }
+
+    /// A conversation born on the new engine (a topic the new core created,
+    /// BrainStorm, 2026-12-20) has no session in this store. Its request to
+    /// a topic of this engine, named by that topic's whole title, stands on
+    /// the human's message through an inert anchor, created once; a long
+    /// round of requests on that one message is bounded by those still open
+    /// in the ledger, not by all it ever made.
+    #[test]
+    fn a_conversation_born_on_the_new_engine_asks_a_topic_by_its_title() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let (topic, _, _, profile) = paired_codex_handoff_fixture(&store);
+        let born = SessionKey::new(100, Some(20));
+        let update: crate::telegram::Update = serde_json::from_value(json!({
+        "update_id": 900, "direct_human_text": true, "message": {
+            "message_id": 900, "message_thread_id": 20,
+            "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+            "chat": {"id": 100, "type": "supergroup"}, "text": "Send this to Wiggle Stash.",
+        }}))
+        .unwrap();
+        store.admit_update(&update).unwrap();
+        let parent = |anchor| store.new_engine_parent(born, None, 100, Some(900), 1, anchor);
+        let refused = parent(None).unwrap_err().to_string();
+        assert!(refused.contains("not an owned bound session"), "{refused}");
+        let first = parent(Some(&defaults)).unwrap().unwrap();
+        assert_eq!(parent(Some(&defaults)).unwrap(), Some(first.clone()));
+        let anchors = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*), max(codex_thread_id IS NULL AND force_fresh_thread=1)
+                 FROM sessions WHERE chat_id=100 AND thread_id=20",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(anchors, (1, true));
+
+        // Named by its whole title, as the human calls it.
+        store
+            .set_session_title(topic.key, Some("Wiggle Stash"))
+            .unwrap();
+        assert_eq!(
+            store
+                .interaction_select(&profile, "wiggle   STASH")
+                .unwrap(),
+            vec![topic.key]
+        );
+        assert_eq!(
+            store.interaction_select(&profile, "SysOps").unwrap(),
+            vec![topic.key]
+        );
+        assert!(
+            store
+                .interaction_select(&profile, "Wiggle")
+                .unwrap()
+                .is_empty()
+        );
+        // #1815 review: a selector shaped like a stable one, or the entry
+        // alias, that names no target is never read as a title, even one
+        // that is exactly that text.
+        for shaped in ["t9999", "T9999", " t9999 ", "general", "GENERAL"] {
+            store
+                .set_session_title(topic.key, Some(shaped.trim()))
+                .unwrap();
+            assert!(
+                store
+                    .interaction_select(&profile, shaped)
+                    .unwrap()
+                    .is_empty(),
+                "{shaped:?} was read as a title"
+            );
+        }
+        store
+            .set_session_title(topic.key, Some("Wiggle Stash"))
+            .unwrap();
+
+        let ask = |n: usize, open: &[String]| {
+            store.session_request_admission(
+                born,
+                100,
+                crate::engine_flag::NEW_ENGINE,
+                &format!("c-{n}"),
+                &first,
+                &format!("c-{n}"),
+                topic.key,
+                "A question of the round.",
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(false),
+                None,
+                false,
+                None,
+                false,
+                Some(open),
+            )
+        };
+        let mut ids = Vec::new();
+        for n in 0..(MAX_LOCAL_SESSION_DEPENDENCIES as usize + 4) {
+            // The ledger closed every earlier one.
+            let (call, _, fresh) = ask(n, &[]).unwrap();
+            assert!(fresh && call.caller == born);
+            ids.push(call.id);
+        }
+        // All still open: the limit holds.
+        let over = ask(99, &ids).unwrap_err();
+        assert!(
+            over.downcast_ref::<SessionDependencyLimit>().is_some(),
+            "{over:#}"
+        );
+    }
+
+    /// A conversation of the new engine asks with no message of the human: the
+    /// request is its own, on nobody's behalf, and the topic works on it with
+    /// its ordinary access. Only while the flag says the new engine owns it.
+    #[test]
+    fn a_conversation_of_the_new_engine_asks_on_its_own() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let (topic, _, _, profile) = paired_codex_handoff_fixture(&store);
+        let born = SessionKey::new(100, Some(20));
+        let parent = |update, anchor| {
+            store
+                .new_engine_parent(born, Some("Ratios"), 100, update, 1, anchor)
+                .unwrap()
+        };
+        assert_eq!(parent(None, None), None);
+        let own = parent(None, Some(&defaults)).unwrap();
+        // The same one for all it asks, also when the message it names is
+        // not one of the human in its topic.
+        assert_eq!(parent(None, Some(&defaults)), Some(own.clone()));
+        assert_eq!(parent(Some(4321), Some(&defaults)), Some(own.clone()));
+
+        let ask = |consultation: &str, parent: &str| {
+            store
+                .session_request_admission(
+                    born,
+                    100,
+                    crate::engine_flag::NEW_ENGINE,
+                    consultation,
+                    parent,
+                    consultation,
+                    topic.key,
+                    "A question of a goal turn.",
+                    &Default::default(),
+                    None,
+                    Some(&profile),
+                    None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    Some(&[]),
+                )
+                .unwrap()
+        };
+        let (call, helper, fresh) = ask("c-1", &own);
+        assert!(fresh && call.caller == born);
+        assert!(!ask("c-1", &own).2);
+        let author = store.interaction_author(&helper.id, 100).unwrap().unwrap();
+        assert_eq!(
+            author["asked_by"],
+            json!({"conversation": "100:20", "name": "Ratios", "engine": "new core"})
+        );
+        assert_eq!(author["on_behalf_of"], Value::Null);
+        assert!(author.get("human_parent").is_none(), "{author}");
+        assert!(author.get("authorized_human").is_none(), "{author}");
+        // The one a pass that failed after the admission finds again.
+        let admitted = |consultation| store.new_engine_admitted(born, consultation).unwrap();
+        let (again, input) = admitted("c-1").unwrap();
+        assert_eq!((again.id, input.id), (call.id.clone(), helper.id.clone()));
+        assert!(admitted("c-2").is_none());
+        // Through a door it stands on no human original either.
+        assert_eq!(
+            store.engine_flag_human_parent(&call.id).unwrap(),
+            Some(Value::Null)
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            assert!(paired_request_parent_on(&conn, &helper).unwrap());
+        }
+
+        // A message of the human is still the parent when the turn serves one.
+        let update: crate::telegram::Update = serde_json::from_value(json!({
+        "update_id": 900, "direct_human_text": true, "message": {
+            "message_id": 900, "message_thread_id": 20,
+            "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+            "chat": {"id": 100, "type": "supergroup"}, "text": "Ask them.",
+        }}))
+        .unwrap();
+        store.admit_update(&update).unwrap();
+        let of_human = parent(Some(900), Some(&defaults)).unwrap();
+        assert_ne!(of_human, own);
+        let (_, helper, _) = ask("c-2", &of_human);
+        let author = store.interaction_author(&helper.id, 100).unwrap().unwrap();
+        assert!(author.get("asked_by").is_none(), "{author}");
+        assert_eq!(author["human_parent"]["channel"], "telegram:1");
+        assert_eq!(author["session"], json!(born));
+
+        // How it stands, and a Stop of the old engine's topics.
+        let state = || store.new_engine_standing(&call.id).unwrap().unwrap().state;
+        assert_eq!(state(), NewEngineState::Queued);
+        store
+            .save_bot_state("stop_admission_epoch:100", "later")
+            .unwrap();
+        assert!(matches!(state(), NewEngineState::Decided(why) if why.contains("nothing ran")));
+        // The next epoch has its own parent.
+        assert_ne!(parent(None, Some(&defaults)), Some(own));
+    }
+
+    /// The integrating entry is no target, but its topic's own title names it.
+    #[test]
+    fn the_entrys_own_title_names_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (_, _, _, profile) = paired_codex_handoff_fixture(&store);
+        store
+            .ensure_session(profile.entry(), 100, &super::super::tests::defaults())
+            .unwrap();
+        let titled = |name: &str| store.interaction_entry_titled(&profile, name).unwrap();
+        assert!(!titled("Integration Desk"));
+        store
+            .set_session_title(profile.entry(), Some("Integration Desk"))
+            .unwrap();
+        assert!(titled("integration  desk"));
+        assert!(!titled("Integration"));
+        store
+            .set_session_title(profile.entry(), Some("t9"))
+            .unwrap();
+        assert!(!titled("t9"));
     }
 
     /// #1694: a result longer than the sender's adapter takes in one handoff

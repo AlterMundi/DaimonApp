@@ -23,7 +23,7 @@ fn settings(shared: &AppShared) -> Option<(i64, crate::interaction::SupervisionC
         .then(|| (cfg.human_id, cfg.supervision.clone()))
 }
 
-fn spanish(shared: &AppShared) -> bool {
+pub(super) fn spanish(shared: &AppShared) -> bool {
     matches!(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es

@@ -1,0 +1,101 @@
+{
+ "note": "rate_limit_event as Claude Code 2.1 wrote it in December 2026, with the ids of the event and its session replaced.",
+ "allowed": {
+  "type": "rate_limit_event",
+  "rate_limit_info": {
+   "status": "allowed",
+   "resetsAt": 1796463000,
+   "rateLimitType": "five_hour",
+   "overageStatus": "rejected",
+   "overageDisabledReason": "org_level_disabled",
+   "isUsingOverage": false,
+   "unifiedWindows": {
+    "five_hour": {
+     "utilization": 0.75,
+     "resetsAt": 1796463000,
+     "status": "allowed"
+    },
+    "seven_day": {
+     "utilization": 0.36,
+     "resetsAt": 1796472000,
+     "status": "allowed"
+    }
+   }
+  },
+  "uuid": "00000000-0000-0000-0000-000000000000",
+  "session_id": "00000000-0000-0000-0000-000000000000"
+ },
+ "allowed_warning": {
+  "type": "rate_limit_event",
+  "rate_limit_info": {
+   "status": "allowed_warning",
+   "resetsAt": 1796487600,
+   "rateLimitType": "five_hour",
+   "utilization": 0.91,
+   "overageStatus": "rejected",
+   "overageDisabledReason": "org_level_disabled",
+   "isUsingOverage": false,
+   "surpassedThreshold": 0.9,
+   "unifiedWindows": {
+    "five_hour": {
+     "utilization": 0.91,
+     "resetsAt": 1796487600,
+     "status": "allowed_warning",
+     "surpassedThreshold": 0.9
+    },
+    "seven_day": {
+     "utilization": 0.65,
+     "resetsAt": 1796508000,
+     "status": "allowed"
+    },
+    "seven_day_overage_included": {
+     "utilization": 0.55,
+     "resetsAt": 1796508000,
+     "status": "allowed"
+    }
+   },
+   "overageEnabled": false
+  },
+  "uuid": "00000000-0000-0000-0000-000000000000",
+  "session_id": "00000000-0000-0000-0000-000000000000"
+ },
+ "rejected": {
+  "type": "rate_limit_event",
+  "rate_limit_info": {
+   "status": "rejected",
+   "resetsAt": 1796487600,
+   "rateLimitType": "five_hour",
+   "overageStatus": "rejected",
+   "overageDisabledReason": "org_level_disabled",
+   "isUsingOverage": false,
+   "unifiedWindows": {
+    "five_hour": {
+     "utilization": 1.01,
+     "resetsAt": 1796487600,
+     "status": "rejected",
+     "surpassedThreshold": 1
+    },
+    "seven_day": {
+     "utilization": 0.66,
+     "resetsAt": 1796508000,
+     "status": "allowed"
+    }
+   }
+  },
+  "uuid": "00000000-0000-0000-0000-000000000000",
+  "session_id": "00000000-0000-0000-0000-000000000000"
+ },
+ "rejected_alone": {
+  "type": "rate_limit_event",
+  "rate_limit_info": {
+   "status": "rejected",
+   "resetsAt": 1796518200,
+   "rateLimitType": "five_hour",
+   "overageStatus": "rejected",
+   "overageDisabledReason": "org_level_disabled",
+   "isUsingOverage": false
+  },
+  "uuid": "00000000-0000-0000-0000-000000000000",
+  "session_id": "00000000-0000-0000-0000-000000000000"
+ }
+}

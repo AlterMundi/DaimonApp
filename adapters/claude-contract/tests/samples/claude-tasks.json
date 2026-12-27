@@ -1,0 +1,333 @@
+{
+ "cases": {
+  "fails": [
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sub work",
+      "start_time": 0,
+      "subagent_type": "general-purpose",
+      "task_id": "agent",
+      "task_type": "local_agent"
+     }
+    ],
+    "type": "system"
+   },
+   {
+    "description": "sub work",
+    "is_backgrounded": true,
+    "prompt": "SUB_WORK do it",
+    "spawn_depth": 0,
+    "subagent_type": "general-purpose",
+    "subtype": "task_started",
+    "task_id": "agent",
+    "task_type": "local_agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system"
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sub work",
+      "start_time": 0,
+      "subagent_type": "general-purpose",
+      "task_id": "agent",
+      "task_type": "local_agent"
+     },
+     {
+      "description": "sleep 2\necho the end",
+      "parent_task_id": "agent",
+      "start_time": 0,
+      "task_id": "command",
+      "task_type": "local_bash"
+     }
+    ],
+    "type": "system"
+   },
+   {
+    "description": "sleep 2\necho the end",
+    "is_backgrounded": true,
+    "owned_by_subagent": true,
+    "parent_task_id": "agent",
+    "subtype": "task_started",
+    "task_id": "command",
+    "task_type": "local_bash",
+    "tool_use_id": "toolu_command",
+    "type": "system"
+   },
+   {
+    "failure": {
+     "details": "error type unknown, HTTP 400, model sent to the API: claude-sonnet-5-5",
+     "message": "API Error: 400 broken"
+    },
+    "output_file": "/tmp/tasks/agent.output",
+    "status": "failed",
+    "subtype": "task_notification",
+    "summary": "Agent terminated early due to an API error: API Error: 400 broken (error type unknown, HTTP 400, model sent to the API: claude-sonnet-5-5)",
+    "task_id": "agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system"
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sleep 2\necho the end",
+      "parent_task_id": "agent",
+      "start_time": 0,
+      "task_id": "command",
+      "task_type": "local_bash"
+     }
+    ],
+    "type": "system"
+   },
+   {
+    "prompt": "<task-notification>\n<task-id>agent</task-id>\n<tool-use-id>toolu_agent</tool-use-id>\n<output-file>/tmp/tasks/agent.output</output-file>\n<status>failed</status>\n<summary>Agent \"sub work\" failed: Agent terminated early due to an API error: API Error: 400 broken (error type unknown, HTTP 400, model sent to the API: claude-sonnet-5-5)</summary>\n<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n</task-notification>"
+   },
+   {
+    "duration_ms": 0,
+    "output_file": "/tmp/tasks/command.output",
+    "owned_by_subagent": true,
+    "status": "completed",
+    "subtype": "task_notification",
+    "summary": "Background command \"sleep 2\necho the end\" completed (exit code 0)",
+    "task_id": "command",
+    "tool_use_id": "toolu_command",
+    "type": "system"
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [],
+    "type": "system"
+   }
+  ],
+  "inside": [
+   {
+    "description": "sub work",
+    "is_backgrounded": false,
+    "prompt": "SUB_WORK do it",
+    "spawn_depth": 0,
+    "subagent_type": "general-purpose",
+    "subtype": "task_started",
+    "task_id": "agent",
+    "task_type": "local_agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system"
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sleep 2\necho the end",
+      "parent_task_id": "agent",
+      "start_time": 0,
+      "task_id": "command",
+      "task_type": "local_bash"
+     }
+    ],
+    "type": "system"
+   },
+   {
+    "description": "sleep 2\necho the end",
+    "is_backgrounded": true,
+    "owned_by_subagent": true,
+    "parent_task_id": "agent",
+    "subtype": "task_started",
+    "task_id": "command",
+    "task_type": "local_bash",
+    "tool_use_id": "toolu_command",
+    "type": "system"
+   },
+   {
+    "duration_ms": 0,
+    "output_file": "/tmp/tasks/command.output",
+    "owned_by_subagent": true,
+    "status": "stopped",
+    "subtype": "task_notification",
+    "summary": "sleep 2\necho the end",
+    "task_id": "command",
+    "tool_use_id": "toolu_command",
+    "type": "system"
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [],
+    "type": "system"
+   },
+   {
+    "output_file": "/tmp/tasks/agent.output",
+    "status": "completed",
+    "subtype": "task_notification",
+    "summary": "sub 2",
+    "task_id": "agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system",
+    "usage": {
+     "duration_ms": 0,
+     "tool_uses": 0,
+     "total_tokens": 0
+    }
+   }
+  ],
+  "waits": [
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sub work",
+      "start_time": 0,
+      "subagent_type": "general-purpose",
+      "task_id": "agent",
+      "task_type": "local_agent"
+     }
+    ],
+    "type": "system"
+   },
+   {
+    "description": "sub work",
+    "is_backgrounded": true,
+    "prompt": "SUB_WORK do it",
+    "spawn_depth": 0,
+    "subagent_type": "general-purpose",
+    "subtype": "task_started",
+    "task_id": "agent",
+    "task_type": "local_agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system"
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sub work",
+      "start_time": 0,
+      "subagent_type": "general-purpose",
+      "task_id": "agent",
+      "task_type": "local_agent"
+     },
+     {
+      "description": "sleep 2\necho the end",
+      "parent_task_id": "agent",
+      "start_time": 0,
+      "task_id": "command",
+      "task_type": "local_bash"
+     }
+    ],
+    "type": "system"
+   },
+   {
+    "description": "sleep 2\necho the end",
+    "is_backgrounded": true,
+    "owned_by_subagent": true,
+    "parent_task_id": "agent",
+    "subtype": "task_started",
+    "task_id": "command",
+    "task_type": "local_bash",
+    "tool_use_id": "toolu_command",
+    "type": "system"
+   },
+   {
+    "output_file": "/tmp/tasks/agent.output",
+    "status": "completed",
+    "subtype": "task_notification",
+    "summary": "sub 2",
+    "task_id": "agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system",
+    "usage": {
+     "duration_ms": 0,
+     "tool_uses": 0,
+     "total_tokens": 0
+    }
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sleep 2\necho the end",
+      "parent_task_id": "agent",
+      "start_time": 0,
+      "task_id": "command",
+      "task_type": "local_bash"
+     }
+    ],
+    "type": "system",
+    "waiting_task_ids": [
+     "agent"
+    ]
+   },
+   {
+    "prompt": "<task-notification>\n<task-id>agent</task-id>\n<tool-use-id>toolu_agent</tool-use-id>\n<output-file>/tmp/tasks/agent.output</output-file>\n<status>completed</status>\n<summary>Agent \"sub work\" is waiting on its own background work</summary>\n<note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>\n<result>sub 2</result>\n<usage><subagent_tokens>0</subagent_tokens><tool_uses>0</tool_uses><duration_ms>0</duration_ms></usage>\n</task-notification>"
+   },
+   {
+    "duration_ms": 0,
+    "output_file": "/tmp/tasks/command.output",
+    "owned_by_subagent": true,
+    "status": "completed",
+    "subtype": "task_notification",
+    "summary": "Background command \"sleep 2\necho the end\" completed (exit code 0)",
+    "task_id": "command",
+    "tool_use_id": "toolu_command",
+    "type": "system"
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [],
+    "type": "system",
+    "waiting_task_ids": [
+     "agent"
+    ]
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [
+     {
+      "description": "sub work",
+      "start_time": 0,
+      "subagent_type": "general-purpose",
+      "task_id": "agent",
+      "task_type": "local_agent"
+     }
+    ],
+    "type": "system"
+   },
+   {
+    "description": "sub work",
+    "is_backgrounded": true,
+    "spawn_depth": 0,
+    "subagent_type": "general-purpose",
+    "subtype": "task_started",
+    "task_id": "agent",
+    "task_type": "local_agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system"
+   },
+   {
+    "output_file": "/tmp/tasks/agent.output",
+    "status": "completed",
+    "subtype": "task_notification",
+    "summary": "sub 3",
+    "summary_is_report": true,
+    "task_id": "agent",
+    "tool_use_id": "toolu_agent",
+    "type": "system",
+    "usage": {
+     "duration_ms": 0,
+     "tool_uses": 0,
+     "total_tokens": 0
+    }
+   },
+   {
+    "subtype": "background_tasks_changed",
+    "tasks": [],
+    "type": "system"
+   },
+   {
+    "prompt": "<task-notification>\n<task-id>agent</task-id>\n<output-file>/tmp/tasks/agent.output</output-file>\n<status>completed</status>\n<summary>Agent \"sub work\" finished</summary>\n<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n<result>sub 3</result>\n<usage><subagent_tokens>0</subagent_tokens><tool_uses>0</tool_uses><duration_ms>0</duration_ms></usage>\n</task-notification>"
+   }
+  ]
+ },
+ "claude": "2.1.354"
+}

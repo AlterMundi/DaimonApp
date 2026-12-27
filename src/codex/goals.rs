@@ -115,6 +115,10 @@ impl CodexRunner {
         )
     }
     pub async fn set_goal(&self, thread_id: &str, mut params: Value) -> Result<NativeGoal> {
+        anyhow::ensure!(
+            !self.turns_refused || params["status"] != "active",
+            super::OLD_ENGINE_OFF
+        );
         params["threadId"] = json!(thread_id);
         params["origin"] = json!("user");
         parse_goal(&self.goal_rpc("thread/goal/set", params).await?, thread_id)?
@@ -415,6 +419,18 @@ impl CodexRunner {
         admission: &SteerAdmissionCheck,
         origin: GoalMutationOrigin,
     ) -> (String, Value) {
+        // A goal left active would let the native start turns by itself.
+        if self.turns_refused
+            && !matches!(
+                plan.action,
+                crate::store::GoalAction::Pause | crate::store::GoalAction::Clear
+            )
+        {
+            return (
+                "known_unsent".into(),
+                json!({"error": super::OLD_ENGINE_OFF, "automatic_retry": false}),
+            );
+        }
         let connection = tokio::time::timeout(Duration::from_secs(8), async {
             let mut process = AppServerProcess::spawn(&self.binary, self.shared_app_server).await?;
             process.initialize().await?;

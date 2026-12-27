@@ -5,7 +5,8 @@ entry and its Telegram relay, with the reference adapter and a fake Bot API.
 F1. a file arrives as a document after the answer and a picture as a photo,
     each once, in the topic, replying to the message; the workspace's copy is
     changed before it is sent and what arrives is what the turn made.
-F2. a picture that Telegram refuses as a photo goes as a document.
+F2. a picture that Telegram refuses as a photo goes as a document; that
+    second POST keeps the chat's pacing (review of #1777, round 2).
 F3. the answer to an upload is lost after Telegram took it, and the entry
     restarts: one document at the receiver, one notice, never sent again.
 F4. a rate limit holds a file: it is sent once the limit lifts.
@@ -26,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 
+from acceptance import gated
 from harness import WAIT_SCALE, FakeBot, binaries, child, run
 
 TEST_ENTRY, ADAPTER = binaries()
@@ -49,8 +51,10 @@ class Rig:
     """The production entry behind the relay, with the flag store as its
     ingress (the old engine's part is played by `say`)."""
 
-    def __init__(self, **config):
+    def __init__(self, thread=THREAD, **config):
         self.config = config
+        # Another topic of the same chat: a second entry beside the first.
+        self.thread, self.key = thread, f'{CHAT}:{thread}'
 
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-files-')
@@ -63,15 +67,16 @@ class Rig:
         self.relay_log = self.root / 'relay.log'
         self.procs.append(child(
             [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
-             '--thread', str(THREAD), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
-             '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
+             '--thread', str(self.thread), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
+             '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0],
+             *self.relay_args()]))
         wait('the relay', lambda: self.relay_log.exists() and 'listen' in self.relay_log.read_text())
         self.relay = 'http://' + json.loads(self.relay_log.read_text().splitlines()[0])['listen'] + '/bot'
-        self.flag('assign', KEY, 'new')
+        self.flag('assign', self.key, 'new')
         (self.root / 'entry.json').write_text(json.dumps({
             'dir': str(self.root / 'entry'),
             'adapter': {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey', 'args': []},
-            'conversation': {'id': KEY, 'name': 'Files', 'harness': 'reference'},
+            'conversation': {'id': self.key, 'name': 'Files', 'harness': 'reference'},
             'flag_store': str(self.root / 'flag.sqlite'), 'telegram': self.relay, 'telegram_pacing_ms': 0,
             'relay_secret': str(self.root / 'secret'),
             'status': '127.0.0.1:0', 'ready_file': str(self.root / 'ready.json'),
@@ -79,6 +84,10 @@ class Rig:
             **{k: v(self.root) if callable(v) else v for k, v in self.config.items()}}))
         self.start()
         return self
+
+    def relay_args(self):
+        """More of the relay's command line."""
+        return []
 
     def __exit__(self, *_):
         for p in self.procs:
@@ -88,16 +97,17 @@ class Rig:
         self.tmp.cleanup()
 
     def flag(self, *args):
-        p = subprocess.run([str(BIN / 'daimon-engine-flag'), str(self.root / 'flag.sqlite'), *args],
+        p = subprocess.run(gated([BIN / 'daimon-engine-flag', self.root / 'flag.sqlite', *args]),
                            capture_output=True, text=True, timeout=20)
         assert p.returncode == 0, p.stdout + p.stderr
         return json.loads(p.stdout)
 
-    def start(self):
+    def start(self, program=None):
+        """The entry: this release's, or `program` (an earlier one)."""
         ready = self.root / 'ready.json'
         ready.unlink(missing_ok=True)
         with open(self.root / 'entry.log', 'ab') as log:
-            self.entry = child([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
+            self.entry = child([str(program or BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
                                env={**os.environ, 'PATH': f'{self.root}/bin:{os.environ["PATH"]}'})
         self.procs.append(self.entry)
         wait('the entry', lambda: ready.exists() and ready.read_text().strip())
@@ -108,15 +118,15 @@ class Rig:
         self.entry.wait(10)
         self.start()
 
-    def say(self, text=None, control=None, kind='human', **extra):
+    def say(self, text=None, control=None, kind='human', update=None, **extra):
         self.n += 1
-        update = {'update_id': self.n, 'message': {
-            'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': THREAD, 'from': {'id': 100}, **extra}}
+        update = {**(update or {}), 'update_id': self.n, 'message': {
+            'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': self.thread, 'from': {'id': 100}, **extra}}
         if text is not None:
             update['message']['text'] = text
         if control:
             update['x_control'] = control
-        self.flag('admit', KEY, 'old', 'telegram', kind, f'tg:{self.n}', json.dumps(update))
+        self.flag('admit', self.key, 'old', 'telegram', kind, f'tg:{self.n}', json.dumps(update))
         return self.n
 
     def files(self, name):
@@ -141,6 +151,22 @@ class Rig:
         return found[0]['state']['state']
 
 
+def kept(x):
+    """What the chat shows is also in the entry's record. Telegram has a
+    message before the entry keeps its id: killed in between, the entry cannot
+    know that it arrived, which is a case of its own."""
+    wait('the receipts of what was sent', lambda: all(
+        d['state']['state'] not in ('pending', 'sending') for d in x.observe()['deliveries']))
+
+
+def breakable(root):
+    """The adapter, which does not start while `broken` exists."""
+    path = root / 'adapter.sh'
+    path.write_text(f'#!/bin/sh\n[ -e {root}/broken ] && exit 1\nexec {pathlib.Path(ADAPTER).resolve()} "$@"\n')
+    path.chmod(0o700)
+    return {'program': str(path), 'profile': 'journey', 'args': []}
+
+
 def arrive():
     with Rig() as x:
         # The answer is held at the Bot API until the workspace has changed.
@@ -148,7 +174,9 @@ def arrive():
         x.bot.retry_after = 1
         asked = x.say('Make it [fixture:file=modelo ñ.glb]')
         made = x.root / 'entry' / 'workspace' / 'modelo ñ.glb'
-        wait('the turn made it and its answer was held', lambda: made.exists() and x.bot.writes)
+        # The held answer, not a reaction on the message (#1776).
+        wait('the turn made it and its answer was held',
+             lambda: made.exists() and any(w['x_limited'] for w in x.bot.writes))
         made.write_text('something else')
         [got] = wait('the document', lambda: x.files('modelo ñ.glb'))
         assert got['x_method'] == 'sendDocument', got
@@ -178,6 +206,39 @@ def refused_photo():
         wait('the notice', lambda: x.texts('cannot confirm that bad.glb arrived'))
         time.sleep(1)
         assert len(x.writes('bad.glb')) == 1 and x.delivery('bad.glb') == 'uncertain'
+
+
+def plays():
+    """A video and a sound play in the chat; one Telegram refuses as such
+    goes as a document, once."""
+    with Rig() as x:
+        want = {'clip.mp4': ('sendVideo', 'video/mp4'), 'clip.mov': ('sendVideo', 'video/quicktime'),
+                'song.mp3': ('sendAudio', 'audio/mpeg'), 'note.m4a': ('sendAudio', 'audio/mp4'),
+                'draw.webp': ('sendPhoto', 'image/webp')}
+        for name, how in want.items():
+            x.say(f'Make it [fixture:file={name}]')
+            [got] = wait(name, lambda: x.files(name))
+            assert (got['x_method'], got['file'][1], got['message_thread_id']) == (*how, THREAD), got
+    # Of its own: the bot's budget of writes to one chat.
+    with Rig() as x:
+        for status, name, method in ((400, 'odd.mp4', 'sendVideo'), (400, 'odd.wav', 'sendAudio'), (403, 'new.mp4', 'sendVideo')):
+            x.bot.refuse_when = lambda m, body: status if m == method else None
+            x.say(f'Make it [fixture:file={name}]')
+            [got] = wait('the document', lambda: x.files(name))
+            assert [w['x_method'] for w in x.writes(name)] == [method, 'sendDocument'], x.writes(name)
+            wait('its receipt', lambda: x.delivery(name) == 'published')
+        assert not x.texts('cannot confirm'), x.texts('cannot confirm')
+
+
+def refused_photo_paced():
+    # The interval itself is checked where the entry grants each write
+    # (daimon-entry, `a_refused_photo_and_its_document_keep_the_interval`).
+    with Rig(telegram_pacing_ms=700) as x:
+        x.bot.refuse_when = lambda method, body: 400 if method == 'sendPhoto' else None
+        x.say('Draw it [fixture:file=paced.png]')
+        wait('the document', lambda: x.files('paced.png'))
+        posts = [w['x_method'] for w in x.writes('paced.png')]
+        assert posts == ['sendPhoto', 'sendDocument'], posts
 
 
 def lost_answer():
@@ -226,15 +287,21 @@ def relay_filter():
         got = {'here': post('sendDocument', here + file), 'another topic': post('sendDocument', there + file),
                'no topic': post('sendDocument', here[:1] + file), 'twice': post('sendDocument', here + there + file),
                'no file': post('sendDocument', here), 'a link for a file': post('sendDocument', here + [('document', 'http://x')]),
-               'not a form': post('sendDocument', here + file, 'application/json'), 'another method': post('sendVideo', here + file)}
+               'not a form': post('sendDocument', here + file, 'application/json'), 'another method': post('sendVideo', here + file),
+               'a video': post('sendVideo', here + [('video"; filename="a.mp4', 'a')]),
+               'a video elsewhere': post('sendVideo', there + [('video"; filename="a.mp4', 'a')]),
+               'an animation': post('sendAnimation', here + [('animation"; filename="a.gif', 'a')])}
         assert got == {'here': 200, 'another topic': 403, 'no topic': 400, 'twice': 400, 'no file': 400,
-                       'a link for a file': 400, 'not a form': 400, 'another method': 400}, got
-        assert len(x.bot.sent) == 1, x.bot.sent
+                       'a link for a file': 400, 'not a form': 400, 'another method': 400, 'a video': 200, 'a video elsewhere': 403,
+                       'an animation': 400}, got
+        assert len(x.bot.sent) == 2, x.bot.sent
 
 
 if __name__ == '__main__':
     run([('F1 a file and a picture arrive once, as the turn made them', arrive),
          ('F2 a picture refused as a photo goes as a document', refused_photo),
+         ('F7 a video and a sound play in the chat, or go as a document', plays),
+         ('F2b the document after a refused photo keeps the pacing', refused_photo_paced),
          ('F3 an upload whose answer is lost is told and never sent again', lost_answer),
          ('F4 a rate limit holds a file', rate_limited),
          ('F5 a file over the limit is told, not sent', too_large),

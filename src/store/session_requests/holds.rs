@@ -459,7 +459,7 @@ fn target_turn_running_on(conn: &Connection, target: SessionKey) -> Result<bool>
 
 /// Gateway's own result for a request that ended without a helper answer:
 /// origin, status, detail and canonical result id.
-fn gateway_result(
+pub(super) fn gateway_result(
     request: &SessionRequest,
 ) -> Option<(&'static str, &'static str, &'static str, Option<Uuid>)> {
     if let Some(quota) = &request.quota_return {

@@ -74,6 +74,42 @@ test('submission is recorded before input and loss leaves the same request uncer
   }
 });
 
+test('the end of a leftover task notice is not the end of the resumed input', async () => {
+  // The frames of Claude Code 2.1.346 after its last process left a command running.
+  const named = { session_id: input.sessionId, user_message_uuids: [input.id] };
+  const notice = { type: 'system', subtype: 'task_notification', session_id: input.sessionId, task_id: 'left', status: 'stopped' };
+  const empty = { type: 'result', subtype: 'success', is_error: false, session_id: input.sessionId, result: '' };
+  const answer = [
+    { type: 'assistant', ...named, parent_tool_use_id: null, message: { model: 'fixture', content: [{ type: 'text', text: 'Served' }] } },
+    { ...empty, ...named, result: 'Served' },
+  ];
+  for (const [events, resume, phase] of [
+    [[notice, empty, ...answer], true, 'completed'],
+    [[empty, ...answer], true, 'uncertain'], // nothing was left over: an empty end stays unqualified
+    [[notice, { ...empty, ...named }], true, 'uncertain'], // the input's own empty end
+    [[notice, empty], true, 'uncertain'], // Claude ended before the input's own result
+    [[notice, empty, ...answer], false, 'uncertain'],
+  ]) {
+    let sent = 0;
+    const outcome = await runClaudeTurn(options({
+      input: { ...input, resume },
+      beforeSubmit: () => true,
+      query: ({ prompt }) => ({
+        async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+        async mcpServerStatus() { return connected; },
+        async *[Symbol.asyncIterator]() {
+          for await (const request of prompt) { assert.equal(request.uuid, input.id); sent++; break; }
+          yield* events;
+        },
+        close() {},
+      }),
+    }));
+    assert.equal(outcome.phase, phase, JSON.stringify([events, outcome]));
+    if (phase === 'completed') assert.equal(outcome.text, 'Served');
+    assert.equal(sent, 1);
+  }
+});
+
 test('handoff acknowledgement resumes with read-only tools and no inherited MCP or plugins', async () => {
   for (const servers of [[], connected]) {
     let dispatched = false;

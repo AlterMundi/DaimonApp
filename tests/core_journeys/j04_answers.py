@@ -24,7 +24,8 @@ def consultation_return_after_turn_closed():
         o = e.telegram_original(obs, u)
         cons = obs['consultations'][0]
         assert cons['original'] == o['id'] and cons['from'] == 'topic' and cons['to'] == 'other'
-        assert cons['state']['state'] == 'returned'
+        # A plain answer is delivered; only a report closes the commission.
+        assert cons['state']['state'] == 'open' and len(cons['commission']['returns']) == 1, cons
         assert o['answers'] == 1
         final = answers(obs, o['id'])
         assert final and all(d['destination']['surface'] == 'telegram' and d['destination']['message'] == str(mid) for d in final), 'not at the promised place'

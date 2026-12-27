@@ -17,9 +17,11 @@ import ctypes
 import email
 import email.policy
 import glob
+import html
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -30,6 +32,13 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import own_processes
+import run_scope
+
+# Fixtures run in this run's own process group with a per-run TMPDIR; both are
+# gone when the journey ends (run_scope.py).
+run_scope.isolate('core-journey')
+
 LIBC = ctypes.CDLL(None)
 
 
@@ -39,11 +48,35 @@ def child(args, **kwargs):
     return subprocess.Popen(args, preexec_fn=lambda: LIBC.prctl(1, signal.SIGKILL), **kwargs)  # PR_SET_PDEATHSIG
 
 
+# The methods that carry a file.
+UPLOADS = ('sendPhoto', 'sendVideo', 'sendAudio', 'sendDocument')
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
 # M4: run the journeys with every entry point resolving the owner from the
 # engine flag, set to this engine for every conversation ('' = no flag).
 ENGINE = os.environ.get('CORE_JOURNEY_ENGINE', '')
 TOKEN = 'TEST'
+
+
+# The longest multipart boundary the Bot API reads (RFC 2046: 1 to 70
+# characters); a longer one is refused with a bare 400.
+MAX_BOUNDARY = 70
+
+# The longest message text the Bot API takes, in UTF-16 units after the
+# entities are parsed: a longer one is refused with a 400.
+MAX_TEXT = 4096
+
+
+def text_units(body):
+    """UTF-16 units of a message's text as Telegram counts it."""
+    text = body.get('text') or ''
+    if (body.get('parse_mode') or '').upper() == 'HTML':
+        text = html.unescape(re.sub(r'<[^>]*>', '', text))
+    return len(text.encode('utf-16-le')) // 2
+
+
+def boundary(content_type):
+    message = email.message_from_bytes(f'Content-Type: {content_type}\r\n\r\n'.encode(), policy=email.policy.HTTP)
+    return message.get_boundary() or ''
 
 
 def upload(content_type, body):
@@ -60,9 +93,15 @@ def upload(content_type, body):
     return out
 
 
+# The icons this Telegram gives topics, and the custom emoji of each.
+ICONS = {'🚀': '1111', '❤️': '2222'}
+
+
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
-    sendDocument, setMessageReaction."""
+    sendVideo, sendAudio, sendDocument, editMessageText, deleteMessage,
+    setMessageReaction, sendChatAction, createForumTopic. It
+    refuses a text over MAX_TEXT, as Telegram does."""
 
     def __init__(self):
         self.lock = threading.Condition()
@@ -70,18 +109,30 @@ class FakeBot:
         self.next_update = 1
         self.next_message = 1000
         self.sent = []            # messages the bot published (what the human saw)
+        self.edits = []           # every edit and deletion of one of them
+        self.deleted = []         # those taken away again
         self.drafts = []          # drafts shown while a turn runs
         self.reactions = []
+        self.topics = []          # topics created (createForumTopic)
+        self.renames = []         # topics renamed (editForumTopic)
+        self.icons = []           # icons of topics changed (editForumTopic)
+        self.next_thread = 500
+        self.actions = []         # chat actions ("typing")
         self.writes = []          # every write attempt, answered or refused
         self.limit_when = None    # predicate (method, body): answer 429 once
         self.refuse_when = None   # predicate (method, body) -> status: refuse every time
         self.retry_after = 2
         self.drop_when = None     # predicate: publish, then close without answering
+        self.slow_when = None     # predicate -> seconds: publish, then answer that much later
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
+        self.hold_reaction_when = None  # predicate: take one reaction, and answer it only after release
         self.files = {}           # what a human attached, by file id
         self.looked_up = []       # every getFile, by file id
         self.downloads = []
+        self.too_big = None       # getFile refuses a larger file, as the cloud Bot API over 20 MB
+        self.local_dir = None     # a local Bot API (--local): getFile answers an absolute path there
+        self.local_short = {}     # file id -> bytes the local file has yet (still being written)
         self.give = threading.Event()  # cleared: a download waits for it
         self.give.set()
         bot = self
@@ -101,18 +152,29 @@ class FakeBot:
                 length = int(self.headers.get('Content-Length') or 0)
                 body = self.rfile.read(length) or b'{}'
                 kind = self.headers.get('Content-Type') or ''
+                if kind.startswith('multipart/') and len(boundary(kind)) > MAX_BOUNDARY:
+                    # As the Bot API does (2026-12-20, #BrainStorm): a 400
+                    # with no body, before anything is read or published.
+                    return self.reply(b'', 400)
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
-                if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction'):
+                if method in ('sendMessage', *UPLOADS, 'sendMessageDraft', 'setMessageReaction',
+                              'editMessageText', 'deleteMessage',
+                              'sendChatAction', 'createForumTopic', 'editForumTopic', 'getForumTopicIconStickers'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
                             bot.limit_when = None
                         refused = bot.refuse_when(method, body) if bot.refuse_when else None
+                        long = (method in ('sendMessage', 'sendMessageDraft', 'editMessageText')
+                                and text_units(body) > MAX_TEXT)
+                        if long:
+                            refused = 400
                         bot.writes.append(dict(body, x_method=method, t=time.monotonic(), x_limited=limited,
                                                x_refused=refused))
                     if refused:
-                        return self.reply({'ok': False, 'error_code': refused, 'description': 'Bad Request'}, refused)
+                        return self.reply({'ok': False, 'error_code': refused,
+                                           'description': 'Bad Request' + ': message is too long' * long}, refused)
                     if limited:
                         return self.reply({'ok': False, 'error_code': 429, 'description': 'Too Many Requests',
                                            'parameters': {'retry_after': bot.retry_after}}, 429)
@@ -125,12 +187,99 @@ class FakeBot:
                                 break
                             bot.lock.wait(0.05)
                     return self.reply({'ok': True, 'result': ready})
-                if method in ('sendMessage', 'sendPhoto', 'sendDocument'):
+                if method in ('sendMessage', *UPLOADS):
                     with bot.lock:
                         message_id = bot.next_message
                         bot.next_message += 1
                         record = dict(body, message_id=message_id, x_method=method, t=time.monotonic())
                         bot.sent.append(record)
+                        drop = bool(bot.drop_when and bot.drop_when(body))
+                        slow = bot.slow_when(body) if bot.slow_when else None
+                        hold = bool(bot.hold_when and bot.hold_when(body))
+                        if drop:
+                            bot.drop_when = None
+                        if hold:
+                            bot.hold_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    if hold:
+                        bot.release.wait(30)
+                        self.close_connection = True
+                        try:
+                            self.connection.close()
+                        except OSError:
+                            pass
+                        return
+                    time.sleep(slow or 0)
+                    return self.reply({'ok': True, 'result': {'message_id': message_id}})
+                if method in ('editMessageText', 'deleteMessage'):
+                    with bot.lock:
+                        drop = bool(bot.drop_when and bot.drop_when(dict(body, x_method=method)))
+                        why = bot.change(method, body)
+                        if drop:
+                            bot.drop_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    if why:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': f'Bad Request: {why}'}, 400)
+                    return self.reply({'ok': True, 'result': True if method == 'deleteMessage'
+                                       else {'message_id': body['message_id']}})
+                if method == 'getFile':
+                    bot.looked_up.append(body['file_id'])
+                    if body['file_id'] not in bot.files:
+                        return self.reply({'ok': False, 'description': 'Bad Request: wrong file_id'}, 400)
+                    data = bot.files[body['file_id']]
+                    if bot.too_big is not None and len(data) > bot.too_big:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': 'Bad Request: file is too big'}, 400)
+                    if bot.local_dir is not None:
+                        with bot.lock:
+                            bot.downloads.append(body['file_id'])
+                        path = pathlib.Path(bot.local_dir) / 'documents' / body['file_id']
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data[:bot.local_short.get(body['file_id'], len(data))])
+                        return self.reply({'ok': True, 'result': {'file_path': str(path), 'file_size': len(data)}})
+                    return self.reply({'ok': True, 'result': {'file_path': f'photos/{body["file_id"]}'}})
+                if method == 'sendMessageDraft':
+                    with bot.lock:
+                        bot.drafts.append(dict(body, t=time.monotonic()))
+                    return self.reply({'ok': True, 'result': True})
+                if method == 'createForumTopic':
+                    with bot.lock:
+                        thread = bot.next_thread
+                        bot.next_thread += 1
+                        bot.topics.append(dict(body, message_thread_id=thread, t=time.monotonic()))
+                        drop = bool(bot.drop_when and bot.drop_when(body))
+                        if drop:
+                            bot.drop_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    return self.reply({'ok': True, 'result': {'message_thread_id': thread, 'name': body.get('name'),
+                                                              'icon_color': 7322096}})
+                if method == 'getForumTopicIconStickers':
+                    return self.reply({'ok': True, 'result': [{'emoji': e, 'custom_emoji_id': i} for e, i in ICONS.items()]})
+                if method == 'editForumTopic' and 'name' not in body:
+                    with bot.lock:
+                        same = [r['icon_custom_emoji_id'] for r in bot.icons][-1:]
+                        bot.icons.append(dict(body, t=time.monotonic()))
+                    if same == [body['icon_custom_emoji_id']]:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': 'Bad Request: TOPIC_NOT_MODIFIED'}, 400)
+                    return self.reply({'ok': True, 'result': True})
+                if method == 'editForumTopic':
+                    with bot.lock:
+                        same = [r['name'] for r in bot.renames if r['message_thread_id'] == body['message_thread_id']][-1:]
+                        bot.renames.append(dict(body, t=time.monotonic()))
+                    if same == [body['name']]:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': 'Bad Request: TOPIC_NOT_MODIFIED'}, 400)
+                    with bot.lock:
                         drop = bool(bot.drop_when and bot.drop_when(body))
                         hold = bool(bot.hold_when and bot.hold_when(body))
                         if drop:
@@ -150,18 +299,19 @@ class FakeBot:
                         except OSError:
                             pass
                         return
-                    return self.reply({'ok': True, 'result': {'message_id': message_id}})
-                if method == 'getFile':
-                    bot.looked_up.append(body['file_id'])
-                    if body['file_id'] not in bot.files:
-                        return self.reply({'ok': False, 'description': 'Bad Request: wrong file_id'}, 400)
-                    return self.reply({'ok': True, 'result': {'file_path': f'photos/{body["file_id"]}'}})
-                if method == 'sendMessageDraft':
-                    with bot.lock:
-                        bot.drafts.append(dict(body, t=time.monotonic()))
                     return self.reply({'ok': True, 'result': True})
                 if method == 'setMessageReaction':
-                    bot.reactions.append(body)
+                    with bot.lock:
+                        bot.reactions.append(dict(body, t=time.monotonic()))
+                        hold = bool(bot.hold_reaction_when and bot.hold_reaction_when(body))
+                        if hold:
+                            bot.hold_reaction_when = None
+                    if hold:
+                        bot.release.wait(30)
+                    return self.reply({'ok': True, 'result': True})
+                if method == 'sendChatAction':
+                    with bot.lock:
+                        bot.actions.append(dict(body, t=time.monotonic()))
                     return self.reply({'ok': True, 'result': True})
                 self.reply({'ok': False}, 404)
 
@@ -181,6 +331,31 @@ class FakeBot:
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.api = f'http://127.0.0.1:{self.server.server_address[1]}/bot{TOKEN}'
+
+    def change(self, method, body):
+        """An edit or a deletion of a message the bot sent, or why not."""
+        found = next((m for m in self.sent if m['message_id'] == body['message_id']
+                      and m.get('chat_id') == body['chat_id']), None)
+        if method == 'deleteMessage':
+            if found is None:
+                return 'message to delete not found'
+            self.sent.remove(found)
+            self.deleted.append(found)
+        elif found is None:
+            return 'message to edit not found'
+        elif found.get('text') == body['text']:
+            return 'message is not modified: specified new message content is exactly the same'
+        else:
+            found['text'] = body['text']
+        self.edits.append(dict(body, x_method=method, t=time.monotonic()))
+        return None
+
+    def take_away(self, message_id):
+        """A person deletes one of the bot's messages."""
+        with self.lock:
+            found = next(m for m in self.sent if m['message_id'] == message_id)
+            self.sent.remove(found)
+            self.deleted.append(found)
 
     def restart(self, down_seconds):
         """The Bot API goes away (connection refused) and comes back on the same port."""
@@ -293,7 +468,10 @@ class Entry:
             'web': '127.0.0.1:0',
             'matrix': self.matrix.url if self.matrix else None,
             'conversations': conversations or default_conversations(),
-            'core': core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            # The fixtures' goal steps run no tool: no back-off between them
+            # unless a journey asks for it (the core's own tests cover it).
+            'core': {'wait_backoff_ms': 0, **(core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500,
+                                                     'retry_backoff_ms': 400})},
             'ready_file': str(self.root / 'ready.json'),
             'telegram_poll': telegram_poll,
         }
@@ -413,7 +591,7 @@ class Entry:
         self.kill()
         # What outlives the entry does not outlive the test: workers that
         # finish a turn.
-        subprocess.run(['pkill', '-KILL', '-f', '--', f'{self.root}/'], check=False)
+        own_processes.end(self.root, sig=signal.SIGKILL)
         if self.bot and self.own_bot:
             self.bot.close()
         if self.matrix:

@@ -3,15 +3,15 @@
 // and an argument it does not know stops it before anything starts.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { parse, sdkOptions } from './agent-sdk-bridge.mjs';
+import { parse, sdkOptions, waitGuard } from './agent-sdk-bridge.mjs';
 
 const base = ['--agent-sdk-module', '/sdk/index.mjs', '--claude-executable', '/bin/claude',
   '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
@@ -49,6 +49,15 @@ test('a new session in standard mode, with the identity appended', () => {
   assert.ok(!JSON.stringify(o).toLowerCase().includes('code_mode'));
 });
 
+test('identity first: the whole system prompt as text, on a new and a resumed session', () => {
+  const first = 'I am Rewrite.\n\n# This body\n- Engine: the new core.\n\nAppendix';
+  for (const session of [['--session-id', 's-1'], ['--resume', 's-1']]) {
+    const o = sdkOptions(parse([...base, ...session, '--system-prompt', first]), ctx);
+    assert.deepEqual(o.systemPrompt, { type: 'custom', prompt: first, snapshot: false });
+    assert.deepEqual(o.tools, { type: 'preset', preset: 'claude_code' });
+  }
+});
+
 test('a resumed session; the MCP configuration may be the JSON itself', () => {
   const o = sdkOptions(parse([...base, '--resume', 's-2', '--permission-mode', 'default',
     '--mcp-config', '{"mcpServers":{"daimon":{"type":"stdio","command":"x"}}}']), ctx);
@@ -72,6 +81,15 @@ test("the owner's servers with the approval of their tools, and the owner's plug
   assert.deepEqual(o.allowedTools, ['mcp__docs', 'mcp__drive__drive_search']);
 });
 
+test("the adapter's flag settings reach the SDK; without them none are given", () => {
+  const off = { autoMemoryEnabled: false, autoDreamEnabled: false };
+  const o = sdkOptions(parse([...base, '--session-id', 's-3', '--settings', JSON.stringify(off)]), ctx);
+  assert.deepEqual(o.settings, off);
+  assert.deepEqual(o.settingSources, []);
+  assert.ok(!('settings' in sdkOptions(parse([...base, '--session-id', 's-3']), ctx)));
+  assert.throws(() => parse([...base, '--settings', '{not json']));
+});
+
 test('an unknown argument, or a missing module or executable, stops the bridge', () => {
   assert.throws(() => parse([...base, '--dangerously-skip-permissions']), /unknown argument/);
   assert.throws(() => parse(['--claude-executable', '/bin/claude']), /--agent-sdk-module is required/);
@@ -93,10 +111,10 @@ const at = (p) => fileURLToPath(new URL(p, import.meta.url));
 const FIXTURES = '../../tests/native_fixtures/';
 const SDK = process.env.CLAUDE_AGENT_SDK_MODULE || at(`${FIXTURES}fake_agent_sdk.mjs`);
 
-function bridge(sdk = SDK) {
+function bridge(sdk = SDK, script = at('./agent-sdk-bridge.mjs')) {
   const state = mkdtempSync(join(tmpdir(), 'bridge-state-'));
   const cwd = mkdtempSync(join(tmpdir(), 'bridge-ws-'));
-  const child = spawn(process.execPath, [at('./agent-sdk-bridge.mjs'), '--agent-sdk-module', sdk,
+  const child = spawn(process.execPath, [script, '--agent-sdk-module', sdk,
     '--claude-executable', at(`${FIXTURES}claude_sdk_cli`), '--session-id', '11111111-1111-4111-8111-111111111111',
     '--permission-mode', 'bypassPermissions'],
   { cwd, env: { PATH: process.env.PATH, DAIMON_FIXTURE_STATE: state } });
@@ -135,6 +153,35 @@ const stop = (id) => ({ type: 'control_request', request_id: id, request: { subt
 const uuid = (n) => `00000000-0000-4000-8000-00000000000${n}`;
 const answer = (f) => ({ type: 'control_response', response: { subtype: 'success', request_id: f.request_id, response: {} } });
 const isHook = (name) => (f) => f.request?.callback_id === name;
+
+// A release runs the bridge through a symlink (releases/daimon-core/current
+// -> the release): Node resolves the module to its real path while argv[1]
+// keeps the link. The bridge still runs as a program, without
+// --preserve-symlinks-main.
+function throughSymlink() {
+  const releases = mkdtempSync(join(tmpdir(), 'bridge-releases-'));
+  symlinkSync(dirname(at('./agent-sdk-bridge.mjs')), join(releases, 'current'));
+  return join(releases, 'current', 'agent-sdk-bridge.mjs');
+}
+
+test('through a symlink, the version mode prints the version', () => {
+  const printed = execFileSync(process.execPath, [throughSymlink(), '--version',
+    '--claude-executable', at(`${FIXTURES}claude_sdk_cli`)], { encoding: 'utf8' });
+  assert.notEqual(printed.trim(), '');
+  assert.equal(printed, execFileSync(at(`${FIXTURES}claude_sdk_cli`), ['--version'], { encoding: 'utf8' }));
+});
+
+test('through a symlink, the bridge runs a turn', async () => {
+  const b = bridge(SDK, throughSymlink());
+  await b.open();
+  b.send(user(uuid(1), 'hello'));
+  b.send(answer(await b.until('prompt hook', isHook('prompt'))));
+  b.send(answer(await b.until('stop hook', isHook('stop'))));
+  await b.until('result', (f) => f.type === 'result' && f.user_message_uuid === uuid(1));
+  b.child.stdin.end();
+  assert.equal(await b.exit, 0, b.errors);
+  assert.deepEqual(b.history().map((h) => h.text), ['hello']);
+});
 
 test('a Stop in the same write as a prompt: the prompt never runs, and is named', async () => {
   const b = bridge();
@@ -219,3 +266,22 @@ for (const end of ['', 'throw new Error("stub broke");']) {
     assert.equal(b.frames[0].text.length, 1 << 20);
   });
 }
+
+test('a blocking wait is capped, and one that was cut is refused until the turn ends', async () => {
+  const guard = waitGuard(true);
+  const [before, after] = [guard.hooks.PreToolUse, guard.hooks.PostToolUse].map(([{ hooks: [f] }]) => f);
+  const bash = (command, more = {}) => ({ tool_name: 'Bash', tool_input: { command, ...more } });
+  const loop = 'until curl -s x; do sleep 5; done';
+  assert.deepEqual(await before(bash('cargo test', { timeout: 600_000 })), {});
+  assert.deepEqual(await before(bash(loop, { timeout: 600_000, run_in_background: true })), {});
+  const capped = (await before(bash(loop, { timeout: 600_000 }))).hookSpecificOutput;
+  assert.deepEqual(capped.updatedInput, { command: loop, timeout: 120_000 });
+  // In a mode that asks, it approves nothing.
+  assert.deepEqual(await waitGuard(false).hooks.PreToolUse[0].hooks[0](bash(loop, { timeout: 600_000 })), {});
+  await after({ ...bash(loop), duration_ms: 900 });
+  assert.deepEqual(await before(bash(loop)), {});
+  await after({ ...bash(loop), duration_ms: 120_000 });
+  assert.equal((await before(bash(loop))).hookSpecificOutput.permissionDecision, 'deny');
+  guard.turnEnded();
+  assert.deepEqual(await before(bash(loop)), {});
+});

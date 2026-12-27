@@ -144,6 +144,9 @@ pub fn offer(
             audience: Audience::Everyone,
             dedup: Some(format!("{PREFIX}{}:{}", offer.kind.name(), offer.key)),
             envelope: None,
+            // Attention is routine (#1823, design §9.3): it never lifts a
+            // goal's brake or ends a goal's wait.
+            wake: daimon_core::model::WakeClass::Routine,
         },
     )?;
     Ok(received.original)

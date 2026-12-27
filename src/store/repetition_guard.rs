@@ -429,8 +429,8 @@ impl Store {
             let payload = json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
                 "incident_id":format!("repetition-{}", trip.id),"operation_id":format!("repetition-{}", trip.id),
                 "revision":1,"receiving_scope":settings.receiving_scope,"phase":"topic_repetition",
-                "resource_ref":settings.resource_ref,"severity":"warning","problem_code":"session_repetition_loop",
-                "summary":format!("A Gateway topic looped ({} replies, rule {}). Stop receipt: {}. The paired human was told in that topic.", trip.replies, trip.rule, receipt).chars().take(480).collect::<String>(),
+                "resource_ref":settings.resource_ref,"severity":"warning","problem_code":"worker_stopped",
+                "summary":format!("A Gateway topic looped ({} replies, rule {}). Stop receipt: {}. The paired human was told in that topic.", trip.replies, trip.rule, receipt).chars().take(280).collect::<String>(),
                 "action":"Inspect the topic's goal and recent replies. Human messages to the topic are admitted; nothing was replayed.",
                 "source_at":trip.opened_at,"updated_at":now,"processing_state":"open","work_preserved":true});
             tx.execute(

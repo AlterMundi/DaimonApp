@@ -11,11 +11,13 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, parse, soak_mark, working
+from directives import Native, aside, compose, controller, first_work, parse, shared_skill, signed, soak_mark, working
 
 
 class Agent:
     QUOTA = 'Quota exceeded: your token plan limit was reached (429)'
+    # Each model step ends with its usage (agy 1.6.0).
+    STEPS = False
 
     def __init__(self, state, argv):
         self.state = pathlib.Path(state)
@@ -63,7 +65,8 @@ class Agent:
         tmp.replace(self.dir / f"{self.session['id']}.json")
 
     def servers(self, p):
-        for s in p.get('mcpServers') or []:
+        self.listed = {s['name']: s for s in p.get('mcpServers') or []}
+        for s in self.listed.values():
             if s.get('name') == 'daimon':
                 self.mcp = (s['command'], s.get('args', []))
 
@@ -163,7 +166,21 @@ class Agent:
             else:
                 self.update(sessionUpdate='tool_call', toolCallId='t1', title='run', status='completed')
             return self.fail(msg, self.QUOTA)
+        quiet, kept = time.monotonic() + float(d.get('quiet_start') or 0) / 1000.0, []
+        while time.monotonic() < quiet:
+            ev = self.get(0.02)
+            if isinstance(ev, dict) and ev.get('method') == 'session/cancel':
+                self.native.record.setdefault('cancels', []).append('before_work')
+                self.native.save()
+                self.deferred[:0] = kept
+                return self.ok(msg, {'stopReason': 'cancelled'})
+            if ev is not None:
+                kept.append(ev)
+        self.deferred[:0] = kept
         consulted, hook = controller(self.mcp, d, text)
+        hook = signed(self.listed, d, hook)
+        if d.get('skill'):
+            hook = shared_skill(self.listed.get('shared_skills'), d['skill'])
         hold = bool(d.get('hold'))
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
@@ -172,6 +189,12 @@ class Agent:
             self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': aside(d)})
         if d.get('early') and hold:  # otherwise its chunks would be the answer's
             self.update(sessionUpdate='agent_message_chunk', messageId='m', content={'type': 'text', 'text': working(d)})
+        steps = d.get('step_words')
+        for n in range(1 if steps is True else int(steps or 0)):
+            # Words, then a step that waits (a command, a subagent) without a tool call.
+            self.update(sessionUpdate='agent_message_chunk', messageId=f'w{n}', content={'type': 'text', 'text': f'Understood: {text}'})
+            if self.STEPS:
+                self.update(sessionUpdate='usage_update', used=1, size=2)
         self.first_work(d, text)
         self.at_work(d)
         if d.get('long_tool'):
@@ -190,6 +213,9 @@ class Agent:
             if ev.get('method') == 'session/cancel' and d.get('deaf'):
                 continue
             if ev.get('method') == 'session/cancel':
+                if d.get('quiet_start'):
+                    self.native.record.setdefault('cancels', []).append('at_work')
+                    self.native.save()
                 return self.ok(msg, {'stopReason': 'cancelled'})
             self.deferred.append(ev)
         if d.get('long_tool'):

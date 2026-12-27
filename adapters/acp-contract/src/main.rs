@@ -8,7 +8,10 @@
 //! `session/cancel` interrupts, and the controller tools are a per-session
 //! MCP server. ACP has no instruction channel, so the standing identity
 //! leads the first prompt of each native session; Antigravity takes it at the
-//! rank of the system prompt. Neither steers or has a native goal.
+//! rank of the system prompt. Neither steers or has a native goal: agy 1.6.0
+//! takes a `session/prompt` written while one runs into the running work, but
+//! ends the running one with nothing that tells that apart from an empty end
+//! of its own, so what a person writes meanwhile waits for the next turn.
 //!
 //! Antigravity alone (`antigravity`, #1629) also wakes by itself between
 //! prompts. What it does then is a turn of its own: a prompt committed
@@ -30,7 +33,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport};
+use daimon_adapter_kit::{
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport, Waited,
+};
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
@@ -40,6 +45,10 @@ use accounts::{Accounts, Refusal};
 use antigravity::Asker;
 
 const START: Duration = Duration::from_secs(60);
+/// The standing rule of the agents that take no message into a running turn:
+/// what a person writes meanwhile waits until the agent is at rest, so the
+/// words come before the long work.
+pub(crate) const SHORT_FIRST: &str = "Before you start a long process or tool, first write a short message the person can read while you work: what you understood and what you will do.";
 const AGENTS: [&str; 2] = ["goose", "antigravity"];
 /// The protocol has no end for a turn the agent starts itself. It is over once
 /// nothing runs and nothing came for this long: after a message, and after a
@@ -105,11 +114,16 @@ struct Acp {
     conversation: String,
     /// The `_meta` that carries the standing identity.
     meta: Value,
-    /// The model in use, by the agent's own configuration.
-    model: String,
-    /// What the agent last said of its options (Antigravity).
+    /// What the agent last confirmed of its options (Antigravity): the one
+    /// record of the model and effort in use. Each setter applies at once.
     state: Value,
+    /// A setter's effect is not known: no selection is trusted until the
+    /// agent confirms it again.
+    unsure: bool,
     grants: Grants,
+    /// The owner's servers the agent starts from its own configuration: they
+    /// are not given again in the session.
+    own: Vec<String>,
     http: bool,
     outside: Option<Outside>,
     /// The committed prompt that waits for the end of that turn, and whether
@@ -121,6 +135,13 @@ struct Acp {
     /// Of the turn in hand, and of those before it.
     now: Option<Left>,
     left: Vec<Left>,
+    /// The daemons the agent's own turns started (#1791 review r2): they go
+    /// on after those turns, until the process ends, as a prompt's do.
+    own_daemons: HashSet<String>,
+    /// The tool calls of the open prompt that the agent was allowed to run
+    /// and that no update told of since: they may run already, unseen by the
+    /// kit's open tools (#1791 review r2).
+    granted: HashSet<String>,
     /// The messages of the agent's own turns, each with the tool its turn is of.
     own_messages: HashMap<String, Option<String>>,
     images: Vec<Value>,
@@ -179,7 +200,8 @@ impl Acp {
     }
 
     /// A request answered synchronously; notifications of the same process
-    /// that arrive meanwhile (a session/load replay) go to `replay`.
+    /// that arrive meanwhile (a session/load replay) are not the session's
+    /// news, and the agent's requests are answered.
     fn call(
         &mut self,
         kit: &mut Kit,
@@ -187,28 +209,59 @@ impl Acp {
         params: &Value,
         timeout: Duration,
     ) -> Result<Value, Value> {
+        self.ask(kit, method, params, timeout, false)
+    }
+
+    /// A request to the live agent: only its answer is taken. What else the
+    /// agent sends meanwhile, its end included, stays in order in the stream
+    /// for the main loop (`Kit::wait_msg`), with its owner.
+    fn ask(
+        &mut self,
+        kit: &mut Kit,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        live: bool,
+    ) -> Result<Value, Value> {
         let id = self.next("o");
         if !self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })) {
             return Err(json!({ "message": "the agent does not read" }));
         }
         let generation = self.proc.as_ref().map_or(0, |p| p.generation);
         let deadline = Instant::now() + timeout;
+        let take = |m: &Msg| match m {
+            Msg::Native {
+                generation: g,
+                value,
+            } => {
+                *g == generation
+                    && (!live || (value["id"] == json!(id) && value.get("method").is_none()))
+            }
+            _ => false,
+        };
+        let ends = |m: &Msg| matches!(m, Msg::NativeExit { generation: g } if *g == generation);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let got = kit.wait_msg(left, |m| matches!(m, Msg::Native { generation: g, .. } | Msg::NativeExit { generation: g } if *g == generation));
-            match got {
-                Some(Msg::Native { value, .. }) => {
+            match kit.wait_msg(left, take, ends) {
+                Waited::Took(Msg::Native { value, .. }) => {
                     if value["id"] == json!(id) && value.get("method").is_none() {
                         return value
                             .get("error")
                             .map_or_else(|| Ok(value["result"].clone()), |e| Err(e.clone()));
                     }
                     if value.get("id").is_some() && value.get("method").is_some() {
-                        self.answer_request(&value);
+                        // No prompt runs here: what it lets start is known
+                        // work all the same (#1791 review r5).
+                        if self.answer_request(&value) {
+                            self.note_daemon(&value["params"]["toolCall"]);
+                        }
                     }
                 }
-                Some(_) => return Err(json!({ "message": "the agent exited" })),
-                None => return Err(json!({ "message": format!("no answer to {method}") })),
+                Waited::Took(_) => {}
+                Waited::Ended => return Err(json!({ "message": "the agent exited" })),
+                Waited::Timeout => {
+                    return Err(json!({ "message": format!("no answer to {method}") }));
+                }
             }
         }
     }
@@ -257,9 +310,12 @@ impl Acp {
     /// servers in them.
     fn session_params(&self, kit: &Kit, cwd: &str) -> (Value, Offer) {
         let conversation = ConversationId::new(&self.conversation);
-        let mut offer = kit.mcp_servers(&kit.args.profile, &self.mcp, &conversation);
+        let mut offer = kit.mcp_servers(&self.mcp, &conversation);
         let mut servers = Vec::new();
         for s in offer.servers.clone() {
+            if self.own.contains(&s.name) {
+                continue; // the agent starts it itself
+            }
             match s.transport {
                 Transport::Stdio { command, args } => servers
                     .push(json!({ "name": s.name, "command": command, "args": args, "env": [] })),
@@ -286,6 +342,16 @@ impl Acp {
         };
         if self.antigravity {
             self.state = state;
+            self.unsure = false;
+            let mut models = Vec::new();
+            if let Some(option) = selected(&self.state, "model") {
+                models.extend(offered(option).into_iter().map(String::from));
+                // `agy models` names a model with its effort.
+                for level in antigravity::LEVELS {
+                    models.extend(offered(option).iter().map(|m| format!("{m}-{level}")));
+                }
+            }
+            kit.report_models(&models);
             self.configure(kit)?;
         }
         Ok(())
@@ -294,50 +360,64 @@ impl Acp {
     /// Selects the model and the effort of the adapter's configuration, and
     /// reads them back.
     fn configure(&mut self, kit: &mut Kit) -> Result<(), String> {
-        fn selected<'a>(state: &'a Value, category: &str) -> Option<&'a Value> {
-            let mut of = state["configOptions"]
-                .as_array()?
-                .iter()
-                .filter(|o| o["category"] == category);
-            of.next().filter(|_| of.next().is_none())
-        }
-        let mut state = self.state.clone();
-        let wanted: Vec<(&str, String)> = [("model", "model"), ("thought_level", "effort")]
+        let (model, effort) = antigravity::chosen(&kit.args)?;
+        let wanted: Vec<(&str, String)> = [("model", model), ("thought_level", effort)]
             .into_iter()
-            .filter_map(|(category, key)| Some((category, kit.args.option(key)?.to_string())))
+            .filter_map(|(category, value)| Some((category, value?)))
             .collect();
         for (category, value) in &wanted {
-            let option = selected(&state, category)
+            let option = selected(&self.state, category)
                 .ok_or_else(|| format!("the agent names no {category} to select"))?;
-            if option["currentValue"] != json!(value) {
+            // agy 1.6.0 never answers a value it does not offer.
+            let offered = offered(option);
+            if !offered.is_empty() && !offered.contains(&value.as_str()) {
+                return Err(format!(
+                    "the agent offers no {category} {value} (it offers {})",
+                    offered.join(", ")
+                ));
+            }
+            // Unsure, the agent says again what it runs, even if unchanged.
+            if self.unsure || option["currentValue"] != json!(value) {
                 let params =
                     json!({ "sessionId": self.session, "configId": option["id"], "value": value });
-                state = self
-                    .call(kit, "session/set_config_option", &params, START)
-                    .map_err(|e| format!("session/set_config_option {category}={value}: {e}"))?;
+                match self.ask(kit, "session/set_config_option", &params, START, true) {
+                    // Applied at once: what it confirms is what runs now.
+                    Ok(state) => self.state = state,
+                    Err(e) => {
+                        self.unsure = true;
+                        return Err(format!("session/set_config_option {category}={value}: {e}"));
+                    }
+                }
             }
         }
         for (category, value) in &wanted {
-            let now = selected(&state, category).map(|o| &o["currentValue"]);
+            let now = selected(&self.state, category).map(|o| &o["currentValue"]);
             if now != Some(&json!(value)) {
                 return Err(format!("the agent did not select {category} {value}"));
             }
         }
-        self.model = selected(&state, "model")
-            .and_then(|o| o["currentValue"].as_str())
-            .unwrap_or_default()
-            .into();
-        self.state = state;
+        self.unsure = false;
         Ok(())
+    }
+
+    /// The model in use, as the agent last confirmed it.
+    fn model(&self) -> String {
+        let model = self.state["configOptions"].as_array().and_then(|o| {
+            o.iter()
+                .find(|o| o["category"] == "model")
+                .and_then(|o| o["currentValue"].as_str())
+        });
+        model.unwrap_or_default().to_string()
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path, identity: Option<&str>) -> Result<(), String> {
         self.check_own_servers(kit, cwd)?;
         self.on_its_plan()?;
-        let mut extra = Vec::new();
-        if self.antigravity && kit.args.servers.is_some() {
-            extra.push("--include-default-customizations=false".to_string());
-        }
+        let extra = if self.antigravity {
+            antigravity::customizations(&kit.args)?
+        } else {
+            Vec::new()
+        };
         let p = kit.spawn(&extra, cwd)?;
         self.grants = Grants::Nothing;
         self.proc = Some(p);
@@ -358,17 +438,30 @@ impl Acp {
         Ok(())
     }
 
-    fn check_own_servers(&self, kit: &Kit, cwd: &Path) -> Result<(), String> {
-        let own = self.antigravity && kit.args.servers.is_some();
-        match own
-            .then(|| antigravity::own_servers(&kit.native_args(), cwd))
-            .flatten()
-        {
-            Some(path) => Err(format!(
+    /// With the owner's list, the agent starts only where the servers it
+    /// would start by itself are some of those the owner selected for it now.
+    fn check_own_servers(&mut self, kit: &Kit, cwd: &Path) -> Result<(), String> {
+        self.own.clear();
+        if !self.antigravity || kit.args.servers.is_none() {
+            return Ok(());
+        }
+        let conversation = ConversationId::new(&self.conversation);
+        let offer = kit.mcp_servers(&self.mcp, &conversation);
+        // One that signs is never left to the agent's own definition, which
+        // has no check before each call.
+        let listed = |name: &str| {
+            let mut given = offer.selected().iter();
+            given.any(|s| s.name == name && !s.signs())
+        };
+        match antigravity::own_servers(&kit.native_args(), cwd, &listed) {
+            Ok(names) => {
+                self.own = names;
+                Ok(())
+            }
+            Err(path) => Err(format!(
                 "the owner selected the MCP servers, and the agent would start others too: {}",
                 path.display()
             )),
-            None => Ok(()),
         }
     }
 
@@ -384,6 +477,8 @@ impl Acp {
     fn reload(&mut self, kit: &mut Kit, cwd: &str) -> Result<(), Value> {
         self.origin = Origin::Nothing;
         self.left.clear();
+        self.own_daemons.clear();
+        self.granted.clear();
         self.outside = None;
         self.own_messages.clear();
         self.load(kit, cwd, START)
@@ -407,12 +502,17 @@ impl Acp {
     /// if it runs on another one; with work of its own it stays.
     fn choose_account(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.refusal = None;
+        let model = antigravity::chosen(&kit.args)?
+            .0
+            .unwrap_or_else(|| self.model());
+        let model = model.as_str();
         let Some(accounts) = self.accounts.as_mut() else {
             return Ok(());
         };
-        let model = kit.args.option("model").unwrap_or(&self.model);
         // What a failed turn left is only in doubt: that keeps no account.
-        let at_work = self.outside.is_some() || self.left.iter().any(|l| !l.daemons.is_empty());
+        let at_work = self.outside.is_some()
+            || !self.own_daemons.is_empty()
+            || self.left.iter().any(|l| !l.daemons.is_empty());
         match accounts.take(&kit.args, model, self.proc.is_some() && at_work) {
             Ok((home, moved)) => {
                 kit.native_home = Some(home);
@@ -476,6 +576,7 @@ impl Acp {
                     // A tool call closes the message written before it.
                     self.end_message(out);
                 }
+                self.granted.remove(&id);
                 out.push(Native::Work(Spend {
                     tokens: 0,
                     seconds: 0,
@@ -497,6 +598,9 @@ impl Acp {
                 }
             }
             "agent_thought_chunk" | "plan" => out.push(Native::Busy),
+            // agy ends each model step with its usage: what the step wrote
+            // is whole, also while the turn waits on a command or a subagent.
+            "usage_update" if self.antigravity => self.end_message(out),
             _ => {}
         }
     }
@@ -514,19 +618,50 @@ impl Acp {
     }
 
     /// A tool call of the open prompt, as far as it is told yet.
+    /// A daemon of a turn of the agent's own is kept as well: it is known
+    /// work, which a cancel would end.
     fn note_daemon(&mut self, call: &Value) {
-        let Some(now) = self.now.as_mut().filter(|_| self.prompt.is_some()) else {
-            return;
+        let daemons = match self.now.as_mut() {
+            Some(now) if self.prompt.is_some() => &mut now.daemons,
+            _ if self.prompt.is_none() => &mut self.own_daemons,
+            _ => return,
         };
         let id = call["toolCallId"].as_str().unwrap_or_default();
         match antigravity::is_daemon(call) {
             Some(true) => {
-                now.daemons.insert(id.into());
+                daemons.insert(id.into());
             }
             Some(false) => {
-                now.daemons.remove(id);
+                daemons.remove(id);
             }
             None => {}
+        }
+    }
+
+    /// The open prompt's agent was allowed to run this tool call.
+    fn allowed(&mut self, call: &Value, out: &mut Vec<Native>) {
+        // Whether the tool ran may never be told.
+        out.push(Native::Work(Spend::default()));
+        let id = call["toolCallId"].as_str().unwrap_or_default();
+        self.may_leave_work(id);
+        // It may run now: a cancel would cut it, until an update of it tells
+        // the kit that it runs or ended.
+        self.granted.insert(id.into());
+        self.note_daemon(call);
+    }
+
+    /// A request of the agent, answered. A daemon it lets run is known work
+    /// from that moment, also when no prompt of ours is open (a turn of the
+    /// agent's own): no update may ever tell of it (#1791 review r5).
+    fn request(&mut self, v: &Value, out: &mut Vec<Native>) {
+        if !self.answer_request(v) {
+            return;
+        }
+        let call = &v["params"]["toolCall"];
+        if self.prompt.is_some() {
+            self.allowed(call, out);
+        } else {
+            self.note_daemon(call);
         }
     }
 
@@ -534,6 +669,7 @@ impl Acp {
     /// the background may go on.
     fn prompt_over(&mut self, unfinished: bool) {
         self.prompt = None;
+        self.granted.clear();
         if let Some(now) = self.now.take() {
             self.left.push(Left { unfinished, ..now });
             self.left.retain(|l| l.unfinished || !l.daemons.is_empty());
@@ -638,10 +774,20 @@ impl Backend for Acp {
         "acp"
     }
 
+    /// One contract, several harnesses: the profile says which.
+    fn listed_as(&self, profile: &str) -> &'static str {
+        let named = AGENTS.into_iter().find(|a| *a == profile);
+        named.unwrap_or_else(|| self.harness())
+    }
+
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         AGENTS.contains(&profile).then(|| Capabilities {
             resume: true,
             interrupt: Some(InterruptSupport::Native),
+            // `session/cancel` ends what the prompt runs, its commands and
+            // subagents in the background too (agy changelog): so the kit
+            // sends it only at rest (`at_rest`).
+            interrupt_at_rest: true,
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
@@ -660,8 +806,46 @@ impl Backend for Acp {
         profile == "antigravity"
     }
 
+    /// agy's model and effort, together (#1846): a model name that names
+    /// an effort takes no other one.
+    fn check_options(&self, args: &daimon_adapter_kit::Args) -> Result<(), String> {
+        if args.profile != "antigravity" {
+            return Ok(());
+        }
+        match antigravity::chosen(args)? {
+            (_, Some(e)) if !antigravity::LEVELS.contains(&e.as_str()) => Err(format!(
+                "effort {e} is not one of {}",
+                antigravity::LEVELS.join(", ")
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn identity_in_prompt(&self) -> bool {
         !self.antigravity
+    }
+
+    fn standing_rule(&self, profile: &str) -> Option<&'static str> {
+        AGENTS.contains(&profile).then_some(SHORT_FIRST)
+    }
+
+    /// A cancel cuts nothing only while the agent works on our prompt alone:
+    /// the agent took it (a cancel of a prompt just written may end it before
+    /// any work, #1791 review r2), it is not held back behind a turn of the
+    /// agent's own, no tool it was allowed to run may be running unseen, and
+    /// nothing goes on in the background (a daemon of any prompt or of the
+    /// agent's own turns, or the work of a prompt that did not end in order).
+    /// Agy stops all of that at `session/cancel`.
+    fn at_rest(&self) -> bool {
+        let quiet = |l: &Left| l.daemons.is_empty() && !l.unfinished;
+        self.prompt.is_some()
+            && self.started
+            && self.held.is_none()
+            && self.outside.is_none()
+            && self.granted.is_empty()
+            && self.own_daemons.is_empty()
+            && self.now.as_ref().is_none_or(quiet)
+            && self.left.iter().all(quiet)
     }
 
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
@@ -673,8 +857,8 @@ impl Backend for Acp {
             self.accounts = Accounts::configured(&mut kit.args)?;
         }
         if let Some(accounts) = self.accounts.as_mut() {
-            let model = kit.args.option("model").unwrap_or_default();
-            let home = accounts.open(&kit.args, model);
+            let model = antigravity::chosen(&kit.args)?.0.unwrap_or_default();
+            let home = accounts.open(&kit.args, &model);
             kit.native_home = Some(home.map_err(|_| "no Antigravity account is on its plan only")?);
         }
         let ws = self.workspace.clone();
@@ -703,8 +887,10 @@ impl Backend for Acp {
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.choose_account(kit)?;
         if self.proc.as_mut().is_some_and(Proc::alive) {
-            let other = kit.args.option("model").is_some_and(|m| m != self.model);
-            return if self.antigravity && other {
+            // The model and the effort as chosen now (the registry may have
+            // changed either) hold before each prompt, or nothing is sent:
+            // `configure` changes only what differs.
+            return if self.antigravity {
                 self.configure(kit)
             } else {
                 Ok(())
@@ -759,13 +945,7 @@ impl Backend for Acp {
             if v["method"] == "session/request_permission" {
                 self.reached(&mut out);
             }
-            if self.answer_request(&v) && self.prompt.is_some() {
-                // Whether the tool ran may never be told.
-                out.push(Native::Work(Spend::default()));
-                let call = &v["params"]["toolCall"];
-                self.may_leave_work(call["toolCallId"].as_str().unwrap_or_default());
-                self.note_daemon(call);
-            }
+            self.request(&v, &mut out);
             return out;
         }
         if v["method"] == "session/update" {
@@ -797,14 +977,15 @@ impl Backend for Acp {
             if let Some(e) = v.get("error") {
                 let end = if self.antigravity {
                     let some = self.accounts.is_some();
-                    antigravity::refusal(e, worked, &kit.native_args(), &self.model, some)
+                    antigravity::refusal(e, worked, &kit.native_args(), &self.model(), some)
                 } else {
                     // Refused: the kit reports it before work only when no text or
                     // tool came first, uncertain otherwise.
                     quota(e).unwrap_or(End::Unavailable)
                 };
+                let model = self.model();
                 if let (End::Quota { reset, .. }, Some(accounts)) = (&end, &mut self.accounts) {
-                    accounts.refused(&self.model, *reset);
+                    accounts.refused(&model, *reset);
                     if !worked {
                         self.prompt = None;
                         out.push(Native::Refused(end));
@@ -928,6 +1109,27 @@ impl Backend for Acp {
     }
 }
 
+/// The one option of this category an ACP agent gives.
+fn selected<'a>(state: &'a Value, category: &str) -> Option<&'a Value> {
+    let mut of = state["configOptions"]
+        .as_array()?
+        .iter()
+        .filter(|o| o["category"] == category);
+    of.next().filter(|_| of.next().is_none())
+}
+
+/// Its values, also those in groups (ACP `SessionConfigSelectGroup`).
+fn offered(option: &Value) -> Vec<&str> {
+    let mut values = Vec::new();
+    for o in option["options"].as_array().into_iter().flatten() {
+        match o["options"].as_array() {
+            Some(group) => values.extend(group.iter().filter_map(|g| g["value"].as_str())),
+            None => values.extend(o["value"].as_str()),
+        }
+    }
+    values
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let muse = args.windows(2).any(|w| w == ["--profile", "muse"]);
@@ -937,3 +1139,7 @@ fn main() {
         daimon_adapter_kit::main_with(Acp::default())
     });
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/acp.rs"]
+mod tests;

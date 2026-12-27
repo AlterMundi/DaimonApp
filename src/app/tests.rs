@@ -285,7 +285,7 @@ pub(super) fn sample_defaults() -> SessionDefaults {
     }
 }
 
-fn sample_turn_request(session_key: SessionKey) -> TurnRequest {
+pub(super) fn sample_turn_request(session_key: SessionKey) -> TurnRequest {
     TurnRequest {
         session_key,
         from_user_id: 100,
@@ -722,6 +722,7 @@ async fn maintenance_hold_blocks_queued_turn_and_public_admission() {
         Arc::new(StdMutex::new(None)),
         QueuedTurn {
             flag_return: None,
+            heartbeat_fence: None,
             request: sample_turn_request(key),
             chat_kind: "private".into(),
             update_id: None,
@@ -4114,6 +4115,7 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
     app.shared.store.admit_update(&update).unwrap();
     let packet = QueuedTurn {
         flag_return: None,
+        heartbeat_fence: None,
         request: sample_turn_request(key),
         chat_kind: "private".into(),
         update_id: None,
@@ -4382,7 +4384,7 @@ async fn global_stop_transaction_reverts_and_alerts_when_resume_cannot_verify() 
     assert!(!app.shared.store.stop_fenced(work).unwrap());
     assert_eq!(producer_state(&app, 100), before);
     let alerts: i64 = app.shared.store.test_query_i64(&format!(
-        "SELECT COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='gateway-fixture' AND incident='global-stop-{}' AND json_extract(payload,'$.problem_code')='global_stop_reverted'",
+        "SELECT COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='gateway-fixture' AND incident='global-stop-{}' AND json_extract(payload,'$.problem_code')='dispatch_unresolved'",
         op.id
     ));
     assert_eq!(alerts, 1);
@@ -4970,6 +4972,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
             source,
             json!({}),
             original,
+            None,
             None,
         )
         .unwrap()

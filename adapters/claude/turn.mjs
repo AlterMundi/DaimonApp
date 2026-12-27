@@ -468,6 +468,7 @@ export async function runClaudeTurn({
   let observedWork = false;
   let observedAcceptance = false;
   let observedInputStatus = false;
+  let leftoverNotice = false;
   let rootOutcome;
   // A native /goal keeps one query open across its iterations. Each
   // not-yet-met evaluation closes an iteration; its last root reply is a
@@ -728,6 +729,7 @@ export async function runClaudeTurn({
           && event.capabilities.includes('interrupt_receipt_v1')
           && event.capabilities.includes('interrupt_cancel_queued_v1');
       }
+      if (input.resume && event.type === 'system' && event.subtype === 'task_notification') leftoverNotice = true;
       if (!dispatched || event.session_id !== input.sessionId) continue;
       if (onProgress && !rootOutcome) {
         if (event.type === 'assistant' && event.parent_tool_use_id == null && !event.error
@@ -818,6 +820,12 @@ export async function runClaudeTurn({
         }
       }
       if (event.type !== 'result') continue;
+      // A resumed Claude first tells itself of a command its last process left:
+      // no model is asked, and that turn's result is empty and names no message.
+      // The person's input, queued behind it, has its own result (#1921).
+      if (leftoverNotice && !rootOutcome && !answered.length && !observedWork && !observedInputStatus
+          && event.parent_tool_use_id == null && event.subtype === 'success' && event.is_error === false
+          && event.result === '') continue;
       const quotaResumeBound = event.is_error === true && event.parent_tool_use_id == null
         && observedInputStatus && !observedWork && submitted.size === 0
         && (answered.length === 0 || (answered.length === 1 && answered[0] === input.id));

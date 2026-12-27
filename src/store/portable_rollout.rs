@@ -91,6 +91,15 @@ pub(super) fn defer_on(conn: &Connection, writer: &str, input: &Instruction) -> 
     Ok(true)
 }
 
+/// Whether the original is retained by a rollout, to start once it is over.
+pub(super) fn deferred_on(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
+        [format!("{DEFERRED}{id}")],
+        |r| r.get(0),
+    )?)
+}
+
 pub(super) fn claimed_on(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM bot_state WHERE key=?1",

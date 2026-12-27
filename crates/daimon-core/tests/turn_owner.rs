@@ -118,6 +118,38 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     assert_eq!(s.outcome_of(&original), "interrupted");
 }
 
+/// #1893: a worker that said why its session does not open waits for that to
+/// end, and opens it itself; what was written meanwhile is served then.
+#[test]
+fn a_worker_opens_the_session_it_could_not_open_before() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.exit(&sid);
+    up(&mut s, &sid);
+    let reason = "a process may still write it".to_string();
+    let ended = false;
+    s.event(&sid, AdapterEvent::OpenFailed { reason, ended });
+    let waits = s.say("c1", "Waits");
+    let work = |s: &mut Sim| s.take_request(&sid, |r| matches!(r, Request::Prepare { .. }));
+    assert!(
+        work(&mut s).is_none(),
+        "sent to a session that did not open"
+    );
+    let native_session = format!("native-{sid}");
+    let identity = "b@e".to_string();
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session,
+            identity: IdentityCheck::Attestation { identity },
+            recovered: Vec::new(),
+        },
+    );
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "Done");
+    assert_eq!(s.outcome_of(&waits), "settled");
+}
+
 /// A stop is confirmed when nothing of it can run, not when the session opens:
 /// the worker that cannot open it says whether what ran before has ended.
 #[test]
@@ -142,9 +174,9 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let t = s.t();
         let resumed = s.core.resume(t, &c("c1")).map(|()| SessionId::new(""));
         let t = s.t();
-        let other = s
-            .core
-            .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None);
+        let other =
+            s.core
+                .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None);
         for refused in [resumed, other] {
             let why = refused.unwrap_err().to_string();
             assert!(
@@ -158,7 +190,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let fresh = s.say("c1", "And now?");
         let t = s.t();
         s.core
-            .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+            .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
             .unwrap();
         let t = s.t();
         s.core.resume(t, &c("c1")).unwrap();
@@ -176,11 +208,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let told: Vec<_> = told.collect();
         let of = |what: &str| told.iter().filter(|t| t.contains(what)).count();
         let cut = 1 + usize::from(steer.is_some_and(|id| s.outcome_of(&id) == "uncertain"));
-        assert_eq!(
-            (of("cannot confirm"), of("Stopped. Nothing")),
-            (cut, 1),
-            "{told:?}"
-        );
+        assert_eq!((of("cannot confirm"), of("Stopped")), (cut, 1), "{told:?}");
     }
 }
 
@@ -208,10 +236,38 @@ fn the_deadline_of_a_turn_kept_over_a_restart_counts_its_silence_anew() {
     let work = AdapterEvent::Work {
         turn,
         spend: Spend::default(),
+        tools: None,
     };
     s.event(&sid, work);
     s.advance(9_000);
     assert!(!asked(&mut s, &sid), "its owner showed work");
     s.advance(2_000);
     assert!(asked(&mut s, &sid), "a silent turn has a deadline");
+}
+
+/// What a person can still be told of the messages nobody knows the outcome
+/// of: theirs alone, and those of the present session alone.
+#[test]
+fn an_uncertain_message_is_unsettled_until_the_session_changes() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let lost = s.say("c1", "exposed");
+    let _ = s.start(&sid);
+    s.exit(&sid);
+    s.boot(&sid);
+    s.exit(&sid);
+    s.boot(&sid);
+    let _ = s.say("c1", "after it");
+    s.serve(&sid, "served");
+    let unsettled = |s: &Sim, who: &daimon_core::model::Author| {
+        let of = s.core.unsettled_messages(&c("c1"), who);
+        of.into_iter().map(|o| o.id).collect::<Vec<_>>()
+    };
+    assert_eq!(unsettled(&s, &human()), [lost]);
+    assert!(unsettled(&s, &daimon_core::model::Author::Core).is_empty());
+    let t = s.t();
+    s.core
+        .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
+        .unwrap();
+    assert!(unsettled(&s, &human()).is_empty());
 }

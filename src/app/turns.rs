@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 pub(super) async fn process_turn(
     app: App,
-    cancel_slot: Arc<StdMutex<Option<CancellationToken>>>,
+    cancel_slot: stop_orders::CancelSlot,
     steer_slot: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
     mut queued: QueuedTurn,
     registration: Option<String>,
@@ -98,8 +98,25 @@ pub(super) async fn process_turn(
         return super::foreground::run_portable_turn(&app, &queued.request, input, cancel_slot)
             .await;
     }
+    // A heartbeat return is submitted only under the pass that selected it
+    // (#1823 review): the same ownership epoch and migration hold generation,
+    // checked here at its actual admission (a flip after the selection, a
+    // hold after the enqueue), and held until this turn returns, through the
+    // supersession check, the link and submission of either harness. The
+    // worker loop holds its own admission from before this call through the
+    // final accounting.
+    let fence_shared = app.shared.clone();
+    let _heartbeat_admitted = match (queued.workflow_return.as_deref(), queued.heartbeat_fence) {
+        (Some(_), Some(pass)) => Some(super::heartbeat::fence::admit(
+            &fence_shared.engine_flag,
+            &fence_shared.store,
+            pass,
+        )?),
+        _ => None,
+    };
     // A heartbeat return whose offered sources already moved on retires here,
-    // before a local turn is recorded or a native turn is started for it.
+    // under its pass's admission (#1823 review r2), before a local turn is
+    // recorded or a native turn is started for it.
     if let Some(id) = queued.workflow_return.as_deref()
         && app.shared.store.workflow_native_retire_superseded(id)?
     {
@@ -176,7 +193,7 @@ pub(super) async fn process_turn(
         if instruction.phase != crate::interaction::TransportPhase::Queued {
             return Ok(());
         }
-        if !super::routing::dispatch_allowed(&shared, &instruction)? {
+        if !super::routing::worker_dispatch_allowed(&shared, &instruction)? {
             return Ok(());
         }
         acknowledged_codex_work = shared
@@ -278,7 +295,8 @@ pub(super) async fn process_turn(
     // Waiting work has a cancellation control but no native steer channel yet.
     // Additional routed inputs stay queued until the worker is actually admitted.
     let cancel = CancellationToken::new();
-    *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let stop = stop_orders::TurnStop::new(cancel.clone());
+    *cancel_slot.lock().expect("cancel mutex poisoned") = Some(stop.clone());
     let attaching = queued
         .goal
         .as_ref()
@@ -487,6 +505,7 @@ pub(super) async fn process_turn(
             queued.flag_return.as_deref(),
         )?,
     };
+    stop.bind(&shared.store, turn_id);
     drop(flag_direct);
     if let Some(id) = queued.workflow_return.as_deref() {
         shared.store.workflow_native_link_fresh(id, turn_id)?;
@@ -1177,7 +1196,9 @@ pub(super) async fn process_turn(
                     let result_root=result_root.clone();
                     let routing_app=routing_app.clone();
                     let presentation_tx=presentation_tx.clone();
-                    async move {
+                    // On the heap: `run` keeps room for this future at every event it
+                    // reports, and each of those in its own poll frame.
+                    boxed(|| async move {
                         match event {
                             CodexEvent::NativeModelConfigured {thread_id,model,provider,effort} => {
                                 shared.store.record_native_model(session_key,requester_user_id,&thread_id,&model,effort.as_deref())?;
@@ -1620,7 +1641,7 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                         }
-                    }
+                    })
                 }
             });
     let run_result = if let Some(deadline) = finish_deadline {
@@ -1947,7 +1968,7 @@ fn retain_presentation_gap(shared: &AppShared, local: i64, gap: bool) -> Result<
 #[allow(clippy::too_many_arguments)]
 async fn create_preview_sink_or_fail(
     shared: Arc<AppShared>,
-    cancel_slot: Arc<StdMutex<Option<CancellationToken>>>,
+    cancel_slot: stop_orders::CancelSlot,
     cancel: CancellationToken,
     chat_action_task: &mut Option<tokio::task::JoinHandle<()>>,
     queued: &QueuedTurn,

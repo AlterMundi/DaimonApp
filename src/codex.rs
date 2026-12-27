@@ -44,6 +44,7 @@ pub use goals::{
 /// write. This is distinct from a lost acknowledgment after transmission.
 #[derive(Debug)]
 pub struct NativeInputNotSubmitted;
+const OLD_ENGINE_OFF: &str = "The old engine is switched off: this Gateway starts no turn";
 impl std::fmt::Display for NativeInputNotSubmitted {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("native input was not submitted")
@@ -77,6 +78,8 @@ impl std::error::Error for NativeFreshExecutionRequired {}
 pub struct CodexRunner {
     binary: PathBuf,
     shared_app_server: bool,
+    /// The old engine is switched off: turns already running are only read.
+    turns_refused: bool,
     bounded_turn: Option<BoundedTurn>,
     goal_activation: Option<GoalActivation>,
     client_message_id: Option<String>,
@@ -1143,6 +1146,7 @@ impl CodexRunner {
         Self {
             binary,
             shared_app_server: false,
+            turns_refused: false,
             bounded_turn: None,
             goal_activation: None,
             client_message_id: None,
@@ -1155,6 +1159,11 @@ impl CodexRunner {
             standing_identity: None,
             home_publisher: None,
         }
+    }
+    /// Starts no turn: only observes, collects and interrupts.
+    pub fn with_turns_refused(mut self, refused: bool) -> Self {
+        self.turns_refused = refused;
+        self
     }
     /// Owner-selected per-topic Home publisher registration.
     pub fn with_home_publisher(
@@ -1546,6 +1555,9 @@ impl CodexRunner {
         instructions: &str,
         effort: Option<&str>,
     ) -> Result<(String, Vec<usize>)> {
+        if self.turns_refused {
+            return Err(anyhow!(NativeInputNotSubmitted).context(OLD_ENGINE_OFF));
+        }
         let last_index = context.len().checked_sub(1).context("empty source")?;
         let mut resolved = session.clone();
         resolved.model = crate::model_registry::resolve_opt(session.model.as_deref())?;
@@ -1820,6 +1832,14 @@ impl CodexRunner {
         F: FnMut(CodexEvent) -> Fut,
         Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
     {
+        if self.turns_refused
+            && self
+                .goal_activation
+                .as_ref()
+                .is_none_or(|a| a.attach_turn.is_none())
+        {
+            return Err(anyhow!(NativeInputNotSubmitted).context(OLD_ENGINE_OFF));
+        }
         // Collecting an already-running turn must retain its actual model.
         // The selected profile applies at the next new-turn boundary.
         let profile = if self
@@ -2315,6 +2335,9 @@ where
     // before a fast model can finish the earlier request without seeing them.
     let mut initial_steers = Vec::new();
     let mut queued_steers = VecDeque::new();
+    // A goal control is no text for the turn: the live loop applies it, as one
+    // that arrives while the turn runs.
+    let mut queued_controls = VecDeque::new();
     if adopted_turn.is_none() && !cold_project {
         while let Ok(steer) = steer_rx.try_recv() {
             if steer.observation.is_some() {
@@ -2347,6 +2370,8 @@ where
                     params["input"].as_array_mut().context("native input array missing")?.push(json!({"type":"localImage","path":sanitize_arg_path(image)}));
                 }
                 initial_steers.push(steer);
+            } else if steer.goal.is_some() {
+                queued_controls.push_back(steer);
             } else {
                 queued_steers.push_back(steer);
             }
@@ -2363,6 +2388,7 @@ where
         if adopted_turn.is_none() {
             steer_rx.close();
             queued_steers.extend(initial_steers);
+            queued_steers.extend(queued_controls);
             while let Ok(steer)=steer_rx.try_recv() { queued_steers.push_back(steer); }
             reject_outstanding_steers(queued_steers,HashMap::new());
             release?;
@@ -2509,7 +2535,7 @@ where
             if let Some(turn_id)=active_turn_id.as_deref(){interrupt_request_id=Some(process.send_request("turn/interrupt",json!({"threadId":thread_id,"turnId":turn_id})).await?); interrupted_turn=Some(turn_id.to_owned()); cancelled=true; cancel_deadline=Some(Instant::now()+Duration::from_secs(5)); let _ = on_event(CodexEvent::Progress("Interrupt requested.".to_string())).await?;} else {cancelled=true; break;}
           }
           _=async{if let Some(deadline)=cancel_deadline{sleep_until(deadline).await;}}, if cancel_deadline.is_some() => {cancelled=true; break;}
-          steer=steer_rx.recv(), if steering_open => {
+          steer=async{match queued_controls.pop_front() {Some(steer)=>Some(steer),None=>steer_rx.recv().await}}, if steering_open => {
             match steer {
                 Some(steer) => {
                     if let Some(observed)=steer.observation {
@@ -2875,6 +2901,7 @@ where
         closed.cancel();
     }
     steer_rx.close();
+    queued_steers.extend(queued_controls);
     while let Ok(steer)=steer_rx.try_recv() { queued_steers.push_back(steer); }
     reject_outstanding_steers(queued_steers, HashMap::new());
     for (_,closed) in open_inputs.into_values() {
@@ -3828,20 +3855,7 @@ fn native_handoff_text(item: &Value) -> Option<(&'static str, String)> {
         "agentMessage" => {
             // Compare with Telegram's visible projection, not Markdown markers.
             let html = crate::render::render_markdown_to_html(item.get("text")?.as_str()?);
-            let mut plain = String::new();
-            let mut in_tag = false;
-            for character in html.chars() {
-                match character {
-                    '<' => in_tag = true,
-                    '>' => in_tag = false,
-                    _ if !in_tag => plain.push(character),
-                    _ => {}
-                }
-            }
-            Some((
-                "assistant",
-                html_escape::decode_html_entities(&plain).into_owned(),
-            ))
+            Some(("assistant", crate::render::plain(&html)))
         }
         _ => None,
     }
@@ -6290,6 +6304,105 @@ mod tests {
             Some("prepared-turn".into())
         );
         server.await.unwrap();
+    }
+
+    /// A goal control given while the turn was prepared, before it was sent,
+    /// is applied to the goal: never sent as an empty steer and answered as
+    /// done.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_goal_control_queued_before_the_turn_starts_reaches_the_goal() {
+        let set = GoalControl::Activate(Box::new(goals::GoalActivation {
+            intent: "early".into(),
+            native_thread: Some("early-thread".into()),
+            expected: None,
+            objective: Some("Ship the report".into()),
+            replace: false,
+            attach_turn: None,
+            conditional: None,
+        }));
+        let updates = [
+            (
+                set,
+                json!({"threadId":"early-thread","status":"active","origin":"user","objective":"Ship the report"}),
+            ),
+            (
+                GoalControl::Pause,
+                json!({"threadId":"early-thread","status":"paused","origin":"user"}),
+            ),
+        ];
+        for (control, update) in updates {
+            let root = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut updates = vec![];
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                    let mut after = vec![];
+                    let result = match request["method"].as_str() {
+                        Some("initialized") => continue,
+                        Some("initialize") => json!({}),
+                        Some("config/read") => json!({"config":{}}),
+                        Some("thread/start") => {
+                            json!({"thread":{"id":"early-thread"},"model":"synthetic"})
+                        }
+                        Some("thread/goal/get") => json!({"goal":null}),
+                        Some("turn/start") => json!({"turn":{"id":"early-turn"}}),
+                        Some("thread/goal/set") => {
+                            updates.push(request["params"].clone());
+                            after.push(json!({"method":"thread/goal/cleared","params":{"threadId":"early-thread"}}));
+                            after.push(json!({"method":"turn/completed","params":{"threadId":"early-thread","turn":{
+                                "id":"early-turn","status":"completed"}}}));
+                            json!({"goal":{"threadId":"early-thread","objective":"Ship the report",
+                                "status":request["params"]["status"],"tokenBudget":null,"tokensUsed":0,
+                                "timeUsedSeconds":0,"createdAt":0,"updatedAt":0}})
+                        }
+                        other => panic!("Unexpected request: {other:?} {}", request["params"]),
+                    };
+                    after.insert(0, json!({"id":request["id"],"result":result}));
+                    for packet in after {
+                        let packet = WsMessage::Text(packet.to_string().into());
+                        socket.send(packet).await.unwrap();
+                    }
+                }
+                updates
+            });
+            let mut request = review_request();
+            request.review_mode = None;
+            let (sender, receive) = mpsc::unbounded_channel();
+            let (response, ack) = oneshot::channel();
+            sender
+                .send(CodexSteerRequest {
+                    tool_output: None,
+                    observation: None,
+                    images: vec![],
+                    admission_check: None,
+                    client_message_id: None,
+                    text: String::new(),
+                    goal: Some(control),
+                    response,
+                })
+                .unwrap();
+            let runner = CodexRunner::new(binary).with_shared_app_server(true);
+            let session = session_with_sandbox("read-only");
+            let run = runner.run_turn(
+                &session,
+                &request,
+                CancellationToken::new(),
+                receive,
+                |_| async { Ok(CodexEventOutcome::None) },
+            );
+            let run = tokio::time::timeout(Duration::from_secs(20), run).await;
+            run.expect("the turn ends").unwrap();
+            assert_eq!(ack.await.unwrap(), Ok(None));
+            assert_eq!(server.await.unwrap(), [update]);
+        }
     }
 
     #[cfg(unix)]

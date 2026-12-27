@@ -33,6 +33,7 @@ function cliArgs(o) {
   if (o.disallowedTools) a.push(`--disallowedTools=${o.disallowedTools.join(',')}`);
   if (o.allowedTools?.length) a.push(`--allowedTools=${o.allowedTools.join(',')}`);
   if (o.settingSources) a.push(`--setting-sources=${o.settingSources.join(',')}`);
+  if (o.settings) a.push(`--settings=${typeof o.settings === 'string' ? o.settings : JSON.stringify(o.settings)}`);
   for (const p of o.plugins ?? []) a.push('--plugin-dir', p.path);
   if (o.permissionMode) a.push(`--permission-mode=${o.permissionMode}`);
   for (const [k, v] of Object.entries(o.extraArgs ?? {})) a.push(v === null ? `--${k}` : `--${k}=${v}`);
@@ -124,6 +125,8 @@ export function query({ prompt, options }) {
       if (!Array.isArray(x?.still_queued)) return undefined;
       return { still_queued: x.still_queued, ...(Array.isArray(x.cancelled) ? { cancelled: x.cancelled } : {}) };
     },
+    mcpServerStatus: async () => (await control({ subtype: 'mcp_status' })).mcpServers,
+    reconnectMcpServer: async (serverName) => { await control({ subtype: 'mcp_reconnect', serverName }); },
     async* [Symbol.asyncIterator]() {
       for (;;) {
         if (messages.length) { yield messages.shift(); continue; }

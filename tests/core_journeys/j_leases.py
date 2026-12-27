@@ -8,7 +8,8 @@ L1. at its start the entry ends the processes of a worker that is gone, whatever
 L2. the same for what is left later, with no restart.
 L3. not touched: anything under a lock that is held; a process that is not the
     one written down; another running entry's; what a record that cannot be read
-    may name.
+    may name; what a record copied from another directory names, or one of an
+    earlier release that nothing proves (#1893).
 L4. GET /v1/health names those that are alive, and the records it cannot read.
 
 usage: j_leases.py <daimon-test-entry> <daimon-reference-adapter>
@@ -48,11 +49,13 @@ class Left:
         self.all.append(subprocess.Popen(['sleep', '300']))
         return self.all[-1]
 
-    def record(self, state, name, process, **change):
+    def record(self, state, name, process, place=None, **change):
         state.mkdir(parents=True, exist_ok=True)
         (state / f'adapter-{name}.lock').touch()
         path = state / f'adapter-{name}.owner'
-        path.write_text(json.dumps({'worker': None, 'socket': '', 'natives': [{**identity(process.pid), **change}],
+        at = state.stat()
+        place = place or {'path': str(state.resolve()), 'device': at.st_dev, 'inode': at.st_ino}
+        path.write_text(json.dumps({'worker': None, 'place': place, 'socket': '', 'natives': [{**identity(process.pid), **change}],
                                     'session': 's~gone', 'conversation': KEY}))
         return path
 
@@ -67,10 +70,12 @@ def left():
         x.entry.kill()
         x.entry.wait(10)
 
-        gone, locked, other, elsewhere = (some.process() for _ in range(4))
+        gone, locked, other, elsewhere, copied = (some.process() for _ in range(5))
         over = some.record(state, 'gone', gone)
         some.record(state, 'other', other, start=1)
         some.record(state, 'locked', locked)
+        # Written in another directory, and copied here (#1893).
+        some.record(state, 'copied', copied, place={'path': '/elsewhere', 'device': 1, 'inode': 1})
         unknown, cut = state / 'adapter-unknown.owner', '{"worker": null, "nat'
         (state / 'adapter-unknown.lock').touch()
         unknown.write_text(cut)
@@ -87,13 +92,14 @@ def left():
             some.record(theirs, 'later', there)
             wait('the end of what was left later, at both', lambda: ended(later, there), 5)
             time.sleep(1)
-            assert not any(p.poll() is not None for p in (locked, other, elsewhere)), 'not its own'
+            assert not any(p.poll() is not None for p in (locked, other, elsewhere, copied)), 'not its own'
             with contextlib.closing(urllib.request.urlopen(x.status + '/v1/health', timeout=10)) as r:
                 health = json.load(r)
             [said] = [p['unknown'] for p in health['processes'] if 'unknown' in p]
             assert unknown.name in said and unknown.read_text() == cut, health
             alive = {p['pid']: p['conversation'] for p in health['processes'] if 'pid' in p}
-            assert health['ok'] and alive == {locked.pid: KEY}, health
+            assert health['ok'] and alive == {locked.pid: KEY, copied.pid: KEY}, health
+            assert [p['pid'] for p in health['processes'] if 'left' in p] == [copied.pid], health
         wait('the end once the lock is free', lambda: ended(locked, elsewhere), 5)
 
 

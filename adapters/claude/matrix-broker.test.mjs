@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { createMatrixStatusBroker } from './matrix-broker.mjs';
+import { createMatrixStatusBroker, probeFoundation } from './matrix-broker.mjs';
 
 test('the Claude tool reads the fixed owner body and rejects later generation drift', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'claude-broker-'));
@@ -56,4 +56,64 @@ test('the Claude tool reads the fixed owner body and rejects later generation dr
   } finally {
     await rm(dir, { recursive: true });
   }
+});
+
+const PROBED = { beingRef: 'b', embodimentId: 'e', incarnationId: 'i', manifestHash: 'm' };
+
+/** A Matrix client that takes `delay` ms to start. */
+function client(delay, being = PROBED.beingRef) {
+  return { command: process.execPath, args: ['-e', `
+    const answer = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+    setTimeout(() => require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id } = JSON.parse(line);
+      if (id === 1) answer(1, { protocolVersion: '2025-06-18' });
+      if (id === 2) answer(2, { isError: false, structuredContent: { ok: true, result: {
+        schema: 'dm.runtime.status/v1', integrity: 'ok', being_ref: '${being}', manifest_hash: 'm',
+        local_origin: { embodiment_id: 'e', incarnation_id: 'i' } } } });
+    }), ${delay});
+  `] };
+}
+
+test('a slow Matrix client is waited for, and another body is refused', async () => {
+  const { signal } = new AbortController();
+  // Longer than the 8 s that refused messages on a loaded host.
+  assert.equal(await probeFoundation(client(9_000), PROBED, tmpdir(), signal), true);
+  assert.equal(await probeFoundation(client(0, 'other'), PROBED, tmpdir(), signal), false);
+});
+
+/** Runs `script` in a client that ignores SIGTERM and keeps its output open for 20 s. */
+const stubborn = script => ({ command: process.execPath, args: ['-e',
+  `process.on('SIGTERM', () => {}); setTimeout(() => {}, 20_000); ${script}`] });
+
+async function timed(probe) {
+  const started = Date.now();
+  return { answer: await probe, ms: Date.now() - started };
+}
+
+test('the limit ends a client that hangs, ignores SIGTERM or left a child on its output', async () => {
+  const { signal } = new AbortController();
+  for (const server of [
+    client(20_000),
+    stubborn(''),
+    stubborn(`require('node:child_process').spawn('sleep', ['5'], { stdio: ['ignore', 'inherit', 'ignore'] });`),
+  ]) {
+    const { answer, ms } = await timed(probeFoundation(server, PROBED, tmpdir(), signal, 1_000));
+    assert.equal(answer, false);
+    assert.ok(ms < 4_000, `ended after ${ms} ms`);
+  }
+});
+
+test('a client that answered and ignores SIGTERM does not hold the turn', async () => {
+  const { args } = client(0);
+  const { answer, ms } = await timed(probeFoundation(stubborn(args[1]), PROBED, tmpdir(), new AbortController().signal));
+  assert.equal(answer, true);
+  assert.ok(ms < 5_000, `ended after ${ms} ms`);
+});
+
+test('the end of the turn ends its probe', async () => {
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 300);
+  const { answer, ms } = await timed(probeFoundation(stubborn(''), PROBED, tmpdir(), stop.signal));
+  assert.equal(answer, false);
+  assert.ok(ms < 4_000, `ended after ${ms} ms`);
 });

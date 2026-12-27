@@ -66,3 +66,34 @@ fn a_host_of_one_conversation_never_takes_another_conversations_items() {
         1
     );
 }
+
+/// An entry hands an item to another conversation (#1824): journaled for its
+/// owner, old or new, never a direct admission, and once per dedup.
+#[test]
+fn an_item_for_another_conversation_is_journaled_for_its_owner() {
+    let mut s = FlagStore::memory().expect("store");
+    let (old, new) = (ConversationKey::new("1:7"), ConversationKey::new("1:9"));
+    s.assign(&old, Engine::Old, 1).expect("assign old");
+    s.assign(&new, Engine::New, 1).expect("assign new");
+    for (k, engine) in [(&old, Engine::Old), (&new, Engine::New)] {
+        for duplicate in [false, true] {
+            let got = s
+                .journal_for_owner(
+                    k,
+                    EntryPoint::Alert,
+                    IngressKind::Return,
+                    "alert:x",
+                    &json!({"text": "t"}),
+                    2,
+                )
+                .expect("journaled");
+            assert_eq!(
+                serde_json::to_value(got).expect("json")["duplicate"],
+                json!(duplicate)
+            );
+        }
+        let taken = s.claim_conversation(engine, k, 3, 50).expect("claim");
+        assert_eq!(taken.len(), 1, "{k}");
+        assert_eq!(taken[0].entry, EntryPoint::Alert);
+    }
+}

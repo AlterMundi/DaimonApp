@@ -109,7 +109,12 @@ pub(super) fn steers_settled(
 /// Reserve every enrolled owner execution before asynchronous preparation. A
 /// native control keeps its original return path; this marker is not human text
 /// or a fabricated application request.
-pub(super) fn begin(shared: &Arc<AppShared>, queued: &QueuedTurn) -> Result<Option<String>> {
+pub(super) fn begin(
+    app: &App,
+    queued: &QueuedTurn,
+    sender: &mpsc::UnboundedSender<QueuedTurn>,
+) -> Result<Option<String>> {
+    let shared = &app.shared;
     let pinned = queued.interaction.as_ref().is_some_and(|id| {
         shared
             .store
@@ -134,11 +139,14 @@ pub(super) fn begin(shared: &Arc<AppShared>, queued: &QueuedTurn) -> Result<Opti
             .interaction_instruction(id, queued.request.from_user_id)?
             .is_some_and(|i| i.phase == P::Queued)
     {
-        finished(
-            shared,
+        // The root left the queue while it waited (for worker capacity):
+        // only its reservation ends; what queued behind it is offered again.
+        release_unstarted(
+            app,
             queued.request.session_key,
             id,
             queued.request.from_user_id,
+            sender,
         );
         return Ok(None);
     }
@@ -174,6 +182,14 @@ pub(super) fn profile(shared: &AppShared) -> Result<crate::interaction::Interact
             .as_ref()
             .context("Missing interaction profile")?,
     )
+}
+/// [`profile`] on the heap, for a function that reads it in many branches: its
+/// several kilobytes otherwise take room in that frame once per branch.
+#[inline(never)]
+pub(super) fn boxed_profile(
+    shared: &AppShared,
+) -> Result<Box<crate::interaction::InteractionConfig>> {
+    profile(shared).map(Box::new)
 }
 
 pub(super) fn enrolled(shared: &AppShared, key: SessionKey) -> bool {
@@ -313,6 +329,22 @@ pub(super) fn retain_waiting(shared: &AppShared, key: SessionKey, human: i64) ->
 
 pub(super) fn explicit(text: &str) -> bool {
     explicit_selector(text).is_some() || text.starts_with("/interaction")
+}
+
+/// Whether this Gateway itself sends on a `#Topic ...` typed in the app to the
+/// general: no general of this engine reads it, and it names one other
+/// conversation.
+pub(super) fn picked_for_gateway(app: &App, key: SessionKey, text: &str) -> Result<bool> {
+    let flag = &app.shared.engine_flag;
+    let Some((name, _)) = explicit_selector(text) else {
+        return Ok(false);
+    };
+    let Ok(cfg) = profile(&app.shared) else {
+        return Ok(false);
+    };
+    Ok(key == cfg.entry()
+        && matches!(cfg.resolve(name)[..], [topic] if topic != key)
+        && (flag.old_engine_off() || flag.foreign(key)?))
 }
 
 fn route(message: &Message) -> ReturnRoute {
@@ -807,7 +839,7 @@ pub(super) fn notice_context_unavailable(
     );
 }
 
-fn human_spanish(shared: &AppShared) -> bool {
+pub(super) fn human_spanish(shared: &AppShared) -> bool {
     matches!(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es
@@ -854,11 +886,29 @@ pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
 /// writing it: no account had room, or the console was busy or waiting.
 pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'static str> {
     let (es, en) = match reason {
-        "claude_pinned_subscription_scope_unavailable"
-        | "claude_pinned_subscription_unavailable"
-        | "claude_subscription_pool_unavailable" => (
+        "claude_pinned_subscription_scope_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación tiene que pasar a otra cuenta de Claude, pero no se pudo probar que su sesión siga completa allí, así que no se movió y la sesión se conserva. Lo entrego cuando el traslado quede probado o su cuenta actual pueda atenderla; puede hacer falta un ajuste del operador. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation has to move to another Claude account, but its session could not be proven to continue intact there, so it was not moved and the session is kept. It will be delivered once the move is proven or its current account can serve it; this may need an operator fix. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_pinned_subscription_unavailable" | "claude_subscription_pool_unavailable" => (
             "Recibí tu mensaje y quedó guardado. Ahora no hay una cuenta de Claude con capacidad para esta conversación; lo entrego apenas haya una. No hace falta que lo reenvíes.",
             "Your message is saved. No Claude account has room for this conversation right now; it will be delivered as soon as one does. There is no need to resend it.",
+        ),
+        "claude_owner_subscription_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y esa cuenta ahora no tiene capacidad; lo entrego apenas la tenga, sin pasarla a otra cuenta. Si Claude dio la hora de reinicio de su límite, se intenta entonces; si no la dio, se vuelve a comprobar dentro de una hora, y esa comprobación no garantiza que ya tenga capacidad. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation can only continue on the Claude account that started it, and that account has no room right now; it will be delivered as soon as it does, without moving to another account. If Claude gave a reset time for its limit, it is tried then; if not, it is checked again within the hour, and that check does not guarantee the account has room by then. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_owner_move_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y ahora no se permite pasarla a esa cuenta (el cambio automático de cuenta está apagado o este turno no puede moverla); no la ejecuto en otra cuenta. Lo entrego cuando se pueda mover; si el cambio automático está apagado, hace falta que el operador lo encienda. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation can only continue on the Claude account that started it, and moving it there is not allowed right now (account failover is off, or this turn cannot move it); it is not run on another account. It will be delivered once it can move; if failover is off, an operator has to turn it on. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_continuation_history_unverified" => (
+            "Recibí tu mensaje y quedó guardado. No se pudo comprobar que la historia de la sesión de esta conversación esté completa en su cuenta de Claude, así que no se ejecutó ni se movió, y la sesión se conserva. Hace falta revisarla (operador). No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation's session history could not be verified complete on its Claude account, so it was neither run nor moved, and the session is kept. It needs an operator to look at it. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "console_stop_unconfirmed" => (
+            "Recibí tu mensaje y quedó guardado. Para pasar esta conversación a otra cuenta de Claude o a otra carpeta, su consola anterior tenía que terminar, y no se pudo comprobar que terminó; no se movió nada y la sesión sigue donde estaba. Se vuelve a intentar en cada nueva entrega automática del mensaje. Si esa consola no termina nunca, esto no avanza solo: un operador tiene que detenerla, o /new empieza una conversación nueva en este tema. No hace falta que lo reenvíes.",
+            "Your message is saved. To move this conversation to another Claude account or directory, its previous console had to end, and its end could not be proven; nothing moved and the session stays where it was. It is tried again at each automatic redelivery of the message. If that console never ends, this does not move on by itself: an operator has to stop it, or /new starts a fresh conversation in this topic. There is no need to resend it.",
         ),
         "claude_resume_scope_unproved" => (
             "Recibí tu mensaje y quedó guardado. La configuración actual no permite retomar la sesión de esta conversación; hace falta un ajuste del operador y la sesión se conserva. Lo entrego apenas se corrija. No hace falta que lo reenvíes.",
@@ -1719,10 +1769,13 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
         app.shared
             .store
             .voice_validate(Some(update), cfg.entry(), human)?;
-        let requested = if let Some(requested) = super::voice::interrupt_snapshot(target) {
+        let requested = if let Some(captured) = super::voice::captured_stop(target) {
             // Voice selected the execution present when the clip entered. It must
-            // never withdraw dependencies or cancel work begun during ASR.
-            requested
+            // never withdraw dependencies, nor cancel or mark work begun during ASR.
+            if let Some(stop) = &captured {
+                stop.order(|turn| app.shared.store.mark_person_stopped(turn));
+            }
+            captured.is_some()
         } else {
             app.interrupt_session(target).await
         };
@@ -1946,7 +1999,10 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
         .map(|value| value.rendered())
         .unwrap_or_default();
     let media_context = format!("{visual_context}{file_context}");
-    let mut provenance = serde_json::json!({"files":shared.store.interaction_files(&i.id,i.human_id)?,"visual":visual,"input_ref":original["input_ref"],"capture_order":original["capture_order"],"selection":original["selection"],"via":"interaction-controller","original_human_author":if author.is_none(){Some(i.human_id)}else{None},"authorized_human":i.human_id,"author":author,"source_channel":source.channel,"source_message":source.origin,"target":i.target,"target_label":label(shared,i.target),"original_ingress_update":source.update_id,"transcription":source.transcription});
+    let own_initiative = author
+        .as_ref()
+        .is_some_and(|a| a.get("asked_by").is_some() && a.get("authorized_human").is_none());
+    let mut provenance = serde_json::json!({"files":shared.store.interaction_files(&i.id,i.human_id)?,"visual":visual,"input_ref":original["input_ref"],"capture_order":original["capture_order"],"selection":original["selection"],"via":"interaction-controller","original_human_author":if author.is_none(){Some(i.human_id)}else{None},"authorized_human":(!own_initiative).then_some(i.human_id),"author":author,"source_channel":source.channel,"source_message":source.origin,"target":i.target,"target_label":label(shared,i.target),"original_ingress_update":source.update_id,"transcription":source.transcription});
     if let Some(source) = &source.tribu_source {
         provenance["tribu_source"] = serde_json::to_value(source)?;
     }
@@ -2237,6 +2293,22 @@ pub(super) fn dispatch_admission_allowed(
     i: &Instruction,
     local_started: bool,
 ) -> Result<bool> {
+    admission_checked(shared, i, local_started, false)
+}
+
+/// The worker's check of the root it is about to run. A refusal retires that
+/// root's attempt alone: the inputs that queued behind it stay in its run for
+/// the end-of-turn pass that follows, each checked against its own admission.
+pub(super) fn worker_dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Result<bool> {
+    admission_checked(shared, i, false, true)
+}
+
+fn admission_checked(
+    shared: &Arc<AppShared>,
+    i: &Instruction,
+    local_started: bool,
+    own_attempt_only: bool,
+) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
     let route = cfg
@@ -2269,7 +2341,11 @@ pub(super) fn dispatch_admission_allowed(
             .get_user(i.human_id)?
             .is_some_and(|u| u.allowed)
     {
-        finished(shared, i.target, &i.id, i.human_id);
+        if own_attempt_only {
+            let _ = shared.store.interaction_unfinished(&i.id, i.human_id);
+        } else {
+            finished(shared, i.target, &i.id, i.human_id);
+        }
         if retained_silently(shared, i)? {
             return Ok(false);
         }
@@ -2361,9 +2437,8 @@ async fn hand_through_door(
     door: &std::path::Path,
     obligation: &str,
     visible: bool,
-    mut request: serde_json::Value,
+    request: serde_json::Value,
 ) -> Result<()> {
-    use crate::engine_flag::Handed;
     let store = &app.shared.store;
     let flag = &app.shared.engine_flag;
     // A Stop since the request was admitted withdraws it.
@@ -2372,6 +2447,20 @@ async fn hand_through_door(
     {
         return Ok(());
     }
+    submit_through_door(app, i, door, obligation, visible, request).await
+}
+
+async fn submit_through_door(
+    app: &App,
+    i: &Instruction,
+    door: &std::path::Path,
+    obligation: &str,
+    visible: bool,
+    mut request: serde_json::Value,
+) -> Result<()> {
+    use crate::engine_flag::Handed;
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
     let sent = async {
         request["to"] = serde_json::json!(crate::engine_flag::key(i.target).as_str());
         let parent = store
@@ -2379,7 +2468,11 @@ async fn hand_through_door(
             .context("The request stands on no human original of this engine")?;
         flag.bind_request(
             obligation,
-            &daimon_engine_flag::request_content(&i.text, &parent, visible),
+            &daimon_engine_flag::request_content(
+                request["text"].as_str().unwrap_or_default(),
+                &parent,
+                visible,
+            ),
         )?;
         request["parent"] = parent;
         request["report_to_topic"] = serde_json::json!(visible);
@@ -2407,6 +2500,9 @@ pub(super) async fn resend_through_doors(app: &App) {
     if !flag.has_doors() {
         return;
     }
+    if let Err(error) = cross_moved(app).await {
+        tracing::warn!("What moved Topics left waits: {error:#}");
+    }
     let Ok(open) = app.shared.store.engine_flag_open_requests(None) else {
         return;
     };
@@ -2426,6 +2522,169 @@ pub(super) async fn resend_through_doors(app: &App) {
             let _ = dispatch(app, &o.instruction, human).await;
         }
     }
+}
+
+/// How long one that crossed holds the next of its Topic back, when nothing
+/// comes of it.
+const CROSSED_HOLDS: Duration = Duration::from_secs(6 * 3600);
+
+/// The requests that a Topic left open when it moved to the new core by itself
+/// (SabioFable, 2026-12-24). One that never started crosses under its own
+/// obligation, one at a time in each Topic, with who asked it and when: the
+/// new core answers it, or says why it is not needed any more. One that did
+/// start is not repeated: whoever asked is told so, once, in one message for
+/// all of theirs to that Topic. What a Topic had asked of itself never
+/// crosses, started or not: it is told that way too.
+async fn cross_moved(app: &App) -> Result<()> {
+    use daimon_engine_flag::{Engine, EventKind};
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
+    let mut waiting = Vec::new();
+    let mut cut: std::collections::BTreeMap<String, Vec<crate::store::MovedRequest>> =
+        std::collections::BTreeMap::new();
+    let mut busy = std::collections::HashSet::new();
+    for m in store.moved_requests()? {
+        let target = m.instruction.target;
+        let id = m.call.id.clone();
+        let Some(door) = flag.door(target)? else {
+            continue; // It did not move, or not yet.
+        };
+        if flag.withdrawn(&id)? {
+            store.engine_flag_reconcile_requests(&[], std::slice::from_ref(&id))?;
+            continue;
+        }
+        let events = flag.events_of(target)?;
+        let mut said = events.iter().filter(|e| e.obligation.id == id);
+        let caller = m.call.caller;
+        let own = caller == target;
+        if m.started || own {
+            let one = format!(
+                "moved:cut:{}:{}:{}:{}",
+                target.chat_id, target.thread_id, caller.chat_id, caller.thread_id
+            );
+            // Of its own, a notice with that id (a release before this one)
+            // told only what had started.
+            let told = |id: &str| events.iter().any(|e| e.event_id == id);
+            let whole = format!("moved:own:{}:{}", target.chat_id, target.thread_id);
+            let done = said.any(|e| e.kind != EventKind::Progress)
+                || (m.started && told(&one))
+                || (own && told(&whole));
+            if !done {
+                cut.entry(if own { whole } else { one })
+                    .or_default()
+                    .push(m);
+            }
+        } else if said.any(|e| e.emitted_by == Engine::New) {
+            // The new core gave its word on it: the next one goes.
+        } else if flag.door_took(&m.instruction.id, CROSSED_HOLDS) {
+            busy.insert(target);
+        } else {
+            if flag.door_overdue(&m.instruction.id, CROSSED_HOLDS) {
+                tracing::warn!(instruction = %m.instruction.id, topic = target.thread_id,
+                    "A request that crossed got no word in {} h: the next one of its Topic goes, and it stays open", CROSSED_HOLDS.as_secs() / 3600);
+            }
+            waiting.push((m, door));
+        }
+    }
+    for (one, mut asked) in cut {
+        asked.reverse(); // The last one first: it is what its asker remembers.
+        let first = &asked[0];
+        let target = first.instruction.target;
+        for m in &asked {
+            flag.register_obligation(&m.call.obligation(target, &m.instruction.id))?;
+        }
+        let name = store.get_session(target)?.and_then(|s| s.session_title);
+        flag.emit_notice(
+            &first.call.id,
+            &one,
+            EventKind::FinalUnconfirmed,
+            &told_cut(name.as_deref(), &asked),
+        )?;
+    }
+    for (m, door) in waiting {
+        let (i, call) = (&m.instruction, &m.call);
+        if busy.contains(&i.target)
+            || !flag.door_due(&i.id)
+            || !flag.may_hand(call.caller, &call.id)?
+        {
+            continue;
+        }
+        flag.register_obligation(&call.obligation(i.target, &i.id))?;
+        if store.engine_flag_human_parent(&call.id)?.is_none() {
+            let text = "[Gateway] The Topic you asked moved to another engine before it took this request, and what the request stood on was withdrawn: nothing ran. Ask again if you still need it.";
+            flag.emit_notice(
+                &call.id,
+                &format!("{}:moved:unauthorized", call.id),
+                EventKind::FinalUnconfirmed,
+                text,
+            )?;
+            continue;
+        }
+        let name = store
+            .get_session(call.caller)?
+            .and_then(|s| s.session_title);
+        let from = format!("{}:{}", call.caller.chat_id, call.caller.thread_id);
+        let text = format!(
+            "[Asked before this conversation moved to the new engine]\n#{} asked this at {}, and nobody has answered it. It is that session's request, not a new word of the person. Check first whether it is still needed. If it is not, say so and why (\"no longer needed, because ...\") and report it as declined: that answers it and closes it.\n\n{}",
+            name.as_deref().unwrap_or(&from),
+            crate::store::utc_minute(&m.at),
+            i.text
+        );
+        let request = serde_json::json!({
+            "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": text,
+            "from": from, "from_name": name, "obligation": call.id,
+        });
+        // One that its door does not take now is sent again, and does not
+        // hold the others.
+        if submit_through_door(app, i, &door, &call.id, call.report_to_topic, request)
+            .await
+            .is_ok()
+        {
+            busy.insert(i.target);
+        }
+    }
+    Ok(())
+}
+
+/// What whoever asked reads, once, of all that they asked of a Topic that
+/// moved and that had started there: the last one first, and no more than
+/// `LISTED` by name.
+fn told_cut(topic: Option<&str>, asked: &[crate::store::MovedRequest]) -> String {
+    use std::fmt::Write as _;
+    const LISTED: usize = 40;
+    let own = asked.iter().all(|m| m.call.caller == m.instruction.target);
+    let mut text = if own {
+        format!(
+            "[Gateway] This conversation moved to another engine, and what you had asked of yourself before it is closed: nothing of it is repeated, and nothing else will come of it. What is marked \"never started\" did not run. The rest was cut: it is not known whether it was done, also where you got a partial or unconfirmed answer. Check what was done, and take up again only what is still needed. The person reads in the Topic what you answer to this. {} in all, the last one first:",
+            asked.len()
+        )
+    } else {
+        format!(
+            "[Gateway] #{} moved to another engine. What you had asked of it and had started in the one before was cut: it is not known whether it was done, also where you got a partial or unconfirmed answer. Nothing of it is repeated, and nothing else will come of it. Check what was done, and ask again only for what you still need. {} in all, the last one first:",
+            topic.unwrap_or("The Topic you asked"),
+            asked.len()
+        )
+    };
+    for m in asked.iter().take(LISTED) {
+        let words = m.instruction.text.split_whitespace();
+        let words = words.collect::<Vec<_>>().join(" ");
+        let begins: String = words.chars().take(80).collect();
+        let _ = write!(
+            text,
+            "\n- {}{}: {begins}{}",
+            crate::store::utc_minute(&m.at),
+            if m.started { "" } else { " (never started)" },
+            if begins.len() < words.len() {
+                "…"
+            } else {
+                ""
+            }
+        );
+    }
+    if asked.len() > LISTED {
+        let _ = write!(text, "\n- and {} older", asked.len() - LISTED);
+    }
+    text
 }
 
 pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
@@ -2465,6 +2724,56 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // instruction is cancelled before it is journaled (its card shows it), so
     // nothing reaches the other engine.
     let door = app.shared.engine_flag.door(i.target)?;
+    // #1785: the human's message routed from DaimonApp (web or voice) is
+    // journaled with its return address: the new core answers it in the app,
+    // through this Gateway. Once journaled it is settled here (its journal
+    // receipt kept), so no queue recovery admits it again; a crash before
+    // that admits it again under the same key, which the flag and the core
+    // refuse.
+    // The same while its topic moves, and with this engine switched off: the new
+    // core is to answer it. If this one has it in the end, it takes it back from
+    // the journal (`interaction_back_from_journal`).
+    let flag = &app.shared.engine_flag;
+    let asleep = flag.asleep(i.target)?;
+    if request.is_none()
+        && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?)
+    {
+        let source = app.shared.store.interaction_source(&i.id, human)?;
+        if source.channel == "conversation" && source.origin.message_id.is_none() {
+            let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+            let dedup = format!("instruction:{}", i.id);
+            // Its files go with it, as with a message to the general.
+            let (files, visual) = app
+                .shared
+                .store
+                .interaction_captured_media(&i.id, i.human_id)?;
+            let files = super::new_core::staged_files(app, &files, visual.as_ref())?;
+            let client = app.shared.store.interaction_client_surface(&i.id, human)?;
+            let route = app.shared.engine_flag.admit(
+                i.target,
+                crate::engine_flag::EntryPoint::SessionRequest,
+                crate::engine_flag::IngressKind::Return,
+                &dedup,
+                || {
+                    serde_json::json!({
+                        "instruction": i.id, "dedup": dedup, "text": i.text, "author": human,
+                        "files": files, "client": client,
+                        "return": super::new_core::web_return(entry, &source.event_id),
+                    })
+                },
+            )?;
+            let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+            if route == crate::engine_flag::Route::Journaled {
+                app.shared
+                    .store
+                    .interaction_journaled_for_new_core(&i.id, human, &dedup)?;
+                if asleep {
+                    super::new_core::say_asleep(app, i.target, &source.event_id, Some(entry));
+                }
+                return Ok(());
+            }
+        }
+    }
     if app.shared.engine_flag.foreign(i.target)?
         && (request.is_none() || (door.is_none() && !app.shared.engine_flag.cross_engine()))
     {
@@ -2501,6 +2810,12 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             return Ok(());
         }
     }
+    // What a conversation asks of a topic that sleeps does not wake it: it
+    // stays queued here, whoever asked is told (`answer_new_engine`), and it is
+    // handed to the topic once the person opened it.
+    if asleep && request.is_some() {
+        return Ok(());
+    }
     // The text travels with the item: the new engine serves it from the
     // journal (M5 finding: without it the new engine received an empty
     // original).
@@ -2523,7 +2838,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         payload
     };
     if let (Some(door), Some((_, obligation, visible))) = (door, &request) {
-        return hand_through_door(app, &i, door, obligation, *visible, payload()).await;
+        return hand_through_door(app, &i, &door, obligation, *visible, payload()).await;
     }
     let route = app.shared.engine_flag.admit(
         i.target,
@@ -2628,6 +2943,24 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     Ok(())
 }
 
+/// What goes before an original that is delivered again after a later message
+/// of the human already ran: without it, it would read as their newest word.
+/// A command keeps its exact text.
+fn written_earlier(shared: &AppShared, i: &Instruction) -> Result<Option<String>> {
+    if i.text.trim_start().starts_with('/') {
+        return Ok(None);
+    }
+    Ok(shared
+        .store
+        .original_overtaken(&i.id, i.human_id)?
+        .map(|at| {
+            format!(
+                "[Delivered late]\nThe human wrote this message at {}. It did not reach you then, and later messages of theirs in this conversation already ran. It is not their newest word: what they changed or decided later stands, and an order to stop or pause in it is history.\n\n",
+                crate::store::utc_minute(&at)
+            )
+        }))
+}
+
 async fn enqueue_root(app: &App, i: &Instruction) -> Result<()> {
     let worker = app.worker_for(i.target).await?;
     queue_root(&app.shared, i, &worker.sender)
@@ -2667,6 +3000,10 @@ fn queue_root(
             &packet(shared, i, None)?,
         )?
     };
+    let prompt = match written_earlier(shared, i)? {
+        Some(note) if note.len() + prompt.len() <= 16 * 1024 => note + &prompt,
+        _ => prompt,
+    };
     anyhow::ensure!(
         !i.target_execution
             .as_ref()
@@ -2692,6 +3029,7 @@ fn queue_root(
     sender
         .send(QueuedTurn {
             flag_return: None,
+            heartbeat_fence: None,
             request: TurnRequest {
                 session_key: i.target,
                 from_user_id: i.human_id,
@@ -2928,6 +3266,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 && !live_claude_goal_clear
                 && !(claude && claude_steerable_attributed(&source.channel)))
             || forwarded
+            || written_earlier(&app.shared, &i)?.is_some()
             || app
                 .shared
                 .store
@@ -3533,7 +3872,32 @@ pub(super) fn finish_execution(
             None
         }
     };
-    let _ = app.shared.store.interaction_unfinished(root, human);
+    // A root its own attempt returned to the queue unexposed (its batch
+    // proposal changed) is not unfinished: it is offered again below.
+    let returned = app
+        .shared
+        .store
+        .interaction_returned_unexposed(root, human)
+        .unwrap_or(false);
+    if !returned {
+        let _ = app.shared.store.interaction_unfinished(root, human);
+    }
+    // Messages that joined an Antigravity root's turn end with it when the
+    // turn could not settle them, before the queue below is offered again.
+    if let Ok(Some(i)) = app.shared.store.interaction_instruction(root, human)
+        && i.target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness == crate::execution::Harness::Antigravity)
+        && let Some(local) = i.local_turn
+        && let Ok(inputs) = app.shared.store.interaction_turn_inputs(local, human)
+    {
+        for joined in inputs.iter().filter(|joined| joined.id != root) {
+            let _ = app
+                .shared
+                .store
+                .interaction_unfinished_for_turn(&joined.id, human, local);
+        }
+    }
     let mut reported_root = false;
     if let Some(run) = run {
         if let Some(active) = &run.active
@@ -3553,28 +3917,14 @@ pub(super) fn finish_execution(
                 }
             }
         }
-        for id in app
-            .shared
-            .store
-            .interaction_priority_order(&run.pending, human)
-            .unwrap_or(run.pending)
-        {
-            if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
-                && i.phase == P::Queued
-                && dispatch_allowed(&app.shared, &i).unwrap_or(false)
-            {
-                match reserve_run(&app.shared, &i) {
-                    Some(Some(active)) => {
-                        let _ = steer(app.clone(), i, active);
-                    }
-                    Some(None) if queue_root(&app.shared, &i, sender).is_err() => {
-                        finished(&app.shared, key, &i.id, human);
-                        failure(app.shared.clone(), &i.id, human, "continuation unavailable");
-                    }
-                    Some(None) | None => {}
-                }
-            }
+        // A root returned unexposed is placed before the inputs that queued
+        // behind it; offer_pending keeps that order within its rank.
+        let mut pending = run.pending;
+        if returned {
+            pending.retain(|id| id != root);
+            pending.insert(0, root.to_owned());
         }
+        offer_pending(app, key, human, pending, sender);
     }
     if let Some(error) = error
         && !reported_root
@@ -3615,11 +3965,26 @@ pub(super) fn release_unstarted(
         ?key,
         "Released a topic reservation whose head was no longer queued"
     );
+    offer_pending(app, key, human, run.pending, sender);
+}
+
+/// The one handoff of a topic's queue when its reservation ends, after a
+/// turn or with no turn at all. The store's priority order offers the paired
+/// human's own originals before attributed work (session-authored or Tribu inputs),
+/// each rank in the order it queued; each input is checked against its own
+/// admission, then steered into a running turn or queued as a new root.
+fn offer_pending(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    pending: Vec<String>,
+    sender: &mpsc::UnboundedSender<QueuedTurn>,
+) {
     for id in app
         .shared
         .store
-        .interaction_priority_order(&run.pending, human)
-        .unwrap_or(run.pending)
+        .interaction_priority_order(&pending, human)
+        .unwrap_or(pending)
     {
         if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
             && i.phase == P::Queued
@@ -3763,8 +4128,25 @@ pub(super) fn notice_delivery_failure(
     input: &Instruction,
     record: &serde_json::Value,
 ) {
+    let store = &shared.store;
+    let cfg = shared
+        .config
+        .interaction
+        .as_ref()
+        .and_then(|base| store.interaction_profile(base).ok());
     let certainty = record["certainty"].as_str().unwrap_or("possibly_submitted");
-    let key = format!("delivery_failure_notice:{}:{certainty}", input.id);
+    let status = match store.original_delivery_status(&input.id, input.human_id, cfg.as_ref()) {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::warn!(%error, instruction = input.id, "Original status unavailable for its notice");
+            serde_json::Value::Null
+        }
+    };
+    let kind = crate::interaction::delivery_failure::notice_kind(
+        status["next_action"].as_str().unwrap_or_default(),
+        certainty,
+    );
+    let key = format!("delivery_failure_notice:{}:{kind}", input.id);
     if !shared
         .store
         .claim_bot_state(&key, "\"noticed\"")
@@ -3776,17 +4158,15 @@ pub(super) fn notice_delivery_failure(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es
     );
-    let redelivers = shared
-        .config
-        .interaction
-        .as_ref()
-        .is_some_and(|cfg| cfg.original_delivery.enabled);
     let text = crate::interaction::delivery_failure::human_text(
         spanish,
         &label(&shared, input.target),
-        certainty,
+        kind,
         record["cause"].as_str(),
-        redelivers,
+        input
+            .subscription_limit
+            .as_ref()
+            .and_then(|limit| limit.resets_at),
     );
     notice_when(
         shared,
@@ -4155,6 +4535,10 @@ mod held_original_notice_tests {
             "claude_pinned_subscription_scope_unavailable",
             "claude_pinned_subscription_unavailable",
             "claude_subscription_pool_unavailable",
+            "claude_owner_subscription_unavailable",
+            "claude_owner_move_unavailable",
+            "console_stop_unconfirmed",
+            "claude_continuation_history_unverified",
             "claude_resume_scope_unproved",
             "console_quota_menu",
             "console_writer_busy",
@@ -4433,5 +4817,307 @@ mod steer_gate_tests {
                 .get(&target)
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_refusal_tests {
+    use super::*;
+    use crate::interaction::{RequestRelation, ReturnRoute, SourceInput};
+
+    fn session(app: &App, topic: i64) -> crate::models::SessionRecord {
+        let store = &app.shared.store;
+        let key = SessionKey::new(100, Some(topic));
+        store
+            .ensure_session(key, 100, &super::super::tests::sample_defaults())
+            .unwrap();
+        store
+            .set_session_codex_thread(key, &format!("native-{topic}"))
+            .unwrap();
+        store.get_session(key).unwrap().unwrap()
+    }
+
+    /// A human original captured in `topic` through Conversation, admitted
+    /// in the current Stop generation.
+    fn original(app: &App, topic: &crate::models::SessionRecord, text: &str) -> Instruction {
+        let store = &app.shared.store;
+        let event = uuid::Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, topic.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                topic.key,
+                &binding,
+                &event,
+                text,
+                None,
+                None,
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event,
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![topic.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: topic.key.thread_id,
+                        message_id: None,
+                    },
+                    text: text.into(),
+                },
+                topic.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        let epoch = store.stop_admission_epoch(topic.key).unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, &epoch)
+            .unwrap();
+        store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The instruction runs in its own native turn of `topic` and is accepted.
+    fn accept(app: &App, topic: &crate::models::SessionRecord, i: &Instruction, turn: &str) {
+        let store = &app.shared.store;
+        let local = store
+            .record_turn_started(
+                topic.id,
+                &crate::models::TurnRequest {
+                    session_key: topic.key,
+                    from_user_id: 100,
+                    prompt: i.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, topic.codex_thread_id.as_deref().unwrap())
+            .unwrap();
+        store
+            .interaction_transport(&i.id, 100, local, P::Submitting, None)
+            .unwrap();
+        store
+            .interaction_transport(&i.id, 100, local, P::Accepted, Some(turn))
+            .unwrap();
+    }
+
+    fn phase(app: &App, i: &Instruction) -> P {
+        app.shared
+            .store
+            .interaction_instruction(&i.id, 100)
+            .unwrap()
+            .unwrap()
+            .phase
+    }
+
+    #[tokio::test]
+    async fn a_refused_stale_root_leaves_a_fresh_request_behind_it_for_the_end_of_turn_pass() {
+        // Review of #1772, round 6: a stale root waits in its worker while a
+        // fresh session request is admitted behind it. The worker's refusal
+        // retires that root's attempt alone; the request is checked against
+        // its own admission at the end of the turn and runs exactly once.
+        let (mut app, _db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(
+                serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":8,"name":"Caller"},{"topic_id":9,"name":"Target"}]}),
+            )
+            .unwrap(),
+        );
+        let store = &app.shared.store;
+        let caller = session(&app, 8);
+        let target = session(&app, 9);
+        let stale = original(&app, &target, "Old direction.");
+        assert!(dispatch_allowed(&app.shared, &stale).unwrap());
+        assert_eq!(
+            reserve_run(&app.shared, &stale).map(|a| a.is_some()),
+            Some(false)
+        );
+        // A Stop and its release retire the stale root's generation while it
+        // waits in the worker queue.
+        let (mut stop, _) = store.stop_begin(100, "fixture-stop").unwrap();
+        stop.phase = "released".into();
+        store.stop_save(&stop, "stopping").unwrap();
+        assert!(!store.stop_fenced(target.key).unwrap());
+        // A fresh session request to the topic, from an accepted original.
+        let parent = original(&app, &caller, "Ask the other topic.");
+        accept(&app, &caller, &parent, "turn-8");
+        let (_, fresh, created) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-8",
+                "turn-8",
+                &parent.id,
+                "fixture",
+                target.key,
+                "A fresh request.",
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(created && phase(&app, &fresh) == P::Queued);
+        assert!(dispatch_allowed(&app.shared, &fresh).unwrap());
+        assert!(
+            reserve_run(&app.shared, &fresh).is_none(),
+            "it waits behind the stale root"
+        );
+        // The worker refuses the stale root.
+        assert!(!worker_dispatch_allowed(&app.shared, &stale).unwrap());
+        assert_eq!(
+            phase(&app, &stale),
+            P::RetainedUnsent,
+            "the old generation stays unsent"
+        );
+        assert_eq!(phase(&app, &fresh), P::Queued);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        finish_execution(&app, target.key, &stale.id, 100, None, &sender);
+        let queued = receiver.try_recv().expect("the fresh request is offered");
+        assert_eq!(queued.interaction.as_deref(), Some(fresh.id.as_str()));
+        assert!(receiver.try_recv().is_err(), "offered exactly once");
+        accept(&app, &target, &fresh, "turn-9");
+        assert_eq!(phase(&app, &fresh), P::Accepted);
+        assert_eq!(phase(&app, &stale), P::RetainedUnsent);
+        finish_execution(&app, target.key, &fresh.id, 100, None, &sender);
+        assert!(receiver.try_recv().is_err(), "nothing is replayed");
+    }
+
+    /// Root A of topic 9 reserved and handed to its worker; a fresh session
+    /// request from topic 8 is admitted behind it.
+    fn reserved_root_with_fresh_request(
+        app: &App,
+    ) -> (
+        SessionKey,
+        Instruction,
+        Instruction,
+        QueuedTurn,
+        mpsc::UnboundedSender<QueuedTurn>,
+        mpsc::UnboundedReceiver<QueuedTurn>,
+    ) {
+        let store = &app.shared.store;
+        let caller = session(app, 8);
+        let target = session(app, 9);
+        let a = original(app, &target, "A.");
+        assert_eq!(
+            reserve_run(&app.shared, &a).map(|a| a.is_some()),
+            Some(false)
+        );
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        queue_root(&app.shared, &a, &sender).unwrap();
+        let queued = receiver.try_recv().expect("A is handed to its worker");
+        let parent = original(app, &caller, "Ask the other topic.");
+        accept(app, &caller, &parent, "turn-8");
+        let (_, fresh, created) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-8",
+                "turn-8",
+                &parent.id,
+                "fixture",
+                target.key,
+                "A fresh request.",
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(created && phase(app, &fresh) == P::Queued);
+        assert!(dispatch_allowed(&app.shared, &fresh).unwrap());
+        assert!(
+            reserve_run(&app.shared, &fresh).is_none(),
+            "it waits behind A"
+        );
+        (target.key, a, fresh, queued, sender, receiver)
+    }
+
+    fn retire(app: &App, a: &Instruction) {
+        assert!(
+            app.shared
+                .store
+                .interaction_cancel_unsent(&a.id, 100)
+                .unwrap()
+        );
+    }
+
+    /// The fresh request is offered exactly once and accepted once; A stays
+    /// cancelled.
+    fn fresh_runs_once(
+        app: &App,
+        a: &Instruction,
+        fresh: &Instruction,
+        receiver: &mut mpsc::UnboundedReceiver<QueuedTurn>,
+    ) {
+        let queued = receiver.try_recv().expect("the fresh request is offered");
+        assert_eq!(queued.interaction.as_deref(), Some(fresh.id.as_str()));
+        assert!(receiver.try_recv().is_err(), "offered exactly once");
+        let target = session(app, 9);
+        accept(app, &target, fresh, "turn-9");
+        assert_eq!(phase(app, fresh), P::Accepted);
+        assert_eq!(phase(app, a), P::Cancelled);
+    }
+
+    fn interaction_app() -> (App, tempfile::NamedTempFile) {
+        let (mut app, db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(
+                serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":8,"name":"Caller"},{"topic_id":9,"name":"Target"}]}),
+            )
+            .unwrap(),
+        );
+        (app, db)
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_before_the_worker_phase_check_hands_its_queue_on() {
+        // Review of #1772, round 7: an unstarted root that disappears ends
+        // only its reservation; the request behind it runs on its own.
+        let (app, _db) = interaction_app();
+        let (key, a, fresh, _, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        retire(&app, &a);
+        // The worker finds A no longer queued before any capacity wait.
+        release_unstarted(&app, key, &a.id, 100, &sender);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_during_the_capacity_wait_hands_its_queue_on() {
+        let (app, _db) = interaction_app();
+        let (_, a, fresh, queued, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        // Retired while its worker waits for capacity: begin sees it.
+        retire(&app, &a);
+        assert_eq!(begin(&app, &queued, &sender).unwrap(), None);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_just_after_begin_hands_its_queue_on() {
+        let (app, _db) = interaction_app();
+        let (key, a, fresh, queued, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        assert_eq!(begin(&app, &queued, &sender).unwrap(), Some(a.id.clone()));
+        retire(&app, &a);
+        // Its preparation finds it gone; the execution ends unstarted.
+        finish_execution(&app, key, &a.id, 100, None, &sender);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
     }
 }

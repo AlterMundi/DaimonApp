@@ -26,9 +26,12 @@ def every_kind_reaches_the_running_turn():
         obs = e.wait('all settled', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in [u1] + steers)
                      and (e.web_original(o, 'wsteer') or {}).get('outcome') == 'settled')
         web = e.web_original(obs, 'wsteer')
-        assert web['attempts'][0]['via'] == 'steer' and web['attempts'][0]['state'] == 'incorporated', web['attempts']
-        assert all(d['destination']['surface'] == 'web' for d in answers(obs, web['id'])), 'web steer answered elsewhere'
+        # Another destination (SabioAstra r3 #1797-3): never steered into the
+        # Telegram turn; its own turn, answered in the web client only.
+        assert web['attempts'][0]['via'] == 'submit' and web['attempts'][0]['state'] == 'incorporated', web['attempts']
+        assert answers(obs, web['id']) and all(d['destination']['surface'] == 'web' for d in answers(obs, web['id'])), 'web message answered elsewhere'
         turn = next(t for t in obs['turns'] if e.telegram_original(obs, u1)['id'] in t['originals'])
+        assert web['id'] not in turn['originals'], 'web message shared the Telegram turn'
         for u in steers:
             o = e.telegram_original(obs, u)
             assert o['id'] in turn['originals'], f'{o["kind"]} did not reach the running turn'

@@ -275,7 +275,7 @@ fn consult(s: &mut Sim) -> (SessionId, SessionId, OriginalId, ConsultationId) {
             op: ControllerOp::Consult {
                 to: c("c2"),
                 question: "what does beta know?".into(),
-                scope: ConsultScope::Conversation,
+                scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
             },
         },
@@ -510,6 +510,13 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
     let back = b.core.export_conversation(&c("c1")).unwrap();
     assert_eq!(back.docs["consultation"][&cid.0]["state"]["state"], "open");
     assert_eq!(back.docs["consultation"][&cid.0]["chain_revoked"], true);
+    // A withdrawal written there merges in the same way.
+    let mut docs = back.docs;
+    docs.get_mut("consultation")
+        .unwrap()
+        .get_mut(&cid.0)
+        .unwrap()["withdrawn"] = true.into();
+    let back = ConversationBundle::new(c("c1"), docs);
     let t = a.t();
     a.core.import_conversation(t, &back).unwrap();
     assert!(a.core.verify_conversation(&back).unwrap().is_empty());
@@ -522,6 +529,7 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
         "{consultation:?}"
     );
     assert!(consultation.chain_revoked, "the revocation was lost");
+    assert!(consultation.withdrawn, "the withdrawal was lost");
     a.conversation("c3", "alpha");
     let t = a.t();
     a.core
@@ -547,7 +555,7 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
             op: ControllerOp::Consult {
                 to: c("c3"),
                 question: "next hop".into(),
-                scope: ConsultScope::Conversation,
+                scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
             },
         },
@@ -572,12 +580,17 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
 }
 
 /// Follow-up of the review of #1671: a bundle that differs from the local
-/// copy only in the consultation's `chain_revoked` bit (digest rebuilt) is
+/// copy only in the consultation's `chain_revoked` bit, or in `withdrawn`
+/// (digest rebuilt), is
 /// never clean, (a) with both copies open and (b) with an answer returned
 /// here ahead of the bundle's open copy. The read changes nothing here.
 #[test]
 fn verify_reports_a_revocation_only_the_bundle_carries() {
-    for answered_here in [false, true] {
+    let marks = ["chain_revoked", "withdrawn"];
+    for (answered_here, mark) in [false, true]
+        .into_iter()
+        .flat_map(|a| marks.map(|m| (a, m)))
+    {
         let mut s = Sim::new();
         let (_, beta, _, cid) = consult(&mut s);
         let t = s.t();
@@ -601,13 +614,13 @@ fn verify_reports_a_revocation_only_the_bundle_carries() {
             .get_mut(&cid.0)
             .unwrap();
         assert_eq!(theirs["state"]["state"], "open");
-        theirs["chain_revoked"] = true.into();
+        theirs[mark] = true.into();
         let revoked = ConversationBundle::new(c("c1"), docs);
         assert!(revoked.intact());
         let found = s.core.verify_conversation(&revoked).unwrap();
         assert!(
             found.contains(&format!("consultation {cid} changed")),
-            "answered here: {answered_here}: {found:?}"
+            "answered here: {answered_here}, {mark}: {found:?}"
         );
         assert_eq!(s.obs().consultations, before);
     }
@@ -710,7 +723,14 @@ fn answered_across_engines(
     });
     let t = a.t();
     a.core
-        .receive_consultation_return(t, &cid, text, answer, None)
+        .receive_consultation_return(
+            t,
+            &cid,
+            text,
+            answer,
+            None,
+            daimon_core::model::CommissionState::Done,
+        )
         .unwrap()
         .expect("Alpha receives the return");
     a.drain();
@@ -867,6 +887,7 @@ fn receive(s: &mut Sim, text: &str, surface: Surface, audience: Audience) -> Ori
                 audience,
                 dedup: Some(format!("after-the-move-{text}")),
                 envelope: None,
+                wake: daimon_core::model::WakeClass::Evidence,
             },
         )
         .unwrap();

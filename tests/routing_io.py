@@ -126,7 +126,11 @@ topic_id=8
                     assert provenance['source_channel'] == 'telegram:123'
             else:
                 assert provenance['original_human_author'] is None
-                assert provenance['authorized_human'] == 100
+                # A conversation of the new core that asks on its own names no human.
+                own = 'asked_by' in provenance['author']
+                assert not own or provenance['author']['on_behalf_of'] is None
+                assert provenance['authorized_human'] == (None if own else 100)
+                assert not own or 'authorized_human' not in provenance['author']
                 assert provenance['author']['kind'] in ('session_request','session_result')
                 assert provenance['source_channel'] in ('local-session','local-session-result')
             assert provenance['source_message']['thread_id'] in self.routed_source_topics

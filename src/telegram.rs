@@ -133,6 +133,24 @@ pub const TELEGRAM_GROUP_OUTBOUND_INTERVAL_MS: u64 = 3_500;
 pub const TELEGRAM_PRIVATE_OUTBOUND_INTERVAL_MS: u64 = 1_000;
 const TELEGRAM_GLOBAL_OUTBOUND_INTERVAL_MS: u64 = 40;
 
+tokio::task_local! {
+    /// Set while a command given in the app runs: what would be sent as a
+    /// message is kept for the app instead.
+    static ANSWERS: Arc<std::sync::Mutex<Vec<String>>>;
+}
+
+/// Runs a command's handler and returns, in plain text, the messages it would
+/// have sent, which were not.
+pub(crate) async fn answers_of<F: Future>(handler: F) -> (F::Output, Vec<String>) {
+    let kept = Arc::default();
+    let output = ANSWERS.scope(Arc::clone(&kept), handler).await;
+    let answers = kept
+        .lock()
+        .map(|mut kept| std::mem::take(&mut *kept))
+        .unwrap_or_default();
+    (output, answers)
+}
+
 impl TelegramClient {
     /// A scoped presentation client rechecks after cooldown/file reads, directly
     /// before each HTTP attempt. It shares transport limits with the base client.
@@ -270,6 +288,14 @@ impl TelegramClient {
 
     pub async fn send_message(&self, request: SendMessage) -> Result<Message> {
         let chat_id = request.chat_id;
+        if let Ok(kept) = ANSWERS.try_with(Arc::clone) {
+            if let Ok(mut kept) = kept.lock() {
+                kept.push(crate::render::plain(&request.text));
+            }
+            return Ok(serde_json::from_value(
+                serde_json::json!({"message_id": 0, "chat": {"id": chat_id, "type": "private"}}),
+            )?);
+        }
         self.post_outbound(chat_id, "sendMessage", Some(&request))
             .await
     }
@@ -1688,6 +1714,51 @@ pub struct Update {
     /// context and cannot supply direct human authorisation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forwarded_origin: Option<serde_json::Value>,
+    /// What the message replies to, where [`ReplyMessage`] does not carry it:
+    /// the chosen part of a text, or a file by its name and caption. Data for
+    /// the new core's prompt; it routes and authorises nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quoted: Option<String>,
+}
+
+/// See [`Update::quoted`]. A topic's own creation message, which Telegram
+/// names as what every first message replies to, is none.
+fn quoted(message: &serde_json::Value) -> Option<String> {
+    let said = |v: &serde_json::Value| {
+        v.as_str()
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let reply = &message["reply_to_message"];
+    if let Some(part) = said(&message["quote"]["text"]) {
+        return Some(part);
+    }
+    if said(&reply["text"]).is_some() {
+        return None;
+    }
+    let present = |kind: &&str| match &reply[*kind] {
+        serde_json::Value::Array(sizes) => !sizes.is_empty(),
+        file => file.is_object(),
+    };
+    let kind = [
+        "photo",
+        "voice",
+        "audio",
+        "video",
+        "video_note",
+        "animation",
+        "document",
+    ]
+    .into_iter()
+    .find(present)?;
+    let what = match said(&reply[kind]["file_name"]) {
+        Some(name) => format!("[{kind} {name}]"),
+        None => format!("[{kind}]"),
+    };
+    Some(match said(&reply["caption"]) {
+        Some(caption) => format!("{what} {caption}"),
+        None => what,
+    })
 }
 
 impl Update {
@@ -1699,7 +1770,7 @@ impl Update {
         Ok(input)
     }
 
-    fn from_poll(raw: serde_json::Value) -> Result<Self> {
+    pub(crate) fn from_poll(raw: serde_json::Value) -> Result<Self> {
         let human_origin = raw.get("message").is_some_and(|message| {
             [
                 "forward_origin",
@@ -1729,7 +1800,9 @@ impl Update {
             .all(|field| message.get(field).is_none_or(serde_json::Value::is_null));
             manual.then(|| serde_json::Value::Object(origin.clone()))
         });
+        let quoted = raw.get("message").and_then(quoted);
         let mut update: Self = serde_json::from_value(raw)?;
+        update.quoted = quoted;
         update.forwarded_origin = selected_forward.filter(|_| {
             update
                 .message
@@ -2162,6 +2235,32 @@ pub fn preferred_image_file_id(message: &Message) -> Option<&str> {
 #[cfg(test)]
 mod sticker_tests {
     use super::*;
+
+    #[test]
+    fn a_quote_is_kept_where_the_reply_does_not_carry_it() {
+        let polled = |reply: serde_json::Value, quote: Option<&str>| {
+            let mut message = serde_json::json!({"message_id":12,"chat":{"id":100,"type":"private"},
+                "text":"This","reply_to_message":reply});
+            if let Some(part) = quote {
+                message["quote"] = serde_json::json!({"text":part,"position":0});
+            }
+            let raw = serde_json::json!({"update_id":12,"message":message});
+            let kept = serde_json::to_string(&Update::from_poll(raw).unwrap()).unwrap();
+            Update::from_journal(&kept, None).unwrap().quoted
+        };
+        let some = |text: &str| Some(text.to_owned());
+        let text = serde_json::json!({"message_id":11,"text":"Red or blue"});
+        assert_eq!(polled(text.clone(), None), None);
+        assert_eq!(polled(text, Some("or")), some("or"));
+        let file = serde_json::json!({"message_id":11,"caption":"Read it",
+            "document":{"file_id":"d","file_name":"a.pdf"}});
+        assert_eq!(polled(file, None), some("[document a.pdf] Read it"));
+        let photo = serde_json::json!({"message_id":11,"photo":[{"file_id":"p"}]});
+        assert_eq!(polled(photo, None), some("[photo]"));
+        let topic = serde_json::json!({"message_id":11,"photo":[],
+            "forum_topic_created":{"name":"T","icon_color":1}});
+        assert_eq!(polled(topic, None), None);
+    }
 
     #[test]
     fn preserves_direct_and_quoted_stickers_in_serialized_updates() {

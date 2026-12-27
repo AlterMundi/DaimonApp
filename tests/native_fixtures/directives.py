@@ -13,9 +13,24 @@ import subprocess
 import time
 import uuid
 
-KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
+KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
-        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        # person=WHAT/WHY opens something for the person, report=STATE:TEXT
+        # says where the commission named in the prompt stands, with the tool.
+        'person', 'report',
+        # record_add=TITLE records an agreement in the project's work record
+        # and the answer says what the tool said; topic_goal=TO/CHANGE is the
+        # goal tool on another conversation (CHANGE: show, pause, resume,
+        # clear, set:OBJECTIVE; N?CHANGE only at revision N).
+        # steer_goal (as topic_goal) and steer_consult=TO are called once an
+        # input was steered into the turn, and the answer says what the tool
+        # said (Claude's face only).
+        # worker=LABEL|PATH registers external work whose end is the file PATH.
+        # hand_over: with consult, no question: the person's message as it is.
+        # steer_hand=TO hands over once an input was steered into the turn and,
+        # refused, once more naming the last message it is told of.
+        'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'steer_hand', 'hand_over', 'worker',
+        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'mail', 'remember', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
@@ -24,15 +39,35 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # itself, after a subagent's own message and end.
         # wake=silent says nothing, wake=notice only notifies (the next wake
         # reports for both), wake=early notifies before the turn's own result;
+        # wake=at_close is never listed and wakes it as its input closes;
+        # wake_late is how long it is silent before its first word;
+        # with wake_unsaid Claude does not say that it runs then;
+        # wake=deaf goes on when it is interrupted (deaf: the prompt's turn too);
         # wake_anon names no tool, wake_text is what it says.
-        # deaf: the harness never hears an interrupt; approval: Codex asks to
+        # wake=turn: the end of such work opens a turn in Codex too, which does
+        # so for no command (its own runner of goals opens such turns).
+        # deaf: the harness never hears an interrupt, nor do its own turns; approval: Codex asks to
         # run a command, and approval.json keeps the answer.
         'deaf', 'approval',
-        'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text',
+        'long_tool', 'background', 'wake_slow', 'wake_late', 'wake_unsaid', 'end_first', 'wake', 'wake_anon', 'wake_text',
+        # task_type: how Claude lists that work (local_agent for a subagent);
+        # task_id: its task id instead of one of its own (ids repeat across
+        # processes); list_anon: its list names no tool, only its
+        # notification does.
+        'task_type', 'task_id', 'list_anon',
+        # sub_command: that subagent left a command of its own, for MS (#1951);
+        # sub_fails: it fails as it ends, instead of waiting for it.
+        'sub_command', 'sub_fails',
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.
-        'work_first', 'tool_ms', 'work_after',
+        'work_first', 'tool_ms', 'work_after', 'said_before_read', 'steer_seq',
+        # #1791 review r2: the agent sends nothing for this long after it gets
+        # a prompt (a cancel then finds it before any work).
+        'quiet_start',
+        # #1791 review r5: Antigravity, after the turn, asks to start a daemon
+        # in a turn of its own and sends no update of it.
+        'own_daemon',
         # #1665: a hook of a tool ends Claude's turn (`continue: false`).
         'hook_stop',
         # #1629, Antigravity's face: `asks` asks permission for these MCP
@@ -63,11 +98,40 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # tail=TEXT is the last line of that answer.
         # aside=A names it in a text that is not in the answer: commentary
         # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
-        'sends', 'early', 'quoted', 'message', 'tail', 'aside'}
+        'sends', 'early', 'quoted', 'message', 'tail', 'aside',
+        # #1802: the harness compacts its context during the turn (Claude's
+        # compact_boundary, Codex's contextCompaction item). compact=ask also
+        # runs its SessionStart hooks before the model goes on (#1914), all at
+        # once; compact=step one after the other; compact=sub in a subagent
+        # it started; compact=cut leaves it after its first hook (Claude)
+        # or with nobody to read it (Codex); compact=back the last hook first;
+        # compact=twice two of them before either's hook (Codex). The record
+        # keeps what they gave (`restored`). Muse and localharness only tell it.
+        'compact',
+        # usage=A+B: its provider tells that A % of the five-hour limit and B %
+        # of the weekly one are used (Claude, Codex).
+        'usage',
+        # consulted_do=A=1+B is the directives of the question.
+        'consulted_do',
+        # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
+        # which works and answers in its own thread; it is sent a followup and
+        # answers again, all before the turn's own answer.
+        'subagent'}
+
+# What the Gateway gives after a compaction quotes earlier messages, their
+# directives with them: a model does not act on a quote (#1802).
+RECORD = re.compile(r'\[Gateway record, given again\].*?\[end of the Gateway record\]', re.S)
+
+
+def mark(state, what):
+    """What a turn that nobody gave did, for the checks (`own-turns`)."""
+    with open(pathlib.Path(state) / 'own-turns', 'a') as f:
+        f.write(what + '\n')
 
 
 def parse(text):
     d = {}
+    text = RECORD.sub('', text)
     for block in re.findall(r'\[fixture:([^\]]*)\]', text):
         for item in block.split(','):
             key, _, value = item.partition('=')
@@ -151,6 +215,11 @@ class Native:
             if name and not name.endswith('?'):
                 (pathlib.Path(self.record['workspace']) / name).write_text(f'{name} of {self.record["id"]}')
 
+    def restored(self, parts):
+        """What the hooks that run after a compaction gave."""
+        self.record.setdefault('restored', []).append({'parts': [p for p in parts if p], 't': time.time()})
+        self.save()
+
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
@@ -221,7 +290,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -231,9 +300,12 @@ def controller(mcp_spec, d, prompt, refuses=None):
             q = strip(prompt)
             if d.get('consulted_slow'):
                 q += f" [fixture:slow={d['consulted_slow']}]"
-            ok, text = m.tool('consult', {'to': target, 'question': q,
+            if d.get('consulted_do'):
+                q += f" [fixture:{d['consulted_do'].replace('+', ',')}]"
+            ok, text = m.tool('consult', {'to': target, **({} if d.get('hand_over') else {'question': q}),
                                           'scope': 'arbiter' if d.get('arbiter') else 'conversation',
-                                          'visibility': 'private'})
+                                          'visibility': 'private',
+                                          **({'hold': {'file': d['hold_file']}} if d.get('hold_file') else {})})
             if ok:
                 try:
                     consulted = json.loads(text).get('consultation') or text
@@ -245,6 +317,23 @@ def controller(mcp_spec, d, prompt, refuses=None):
             m.tool('goal_set', {'objective': d['goal']})
         if d.get('goal_clear'):
             m.tool('goal_clear', {})
+        if d.get('goal_read'):
+            hook = 'goal read ' + m.tool('goal_get', {})[1]
+        if d.get('person'):
+            what, why = d['person'].split('/', 1)
+            m.tool('report', {'state': 'blocked', 'what': what, 'text': why})
+        if d.get('report'):
+            state, _, why = d['report'].partition(':')
+            named = re.search(r'commission (\S+), which is still open', prompt)
+            m.tool('report', {'commission': named[1] if named else '', 'state': state, 'text': why})
+        if d.get('record_add'):
+            ok, text = m.tool('record_add', {'title': d['record_add']})
+            hook = f'record_add {"ok" if ok else "refused"}: {text}'
+        if d.get('worker'):
+            label, path = d['worker'].split('|', 1)
+            m.tool('register_worker', {'label': label, 'file': path, 'every_seconds': 10})
+        if d.get('topic_goal'):
+            topic_goal(m, d['topic_goal'])
         if d.get('env_probe'):
             ok, text = m.tool('status', {})
             try:
@@ -254,6 +343,96 @@ def controller(mcp_spec, d, prompt, refuses=None):
     finally:
         m.close()
     return consulted, hook
+
+
+def topic_goal(m, what):
+    to, change = what.split('/', 1)
+    revision, asked, then = change.partition('?')
+    change, _, objective = (then if asked else change).partition(':')
+    return m.tool('goal_get' if change == 'show' else f'goal_{change}', {
+        'conversation': to, **({'objective': objective} if objective else {}),
+        **({'if_revision': int(revision)} if asked else {})})
+
+
+def after_steer(mcp_spec, d, prompt):
+    """steer_goal and steer_consult, as the answer says them."""
+    if not (d.get('steer_goal') or d.get('steer_consult') or d.get('steer_hand')):
+        return None
+    m = Mcp(*mcp_spec)
+    try:
+        if d.get('steer_hand'):
+            hand = {'to': d['steer_hand'], 'visibility': 'shared'}
+            ok, text = m.tool('consult', hand)
+            said = f'after the steer: {"done" if ok else "refused"} {text}'
+            if not ok:
+                last = text.splitlines()[-1].split(': ', 1)[0]
+                ok, text = m.tool('consult', {**hand, 'message': last})
+                said += f'\nand then: {"done" if ok else "refused"} {text}'
+            return said
+        ok, text = topic_goal(m, d['steer_goal']) if d.get('steer_goal') else m.tool('consult', {
+            'to': d['steer_consult'], 'question': f"{strip(prompt)} [fixture:slow={d.get('consulted_slow') or 40}]",
+            'visibility': 'private'})
+        return f'after the steer: {"done" if ok else "refused"} {text}'
+    finally:
+        m.close()
+
+
+def shared_skill(spec, name):
+    """skill=NAME: the owner's server of shared skills lists them and gives one."""
+    if not spec:
+        return 'no shared skills'
+    m = Mcp(spec['command'], spec.get('args', []))
+    try:
+        listed = m.tool('shared_skill', {})
+        return f'{listed} {m.tool("shared_skill", {"name": name})}'
+    finally:
+        m.close()
+
+
+def tribe_mail(spec, text, refuses):
+    """mail=TEXT: the session reads the tribe's inbox and replies TEXT to its
+    latest message, with the server of its list. `refuses(tool)` as above."""
+    if not spec:
+        return 'no tribe mail'
+    m = Mcp(spec['command'], spec.get('args', []), refuses)
+    try:
+        ok, inbox = m.tool('messaging_inbox', {'channel_id': 'tribe', 'limit': 5})
+        if not ok:
+            return f'inbox refused: {inbox}'
+        latest = json.loads(inbox)['items'][-1]
+        ok, sent = m.tool('messaging_reply', {'channel_id': 'tribe', 'received_channel_id': 'tribe', 'message_id': latest['message_id'],
+                                              'send_id': str(uuid.uuid4()), 'text': text})
+        return f'read {latest["text"]!r}, reply {"sent" if ok else "refused"}: {sent}'
+    finally:
+        m.close()
+
+
+def remember(spec, text, refuses):
+    """remember=TEXT: the session writes TEXT with the memory server of its
+    list, and the answer says what the tool said."""
+    if not spec:
+        return 'no memory writer'
+    m = Mcp(spec['command'], spec.get('args', []), refuses)
+    try:
+        ok, said = m.tool('dmk_remember', {'text': text})
+        return f'memory {"written" if ok else "refused"}: {said}'
+    finally:
+        m.close()
+
+
+def signed(servers, d, hook, refuses=None):
+    """mail and remember, with the servers this session was given."""
+    if d.get('mail'):
+        hook = tribe_mail(servers.get('matrix_chat'), d['mail'], refuses)
+    if d.get('remember'):
+        hook = '; '.join(filter(None, [hook, remember(servers.get('dmk_curate'), d['remember'], refuses)]))
+    return hook
+
+
+def usage(d):
+    """(minutes, percent used, reset in seconds) of each limit it is told."""
+    used = [int(n) for n in str(d.get('usage') or '').split('+') if n]
+    return [(m, n, int(time.time()) + m * 30) for m, n in zip((300, 10080), used)]
 
 
 def naming(d):

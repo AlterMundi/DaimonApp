@@ -49,6 +49,27 @@ impl Core {
         }))
     }
 
+    /// The workspace of a conversation now: where a file a person sends is
+    /// kept for its session to open (#1844).
+    #[must_use]
+    pub fn workspace(&self, conversation: &ConversationId) -> Option<String> {
+        let found = self.state.conversations.get(conversation);
+        found.map(|c| c.workspace.clone())
+    }
+
+    /// The originals not settled yet (a human may still send one that ended
+    /// uncertain again) that carry a file the surface kept for the
+    /// session to open by its path (#1844): an engine before it would hand
+    /// such a file to the harness as is, so none may wait when it takes over.
+    #[must_use]
+    pub fn kept_waiting(&self) -> Vec<OriginalId> {
+        let originals = self.state.originals.values();
+        originals
+            .filter(|o| awaited(&o.phase) && o.attachments.iter().any(|a| a.kept_at.is_some()))
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
     /// Whether the human stopped this conversation and did not resume it.
     #[must_use]
     pub fn stopped(&self, conversation: &ConversationId) -> bool {
@@ -56,12 +77,24 @@ impl Core {
         found.is_some_and(|c| c.stop.is_some())
     }
 
-    /// The digests of the files that originals not settled yet still carry.
+    /// Whether its Stop is confirmed: until then a person is told
+    /// "Stopping", never "Stopped".
+    #[must_use]
+    pub fn stop_confirmed(&self, conversation: &ConversationId) -> bool {
+        let stop = self.state.conversations.get(conversation);
+        let stop = stop.and_then(|c| c.stop.as_ref());
+        stop.is_some_and(|s| s.confirmed_at.is_some())
+    }
+
+    /// The digests of the files that originals not settled yet still carry,
+    /// those a human may still send again included; and those of the voice
+    /// notes that nobody wrote down, for good: the sound is all that is left
+    /// of what was said (the old engine lost 22 like that, 2026-11-05).
     #[must_use]
     pub fn attached(&self) -> BTreeSet<String> {
         let originals = self.state.originals.values();
         originals
-            .filter(|o| !o.phase.is_terminal())
+            .filter(|o| awaited(&o.phase) || unheard(o))
             .flat_map(|o| o.attachments.iter().map(|a| a.digest.clone()))
             .collect()
     }
@@ -413,7 +446,11 @@ impl Core {
         self.state.deliveries.values().any(open) || self.state.attempts.values().any(brings)
     }
 
-    /// Nobody knows whether a file arrived: its human is told, once.
+    /// Nobody knows whether a file arrived: its human is told, once, in
+    /// Spanish and in English. The core does not know a conversation's
+    /// language, and this notice is the only word the person gets of it
+    /// (the `BrainStorm` conversation, 2026-12-20: an English-only notice in a Spanish
+    /// conversation).
     pub(crate) fn file_unconfirmed(&mut self, d: &Delivery) {
         if let Some(f) = &d.file {
             self.create_delivery(
@@ -424,10 +461,7 @@ impl Core {
                 0,
                 1,
                 DeliveryKind::Notice,
-                format!(
-                    "[I cannot confirm that {} arrived. It is kept and not sent again by itself.]",
-                    f.name
-                ),
+                unconfirmed_notice(&f.name),
             );
         }
     }
@@ -437,6 +471,14 @@ impl Core {
     pub(crate) fn sendable(&self, d: &Delivery) -> bool {
         d.file.as_ref().is_none_or(|f| self.kept(&f.digest))
     }
+}
+
+/// What the person is told of a file nobody knows arrived.
+pub(crate) fn unconfirmed_notice(name: &str) -> String {
+    format!(
+        "[No puedo confirmar que {name} haya llegado. Queda guardado y no lo vuelvo a enviar por mi cuenta.]\n\
+         [I cannot confirm that {name} arrived. It is kept and not sent again by itself.]"
+    )
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -462,4 +504,20 @@ fn plain(name: &str) -> String {
     } else {
         name
     }
+}
+
+/// Whether an original may still run: by an automatic step, or by the human's
+/// explicit decision to send one that ended uncertain, in reconciliation or
+/// unanswered again (`Core::resolve`). Its files are needed until then.
+/// A voice note that came with no words written down: a surface brings one
+/// that was as a voice transcript, and names the sound `voice.ogg`.
+fn unheard(o: &Original) -> bool {
+    o.kind == crate::model::InputKind::File && o.attachments.iter().any(|a| a.name == "voice.ogg")
+}
+
+fn awaited(phase: &Phase) -> bool {
+    !matches!(
+        phase,
+        Phase::Answered | Phase::Interrupted | Phase::Resolved { .. }
+    )
 }

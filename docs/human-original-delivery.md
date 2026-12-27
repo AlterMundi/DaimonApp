@@ -49,6 +49,26 @@ for the operator command. Each attempt writes a receipt and schedules the next
 one after 15 s, doubling to 10 minutes. It keeps retrying.
 Notices are sent once per original, not on every attempt.
 
+**A worker that ends before the write.** A Claude worker checks its
+configuration again after Gateway committed the original. When it ends there
+(`gateway_submission_not_recorded`), or its console draft never reached Enter
+(`console_draft_not_submitted`), it proves that it wrote nothing: the original
+becomes `retained_unsent` like one refused before the commit, and the same loop
+redelivers it in the same session. With any sign of exposure (a native
+acceptance or receipt, a correction taken along, a quota refusal) it is not,
+and the notice says that it may have arrived and is not resent. The human is
+asked to send it again only when no resident attempt could have written it and
+nothing speaks of exposure.
+After six such refusals in a row, with no completed turn of the session in
+between, the loop and the late packets stop trying and the human is told once,
+in the web conversation of origin when there is no Telegram message; the
+next turn that completes there starts them again. An original delivered after a
+later message of the human already ran says when it was written.
+
+A quota refusal before any work is another case: Claude already holds the
+message in the session's history. Gateway does not send its text again; it
+tries to continue it once after the reset, and the notice says so.
+
 **Restoring a retired Claude writer.** An older original whose outcome is
 uncertain fences the native session. A later original is not submitted while
 another writer may still be writing to that session. Before requeueing, Gateway
@@ -123,15 +143,23 @@ collapses into a null outcome and a generic bubble. Gateway retains
 `$.gateway_failure` with the failed stage (`preparation`,
 `native_submission`, `native_turn` or `dispatch`), a coarse cause when it
 knows one, and its certainty about native exposure read from the receipts in
-the same transaction (`not_submitted`, `possibly_submitted`, `accepted`).
-The human gets one plain notice per original and certainty that says what
-happened and what Gateway does next; the raw error stays local.
+the same transaction (`not_submitted`, `possibly_submitted`, `accepted`, and
+`refused_before_work` or `cancelled` when it ended without exposure). One
+decision serves every writer of that record, and a later failure of the same
+turn never lowers what it already says.
+The human gets one plain notice per original and kind that says what
+happened and what Gateway does next; the raw error stays local. The kind comes
+from the `next_action` of `input delivery`, so the notice promises only what
+will happen. A quota refusal whose continuation is armed says that the task is
+scheduled to go on by itself, from the same fact the claim reads. Nothing tells
+the human later that it did not: the notice itself says from when to write again.
 
 | Last reliable evidence | Automatic action |
 |---|---|
 | Known unsent (`not_submitted`) | The delivery loop redelivers the same original. |
 | Accepted, turn lost | The loop reattaches the Claude collector: it reads the exact native terminal receipt and publishes the reply, on its own 15 s to 10 min schedule (`collector_recovery`). It never resubmits. |
 | Possibly submitted | Kept uncertain and visible; never replayed. |
+| Quota refusal, continuation armed (`continues_after_quota_reset`) | One attributed turn continues the task once there is quota again. |
 | Reply part with a lost acknowledgement | Kept uncertain; never repeated. |
 
 **Console replies outside a Gateway turn.** The console forwarder advances

@@ -152,7 +152,7 @@ fn move_journals_everything_during_the_handover_and_the_incoming_engine_takes_it
         human(&mut s, Engine::Old, "tg:11", 19),
         Admission::Journaled { .. }
     ));
-    let owner = s.flip(&h.id, 19).unwrap();
+    let owner = s.flip(&h.id, || 19).unwrap();
     assert_eq!(
         owner,
         Owner {
@@ -253,7 +253,7 @@ fn a_human_stop_at_any_step_before_the_flip_aborts_and_leaves_the_conversation_w
             "step {stop_after}: {outcome:?}"
         );
         assert_eq!(outcome.owner().engine, Engine::Old);
-        assert!(matches!(s.flip(&h.id, 5), Err(FlagError::NoHandover(_))));
+        assert!(matches!(s.flip(&h.id, || 5), Err(FlagError::NoHandover(_))));
         assert_eq!(s.owner(&key()).unwrap(), Owner::DEFAULT);
         // The message sent during the aborted handover goes to the owner.
         assert_eq!(claimed_dedups(&mut s, Engine::Old, 6), vec!["tg:during"]);
@@ -265,7 +265,7 @@ fn a_human_stop_at_any_step_before_the_flip_aborts_and_leaves_the_conversation_w
 fn a_stop_after_the_conditional_write_belongs_to_the_new_owner() {
     let mut s = FlagStore::memory().unwrap();
     let id = prepare(&mut s, Engine::New, 1);
-    s.flip(&id, 2).unwrap();
+    s.flip(&id, || 2).unwrap();
     let outcome = s.stop(&key(), 3).unwrap();
     assert!(matches!(
         outcome,
@@ -314,7 +314,7 @@ fn steps_are_strictly_ordered() {
         Err(FlagError::OutOfOrder { .. })
     ));
     assert!(matches!(
-        s.flip(&h.id, 2),
+        s.flip(&h.id, || 2),
         Err(FlagError::OutOfOrder { .. })
     ));
     assert!(matches!(
@@ -347,8 +347,11 @@ fn a_stale_driver_cannot_flip_after_another_handover_began() {
     let first = prepare(&mut s, Engine::New, 1);
     s.stop(&key(), 2).unwrap();
     let second = prepare(&mut s, Engine::New, 3);
-    assert!(matches!(s.flip(&first, 4), Err(FlagError::NoHandover(_))));
-    assert_eq!(s.flip(&second, 4).unwrap().revision, 1);
+    assert!(matches!(
+        s.flip(&first, || 4),
+        Err(FlagError::NoHandover(_))
+    ));
+    assert_eq!(s.flip(&second, || 4).unwrap().revision, 1);
 }
 
 #[test]
@@ -361,7 +364,7 @@ fn a_crash_on_each_side_of_the_flip_leaves_exactly_the_owner_the_write_names() {
             let id = prepare(&mut s, Engine::New, 1);
             human(&mut s, Engine::Old, "tg:at-flip", 2);
             if crash_after_flip {
-                s.flip(&id, 2).unwrap();
+                s.flip(&id, || 2).unwrap();
             }
             id
             // The driver dies here: the store is dropped mid-handover.
@@ -391,7 +394,7 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
     assert_eq!(claimed_dedups(&mut s, Engine::Old, 1), vec!["web:0"]);
     let id = prepare(&mut s, Engine::New, 2);
     human(&mut s, Engine::Old, "tg:1", 3);
-    s.flip(&id, 3).unwrap();
+    s.flip(&id, || 3).unwrap();
     s.release(&id, 3).unwrap();
     assert_eq!(claimed_dedups(&mut s, Engine::New, 4), vec!["tg:1"]);
     human(&mut s, Engine::Old, "tg:2", 5);
@@ -411,7 +414,7 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
     s.verified(&back.id, true, 7).unwrap();
     human(&mut s, Engine::Old, "tg:3", 8);
     late_return(&mut s, Engine::New, "ret:late", 8);
-    let owner = s.flip(&back.id, 8).unwrap();
+    let owner = s.flip(&back.id, || 8).unwrap();
     assert_eq!(
         owner,
         Owner {
@@ -455,7 +458,7 @@ fn an_item_the_owner_took_is_its_own_when_its_entry_point_retries_it() {
         Admission::Journaled { handover: true, .. }
     ));
     s.stop(&key(), 3).unwrap();
-    assert!(matches!(s.flip(&h.id, 3), Err(FlagError::NoHandover(_))));
+    assert!(matches!(s.flip(&h.id, || 3), Err(FlagError::NoHandover(_))));
     // The old engine takes it; its own store retries the instruction later.
     assert_eq!(claimed_dedups(&mut s, Engine::Old, 4), vec!["instr:1"]);
     assert!(matches!(
@@ -468,11 +471,11 @@ fn an_item_the_owner_took_is_its_own_when_its_entry_point_retries_it() {
     // An item the other engine took stays journaled for good.
     let id = prepare(&mut s, Engine::New, 6);
     late_return(&mut s, Engine::Old, "instr:2", 7);
-    s.flip(&id, 7).unwrap();
+    s.flip(&id, || 7).unwrap();
     s.release(&id, 7).unwrap();
     assert_eq!(claimed_dedups(&mut s, Engine::New, 8), vec!["instr:2"]);
     let back = prepare(&mut s, Engine::Old, 9);
-    s.flip(&back, 9).unwrap();
+    s.flip(&back, || 9).unwrap();
     s.release(&back, 9).unwrap();
     assert!(matches!(
         late_return(&mut s, Engine::Old, "instr:2", 10),

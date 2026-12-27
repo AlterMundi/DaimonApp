@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -68,8 +69,14 @@ class SessionBriefTest(unittest.TestCase):
         self.assertEqual(brief([str(self.config)], "../x")["state"], "not_found")
 
     def test_receiver_attaches_the_brief_to_the_daimon_report_of_its_own_body_only(self):
+        slot = self.root / "slot"
+        slot.mkdir(mode=0o700)
+        # A readable login ending in 30 days: the slot is not near its login end (docs: Login end).
+        (slot / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "refreshTokenExpiresAt": (int(time.time()) + 30 * 86400) * 1000}}))
+        os.chmod(slot / ".credentials.json", 0o600)
         pool = {"stateDirectory": str(self.root), "binary": "/claude",
-                "accounts": [{"email": "a@example.invalid", "configurationDirectory": "/cfg"}]}
+                "accounts": [{"email": "a@example.invalid", "configurationDirectory": str(slot)}]}
         os.chmod(self.root, 0o700)
         pool["breaker"] = {"alertRequests": 1}
         pooler.breaker_observe(pool, key=f"body-a:{SESSION}", kind="tool")

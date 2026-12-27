@@ -88,6 +88,10 @@ fn an_asker_is_one_author_in_one_place() {
             author: (*author).into(),
             place: place.map(Into::into),
             surface: None,
+            client: None,
+            speaker: None,
+            forwarded: None,
+            quoted: None,
             kind: InputKind::Text,
             text: String::new(),
             attachments: Vec::new(),
@@ -319,6 +323,7 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
     let home = dir.path().join("home");
     let workspace = dir.path().join("repo/sub");
     let plain = args(&[], &[("HOME", &home)], &["acp"]);
+    let none = |_: &str| false;
     let put = |path: &str, text: &str| {
         let path = dir.path().join(path);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
@@ -329,12 +334,25 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
     std::fs::create_dir_all(home.join(".gemini/config/plugins")).expect("dir");
     put(
         "home/.gemini/config/mcp_config.json",
-        r#"{"mcpServers":{}}"#,
+        r#"{"mcpServers":{"off":{"disabled":true}}}"#,
     );
     assert_eq!(
-        own_servers(&plain, &workspace),
-        None,
+        own_servers(&plain, &workspace, &none),
+        Ok(Vec::new()),
         "empty places start nothing"
+    );
+    // As agy writes it with no servers: empty, or only blank.
+    for blank in ["", "\n  \n"] {
+        put("home/.gemini/config/mcp_config.json", blank);
+        assert_eq!(
+            own_servers(&plain, &workspace, &none),
+            Ok(Vec::new()),
+            "an empty mcp_config.json starts nothing: {blank:?}"
+        );
+    }
+    put(
+        "home/.gemini/config/mcp_config.json",
+        r#"{"mcpServers":{"off":{"disabled":true}}}"#,
     );
 
     for (path, text) in [
@@ -342,12 +360,16 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
             "home/.gemini/config/mcp_config.json",
             r#"{"mcpServers":{"a":{}}}"#,
         ),
+        (
+            "home/.gemini/config/mcp_config.json",
+            r#"{"other":{"a":{}}}"#,
+        ),
         ("home/.gemini/config/plugins/p/plugin.json", "{}"),
         ("repo/.agents/mcp_config.json", "// not plain JSON"),
         ("repo/sub/_agents/plugins/p/plugin.json", "{}"),
     ] {
         let made = put(path, text);
-        let found = own_servers(&plain, &workspace).expect(path);
+        let found = own_servers(&plain, &workspace, &none).expect_err(path);
         assert!(made.starts_with(&found), "{path}: {}", found.display());
         std::fs::remove_file(&made).expect("file");
         if path.ends_with("plugin.json") {
@@ -355,10 +377,27 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
         }
     }
 
+    // Servers the owner selected for it may be its own (#1753: daimon_drive in HOME).
     put(
         "home/.gemini/config/mcp_config.json",
-        r#"{"mcpServers":{"a":{}}}"#,
+        r#"{"mcpServers":{"daimon_drive":{"command":"python3"},"off":{"disabled":true}}}"#,
     );
+    put(
+        "repo/.agents/mcp_config.json",
+        r#"{"mcpServers":{"daimon_drive":{}}}"#,
+    );
+    let drive = |name: &str| name == "daimon_drive";
+    assert_eq!(
+        own_servers(&plain, &workspace, &drive),
+        Ok(vec!["daimon_drive".to_string()])
+    );
+    let made = put(
+        "repo/.agents/mcp_config.json",
+        r#"{"mcpServers":{"daimon_drive":{},"mine":{}}}"#,
+    );
+    assert_eq!(own_servers(&plain, &workspace, &drive), Err(made.clone()));
+    std::fs::remove_file(&made).expect("file");
+
     let empty = dir.path().join("empty");
     let isolated = ["acp", "--gemini-dir", &empty.display().to_string()].map(str::to_string);
     let isolated = args(
@@ -366,7 +405,7 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
         &[("HOME", &home)],
         &isolated.each_ref().map(String::as_str),
     );
-    assert_eq!(own_servers(&isolated, &workspace), None);
+    assert_eq!(own_servers(&isolated, &workspace, &none), Ok(Vec::new()));
 }
 
 #[test]
@@ -383,6 +422,7 @@ fn an_image_is_read_by_its_digest_and_checked() {
         media_type: media_type.into(),
         bytes: 1,
         digest: format!("sha256:{hex}"),
+        kept_at: None,
     };
     let picture = attachment("image/png", &put(b"pixels"));
     let voice = attachment("audio/ogg", "0");
@@ -413,4 +453,19 @@ fn an_image_is_read_by_its_digest_and_checked() {
     std::fs::write(dir.path().join(&picture.digest[7..]), b"changed").expect("file");
     refused(&[&picture], "does not have this digest");
     assert!(images(&Args::default(), [&picture].into_iter()).is_err());
+}
+
+#[test]
+fn agy_keeps_its_default_customizations_unless_told_none() {
+    let with = |value: &str| Args {
+        options: vec![("customizations".into(), value.into())],
+        ..Args::default()
+    };
+    assert_eq!(customizations(&Args::default()), Ok(Vec::new()));
+    assert_eq!(customizations(&with("default")), Ok(Vec::new()));
+    assert_eq!(
+        customizations(&with("none")),
+        Ok(vec!["--include-default-customizations=false".to_string()])
+    );
+    assert!(customizations(&with("off")).is_err());
 }

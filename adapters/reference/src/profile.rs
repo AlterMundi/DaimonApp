@@ -29,6 +29,8 @@ impl Profile {
             resume: true,
             interrupt: Some(InterruptSupport::Native),
             acceptance_receipt: true,
+            // It runs only the turns it is given.
+            halt: true,
             ..Capabilities::default()
         };
         let stop_hook = Capabilities {
@@ -42,12 +44,32 @@ impl Profile {
             ..minimal.clone()
         };
         let (caps, steer) = match name {
-            "minimal" => (minimal, SteerMode::None),
+            // `canary` is the zero-quota deploy canary (fixture::CANARY).
+            "minimal" | "canary" => (minimal, SteerMode::None),
             // As the production adapters: every part is for the whole turn,
             // so its drafts can be shown.
             "one-audience" => (
                 Capabilities {
                     part_audiences: false,
+                    ..minimal
+                },
+                SteerMode::None,
+            ),
+            // The same with a live steer, as Claude.
+            "words" => (
+                Capabilities {
+                    part_audiences: false,
+                    steer: true,
+                    ..minimal
+                },
+                SteerMode::Incorporate,
+            ),
+            // As Antigravity over ACP: no steer, but a stop at rest, so the
+            // core emulates the steer (contract 1.11).
+            "rest" => (
+                Capabilities {
+                    part_audiences: false,
+                    interrupt_at_rest: true,
                     ..minimal
                 },
                 SteerMode::None,

@@ -4,23 +4,26 @@
 //! ```text
 //! daimon-continuity-bridge to-core M1.json.gz KEY HARNESS BEING EMBODIMENT [FILES_DIR] > core.json
 //! daimon-continuity-bridge to-old CORE.json BASE_M1.json.gz OUT_M1.json.gz  > carry.json
+//! daimon-continuity-bridge pending M1.json.gz             > pending.json
+//! daimon-continuity-bridge closing-message M1.json.gz          > closing.json
 //! ```
+//!
+//! `pending` lists what is still to be done in the old store (the move
+//! refuses while any is left); the closing act (`scripts/continuity_close.py`)
+//! closes exactly those rows. `closing-message` gives the message the moved
+//! conversation gets and the sessions' and modules' list (`text`,
+//! `internal`).
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use daimon_continuity_bridge::{Target, core_to_old, old_to_core};
 use daimon_core::model::Embodiment;
 use serde_json::{Value, json};
 
 fn read_m1(path: &str) -> Result<Value, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(file)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    daimon_continuity_bridge::read_m1(std::path::Path::new(path))
 }
 
 fn write_m1(path: &str, v: &Value) -> Result<(), String> {
@@ -52,17 +55,7 @@ fn run(args: &[String]) -> Result<Value, String> {
             let core = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
             // The carried files go to the incoming engine's file store.
             if let Some(dir) = args.get(6) {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                for (key, data) in daimon_continuity_bridge::carried_files(&m1) {
-                    let bytes = base64::Engine::decode(
-                        &base64::engine::general_purpose::STANDARD,
-                        data.split_whitespace().collect::<String>(),
-                    )
-                    .map_err(|e| format!("bad file data: {e}"))?;
-                    let name = key.replace('/', "-");
-                    std::fs::write(std::path::Path::new(dir).join(name), bytes)
-                        .map_err(|e| e.to_string())?;
-                }
+                daimon_continuity_bridge::write_carried_files(&m1, std::path::Path::new(dir))?;
             }
             serde_json::to_value(core).map_err(|e| e.to_string())
         }
@@ -82,6 +75,19 @@ fn run(args: &[String]) -> Result<Value, String> {
                 json!({ "carry": rollback.carry, "carry_web": rollback.carry_web,
                 "carry_instructions": rollback.carry_instructions }),
             )
+        }
+        "pending" => {
+            let m1 = read_m1(arg(args, 1)?)?;
+            Ok(
+                json!({"key": format!("{}:{}", m1["conversation"]["chat"], m1["conversation"]["thread"]),
+                      "chat": m1["conversation"]["chat"], "thread": m1["conversation"]["thread"],
+                      "pending": daimon_continuity_bridge::pending(&m1)}),
+            )
+        }
+        "closing-message" => {
+            let m1 = read_m1(arg(args, 1)?)?;
+            let c = daimon_continuity_bridge::closing_message(&m1);
+            Ok(json!({"text": c.text, "internal": c.internal}))
         }
         other => Err(format!("unknown command {other}")),
     }

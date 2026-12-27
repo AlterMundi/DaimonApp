@@ -11,7 +11,7 @@ use daimon_core::contract::{
     AdapterEvent, ContinuationDecision, ControllerOp, ControllerRefusal, ControllerReply, Request,
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
-use daimon_core::model::{Author, ConsultScope, ConsultationState, Visibility};
+use daimon_core::model::{Author, CommissionState, ConsultScope, ConsultationState, Visibility};
 use daimon_core::{CoreConfig, Store};
 
 fn sim(outside: bool) -> Sim {
@@ -95,21 +95,15 @@ fn outside_the_consultation_opens_and_nothing_is_queued_here() {
     assert!(obs.originals.iter().all(|o| o.conversation != c("c9")));
 }
 
+/// No human original is needed to ask outside (2026-12-19): it is asked
+/// with none.
 #[test]
-fn outside_only_on_a_human_original() {
+fn outside_without_a_human_original() {
     let mut s = sim(true);
     s.conversation("c1", "alpha");
     let reply = by_token(&mut s, ask_c9());
-    assert!(
-        matches!(
-            reply,
-            ControllerReply::Refused {
-                reason: ControllerRefusal::NoOriginal,
-                ..
-            }
-        ),
-        "{reply:?}"
-    );
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    assert_eq!(s.obs().consultations[0].original, None);
 }
 
 /// The harness asks to continue the current goal; the turn it gets.
@@ -125,7 +119,7 @@ fn continued(s: &mut Sim, sid: &SessionId) -> TurnId {
     );
     match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
         Some(Request::Continuation {
-            decision: ContinuationDecision::Continue { turn },
+            decision: ContinuationDecision::Continue { turn, .. },
             ..
         }) => turn,
         other => panic!("not continued: {other:?}"),
@@ -152,16 +146,10 @@ fn only_a_turn_with_its_own_human_original_asks_outside() {
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
     s.complete(&sid, &turn, "set");
     let turn = continued(&mut s, &sid);
+    // A goal's continuation asks too (2026-12-19), with no human original.
     let reply = op(&mut s, &sid, &turn, ask_c9());
-    assert!(
-        matches!(
-            reply,
-            ControllerReply::Refused {
-                reason: ControllerRefusal::NoOriginal
-            }
-        ),
-        "{reply:?}"
-    );
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    assert_eq!(s.obs().consultations[0].original, None);
     s.complete(&sid, &turn, "went on");
     let question = s.say("c1", "ask c9 now");
     let (turn, _) = s.start(&sid);
@@ -170,14 +158,14 @@ fn only_a_turn_with_its_own_human_original_asks_outside() {
     s.complete(&sid, &turn, "asked");
     s.say("c1", "another question");
     s.serve(&sid, "answered");
-    assert_eq!(s.obs().consultations[0].original, Some(question));
+    assert_eq!(s.obs().consultations[1].original, Some(question));
 }
 
-/// Two engines' conversations that ask each other: the turn that serves
-/// another session's request has no human original of its own, so it asks
-/// no one, and the chain ends there across both entries.
+/// The turn that serves another session's request asks outside too
+/// (2026-12-19), with no human original; the chain-length limit and the
+/// loop brake still bound two engines' conversations that ask each other.
 #[test]
-fn a_turn_that_serves_another_sessions_request_asks_no_one() {
+fn a_turn_that_serves_another_sessions_request_asks_outside() {
     let mut s = sim(true);
     let sid = s.conversation("c1", "alpha");
     let author = Author::Session {
@@ -185,19 +173,15 @@ fn a_turn_that_serves_another_sessions_request_asks_no_one() {
         name: None,
         request: "r1".into(),
         parent: None,
+        depth: 0,
+        arbiter: false,
+        words: None,
     };
     s.request_from("c1", "and you?", author);
     let (turn, _) = s.start(&sid);
     let reply = op(&mut s, &sid, &turn, ask_c9());
-    assert!(
-        matches!(
-            reply,
-            ControllerReply::Refused {
-                reason: ControllerRefusal::NoOriginal
-            }
-        ),
-        "{reply:?}"
-    );
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    assert_eq!(s.obs().consultations[0].original, None);
 }
 
 /// Past its deadline an outside consultation ends, stopped or not, and
@@ -214,11 +198,88 @@ fn outside_the_deadline_tells_whether_it_is_still_asked() {
         }
         s.advance(config().consultation_deadline_ms + 1);
         let obs = s.obs();
-        assert!(matches!(
-            obs.consultations[0].state,
-            ConsultationState::Expired { .. }
-        ));
-        let told = "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result.";
-        assert!(obs.originals.iter().any(|o| o.text == told), "{stopped}");
+        // A Stop ended the chain; otherwise it is checked and stays open.
+        let state = &obs.consultations[0].state;
+        let expired = matches!(state, ConsultationState::Expired { .. });
+        assert_eq!(expired, stopped, "{state:?}");
+        let told = if stopped {
+            "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
+        } else {
+            "[core] Check 1 of 4 of commission"
+        };
+        let told = obs.originals.iter().any(|o| o.text.starts_with(told));
+        assert!(told, "{stopped}");
     }
+}
+
+/// #1783 review: a request from another entry carries the sender's chain.
+/// Its depth counts toward the chain-length limit, so five hops hold across
+/// entries; an arbiter request is answered once, never forwarded.
+#[test]
+fn a_session_request_keeps_its_chain_depth_and_arbiter_scope() {
+    let ask = |depth: u32, arbiter: bool| {
+        let mut s = sim(true);
+        let sid = s.conversation("c1", "alpha");
+        let author = Author::Session {
+            id: "100:7".into(),
+            name: None,
+            request: "r1".into(),
+            parent: None,
+            depth,
+            arbiter,
+            words: None,
+        };
+        s.request_from("c1", "and you?", author);
+        let (turn, _) = s.start(&sid);
+        op(&mut s, &sid, &turn, ask_c9())
+    };
+    let limit = config().consult_chain_limit;
+    assert!(matches!(ask(limit - 2, false), ControllerReply::Ok { .. }));
+    assert_eq!(
+        ask(limit - 1, false),
+        ControllerReply::Refused {
+            reason: ControllerRefusal::ConsultationChainTooLong
+        }
+    );
+    assert_eq!(
+        ask(0, true),
+        ControllerReply::Refused {
+            reason: ControllerRefusal::OutOfScope
+        }
+    );
+}
+
+/// What the person wrote since the question comes with the return, and is no
+/// reason of whoever answered: the list of what waits for them never quotes
+/// it, as the notice did not.
+#[test]
+fn outside_a_later_message_of_the_person_is_never_the_reason_it_is_blocked() {
+    let mut s = sim(true);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "ask c9");
+    let (turn, _) = s.start(&sid);
+    let mut ask = ask_c9();
+    if let ControllerOp::Consult { visibility, .. } = &mut ask {
+        *visibility = Visibility::Shared;
+    }
+    op(&mut s, &sid, &turn, ask);
+    s.complete(&sid, &turn, "asked");
+    s.say("c1", "words of another place");
+    let id = s.obs().consultations[0].id.clone();
+    let t = s.t();
+    let blocked = CommissionState::Blocked;
+    s.core
+        .receive_consultation_return(t, &id, "I need the key".into(), None, None, blocked)
+        .unwrap();
+    s.drain();
+    let given = s.obs().originals;
+    assert!(
+        given
+            .iter()
+            .any(|o| o.text.contains("I need the key") && o.text.contains("another place")),
+        "the return has it: {given:?}"
+    );
+    let waits = s.core.blocked_commissions(&c("c1"));
+    assert!(waits[0].why.contains("I need the key"), "{waits:?}");
+    assert!(!waits[0].why.contains("another place"), "{waits:?}");
 }

@@ -55,6 +55,17 @@ pub enum Custody {
         /// The directory of credentials, `TOPIC.json` each.
         grants: PathBuf,
     },
+    /// The old Gateway's general duties for a conversation the new core owns
+    /// (#1785): its `interaction_controller` (`daimon-gateway --new-core-mcp
+    /// CONFIG CHAT:THREAD`), for the conversation's own topic in this chat.
+    /// The Gateway authorizes every call (its configured general, owned by the
+    /// new core); here only the conversation is written in.
+    GatewayController {
+        /// The Gateway's configuration (it names the owner socket).
+        config: PathBuf,
+        /// The chat whose topics may be given it.
+        chat_id: i64,
+    },
     /// The messaging grant of this body, on the runtime that observes it
     /// (`adapters/acp/matrix-messaging.mjs`). The connection is the command.
     MatrixChat {
@@ -68,6 +79,10 @@ pub enum Custody {
         embodiment_id: String,
         /// Its incarnation.
         incarnation_id: String,
+        /// The body's tribe socket, when it is not beside the socket it is
+        /// observed on: another process of the same runtime serves it.
+        #[serde(default)]
+        messaging_socket: Option<PathBuf>,
         /// Tool schemas as plain objects, for the harnesses that need them.
         #[serde(default)]
         object_tool_schemas: bool,
@@ -169,8 +184,16 @@ impl Custody {
             Self::MatrixChat {
                 connection,
                 observation,
+                messaging_socket,
                 ..
-            } => (vec![connection, observation], &[]),
+            } => (
+                [connection, observation]
+                    .into_iter()
+                    .chain(messaging_socket)
+                    .collect(),
+                &[],
+            ),
+            Self::GatewayController { config, .. } => (vec![config], &["--new-core-mcp"]),
         };
         require(
             paths.iter().all(|p| p.is_absolute()),
@@ -179,6 +202,20 @@ impl Custody {
         require(
             !args.iter().any(|a| flags.iter().any(|f| selects(a, f))),
             "args must not give an option that custody sets",
+        )
+    }
+
+    /// A memory binding whose body is a harness's (`codex:itaca:compaii`) is
+    /// given to that harness only: DMK names that body as the reader, so a
+    /// list copied from another harness's topic would read as the other body.
+    pub(crate) fn serves(&self, harness: &str) -> Result<(), String> {
+        let Self::DmkRecall { body_ref, .. } = self else {
+            return Ok(());
+        };
+        let named = body_ref.split(':').next().unwrap_or_default();
+        require(
+            named == harness || !crate::servers::HARNESSES.contains(&named),
+            "custody: body_ref names the body of another harness",
         )
     }
 
@@ -232,17 +269,32 @@ impl Custody {
                 home(&private_json(&credential, 4096)?)?;
                 with(&["--base", base, "--credential", &text(&credential)?])
             }
+            Self::GatewayController { config, chat_id } => {
+                let Some(topic) = topic(conversation, *chat_id) else {
+                    return Ok(None);
+                };
+                let info = std::fs::metadata(config)
+                    .map_err(|e| format!("the Gateway configuration cannot be read: {e}"))?;
+                require(
+                    info.is_file() && own(&info) && info.mode() & 0o022 == 0,
+                    "the Gateway configuration is not a file only this user can write",
+                )?;
+                let home = format!("{chat_id}:{topic}");
+                with(&["--new-core-mcp", &text(config)?, &home])
+            }
             Self::MatrixChat {
                 connection,
                 observation,
                 being_ref,
                 embodiment_id,
                 incarnation_id,
+                messaging_socket,
                 object_tool_schemas,
             } => {
                 let mut line = matrix(
                     connection,
                     observation,
+                    messaging_socket.as_deref(),
                     [being_ref, embodiment_id, incarnation_id],
                 )?;
                 line.push("mcp".into());
@@ -307,6 +359,7 @@ fn home(v: &Value) -> Result<(), String> {
 fn matrix(
     connection: &Path,
     observation: &Path,
+    elsewhere: Option<&Path>,
     [being_ref, embodiment_id, incarnation_id]: [&String; 3],
 ) -> Result<Vec<String>, String> {
     const CONNECTION: &str = "the Matrix messaging connection is malformed";
@@ -344,7 +397,9 @@ fn matrix(
     let standalone_tribe = observing.file_name().is_some_and(|n| n == "matrix.sock")
         && messaging == observing.with_file_name("tribe.sock");
     require(
-        messaging == observing || standalone_tribe,
+        messaging == observing
+            || standalone_tribe
+            || elsewhere.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|p| p == messaging)),
         "Matrix messaging and identity observation are on different runtimes",
     )?;
 

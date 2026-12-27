@@ -60,6 +60,14 @@ pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "Provider fallback close-out waits for the next pass"),
     }
+    // Switched off: what waits stays waiting; only a turn that already ran
+    // is collected.
+    if app.shared.engine_flag.old_engine_off() {
+        #[cfg(target_os = "linux")]
+        return reattach(app, human, cutoff).await;
+        #[cfg(not(target_os = "linux"))]
+        return Ok(0);
+    }
     // A Codex general refused at its usage limit continues on Codex.
     if let Err(error) = super::general_quota::run(app).await {
         tracing::warn!(%error, "General quota continuation waits for the next pass");

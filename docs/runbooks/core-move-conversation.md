@@ -21,7 +21,10 @@ record.
   (`[engine_flag] store` for the old engine, `flag.store` for the new one).
 - **Driver**: the `daimon-engine-flag STORE ...` command for the flag steps;
   the engines' handover operations for the engine steps (in the test entry:
-  `/v1/handover/{hold,rest,probe,export,import,verify}`).
+  `/v1/handover/{hold,rest,probe,export,import,verify}`). The production
+  entry (`daimon-entry`) takes the new core's steps itself: started held
+  with `handover.bundle` naming the M1 bundle, it does steps 7-10 once
+  step 6 is recorded (docs/core-rewrite-entry.md, "Handover").
 - **Key**: the conversation as both engines name it: `CHAT:THREAD` of its
   Telegram topic.
 
@@ -30,7 +33,11 @@ record.
 Each step is recorded in the flag store before the next one may be taken; a
 step taken out of order is refused.
 
-1. **Begin.** `daimon-engine-flag STORE begin KEY new 600000`. From this
+1. **Begin.** `daimon-engine-flag STORE begin KEY new 600000 REPORT`. REPORT
+   is the conversation's acceptance report for this release
+   ([The gate of a move](../ecosystem-capability-catalog.md#the-gate-of-a-move));
+   without it, or with a row the conversation uses and would lose, the command
+   refuses, names the rows and says how to clear each. From this
    instant every ingress item of the conversation, on every entry point of
    either engine, goes to the durable ingress journal; neither engine accepts
    an original except from it. Note the handover `id`. Renew the lease
@@ -97,6 +104,8 @@ step taken out of order is refused.
 11. **Live exchange** (§2): the human writes, the daimon answers in the same
     thread remembering the previous turns, and the human can stop it and
     see it stop.
+12. **Its memory.** Add the conversation to the daimon's memory harvest, from
+    this first day ([how](core-rewrite-switch-on.md#4d-its-memory-the-harvest-from-its-first-day-1828)).
 
 ## Stops and crashes
 

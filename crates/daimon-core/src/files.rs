@@ -144,3 +144,22 @@ pub fn read(file: File, most: u64) -> Result<Vec<u8>, String> {
 pub fn digest(body: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(body))
 }
+
+/// The digest of what a reader gives, read in pieces however long it is
+/// (#1844), and how many bytes it gave.
+pub fn digest_of(mut from: impl std::io::Read) -> std::io::Result<(String, u64)> {
+    let mut hash = Sha256::new();
+    let mut piece = vec![0; 256 * 1024];
+    let mut bytes = 0_u64;
+    loop {
+        match from.read(&mut piece) {
+            Ok(0) => return Ok((format!("sha256:{:x}", hash.finalize()), bytes)),
+            Ok(n) => {
+                hash.update(&piece[..n]);
+                bytes += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
