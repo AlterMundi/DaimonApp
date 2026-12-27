@@ -19,6 +19,7 @@ use crate::acceptance::{Accepted, InClass};
 use crate::commands::{COMMAND_WAIT_MS, take_in, waiting_in};
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+use crate::obligation::asked_in;
 use crate::{ConversationKey, Engine, FlagError, Owner, Waiting};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
@@ -348,6 +349,123 @@ pub struct Held {
     pub dedup: String,
 }
 
+impl Held {
+    /// What waits where nobody wrote: these commissions, the oldest first.
+    fn commissioned(asked: Vec<crate::Asked>, stopped: bool) -> Option<Self> {
+        let (first, last) = (asked.first()?, asked.last()?);
+        Some(Self {
+            conversation: last.executor.clone(),
+            person: false,
+            items: asked.len() as u64,
+            since: first.at,
+            before: asked.iter().rev().nth(1).map(|before| before.at),
+            stopped,
+            seq: last.at,
+            at: last.at,
+            dedup: format!("instruction:{}", last.instruction),
+            asked,
+        })
+    }
+}
+
+/// [`FlagStore::held`], also within a write.
+fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
+    let waiting = entries(
+            conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal j
+                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = 'old'
+                   AND j.applied = 0
+                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = 'old'), 0)
+                 ORDER BY j.seq"
+            ),
+            &[],
+        )?;
+    let mut out: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
+    let mut stopped = std::collections::BTreeSet::new();
+    for e in waiting {
+        let key = e.conversation.as_str();
+        if stops(&e) {
+            out.remove(key);
+            stopped.insert(key.to_owned());
+        } else if says(&e, human) {
+            // What was said while it was stopped is answered from here on.
+            if resumes(&e) && stopped.remove(key) {
+                out.remove(key);
+            }
+            let last = out.get(key);
+            let held = Held {
+                conversation: e.conversation.clone(),
+                person: true,
+                asked: Vec::new(),
+                items: last.map_or(0, |h| h.items) + 1,
+                since: last.map_or(e.at, |h| h.since),
+                before: last.map(|h| h.at),
+                stopped: stopped.contains(key),
+                seq: e.seq,
+                at: e.at,
+                dedup: e.dedup,
+            };
+            out.insert(held.conversation.as_str().to_owned(), held);
+        }
+    }
+    let mut asked = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for one in asked_in(conn, None)? {
+        if owner_in(conn, &one.executor)?.engine == Engine::Old {
+            let key = one.executor.as_str().to_owned();
+            asked.entry(key).or_default().push(one);
+        }
+    }
+    for (key, all) in asked {
+        if let Some(held) = out.get_mut(&key) {
+            held.asked = all;
+        } else if let Some(held) = Held::commissioned(all, stopped.contains(&key)) {
+            out.insert(key, held);
+        }
+    }
+    let mut out: Vec<_> = out.into_values().collect();
+    out.sort_by_key(|h| (!h.person, h.since));
+    Ok(out)
+}
+
+/// What of this waits still: what the person wrote there, or else the
+/// commissions of it that nobody withdrew, unless the person stopped it.
+fn still_held(conn: &Connection, of: &Held, human: i64) -> Result<Option<Held>, FlagError> {
+    let mut held = held_in(conn, human)?.into_iter();
+    let Some(mut held) = held.find(|h| h.conversation == of.conversation) else {
+        return Ok(None);
+    };
+    if held.person {
+        return Ok(Some(held));
+    }
+    held.asked.retain(|a| of.asked.iter().any(|o| o.id == a.id));
+    Ok(Held::commissioned(held.asked, held.stopped).filter(|h| !h.stopped))
+}
+
+/// Whether a handover was begun by commissions alone and none of them waits
+/// any more: each was withdrawn or ended meanwhile.
+fn withdrawn_in(conn: &Connection, h: &Handover) -> Result<bool, FlagError> {
+    let cause: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(event, '$.cause') FROM history
+             WHERE conversation = ?1 AND json_extract(event, '$.event') = 'begun'
+               AND json_extract(event, '$.handover') = ?2",
+            params![h.conversation.as_str(), h.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let cause: Value = cause.map_or(Ok(Value::Null), |c| serde_json::from_str(&c))?;
+    let Some(ids) = cause["asked"]
+        .as_array()
+        .filter(|_| cause["person"] == false)
+    else {
+        return Ok(false);
+    };
+    let waits = asked_in(conn, Some(&h.conversation))?;
+    Ok(!waits.iter().any(|a| ids.iter().any(|i| i["id"] == *a.id)))
+}
+
 /// Whether an item is a Stop of a person.
 fn stops(e: &JournalEntry) -> bool {
     let p = &e.payload;
@@ -416,7 +534,7 @@ fn begin_in(
     now: u64,
     lease_ms: u64,
     accepted: Option<&Accepted>,
-    by: &str,
+    (by, cause): (&str, Option<&Held>),
 ) -> Result<Handover, FlagError> {
     let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
     let h = Handover {
@@ -438,7 +556,7 @@ fn begin_in(
         key,
         now,
         &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
-                "revision": owner.revision, "acceptance": accepted, "by": by}),
+                "revision": owner.revision, "acceptance": accepted, "by": by, "cause": cause}),
     )?;
     Ok(h)
 }
@@ -486,7 +604,8 @@ fn release_in(tx: &Transaction<'_>, h: &Handover, now: u64, reason: &str) -> Res
 }
 
 /// Orphan recovery (§6.6): a handover whose lease ran out is aborted, or
-/// released if its conditional write already committed.
+/// released if its conditional write already committed. So is, before that
+/// write, one that commissions began and that nobody waits for any more.
 pub(crate) fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
     for h in handovers(tx, "lease_until < ?1", &i(now))? {
         if h.step == Step::Flipped {
@@ -495,7 +614,27 @@ pub(crate) fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError>
             abort_in(tx, &h, now, "lease expired")?;
         }
     }
+    for h in handovers(tx, "step <> ?1", &Step::Flipped.as_str())? {
+        if withdrawn_in(tx, &h)? {
+            abort_in(tx, &h, now, "withdrawn")?;
+        }
+    }
     Ok(())
+}
+
+/// The handover a write is for, once what ended meanwhile did. That stays
+/// written also when it is this one.
+fn going<'c>(
+    tx: Transaction<'c>,
+    id: &str,
+    now: u64,
+) -> Result<(Transaction<'c>, Handover), FlagError> {
+    expire_in(&tx, now)?;
+    let Some(h) = handover_by_id(&tx, id)? else {
+        tx.commit()?;
+        return Err(FlagError::NoHandover(id.into()));
+    };
+    Ok((tx, h))
 }
 
 /// Grants a direct admission and returns its id. It holds the
@@ -1677,7 +1816,16 @@ impl FlagStore {
         {
             return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
-        let h = begin_in(&tx, key, &owner, to, now, lease_ms, accepted, "hand")?;
+        let h = begin_in(
+            &tx,
+            key,
+            &owner,
+            to,
+            now,
+            lease_ms,
+            accepted,
+            ("hand", None),
+        )?;
         tx.commit()?;
         Ok(h)
     }
@@ -1739,73 +1887,7 @@ impl FlagStore {
     /// something to ([`FlagStore::asked`]): never a heartbeat, a notice, a
     /// result, or what another being asks, which are no commissions of theirs.
     pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
-        let waiting = entries(
-            &self.conn,
-            &format!(
-                "SELECT {ENTRY_COLUMNS} FROM journal j
-                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = 'old'
-                   AND j.applied = 0
-                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = 'old'), 0)
-                 ORDER BY j.seq"
-            ),
-            &[],
-        )?;
-        let mut out: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
-        let mut stopped = std::collections::BTreeSet::new();
-        for e in waiting {
-            let key = e.conversation.as_str();
-            if stops(&e) {
-                out.remove(key);
-                stopped.insert(key.to_owned());
-            } else if says(&e, human) {
-                // What was said while it was stopped is answered from here on.
-                if resumes(&e) && stopped.remove(key) {
-                    out.remove(key);
-                }
-                let last = out.get(key);
-                let held = Held {
-                    conversation: e.conversation.clone(),
-                    person: true,
-                    asked: Vec::new(),
-                    items: last.map_or(0, |h| h.items) + 1,
-                    since: last.map_or(e.at, |h| h.since),
-                    before: last.map(|h| h.at),
-                    stopped: stopped.contains(key),
-                    seq: e.seq,
-                    at: e.at,
-                    dedup: e.dedup,
-                };
-                out.insert(held.conversation.as_str().to_owned(), held);
-            }
-        }
-        for one in self.asked(None)? {
-            if owner_in(&self.conn, &one.executor)?.engine != Engine::Old {
-                continue;
-            }
-            let key = one.executor.as_str();
-            let held = out.entry(key.to_owned()).or_insert_with(|| Held {
-                conversation: one.executor.clone(),
-                person: false,
-                asked: Vec::new(),
-                items: 0,
-                since: one.at,
-                before: None,
-                stopped: stopped.contains(key),
-                seq: one.at,
-                at: one.at,
-                dedup: format!("instruction:{}", one.instruction),
-            });
-            if !held.person {
-                held.items += 1;
-                held.before = held.asked.last().map(|before| before.at);
-                (held.seq, held.at) = (one.at, one.at);
-                held.dedup = format!("instruction:{}", one.instruction);
-            }
-            held.asked.push(one);
-        }
-        let mut out: Vec<_> = out.into_values().collect();
-        out.sort_by_key(|h| (!h.person, h.since));
-        Ok(out)
+        held_in(&self.conn, human)
     }
 
     /// Whether the conversation may move at a message of now.
@@ -1831,6 +1913,31 @@ impl FlagStore {
         now: u64,
         lease_ms: u64,
     ) -> Result<Option<Handover>, FlagError> {
+        self.begin_moved(key, None, now, lease_ms)
+    }
+
+    /// [`Self::begin_by_message`] of one that sleeps, by what waits there: one
+    /// of [`Self::held`] of this person, with the commissions that may open it.
+    /// Read again as it begins, and kept with the move ([`Self::moves_by_message`]):
+    /// if the commissions that began it are all withdrawn before the flip, the
+    /// move ends there. `None` also when nothing of it waits any more.
+    pub fn begin_by_held(
+        &mut self,
+        held: &Held,
+        human: i64,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Option<Handover>, FlagError> {
+        self.begin_moved(&held.conversation, Some((held, human)), now, lease_ms)
+    }
+
+    fn begin_moved(
+        &mut self,
+        key: &ConversationKey,
+        held: Option<(&Held, i64)>,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Option<Handover>, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let until = kept_in(&tx, &format!("{MAY_MOVE}{key}"))?.and_then(|v| v.as_u64());
@@ -1849,6 +1956,13 @@ impl FlagStore {
         {
             return Ok(None);
         }
+        let cause = match held {
+            None => None,
+            Some((held, human)) => match still_held(&tx, held, human)? {
+                None => return Ok(None),
+                waits => waits,
+            },
+        };
         forget_moves(&tx)?;
         let h = begin_in(
             &tx,
@@ -1858,7 +1972,7 @@ impl FlagStore {
             now,
             lease_ms,
             None,
-            "message",
+            ("message", cause.as_ref()),
         )?;
         tx.commit()?;
         Ok(Some(h))
@@ -1866,7 +1980,8 @@ impl FlagStore {
 
     /// The last move of each conversation that a message began: its handover
     /// and how it is, a step in progress, `released` (it moved) or `aborted`,
-    /// with the reason. Never the message.
+    /// with the reason; and of one that slept its `cause`, what waited as it
+    /// began ([`Self::begin_by_held`]). Never the message.
     pub fn moves_by_message(&self) -> Result<Vec<Value>, FlagError> {
         let mut stmt = self.conn.prepare(
             "SELECT conversation, at, event FROM history b
@@ -1882,9 +1997,13 @@ impl FlagStore {
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
         for (conversation, at, event) in rows {
-            let id = serde_json::from_str::<Value>(&event)?["handover"].take();
+            let mut begun = serde_json::from_str::<Value>(&event)?;
+            let id = begun["handover"].take();
             let key = ConversationKey::new(conversation);
             let mut doc = json!({"conversation": key, "id": id, "at": at});
+            if !begun["cause"].is_null() {
+                doc["cause"] = begun["cause"].take();
+            }
             if let Some(h) = handover_of(&self.conn, &key)? {
                 doc["state"] = json!(h.step.as_str());
             } else {
@@ -1914,9 +2033,7 @@ impl FlagStore {
         now: u64,
         f: impl FnOnce(&mut Handover, &Transaction<'_>) -> Result<(), FlagError>,
     ) -> Result<Handover, FlagError> {
-        let tx = self.tx()?;
-        expire_in(&tx, now)?;
-        let mut h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        let (tx, mut h) = going(self.tx()?, id, now)?;
         if let Some(wanted) = to {
             let needs = wanted.previous().unwrap_or(Step::Begun);
             if h.step != needs {
@@ -2025,8 +2142,7 @@ impl FlagStore {
     pub fn flip(&mut self, id: &str, clock: impl FnOnce() -> u64) -> Result<Owner, FlagError> {
         let tx = self.tx()?;
         let now = clock();
-        expire_in(&tx, now)?;
-        let mut h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        let (tx, mut h) = going(tx, id, now)?;
         if h.step != Step::Verified {
             return Err(FlagError::OutOfOrder {
                 id: id.into(),
@@ -2086,9 +2202,7 @@ impl FlagStore {
     /// the recorded position and its own entry points accept directly once
     /// nothing waits in the journal.
     pub fn release(&mut self, id: &str, now: u64) -> Result<Owner, FlagError> {
-        let tx = self.tx()?;
-        expire_in(&tx, now)?;
-        let h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        let (tx, h) = going(self.tx()?, id, now)?;
         if h.step != Step::Flipped {
             return Err(FlagError::OutOfOrder {
                 id: id.into(),
@@ -2106,9 +2220,7 @@ impl FlagStore {
     /// Aborts a handover that has not flipped. The conversation stays with
     /// its owner, which takes what was journaled meanwhile.
     pub fn abort(&mut self, id: &str, reason: &str, now: u64) -> Result<Handover, FlagError> {
-        let tx = self.tx()?;
-        expire_in(&tx, now)?;
-        let h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        let (tx, h) = going(self.tx()?, id, now)?;
         if h.step == Step::Flipped {
             return Err(FlagError::OutOfOrder {
                 id: id.into(),

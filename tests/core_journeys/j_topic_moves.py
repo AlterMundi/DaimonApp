@@ -110,6 +110,9 @@ V33. the move that a commission began fails: whoever asked reads that it is trie
     again, and then that it is blocked, and it is tried so many times and no more.
     A Gateway started again in the middle changes nothing. Repaired, it is done
     once. One that was withdrawn before opens nothing.
+V34. the only commission that began a move is withdrawn while it is under way: the
+    move ends before the flip, nobody is told, nobody is woken and its class goes
+    on. The next commission opens the Topic, and only that one is done.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1456,6 +1459,32 @@ def v33():
         report('V33 a move that a commission began and fails is tried again so many times, whoever asked reads it, and repaired it is done once', counts)
 
 
+def v34():
+    with moving() as (x, h):
+        topic(x, 61, 'Orchard')
+        back = slow(h, 40)
+        since = sleeps(x)
+        [pears] = commissions(x, h, ('Orchard', 'pears'))
+        h.configure(moves=h.moves)
+        wait('its entry starts', lambda: 'positioned' in events(x, 61), 300)
+        x.say(f'No need of commission {pears}, which is still open [fixture:report=declined:not needed]')
+        wait('it is withdrawn', lambda: obligation(x, pears)[0][1] == 'withdrawn', 60)
+        r = ended(h, 61, 'aborted')
+        back()
+        time.sleep(6)
+        classes = [c['stopped'] for c in cli(x.store, 'classes') if c['class'] == r['class']]
+        first = {'events': [e for e in events(x, 61) if e in ('begun', 'flipped', 'aborted')], 'why': r['why'], 'person': r['person'], 'asked': [a['id'] for a in r['asked']] == [obligation(x, pears)[0][0]],
+                 'said': posts(x, 61), 'told': told(x, pears), 'classes': classes, 'alerts': h.told(), 'woken': x.harness_read('another conversation commissioned something to')}
+        assert first == {'events': ['begun', 'aborted'], 'why': 'withdrawn', 'person': False, 'asked': True, 'said': [], 'told': [], 'classes': [None], 'alerts': [], 'woken': 0}, first
+        [plums] = commissions(x, h, ('Orchard', 'plums'))
+        wait('the next one opens it', lambda: x.harness_read('the plums is done'), 400)
+        wait('its scenario', lambda: move_of(h, 61)['scenario'] == 'passed', 90)
+        time.sleep(5)
+        counts = {'state': stands(x, plums), 'ran': [ran(h, 61, w) for w in ('pears', 'plums')], 'opened': len(posts(x, 61, OPENED)), 'old_turns': turns(x, since)}
+        assert counts == {'state': 'done', 'ran': [0, 1], 'opened': 1, 'old_turns': 0}, counts
+        report('V34 a move whose only commission is withdrawn under way ends before the flip, with nobody told, and the next commission opens the Topic', {**first, **counts})
+
+
 def kept_whole(x, commission):
     """How the old engine keeps it, after the moves that failed."""
     [(id, _)] = obligation(x, commission)
@@ -1463,7 +1492,7 @@ def kept_whole(x, commission):
     return phase
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33}
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)
