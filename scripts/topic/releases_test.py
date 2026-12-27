@@ -12,9 +12,16 @@ from unittest import mock
 import releases
 
 HERE = pathlib.Path(__file__).resolve().parent
-loader = importlib.machinery.SourceFileLoader('start_topic', str(HERE / 'start-topic'))
-start = importlib.util.module_from_spec(importlib.util.spec_from_loader('start_topic', loader))
-loader.exec_module(start)
+
+
+def program(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace('-', '_'), str(HERE / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+start, update = program('start-topic'), program('daimon-release')
 
 UNIT = '''[Service]
 ExecStart={r}/core-old/bin/daimon-entry /s/entry.json
@@ -245,6 +252,38 @@ class Case(unittest.TestCase):
         self.points('core-new', 450)
         self.assertEqual((self.chosen(), taken()), ('core-new', {'status': 'x', **new}))
         self.assertEqual(releases.left(self.at), {})
+
+    def test_use_takes_the_settings_out_of_all_or_of_none(self):
+        def has():
+            return [releases.json.loads((self.root / f'daimon-{n}/entry.json').read_text()) for n in ('t60', 't61')]
+        for n in ('t60', 't61'):
+            (self.root / f'daimon-{n}').mkdir(exist_ok=True)
+            (self.root / f'daimon-{n}/entry.json').write_text(f'{{"project": "{n}"}}')
+        both, link = has(), self.root / 'current'
+        found = [('t60', self.at)]
+        for of, name, value in ((releases, 'STATE', self.root), (releases, 'topics', lambda: found), (releases, 'state', lambda *_: 1),
+                                (releases, 'not_taken', lambda release, _, wrote=None, tmp=None: wrote and self.no.get(release)), (update, 'whole', lambda _: None)):
+            patch = mock.patch.object(of, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.points('core-new', 200)
+        # One keeps something open, or cannot be written, or the link cannot move.
+        self.no['core-old'] = 'open work of a project'
+        with self.assertRaisesRegex(SystemExit, '(?s)t60: open work of a project.*--all-stopped.*Nothing changed'):
+            update.use('core-old')
+        self.no.clear()
+        for block in (self.root / 'daimon-t61/entry.json.new', self.root / 'current.new'):
+            block.mkdir()
+            with self.assertRaisesRegex(SystemExit, 'Nothing changed'):
+                update.use('core-old')
+            releases.shutil.rmtree(block)
+            self.assertEqual((has(), link.resolve().name), (both, 'core-new'))
+            self.assertFalse(any((self.root / f'daimon-{n}/left-out.json').exists() for n in ('t60', 't61')))
+        with mock.patch('builtins.print'):
+            update.use('core-old')
+        self.assertEqual((has(), link.resolve().name), ([{}, {}], 'core-old'))
+        self.assertEqual(releases.left(self.at), {'project': 't60'})
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):

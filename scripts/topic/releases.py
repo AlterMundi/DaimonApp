@@ -135,7 +135,8 @@ def leave_out(at):
 def put_back(at):
     """What `leave_out` took is there again, save what somebody wrote since. It is forgotten once the file is seen to have it."""
     with alone(at):
-        if out := left(at):
+        out = left(at)
+        if out.keys() - json.loads((at / 'entry.json').read_text()).keys():
             settings(at, lambda v: v.update({k: x for k, x in out.items() if k not in v}))
             if lost := sorted(out.keys() - json.loads((at / 'entry.json').read_text()).keys()):
                 raise ValueError(f'entry.json has no {", ".join(lost)}')
