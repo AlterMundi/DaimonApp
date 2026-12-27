@@ -626,7 +626,7 @@ def v11():
         movable(x, h, 60)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         wait('the first request is at work', lambda: read('Count the trees'), 150)
-        first = len(posts(x, 60, 'the word is tamarind'))
+        first = read('Which word?')  # its turn is over; its answer may still be on its way to Telegram
         second = read('Name the trees')
         # The old engine is cut with one taken and one to go.
         x.j.stop()
