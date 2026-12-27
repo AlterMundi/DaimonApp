@@ -521,6 +521,7 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("person_stopped_turn", Writer::Turn),
     ("interaction_presentation_gap", Writer::Turn),
     ("claude_console_unreleased", Writer::Turn),
+    ("claude_loop_guard_stop", Writer::Turn),
     ("workflow_return_local", Writer::Turn),
     ("stop_input_epoch", Writer::Update),
     ("held_original_notice", Writer::Instruction),
@@ -563,6 +564,7 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("forum_sync_error", Writer::Global),
     ("topic_workspace_settled", Writer::Migration),
     ("stop_restart", Writer::StopOperation),
+    ("stop_transaction", Writer::StopOperation),
     ("scoped_maintenance", Writer::Maintenance),
     // 'active_session:<user>:<chat>' selects a topic across a whole chat.
     ("active_session", Writer::Global),
@@ -576,6 +578,10 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("original_delivery_activated_at", Writer::Global),
     ("goal_recovery_backend", Writer::Global),
     ("heartbeat_sysops", Writer::Global),
+    // Who produces the heartbeat in this store while a conversation moves: the
+    // store it moves to starts without the hold.
+    ("heartbeat_migration_hold", Writer::Global),
+    ("heartbeat_migration_hold_generation", Writer::Global),
     ("private_projection", Writer::Global),
     ("private_projection_superseded_input", Writer::Global),
     ("private_projection_superseded_adapter", Writer::Global),
@@ -584,6 +590,10 @@ const BOT_STATE: &[(&str, Writer)] = &[
     // projection, never carried with a conversation.
     ("private_projection_input", Writer::Global),
     ("private_projection_adapter", Writer::Global),
+    // The same receipt, input and adapter for the owner's repair of alerts.
+    ("alerts_repair", Writer::Global),
+    ("alerts_repair_input", Writer::Global),
+    ("alerts_repair_adapter", Writer::Global),
     // Digest-keyed projection cursors: rebuildable, not attributable by key.
     ("interaction-companion", Writer::Global),
     ("matrix-inbox-cursor", Writer::Global),
@@ -639,6 +649,24 @@ fn bot_state_filter() -> String {
         stop = names(Writer::StopOperation),
         maintenance = names(Writer::Maintenance),
     )
+}
+
+/// In the tests every store refuses a key of a family that BOT_STATE does not
+/// name when it is written, so a new one cannot stop an export later.
+#[cfg(test)]
+pub(crate) fn refuse_unclassified_bot_state(conn: &Connection) -> Result<()> {
+    let names = BOT_STATE
+        .iter()
+        .map(|(name, _)| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute_batch(&format!(
+        "CREATE TEMP TRIGGER unclassified_bot_state BEFORE INSERT ON main.bot_state
+         WHEN (CASE WHEN instr(NEW.key,':')>0 THEN substr(NEW.key,1,instr(NEW.key,':')-1) ELSE NEW.key END)
+              NOT IN ({names})
+         BEGIN SELECT RAISE(ABORT,'bot_state family not in continuity::BOT_STATE'); END;"
+    ))?;
+    Ok(())
 }
 
 /// Every bot_state family in the store must be classified.

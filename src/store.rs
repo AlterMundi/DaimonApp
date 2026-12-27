@@ -707,6 +707,8 @@ impl Store {
             db_path: db_path.to_path_buf(),
         };
         store.init_schema()?;
+        #[cfg(test)]
+        crate::continuity::refuse_unclassified_bot_state(&store.conn.lock().unwrap())?;
         store.init_new_topic_harness()?;
         store.init_tribu()?;
         store.init_interactions()?;
@@ -4197,7 +4199,7 @@ mod tests {
                 Some(rusqlite::ErrorCode::DatabaseBusy)
             );
             tx.execute(
-                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('store-writer','1')",
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('last_update_id','1')",
                 [],
             )
             .unwrap();
