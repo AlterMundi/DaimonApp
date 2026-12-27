@@ -30,7 +30,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::ingress::{Item, item};
-use crate::{Config, alert_store, core_config, media};
+use crate::{Config, alert_store, core_config, media, pause};
 
 /// Settings of this release that an earlier entry refuses.
 const NEW_SETTINGS: [&str; 14] = [
@@ -57,7 +57,9 @@ const NEW_SETTINGS: [&str; 14] = [
 /// blocker in [`check`] counts for the ones below that number:
 /// 1. every blocker of [`check`] that names no number;
 /// 2. the pause of everything, which it does not know: it would go on.
-const STATE: u32 = 2;
+pub(crate) const STATE: u32 = 2;
+/// How the blocker of a pause begins.
+const PAUSED: &str = "everything is paused until ";
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let (path, reads) = match args {
@@ -74,13 +76,12 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found = check(Path::new(path), reads).and_then(|b| Ok((b, notes(Path::new(path))?)));
+    let found = check(Path::new(path), reads).and_then(|f| Ok((f, notes(Path::new(path))?)));
     match found {
-        Ok((blockers, notes)) => {
+        Ok((Found { blockers, until }, notes)) => {
             let ok = blockers.is_empty();
             let mut said = json!({ "ok": ok, "blockers": blockers });
-            // Nothing but time is in the way, and until when.
-            if let ([_], Ok(Some(until))) = (&blockers[..], paused(Path::new(path), reads)) {
+            if let Some(until) = until {
                 said["until"] = json!(until.0);
             }
             if !notes.is_empty() {
@@ -215,17 +216,34 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// What is in the way of an earlier entry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Found {
+    blockers: Vec<String>,
+    /// Nothing but time is, and until when.
+    until: Option<Timestamp>,
+}
+
 /// What keeps an earlier entry, of a release that says `reads` of itself,
-/// from taking over now.
-pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
-    let mut blockers = Vec::from_iter(paused(path, reads)?.map(|until| {
+/// from taking over now. The pause is read once, for all that is said of it.
+pub(crate) fn check(path: &Path, reads: u32) -> Result<Found, String> {
+    let paused = paused(path, reads)?;
+    let mut blockers = Vec::from_iter(paused.map(|until| {
         let until = daimon_core::engine::people_time(until);
-        format!("everything is paused until {until}: wait for it, or the person sends /resume all")
+        format!("{PAUSED}{until}: wait for it, or the person sends /resume all")
     }));
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
-    Ok(blockers)
+    let until = paused.filter(|_| blockers.len() == 1);
+    Ok(Found { blockers, until })
+}
+
+/// Whether `why`, by which the `start-topic` of an earlier release gave one
+/// up for good, is a pause and nothing else: it does not know that this ends.
+pub(crate) fn only_paused(why: &str) -> bool {
+    let left = why.split_once(" cannot take: ").map(|(_, left)| left);
+    left.is_some_and(|left| left.starts_with(PAUSED) && !left.contains("; "))
 }
 
 /// The end of the person's pause of everything, which would not hold in a
@@ -244,11 +262,11 @@ fn paused(path: &Path, reads: u32) -> Result<Option<Timestamp>, String> {
         let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
         flag.pause().map_err(|e| e.to_string())
     })?;
-    let Some(row) = row.filter(|row| row.holds(Timestamp::now().0)) else {
+    // Of most Topics the core need not be read.
+    let Some(row) = row.filter(|row| pause::holds(row, None)) else {
         return Ok(None);
     };
-    let order = Order::telegram(Timestamp(row.at), row.number);
-    let held = core_view(&config, &[])?.resumed < Some(order);
+    let held = pause::holds(&row, core_view(&config, &[])?.resumed);
     Ok(held.then_some(Timestamp(row.until)))
 }
 

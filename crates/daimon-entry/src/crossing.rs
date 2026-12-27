@@ -7,19 +7,31 @@
 //! Topic, `release.json`: the last release that opened, and one that did not
 //! and is not tried again until the link is set again. An entry started
 //! without that record never crosses.
+//!
+//! An earlier release goes on in the person's pause of everything, which it
+//! does not know, and its `start-topic` gives a release up for good over it.
+//! So nothing of it runs while one holds: this entry, which reads the pause,
+//! does not leave for it then ([`Successor::waits`]), and where it died and
+//! was started again it takes that refusal back ([`refused`]).
+//!
+//! [`Successor::wanted`]: daimon_core::Successor::wanted
+//! [`Successor::waits`]: daimon_core::Successor::waits
 
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConversationId, Timestamp};
+use daimon_core::ids::{ConversationId, Order, Timestamp};
 use daimon_core::{Core, Stands};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::{Flag, pause, rollback};
 
 /// Where `start-topic` keeps the record.
 const RECORD: &str = "DAIMON_RELEASE_RECORD";
@@ -76,6 +88,18 @@ pub(crate) struct Crossing {
     refused: Option<Refused>,
     /// It got to serve.
     serves: AtomicBool,
+    /// Where a pause is written, and the configuration of this Topic.
+    paused: OnceLock<(Arc<Flag>, PathBuf)>,
+    /// The last one asked in a pause whether it reads it.
+    asked: Arc<Mutex<Option<Asked>>>,
+}
+
+/// What a release that `current` names said of the pause.
+#[derive(Debug)]
+struct Asked {
+    of: (PathBuf, i64),
+    /// None until it answered, and where it did not say.
+    reads: Option<bool>,
 }
 
 /// What is seen of the session of a release that is tried.
@@ -192,7 +216,7 @@ impl Crossing {
             return Ok(None);
         };
         let record = PathBuf::from(record);
-        let refused = read(&record)?.refused;
+        let refused = refused(&record)?;
         let link = own.with_file_name("current");
         Ok(Some(Self {
             own,
@@ -200,7 +224,75 @@ impl Crossing {
             record,
             refused,
             serves: AtomicBool::new(false),
+            paused: OnceLock::new(),
+            asked: Arc::default(),
         }))
+    }
+
+    /// From here on a pause is read, for the Topic of this configuration.
+    pub(crate) fn reads_pause(&self, flag: Arc<Flag>, config: PathBuf) {
+        let _ = self.paused.set((flag, config));
+    }
+
+    /// Why the release that is wanted is not to come yet: everything is
+    /// paused, and it would go on. What is not known is not that it reads it.
+    fn paused(&self, resumed: Option<Order>) -> Option<String> {
+        let (flag, config) = self.paused.get()?;
+        let row = match flag.with(|s| s.pause()) {
+            Some(Ok(row)) => row.filter(|row| pause::holds(row, resumed))?,
+            _ => return Some("whether everything is paused could not be read".into()),
+        };
+        let of = self.current().filter(|(to, _)| *to != self.own)?;
+        let to = name(&of.0);
+        if self.knows_pauses(of, config) == Some(true) {
+            return None;
+        }
+        let until = daimon_core::engine::people_time(Timestamp(row.until));
+        Some(format!(
+            "everything is paused until {until}, which {to} does not read: it crosses after that, or once the person sends /resume all"
+        ))
+    }
+
+    /// Whether that release reads the pause, by its own word ([`STATE`]): it
+    /// is asked once each time that `current` is set, apart from the core.
+    ///
+    /// [`STATE`]: rollback::STATE
+    fn knows_pauses(&self, of: (PathBuf, i64), config: &Path) -> Option<bool> {
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = asked.as_ref().filter(|a| a.of == of) {
+            return last.reads;
+        }
+        *asked = Some(Asked {
+            of: of.clone(),
+            reads: None,
+        });
+        // It opens the store in a copy: beside it, as start-topic has it.
+        let mut ask = Command::new(of.0.join("bin/daimon-entry"));
+        ask.arg("takes-over").arg(config).stdin(Stdio::null());
+        if let Some(beside) = self.record.parent() {
+            ask.env("TMPDIR", beside);
+        }
+        let answer = self.asked.clone();
+        std::thread::spawn(move || {
+            let said = ask.output().map_err(|e| e.to_string()).and_then(|done| {
+                let said = serde_json::from_slice::<Value>(&done.stdout);
+                said.map_err(|e| e.to_string())
+            });
+            let state = said.map(|said| said["state"].as_u64());
+            if !matches!(state, Ok(Some(_))) {
+                eprintln!(
+                    "daimon-entry: whether the next release reads a pause is not known: {state:?}"
+                );
+            }
+            let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(answer) = answer.as_mut().filter(|a| a.of == of) {
+                answer.reads = state
+                    .ok()
+                    .flatten()
+                    .map(|n| n >= u64::from(rollback::STATE));
+            }
+        });
+        None
     }
 
     /// The release `current` names now, and when it was set, in seconds.
@@ -333,8 +425,9 @@ impl daimon_core::Successor for Crossing {
         (self.current()).is_some_and(|(to, _)| to != self.own) && self.stays().is_none()
     }
 
-    fn waits(&self) -> Option<String> {
-        (intake().0 > 0).then(|| "a file that came is being read".into())
+    fn waits(&self, resumed: Option<Order>) -> Option<String> {
+        let reads = (intake().0 > 0).then(|| "a file that came is being read".into());
+        reads.or_else(|| self.paused(resumed))
     }
 
     fn closes(&self) -> bool {
@@ -342,6 +435,18 @@ impl daimon_core::Successor for Crossing {
         now.1 |= now.0 == 0;
         now.1
     }
+}
+
+/// The one it did not open with. One that the `start-topic` of an earlier
+/// release gave up because everything was paused is taken back, in the record
+/// too: that ends, and it does not ask again by itself.
+fn refused(record: &Path) -> Result<Option<Refused>, String> {
+    let mut kept = read(record)?;
+    let paused = |r: &mut Refused| !r.stopped && rollback::only_paused(&r.why);
+    if kept.refused.take_if(paused).is_some() {
+        write(record, &kept)?;
+    }
+    Ok(kept.refused)
 }
 
 fn read(path: &Path) -> Result<Record, String> {

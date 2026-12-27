@@ -8,18 +8,23 @@ use daimon_core::contract::{
     AdapterEvent, ControllerOp, ControllerRefusal, ControllerReply, HoldCondition, Request,
 };
 use daimon_core::engine::Watch;
-use daimon_core::ids::{RequestId, SessionId, TurnId};
+use daimon_core::ids::{Order, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     CommissionState, ConsultScope, Consultation, ConsultationState, ReportState, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
 const HOUR: u64 = 3_600_000;
+const MINUTE: u64 = 60_000;
 const MARK: &str = "/w/ready";
 
 /// c1 with its turn open, able to ask c2 (here) and c9 (outside).
 fn sim(store: Store) -> (Sim, SessionId, SessionId, TurnId) {
-    let mut s = Sim::with(outside(), store, caps());
+    sim_of(outside(), store)
+}
+
+fn sim_of(config: CoreConfig, store: Store) -> (Sim, SessionId, SessionId, TurnId) {
+    let mut s = Sim::with(config, store, caps());
     let one = s.conversation("c1", "alpha");
     let two = s.conversation("c2", "beta");
     let t = s.t();
@@ -323,4 +328,82 @@ fn what_cannot_be_held_is_refused() {
         let reply = call(&mut s, &one, &turn, held(to, when));
         assert_eq!(reply, ControllerReply::Refused { reason }, "{to}");
     }
+}
+
+/// The person pauses both, from this minute of the test on, for a quarter of
+/// an hour; now it is over.
+fn paused_at(s: &mut Sim, began: u64, minute: u64) {
+    s.advance(began + minute * MINUTE - s.now);
+    let at = s.t();
+    let until = at.plus(15 * MINUTE);
+    for id in ["c1", "c2"] {
+        s.pause(id, Order::core(at, u64::MAX), until);
+    }
+    s.advance(15 * MINUTE + 1);
+}
+
+/// At 55 minutes, and until 60: a pause between is in neither.
+#[test]
+fn one_whose_time_comes_after_a_pause_is_sent_and_has_not_expired() {
+    let (mut s, one, _, turn) = sim(Store::memory().unwrap());
+    let began = s.now;
+    let when = HoldCondition::Time {
+        after_ms: 55 * MINUTE,
+    };
+    hold(&mut s, &one, &turn, "c2", vec![when]);
+    s.complete(&one, &turn, "held");
+    paused_at(&mut s, began, 50);
+    s.advance(began + 69 * MINUTE - s.now);
+    assert_eq!((asked_c2(&s), told(&s).len()), (0, 0));
+    s.advance(2 * MINUTE);
+    assert_eq!((asked_c2(&s), told(&s)), (1, Vec::new()));
+}
+
+/// The end of what it waits for says why it is not sent, also when a pause
+/// put its own end off: no clock on the wall says that it expired.
+#[test]
+fn one_that_cannot_be_sent_any_more_is_told_so_before_its_time_without_a_pause() {
+    let config = CoreConfig {
+        consultation_deadline_ms: 2 * HOUR,
+        ..outside()
+    };
+    let (mut s, one, _, turn) = sim_of(config, Store::memory().unwrap());
+    let began = s.now;
+    let first = ask(&mut s, &one, &turn, "c9");
+    hold(&mut s, &one, &turn, "c2", vec![after(&first, false)]);
+    s.complete(&one, &turn, "held");
+    paused_at(&mut s, began, 50);
+    s.say("c1", "decline the first");
+    let (turn, _) = s.start(&one);
+    close(&mut s, &one, &turn, &first, ReportState::Declined);
+    s.advance(1_000);
+    let why = told(&s);
+    assert_eq!((asked_c2(&s), why.len()), (0, 1), "{why:?}");
+    assert!(why[0].contains("ended as declined"), "{why:?}");
+}
+
+/// Its check is counted from when it was sent: neither the time it was held
+/// nor a pause in that time puts it off.
+#[test]
+fn the_first_check_of_one_that_was_held_is_counted_from_its_sending() {
+    let (mut s, one, _, turn) = sim(Store::memory().unwrap());
+    let began = s.now;
+    let when = HoldCondition::Time {
+        after_ms: 25 * MINUTE,
+    };
+    let id = hold(&mut s, &one, &turn, "c2", vec![when]);
+    let opened = get(&s, &id).opened_at;
+    s.complete(&one, &turn, "held");
+    paused_at(&mut s, began, 20);
+    while get(&s, &id).held().is_some() {
+        s.advance(1_000);
+    }
+    let checks = |s: &Sim| get(s, &id).commission.map_or(0, |m| m.checks);
+    let (deadline, sent) = (config().consultation_deadline_ms, s.now);
+    assert!((40..=42).contains(&((sent - began) / MINUTE)));
+    s.advance(deadline - 2_000);
+    assert_eq!(checks(&s), 0);
+    s.advance(4_000);
+    assert_eq!(checks(&s), 1);
+    assert_eq!(get(&s, &id).opened_at, opened, "since when it was asked");
 }

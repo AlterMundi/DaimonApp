@@ -1612,7 +1612,8 @@ pub struct Commission {
     /// outside the core belongs to that date and to no later moment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<Timestamp>,
-    /// Since when its next check is counted. Absent: since it was asked.
+    /// Since when its next check is counted. Absent: since it was asked. A held request:
+    /// since it was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counted_from: Option<Timestamp>,
     /// The next check, on an original (a consultation's is its `deadline`).
@@ -1770,6 +1771,10 @@ pub struct TaskEnd {
     pub evidence: String,
     /// When its owner is told, unless the harness did.
     pub due: Timestamp,
+    /// Since when the harness has its time to tell it, which lasts until
+    /// `due`: none where both are the same moment. Absent in an old record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
     /// When the harness's own run, which reads of it, was seen to last longer
     /// than a turn may: nobody else is given it meanwhile. No proof that a
     /// person was told: that is the notice's own delivery.

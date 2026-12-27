@@ -432,7 +432,9 @@ conversation of this host with `/stop all` in Telegram. It is off by default, an
 turned on only when every entry runs a release that reads the pause
 ([session-stop.md](session-stop.md)).
 The way back to an earlier release with a pause's work open is tried by
-`tests/core_routes/pause_rollback.py`, with that release's own programs.
+`tests/core_routes/pause_rollback.py`, with that release's own programs; that no Topic
+crosses to one while a pause holds (*One pointer*), by `tests/core_routes/pause_crossing.py`, with its own
+`start-topic` too.
 
 ## The old engine off (`old_engine_off`)
 
@@ -1515,6 +1517,13 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 - **What outlives a crossing**: whatever runs in a session or unit of its own
   (`systemd-run --user`, `tmux`): `KillMode=process` leaves it. A job that a command only put in
   the background is below the harness: it holds the crossing until it ends, and is named.
+- **While the person has everything paused** a Topic does not cross to a release that does not read the pause (`STATE` below 2 by
+  its own `takes-over`; one that does not say counts as such): it would go on, and its `start-topic` takes a pause for a reason to give a release up for good.
+  The entry that serves holds it, as it does when it is not at rest, serves the person meanwhile, and crosses at its first rest after the pause ends.
+  `use` succeeds, and says which Topics wait and until when, as `status` and `/v1/health` do. An entry that ends in the pause is started by
+  the earlier `start-topic`, which gives its own release up and starts the one before: that entry takes this back in `STATE/release.json`, and holds it as before.
+  *Limit:* where the release that serves was itself still being tried, that `start-topic` finds nobody who can take the Topic: it stays stopped,
+  with its alert, and `use` again, once the pause is over, starts it.
 - **A release changes what an earlier one would read wrong without an error**:
   it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back.
 - **The first crossing** of a Topic whose files name a release:

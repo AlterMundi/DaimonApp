@@ -56,7 +56,7 @@ fn what_a_release_lacks_is_named() {
 #[test]
 fn a_release_that_reads_the_pause_is_not_kept_by_it() {
     let nothing = Path::new("/nonexistent/entry.json");
-    assert_eq!(check(nothing, 2), Ok(Vec::new()));
+    assert_eq!(check(nothing, 2), Ok(Found::default()));
     assert!(check(nothing, 1).is_err());
 }
 
@@ -97,6 +97,19 @@ fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
     }
     flag.decide_pause((now, 3), &stand, now + 1).unwrap();
     assert_eq!(paused(&path, 1), until);
+    // The reason and its end are of one reading.
+    let found = check(&path, 1).unwrap();
+    assert_eq!(Ok(found.until), until);
+    let [why] = &found.blockers[..] else {
+        panic!("{found:?}");
+    };
+    // What the start-topic of an earlier release makes of it, and what else
+    // it may say, which stays a reason.
+    let said = |left: &str| format!("core-new left what core-old cannot take: {left}");
+    assert!(only_paused(&said(why)));
+    assert!(!only_paused(&said(&format!("{why}; remove `x`"))));
+    assert!(!only_paused(&said("a file still waits")));
+    assert!(!only_paused("it did not stay open in 3 tries"));
     flag.decide_pause((now, 4), &PauseAsk::End, now + 1)
         .unwrap();
     assert_eq!(paused(&path, 1), Ok(None));

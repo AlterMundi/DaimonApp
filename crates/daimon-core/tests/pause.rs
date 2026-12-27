@@ -13,8 +13,8 @@ use daimon_core::contract::{
 use daimon_core::engine::Paused;
 use daimon_core::ids::{Order, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Author, CommissionState, ConsultScope, GoalStatus, InterruptCause, Phase, ResultPart,
-    TurnResult, Visibility,
+    Author, CommissionState, ConsultScope, GoalStatus, InterruptCause, Phase, RefusalReason,
+    ResultPart, TurnResult, Visibility,
 };
 use serde_json::json;
 
@@ -1134,6 +1134,92 @@ fn a_goal_waits_for_what_is_read_without_counting_the_pause() {
     assert!(s.take_prepare(sid).is_none(), "the pause is not counted");
     s.advance(limit);
     assert!(s.take_core_continuation(sid).is_some());
+}
+
+/// A provider's reset keeps its date through a pause, and what is read then
+/// holds the goal as long as a turn may last from that date, not counting the
+/// pause.
+#[test]
+fn a_goal_that_was_refused_waits_for_what_is_read_without_counting_the_pause() {
+    let limit = config().turn_max_ms;
+    let (mut s, ids) = sim(told_tasks(), &["c1"]);
+    let sid = &ids[0];
+    goal(&mut s, "c1");
+    let first = step(&mut s, sid).unwrap();
+    reports(&mut s, sid, json!({ "tasks": ["build"], "ids": ["t1"] }));
+    s.complete(sid, &first, "it builds");
+    assert!(step(&mut s, sid).is_none(), "it waits for the build");
+    reports(&mut s, sid, json!({ "tasks": [], "told": ["t1"] }));
+    s.advance(config().wait_background_grace_ms + 2_000);
+    let next = s.take_core_continuation(sid).expect("it goes on");
+    let reset = Timestamp(s.now + 60_000);
+    let refused = TurnResult::RefusedBeforeWork {
+        reason: RefusalReason::Quota,
+        reset: Some(reset),
+    };
+    s.outcome(sid, &next, refused);
+    let read = json!({ "tasks": [], "reading": ["t9"] });
+    reports(&mut s, sid, read);
+    s.advance(60_000 + limit / 2);
+    assert!(s.take_core_continuation(sid).is_none(), "it is read");
+    let end = order(&mut s, &["c1"], limit);
+    until(&mut s, end);
+    s.advance(1_000);
+    let went = s.take_core_continuation(sid);
+    assert!(went.is_none(), "the pause is not counted");
+    s.advance(limit / 2);
+    assert!(s.take_core_continuation(sid).is_some());
+}
+
+/// What ended after a pause is told when it is due: a grace that nobody gave
+/// did not begin in the pause.
+#[test]
+fn an_end_that_has_no_grace_is_told_at_once_after_a_pause() {
+    for (wakes, untold) in [(true, true), (false, false)] {
+        let caps = Capabilities {
+            background: Some(BackgroundSupport { wakes }),
+            ..caps()
+        };
+        let (mut s, ids) = sim(caps, &["c1"]);
+        let sid = &ids[0];
+        let end = pause(&mut s, &["c1"]);
+        until(&mut s, end);
+        s.say("c1", "review it");
+        let (turn, _) = s.start(sid);
+        reports(&mut s, sid, json!({ "tasks": ["review"], "ids": ["t1"] }));
+        s.complete(sid, &turn, "a subagent reviews it");
+        let end = json!({ "task": "review", "id": "t1", "status": "done", "untold": untold });
+        reports(&mut s, sid, json!({ "tasks": [], "ended": [end] }));
+        s.advance(1_000);
+        assert!(s.take_prepare(sid).is_some(), "wakes {wakes}");
+    }
+}
+
+/// The harness has the grace and then the longest that a turn may last: a
+/// pause in the first takes nothing from the second.
+#[test]
+fn a_pause_in_the_grace_is_not_of_the_run_that_reads() {
+    let (grace, limit) = (config().wait_background_grace_ms, config().turn_max_ms);
+    let (mut s, ids) = sim(told_tasks(), &["c1"]);
+    let sid = &ids[0];
+    s.say("c1", "review it");
+    let (turn, _) = s.start(sid);
+    reports(&mut s, sid, json!({ "tasks": ["review"], "ids": ["t1"] }));
+    s.complete(sid, &turn, "a subagent reviews it");
+    let end = json!({ "task": "review", "id": "t1", "status": "done" });
+    reports(&mut s, sid, json!({ "tasks": [], "ended": [end] }));
+    reports(&mut s, sid, json!({ "tasks": [], "reading": ["t1"] }));
+    s.advance(grace / 2);
+    let end = pause(&mut s, &["c1"]);
+    until(&mut s, end);
+    let stalled = |s: &Sim| {
+        let all = s.obs().deliveries;
+        all.iter().any(|d| d.text.contains("has not finished"))
+    };
+    s.advance(limit + 1_000);
+    assert!(!stalled(&s), "nearly half of the grace is left");
+    s.advance(grace / 2);
+    assert!(stalled(&s));
 }
 
 /// Opening a session gives no work: a worker that could not is replaced in a

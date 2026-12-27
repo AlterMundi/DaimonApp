@@ -126,7 +126,7 @@ def not_taken(release, at, wrote=None, tmp=None):
         if wrote and wrote != release:
             state = said['state']
             said, done = left_by(wrote, at, state, tmp)
-            while said.get('until', 0) > time.time() * 1000:
+            while 'until' in said:  # also one that is over by now: that is another answer
                 time.sleep(min(WAITS, max(0.1, said['until'] / 1000 - time.time())))
                 said, done = left_by(wrote, at, state, tmp)
             if done.returncode or not said['ok']:
@@ -134,6 +134,19 @@ def not_taken(release, at, wrote=None, tmp=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
         return f'whether {release} takes this Topic cannot be known: {type(e).__name__}'
     return None
+
+
+def held_until(release, at, tmp=None):
+    """Until when, in seconds, this Topic does not cross to `release` because the person paused everything and that one would go on; or None."""
+    try:
+        kept = record(at)
+        ran = kept.get('ran') or kept.get('opened')
+        if ran in (None, release):
+            return None
+        said, _ = left_by(ran, at, json.loads(entry(release, 'takes-over', at / 'entry.json', tmp=tmp).stdout)['state'], tmp)
+        return said['until'] / 1000 if 'until' in said else None
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None  # `status` says what each one waits for
 
 
 def lists(value):

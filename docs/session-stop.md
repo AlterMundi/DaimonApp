@@ -100,6 +100,9 @@ do not answer, and which have no process. Stopped is only what an entry saw end.
 while it lasts, also when the order came with nobody serving the topic, and says
 until when (`until`). `start-topic` waits for that and asks
 again: it is no reason to leave a topic stopped.
+The earlier release's own `start-topic` does not: a topic that `daimon-release use` sets back
+to it in a pause stays here until the pause ends, and then crosses by itself
+([core-rewrite-entry.md](core-rewrite-entry.md#one-pointer)).
 
 ## An operation an earlier release left
 

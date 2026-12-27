@@ -129,12 +129,24 @@ class Case(unittest.TestCase):
         said = releases.json.dumps
         releases.entry.return_value = mock.Mock(returncode=0, stdout=said({'ok': True, 'state': 2}))
         paused = ({'ok': False, 'blockers': ['everything is paused'], 'until': (releases.time.time() + 600) * 1000}, mock.Mock(returncode=1))
-        answers = [paused, paused, ({'ok': True, 'blockers': []}, mock.Mock(returncode=0))]
+        over = ({**paused[0], 'until': (releases.time.time() - 1) * 1000}, paused[1])  # it ended while the answer came
+        answers = [paused, over, ({'ok': True, 'blockers': []}, mock.Mock(returncode=0))]
         with mock.patch.object(releases, 'not_taken', NOT_TAKEN), mock.patch.object(releases, 'left_by', side_effect=answers) as left, \
                 mock.patch.object(releases.time, 'sleep') as slept:
             self.assertEqual(self.chosen(), 'core-old')
         self.assertEqual((left.call_count, slept.call_count), (3, 2))
         self.assertFalse(releases.record(self.at)['refused']['stopped'])
+
+    def test_until_when_a_topic_stays_for_the_pause_is_said_by_the_one_that_ran(self):
+        releases.entry.return_value = mock.Mock(returncode=0, stdout=releases.json.dumps({'ok': True, 'state': 1}))
+        paused = ({'ok': False, 'blockers': ['everything is paused'], 'until': 5000}, mock.Mock(returncode=1))
+        for kept, says, until in (({'opened': 'core-new', 'ran': 'core-new'}, paused, 5), ({'opened': 'core-new'}, ({'ok': True, 'blockers': []}, None), None),
+                                  ({'opened': 'core-old'}, None, None), ({}, None, None), ({'opened': 'core-new'}, OSError(), None)):
+            releases.keep(self.at, kept)
+            with mock.patch.object(releases, 'left_by', side_effect=[says]) as left:
+                self.assertEqual(releases.held_until('core-old', self.at), until, kept)
+            if says:
+                self.assertEqual(left.call_args.args, ('core-new', self.at, 1, None))
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):

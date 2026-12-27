@@ -802,6 +802,12 @@ fn bound_harness_served(core: &Core, config: &Config, harnesses: &[String]) -> R
 /// The flag store as this entry uses it (one connection, serialized).
 pub(crate) struct Flag(Mutex<FlagStore>);
 
+impl std::fmt::Debug for Flag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Flag")
+    }
+}
+
 impl Flag {
     /// Runs `f` on the store; `None` when the lock is poisoned.
     pub fn with<R>(&self, f: impl FnOnce(&mut FlagStore) -> R) -> Option<R> {
@@ -958,7 +964,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(config) {
+    if let Err(e) = run(config, PathBuf::from(path)) {
         eprintln!("daimon-entry failed: {e}");
         std::process::exit(1);
     }
@@ -1173,7 +1179,7 @@ fn writer_lock(
 }
 
 /// Serves until the process ends, or this entry leaves for another release.
-fn run(mut config: Config) -> Result<(), String> {
+fn run(mut config: Config, path: PathBuf) -> Result<(), String> {
     let crossing = crossing::Crossing::open()?.map(Arc::new);
     if let Some(c) = &crossing {
         c.watch_opening()?;
@@ -1247,6 +1253,9 @@ fn run(mut config: Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let flag = Arc::new(Flag(Mutex::new(store)));
     ledger::install(flag.clone());
+    if let Some(c) = &crossing {
+        c.reads_pause(flag.clone(), path);
+    }
 
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut serving = core_config(&config);

@@ -1432,6 +1432,15 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/pause_rollback.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_rollback
+      - name: A Topic that is set back to the release before in a pause waits for its end, by that release's own start-topic
+        if: matrix.part == 'rollback'
+        run: |
+          set -o pipefail
+          git fetch --quiet --depth=1 origin "$EARLIER_RELEASE"
+          git archive "$EARLIER_RELEASE" scripts | tar -x -C earlier-release
+          cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
+          cargo build --locked -p telecodex
+          python3 -B tests/core_routes/pause_crossing.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex target/debug/daimon-engine-flag earlier-release 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_crossing
       - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json

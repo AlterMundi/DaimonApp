@@ -55,6 +55,16 @@ fn newest(flag: &Flag) -> Option<Pause> {
     }
 }
 
+fn order(row: &Pause) -> Order {
+    Order::telegram(Timestamp(row.at), row.number)
+}
+
+/// Whether the row holds a conversation that the person `resumed` last then:
+/// what an earlier release, which reads no row, would not know.
+pub(crate) fn holds(row: &Pause, resumed: Option<Order>) -> bool {
+    row.holds(now()) && resumed < Some(order(row))
+}
+
 /// Gives the core the row, if it `holds`, and says how the conversation stands.
 fn apply(
     core: &mut Core,
@@ -63,7 +73,7 @@ fn apply(
     (row, holds): (&Pause, bool),
 ) -> Result<Option<(PauseState, String)>, CoreError> {
     let row = PauseRow {
-        order: Order::telegram(Timestamp(row.at), row.number),
+        order: order(row),
         since: Timestamp(row.since),
         until: Timestamp(row.until),
     };

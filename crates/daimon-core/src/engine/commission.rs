@@ -1333,22 +1333,28 @@ impl Core {
                 (None, Some(_)) => continue,
                 (None, None) => UNTOLD.to_string(),
             };
-            let due = m.ended.as_ref().map_or_else(
+            let (since, due) = m.ended.as_ref().map_or_else(
                 || {
                     // Where the harness reopens its session at the end, the
                     // model hears of it there first, unless the harness says
                     // that it told nobody.
                     let wakes = self.task_support(conversation).is_none_or(|b| b.wakes);
                     let grace = self.config.wait_background_grace_ms;
-                    self.now.plus(if wakes { grace } else { 0 })
+                    let due = self.now.plus(if wakes { grace } else { 0 });
+                    (Some(self.now), due)
                 },
-                |e| e.due,
+                |e| (e.since, e.due),
             );
-            let due = if untold { self.now } else { due };
+            let (since, due) = if untold {
+                (Some(self.now), self.now)
+            } else {
+                (since, due)
+            };
             let stalled = m.ended.as_ref().and_then(|e| e.stalled);
             m.ended = Some(TaskEnd {
                 evidence,
                 due,
+                since,
                 stalled,
             });
             self.put_consultation(c);
@@ -1487,7 +1493,8 @@ impl Core {
         };
         if end.stalled.is_none() {
             // A pause cuts that run: the time in it is none of its own.
-            if !self.due(&c.from, end.due, end.due.plus(limit)) {
+            let since = end.since.unwrap_or(end.due);
+            if !self.due(&c.from, since, end.due.plus(limit)) {
                 return;
             }
             end.stalled = Some(self.now);
@@ -1530,8 +1537,8 @@ impl Core {
             return false;
         };
         let grace = self.config.wait_background_grace_ms;
-        let since = Timestamp(end.due.0.saturating_sub(grace));
-        self.due(&c.from, since, end.due)
+        let old = || Timestamp(end.due.0.saturating_sub(grace));
+        self.due(&c.from, end.since.unwrap_or_else(old), end.due)
     }
 
     /// The harness told the model itself of the end of these tasks, by their
@@ -1561,7 +1568,7 @@ impl Core {
             if let Some(end) = c.commission.as_mut().and_then(|m| m.ended.as_mut())
                 && end.due > turn.started_at.plus(grace)
             {
-                end.due = self.now.plus(grace);
+                (end.since, end.due) = (Some(self.now), self.now.plus(grace));
                 self.put_consultation(c);
             }
         }

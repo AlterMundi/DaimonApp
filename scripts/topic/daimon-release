@@ -3,7 +3,8 @@
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
                               also of the stopped ones, starting nothing. When one of all that fails nothing changes. A unit that names
                               `current` itself while its configuration names a release is first made to name that one: started again
-                              before its crossing, it runs what it ran
+                              before its crossing, it runs what it ran. While the person has everything paused, a Topic does not cross to a
+                              release that would go on: it does when that ends, and this says until when
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 
@@ -95,6 +96,12 @@ def use(release):
     if stays:
         print(f'{", ".join(u.stem for u in stays)}: named `current`, and until their crossing name the release of their configuration')
     print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
+    with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        held = {t[0]: until for t, until in zip(all_of_them, pool.map(lambda t: releases.held_until(release, t[1], tmp), all_of_them), strict=True) if until}
+    if held:
+        until = datetime.datetime.fromtimestamp(max(held.values()), datetime.UTC)
+        print(f'Everything is paused until {until:%FT%TZ}, which {release} does not read: until then, or until the person sends /resume all, '
+              f'these stay where they are and then cross by themselves: {", ".join(held)}')
 
 
 def named(link):
