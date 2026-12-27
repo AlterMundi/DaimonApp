@@ -14,7 +14,7 @@
 //! ([`Known::failing`]). While no harness runs the adapter is asked instead.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use daimon_core::error::CoreError;
 use daimon_core::host::HostHandle;
@@ -27,6 +27,8 @@ use crate::{Config, Reports, call, ingress};
 const EVERY: Duration = Duration::from_secs(2);
 /// What the core keeps the state told last under.
 const TOLD: &str = "matrix-body";
+/// Where the adapter reports it.
+const REPORT: &str = "mcp-servers.json";
 const VERIFIED: &str = "verified";
 const LOST: &str = "unverified";
 /// How often the adapter is asked while no harness runs (ms).
@@ -51,7 +53,7 @@ pub(crate) struct Body {
 /// None: no adapter reported since it was started, or its owner selected no
 /// Matrix body for it.
 pub(crate) fn read(reports: &Reports) -> Option<Body> {
-    of(&reports.latest("mcp-servers.json")?)
+    of(&reports.latest(REPORT)?)
 }
 
 pub(crate) fn of(report: &Value) -> Option<Body> {
@@ -71,13 +73,38 @@ pub(crate) fn of(report: &Value) -> Option<Body> {
     })
 }
 
+/// What is seen at one look of the adapters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    /// When the one started last was started.
+    started: Option<SystemTime>,
+    /// A worker has its session open now.
+    serves: bool,
+    /// What the one started last reported since then.
+    report: Option<Value>,
+}
+
+impl Seen {
+    fn now(handle: &HostHandle, reports: &Reports) -> Option<Self> {
+        let serves = call(handle, |core, _| core.serves())?;
+        Some(Self {
+            started: reports.started(),
+            serves,
+            report: reports.latest(REPORT),
+        })
+    }
+
+    /// The report of a harness that runs. One that ended says nothing of now.
+    fn report(&self) -> Option<&Value> {
+        self.report.as_ref().filter(|_| self.serves)
+    }
+}
+
 /// How the body stands, as this entry last heard it: from the adapter while a
 /// harness runs, and by asking it (`--check-body`) while none does.
 #[derive(Debug, Default)]
 pub(crate) struct Known {
     stands: Stands,
-    /// The report heard last: the same one again is no news.
-    report: Option<Body>,
     /// When the adapter was asked last (ms).
     asked: Option<u64>,
 }
@@ -104,22 +131,36 @@ impl Known {
         };
     }
 
-    /// What the adapter reports, if it did since it was started.
-    fn hears(&mut self, report: Option<Body>, now: u64) {
-        if report.is_some() && report != self.report {
-            self.is(report.as_ref(), now);
+    /// The harness that runs says how it stands, whatever was known before.
+    fn hears(&mut self, seen: &Seen, now: u64) {
+        if let Some(report) = seen.report() {
+            self.is(of(report).as_ref(), now);
         }
-        self.report = report;
     }
 
-    /// Whether the adapter is asked now: only until it is known to be verified.
-    fn asks(&mut self, now: u64) -> bool {
-        let open = matches!(self.stands, Stands::Unknown | Stands::Lost(..));
+    /// Whether the adapter is asked now: only while no harness that runs says
+    /// it, and until it is known to be verified. One that starts will say it.
+    fn asks(&mut self, seen: &Seen, now: u64) -> bool {
+        let open = match self.stands {
+            Stands::Unknown => seen.report().is_none(),
+            Stands::Lost(..) => !seen.serves,
+            Stands::Without | Stands::Verified => false,
+        };
         let due = open && (self.asked).is_none_or(|at| now.saturating_sub(at) >= ASKED_EVERY);
         if due {
             self.asked = Some(now);
         }
         due
+    }
+
+    /// The answer to a question asked when `before` was seen. It is nothing
+    /// if by now (`after`) a harness was started, or reported.
+    fn answered(&mut self, before: &Seen, after: &Seen, body: Option<&Body>, now: u64) {
+        if before == after {
+            self.is(body, now);
+        } else {
+            self.hears(after, now);
+        }
     }
 
     pub fn stands(&self) -> Stands {
@@ -133,6 +174,7 @@ impl Known {
     pub fn failing(&self, open: Option<&str>, now: u64, grace: u64) -> Option<String> {
         match &self.stands {
             Stands::Unknown => open.map(str::to_owned),
+            // With none selected there is nothing to repair.
             Stands::Without | Stands::Verified => None,
             Stands::Lost(since, why) => {
                 let lasts = now.saturating_sub(*since) >= grace;
@@ -143,8 +185,9 @@ impl Known {
 
     /// The notice that is due in this conversation, with the state it leaves
     /// told: the loss, once, when `wrote` says that its person wrote here since
-    /// a moment (ms) in which it had lasted `grace` ms; and its end, only where
-    /// the loss was told.
+    /// a moment (ms) in which it had lasted `grace` ms; and that it is verified
+    /// again, only where the loss was told. That its owner selects none any
+    /// more is not that.
     fn notice(
         &self,
         told: Option<&str>,
@@ -156,7 +199,7 @@ impl Known {
             Stands::Lost(since, _) if !told && wrote(since.saturating_add(grace)) => {
                 Some((LOST, LOST_TEXT))
             }
-            Stands::Verified | Stands::Without if told => Some((VERIFIED, BACK_TEXT)),
+            Stands::Verified if told => Some((VERIFIED, BACK_TEXT)),
             _ => None,
         }
     }
@@ -184,12 +227,15 @@ pub(crate) fn watch(
 ) {
     let (home, grace) = (ingress::home(config, None), grace(config));
     loop {
+        std::thread::sleep(EVERY);
         let (conv, now) = (ConversationId::new(&config.conversation.id), now());
-        let report = read(reports);
-        let stale = report.as_ref().is_some_and(|body| body.stale);
+        let Some(seen) = Seen::now(handle, reports) else {
+            continue;
+        };
+        let stale = seen.report().and_then(of).is_some_and(|body| body.stale);
         let asks = reports.body.lock().is_ok_and(|mut known| {
-            known.hears(report, now);
-            known.asks(now)
+            known.hears(&seen, now);
+            known.asks(&seen, now)
         });
         if asks {
             let id = conv.clone();
@@ -201,9 +247,10 @@ pub(crate) fn watch(
                 .flatten()
                 .unwrap_or_else(|| config.conversation.harness.clone());
             if let Ok(body) = ask(&harness)
+                && let Some(after) = Seen::now(handle, reports)
                 && let Ok(mut known) = reports.body.lock()
             {
-                known.is(body.as_ref(), now);
+                known.answered(&seen, &after, body.as_ref(), now);
             }
         }
         let (home, reports) = (home.clone(), reports.clone());
@@ -230,7 +277,6 @@ pub(crate) fn watch(
         if let Some(Err(e)) = done {
             eprintln!("daimon-entry: the Matrix body's state is not told yet: {e}");
         }
-        std::thread::sleep(EVERY);
     }
 }
 

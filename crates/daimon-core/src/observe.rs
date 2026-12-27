@@ -415,6 +415,12 @@ impl Core {
             .collect()
     }
 
+    /// Whether a worker has a session open now, of any conversation here.
+    #[must_use]
+    pub fn serves(&self) -> bool {
+        self.links.values().any(|l| l.opened)
+    }
+
     /// The originals whose surface dedup key starts with `prefix` and that no
     /// automatic step changes any more (terminal, or covered by a result that
     /// had nothing for them): their conversation, dedup key, phase, and whether

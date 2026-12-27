@@ -758,6 +758,11 @@ impl Reports {
             .flatten()
     }
 
+    /// When the adapter started last was started.
+    pub fn started(&self) -> Option<SystemTime> {
+        Some(self.running()?.1)
+    }
+
     /// What the adapter started last reported in `file`, since it was started.
     pub fn latest(&self, file: &str) -> Option<serde_json::Value> {
         let (harness, since, adapter) = self.running()?;

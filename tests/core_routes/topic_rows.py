@@ -744,8 +744,10 @@ def body_unverified(route='codex', defined_too=False):
             """The harness that runs reports it, and the entry looked at that
             (each 2 s): the next turn is of a harness started anew."""
             def now():
-                body = x.health()['mcp_servers']['body']
-                return body.get('now', body)['state'] == state and x.health()['matrix_body']['state'] == state
+                health = x.health()
+                servers = health['mcp_servers']  # words, while the harness starts
+                body = isinstance(servers, dict) and servers['body']
+                return body and body.get('now', body)['state'] == state and health['matrix_body']['state'] == state
             wait(f'the entry knows that it is {state}', now, 60)
             time.sleep(3)
 
