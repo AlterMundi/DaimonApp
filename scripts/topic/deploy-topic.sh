@@ -12,15 +12,17 @@
 # --close never cuts a turn or native work: it wants two idle readings 3 s apart with no unfinished turn, no unpublished delivery, no background
 # work the harness reported, no process under the native harness other than its MCP servers and helpers, and no native turn or subagent without its
 # final message (topic-unfinished.py beside this script, whose only use is this one; DAIMON_TOPIC_UNFINISHED names another). What cannot be read counts as busy.
-# The last look is at an entry that cannot begin anything: its unit is frozen (cgroup), and ended without running again if it still has nothing in hand,
-# by its store, its processes and the transcripts; otherwise it is thawed and goes on, with nothing of it stopped. That is done by a unit of its own
-# (closing-daimon-N), which thaws it whatever happens to that unit or to who asked. The entry has no work of its own at a TERM: it ends at once, and its
-# adapter ends when it sees that. The relay is stopped after it: until then a send may need it.
+# An entry is stopped in one way only, by all of these. The last look is at one that cannot begin anything: its cgroup is frozen, and it is ended
+# without running again if it still has nothing in hand, by its store, its processes and the transcripts; otherwise it is thawed and goes on, with nothing
+# of it stopped. One between two starts is not down, and is never stopped blind, as the next one may have taken work: its next start is held (a condition
+# in the runtime directory, which touches none that runs), and then it is down, or it runs and is looked at. That is done by a unit of its own
+# (closing-daimon-N), which thaws and takes the condition away whatever happens to that unit or to who asked. The entry has no work of its own at a TERM:
+# it ends at once, and its adapter ends when it sees that. The relay is stopped after it is confirmed down (releases.py state): until then a send may need it.
 # Nothing else is killed. The unit is KillMode=process: detached work (tmux, nohup, setsid) in its cgroup goes on.
 # BUSY_ONLY=1 with --close prints what the gate sees now and exits; it changes nothing.
 # A session counts as open only when its adapter stays up, and a release that is new here only when it says that it opened (start-topic).
 set -u
-export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 HERE=$(dirname "$(readlink -f "$0")")
 R=${DAIMON_CORE_RELEASES:-$(dirname "$(dirname "$(dirname "$HERE")")")}
 U=$HOME/.config/systemd/user
@@ -32,16 +34,37 @@ S=$HOME/.local/state/daimon-$N
 main_pid() { systemctl --user show -p MainPID --value daimon-$N; }
 log() { echo "$(date -u +%FT%TZ) $N: $*" | tee -a $LOG; }
 . "$HERE/topic-switch.sh"
-# One that is not active any more is not thawed by systemctl, and what is left in its group (its adapter) would never end.
-thaw() { systemctl --user thaw daimon-$N 2>/dev/null || { g=$(systemctl --user show -p ControlGroup --value daimon-$N); [ -n "$g" ] && echo 0 2>/dev/null >"/sys/fs/cgroup$g/cgroup.freeze"; }; return 0; }
-[ "$1" = --thaw ] && { thaw; exit 0; }
+is() { python3 -I "$HERE/releases.py" state "$1" || echo between; }  # up, down or between
+CLOSING=closing-daimon-$N
+HELD=$XDG_RUNTIME_DIR/systemd/user/daimon-$N.service.d
+# By its file and not by `systemctl freeze`: systemd never starts nor stops again a unit that ended by itself while it knew it frozen.
+frozen_as() { # 0 or 1
+  local g f; g=$(systemctl --user show -p ControlGroup --value daimon-$N); f=/sys/fs/cgroup$g
+  [ -n "$g" ] && [ -e "$f/cgroup.freeze" ] && echo $1 >"$f/cgroup.freeze" || return 1
+  for _ in {1..200}; do grep -qx "frozen $1" "$f/cgroup.events" 2>/dev/null && return 0; sleep 0.05; done; return 1
+} 2>/dev/null
+hold() { [ -e "$HELD/closing.conf" ] || { mkdir -p "$HELD" && printf '[Service]\nExecCondition=/bin/false\n' >"$HELD/closing.conf" && systemctl --user daemon-reload; }; }
+let_go() {
+  frozen_as 0
+  [ ! -e "$HELD/closing.conf" ] || { rm -f "$HELD/closing.conf"; rmdir "$HELD" 2>/dev/null; systemctl --user daemon-reload; }
+}
+[ "$1" = --thaw ] && { let_go; exit 0; }
 [ -d "$S" ] || { echo "missing $S; nothing changed"; exit 2; }
 [ "${BUSY_ONLY:-}" = 1 ] || [ "$1" = --frozen ] || lock_topic "$([ -n "$OPEN" ] && echo 0 || echo "${DAIMON_LOCK_SECONDS:-60}")" || { log "another act on this Topic goes on; nothing changed"; exit 4; }
-RUNS=; [ -n "$OPEN" ] && [ "$(main_pid)" -gt 0 ] 2>/dev/null && RUNS=1
+if [ "${BUSY_ONLY:-}" != 1 ] && [ "$1" != --frozen ]; then  # one that was asked before, by who did not live to see it, comes to its end first
+  until=$((SECONDS + 180))
+  until [ "$(is $CLOSING)" = down ]; do [ $SECONDS -lt $until ] || { log "another stop of it does not end; nothing changed"; exit 4; }; sleep 1; done
+  let_go
+fi
+RUNS=; [ -n "$OPEN" ] && [ "$(is daimon-$N)" != down ] && RUNS=1
 CONF=$S/entry.json; [ -n "$OPEN" ] && [ -z "$RUNS" ] && CONF=$S/entry.json.next
-[ -f "$CONF" ] || { echo "missing $CONF; nothing changed"; exit 2; }
+[ "$1" = --halt ] && [ ! -f "$CONF" ] && [ "$(is daimon-$N)" = down ] && CONF=  # an opening that was cut before it had one
+[ -z "$CONF" ] || [ -f "$CONF" ] || { echo "missing $CONF; nothing changed"; exit 2; }
+P= CONV=
+[ -z "$CONF" ] || {
 P=$(python3 -I -c "import json;print(json.load(open('$CONF'))['status'].split(':')[1])")
 CONV=$(python3 -I -c "import json;print(json.load(open('$CONF'))['conversation']['id'])")
+}
 obs() { curl -s --max-time 5 http://127.0.0.1:$P/v1/observe; }
 turns_busy() { obs | python3 -c "import json,sys;d=json.load(sys.stdin);print(sum(1 for t in d['turns'] if t.get('state')!='finished')+sum(1 for x in d['deliveries'] if x['state'].get('state') not in ('published','uncertain','resolved')))" 2>/dev/null || echo 99; }
 # Processes the entry tracks (/v1/health processes), except the harness itself (codex app-server, the Claude
@@ -63,11 +86,7 @@ unfinished() {
   echo "${n:-99}"
 }
 session() { python3 -I "$HERE/owed.py" $S/core/core.sqlite session "$CONV" 2>/dev/null; }
-# Both stay stopped: one that is to be started again in a moment is not down.
-down() {
-  local u
-  for u in daimon-$N daimon-$N-relay; do case "$(systemctl --user show -p ActiveState --value $u)" in inactive|failed) ;; *) return 1;; esac; done
-}
+down() { [ "$(is daimon-$N)" = down ] && [ "$(is daimon-$N-relay)" = down ]; }
 # Work under the native harness that is not its MCP servers or helpers: a shell command or a background terminal.
 native_busy() { # PID: below it; without one, below the entry
   local main n=0 p all
@@ -110,37 +129,43 @@ in_hand() {
 }
 # And nothing waits in its queue.
 at_rest() { echo $(($(in_hand) + $(owed))); }
-CLOSING=closing-daimon-$N
 if [ "$1" = --frozen ]; then
-  systemctl --user freeze daimon-$N || exit 1
-  main=$(main_pid); [ "${main:-0}" -gt 0 ] || exit 1
-  # One that would do something at a TERM is not ended by it while it is frozen.
-  (( 0x$(sed -n 's/^SigCgt:[[:space:]]*//p' /proc/$main/status) & 0x4000 )) && exit 1
-  [ "$($3)" = 0 ] || exit 3
-  systemctl --user kill --kill-whom=main --signal=TERM daimon-$N
-  for _ in {1..50}; do [ "$(main_pid)" = 0 ] && exit 0; sleep 0.1; done
+  for ((until = SECONDS + 60; SECONDS < until;)); do
+    case "$(is daimon-$N)" in
+      down) exit 0;;
+      up)
+        frozen_as 1 || { frozen_as 0; sleep 0.1; continue; }  # it ended meanwhile
+        main=$(main_pid); [ "${main:-0}" -gt 0 ] || { frozen_as 0; continue; }
+        # One that would do something at a TERM is not ended by it while it is frozen.
+        (( 0x$(sed -n 's/^SigCgt:[[:space:]]*//p' /proc/$main/status) & 0x4000 )) && exit 1
+        [ "$($3)" = 0 ] || exit 3
+        systemctl --user kill --kill-whom=main --signal=TERM daimon-$N
+        for _ in {1..50}; do [ "$(main_pid)" = "$main" ] || break; sleep 0.1; done
+        [ "$(main_pid)" != "$main" ] || exit 1
+        frozen_as 0;;
+      *) hold; sleep 0.1;;
+    esac
+  done
   exit 1
 fi
-# quiet_stop LOOK TIMES: both units stopped, with nothing cut. 3: LOOK (at_rest, in_hand) always found something. 1: they could not be stopped.
+# quiet_stop LOOK TIMES: both units down, with nothing cut. 3: LOOK (at_rest, in_hand) always found something. 1: it could not be done, or not in its time.
+# (No SuccessExitStatus for that 3: systemd-run would say 0.)
 quiet_stop() {
   local i code=3
   for ((i = 0; i < $2; i++)); do
     [ $i = 0 ] || sleep 3
-    [ "$(main_pid)" = 0 ] && { code=0; break; }  # down, or between two starts
-    code=3; [ "$($1)" = 0 ] || continue
-    systemd-run --user --wait --collect --quiet --unit=$CLOSING -p RuntimeMaxSec=120 -p SuccessExitStatus=3 -p "ExecStopPost=/bin/bash $HERE/deploy-topic.sh --thaw $N" \
-      --setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=DAIMON_CORE_RELEASES="$R" ${DAIMON_TOPIC_UNFINISHED:+--setenv=DAIMON_TOPIC_UNFINISHED="$DAIMON_TOPIC_UNFINISHED"} \
-      /bin/bash "$HERE/deploy-topic.sh" --frozen $N $1; code=$?
-    thaw
-    [ $code = 0 ] && break
+    case "$(is daimon-$N)" in down) code=0; break;; up) code=3; [ "$($1)" = 0 ] || continue;; esac
+    systemd-run --user --wait --collect --quiet --unit=$CLOSING -p RuntimeMaxSec=120 -p "ExecStopPost=/bin/bash $HERE/deploy-topic.sh --thaw $N" \
+      --setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" --setenv=DAIMON_CORE_RELEASES="$R" \
+      ${DAIMON_TOPIC_UNFINISHED:+--setenv=DAIMON_TOPIC_UNFINISHED="$DAIMON_TOPIC_UNFINISHED"} /bin/bash "$HERE/deploy-topic.sh" --frozen $N $1; code=$?
+    let_go
+    [ $code = 3 ] || break
   done
   [ $code = 0 ] || return $code
-  systemctl --user stop daimon-$N daimon-$N-relay 2>/dev/null  # an opening that failed took its units away
+  [ "$(is daimon-$N)" = down ] || return 1
+  systemctl --user stop daimon-$N-relay 2>/dev/null  # an opening that failed took its unit away
   down
 }
-# One that was asked before, by who did not live to see it, comes to its end first.
-until [[ "$(systemctl --user show -p ActiveState --value $CLOSING)" =~ ^(inactive|failed|)$ ]]; do sleep 1; done
-thaw
 if [ -n "$CLOSE" ]; then
   # What it keeps unsent (after a Stop, say) is no work of now, but it is not stopped with it: it would be started again at once, each time.
   [ "$(owed)" = 0 ] || { log "not closed: it has something that it did not finish"; exit 3; }
@@ -148,6 +173,8 @@ if [ -n "$CLOSE" ]; then
   quiet_stop at_rest 1; code=$?
   [ $code = 3 ] && { log "not closed: something came meanwhile, and goes on"; exit 3; }
   [ $code = 0 ] || { log "not closed: the entry could not be stopped"; go_on; exit 1; }
+  # One that ended by itself meanwhile may have left something.
+  [ "$(owed)" = 0 ] || { log "not closed: it ended by itself with something that it did not finish"; go_on; exit 3; }
   systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null
   log "closed: its state and units stay"; exit 0
 fi
@@ -178,7 +205,7 @@ settled() { python3 -I -c "import json,sys;r=json.load(open('$S/release.json'));
 while :; do
   sleep 3; st=$(state)
   [ "$st" = open ] && settled && break
-  case "$(systemctl --user show -p ActiveState --value daimon-$N)" in inactive|failed) break;; esac # nobody starts it again
+  [ "$(is daimon-$N)" = down ] && break  # nobody starts it again
   [ $SECONDS -ge $until ] && [ "$st" != open ] && ! grep -q '"trying"' "$S/release.json" 2>/dev/null && break
   [ $SECONDS -ge $((until + 1000)) ] && break
 done

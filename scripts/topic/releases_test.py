@@ -156,5 +156,15 @@ class Case(unittest.TestCase):
         self.assertIn('a store of later', releases.record(self.at)['refused']['why'])
 
 
+class State(unittest.TestCase):
+    def test_only_inactive_or_failed_with_no_job_is_down(self):
+        for active, pid, job, code, says in (('inactive', 0, '', 0, 'down'), ('failed', 0, '', 0, 'down'), ('active', 7, '', 0, 'up'), ('activating', 0, '', 0, 'between'),
+                                             ('inactive', 0, '12', 0, 'between'), ('failed', 0, '12', 0, 'between'), ('active', 7, '12', 0, 'between'),
+                                             ('deactivating', 7, '', 0, 'between'), ('active', 0, '', 0, 'between'), ('inactive', 0, '', 1, 'between')):
+            done = mock.Mock(returncode=code, stdout=f'ActiveState={active}\nMainPID={pid}\nJob={job}\n')
+            with self.subTest(active=active, pid=pid, job=job, code=code), mock.patch.object(releases.subprocess, 'run', return_value=done):
+                self.assertEqual(releases.state('daimon-t60'), says)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -2,20 +2,23 @@
 """deploy-topic.sh stops a Topic on the systemd of this user: in units of its own, with names of its own, gone at the end. With no user manager it fails.
 
 The entry here is a stand-in with what the gate reads of one: its store, its two addresses, an adapter and a harness below it. It begins a work when it
-is asked by a file, writes it in its store before anything else, and writes `ended` two seconds later: a work that began and has no `ended` was cut.
+is asked by a file, writes it in its store before anything else, and writes `ended` when the test lets it (`go`): a work that began and has no `ended` was cut.
 The transcripts are asked by a program of the test, which asks the entry for that work at the look that each case says: so it comes between that look and
 what follows it."""
 import contextlib
 import json
 import os
 import pathlib
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
@@ -49,7 +52,7 @@ while True:
         kind, first, last = WORKS[(at / 'begin').read_text()]
         (at / 'begin').unlink()
         keep(kind, 'w', first); (at / 'begun').touch()
-        time.sleep(2)
+        while not (at / 'go').exists(): time.sleep(0.01)
         with open(at / 'ended', 'a') as out: out.write('once ')
         keep(kind, 'w', last)
 '''
@@ -109,13 +112,32 @@ class Case(unittest.TestCase):
             db.execute("INSERT INTO docs VALUES ('conversation', 'c', ?)", (json.dumps({'id': 'c', 'harness': 'reference', 'session': 's'}),))
             db.execute("INSERT INTO docs VALUES ('session', 's', ?)", (json.dumps({'id': 's', 'native_session': 'a-native-session'}),))
         UNITS.mkdir(parents=True, exist_ok=True)
-        for unit, command in ((self.unit, f'{sys.executable} {self.at}/bin/daimon-entry {self.at}/entry.json'), (self.relay, '/bin/sleep 1000')):
-            path = UNITS / f'{unit}.service'
-            path.write_text(f'[Service]\nExecStart={command}\nRestart=on-failure\nKillMode=process\n')
-            self.addCleanup(path.unlink)
+        for unit in (self.unit, self.relay):
+            self.addCleanup((UNITS / f'{unit}.service').unlink)
+        (UNITS / f'{self.relay}.service').write_text('[Service]\nExecStart=/bin/sleep 1000\n')
         self.addCleanup(self.gone)
-        ctl('daemon-reload')
+        self.restarts('on-failure', 0.1)
         self.start()
+
+    def restarts(self, when, seconds, limit=0):
+        (UNITS / f'{self.unit}.service').write_text(f'[Unit]\nStartLimitIntervalSec=60\nStartLimitBurst={limit or 1000}\n[Service]\nExecStart={sys.executable} {self.at}/bin/daimon-entry {self.at}/entry.json\n'
+                                                    f'Restart={when}\nRestartSec={seconds}\nKillMode=process\n')
+        ctl('daemon-reload')
+
+    def group(self):
+        return pathlib.Path(f'/sys/fs/cgroup{ctl("show", "-p", "ControlGroup", "--value", self.unit)}')
+
+    def between(self):
+        """Its entry ends, and the next start is to come."""
+        os.kill(int(self.pids()[0]), signal.SIGKILL)
+        until(lambda: self.active() == 'activating')
+
+    def active(self):
+        return ctl('show', '-p', 'ActiveState', '--value', self.unit)
+
+    def nothing_is_left(self):
+        self.assertFalse((UNITS / f'{self.unit}.service.d').exists())
+        self.assertNotIn('closing', ctl('show', '-p', 'DropInPaths', '--value', self.unit))
 
     def start(self):
         (self.at / 'up').unlink(missing_ok=True)
@@ -124,7 +146,9 @@ class Case(unittest.TestCase):
         time.sleep(0.5)
 
     def gone(self):
-        ctl('thaw', self.unit)
+        with contextlib.suppress(OSError):
+            (self.group() / 'cgroup.freeze').write_text('0')
+        shutil.rmtree(UNITS / f'{self.unit}.service.d', ignore_errors=True)
         ctl('stop', self.unit, self.relay)
         ctl('reset-failed', self.unit, self.relay)
 
@@ -157,7 +181,7 @@ class Case(unittest.TestCase):
         for work in ('turn', 'send', 'continuation'):
             for look in (2, 3):  # after the last one of a Topic that runs; after the one before it is frozen
                 with self.subTest(work=work, after=look):
-                    for name in ('looks', 'begun', 'ended'):
+                    for name in ('looks', 'begun', 'ended', 'go'):
                         (self.at / name).unlink(missing_ok=True)
                     with contextlib.closing(sqlite3.connect(self.at / 'core/core.sqlite')) as db, db:
                         db.execute("DELETE FROM docs WHERE id = 'w'")
@@ -168,6 +192,7 @@ class Case(unittest.TestCase):
                     code, said = self.deploy('--close')
                     self.assertTrue((self.at / 'begun').exists(), said)
                     self.assertEqual((code, self.pids()), (3, before), said)
+                    (self.at / 'go').touch()
                     self.assertEqual(until(lambda: (self.at / 'ended').exists() and (self.at / 'ended').read_text()), 'once ')
                     time.sleep(0.3)
 
@@ -177,8 +202,18 @@ class Case(unittest.TestCase):
         self.assertEqual((code, (self.at / 'begun').exists(), (self.at / 'begin').exists()), (0, False, True), said)
         self.down()
 
+    def test_what_only_the_last_look_finds_goes_on(self):
+        (self.at / 'looks.py').write_text(f'import pathlib\nprint(int("frozen 1" in pathlib.Path("{self.group()}/cgroup.events").read_text()))\n')
+        before = self.pids()
+        for what in ('--close', '--halt'):
+            with self.subTest(what):
+                code, said = self.deploy(what)
+                self.assertEqual((code, self.pids(), self.active()), (3, before, 'active'), said)
+                self.assertIn('frozen 0', (self.group() / 'cgroup.events').read_text())
+        self.nothing_is_left()
+
     def test_it_is_thawed_whoever_is_killed(self):
-        (self.at / 'looks.py').write_text(f'import pathlib, time\nif "frozen 1" in pathlib.Path("/sys/fs/cgroup{ctl("show", "-p", "ControlGroup", "--value", self.unit)}/cgroup.events").read_text():\n'
+        (self.at / 'looks.py').write_text(f'import pathlib, time\nif "frozen 1" in pathlib.Path("{self.group()}/cgroup.events").read_text():\n'
                                           f'    pathlib.Path({str(self.at / "held")!r}).touch()\n    time.sleep(60)\nprint(0)\n')
         before = self.pids()
         for who in ('its unit', 'who asked'):
@@ -186,12 +221,11 @@ class Case(unittest.TestCase):
                 (self.at / 'held').unlink(missing_ok=True)
                 p = subprocess.Popen(['/bin/bash', str(HERE / 'deploy-topic.sh'), '--close', self.name], env=self.env(), stdout=subprocess.DEVNULL, start_new_session=True)
                 until((self.at / 'held').exists)
-                self.assertEqual(ctl('show', '-p', 'FreezerState', '--value', self.unit), 'frozen')
                 if who == 'who asked':
                     os.killpg(p.pid, signal.SIGKILL)
                 ctl('kill', '--kill-whom=main', '--signal=KILL', f'closing-{self.unit}')
                 p.wait(timeout=30)
-                until(lambda: ctl('show', '-p', 'FreezerState', '--value', self.unit) == 'running')
+                until(lambda: 'frozen 0' in (self.group() / 'cgroup.events').read_text())
                 self.assertEqual(self.pids(), before)
         (self.at / 'looks.py').write_text('print(0)\n')
         self.assertEqual(self.deploy('--close')[0], 0)
@@ -214,6 +248,70 @@ class Case(unittest.TestCase):
         self.start()
         code, said = self.deploy('--halt')
         self.assertEqual((code, self.pids()), (0, ['0', '0']), said)
+
+    def test_a_send_of_the_next_automatic_start_is_not_cut(self):
+        """Whoever reads that nothing runs, between two starts, has its answer once the next one runs and sends: what is done with that answer is seen."""
+        self.restarts('on-failure', 3)
+        tools = self.home / 'tools'
+        tools.mkdir()
+        (tools / 'systemctl').write_text(f'''#!/bin/bash
+said=$({shutil.which('systemctl')} "$@"); code=$?
+if [[ " $* " = *" show "*" {self.unit} "* && " $* " = *MainPID* && ( $said = 0 || $said = *MainPID=0* ) ]] && mkdir "{self.home}/told" 2>/dev/null; then
+  for _ in {{1..200}}; do [ -e "{self.at}/begun" ] && break; sleep 0.05; done
+fi
+[ -z "$said" ] || printf '%s\\n' "$said"; exit $code
+''')
+        (tools / 'systemctl').chmod(0o755)
+        self.between()
+        (self.at / 'begin').write_text('send')
+        goes = threading.Timer(12, (self.at / 'go').touch)
+        goes.start()
+        self.addCleanup(goes.join)
+        with unittest.mock.patch.dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}'):
+            code, said = self.deploy('--halt')
+        self.assertTrue((self.home / 'told').exists() and (self.at / 'begun').exists(), said)
+        # It ends in some of the looks of --halt, and then the entry is stopped.
+        self.assertEqual((code, (self.at / 'ended').exists() and (self.at / 'ended').read_text()), (0, 'once '), said)
+        self.down()
+        self.nothing_is_left()
+
+    def test_one_that_ends_at_each_start_is_stopped(self):
+        """With a next start always to come, and with none any more: systemd gave up."""
+        for limit, active in ((0, 'activating'), (2, 'failed')):
+            with self.subTest(ends=active):
+                (self.at / 'adapter-ended').unlink(missing_ok=True)
+                self.restarts('on-failure', 0.3, limit)
+                program = (self.at / 'bin/daimon-entry').read_text()
+                (self.at / 'bin/daimon-entry').write_text('raise SystemExit(1)')
+                os.kill(int(self.pids()[0]), signal.SIGKILL)
+                until(lambda active=active: self.active() == active)
+                code, said = self.deploy('--halt')
+                self.assertEqual(code, 0, said)
+                time.sleep(1)
+                self.assertIn(self.active(), ('inactive', 'failed'))
+                self.down()
+                self.nothing_is_left()
+                (self.at / 'bin/daimon-entry').write_text(program)
+                ctl('reset-failed', self.unit)
+                self.start()
+
+    def test_one_whose_next_start_does_not_come_is_left_as_it_is(self):
+        self.restarts('on-failure', 300)
+        relay = self.pids()[1]
+        self.between()
+        code, said = self.deploy('--halt')
+        self.assertEqual((code, self.active(), self.pids()), (1, 'activating', ['0', relay]), said)
+        self.nothing_is_left()
+
+    def test_one_that_systemd_would_start_again_after_its_stop_stays_down(self):
+        self.restarts('always', 0.1)
+        code, said = self.deploy('--close')
+        self.assertEqual(code, 0, said)
+        time.sleep(1)
+        self.assertEqual(self.active(), 'inactive')
+        self.down()
+        self.nothing_is_left()
+        self.start()
 
 
 if __name__ == '__main__':

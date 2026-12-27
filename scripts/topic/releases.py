@@ -7,6 +7,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 HOME = pathlib.Path.home()
@@ -78,6 +79,19 @@ def copy_core(at, release):
     os.utime(before / release)
     for old in sorted(before.iterdir(), key=lambda p: p.stat().st_mtime)[:-COPIES]:
         shutil.rmtree(old)
+
+
+def state(unit):
+    """`up`, `down` or `between`: the one place that says of a unit that it is down. A main process of 0 does not: it is so too between two starts,
+    and the next one takes work at once. Down is inactive or failed with no job in the queue; what cannot be read is not down."""
+    done = subprocess.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Job', unit], capture_output=True, text=True, timeout=60)
+    said = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    runs, job = said.get('MainPID', '0') != '0', said.get('Job', '') not in ('', '0')
+    if done.returncode or job:
+        return 'between'
+    if said.get('ActiveState') in ('inactive', 'failed') and not runs:
+        return 'down'
+    return 'up' if said.get('ActiveState') == 'active' and runs else 'between'
 
 
 def names(what, now):
@@ -160,3 +174,7 @@ def follows(name, text):
         text = re.sub(r'(?m)^Restart=.*\n', '', text)
         text = text.replace('[Service]\n', '[Service]\nRestart=on-failure\nRestartSec=2\nRestartForceExitStatus=75\nSuccessExitStatus=75\n')
     return text
+
+
+if __name__ == '__main__':  # releases.py state UNIT, for deploy-topic.sh
+    print(state(sys.argv[2]))

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import move_topic
 import open_topic
@@ -288,10 +289,28 @@ class Which(unittest.TestCase):
             r['added'] = []
             undone.append('memory')
         off.restore, off.forget, off.reopen = goal, forget, lambda *_: undone.append('rows')
-        off.ends(r, 't60', self.at / 'daimon-t60')
+        off.ends(r, 't60', self.at / 'daimon-t60', None)
         self.assertEqual(undone, ['rows', 'memory'], 'one that fails holds none of the others, and the enrolment is tried again')
         self.assertEqual(len(self.host.troubles), 2)
         self.assertEqual(json.loads((self.at / 'daimon-t60/move.json').read_text())['state'], 'aborted')
+
+    def test_what_an_aborted_move_opened_is_undone_only_once_it_stopped(self):
+        """A stop that asks nothing would cut what it has in hand; and its store is not taken from under one that runs."""
+        r = self.record(60, state='moving', scenario=None, cleared=False, added=[], steps=['opened'], why=None, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
+        flagged, at = self.host.flagged, self.at / 'daimon-t60'
+        self.host.flagged = lambda what, *a: [{'id': 'hv', 'state': 'aborted', 'reason': 'cut'}] if what == 'moves' else flagged(what, *a)
+        self.moves.reopen = lambda *_: None
+        (at / 'core').mkdir()
+        unit, did = self.at / 'daimon-t60.service', []
+        unit.write_text('')
+        answers = [3, 0]
+        self.host.deploy = lambda *a, lock: (did.append((*a, lock)), subprocess.CompletedProcess(a, answers.pop(0), 'x', ''))[1]
+        with mock.patch.object(open_topic, 'UNITS', self.at), mock.patch.object(open_topic, 'systemctl', lambda *a: did.append(a[0])):
+            with self.assertRaisesRegex(open_topic.Broken, 'did not stop'):
+                self.moves.ends(r, 't60', at, 9)
+            self.assertEqual((did, unit.exists(), (at / 'core').exists()), ([('--halt', 't60', 9)], True, True))
+            self.moves.ends(r, 't60', at, 9)
+        self.assertEqual((did[1:], unit.exists(), (at / 'core').exists()), ([('--halt', 't60', 9), 'disable', 'daemon-reload'], False, False))
 
     def test_none_gets_leave_while_one_that_moved_is_not_known_to_be_well(self):
         self.verdict('100:60')

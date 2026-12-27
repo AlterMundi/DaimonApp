@@ -73,9 +73,11 @@ class Topic:
         return any(releases.pinned(p.read_text()) for p in self.files())
 
     def runs(self):
-        while show('ActiveState', f'closing-daimon-{self.name}') not in ('inactive', 'failed', ''):
-            time.sleep(1)  # a stop that was asked and whose asker ended (deploy-topic.sh) comes to its end first
-        return show('MainPID', self.units[1]) not in ('', '0')
+        """Or is about to: only what is down is written under."""
+        until = time.monotonic() + 180  # a stop that was asked and whose asker ended (deploy-topic.sh) comes to its end first
+        while (closes := releases.state(f'closing-daimon-{self.name}') != 'down') and time.monotonic() < until:
+            time.sleep(1)
+        return closes or releases.state(self.units[1]) != 'down'
 
     def deploy(self, what):
         env = {**os.environ, 'DAIMON_CORE_RELEASES': str(releases.RELEASES), 'DAIMON_TOPIC_LOCK_FD': str(self.lock.fileno())}
