@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daimon_core::ids::Timestamp;
 use daimon_core::model::{ConsultationState, Phase};
-use daimon_core::{Core, Store};
+use daimon_core::{Core, CoreError, Store};
 use serde_json::{Value, json};
 
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
@@ -109,47 +109,141 @@ pub(crate) fn takes_over_cli(args: &[String]) -> i32 {
         return 2;
     };
     let read = takes_over(Path::new(path));
-    let ok = read.is_ok();
-    println!(
-        "{}",
-        json!({ "ok": ok, "state": STATE, "error": read.err() })
-    );
-    i32::from(!ok)
+    println!("{}", answer(&read));
+    i32::from(read.is_err())
+}
+
+/// What `takes-over` says. Only with `incompatible` is it a no: it stops a
+/// Topic that nobody else can take. Without it the release could not look, and
+/// is asked again (`scripts/topic/releases.py`).
+fn answer(read: &Result<(), Unfit>) -> Value {
+    let mut said = json!({ "ok": read.is_ok(), "state": STATE, "error": null });
+    if let Err(unfit) = read {
+        said["error"] = json!(unfit.why());
+        said["incompatible"] = json!(matches!(unfit, Unfit::Proved(_)));
+    }
+    said
+}
+
+/// Why a conversation is not known to be one that this release serves.
+#[derive(Debug, PartialEq, Eq)]
+enum Unfit {
+    /// It was read, and this release does not take what is there: asking
+    /// again gives the same.
+    Proved(String),
+    /// It could not be looked at (a busy store, a failed copy, a file that is
+    /// not read). Every error is one of these unless it is proved.
+    Unseen(String),
+}
+
+impl Unfit {
+    fn why(&self) -> &str {
+        let (Self::Proved(why) | Self::Unseen(why)) = self;
+        why
+    }
+
+    /// A document of the Topic that did not decode. One that is whole JSON
+    /// holds what this release does not know; one that is not may be cut.
+    fn decoding(what: &str, e: &serde_json::Error) -> Self {
+        let why = format!("{what}: {e}");
+        match e.classify() {
+            serde_json::error::Category::Data => Self::Proved(why),
+            _ => Self::Unseen(why),
+        }
+    }
+}
+
+impl From<String> for Unfit {
+    fn from(why: String) -> Self {
+        Self::Unseen(why)
+    }
+}
+
+impl From<CoreError> for Unfit {
+    fn from(e: CoreError) -> Self {
+        match &e {
+            CoreError::Encoding(json) => Self::decoding("the store", json),
+            CoreError::Store(why) => Self::Unseen(format!("{e}: {why}")),
+            _ => Self::Unseen(e.to_string()),
+        }
+    }
+}
+
+impl From<Unfit> for String {
+    fn from(unfit: Unfit) -> Self {
+        let (Unfit::Proved(why) | Unfit::Unseen(why)) = unfit;
+        why
+    }
 }
 
 /// The files of the release that a text of the Topic names, as `{release}/X`,
-/// and that this release does not have.
-fn missing(text: &str, release: &Path) -> Vec<String> {
+/// and that this release does not have. An error where that is not known.
+fn missing(text: &str, release: &Path) -> Result<Vec<String>, String> {
     let named = text.split(daimon_core::release::RELEASE).skip(1);
     let end = |c: char| c.is_whitespace() || "\"\\,:;'".contains(c);
     let files = named.filter_map(|t| t.strip_prefix('/')?.split(end).next());
-    let lost = files.filter(|f| !f.is_empty() && !release.join(f).exists());
-    lost.map(String::from).collect()
+    let mut lost = Vec::new();
+    for file in files.filter(|f| !f.is_empty()) {
+        let at = release.join(file);
+        if !(at.try_exists()).map_err(|e| format!("{}: {e}", at.display()))? {
+            lost.push(file.to_string());
+        }
+    }
+    Ok(lost)
 }
 
-fn takes_over(path: &Path) -> Result<(), String> {
-    let config = Config::read(path)?;
+/// The configuration, as [`Config::read`] reads it, or why not.
+fn read_config(path: &Path) -> Result<Config, Unfit> {
+    let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let body = daimon_core::release::resolved(body)?;
+    serde_json::from_slice(&body).map_err(|e| Unfit::decoding("bad config", &e))
+}
+
+/// What was chosen in the conversation, which a later release may have
+/// written with what this one does not know.
+fn chosen_reads(config: &Config) -> Result<(), Unfit> {
+    let path = config.dir.join("settings.json");
+    match std::fs::read(&path) {
+        Ok(body) => serde_json::from_slice::<crate::settings::Chosen>(&body)
+            .map(drop)
+            .map_err(|e| Unfit::decoding(&format!("settings {}", path.display()), &e)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Unfit::Unseen(format!("settings {}: {e}", path.display()))),
+    }
+}
+
+fn takes_over(path: &Path) -> Result<(), Unfit> {
+    let config = read_config(path)?;
+    chosen_reads(&config)?;
+    // One whose file is lost is asked again: it opens once that is back.
     keeps_project(&config, &crate::project::Settings::beside(path)?)?;
     let settings = std::sync::Arc::new(crate::settings::Settings::open(&config.dir)?);
-    let launcher = crate::EntryLauncher::of(&config, &settings)?;
-    let release = daimon_core::release::dir().ok_or("this program is of no release")?;
+    let launcher = crate::EntryLauncher::of(&config, &settings).map_err(Unfit::Proved)?;
+    let release = daimon_core::release::dir();
+    let release = release.ok_or_else(|| "this program is of no release".to_string())?;
     let lists = launcher
         .adapters
         .values()
         .filter_map(|a| a.mcp_servers.as_deref());
     for file in lists.chain([path]) {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        if let Some(lost) = missing(&text, &release).first() {
-            return Err(format!(
-                "{} names {lost}, which it does not have",
-                file.display()
-            ));
+        if let Some(lost) = missing(&text, &release)?.first() {
+            let file = file.display();
+            return Err(Unfit::Proved(format!(
+                "{file} names {lost}, which it does not have"
+            )));
         }
     }
     for (harness, adapter) in &launcher.adapters {
-        if !adapter.program.is_file() {
-            let program = adapter.program.display();
-            return Err(format!("no adapter of {harness}: {program}"));
+        let program = adapter.program.display();
+        match std::fs::metadata(&adapter.program) {
+            Ok(m) if m.is_file() => {}
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(Unfit::Unseen(format!("{program}: {e}")));
+            }
+            _ => {
+                return Err(Unfit::Proved(format!("no adapter of {harness}: {program}")));
+            }
         }
     }
     launcher.check()?;
@@ -165,9 +259,9 @@ fn takes_over(path: &Path) -> Result<(), String> {
     alert_store::load(&config)?;
     let bound = core_view(&config, &[])?.bound;
     match bound.filter(|h| !launcher.adapters.contains_key(h)) {
-        Some(h) => Err(format!(
+        Some(h) => Err(Unfit::Proved(format!(
             "the conversation is on {h}, which is not configured"
-        )),
+        ))),
         None => Ok(()),
     }
 }
@@ -282,7 +376,7 @@ fn before_the_first(path: &Path) -> Result<Vec<String>, String> {
     // applied it or a receipt the earlier entry reads finished it.
     let waiting = journal_media(&config)?;
     for receipt in receipts(&config.dir.join("media"))? {
-        if !media::earlier_reads(&receipt) {
+        if !media::earlier_reads(&receipt)? {
             blockers.push(format!(
                 "a file still waits in a receipt of this release: {}",
                 receipt.display()
@@ -311,7 +405,7 @@ fn before_the_first(path: &Path) -> Result<Vec<String>, String> {
     }
     for (seq, applied) in waiting.iter().zip(applied) {
         let receipt = config.dir.join("media").join(format!("{seq}.json"));
-        if !applied && !media::earlier_finished(&receipt) {
+        if !applied && !media::earlier_finished(&receipt)? {
             blockers.push(format!(
                 "journal item {seq} carries a file this release has not finished reading"
             ));
@@ -456,12 +550,12 @@ const CORE: Schema = &[
 /// directory, which `read` gets after the snapshot is found to have `schema`;
 /// the directory goes after. The live store is opened read-only and never
 /// initialized: an empty, unrelated or incomplete one is an error.
-fn snapshot<R>(
+fn snapshot<R, E: From<String>>(
     live: &Path,
     schema: Schema,
     paused: bool,
-    read: impl FnOnce(&Path) -> Result<R, String>,
-) -> Result<R, String> {
+    read: impl FnOnce(&Path) -> Result<R, E>,
+) -> Result<R, E> {
     let failed = |e: rusqlite::Error| format!("{}: {e}", live.display());
     let dir = private_dir()?;
     let copy = dir.join(live.file_name().unwrap_or_default());
@@ -486,7 +580,7 @@ fn snapshot<R>(
             let backup = Backup::new(&source, &mut target).map_err(failed)?;
             let step = backup.step(-1).map_err(failed)?;
             if !matches!(step, StepResult::Done) {
-                return Err(format!("{}: not read whole ({step:?})", live.display()));
+                return Err(format!("{}: not read whole ({step:?})", live.display()).into());
             }
         }
         source.execute_batch("COMMIT").map_err(failed)?;
@@ -582,11 +676,11 @@ struct CoreView {
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
-fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
+fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
     let store = config.dir.join("core.sqlite");
     if !there(&store)? {
         if there(&config.dir.join("core.sqlite-wal"))? {
-            return Err(format!("{}: a log without its store", store.display()));
+            return Err(format!("{}: a log without its store", store.display()).into());
         }
         return Ok(CoreView {
             left_for_earlier: true,
@@ -596,11 +690,11 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
         });
     }
     snapshot(&store, CORE, false, |copy| {
-        let store = Store::open(copy).map_err(|e| e.to_string())?;
+        let store = Store::open(copy)?;
         // Nothing of the entry is written: no outputs either.
         let mut at_rest = core_config(config);
         at_rest.adapter.outputs = None;
-        let core = Core::open(store, at_rest, Timestamp::now()).map_err(|e| e.to_string())?;
+        let core = Core::open(store, at_rest, Timestamp::now())?;
         let kept = core
             .kept_waiting()
             .into_iter()

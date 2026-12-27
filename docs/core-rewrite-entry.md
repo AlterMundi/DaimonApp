@@ -1648,10 +1648,13 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   and the one that wrote the store what it left. If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
 - **An answer is yes, no or not known.** Only a whole one is a yes or a no: a program that does not run, that takes over 60 seconds, or that says
-  what is none is *not known*. That one could not look at what it left is
-  *not known* too: only a list of what it is says no. It never stops a Topic: `start-topic` ends with 1 after 30 seconds, and systemd starts it again,
+  what is none is *not known*. That one could not look (a busy store, a copy that failed) is
+  *not known* too. A no is what was read and proved: of `takes-over`, an error with `incompatible: true`; of `rollback-check`, a list of what it left. An error
+  without that field, which is all that a release from before it says, is *not known*; that goes when no older one is installed.
+  *Not known* never stops a Topic: `start-topic` ends with 1 after 30 seconds, and systemd starts it again,
   without an end. Of a release that is tried it is one of the three tries. After five in a row (7.5 minutes where the first question has no answer; 18 at the very most) there is one alert
-  (`entry_ends`) and one message in the Topic, noted before it is sent: only one that surely was not sent is sent again; any answer begins the count again (`silent` in `release.json`). Questions are asked only at a crossing: a release
+  (`entry_ends`), which says how to choose another release, and one message in the Topic, noted before it is sent: only one that surely was not sent is sent again, and one that may
+  have arrived is never said to have been told, neither there nor in `status`. From then on the pause doubles up to ten minutes; `use` ends it, and an answer begins all of it again (`silent` in `release.json`). Questions are asked only at a crossing: a release
   is never asked about what it wrote itself, so an ordinary restart asks none.
   The 60 seconds: on a made store of 100 MB and 94,000 records, larger than the largest one that is served (90 MB), with four times more work than
   CPUs on the host, `takes-over` takes 3.5 to 4.8 seconds and `rollback-check` 6.7 to 7.5; the time grows with the store, so one eight times as large still fits.

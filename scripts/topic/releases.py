@@ -22,6 +22,8 @@ UNITS = HOME / '.config/systemd/user'
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
 ANSWERS = 60  # seconds for an answer (docs/core-rewrite-entry.md, One pointer, has the measure)
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
+TOLD = {False: 'The person was not told yet', True: 'The person was told', 'unknown': 'It is not known whether the person was told',
+        'refused': 'The person was NOT told: Telegram refuses it'}  # of a Topic that is down with no release that answers (`silent`)
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
@@ -114,18 +116,23 @@ def entry(release, *args, tmp=None, seconds=300):
 
 
 class Silent(Exception):
-    """Not known: a release gave no answer in time, could not run, or said what is none. It is no refusal, and is asked again."""
+    """Not known: a release gave no answer in time, could not run or look, or said what is none. It is no refusal, and is asked again."""
 
 
 def says(release, what, at, *args, tmp=None):
-    """(why not, or None; the number that it says of itself): one question to a release about a Topic, whose answer is whole or none. Of what a release
-    left there only a list of what it is says no: that it could not look is not known."""
+    """(why not, or None; the number that it says of itself): one question to a release about a Topic, whose answer is whole or none. That a release
+    could not look is not known: only what it proved says no, which is `incompatible` with its error, or the list of what it left there."""
     try:
         done = entry(release, what, at / 'entry.json', *args, tmp=tmp, seconds=ANSWERS)
         said = json.loads(done.stdout)
         problem = said.get('error') or 'what it says is no answer'
         if what == 'takes-over':
-            left, known = [said['error']] if said.get('error') else [], type(said['state']) is int
+            no = said['ok'] is False
+            left, known = [said['error']] if no else [], type(said['state']) is int and (said.get('incompatible') is True if no else not said.get('error'))
+            if no and 'incompatible' not in said:
+                # A bridge: releases from before that field give a busy store and a real no alike. It goes away when none that is installed is older
+                # than the one that writes the field; without it such an answer is malformed, which is not known either.
+                problem = f'{problem}. It is of before a release said whether that is for good'
         else:
             left, known = said.get('blockers'), not said.get('error')
         if known and type(left) is list and all(type(w) is str and w.strip() for w in left) and said['ok'] is (done.returncode == 0) is (not left):

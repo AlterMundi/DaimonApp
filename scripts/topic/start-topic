@@ -11,7 +11,7 @@ A Topic with no release that opened there has nobody to go back to: whoever open
 
 An answer is yes, no or not known (releases.py, `Silent`), and only a no leaves a release or stops a Topic. With one that is not known nothing starts:
 it is asked again after a pause, without an end. Of a release that others can go on without, that is one of its three tries. After five in a row there
-is one alert, and one message in the Topic; any answer begins the count again.
+is one alert, and one message in the Topic, and the pause grows up to ten minutes; an answer begins all of it again, and `use` ends the pause.
 
 A release that had opened and is started five times in an hour is one that keeps ending: it is started again, and there is one alert until that is over.
 
@@ -32,7 +32,7 @@ import releases  # noqa: E402
 
 TRIES = 3
 STARTS, HOUR = 5, 3600  # as the entry has them (crossing.rs)
-SILENT, PAUSE = 5, 30  # a unit may have no RestartSec, and systemd gives up on one that starts five times in 10 seconds
+SILENT, PAUSE, LONGEST = 5, 30, 600  # a unit may have no RestartSec, and systemd gives up on one that starts five times in 10 seconds
 DOWN = ('No puedo arrancar: no logro saber si mi versión puede tomar esta conversación. Sigo probando solo; lo que escribas queda guardado.\n\n'
         'I cannot start: I cannot find out whether my version can take this conversation. I keep trying by myself; what you write is kept.')
 
@@ -123,25 +123,38 @@ def choose(at, now):
 
 
 def silent(at, now, why):
-    """Counts this start, in which nobody said what is to start."""
+    """Counts this start, in which nobody said what is to start. How many there were in a row."""
     kept = releases.record(at)
     last = kept.get('silent') or {'times': 0, 'told': False}
-    count = {'times': last['times'] + 1, 'told': last['told']}
+    count = {'times': last['times'] + 1, 'told': last['told'], 'why': str(why)}
     releases.keep(at, {**kept, 'silent': count})
     say(f'{why}. It is asked again')
     if count['times'] < SILENT:
-        return
-    alert(at, 'keeps-ending', f'it does not start, {count["times"]} times in a row: {why}. It is tried again, and nothing was changed', now[0], kept.get('opened'),
-          kept.get('ran'), seconds=60)
+        return count['times']
     if not count['told']:
-        # Written before it is sent: whatever ends this meanwhile, it is never said twice.
-        releases.keep(at, {**kept, 'silent': {**count, 'told': True}})
-        if not tell(at):
-            releases.keep(at, {**kept, 'silent': count})
+        # Written before it is sent: whatever ends this meanwhile, it is not known whether it was said, and it is never said again.
+        releases.keep(at, {**kept, 'silent': {**count, 'told': 'unknown'}})
+        count['told'] = tell(at)
+        releases.keep(at, {**kept, 'silent': count})
+    alert(at, 'keeps-ending', f'it did not start, {count["times"]} times in a row. {releases.TOLD[count["told"]]}. If this goes on, choose another release: '
+          f'daimon-release use REL. {why}', now[0], kept.get('opened'), kept.get('ran'), seconds=60)  # an alert is cut at 280 characters: why it is comes last
+    return count['times']
+
+
+def rest(times, now):
+    """The pause before it is asked again, which ends when `current` is set again."""
+    for _ in range(min(PAUSE * 2 ** max(0, times - SILENT), LONGEST) // PAUSE):
+        time.sleep(PAUSE)
+        try:
+            if releases.current() != now:
+                return
+        except OSError:
+            pass  # it is being set
 
 
 def tell(at):
-    """Says in the Topic that it is down. False: it surely was not said, and may be with the next start."""
+    """Says in the Topic that it is down: `True`, or `unknown` where it may have arrived, or 'refused' by whoever would refuse it again. False: it
+    surely was not said, and may be with the next start."""
     try:
         value = json.loads((at / 'entry.json').read_text())
         chat, thread = map(int, value['conversation']['id'].split(':'))
@@ -153,7 +166,9 @@ def tell(at):
     sent, code, _ = releases.send(ask)
     if not sent:
         say(f'it {"may not have been" if sent is None else "was not"} said in the Topic: {code or "no answer"}')
-    return sent is not False or code not in (None, 429) and code < 500  # one refused there would be again
+    if sent is None:
+        return 'unknown'
+    return sent or (code not in (None, 429) and code < 500 and 'refused')
 
 
 def ends_often(at, release):
@@ -205,8 +220,7 @@ def main(name, *args):
     try:
         release = choose(at, now)
     except releases.Silent as e:
-        silent(at, now, e)
-        time.sleep(PAUSE)
+        rest(silent(at, now, e), now)
         return 1
     if release is None:
         return 0  # stopped, and told: systemd does not start it again

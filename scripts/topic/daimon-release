@@ -233,8 +233,9 @@ def look(topic):
         with urllib.request.urlopen(f'http://{address}/v1/health', timeout=10) as answer:
             of = json.load(answer).get('release') or {}
     except (OSError, ValueError, KeyError):
-        times = (kept.get('silent') or {}).get('times')
-        why = times and f'which release can take it is not known: no answer, {times} times in a row'
+        silent = kept.get('silent')
+        why = silent and (f'which release can take it is not known, {silent["times"]} times in a row: {silent.get("why", "no answer")}. '
+                          f'{releases.TOLD[silent["told"]]}')
         return {**value, 'state': 'down: it does not answer', 'why': why, 'trying': kept.get('trying')}
     value['running'] = of.get('running')
     if refused or of.get('did_not_open'):
