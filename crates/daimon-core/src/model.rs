@@ -1738,6 +1738,10 @@ pub struct TaskEnd {
     pub evidence: String,
     /// When its owner is told, unless the harness did.
     pub due: Timestamp,
+    /// When its person was told that the harness's own run, which reads of it,
+    /// does not finish: nobody else is given it meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<Timestamp>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

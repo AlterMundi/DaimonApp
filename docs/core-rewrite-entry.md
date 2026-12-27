@@ -2462,7 +2462,9 @@ somebody closes it.
   The run in which the model reads of an end may outlast the grace. While it
   runs the adapter names that task in `reading`, and the core does not tell it:
   not after it completed (`told`), and at once where it was cut or its worker
-  went away.
+  went away. No limit of time stands for that: past `turn_max_ms` the person is
+  told once, the commission is marked (`stalled`), what waits for it (a restart
+  or a crossing) says so, and the end is still given to nobody else.
 - **Between entries.** A report travels in the obligation ledger as an event
   of a kind both engines know (`completed` for done and declined, `progress`
   for progress and blocked) with `report.state` in its body. A conversation of

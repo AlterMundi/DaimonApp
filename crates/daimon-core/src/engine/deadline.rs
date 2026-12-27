@@ -540,7 +540,7 @@ impl Core {
 }
 
 /// A duration as a person reads it.
-fn span(ms: u64) -> String {
+pub(super) fn span(ms: u64) -> String {
     let (n, unit) = match ms {
         7_200_000.. => (ms / 3_600_000, "hour"),
         60_000.. => (ms / 60_000, "minute"),

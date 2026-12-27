@@ -1421,6 +1421,61 @@ fn an_end_being_read_in_a_long_native_run_is_told_once() {
     }
 }
 
+/// However long the harness's own run reads the end of a task, the core gives
+/// it to no second one: past the longest turn the person is told of it, once.
+/// The run may still finish, at the limit or after, and nothing is given; where
+/// it is cut or its worker goes away, the core gives the end, once.
+#[test]
+fn an_end_read_for_longer_than_a_turn_may_last_is_marked_and_given_to_nobody_else() {
+    let limit = config().wait_background_grace_ms + config().turn_max_ms + 1;
+    let stalls = "has not finished in 12 hours";
+    for ends in ["at the limit", "after the mark", "cut", "worker gone"] {
+        let mut s = with(listing(true));
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "review it");
+        let (turn, _) = s.start(&sid);
+        let one = json!({ "tasks": ["review"], "ids": ["t1"] });
+        background(&mut s, &sid, one);
+        s.complete(&sid, &turn, "a subagent reviews it");
+        assert!(next(&mut s, &sid).is_none(), "it waits for the task");
+        let end = json!({ "task": "review", "id": "t1", "status": "failed" });
+        background(&mut s, &sid, json!({ "tasks": [], "ended": [end] }));
+        background(&mut s, &sid, json!({ "tasks": [], "reading": ["t1"] }));
+        s.advance(limit);
+        if ends != "at the limit" {
+            for _ in 0..3 {
+                let given = next(&mut s, &sid);
+                assert!(given.is_none(), "{ends}: {given:?}");
+                s.advance(limit);
+            }
+            assert_eq!(shown(&s, stalls), 1, "{ends}");
+            let open = s.obs().consultations;
+            let end = open[0].commission.as_ref().and_then(|m| m.ended.as_ref());
+            assert!(end.unwrap().stalled.is_some(), "{open:?}");
+        }
+        match ends {
+            "cut" => background(&mut s, &sid, json!({ "tasks": [] })),
+            "worker gone" => {
+                s.exit(&sid);
+                s.boot(&sid);
+            }
+            _ => background(&mut s, &sid, json!({ "tasks": [], "told": ["t1"] })),
+        }
+        s.advance(1);
+        let given = next(&mut s, &sid);
+        let lost = matches!(ends, "cut" | "worker gone");
+        assert_eq!(given.is_some(), lost, "{ends}: {given:?}");
+        if let Some((turn, input)) = given {
+            assert!(input.text.contains("«review»"), "{}", input.text);
+            s.complete(&sid, &turn, "seen");
+        }
+        let open = s.obs().consultations;
+        assert!(open.iter().all(|c| c.state != ConsultationState::Open));
+        s.advance(limit);
+        assert!(next(&mut s, &sid).is_none(), "{ends}: once");
+    }
+}
+
 /// A task that fails while a turn of the human runs that has nothing to do
 /// with it: that turn completes, and the task's result is still delivered.
 #[test]
