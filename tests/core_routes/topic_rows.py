@@ -986,7 +986,7 @@ def stopped_by_quota():
         wait('the answer', lambda: settled(x, 'Work two'))
         assert not given(x, 'a1cut2'), 'named with no cut'
         x.say('Work three [fixture:quota_after_work]')
-        wait('the notice of the cut', lambda: x.texts('nothing is sent again automatically'))
+        wait('the notice of the cut', lambda: x.texts('quota ran out while I was working on this'))
         x.say('Work four')
         wait('the answer', lambda: settled(x, 'Work four'))
         [prompt] = [t for t in history(x) if 'Work four' in t]
@@ -1483,7 +1483,7 @@ def told_of_failures():
         assert 'usage limit' in told and 'Your messages are kept' in told and 'once the limit resets' in told, told
         # The notice of the message itself rules on sending it again.
         assert 'send it again' not in told and 'the notice of each' in told, told
-        assert x.texts('nothing is sent again automatically'), 'no notice of the message'
+        assert x.texts('quota ran out while I was working on this'), 'no notice of the message'
         x.restart()
         x.say('Work 4 [fixture:quota_after_work]')
         time.sleep(8)

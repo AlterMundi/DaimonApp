@@ -546,12 +546,13 @@ fn recover_contexts_on(
     tx: &Connection,
     instance: &str,
     contexts: Vec<ReturnContext>,
+    moved: bool,
 ) -> Result<Vec<ReturnDispatch>> {
     let mut selected = vec![];
     let now = Utc::now().timestamp();
     for mut w in contexts {
         if let ReturnParent::Heartbeat(parent) = &w.parent
-            && super::super::heartbeat::producer::local_fence_on(tx, parent)?
+            && super::super::heartbeat::producer::local_fence_on(tx, parent, moved)?
         {
             continue;
         }
@@ -765,7 +766,7 @@ impl Store {
             contexts.extend(routed::retained(&tx, Some(human), Some(entry), true)?);
         }
         contexts.extend(foreground::retained(&tx, human, entry)?);
-        let selected = recover_contexts_on(&tx, &self.instance_id, contexts)?;
+        let selected = recover_contexts_on(&tx, &self.instance_id, contexts, self.moved(entry))?;
         tx.commit()?;
         Ok(selected)
     }
@@ -780,7 +781,7 @@ impl Store {
             .into_iter()
             .map(ReturnContext::heartbeat)
             .collect();
-        let selected = recover_contexts_on(&tx, &self.instance_id, contexts)?;
+        let selected = recover_contexts_on(&tx, &self.instance_id, contexts, self.moved(entry))?;
         tx.commit()?;
         Ok(selected)
     }
@@ -946,7 +947,11 @@ impl Store {
         r.retry_after = if r.phase == "retained_unsent" {
             if let ReturnParent::Heartbeat(parent) = &w.parent {
                 if super::super::heartbeat::producer::proven_unsent_on(&tx, &parent.native, r)? {
-                    if super::super::heartbeat::producer::local_fence_on(&tx, parent)? {
+                    if super::super::heartbeat::producer::local_fence_on(
+                        &tx,
+                        parent,
+                        self.moved(parent.entry),
+                    )? {
                         // Refusal against a local fence does not spend an attempt.
                         r.attempts = r.attempts.saturating_sub(1);
                     }

@@ -160,7 +160,7 @@ impl Cut {
         let p = load(&conn, 100, session).unwrap().unwrap();
         let control = control_on(&conn, 100, session).unwrap().unwrap();
         let now = self.x.start + self.x.minute * 60_000;
-        lane_health_on(&conn, &p, &control, None, now).unwrap()[lane]["reason"].clone()
+        lane_health_on(&conn, &p, &control, None, now, self.x.s.moved(self.x.e)).unwrap()[lane]["reason"].clone()
     }
     fn settle(&self) {
         self.x
@@ -400,4 +400,277 @@ fn a_batch_called_unsent_without_proof_ends_by_the_order_of_its_lane() {
     cut.assert_both_lanes_go_on();
     let status = cut.x.s.heartbeat_control(100, cut.x.e, H::Status).unwrap();
     assert_eq!(status["producer"]["pending"], false);
+}
+
+/// The engine flag of the Gateway, over the store of a [`Cut`].
+struct Flag {
+    _dir: tempfile::TempDir,
+    driver: daimon_engine_flag::FlagStore,
+    key: daimon_engine_flag::ConversationKey,
+}
+
+impl Flag {
+    fn new(cut: &Cut) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let flag =
+            crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
+                store: path.clone(),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                old_engine_off: false,
+                new_topic_door: None,
+            }))
+            .unwrap();
+        cut.x.s.set_engine_flag(flag.into()).unwrap();
+        Self {
+            _dir: dir,
+            driver: daimon_engine_flag::FlagStore::open(&path).unwrap(),
+            key: crate::engine_flag::key(cut.x.e),
+        }
+    }
+    /// A whole handover.
+    fn hand(&mut self, to: daimon_engine_flag::Engine) {
+        let now = crate::engine_flag::now();
+        let evidence = Some(daimon_engine_flag::WriterEvidence::NotDeclared);
+        let d = &mut self.driver;
+        let id = d.begin(&self.key, to, now, 60_000).unwrap().id;
+        d.at_rest(&id, now).unwrap();
+        d.writer_yielded(&id, evidence, now).unwrap();
+        d.exported(&id, "digest", now).unwrap();
+        d.positioned(&id, now).unwrap();
+        d.imported(&id, now).unwrap();
+        d.verified(&id, true, now).unwrap();
+        d.flip(&id, || now).unwrap();
+        d.release(&id, now).unwrap();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    Delivery,
+    Execution,
+}
+
+impl Cut {
+    /// What the old engine left unresolved is of other work, an hour ago: no
+    /// batch is open.
+    fn left(left: Left) -> Self {
+        let mut cut = Cut::new(CutAt::Sending);
+        let local = cut.returned(&cut.batch.id).local.unwrap();
+        cut.x.edit(|p| p.native_returns.clear());
+        if left == Left::Execution {
+            cut.settle();
+            return cut;
+        }
+        let conn = cut.x.s.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM bot_state WHERE key='heartbeat_execution:'||?1",
+            [local],
+        )
+        .unwrap();
+        let at = chrono::DateTime::from_timestamp_millis(cut.x.start - 3_600_000).unwrap();
+        conn.execute(
+            "UPDATE general_deliveries SET updated_at=?1",
+            [at.to_rfc3339()],
+        )
+        .unwrap();
+        drop(conn);
+        cut
+    }
+    fn assert_fenced(&mut self, left: Left) {
+        let before = self.x.batches.len();
+        // The checks count as stalled after ten minutes.
+        self.x.run(14);
+        assert_eq!(self.x.batches.len(), before, "{left:?}: nothing offered");
+        let (reason, named) = match left {
+            Left::Delivery => ("general_delivery_uncertain", json!(self.delivery)),
+            Left::Execution => ("checks_stalled", Value::Null),
+        };
+        assert_eq!(self.reason("reports"), reason);
+        assert_eq!(self.x.told("reports").last().unwrap().1, 1, "{left:?}");
+        let answer = resume_reports(&self.x);
+        assert_eq!(answer["unsettled_delivery"]["delivery_id"], named);
+    }
+}
+
+/// The new core has the conversation in another native session: what this
+/// engine left unresolved in its own says nothing about it.
+#[test]
+fn what_the_old_engine_left_unresolved_fences_only_a_conversation_it_owns() {
+    use daimon_engine_flag::Engine;
+    for left in [Left::Delivery, Left::Execution] {
+        // Moved before anything was told: nothing is, and offers go on.
+        let mut cut = Cut::left(left);
+        Flag::new(&cut).hand(Engine::New);
+        cut.x.run(12);
+        cut.assert_both_lanes_go_on();
+        assert!(
+            cut.incidents().is_empty(),
+            "{left:?}: {:?}",
+            cut.incidents()
+        );
+        assert!(resume_reports(&cut.x)["unsettled_delivery"].is_null());
+
+        // With the flag and not moved it fences, as without one.
+        let mut cut = Cut::left(left);
+        let mut flag = Flag::new(&cut);
+        cut.assert_fenced(left);
+        // The move ends the incident.
+        flag.hand(Engine::New);
+        cut.x.run(4);
+        for lane in ["messaging", "reports"] {
+            assert_eq!(cut.reason(lane), Value::Null, "{left:?} {lane}");
+            let told = cut.x.told(lane);
+            assert!(told.last().is_none_or(|t| t.1 == 2), "{lane}: {told:?}");
+        }
+        assert!(resume_reports(&cut.x)["unsettled_delivery"].is_null());
+        cut.assert_both_lanes_go_on();
+        // Back in this engine, it fences again.
+        flag.hand(Engine::Old);
+        new_incident(&cut.x, "i-3");
+        cut.assert_fenced(left);
+    }
+}
+
+/// A batch of the old engine that may have been delivered before the move
+/// holds its own lane until its order, and only that: the other goes on.
+#[test]
+fn a_batch_left_open_by_the_old_engine_holds_only_its_lane_once_moved() {
+    let mut cut = Cut::new(CutAt::Sending);
+    let (id, waiting) = (cut.batch.id.clone(), cut.waiting());
+    Flag::new(&cut).hand(daimon_engine_flag::Engine::New);
+    cut.x.run(1);
+    cut.due();
+    assert_eq!(cut.retry(), [(waiting.clone(), 2)]);
+    cut.through(&waiting);
+    let before = cut.x.batches.len();
+    cut.x.run(40);
+    assert!(cut.x.batches.len() > before, "the other lane goes on");
+    assert_eq!(cut.returned(&id).phase, "uncertain");
+    assert_eq!(cut.reason("reports"), "batch_without_outcome");
+    assert!(cut.x.told("messaging").is_empty());
+    let told = cut.incidents();
+    assert_eq!(told.len(), 1, "{told:?}");
+    let action = told[0]["action"].as_str().unwrap();
+    assert!(action.contains("heartbeat resume-lane reports"), "{action}");
+    assert!(!action.contains("settle-uncertain"), "{action}");
+    let done = resume_reports(&cut.x);
+    assert_eq!(done["ended"][0]["return_id"], id, "{done}");
+    assert!(done["unsettled_delivery"].is_null(), "{done}");
+    cut.assert_both_lanes_go_on();
+}
+
+impl Cut {
+    /// Another delivery of the general, handed to a native session.
+    fn hand_over(&self, source: &str, native: &str) -> (String, i64) {
+        let s = &self.x.s;
+        let harness = crate::execution::Harness::Claude;
+        let (record, _) = s
+            .general_delivery_capture(
+                100,
+                self.x.e,
+                "workflow_return",
+                source,
+                1,
+                harness,
+                "Batch",
+            )
+            .unwrap();
+        assert!(s.general_delivery_queue(&record.id).unwrap());
+        let local = s
+            .general_delivery_begin(&record.id, &request(self.x.e))
+            .unwrap();
+        let prepared = json!({"native_session_id":native,"native_session_scope":"a".repeat(64)});
+        assert!(
+            s.general_delivery_expose(&record.id, local, &json!({}), &prepared)
+                .unwrap()
+        );
+        (record.id, local)
+    }
+    fn finish(&self, (id, local): &(String, i64), outcome: Value) {
+        self.x
+            .s
+            .general_delivery_finish(id, *local, &outcome)
+            .unwrap();
+    }
+    fn native(&self) -> String {
+        let record = self.x.s.general_delivery(&self.delivery).unwrap().unwrap();
+        let conn = self.x.s.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT native_thread_id FROM turns WHERE id=?1",
+            [record.local_turn.unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+}
+
+/// A later completed turn of the same native session shows that it went on
+/// past an uncertain delivery, which then holds nothing.
+#[test]
+fn an_uncertain_delivery_holds_only_until_its_session_goes_on_past_it() {
+    let done = || json!({"phase":"completed","text":"Done"});
+    let mut cut = Cut::left(Left::Delivery);
+    let native = cut.native();
+    let later = cut.hand_over("later", &native);
+    cut.x.run(4);
+    assert_eq!(
+        cut.reason("reports"),
+        "general_delivery_uncertain",
+        "running"
+    );
+    cut.finish(&later, done());
+    cut.x.run(4);
+    cut.assert_both_lanes_go_on();
+    assert!(resume_reports(&cut.x)["unsettled_delivery"].is_null());
+    let phase = |cut: &Cut| {
+        cut.x
+            .s
+            .general_delivery(&cut.delivery)
+            .unwrap()
+            .unwrap()
+            .phase
+    };
+    assert_eq!(phase(&cut), "uncertain", "nothing is known of it");
+    assert_eq!(cut.x.told("reports").last().unwrap().1, 2, "resolved");
+
+    // Uncertain again as the newest: that one is what holds it.
+    let newest = cut.hand_over("newest", &native);
+    cut.finish(&newest, json!({"phase":"uncertain"}));
+    cut.x
+        .s
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE general_deliveries SET updated_at='2026-01-01T00:00:00+00:00'",
+            [],
+        )
+        .unwrap();
+    cut.delivery = newest.0;
+    new_incident(&cut.x, "i-3");
+    cut.assert_fenced(Left::Delivery);
+
+    // A turn of another native session, or generation, says nothing of it.
+    for generation in [false, true] {
+        let mut cut = Cut::left(Left::Delivery);
+        let native = if generation {
+            cut.native()
+        } else {
+            Uuid::new_v4().to_string()
+        };
+        let later = cut.hand_over("later", &native);
+        cut.finish(&later, done());
+        if generation {
+            let conn = cut.x.s.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET execution_generation='another' WHERE id=?1",
+                [later.1],
+            )
+            .unwrap();
+        }
+        cut.assert_fenced(Left::Delivery);
+    }
 }
