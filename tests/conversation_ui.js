@@ -151,7 +151,6 @@ function boot(readOnly=false,standalone=false,options={}) {
       return originals.get(url.pathname.split("/").at(-1));
     }
     if (url.pathname === "/gateway/v1/originals") {
-      if(options.listStatus)throw Object.assign(Error("List refused"),{status:options.listStatus});
       const before=Number(url.searchParams.get("before")), direction=url.searchParams.get("direction");
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
@@ -223,7 +222,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   vm.runInContext(fs.readFileSync("dashboard/web/requests.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/gateway-client.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/microphone.js", "utf8"), context);
-  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},copiesOf:who=>options.copies?.push(who),hideCopies:()=>options.copies?.push('hidden'),refuseCopies:who=>options.copies?.push('refused '+who),keepsCopy:()=>options.copies?.at(-1)==='100',pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
+  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
   if(options.continuous){
     context.window.ContinuousConversation={create(hooks){continuousHooks=hooks;return continuousSession={active:false,floor:false,originals:[],canReconnect(){return !this.active;},reconnect(){continuousCalls.push(['reconnect']);this.start();},start(){this.active=true;continuousCalls.push(['start']);hooks.onState({active:true,starting:false,floor:false,pending:false});},hold(){this.active=false;continuousCalls.push(['hold']);return options.continuousHold?.();},release:id=>continuousCalls.push(['release',id])};}};
     if(options.continuousDriver){
@@ -2196,11 +2195,11 @@ function boot(readOnly=false,standalone=false,options={}) {
   // A recording without words: why, in plain words, and one press asks again.
   const wordless=(again,phase="preparation_unconfirmed")=>({id:"clip",phase,native_binding_current:true,sequence:1,voice:{audio_sha256:"c".repeat(64)},...(again?{voice_again:again}:{})});
   const failedOnce={offered:true,why_not:null,asked:2,failure:{class:"network",exit_status:1}};
-  const clipOf=fixture=>{const list=fixture.nodes.get("#conversation-inputs");return {card:list.children[0],again:findButton(list,"Transcribe again"),copy:findButton(list,"Save a copy"),status:()=>list.children[0].children[1].textContent};};
+  const clipOf=fixture=>{const list=fixture.nodes.get("#conversation-inputs");return {card:list.children[0],again:findButton(list,"Transcribe again"),status:()=>list.children[0].children[1].textContent};};
   {
     const options={loseRecovery:true,voiceAgain:{phase:"preparing",voice_again:{...failedOnce,offered:false,why_not:"preparing",asked:3}}};
     const page=boot(false,false,options);page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();
-    const clip=clipOf(page);assert.equal(clip.again.hidden,false);assert.equal(clip.copy.hidden,true,"No copy on this device, none is offered");
+    const clip=clipOf(page);assert.equal(clip.again.hidden,false);
     assert.equal(clip.status(),"Your recording is saved, but it was not sent: it has no words yet. The transcription service could not be reached.");
     await clip.again.handlers.click();assert.match(clip.status(),/not confirmed. You can press again: it is not transcribed twice/);assert.equal(clip.again.hidden,false);
     await clip.again.handlers.click();
@@ -2212,7 +2211,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     page.ui.stop();
   }
   for(const [again,said] of [[{offered:false,why_not:"held",asked:0,failure:null},/could not be transcribed\. Transcribing is on hold for now/],
-      [{offered:false,why_not:"original_missing",asked:0,failure:{class:"timeout",exit_status:null}},/^This recording was not sent: it has no words\. The transcription took too long\. Its audio is no longer on the server, and there is no copy on this device/],
+      [{offered:false,why_not:"original_missing",asked:0,failure:{class:"timeout",exit_status:null}},/^This recording was not sent: it has no words\. The transcription took too long\. Its audio is no longer on the server\. To send it, record it again/],
       [{offered:false,why_not:"live_receipt_missing",asked:0,failure:null},/cannot be transcribed again/],
       [{offered:false,why_not:"a_later_reason",asked:0,failure:{class:"a_later_class"}},/could not be transcribed\. It cannot be transcribed again now/],
       [undefined,/^Recording saved; transcription unconfirmed/]]){
@@ -2232,7 +2231,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   {
     const page=boot();page.originals.set("clip",{...wordless(failedOnce),target:"claude"});await page.ui.refresh();
     const clip=clipOf(page);assert.match(clip.status(),/service could not be reached/);assert.equal(clip.again.hidden,false);
-    page.originals.set("clip",{...wordless({offered:false,why_not:"original_missing",asked:2,failure:null}),target:"claude"});await page.ui.refresh();assert.match(clip.status(),/no copy on this device/);
+    page.originals.set("clip",{...wordless({offered:false,why_not:"original_missing",asked:2,failure:null}),target:"claude"});await page.ui.refresh();assert.match(clip.status(),/record it again/);
     page.originals.set("clip",{...wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"),target:"claude"});await page.ui.refresh();
     assert.equal(clip.status(),"Confirming transcript…");page.ui.stop();
   }
@@ -2259,21 +2258,6 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.match(card.children[1].textContent,/could not be reached/);const read=page.statusReads.length;
     await page.ui.refresh();assert.equal(page.statusReads.length,read,"A settled one is not read again");
     assert.equal(page.recoveryPosts.length,0,"Following it asks for nothing");page.ui.stop();
-  }
-  // The kept copies follow the person: named by the entry, gone with the access.
-  {
-    const options={capture:true,copies:[],inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]},page=boot(false,false,options);
-    page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();const clip=clipOf(page);
-    assert(options.copies.length&&options.copies.every(who=>who==="100"));
-    assert.match(clip.status(),/A copy is also kept on this device/);assert.equal(clip.copy.hidden,false);
-    page.originals.set("clip",wordless({offered:false,why_not:"original_missing",asked:2,failure:null}));await page.ui.refresh();
-    assert.match(clip.status(),/no longer on the server.*The copy on this device is the only one left\. Press Save a copy/);assert.equal(clip.copy.hidden,false);
-    page.failPage("TypeError");await page.ui.refresh();assert(!options.copies.includes("hidden"),"A lost connection is not a lost access");
-    page.failPage("Denied",401);await page.ui.refresh();assert.equal(options.copies.at(-1),"hidden");
-    options.copies.length=0;await page.ui.refresh();options.listStatus=401;await page.ui.refresh();
-    assert(!options.copies.some(what=>what.startsWith("refused")),"A session that ran out refuses nobody");
-    options.listStatus=undefined;await page.ui.refresh();options.listStatus=403;await page.ui.refresh();
-    assert(options.copies.includes("refused 100"));page.ui.stop();
   }
   // Offered in the list, refused when asked: the reason shows and nothing was used up.
   {
