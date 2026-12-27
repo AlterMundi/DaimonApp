@@ -1020,7 +1020,10 @@ stopped.
   steps, is only named by its path.
 - **Who may read:** the session of the conversation, its own record only, in
   any turn. One kept for a project reads neither its parent's nor another
-  project's, and its parent reads none of theirs. What one person alone may see is given only in a turn that nobody
+  project's, and its parent reads none of theirs. A conversation whose own
+  project was changed reads what it did for the earlier ones too, each session
+  and fragment with the project its turn worked for, and none where it had
+  none (ADR 0013). What one person alone may see is given only in a turn that nobody
   else reads; elsewhere the answer counts it. Such a turn has only their
   private messages or, where the home is their own private chat
   (`CoreConfig::shown_to`), only their own words answered there, or none and

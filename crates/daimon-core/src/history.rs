@@ -171,6 +171,8 @@ struct Ran {
     cut: Option<&'static str>,
     parts: Vec<(String, Option<Audience>)>,
     originals: Vec<OriginalId>,
+    /// The project it worked for, if any.
+    project: Option<String>,
 }
 
 /// Who may read a fragment.
@@ -519,9 +521,9 @@ impl<'a> Record<'a> {
 
     fn head_of(&self, f: &Fragment) -> String {
         let turn = f.turn.as_ref();
-        let session = turn.and_then(|t| self.turns.get(t)).map(|t| &t.session);
-        let place = match (session, turn) {
-            (Some(s), Some(t)) => format!(" [session {s}, turn {t}]"),
+        let ran = turn.and_then(|t| self.turns.get(t));
+        let place = match (ran, turn) {
+            (Some(r), Some(t)) => format!(" [session {}, turn {t}{}]", r.session, r.of_project()),
             _ => " [in no turn]".into(),
         };
         let at = when(f.at);
@@ -583,6 +585,11 @@ impl<'a> Record<'a> {
                     let _ = write!(out, ", {n} turns, from {} to {}", when(*a), when(*b));
                 }
                 None => out.push_str(", no turn"),
+            }
+            // A session is of the project of its turns (ADR 0013).
+            let mut of = self.turns.values().filter(|t| t.session == s.id);
+            if let Some(ran) = of.find(|t| t.project.is_some()) {
+                out.push_str(&ran.of_project());
             }
             out.push_str(".\n");
             let previous = all.iter().find(|p| p.revision < s.revision);
@@ -774,7 +781,17 @@ impl Ran {
             cut,
             parts: parts.into_iter().map(|p| (p.text, p.audience)).collect(),
             originals: t.originals,
+            project: t.project.map(|p| p.id),
         }
+    }
+
+    /// Whose work it was, to go on a line. A conversation can be given
+    /// another project, and what it did for the one before is still read.
+    fn of_project(&self) -> String {
+        let of = self.project.as_deref();
+        of.map_or_else(String::new, |p| {
+            format!(", for project {}", margin::name(p))
+        })
     }
 
     /// What it wrote, where nothing of it went out as an answer. A part that

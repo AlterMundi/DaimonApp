@@ -1940,6 +1940,51 @@ fn about(query: &str) -> daimon_core::contract::HistoryAsk {
     }
 }
 
+/// A conversation that is given another project still reads all its record when
+/// it asks for it, and each session and each thing found says which project it
+/// was for. What had no project says none.
+#[test]
+fn what_was_said_for_another_project_is_read_with_its_name() {
+    let mut s = Sim::with(with(3), Store::memory().unwrap(), caps());
+    let first = s.conversation("s", "x");
+    s.say("s", "the harbour of before");
+    s.serve(&first, "said before");
+    let (alpha, _) = moved(&mut s, &first, Some("alpha"));
+    s.say("s", "the harbour in the north");
+    let of_alpha = s.serve(&alpha, "said there");
+    let (beta, _) = moved(&mut s, &alpha, Some("beta"));
+    s.say("s", "and the harbour now?");
+    let (turn, ..) = begin(&mut s, &beta);
+
+    let line = |said: &str, start: &str| {
+        let found = said.lines().find(|l| l.contains(start));
+        found
+            .unwrap_or_else(|| panic!("no {start}: {said}"))
+            .to_owned()
+    };
+    let list = daimon_core::contract::HistoryAsk::default();
+    let said = recalled(&mut s, &beta, Some(&turn), list.clone()).unwrap();
+    let of = |sid: &SessionId| line(&said, &format!("- {sid} ("));
+    assert!(of(&alpha).ends_with(", for project alpha."), "{said}");
+    assert!(of(&beta).ends_with(", for project beta."), "{said}");
+    assert!(!of(&first).contains("for project"), "{said}");
+
+    let found = recalled(&mut s, &beta, Some(&turn), about("harbour")).unwrap();
+    assert!(found.contains("the harbour in the north"), "{found}");
+    let head = line(&found, &format!("turn {of_alpha}"));
+    assert!(head.contains("for project alpha]"), "{found}");
+    let head = line(&found, &format!("[session {first},"));
+    assert!(!head.contains("for project"), "{found}");
+
+    let whole = daimon_core::contract::HistoryAsk {
+        session: Some(alpha.0.clone()),
+        ..list
+    };
+    let read = recalled(&mut s, &beta, Some(&turn), whole).unwrap();
+    assert!(read.contains("said there"), "{read}");
+    assert!(read.contains("for project alpha]"), "{read}");
+}
+
 /// #2020 with #1784: the record of a project's conversation is its own. It is
 /// stored apart, and neither the parent's, private or not, nor another
 /// project's is read there, nor any of theirs in the parent.
