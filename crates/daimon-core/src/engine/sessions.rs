@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::Core;
 use super::continuity::when;
+use super::control::READ_BEFORE;
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, SessionId, Timestamp};
@@ -183,13 +184,8 @@ impl Core {
         let native = replaced
             .and_then(|s| s.native_session.as_deref())
             .map_or_else(String::new, |n| format!(": native session {n}"));
-        let transcript = replaced
-            .and_then(|s| s.transcript.as_deref())
-            .map_or_else(String::new, |p| {
-                format!(" Its transcript is kept at {p}; read it when that work is needed.")
-            });
         format!(
-            "The owner bound this conversation back to this native session at {}. After your last turn here another one served it{native}, and what happened there is not in your context.{transcript}\nBelow is the Gateway's record, verbatim and trimmed, the time of the other session included. Do not ask again for what the human already decided, and treat their requests as theirs.\n",
+            "The owner bound this conversation back to this native session at {}. After your last turn here another one served it{native}, and what happened there is not in your context. {READ_BEFORE}\nBelow is the Gateway's record, verbatim and trimmed, the time of the other session included. Do not ask again for what the human already decided, and treat their requests as theirs.\n",
             when(bound.at)
         )
     }

@@ -1899,6 +1899,7 @@ impl<B: Backend> Driver<B> {
                             (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                         }
                         ControllerReply::WhichMessage { messages } => (false, which(messages)),
+                        ControllerReply::History { read, text } => (*read, text.clone()),
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
                 }
@@ -3359,6 +3360,7 @@ impl<B: Backend> Driver<B> {
                     }
                 },
                 "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+                "history" => ControllerOp::History(crate::mcp::history_ask(args)),
                 other => {
                     let _ =
                         reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));

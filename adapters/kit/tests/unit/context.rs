@@ -106,7 +106,7 @@ fn every_harness_profile_gets_the_same_base_context() {
         assert!(at(&format!("version {version}")) > 0);
         assert!(at("\"BrainStorm\" (160773344:492442)") > 0);
         assert!(at("Workspace: /var/lib/daimon-brainstorm/workspace.") > 0);
-        assert!(at("topic_history has no counterpart here yet") > 0);
+        assert!(at("read with the daimon server's history tool") > 0);
         // The wrapper is never named; without the write route, none.
         assert!(at(&format!("- {DMK_NO_WRITE}")) > 0);
         assert!(!text.contains("/opt/dmk"));

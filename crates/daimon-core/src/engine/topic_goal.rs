@@ -485,6 +485,36 @@ impl Core {
         conversation: &ConversationId,
         turn: Option<&Turn>,
     ) -> Option<Author> {
+        self.last_heard(conversation, turn, |o| self.words_of_another(o))
+    }
+
+    /// The same for who may read what is private: a request that does not
+    /// record whose words it stands on counts as another's too.
+    pub(super) fn may_act_for_another(&self, turn: &Turn) -> bool {
+        let unknown = |o: &Original| {
+            let consultation = || self.state.consultations.get(o.consultation.as_ref()?);
+            let request = match &o.author {
+                Author::Session { .. } => true,
+                Author::Conversation { .. } => consultation().is_some_and(|c| c.request == o.id),
+                // As the old engine's requests came.
+                Author::Module { name } => name.starts_with("session_request "),
+                _ => false,
+            };
+            (request && !self.words_of_the_person(o)).then(|| o.effective_author())
+        };
+        let heard = |o: &Original| self.words_of_another(o).or_else(|| unknown(o));
+        self.last_heard(&turn.conversation, Some(turn), heard)
+            .is_some()
+    }
+
+    /// Whoever `another` says that wrote the words that are not the person's,
+    /// up to `turn`, if they came after or with the person's last ones.
+    fn last_heard(
+        &self,
+        conversation: &ConversationId,
+        turn: Option<&Turn>,
+        another: impl Fn(&Original) -> Option<Author>,
+    ) -> Option<Author> {
         let mut turns: Vec<&Turn> = (self.state.turns.values())
             .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
             .filter(|t| turn.is_none_or(|now| (t.started_at, &t.id) <= (now.started_at, &now.id)))
@@ -503,7 +533,7 @@ impl Core {
             let others = (t.originals.iter().chain(sent.map(|a| &a.original)))
                 .filter_map(original)
                 .filter(|o| !self.words_of_the_person(o))
-                .filter_map(|o| Some((o.receipts.reception, self.words_of_another(o)?)))
+                .filter_map(|o| Some((o.receipts.reception, another(o)?)))
                 .max_by_key(|(at, _)| *at);
             if let Some((_, by)) = others {
                 return Some(by);
