@@ -103,6 +103,7 @@ def until(what, seconds=20):
 
 class Case(unittest.TestCase):
     def setUp(self):
+        own_manager.guard()  # also when it is imported
         held = tempfile.TemporaryDirectory(prefix='quiet-')
         self.addCleanup(held.cleanup)
         self.home = pathlib.Path(held.name)
@@ -325,7 +326,7 @@ exec REAL "$@"
         (copy / 'deploy-topic.sh').write_text(script.replace('SECONDS + 200', 'SECONDS + 4'))
         closing = f'closing-{self.unit}'
         self.addCleanup(ctl, 'stop', closing)
-        self.tool('systemd-run', f'REAL --user --collect --quiet --unit={closing} /bin/sleep 600; echo {self.group()} >AT/stopping; for p in $(cat {self.group()}/cgroup.procs); do kill -STOP $p; done; exec REAL "$@"\n')
+        self.tool('systemd-run', f'REAL --user --collect --quiet --unit={closing} /bin/sleep 600; for p in $(cat {self.group()}/cgroup.procs); do echo "$p $(sed "s/.*) //" /proc/$p/stat | cut -d" " -f20)" >>AT/stopping; kill -STOP $p; done; exec REAL "$@"\n')
         before, p = self.pids(), self.asked('--close', copy / 'deploy-topic.sh')
         self.assertEqual(p.wait(timeout=90), 5, (self.at / 'said').read_text())
         self.assertIn('not known', (self.at / 'said').read_text())
@@ -345,22 +346,138 @@ REAL --user --wait --collect --quiet /bin/systemctl --user daemon-reload; exec R
         (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + 'print(int(stopped))\n')
         before = self.pids()
         code, said = self.deploy('--close')
-        self.assertEqual((code, self.pids(), self.stopped(), (self.at / 'stopping').exists()), (3, before, True, True), said)
+        self.assertEqual((code, self.pids(), self.stopped(), (self.at / 'stopping').exists()), (5, before, True, True), said)
         self.assertEqual(self.deploy('--again')[0], 0)
         self.assertEqual((self.pids(), self.stopped(), (self.at / 'stopping').exists()), (before, False, False))
         self.nothing_is_left()
 
-    def test_one_that_was_left_down_goes_on(self):
+    def test_only_one_that_owes_a_start_is_started(self):
         ctl('stop', self.unit, self.relay)
-        (self.at / 'stopping').touch()
-        self.assertEqual(self.deploy('--again')[0], 0)
+        for owed, down in ((None, True), ('', True), ('1 1\n', True), ('restart\n', False)):
+            with self.subTest(owed=owed):
+                if owed is not None:
+                    (self.at / 'stopping').write_text(owed)
+                self.assertEqual(self.deploy('--again')[0], 0)
+                self.assertEqual((self.pids() == ['0', '0'], '0' in self.pids(), (self.at / 'stopping').exists()), (down, down, False))
+
+    def again(self):
+        """The tick of the opener, on this Topic."""
+        done = subprocess.run([sys.executable, '-B', '-c', f"""
+import pathlib, sys; sys.path.insert(0, {str(HERE)!r}); import open_topic as o
+h = o.Host.__new__(o.Host); h.troubles = []; h.releases = pathlib.Path({str(self.home / 'releases')!r}); h.again(); print(h.troubles)"""],
+                              env=self.env(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip().splitlines()[-1]
+
+    def test_one_that_a_person_stops_after_a_busy_act_stays_down(self):
+        (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + 'print(int(stopped))\n')
+        self.assertEqual(self.deploy('--close')[0], 3)
+        self.assertFalse((self.at / 'stopping').exists())
+        ctl('stop', self.unit, self.relay)
+        self.assertEqual((self.again(), self.pids()), ('[]', ['0', '0']))
+
+    def test_what_somebody_else_paused_stays_so(self):
+        """The next entry, in the same cgroup; what is owed names the processes of the one before."""
+        was = self.pids()[0]
+        born = pathlib.Path(f'/proc/{was}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        ctl('restart', self.unit)
+        until(lambda: self.pids()[0] not in ('0', was))
+        main = int(self.pids()[0])
+        os.kill(main, signal.SIGSTOP)
+        (self.at / 'stopping').write_text(f'{was} {born}\n{main} {born}\n')  # and its number, had it been given again
+        self.assertEqual((self.again(), self.members()[main], self.pids()[0]), ('[]', 'T', str(main)))
+        self.assertFalse((self.at / 'stopping').exists())
+
+    def test_one_that_took_its_place_at_the_last_look_is_not_let_go(self):
+        self.holds()
+        was, p = self.pids()[0], self.asked('--close')
+        until((self.at / 'barrier').exists)
+        (self.at / 'up').unlink()
+        ctl('restart', self.unit)
+        until((self.at / 'up').exists)
+        main = int(self.pids()[0])
+        self.assertNotIn(str(main), ('0', was))
+        (self.at / 'begin.new').write_text('send')
+        (self.at / 'begin.new').rename(self.at / 'begin')
+        until((self.at / 'begun').exists)
+        os.kill(main, signal.SIGSTOP)
+        (self.at / 'release').touch()
+        self.assertEqual(p.wait(timeout=60), 3, (self.at / 'said').read_text())
+        self.assertEqual((self.members()[main], (self.at / 'stopping').exists()), ('T', False))
+        os.kill(main, signal.SIGCONT)
+        (self.at / 'go').touch()
+        self.assertEqual(until(lambda: (self.at / 'ended').exists() and (self.at / 'ended').read_text()), 'once ')
+        self.nothing_is_left()
+
+    def test_a_close_whose_end_left_the_next_start_held_is_not_told_as_done(self):
+        self.restarts('always', 0.1)
+        self.tool('systemd-run', 'args=(); for a in "$@"; do case "$a" in ExecStopPost=*) a=ExecStopPost=/bin/false;; esac; args+=("$a"); done; exec REAL "${args[@]}"\n')
+        code, said = self.deploy('--close')
+        self.assertEqual((code, self.pids()[0], 'restart' in (self.at / 'stopping').read_text()), (5, '0', True), said)
+        self.assertEqual(self.again(), '[]')
         self.assertNotIn('0', self.pids())
         self.assertFalse((self.at / 'stopping').exists())
+        self.nothing_is_left()
+
+    def test_what_cannot_be_taken_away_is_said_and_stays_owed(self):
+        """The condition of a stop of before: its file cannot be removed, or systemd is not told that it was."""
+        for tool, text, runs in (('rm', '[[ "$*" = *closing.conf* ]] && exit 1; exec REAL "$@"\n', False),
+                                 ('systemctl', '[[ "$*" = *daemon-reload* ]] && exit 1; exec REAL "$@"\n', True)):
+            with self.subTest(fails=tool):
+                if not runs:
+                    ctl('stop', self.unit, self.relay)
+                before = self.pids()
+                (UNITS / f'{self.unit}.service.d').mkdir()
+                (UNITS / f'{self.unit}.service.d/closing.conf').write_text('[Service]\nExecCondition=/bin/false\n')
+                ctl('daemon-reload')
+                (self.at / 'stopping').write_text('restart\n')
+                self.tool(tool, text)
+                self.assertIn('could not be taken away', self.again())
+                self.assertEqual((self.pids(), (self.at / 'stopping').read_text()), (before, 'restart\n'))
+                (self.home / 'tools' / tool).unlink()
+                self.assertEqual(self.again(), '[]')
+                self.assertNotIn('0', self.pids())
+                self.assertFalse((self.at / 'stopping').exists())
+                self.nothing_is_left()
+
+    def test_one_that_does_not_run_after_its_start_is_said_and_stays_owed(self):
+        ctl('stop', self.unit, self.relay)
+        (self.at / 'stopping').write_text('restart\n')
+        self.tool('systemctl', '[[ "$*" = *" start "* ]] && exit 0; exec REAL "$@"\n')
+        self.assertIn('not known', self.again())
+        self.assertTrue((self.at / 'stopping').exists())
+
+    def test_a_close_that_is_cut_before_its_end_owes_a_start_and_a_whole_one_does_not(self):
+        self.tool('systemctl', 'if [[ "$*" = *" disable "* ]]; then kill -KILL $PPID; exit 1; fi; exec REAL "$@"\n')
+        self.assertEqual(self.deploy('--close')[0], -signal.SIGKILL)
+        self.assertEqual(self.pids(), ['0', '0'])
+        (self.home / 'tools/systemctl').unlink()
+        self.assertEqual(self.again(), '[]')
+        self.assertNotIn('0', self.pids())
+        until(lambda: self.active() == 'active')
+        time.sleep(1)
+        self.assertEqual(self.deploy('--close')[0], 0)
+        self.assertFalse((self.at / 'stopping').exists())
+        self.assertEqual((self.again(), self.pids()), ('[]', ['0', '0']))
+
+    def test_none_of_these_writes_a_unit_where_the_manager_is_not_its_own(self):
+        """With a runtime directory of its own that has no manager: whatever it did, that of a host would not see it."""
+        run = self.home / 'no-manager'
+        run.mkdir()
+        env = {k: v for k, v in os.environ.items() if k not in ('OWN_MANAGER', 'DBUS_SESSION_BUS_ADDRESS')} | {'XDG_RUNTIME_DIR': str(run)}
+        journeys = HERE.parent.parent / 'tests/core_journeys'
+        for at, code in ((HERE, 'import unittest; unittest.main(module="quiet_stop_test", argv=["x", "Case.test_one_at_rest_is_closed_and_starts_again"])'),
+                         (journeys, 'import sys; sys.argv = ["x", "/nowhere/daimon-test-entry", "/nowhere/daimon-reference-adapter"]; import j_unit; j_unit.Unit.start(None)')):
+            with self.subTest(at=at.name):
+                done = subprocess.run([sys.executable, '-B', '-c', code], cwd=at, env=env, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn('refused: this test needs', done.stderr)
+                self.assertEqual(list(run.rglob('*')), [])
 
     def test_what_is_stopped_is_let_go_by_its_owner_and_in_one_other_place(self):
         code = [line.split('#')[0] for line in (HERE / 'deploy-topic.sh').read_text().splitlines()]
         calls = [i for i, line in enumerate(code) if 'let_go' in line and 'let_go()' not in line]
-        self.assertEqual([code[i].strip() for i in calls], ['[ "$1" = --let-go ] && { let_go; exit 0; }', 'let_go'])
+        self.assertEqual([code[i].strip() for i in calls], ['[ "$1" = --let-go ] && { let_go; exit; }', 'let_go || { log "what a stop of before left (its next start held, or some process of it stopped) could not be taken away; nothing else changed"; exit 5; }'])
         self.assertIn('closer_down ||', code[calls[1] - 1])
 
     def test_no_cgroup_is_frozen_by_anything_here(self):

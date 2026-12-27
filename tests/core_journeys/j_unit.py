@@ -34,6 +34,7 @@ def systemctl(*args):
 
 class Unit(Rig):
     def start(self, program=None):
+        own_manager.guard()
         self.unit = f'daimon-journey-{uuid.uuid4().hex[:12]}'
         done = subprocess.run(['systemd-run', '--user', f'--unit={self.unit}', '--collect', '-p', 'Restart=on-failure', '-p', 'KillMode=process',
                                str(program or BIN / 'daimon-entry'), str(self.root / 'entry.json')],

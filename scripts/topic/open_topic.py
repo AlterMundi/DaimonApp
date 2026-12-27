@@ -605,7 +605,7 @@ class Host:
         return True
 
     def again(self):
-        """Every Topic with a stop that did not end well or whose end nobody saw, also one set up by hand: who asked may not know, or not have lived. It goes on."""
+        """Every Topic whose stop still owes something, also one set up by hand: who asked may not know, or not have lived. What it owes is settled, and no more."""
         for path in sorted(STATE.glob('daimon-*/stopping')):
             at, name = path.parent, path.parent.name.removeprefix('daimon-')
             try:

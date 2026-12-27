@@ -1504,7 +1504,8 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   The processes and never the cgroup: systemd starts what it starts of a unit inside it and waits for that, so a frozen one hangs the manager of all.
   A turn, a send or a continuation that began before is seen in the store, which the entry writes first; after it none can begin. The
   relay is stopped last. A unit of its own does it (`closing-daimon-N`) and is the only one that lets go what it stopped, however it ends; nobody starts
-  the entry before that unit is down. If that end is not seen (exit 5), or it did not end well, the next tick of `open_topic.py` goes on with the Topic (`--again`), also with one set up by hand. No other thing stops an entry: a main process of 0
+  the entry before that unit is down. What a stop owes is in `STATE/stopping` until it is settled: the processes that it stopped, by PID and start, which alone are let go, and, from just before
+  the end of the entry until the act is complete, `restart`. If that end is not seen or left something (exit 5), or who asked did not live, the next tick of `open_topic.py` settles it (`--again`), also for a Topic set up by hand; one that owes no start is never started. No other thing stops an entry: a main process of 0
   is not a stop, as it is so between two starts too. Down is inactive or failed with no job in the queue (`releases.py`, `state`). For one between two
   starts the next one is held by a condition in the runtime directory, for 60 s at most: it comes down, or it runs and is looked at like any other, or it is
   left as it was. The harness rule stands in both readings: for Claude and Codex

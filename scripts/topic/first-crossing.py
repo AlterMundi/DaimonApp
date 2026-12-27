@@ -182,7 +182,7 @@ class Topic:
         (self.at / 'release.json').unlink(missing_ok=True)
         ctl('reset-failed', *self.units)
         ctl('enable', *self.units)
-        self.deploy('--again')
+        ctl('start', *self.units)
         until, seen, last = time.monotonic() + 60, 0, None
         while seen < 5 and time.monotonic() < until:  # the same two processes for 5 s: one that is started again and again does not run
             time.sleep(1)

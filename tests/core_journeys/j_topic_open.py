@@ -231,7 +231,8 @@ elif verb == 'show':
     main = pid(names[0])
     if 'ControlGroup' in props:
         members(names[0], main)
-    said = {'ControlGroup': f'/../../..{group(names[0])}' if supervised(names[0]) else '', 'MainPID': main, 'Job': '', 'Restart': 'on-failure',
+    held = pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / f'systemd/user/{names[0]}.service.d/closing.conf'
+    said = {'DropInPaths': held if held.exists() else '', 'ControlGroup': f'/../../..{group(names[0])}' if supervised(names[0]) else '', 'MainPID': main, 'Job': '', 'Restart': 'on-failure',
             'ActiveState': 'active' if main else 'activating' if supervised(names[0]) else 'inactive'}
     print('\n'.join(str(said[p]) if '--value' in given else f'{p}={said[p]}' for p in props))
 elif verb == 'cat':
