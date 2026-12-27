@@ -2465,6 +2465,15 @@ somebody closes it.
   went away. No limit of time stands for that: past `turn_max_ms` the person is
   told once, the commission is marked (`stalled`), what waits for it (a restart
   or a crossing) says so, and the end is still given to nobody else.
+
+  A release from before this needs nothing for a way back
+  (`tests/core_routes/wake_crossing.py`). A crossing waits for that work and for
+  the run that reads of it. Where the entry was killed instead, the earlier one
+  finds the task on record with no process, and tells its end once; it does not
+  read `stalled`. The `history` tool stores nothing. One limit is that release's
+  own, also with no other: a native session of Antigravity that was killed while
+  it worked never says again that it rests, so its turns there last until a
+  person's `/stop`. This release goes on in that same session.
 - **Between entries.** A report travels in the obligation ledger as an event
   of a kind both engines know (`completed` for done and declined, `progress`
   for progress and blocked) with `report.state` in its body. A conversation of
