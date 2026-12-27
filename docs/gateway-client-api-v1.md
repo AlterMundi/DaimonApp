@@ -102,6 +102,15 @@ table; the page's existing request function keeps credentials, CSRF, timeouts
 and error handling. Image, files, route, retry, voice, uploads, draft, Telegram
 observation, trace text and workspace routes stay where they are.
 
+`POST /api/interaction/inputs/{id}/voice-again` with `{binding, audio_sha256,
+asked}` asks for a new transcription of a retained recording ("Transcribe
+again", docs/interaction-v02.md). The page sends the `asked` it showed and never
+raises it, so repeating the request after an error is safe. It answers what the
+input status answers. The page orders what it reads by attempt, not by arrival,
+and reads a recording still being transcribed by its id once newer messages
+push it off the list. A Gateway without `voice_again:"v1"` gets no request (409).
+A new transcription uses the server's original.
+
 ### Owner-local binding
 
 Owner-local adapters that already hold the paired owner's authority use the same

@@ -1125,6 +1125,9 @@ window.Conversation = (() => {
       closed_by_move:"Saved · closed without being processed",
     })[phase]??"";
     const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? portableDeliveryText(writtenOf(value.id)?.portable_phase) ?? retainedText(value.phase) : value.retired ? "Saved from an earlier conversation binding."
+      // A recording without words was delivered to nobody yet, whoever it is for.
+      : value.voice&&value.voice_again&&value.phase==="preparation_unconfirmed" ? voiceAgainText(value.voice_again)
+      : value.voice&&value.target==="claude"&&value.phase==="preparing" ? "Confirming transcript…"
       // Gateway may take it up again after the limit or not: say what holds in both.
       : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit,value.target==="claude"&&["claude_rejected","retained_unsent"].includes(value.phase))
       : (limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) ? routeText(value.routing)
@@ -1135,6 +1138,19 @@ window.Conversation = (() => {
           reselection:"This attempt did not submit the message. Select the image again, then send.", not_submitted:`Not sent. ${value.refusal||"The Gateway refused this message."}`, answered:"Answer recorded for the selected question. Work may continue.",
           journaled:"Sent to your conversation. Its answer will appear here.", retained_unsent:"Saved; not sent.", uncertain:"Saved; delivery unconfirmed. Check status."})[value.phase]
         || "Submission unconfirmed. Check status before sending this message again.";
+    // Why a recording has no words, and why it cannot be transcribed again now.
+    function voiceAgainText(again) {
+      const failed={timeout:"The transcription took too long.",network:"The transcription service could not be reached.",quota:"The transcription service reached its usage limit.",
+        refusal:"The transcription service refused it.",silence:"No words were heard in it."}[again.failure?.class]||"It could not be transcribed.";
+      const refused=again.offered===true?"":{preparing:" It is being transcribed.",silence:" It has no sound, so there is nothing to transcribe.",
+        conversation_changed:" It belongs to an earlier conversation, so it cannot be transcribed again here.",
+        held:" Transcribing is on hold for now. It will be possible again by itself.",moving:" This conversation is being moved. It will be possible again by itself.",
+        owner_unreadable:" The conversation cannot take it right now. Check its status in a while.",not_configured:" No transcription service is set up for it.",
+        attachment_missing:" A picture or file sent with it is gone, so it cannot be transcribed again.",live_receipt_missing:" It was transcribed while you spoke and those words did not arrive. It cannot be transcribed again.",
+        live_voice:" Recover it from the voice conversation."}[again.why_not]||" It cannot be transcribed again now.";
+      if(again.why_not==="original_missing")return `This recording was not sent: it has no words. ${failed} Its audio is no longer on the server. To send it, record it again.`;
+      return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}`;
+    }
     function subscriptionLimitText(limit,untaken=false) {
       const window=limit.window==="five_hour" ? "5-hour usage limit"
         : ["seven_day","seven_day_opus","seven_day_sonnet"].includes(limit.window) ? "weekly usage limit" : "usage limit";
@@ -1284,6 +1300,21 @@ window.Conversation = (() => {
       card.retry.disabled=!!card.retryBusy || !!card.retryNeedsCheck;
       if(card.retryNeedsCheck)card.check.hidden=false;
     }
+    // Where a recording stands among its attempts, whenever it was read: an
+    // attempt that failed is past its preparation, and its words are past every
+    // attempt. Undefined where Gateway does not count them.
+    function voiceStep(value) {
+      if(!value.voice||!value.phase)return;
+      if(value.voice.transcription)return Infinity;
+      if(!["preparing","preparation_unconfirmed"].includes(value.phase))return;
+      const asked=value.voice_again?.asked;
+      return Number.isInteger(asked)?asked*2+(value.phase==="preparation_unconfirmed"?1:0):undefined;
+    }
+    function renderVoiceAgain(card) {
+      const value=card.value,waiting=!!value.voice&&value.phase==="preparation_unconfirmed";
+      card.voiceAgain.hidden=readOnly||value.read_only===true||!waiting||value.voice_again?.offered!==true||!card.voiceEntry||card.voiceEntry!==binding;
+      card.voiceAgain.disabled=!!card.voiceAgainBusy;
+    }
     const composerCheck=$("#conversation-send-check");
     function syncComposerRecovery(){
       if(!composerCheck)return;
@@ -1417,7 +1448,7 @@ window.Conversation = (() => {
         const text = node("div", "", "reply-text"), status = node("p", "", "reply-status");
         const check = node("button", "Check status / read message"); check.type = "button";
         const retry = node("button", "Retry this same message"); retry.type = "button"; retry.hidden = true;
-        const actions = node("div", undefined, "reply-actions"); actions.append(check,retry);const copy=copyButton(async()=>{
+        const actions = node("div", undefined, "reply-actions"); const voiceAgain=node("button","Transcribe again");voiceAgain.type="button";voiceAgain.hidden=true;actions.append(check,retry);const copy=copyButton(async()=>{
           const selected=card.value,owned=inputGeneration;
           const valid=()=>inputGeneration===owned && inputs.get(selected.id)===card;
           if(!valid())throw Error("Message changed. Try again.");
@@ -1458,7 +1489,7 @@ window.Conversation = (() => {
         box.dataset.inputId=value.id;
         const time=node("time",undefined,"message-time");
         box.append(text,status,actions,routeBox,imageButton,imageView,...(timeline?[]:[trace]),time);
-        card = {box,text,time,actions,imageButton,imageView,status,check,retry,value,observed,continueButton,routeBox,select,routeButton,routeNote,trace,traceSummary,traceState,traceContent,traceRefresh,traceText:new Map()};
+        card = {box,text,time,actions,voiceAgain,imageButton,imageView,status,check,retry,value,observed,continueButton,routeBox,select,routeButton,routeNote,trace,traceSummary,traceState,traceContent,traceRefresh,traceText:new Map()};
         trace.addEventListener("toggle",()=>trace.open&&readTrace(card));
         traceRefresh.addEventListener("click",()=>readTrace(card));
         continueButton.addEventListener("click",()=>card.value.continuation&&selectFocus(card.value.continuation,`#${card.value.routing?.label||"session"}`));
@@ -1497,8 +1528,30 @@ window.Conversation = (() => {
             if (e.status === 401 || e.status === 403) failed(e);
           } finally {card.retryBusy=false;renderRetry(card);}
         });
+        actions.append(voiceAgain);
+        voiceAgain.addEventListener("click", async () => {
+          if (voiceAgain.hidden || card.voiceAgainBusy) return;
+          const owned = inputGeneration, observation = ++inputObservation, again=card.value.voice_again;
+          card.voiceAgainBusy=true;renderVoiceAgain(card);status.textContent="Asking for a new transcription…";
+          try {
+            // `asked` is the one on this card. Repeating the request cannot transcribe twice.
+            const result=await api(`interaction/inputs/${card.value.id}/voice-again`,{binding:card.voiceEntry,audio_sha256:card.value.voice.audio_sha256,asked:again.asked});
+            if (owned === inputGeneration) {inputCard(observeInstructions(result,observation), observation);status.textContent=phaseText(card.value);}
+          } catch(e) {
+            if (owned !== inputGeneration) return;
+            status.textContent = phaseText(card.value) + (card.value.phase==="preparation_unconfirmed"&&card.value.voice_again?.offered===true?" The request was not confirmed. You can press again: it is not transcribed twice.":"");
+            if (e.status === 401 || e.status === 403) failed(e);
+          } finally {card.voiceAgainBusy=false;renderVoiceAgain(card);}
+        });
       }
-      if (observed < card.observed) {
+      // Gateway names the entry on the page, or as the tuple of a direct receipt.
+      if(value.voice&&card.value.voice?.audio_sha256===value.voice.audio_sha256)card.voiceEntry=draftReceipt(value,scopedBinding).binding??card.voiceEntry;
+      const step=voiceStep(value),known=voiceStep(card.value);
+      if (observed < card.observed || step < known) {
+        if(step>known){
+          card.value.phase=value.phase;card.value.voice_again=value.voice_again;card.value.voice=value.voice;
+          for(const key of ["text","preview"])if(typeof value[key]==="string"&&value[key])card.value[key]=value[key];
+        }
         // A request that started earlier can nevertheless observe a later commit.
         if (["accepted","answered","matrix_requested","retained_unsent"].includes(value.phase) &&
             (!["answered","matrix_requested"].includes(card.value.phase) || value.phase===card.value.phase)) {
@@ -1532,7 +1585,7 @@ window.Conversation = (() => {
         microphone?.observe(card.value,phaseText(card.value));
         updateAvatarAdmission(card.value);
         taskControls?.observeInput?.(card.value);
-        renderRetry(card);
+        renderRetry(card);renderVoiceAgain(card);
         if (card.value.id === latestComposerId) inputNotice(card.value);
         renderRoute(card);inputActivity();return card;
       }
@@ -1557,7 +1610,7 @@ window.Conversation = (() => {
       if(typeof value.preview==="string" && value.preview!==card.value.preview){
         card.originalText=undefined;card.originalOffset=undefined;card.autoRevision=undefined;
       }
-      card.value = {...card.value, ...value};
+      card.value = {...card.value, ...value, voice_again:value.voice_again};
       messageTime(card.time,card.value.received_at);
       if(card.fileList)card.fileList.remove();
       if(card.value.files?.length){card.fileList=node('div');card.fileList.className='input-files';card.value.files.forEach((file,index)=>{const button=node('button',file.name);button.type='button';button.disabled=!attachedFiles;button.addEventListener('click',async()=>{button.disabled=true;try{await attachedFiles.download(file,card.value.id,index);button.textContent=file.name;}catch(error){button.textContent=error.message||'Original file unavailable';}finally{button.disabled=!attachedFiles;}});card.fileList.append(button);});card.imageButton.parentNode.append(card.fileList);}
@@ -1569,7 +1622,7 @@ window.Conversation = (() => {
       updateAvatarAdmission(card.value);
       if(card.value.phase && card.value.focusVersion===focusVersion)clearFocus();
       if (card.value.id === latestComposerId) inputNotice(card.value);
-      renderRetry(card);
+      renderRetry(card);renderVoiceAgain(card);
       renderRoute(card);
       card.box.dataset.sequence = String(card.value.capture_order ?? (card.value.ordering_unknown?Number.MIN_SAFE_INTEGER:card.value.sequence ?? Number.MAX_SAFE_INTEGER));
       const container = $("#conversation-inputs");
@@ -2478,6 +2531,20 @@ window.Conversation = (() => {
       return value;
     }
     let refreshAgain = false, questionRefreshPending = false, inputRefresh;
+    // Newer messages push a recording off the page read above: one still being
+    // transcribed is read by its id until it settles, a few at a time.
+    async function readPreparing(seen,owned) {
+      const waiting=[...inputs.values()].filter(card=>card.value.voice&&card.value.phase==="preparing"&&card.value.origin_kind!=="telegram"&&!card.value.retired&&!seen.has(card.value.id))
+        .sort((a,b)=>(a.voiceRead||0)-(b.voiceRead||0)).slice(0,4);
+      for(const card of waiting){
+        const observation=card.voiceRead=++inputObservation;
+        try{
+          const result=await api(gatewayClient().receipt(card.value.id));
+          if(owned!==inputGeneration)return;
+          inputCard(observeInstructions(result,observation),observation);
+        }catch(error){if(owned!==inputGeneration||[401,403].includes(error.status))throw error;}
+      }
+    }
     function refreshSavedInputs() {
       if(!binding)return;
       if(inputRefresh)return inputRefresh;
@@ -2491,7 +2558,10 @@ window.Conversation = (() => {
               const result=await inputPage(inputNewest,"after");
               more=!!result?.more;
             }
-            if(owned===inputGeneration)await inputPage(0,"before",false);
+            if(owned===inputGeneration){
+              const latest=await inputPage(0,"before",false),seen=new Set((latest?.items||[]).map(value=>value.id));
+              await readPreparing(seen,owned);
+            }
           }
         }catch(error){
           if(owned===inputGeneration && [401,403].includes(error.status))failed(error);
