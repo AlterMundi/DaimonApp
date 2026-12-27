@@ -67,8 +67,16 @@ impl Core {
         let listed = self.links.get(sid).and_then(|l| l.background.clone());
         let mut tasks = listed.unwrap_or_default();
         for c in self.harness_work(id) {
-            let label = c.commission.and_then(|m| m.label).unwrap_or_default();
-            if !tasks.contains(&label) {
+            let (label, end) = c
+                .commission
+                .map(|m| (m.label.unwrap_or_default(), m.ended))
+                .unwrap_or_default();
+            if let Some(end) = end.filter(|e| e.stalled.is_some()) {
+                let long = super::deadline::span(self.now.0.saturating_sub(end.due.0));
+                tasks.push(format!(
+                    "{label} (it ended, and for {long} the harness's own run that reads of it has not)"
+                ));
+            } else if !tasks.contains(&label) {
                 tasks.push(label);
             }
         }

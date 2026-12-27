@@ -2539,6 +2539,12 @@ fn a_new_session_of_a_project_waits_for_what_its_harness_runs() {
     s.advance(21_000);
     s.serve(&alpha, "four done");
     assert!(!s.ended.contains(&alpha), "it was ended on no word");
+    s.advance(30 * MINUTE);
+    let why = view(&s, "alpha").change_waits.unwrap();
+    assert!(
+        why.contains("does not say") && why.contains("minutes so far"),
+        "{why}"
+    );
     s.sent.retain(|(_, r)| !matches!(r, Request::Rest));
     // What it is reminded of is served, and it is asked again between two.
     for _ in 0..5 {

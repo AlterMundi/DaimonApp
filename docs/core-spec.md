@@ -1023,7 +1023,8 @@ stopped.
   project's, and its parent reads none of theirs. A conversation whose own
   project was changed reads what it did for the earlier ones too, each session
   and fragment with the project its turn worked for, and none where it had
-  none (ADR 0013). What one person alone may see is given only in a turn that nobody
+  none; what the answer's head says of all of it holds there too, and the guide
+  in force is the current project's (ADR 0013, 6). What one person alone may see is given only in a turn that nobody
   else reads; elsewhere the answer counts it. Such a turn has only their
   private messages or, where the home is their own private chat
   (`CoreConfig::shown_to`), only their own words answered there, or none and

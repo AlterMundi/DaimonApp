@@ -156,7 +156,8 @@ def state(release, at):
 def fit(at, ran, release):
     """entry.json has the LATER settings where `release`, which is to serve, knows them, and not where it does not. (Whether it is one that does not,
     why it is not to serve so): one that may know them would serve without an error where they could not be put back, with the work of a project and
-    not its binding. One that refuses settings that are there says so itself, and the one that `ran` last is not stopped for want of an answer."""
+    not its binding. One that refuses settings that are there says so itself when it is asked with that file
+    (`ready`), and the one that `ran` last is not stopped for want of an answer."""
     known, why = state(release, at), ''
     try:
         if known is not None:
@@ -174,8 +175,13 @@ def fit(at, ran, release):
 
 def concerns(at):
     """Whether there are any of the LATER settings, here or left out."""
+    return (at / LEFT).exists() or holds(at)
+
+
+def holds(at):
+    """Whether any of the LATER settings are in entry.json."""
     try:
-        return (at / LEFT).exists() or any(k in json.loads((at / 'entry.json').read_text()) for k in LATER)
+        return any(k in json.loads((at / 'entry.json').read_text()) for k in LATER)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -220,15 +226,15 @@ def left_by(wrote, path, state, tmp):
         return ask(path)
 
 
-def not_taken(release, at, wrote=None, tmp=None):
+def not_taken(release, at, wrote=None, tmp=None, actual=False):
     """Why `release` cannot serve this Topic, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
     until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped, or where only
-    what stays there counts."""
+    what stays there counts. `actual`: of the configuration that is there, which is what it starts with, and not as it could be made (`ready`)."""
     why = []
     try:
         done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
         said = json.loads(done.stdout)
-        with as_for(said['state'], at, tmp) as path:
+        with contextlib.nullcontext(at / 'entry.json') if actual else as_for(said['state'], at, tmp) as path:
             if path != at / 'entry.json':
                 done = entry(release, 'takes-over', path, tmp=tmp)
                 said = json.loads(done.stdout)
@@ -242,6 +248,17 @@ def not_taken(release, at, wrote=None, tmp=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
         why.append(f'whether {release} takes this Topic cannot be known: {type(e).__name__}')
     return '. '.join(why) or None
+
+
+def ready(release, at, ran):
+    """entry.json is made fit for `release` (`fit`), and that release then reads the Topic with that very file: (whether it is one from before the
+    LATER settings, why it is not to start). Twice, as an answer may fail once."""
+    for _ in range(2):
+        old, why = fit(at, ran, release)
+        why = why or not_taken(release, at, wrote=ran, tmp=at, actual=True)
+        if not why:
+            break
+    return old, why
 
 
 def lists(value):

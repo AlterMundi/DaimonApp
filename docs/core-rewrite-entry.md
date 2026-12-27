@@ -827,7 +827,7 @@ Nothing deletes a history. `/status` says which projects work or wait.
 | `project` changed in the settings with something open | The entry starts with the project it has; the person is told once what is open, and it changes by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the other project can be asked |
 | The harness no longer has a project's history | It begins again once, by itself; the person and the next answer are told. If the new session does not open either, it is retried as any other, and an alert says so |
 | A project's session does not open | It is retried by itself and with each request; the person is told once, with the way out: `project` with `renew` |
-| A project's session is to begin again | `project` with `renew`, once nothing runs in it: neither a turn, nor a subagent or a command of its list, nor anything else by its adapter's word (`rest`). No word is not rest. Until then it serves, and `project` and `kept` (`change_waits`) say what holds it. The same for one that follows its parent to another harness, and for a change of `project` |
+| A project's session is to begin again | `project` with `renew`, once nothing runs in it: neither a turn, nor a subagent or a command of its list, nor anything else by its adapter's word (`rest`). No word is not rest. Until then it serves, and `project` and `kept` (`change_waits`) say what holds it and, where that is its adapter's word or silence, for how long. The same for one that follows its parent to another harness, and for a change of `project` |
 | Something is open in one and an earlier entry is to take over | It does not (*One pointer*: the way back is refused, with the reason). `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`, while this release runs, and `daimon-release use` once its turn has ended (each start of this one takes it back). Its turn ends, unless its harness has work in the background, which is not cut and holds the crossing, named, until it ends. Whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
 
 A project's harness is ended at rest only on its adapter's word (`rest`) that
@@ -1612,7 +1612,8 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   `current` is set again. The settings of projects (`projects_registry`, `project`, `project_conversations`, `project_rest_ms`) are in `entry.json` only for
   a release that knows them (its `takes-over` says `state` 2 or more): for another they are taken out, and open work for projects is set aside.
   Both come back with the next one that knows them (`left-out.json` has the values); where they cannot be put back, that one is not started, and the
-  one before goes on. If neither can take the Topic it stays stopped, with
+  one before goes on. The one before goes on only after it has read this very `entry.json` and the store, and is asked again at each of its starts:
+  where it refuses them, or gives no answer twice, the Topic is stopped. If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
 - **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
   until an hour passes without that.
@@ -2580,7 +2581,9 @@ cut says that part of it may be done.
   The run in which the model reads of an end may outlast the grace. While it
   runs the adapter names that task in `reading`, and the core does not tell it:
   not after it completed (`told`), and at once where it was cut or its worker
-  went away.
+  went away. No limit of time stands for that: past `turn_max_ms` the person is
+  told once, the commission is marked (`stalled`), what waits for it (a restart,
+  a crossing, another session) says so, and the end is still given to nobody else.
 - **Between entries.** A report travels in the obligation ledger as an event
   of a kind both engines know (`completed` for done and declined, `progress`
   for progress and blocked) with `report.state` in its body. A conversation of

@@ -1402,7 +1402,12 @@ impl Core {
                 |e| e.due,
             );
             let due = if untold { self.now } else { due };
-            m.ended = Some(TaskEnd { evidence, due });
+            let stalled = m.ended.as_ref().and_then(|e| e.stalled);
+            m.ended = Some(TaskEnd {
+                evidence,
+                due,
+                stalled,
+            });
             self.put_consultation(c);
         }
         if self.live_turn_of(conversation).is_none() {
@@ -1498,8 +1503,11 @@ impl Core {
         }
         if let Some(end) = c.commission.as_ref().and_then(|m| m.ended.clone()) {
             let task = c.commission.as_ref().and_then(|m| m.task.as_ref());
-            if end.due > self.now || self.still_reads(&c.from, task, end.due) {
+            if end.due > self.now {
                 return;
+            }
+            if self.still_reads(&c.from, task) {
+                return self.reading_stalls(c.clone());
             }
             // A goal that waited for it wakes with this result, which says
             // more than that nothing runs any more: one turn, not two.
@@ -1524,31 +1532,55 @@ impl Core {
         }
     }
 
+    /// The harness's own run that reads the end of this task lasts more than a
+    /// turn may. That is no proof that its model was not told: the person is,
+    /// once, and nobody else is given the end while that run lives.
+    fn reading_stalls(&mut self, mut c: Consultation) {
+        let now = self.now;
+        let limit = self.config.turn_max_ms;
+        let Some(m) = c.commission.as_mut() else {
+            return;
+        };
+        let label = m.label.clone().unwrap_or_default();
+        let Some(end) = m.ended.as_mut() else {
+            return;
+        };
+        if end.stalled.is_some() || now < end.due.plus(limit) {
+            return;
+        }
+        end.stalled = Some(now);
+        let (from, long) = (c.from.clone(), super::deadline::span(limit));
+        self.put_consultation(c);
+        self.notice_home(
+            &from,
+            Vec::new(),
+            format!(
+                "The background task «{label}» ended, and the harness's own run that reads of it has not finished in {long}. I give its result to nobody else meanwhile, so that it is not worked on twice. If that run is cut or its process ends, I give it then."
+            ),
+        );
+    }
+
     /// Whether the harness's model reads the end of a task (`None`: of any) in
-    /// a native turn that still runs. One that lasts more than a turn may,
-    /// past `due`, holds nothing.
-    pub(super) fn still_reads(
-        &self,
-        conversation: &ConversationId,
-        task: Option<&String>,
-        due: Timestamp,
-    ) -> bool {
+    /// a native turn that still runs, however long it does.
+    fn still_reads(&self, conversation: &ConversationId, task: Option<&String>) -> bool {
         let session = (self.state.conversations.get(conversation)).and_then(|c| c.session.as_ref());
         let reading = session
             .map(|sid| self.link(sid).reading)
             .unwrap_or_default();
-        let named = task.map_or(!reading.is_empty(), |t| reading.contains(t));
-        named && self.now < due.plus(self.config.turn_max_ms)
+        task.map_or(!reading.is_empty(), |t| reading.contains(t))
     }
 
     /// Whether what ended in the background is still read by the harness's
     /// model ([`Self::still_reads`]), or is told by the core at its next look.
+    /// What is read of a task that has no record here, and so would be marked
+    /// by nobody, holds a goal no longer than a turn may last.
     pub(super) fn end_comes(&self, conversation: &ConversationId, due: Timestamp) -> bool {
         let told_now = |c: &Consultation| {
             let end = c.commission.as_ref().and_then(|m| m.ended.as_ref());
             end.is_some_and(|e| e.due <= self.now)
         };
-        self.still_reads(conversation, None, due)
+        let within = self.now < due.plus(self.config.turn_max_ms);
+        within && self.still_reads(conversation, None)
             || self.harness_work(conversation).iter().any(told_now)
     }
 

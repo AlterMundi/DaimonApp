@@ -51,6 +51,8 @@ pub enum Stands {
 #[derive(Debug, Clone)]
 pub(crate) struct Rest {
     at: Listened,
+    /// Since when it is asked, over and over.
+    since: Listened,
     pub(super) said: Option<Result<(), String>>,
 }
 
@@ -274,7 +276,7 @@ impl Core {
         let past = |at: Listened| now.0.saturating_sub(at.0);
         let ask = match &mut link.rest {
             None => true,
-            Some(Rest { at, said }) => match said {
+            Some(Rest { at, said, .. }) => match said {
                 Some(Ok(())) => false,
                 Some(Err(_)) if past(*at) < AGAIN_MS => return false,
                 Some(Err(_)) => true,
@@ -290,6 +292,7 @@ impl Core {
             let silent = (!able).then(|| Err(SILENT.to_string()));
             link.rest = Some(Rest {
                 at: now,
+                since: link.rest.as_ref().map_or(now, |r| r.since),
                 said: silent,
             });
             if !able {
@@ -347,8 +350,10 @@ impl Core {
             Some(Rest {
                 said: Some(Ok(())), ..
             }) => return true,
-            Some(Rest { at, said: Some(_) }) if past(*at) < END_AGAIN_MS => return false,
-            Some(Rest { at, said: None }) if past(*at) < ANSWER_MS => return false,
+            Some(Rest {
+                at, said: Some(_), ..
+            }) if past(*at) < END_AGAIN_MS => return false,
+            Some(Rest { at, said: None, .. }) if past(*at) < ANSWER_MS => return false,
             Some(r) if r.said.is_none() => {
                 (r.at, r.said) = (now, Some(Err(SILENT.into())));
                 return false;
@@ -357,6 +362,7 @@ impl Core {
         }
         *asked = Some(Rest {
             at: now,
+            since: asked.as_ref().map_or(now, |r| r.since),
             said: (!able).then(|| Err(SILENT.into())),
         });
         if able {
@@ -366,17 +372,18 @@ impl Core {
     }
 
     /// What of its harness holds another session for a conversation, in
-    /// words. `None` with nothing known: its adapter may still be to answer.
+    /// words, and for how long it is asked. `None` with nothing known: its
+    /// adapter may still be to answer.
     pub(crate) fn change_waits(&self, id: &ConversationId) -> Option<String> {
         let sid = self.state.conversations.get(id)?.session.as_ref()?;
         let word = || {
-            self.links
-                .get(sid)?
-                .change_rest
-                .as_ref()?
-                .said
-                .clone()?
-                .err()
+            let rest = self.links.get(sid)?.change_rest.as_ref()?;
+            let why = rest.said.clone()?.err()?;
+            let long = self.listened.0.saturating_sub(rest.since.0);
+            Some(match long {
+                60_000.. => format!("{why}, {} so far", super::deadline::span(long)),
+                _ => why,
+            })
         };
         self.background_of(id, sid).or_else(word)
     }

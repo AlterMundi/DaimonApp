@@ -23,6 +23,8 @@ def program(name):
 
 start, update = program('start-topic'), program('daimon-release')
 
+REAL = releases.not_taken
+
 UNIT = '''[Service]
 ExecStart={r}/core-old/bin/daimon-entry /s/entry.json
 Restart=on-failure
@@ -52,7 +54,7 @@ class Case(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def asks(self, release, _, wrote=None, tmp=None):  # noqa: ARG002
+    def asks(self, release, _, wrote=None, tmp=None, actual=False):  # noqa: ARG002
         self.asked.append((release, wrote))
         return self.no.get(release)
 
@@ -127,7 +129,7 @@ class Case(unittest.TestCase):
         def taken():
             return releases.json.loads(entry.read_text())
 
-        def takes(release, at, wrote=None, tmp=None):  # noqa: ARG001
+        def takes(release, at, wrote=None, tmp=None, actual=False):  # noqa: ARG001
             return self.no.get(release) or (states[release] < 2 and 'projects_registry' in taken() and 'unknown field' or None)
 
         def asked(release, what, *_, **__):
@@ -252,6 +254,74 @@ class Case(unittest.TestCase):
         self.points('core-new', 450)
         self.assertEqual((self.chosen(), taken()), ('core-new', {'status': 'x', **new}))
         self.assertEqual(releases.left(self.at), {})
+
+    def returns(self, fails):
+        """core-new, which knows the projects, did not open in its three tries: core-old, which refuses their settings, is to go on. What a release says
+        is what the file it is given has; `fails` (release, what) may make one answer time out. Only the programs are stood in for."""
+        states = {'core-old': 1, 'core-new': 2}
+        (self.at / 'entry.json').write_text('{"status": "x", "project": "a"}')
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
+        self.points('core-new', 100)
+
+        def says(release, what, *args, **_):
+            fails(release, what)
+            if what == 'rollback-check':
+                return mock.Mock(returncode=0, stdout='{"ok": true, "blockers": []}')
+            if what != 'takes-over':
+                return mock.Mock(returncode=0, stdout='')
+            refused = states[release] < 2 and 'project' in releases.json.loads(pathlib.Path(args[0]).read_text())
+            said = {'ok': not refused, 'state': states[release], **({'error': 'unknown field `project`'} if refused else {})}
+            return mock.Mock(returncode=int(refused), stdout=releases.json.dumps(said))
+        releases.entry.side_effect = says
+        patch = mock.patch.object(releases, 'not_taken', REAL)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_one_that_refuses_the_file_it_would_get_does_not_go_on(self):
+        self.returns(lambda *_: None)
+        (self.at / 'entry.json.new').mkdir()
+        self.assertEqual([self.chosen(), self.chosen()], [None, None])
+        kept = releases.record(self.at)
+        self.assertTrue(kept['refused']['stopped'], kept)
+        self.assertIn('core-old does not read this Topic: unknown field `project`', kept['refused']['why'])
+        self.assertEqual(kept['ran'], 'core-new')
+        told = [c.args[1] for c in releases.entry.call_args_list]
+        self.assertEqual((told.count('not-opened'), told.count('set-aside')), (1, 0))
+        # Once the file can be written, it is asked for again.
+        releases.shutil.rmtree(self.at / 'entry.json.new')
+        self.points('core-old', 200)
+        self.assertEqual(self.chosen(), 'core-old')
+        self.assertEqual(releases.json.loads((self.at / 'entry.json').read_text()), {'status': 'x'})
+
+    def test_the_file_is_made_fit_once_the_answers_come(self):
+        left = [2]
+
+        def fails(release, what):
+            if (release, what) == ('core-old', 'takes-over') and left[0]:
+                left[0] -= 1
+                raise releases.subprocess.TimeoutExpired('daimon-entry', 300)
+        self.returns(fails)
+        self.assertEqual([self.chosen() for _ in range(3)], ['core-old'] * 3)
+        kept = releases.record(self.at)
+        self.assertEqual((left[0], kept['refused']['stopped'], kept['ran']), (0, False, 'core-old'))
+        self.assertEqual((releases.json.loads((self.at / 'entry.json').read_text()), releases.left(self.at)), ({'status': 'x'}, {'project': 'a'}))
+        # Nothing ever starts it on a file that it refuses, also when that came later.
+        releases.settings(self.at, lambda v: v.update(project='b'))
+        self.assertEqual((self.chosen(), releases.json.loads((self.at / 'entry.json').read_text())), ('core-old', {'status': 'x'}))
+        releases.settings(self.at, lambda v: v.update(project='b'))
+        (self.at / 'entry.json.new').mkdir()
+        self.assertEqual([self.chosen(), self.chosen()], [None, None])
+        kept = releases.record(self.at)
+        self.assertTrue(kept['refused']['stopped'] and 'unknown field' in kept['refused']['why'], kept)
+
+    def test_the_way_back_by_use_starts_none_that_refuses_the_file(self):
+        self.returns(lambda *_: None)
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        (self.at / 'entry.json.new').mkdir()
+        self.points('core-old', 200)
+        self.assertEqual([self.chosen(), self.chosen()], ['core-new'] * 2)
+        kept = releases.record(self.at)
+        self.assertEqual((kept['ran'], kept['refused']['release'], kept['refused']['stopped']), ('core-new', 'core-old', False), kept)
 
     def test_use_takes_the_settings_out_of_all_or_of_none(self):
         def has():
