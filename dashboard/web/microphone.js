@@ -24,8 +24,9 @@ window.VoiceInput = (() => {
   // apart from the unfinished ones, so they never hold up a new recording, and
   // the oldest leave first: the server has the original of every one. They are
   // for the person to save; a new transcription never uses them. Each is one
-  // person's: it goes with their access, when someone else comes in, or in a month.
-  const keptFresh=item=>Date.now()-item.kept_at<30*24*3600*1000;
+  // person's, and this is the one rule for whether it is still alive.
+  const keptAlive=(item,person,sha)=>!!item?.id&&!!item.person&&!!item.audio_sha256&&Number.isFinite(item.blob?.size)
+    &&Date.now()-item.kept_at<30*24*3600*1000&&(person===undefined||item.person===person)&&(sha===undefined||item.audio_sha256===sha);
   function keptStore(){
     if(!window.indexedDB)return;
     const db=captureDatabase(),limit=16,room=20*1024*1024;
@@ -37,7 +38,7 @@ window.VoiceInput = (() => {
         const timer=setTimeout(()=>{try{tx.abort();}catch{}reject(Error('Local recording copies timed out'));},3000);
         request.onsuccess=()=>{
           const old=request.result,stored=old?.schema==='telecodex.voice-kept/v1'&&Array.isArray(old.items)?old.items:[];
-          items=edit(stored.filter(v=>v?.id&&v.person&&v.audio_sha256&&Number.isFinite(v.blob?.size)&&keptFresh(v)));
+          items=edit(stored.filter(v=>keptAlive(v)));
           let size=items.reduce((sum,v)=>sum+v.blob.size,0);
           while(items.length>limit||size>room)size-=items.shift().blob.size;
           if(items.length===stored.length&&items.every((v,n)=>v===stored[n]))return;
@@ -48,12 +49,12 @@ window.VoiceInput = (() => {
     }
     const same=(a,b)=>a.id===b.id&&a.audio_sha256===b.audio_sha256&&a.person===b.person;
     return {
-      // Only a person coming in leaves the store to their own copies.
-      enter:person=>change(items=>items.filter(v=>v.person===person)),
+      // A person the page verified leaves the store to their own copies.
+      enter:person=>change(items=>items.filter(v=>keptAlive(v,person))),
+      refuse:person=>change(items=>items.filter(v=>!keptAlive(v,person))),
       keep:item=>change(items=>[...items.filter(v=>!same(v,item)),item]),
       release:item=>change(items=>items.filter(v=>!same(v,item))),
-      sweep:()=>change(items=>items),
-      clear:()=>change(()=>[])
+      sweep:()=>change(items=>items)
     };
   }
   function recoveryStore(key='pending') {
@@ -191,15 +192,15 @@ window.VoiceInput = (() => {
     const state=document.querySelector('#conversation-voice-state'),save=document.querySelector('#conversation-voice-save'),review=document.querySelector('#conversation-recording-review');
     const remaining=document.querySelector('#conversation-voice-remaining');
     const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=750,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
-    // `visit` numbers each time someone comes in or access ends: what an earlier
-    // one was still doing changes nothing here.
-    const copies=keptStore(),kept=new Map();let person,visit=0;
+    // `visit` numbers each time someone comes in or the page no longer knows who
+    // it is: what an earlier one was still doing changes nothing here.
+    const copies=keptStore(),kept=new Map();let person,refused,visit=0;
     const written=value=>{const proof=value.voice?.transcription;return proof?.capture_id===value.id&&!!proof.audio_sha256&&proof.audio_sha256===value.voice.audio_sha256;};
     const awaitsWords=value=>!written(value)&&(!!value.voice?.transcription||['preparing','preparation_unconfirmed'].includes(value.phase));
-    const copyOf=(id,sha)=>{const item=kept.get(id);return item&&sha&&item.audio_sha256===sha&&keptFresh(item)?item:undefined;};
+    const copyOf=(id,sha)=>{const item=kept.get(id);return person&&sha&&keptAlive(item,person,sha)?item:undefined;};
     function holding(items){
       const before=new Map(kept);kept.clear();
-      for(const item of items)if(item.person===person)kept.set(item.id,item);
+      for(const item of items)if(person&&keptAlive(item,person))kept.set(item.id,item);
       for(const id of new Set([...before.keys(),...kept.keys()]))if(before.get(id)!==kept.get(id))onKept(id);
     }
     async function releaseCopy(value){
@@ -213,25 +214,33 @@ window.VoiceInput = (() => {
       if(!copies||frozen.dictation||!awaitsWords(value))return;
       const owner=person??(Array.isArray(value.entry_binding)?String(value.entry_binding[0]):undefined);if(!owner)return;
       if(person===undefined)void copiesOf(owner);
-      const owned=visit,item={id:frozen.id,person:owner,kept_at:Date.now(),audio_sha256:frozen.audio_sha256,mime:frozen.mime,blob:frozen.blob};
-      try{const items=await copies.keep(item);if(owned===visit)holding(items);else if(person!==owner)await copies.release(item);}catch{}
+      const item={id:frozen.id,person:owner,kept_at:Date.now(),audio_sha256:frozen.audio_sha256,mime:frozen.mime,blob:frozen.blob};
+      try{const items=await copies.keep(item);if(person===owner)holding(items);else if(person||refused===owner)await copies.release(item);}catch{}
     }
     // Each copy an earlier visit left is asked for once: its words may have come since.
     async function copiesOf(owner){
       if(!copies||!owner)return;
       if(person===owner){
         const owned=visit;
-        if([...kept.values()].some(item=>!keptFresh(item)))try{const items=await copies.sweep();if(owned===visit)holding(items);}catch{}
+        if([...kept.values()].some(item=>!keptAlive(item)))try{const items=await copies.sweep();if(owned===visit)holding(items);}catch{}
         return;
       }
-      person=owner;holding([]);const owned=++visit;
+      person=owner;refused=undefined;holding([]);const owned=++visit;
       try{const items=await copies.enter(owner);if(owned!==visit)return;holding(items);}catch{return;}
       for(const item of [...kept.values()]){
         try{const value=await api(window.GatewayClientV1.receipt(item.id));if(owned!==visit)return;await releaseCopy(value);}
-        catch(error){if(owned!==visit)return;if([401,403].includes(error?.status)){unauthorized(error);return;}}
+        catch(error){if(owned!==visit)return;if(error?.status===403)void refuseCopies(owner);if([401,403].includes(error?.status)){unauthorized(error);return;}}
       }
     }
-    async function forgetCopies(){person=undefined;visit++;holding([]);try{await copies?.clear();}catch{}}
+    // Nobody verified: none is shown, and none ends, since a session that ran out
+    // looks the same as one that was closed.
+    function hideCopies(){person=undefined;visit++;holding([]);}
+    // This person's own conversation refused them.
+    async function refuseCopies(owner){
+      if(!copies||!owner)return;
+      refused=owner;if(person===owner)hideCopies();
+      try{await copies.refuse(owner);}catch{}
+    }
     async function offerCopy(item){
       const name=`recording-${item.id}.${item.mime.includes('wav')?'wav':item.mime.includes('mp4')?'m4a':item.mime.includes('ogg')?'ogg':'webm'}`;
       if(window.NativeFiles?.save)return window.NativeFiles.save(item.blob,name);
@@ -809,7 +818,7 @@ window.VoiceInput = (() => {
     window.addEventListener('online',()=>scheduleStatus(true));
     window.addEventListener('nativecapturebackground',()=>{clearStatusTimer();deactivate();});
     window.addEventListener('pagehide',()=>{clearStatusTimer();deactivate();});telegram?.onEvent?.('deactivated',()=>{clearStatusTimer();deactivate();});
-    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,copiesOf,forgetCopies,keepsCopy:(id,sha)=>!!copyOf(id,sha),saveCopy:async(id,sha)=>{const item=copyOf(id,sha);if(!item)throw Error('This recording is no longer on this device.');return offerCopy(item);},submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
+    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,copiesOf,hideCopies,refuseCopies,keepsCopy:(id,sha)=>!!copyOf(id,sha),saveCopy:async(id,sha)=>{const item=copyOf(id,sha);if(!item)throw Error('This recording is no longer on this device.');return offerCopy(item);},submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
   }
   return {mount,recoveryStore};
 })();

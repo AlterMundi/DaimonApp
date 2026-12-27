@@ -10,7 +10,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
   const monitor=mode===true, standalone=mode==='conversation', device=monitor||standalone;
   const nodes = new Map(), requests = [], timers = new Map();
   let nextTimer = 0, monitorHeaders, signIns=0, unauthorized;
-  const saved = new Map(), ended = [];
+  const saved = new Map();
   const element = () => ({
     style: {}, setAttribute(name, value) { this[name] = value; }, textContent: "", disabled: false, handlers: {}, children: [], dataset: {},
     addEventListener(name, handler) { this.handlers[name] = handler; },
@@ -33,7 +33,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
     document,
     window: { addEventListener() {}, GatewayClientV1: require("../dashboard/web/gateway-client.js"), InteractionLive:{mount(){return {start(){},stop(){}};}}, Telegram: { WebApp: { initData: standalone ? undefined : "synthetic", ready() {} } },
       DaimonHomeAccess:{createClient(){return {async signIn(){signIns++;return {status:'redirecting'};}};}},
-      ...(device?{Conversation:{mount(options){monitorHeaders=options.headers;unauthorized=options.onUnauthorized;options.modeChanged(true,true);return {authenticated(){},accessEnded:async()=>{ended.push(signIns);},refresh:async()=>{}};}}}:{}) },
+      ...(device?{Conversation:{mount(options){monitorHeaders=options.headers;unauthorized=options.onUnauthorized;options.modeChanged(true,true);return {authenticated(){},refresh:async()=>{}};}}}:{}) },
     sessionStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)},
     URL, location:{href:"https://fixture.invalid/sessions/"+(device?"?view="+(monitor?"monitor":"conversation"):""),origin:"https://fixture.invalid",pathname:"/sessions/"},
     AbortController,
@@ -60,7 +60,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
     clearInterval() {},
   });
   vm.runInContext(source, context);
-  return { context, nodes, requests, timers, headers:()=>monitorHeaders(), saved, ended,signIns:()=>signIns, expire:()=>unauthorized({status:401}) };
+  return { context, nodes, requests, timers, headers:()=>monitorHeaders(), saved, signIns:()=>signIns, expire:()=>unauthorized({status:401}) };
 }
 
 const fixtureToken = "f".repeat(43);
@@ -169,7 +169,6 @@ const hung = (options) => new Promise((resolve, reject) => {
     const denied=boot(()=>Promise.resolve({ok:false,status,json:async()=>({})}),undefined,'conversation',true);
     await settle();
     assert.equal(denied.signIns(),status===401?1:0,'Only a missing session starts common sign-in');
-    assert.deepEqual(denied.ended,status===503?[]:[0],'Kept audio goes with the access, before a sign-in; a failed connection keeps it');
     const button=denied.nodes.get('#feedback').children[1];
     assert.equal(button.textContent,status===401?'Sign in':'Retry connection');
     await button.handlers.click();

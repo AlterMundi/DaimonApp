@@ -764,9 +764,6 @@ const conversationView = window.Conversation?.mount({
     const feedback=$('#feedback');
     const accessButton=el('button','Sign in');accessButton.type='button';
     let reconnecting, accessStatus;
-    // What this device kept for the person goes with their access; a connection
-    // that failed says nothing about it.
-    const accessEnded=async status=>{if([401,403].includes(status))await conversationView?.accessEnded?.();};
     function accessUnavailable(status,message){
       accessStatus=status;
       accessButton.textContent=status===401?'Sign in':'Retry connection';
@@ -782,7 +779,7 @@ const conversationView = window.Conversation?.mount({
         feedback.replaceChildren();conversationView?.authenticated();schedule();
         // Re-read observations only; accepted or uncertain inputs are not replayed.
         void refresh(true);return true;
-      }).catch(async error=>{accessUnavailable(error.status);await accessEnded(error.status);return false;}).finally(()=>{reconnecting=undefined;});
+      }).catch(error=>{accessUnavailable(error.status);return false;}).finally(()=>{reconnecting=undefined;});
       return reconnecting;
     };
     sharedSignInAction=()=>{
@@ -815,7 +812,6 @@ const conversationView = window.Conversation?.mount({
       sharedConversationConnected=false;
       $('#conversation-account').textContent='';$('#conversation-account').hidden=true;
       accessUnavailable(error.status);
-      await accessEnded(error.status); // Before a sign-in leaves this page.
       if(error.status===401){
         try{await window.DaimonHomeAccess.createClient().signIn();}
         catch(_){/* Keep the explicit retry when a browser cancels sign-in. */}
@@ -864,11 +860,11 @@ const conversationView = window.Conversation?.mount({
     file.addEventListener('change',async()=>{
       clearConversationAlerts();const version=++accessVersion;authenticated=false;conversationView?.unauthenticated?.();
       try{const selected=file.files?.[0];if(!selected || selected.size>4096)throw Error('Select the small operator-issued access file');await openCredential(JSON.parse(await selected.text()),version);}
-      catch(error){if(version===accessVersion){clearCredential();if([401,403].includes(error?.status))void conversationView?.accessEnded?.();feedback.replaceChildren(label,el('p',error.message));}}
+      catch(error){if(version===accessVersion){clearCredential();feedback.replaceChildren(label,el('p',error.message));}}
       finally{file.value='';}
     });
     try{const saved=sessionStorage.getItem(storageKey);if(saved)await openCredential(JSON.parse(saved));}
-    catch(error){clearCredential();if([401,403].includes(error?.status))await conversationView?.accessEnded?.();}
+    catch(_){clearCredential();}
     return;
   }
   if (!tg?.initData) {
@@ -893,7 +889,6 @@ const conversationView = window.Conversation?.mount({
     await refresh(true);
     schedule();
   } catch (e) {
-    if ([401, 403].includes(e.status)) void conversationView?.accessEnded?.();
     $("#feedback").textContent = e.message;
     $("#overview").textContent = "Connection unavailable";
     $("#refresh").disabled = true;

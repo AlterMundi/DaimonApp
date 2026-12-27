@@ -1537,8 +1537,7 @@ window.Conversation = (() => {
           try {
             // `asked` is the one on this card. Repeating the request cannot transcribe twice.
             const result=await api(`interaction/inputs/${card.value.id}/voice-again`,{binding:card.voiceEntry,audio_sha256:card.value.voice.audio_sha256,asked:again.asked});
-            observeInstructions(result,observation);
-            if (owned === inputGeneration) {inputCard(result, observation);status.textContent=phaseText(card.value);}
+            if (owned === inputGeneration) {inputCard(observeInstructions(result,observation), observation);status.textContent=phaseText(card.value);}
           } catch(e) {
             if (owned !== inputGeneration) return;
             status.textContent = phaseText(card.value) + (card.value.phase==="preparation_unconfirmed"&&card.value.voice_again?.offered===true?" The request was not confirmed. You can press again: it is not transcribed twice.":"");
@@ -1664,7 +1663,10 @@ window.Conversation = (() => {
     }
     async function inputPage(before = 0, direction = "before", remember = true) {
       const owned = inputGeneration, observation = ++inputObservation;
-      const result = await api(gatewayClient().list({before,direction,draft:!!draftState&&before===0&&direction==='before'}));
+      const reader=inputEntryBinding?.[0];
+      let result;
+      try{result = await api(gatewayClient().list({before,direction,draft:!!draftState&&before===0&&direction==='before'}));}
+      catch(error){if(error.status===403&&reader!==undefined)void microphone?.refuseCopies?.(String(reader));throw error;}
       if (owned !== inputGeneration) return;
       if (result.binding !== binding) throw new Error("Conversation changed. Refresh before sending.");
       if (inputBinding && inputBinding !== result.binding) {resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();}
@@ -2302,7 +2304,7 @@ window.Conversation = (() => {
         hostSurface?.disconnect();draftState?.bind();avatarWorkshop?.reset();
         onUnauthorized?.(error);
         workspace?.reset();clearFiles();
-        pause("access");stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); void microphone?.forgetCopies?.(); visual?.reset();attachedFiles?.reset();
+        pause("access");stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); microphone?.hideCopies?.(); visual?.reset();attachedFiles?.reset();
         $("#conversation-answers").replaceChildren();
         $("#conversation-results").replaceChildren();
       } else if(!keepNative&&!(standalone && voiceEnabled && !voiceSuspended && transientConnectionError(error)))pause("observation");
@@ -2548,9 +2550,9 @@ window.Conversation = (() => {
       for(const card of waiting){
         const observation=card.voiceRead=++inputObservation;
         try{
-          const result=observeInstructions(await api(gatewayClient().receipt(card.value.id)),observation);
+          const result=await api(gatewayClient().receipt(card.value.id));
           if(owned!==inputGeneration)return;
-          inputCard(result,observation);
+          inputCard(observeInstructions(result,observation),observation);
         }catch(error){if(owned!==inputGeneration||[401,403].includes(error.status))throw error;}
       }
     }
@@ -3217,7 +3219,7 @@ window.Conversation = (() => {
       }
     });
     setMode(initialMode(), true, false);
-    return {refresh, pause, accessEnded:()=>microphone?.forgetCopies?.(), identity:value=>hostSurface?.identity(value), stop:disableVoice,
+    return {refresh, pause, identity:value=>hostSurface?.identity(value), stop:disableVoice,
       unauthenticated() { hostSurface?.disconnect();ready=false; failed({status:401,message:document.documentElement.dataset.sharedAuth==='true'?"Sign in again to reconnect.":"Open your conversation access file to reconnect."}); },
       authenticated() { ready = true; $("#conversation-open").disabled = false; }};
   }

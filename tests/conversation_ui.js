@@ -151,6 +151,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       return originals.get(url.pathname.split("/").at(-1));
     }
     if (url.pathname === "/gateway/v1/originals") {
+      if(options.listStatus)throw Object.assign(Error("List refused"),{status:options.listStatus});
       const before=Number(url.searchParams.get("before")), direction=url.searchParams.get("direction");
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
@@ -222,7 +223,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   vm.runInContext(fs.readFileSync("dashboard/web/requests.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/gateway-client.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/microphone.js", "utf8"), context);
-  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},copiesOf:who=>options.copies?.push(who),forgetCopies:()=>options.copies?.push('gone'),keepsCopy:()=>options.copies?.at(-1)==='100',pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
+  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},copiesOf:who=>options.copies?.push(who),hideCopies:()=>options.copies?.push('hidden'),refuseCopies:who=>options.copies?.push('refused '+who),keepsCopy:()=>options.copies?.at(-1)==='100',pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
   if(options.continuous){
     context.window.ContinuousConversation={create(hooks){continuousHooks=hooks;return continuousSession={active:false,floor:false,originals:[],canReconnect(){return !this.active;},reconnect(){continuousCalls.push(['reconnect']);this.start();},start(){this.active=true;continuousCalls.push(['start']);hooks.onState({active:true,starting:false,floor:false,pending:false});},hold(){this.active=false;continuousCalls.push(['hold']);return options.continuousHold?.();},release:id=>continuousCalls.push(['release',id])};}};
     if(options.continuousDriver){
@@ -2267,8 +2268,12 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.match(clip.status(),/A copy is also kept on this device/);assert.equal(clip.copy.hidden,false);
     page.originals.set("clip",wordless({offered:false,why_not:"original_missing",asked:2,failure:null}));await page.ui.refresh();
     assert.match(clip.status(),/no longer on the server.*The copy on this device is the only one left\. Press Save a copy/);assert.equal(clip.copy.hidden,false);
-    page.failPage("TypeError");await page.ui.refresh();assert(!options.copies.includes("gone"),"A lost connection is not a lost access");
-    page.failPage("Denied",401);await page.ui.refresh();assert.equal(options.copies.at(-1),"gone");page.ui.stop();
+    page.failPage("TypeError");await page.ui.refresh();assert(!options.copies.includes("hidden"),"A lost connection is not a lost access");
+    page.failPage("Denied",401);await page.ui.refresh();assert.equal(options.copies.at(-1),"hidden");
+    options.copies.length=0;await page.ui.refresh();options.listStatus=401;await page.ui.refresh();
+    assert(!options.copies.some(what=>what.startsWith("refused")),"A session that ran out refuses nobody");
+    options.listStatus=undefined;await page.ui.refresh();options.listStatus=403;await page.ui.refresh();
+    assert(options.copies.includes("refused 100"));page.ui.stop();
   }
   // Offered in the list, refused when asked: the reason shows and nothing was used up.
   {

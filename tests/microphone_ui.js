@@ -65,7 +65,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   setTimeout(fn,ms){const t={fn,ms};timers.push(t);return t;},clearTimeout(t){if(t)t.closed=true;}});
  vm.runInContext(fs.readFileSync('dashboard/web/voice-mode.js','utf8'),context);
  vm.runInContext(fs.readFileSync('dashboard/web/microphone.js','utf8'),context);
- let ui;ui=window.VoiceInput.mount({onKept:id=>originalEvents.kept?.(id),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();originalEvents.onUnauthorized?.(ui);},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;if(mode==='signed-out')error.status=401;throw error;}return value;}});
+ let ui;ui=window.VoiceInput.mount({onKept:id=>originalEvents.kept?.(id),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();originalEvents.onUnauthorized?.(ui);},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;if(mode==='signed-out')error.status=401;if(mode==='refused')error.status=403;throw error;}return value;}});
  mode=originalEvents.first;ui.configure(true,live);if(originalEvents.person!==null)ui.copiesOf('100');
  return {splitControls,visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
   wakeLock:value=>{window.navigator.wakeLock=value;},confirmation:value=>{confirmDiscard=value;},confirmations,
@@ -337,7 +337,9 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   }
   put({});const leaving=boot(false,store);await until(()=>leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
   leaving.ui.reset();await new Promise(resolve=>setTimeout(resolve,5));assert(store.values.has('kept'),'A changed conversation is still the same person');
-  await leaving.ui.forgetCopies();assert(!store.values.has('kept'));assert(!leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
+  leaving.ui.hideCopies();assert(!leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));await new Promise(resolve=>setTimeout(resolve,5));assert(store.values.has('kept'),'An expired session ends no copy');
+  leaving.ui.copiesOf('100');await until(()=>leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
+  await leaving.ui.refuseCopies('100');assert(!store.values.has('kept'));assert(!leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
   // Bounded: the oldest copies leave first.
   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:Array.from({length:16},(_,n)=>({...copy,id:'old-'+n}))});
   const full=boot(false,store);await until(()=>!full.button().disabled);await full.click();full.click();
@@ -351,7 +353,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
    const turn=boot(false,store);await until(()=>!turn.button().disabled);turn.captureState('preparation_unconfirmed');
    const told=deferred();store.late.told=told.promise;
    await turn.click();turn.click();await until(()=>ids().length===1);const mine=turn.received[0].id;
-   store.late.told=undefined;turn.ui.reset();void turn.ui.forgetCopies();turn.ui.copiesOf('101');
+   store.late.told=undefined;turn.ui.reset();turn.ui.hideCopies();turn.ui.copiesOf('101');
    await until(()=>!ids().includes(mine));store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('theirs','101'),row(mine,'100')]});
    told.resolve();await until(()=>!ids().includes(mine));assert.deepEqual(ids(),['theirs'],'A late save takes back only itself');
    assert(!turn.ui.keepsCopy(mine,sha));
@@ -361,7 +363,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
    const turn=boot(false,store);await until(()=>turn.ui.keepsCopy('two',sha)&&turn.statusReads.length===2);
    const told=deferred();store.late.told=told.promise;
    turn.ui.observe({id:'one',phase:'accepted',voice:{audio_sha256:sha,transcription:{capture_id:'one',audio_sha256:sha}}});await until(()=>ids().length===1);
-   store.late.told=undefined;const gone=turn.ui.forgetCopies();told.resolve();await gone;await new Promise(resolve=>setTimeout(resolve,5));
+   store.late.told=undefined;const gone=turn.ui.refuseCopies('100');told.resolve();await gone;await new Promise(resolve=>setTimeout(resolve,5));
    assert.deepEqual(ids(),[]);assert(!turn.ui.keepsCopy('two',sha),'A late release does not bring back what access took');
   }
   // Recorded before the page read whose conversation it is: its receipt says so.
@@ -369,13 +371,27 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
    const early=boot(false,store,false,false,undefined,{person:null,entry:['100',{chat_id:1,thread_id:null},1,'n']});await until(()=>!early.button().disabled);
    early.captureState('preparing');await early.click();early.click();await until(()=>early.received.length===1&&!store.values.has('pending'));
    const id=early.received[0].id;assert.deepEqual(ids(),[id]);await until(()=>early.ui.keepsCopy(id,early.received[0].voice.audio_sha256));
-   await early.ui.forgetCopies();
+   await early.ui.refuseCopies('100');
   }
-  // A receipt that says the access ended ends it, and asks for no other.
-  {
+  // A receipt that says the access ended asks for no other. A session that ran
+  // out hides the copies; a refusal ends that person's, and only theirs.
+  for(const [first,left] of [['signed-out',['one','two']],['refused',[]]]){
    store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100'),row('two','100')]});
-   const out=boot(false,store,false,false,undefined,{first:'signed-out',onUnauthorized:page=>page.forgetCopies()});
-   await until(()=>out.unauthorized()===1&&!store.values.has('kept'));assert.equal(out.statusReads.length,1);assert(!out.ui.keepsCopy('two',sha));
+   const out=boot(false,store,false,false,undefined,{first,onUnauthorized:page=>page.hideCopies()});
+   await until(()=>out.unauthorized()===1);await new Promise(resolve=>setTimeout(resolve,5));
+   assert.deepEqual(ids(),left);assert.equal(out.statusReads.length,1);assert(!out.ui.keepsCopy('two',sha));
+  }
+  {
+   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('theirs','101')]});
+   const none=boot(false,store,false,false,undefined,{person:null});await none.ui.refuseCopies('100');assert.deepEqual(ids(),['theirs']);
+  }
+  // A save that finishes after the session ran out stays; after a refusal it goes.
+  for(const refusal of [false,true]){
+   store.values.delete('kept');const turn=boot(false,store);await until(()=>!turn.button().disabled);turn.captureState('preparation_unconfirmed');
+   const told=deferred();store.late.told=told.promise;await turn.click();turn.click();await until(()=>ids().length===1);const mine=turn.received[0].id;
+   store.late.told=undefined;turn.ui.reset();turn.ui.hideCopies();
+   if(refusal){const row0=store.values.get('kept');await turn.ui.refuseCopies('100');store.values.set('kept',row0);}
+   told.resolve();await new Promise(resolve=>setTimeout(resolve,10));assert.deepEqual(ids(),refusal?[]:[mine]);assert(!turn.ui.keepsCopy(mine,sha));
   }
   // A page left open lets go of an old copy too, and tells its card.
   {
