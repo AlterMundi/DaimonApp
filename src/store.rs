@@ -744,7 +744,6 @@ impl Store {
         store.init_goal_recovery()?;
         store.init_goal_alerts()?;
         store.init_turn_failure_guard()?;
-        store.settle_recorded_unsent_deliveries()?;
         store.init_topic_failure_alerts()?;
         store.init_identity_alerts()?;
         store.init_unopened()?;

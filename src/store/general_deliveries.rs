@@ -703,40 +703,6 @@ impl Store {
         Ok(true)
     }
 
-    /// An earlier release left a delivery `uncertain` although the reason its
-    /// worker gave, which is recorded, proves that it wrote nothing. The turn
-    /// is marked as it is now marked when it ends, and the delivery is settled
-    /// with that evidence: it is not sent again so long after.
-    pub(super) fn settle_recorded_unsent_deliveries(&self) -> Result<()> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            &format!(
-                "INSERT OR IGNORE INTO bot_state(key,value)
-                 SELECT 'claude_console_unreleased:'||t.id,json_quote(t.resident_attempt)
-                 FROM general_deliveries d JOIN turns t ON t.id=d.local_turn AND t.session_id=d.session_id
-                 JOIN turn_failure_reasons why ON why.turn_id=t.id
-                   AND why.reason IN ('gateway_submission_not_recorded','console_draft_not_submitted')
-                 WHERE d.phase IN ('uncertain','settled') AND t.status='failed'
-                   AND t.execution_harness='claude' AND t.native_thread_id=d.native_session
-                   AND {}",
-                super::CARRIES_ONE_INPUT
-            ),
-            [],
-        )?;
-        tx.execute(
-            "UPDATE general_deliveries AS d SET phase='settled',updated_at=?1,
-               settlement=(SELECT json_object('evidence','worker outcome '||why.reason,'settled_at',?1,
-                   'native_session',d.native_session,'replayed',json('false'))
-                 FROM turn_failure_reasons why WHERE why.turn_id=d.local_turn)
-             WHERE d.phase='uncertain'
-               AND EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||d.local_turn)",
-            [now_string()],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Settle the delivery turn. Returns the delivery phase:
     /// `delivered`, `uncertain` (may have reached the session) or
     /// `retained_unsent` (never reached it, also when its worker proved after

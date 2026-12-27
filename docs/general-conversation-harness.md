@@ -239,9 +239,10 @@ message of the person continues the session of the turn before it. If another
 input entered the same turn, or the worker names another session, nothing is
 proven and the delivery is uncertain.
 
-A release from before this left such a delivery `uncertain`, with the reason
-recorded. The Gateway settles it when it starts, with that reason as the
-evidence and `replayed: false`: a notice is not sent so long after.
+That decision is taken once, when the turn ends, and kept with it. The recorded
+reason alone proves nothing later, because an outcome that was uncertain or named
+another session leaves the same one: a delivery that is `uncertain`, also one
+that an earlier release left, stays so until its owner settles it.
 
 ### Settling an uncertain delivery
 

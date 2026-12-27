@@ -317,76 +317,75 @@ fn a_notice_that_may_have_been_written_still_fences_the_session() {
     }
 }
 
-/// What an earlier release left: the notice `uncertain`, with the reason of
-/// its worker. Opening the store settles it, never sends it again, and leaves
-/// any other uncertain notice as it was. One that its owner settled by hand
-/// keeps the evidence they gave.
+/// Only what the worker proved at the end of the turn says that nothing was
+/// written. The recorded reason alone does not: the same one stays from an
+/// outcome that named another session or was uncertain. However often the store
+/// opens, such a notice keeps its fence until its owner settles it.
 #[test]
-fn a_recorded_unsent_notice_is_settled_when_the_store_opens() {
-    for (reason, by_owner, freed) in [
-        (Some(DRAFT), false, true),
-        (Some(NOT_RECORDED), false, true),
-        (Some(DRAFT), true, true),
-        (Some("native_failure_receipt_missing"), false, false),
-        (None, false, false),
+fn opening_the_store_never_settles_an_uncertain_notice() {
+    let other = Uuid::new_v4().to_string();
+    for outcome in [
+        json!({"phase":"uncertain","reason":DRAFT}),
+        json!({"phase":"not_submitted","reason":DRAFT,"sessionId":other}),
+        json!({"phase":"uncertain","reason":NOT_RECORDED}),
+        json!({"phase":"not_submitted","reason":NOT_RECORDED,"sessionId":other}),
     ] {
         let general = General::new();
         general.human_completes();
         let id = general.capture("open");
         let local = general.sending(&id, &general.native);
-        {
-            let conn = general.store.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE turns SET status='failed',completed_at=?2 WHERE id=?1",
-                params![local, now_string()],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE general_deliveries SET phase='uncertain' WHERE id=?1",
-                [&id],
-            )
-            .unwrap();
-            conn.execute("UPDATE sessions SET busy=0", []).unwrap();
-            if let Some(reason) = reason {
-                conn.execute(
-                    "INSERT INTO turn_failure_reasons(turn_id,reason) VALUES(?1,?2)",
-                    params![local, reason],
-                )
-                .unwrap();
-            }
-        }
-        if by_owner {
+        assert_eq!(
             general
                 .store
-                .general_delivery_settle(100, general.key, &id, "Seen by the owner")
-                .unwrap();
-        }
+                .general_delivery_finish(&id, local, &outcome)
+                .unwrap(),
+            "uncertain",
+            "{outcome}"
+        );
         let general = general.restarted().restarted();
-        let case = format!("{reason:?} {by_owner}");
-        if freed {
-            assert_eq!(general.phase(&id), "settled", "{case}");
-            assert_eq!(general.next(), general.resumed(), "{case}");
-            let listed = general
-                .store
-                .general_deliveries(100, general.key, 64)
-                .unwrap();
-            let row = listed.iter().find(|row| row["id"] == id).unwrap();
-            assert_eq!(row["settlement"]["replayed"], false, "{case}");
-            assert_eq!(
-                row["settlement"]["evidence"],
-                if by_owner {
-                    "Seen by the owner".to_owned()
-                } else {
-                    format!("worker outcome {}", reason.unwrap())
-                },
-                "{case}"
-            );
-        } else {
-            assert_eq!(general.phase(&id), "uncertain", "{case}");
-            assert_eq!(general.next(), [None, None, None], "{case}");
-        }
+        assert_eq!(general.phase(&id), "uncertain", "{outcome}");
+        assert_eq!(general.next(), [None, None, None], "{outcome}");
         assert!(!general.store.general_delivery_queue(&id).unwrap());
+
+        general
+            .store
+            .general_delivery_settle(100, general.key, &id, "Seen by the owner")
+            .unwrap();
+        let general = general.restarted();
+        assert_eq!(general.phase(&id), "settled", "{outcome}");
+        let (input, local) = general.human();
+        let next = general
+            .store
+            .prior_portable_session(&input, local, &general.body)
+            .unwrap()
+            .map(|c| c.session_id);
+        assert_eq!(next.as_ref(), Some(&general.native), "{outcome}");
+        assert_eq!(
+            general.store.topic_native_predecessor(local).unwrap(),
+            next,
+            "{outcome}"
+        );
     }
+}
+
+/// What the worker did prove is kept over the same two openings.
+#[test]
+fn a_proven_unsent_notice_stays_so_when_the_store_opens() {
+    let general = General::new();
+    general.human_completes();
+    let id = general.capture("open");
+    let local = general.sending(&id, &general.native);
+    general
+        .store
+        .general_delivery_finish(
+            &id,
+            local,
+            &json!({"phase":"not_submitted","reason":DRAFT,"sessionId":general.native}),
+        )
+        .unwrap();
+    let general = general.restarted().restarted();
+    assert_eq!(general.phase(&id), "retained_unsent");
+    assert_eq!(general.next(), general.resumed());
 }
 
 fn guard(general: &General, resumes: bool) -> usize {
