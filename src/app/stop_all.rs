@@ -363,8 +363,14 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
         if !kept.own.iter().any(|(own, _)| *own == id) {
             let thread = asked_in_private(human, message).flatten();
             kept.own.push((id.clone(), thread));
-            let over = kept.own.len().saturating_sub(8);
-            kept.own.drain(..over);
+            // The last ones, and the one that stands, however old it is.
+            let stands = flag.pause()?.map(|p| p.id);
+            let old = |(own, _): &(String, _)| Some(own) != stands.as_ref();
+            if kept.own.len() > 8
+                && let Some(old) = kept.own.iter().position(old)
+            {
+                kept.own.remove(old);
+            }
             keep(shared, &kept)?;
         }
         PauseAsk::Stand(human.to_string(), until)

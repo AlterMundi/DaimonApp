@@ -2571,10 +2571,10 @@ pub struct Conversation {
     /// before it does not hold this conversation, whichever came first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<Order>,
-    /// The person's last Stop here, also once it is over: no work that began
-    /// before it is given again.
+    /// The number of the last thing that the core had made at the person's
+    /// last Stop here, also once it is over: no work of before is given again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fence: Option<Order>,
+    pub fence: Option<u64>,
     /// Conversations it may consult (from signed membership, never a static
     /// list; F7). Updated by the membership module.
     pub reachable: Vec<ConversationId>,

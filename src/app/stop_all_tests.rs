@@ -275,6 +275,12 @@ fn what_the_person_wrote_last_counts_whatever_comes_first() {
     );
     let row = flag.pause().unwrap().unwrap();
     assert!(row.id == "tg:3" && row.holds(now()));
+    // However many from before it come, it is known as this Gateway's own.
+    for n in 0..9 {
+        said(&app, &message(100 + n, "/stop all", sent(30)));
+    }
+    let own = kept(&app.shared).unwrap().own;
+    assert!(own.len() == 8 && own.iter().any(|(id, _)| id == "tg:3"));
     // An end that finds nothing to end is kept as well.
     said(&app, &message(4, "/resume all", sent(15)));
     let none = said(&app, &message(6, "/resume all", sent(5)));

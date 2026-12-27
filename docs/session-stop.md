@@ -53,8 +53,9 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
 - **What does not:** what the person writes after the order is answered, in that
   conversation alone, in a turn of its own, however late the order or the message is
   read. The answer ends with one line: what was there before is paused, and until when.
-  A step of the goal that had taken that message in is cut, and then the message waits
-  with the step for the end: nobody can say how much of it was done. A harness that was
+  A step that had taken that message in is cut, and then the message waits with it for
+  the end: nobody can say how much of it was done. The notice in the topic that its work
+  was cut says so, once, also where a later pause holds what an earlier one cut. A harness that was
   let go to answer is not held again: what it left in the background may wake it, and a
   subagent that already ran beside such an answer goes on. The answer to the order
   names both; `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
@@ -69,13 +70,14 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   the store cannot be read, no date comes.
 - **The end:** its date, also where nothing was running to see it. A clock that is
   set back does not lengthen it. A turn that was cut with an observed end is given
-  again, once, saying that it was cut, and in a turn of its own: never into one that is
-  answering something else. One whose end is not known, as when its entry died before or
+  again, once, saying that it was cut, and in a turn of its own, with what the same turn
+  had and nothing else: never with a new message. One whose end is not known, as when its entry died before or
   after the order, stays uncertain, is told and is not given again. Requests between
   conversations stay open and go on.
 - **`/stop` in a topic during it is a fence:** what the pause had cut there and began
   before that Stop is never given again, whether it was waiting, being prepared or
-  refused by the harness, and no `/resume` brings it back. What had not begun waits for
+  refused by the harness, and no `/resume` brings it back. Before is by the numbers that
+  the core gives to all that it makes, so a clock that is corrected changes nothing. What had not begun waits for
   the `/resume`, as after any Stop. One gate decides what may be given to the harness
   (`Core::gate`), each time that it is to be.
 - **A chain that ran away** goes on after the pause. The remedy is that `/stop` in its

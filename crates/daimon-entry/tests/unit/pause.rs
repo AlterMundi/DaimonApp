@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use daimon_core::contract::{AdapterEvent, ControllerOp, Request, SteerAck, WaitCondition};
+use daimon_core::contract::{
+    AdapterEvent, ControllerOp, Request, SteerAck, TurnInput, WaitCondition,
+};
 use daimon_core::engine::people_time;
 use daimon_core::ids::{AttemptId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -57,6 +59,8 @@ enum Act {
     /// The entry reads the row.
     Look,
     Time(u64),
+    /// The clock of the host is corrected backwards.
+    Back(u64),
     /// The harness takes the turn that it is given, or refuses it.
     Take,
     Refuse,
@@ -70,8 +74,8 @@ enum Act {
     Restart,
 }
 use Act::{
-    End, Global, Late, Local, Look, Refuse, Replay, Rest, Restart, Resume, ResumeAll, Say, Steer,
-    Stop, StopAll, Take, Time,
+    Back, End, Global, Late, Local, Look, Refuse, Replay, Rest, Restart, Resume, ResumeAll, Say,
+    Steer, Stop, StopAll, Take, Time,
 };
 
 /// When the person wrote it: the second, and the number of the update.
@@ -86,6 +90,10 @@ struct World {
     dir: tempfile::TempDir,
     s: Sim,
     sid: SessionId,
+    /// How far behind its host's clock was set, and when all began.
+    behind: u64,
+    began: Instant,
+    seen: Seen,
     flag: Arc<Flag>,
     number: u64,
     here: VecDeque<(At, Act)>,
@@ -101,6 +109,7 @@ struct World {
     /// From when to when this Topic stood paused.
     stood: Vec<(u64, u64)>,
     waits_since: u64,
+    waited: bool,
     said: BTreeMap<OriginalId, At>,
     turn: Option<TurnId>,
     late: Vec<(AttemptId, OriginalId, TurnId)>,
@@ -155,6 +164,9 @@ impl World {
             dir,
             s,
             sid,
+            behind: 0,
+            began: Instant::now(),
+            seen: Seen::default(),
             flag: Arc::new(Flag(std::sync::Mutex::new(flag))),
             number: 10,
             here: VecDeque::new(),
@@ -166,6 +178,7 @@ impl World {
             looked: true,
             stood: Vec::new(),
             waits_since,
+            waited: false,
             said: BTreeMap::new(),
             turn: None,
             late: Vec::new(),
@@ -214,6 +227,10 @@ impl World {
             Global(_) | Replay(_) => {}
             Look => self.look(),
             Time(ms) => self.time(ms),
+            Back(ms) => {
+                self.s.now -= ms;
+                self.behind += ms;
+            }
             Take => self.take(false),
             Refuse => self.take(true),
             Steer(how) => self.steer(how),
@@ -240,6 +257,9 @@ impl World {
                 drop(std::mem::replace(&mut self.s, Sim::new()));
                 let core = self.dir.path().join("core");
                 self.s = Sim::reopen(&core, core_config(), caps(), now);
+                // Never the keys of an earlier run, whatever the clock says.
+                self.s.seq = u32::try_from(now + self.behind).unwrap();
+                self.seen = Seen::default();
                 self.turn = None;
                 self.serve();
             }
@@ -250,7 +270,7 @@ impl World {
 
     fn writes(&mut self) -> At {
         self.number += 1;
-        (self.s.t().0 / 1_000, self.number)
+        ((self.s.t().0 + self.behind) / 1_000, self.number)
     }
 
     /// The Gateway reads it, and announces what it did.
@@ -289,8 +309,12 @@ impl World {
 
     fn look(&mut self) {
         let now = self.s.t();
-        if let Some(row) = newest(&self.flag) {
-            let (holds, conv) = (row.holds(now.0), sim::c(TOPIC));
+        let over = self.seen.over.clone();
+        if let Some(row) = newest(&self.flag).filter(|row| over.as_ref() != Some(&row.id)) {
+            let went_by = self.began + Duration::from_millis(now.0 + self.behind);
+            let holds = self.seen.holds(&row, now.0, went_by);
+            self.seen.over = (!holds).then(|| row.id.clone());
+            let conv = sim::c(TOPIC);
             let state = apply(&mut self.s.core, now, &conv, (&row, holds)).unwrap();
             self.s.drain();
             if let Some((state, detail)) = state.filter(|_| holds) {
@@ -374,6 +398,10 @@ impl World {
             return;
         }
         assert!(!vetoed && !self.s.core.stopped(&sim::c(TOPIC)), "a veto");
+        // What was cut goes with what the same turn had, and with nothing else.
+        let had = |i: &TurnInput| self.given.get(&i.original).and_then(BTreeSet::last);
+        let of_one = inputs.iter().all(|i| had(i) == had(&inputs[0]));
+        assert!(of_one, "one turn for {inputs:?}");
         for i in &inputs {
             self.may_work(&i.original, i.text.contains("paused everything"));
         }
@@ -472,8 +500,13 @@ impl World {
         let row = row.map(|r| ((r.at / 1_000, r.number), r.until));
         assert_eq!(row, self.stands(), "the person's last word on everything");
         let paused = self.stands().filter(|(order, _)| self.resumed < *order);
-        // A date that came is seen at the next tick.
-        if self.looked && matches!(act, Look | Time(_) | Local | Restart) {
+        // A date that came is seen at the next tick, and does not come again
+        // where the clock went back over it.
+        let sure = |(_, until): (At, u64)| self.s.now + self.behind < until;
+        if self.looked
+            && self.stands().is_none_or(sure)
+            && matches!(act, Look | Time(_) | Local | Restart)
+        {
             let has = core.pause_of(&conv).map(|p| p.until.0);
             assert_eq!(has, paused.map(|(_, until)| until), "here");
         }
@@ -490,8 +523,15 @@ impl World {
             let told = &told.next().expect("it was told").text;
             assert!(told.contains(&people_time(p.until)), "{told}");
         }
+        // Whoever waits for the answer to what was cut knows until when.
+        if let Some(p) = core.pause_of(&conv).filter(|_| !core.stopped(&conv)) {
+            let mut waits = obs.originals.iter().filter(|o| o.phase == Phase::Queued);
+            let told = p.told || !waits.any(|o| self.given.contains_key(&o.id));
+            assert!(told, "held, and not told");
+        }
         let (over, waited) = self.waited();
-        assert!(!over || waited >= WAIT, "after {waited} ms");
+        assert!(self.waited || !over || waited >= WAIT, "after {waited} ms");
+        self.waited = over;
     }
 
     /// Whether what it waits for came, and how long it waited but for the
@@ -501,7 +541,8 @@ impl World {
         let stood = self.stood.iter();
         let stood = stood.map(|(a, b)| now.min(*b).saturating_sub(from.max(*a)));
         let over = self.s.obs().consultations[0].state != ConsultationState::Open;
-        (over, now - from - stood.sum::<u64>())
+        let waited = now.saturating_sub(from);
+        (over, waited.saturating_sub(stood.sum()))
     }
 
     /// A tick sees each time that came by then, where nothing held the Topic
@@ -554,9 +595,9 @@ fn play(acts: &[Act]) {
     world.settle();
 }
 
-/// The same sequence for the same seed.
+/// The same sequence for the same seed; the clock may be set back, or not.
 #[allow(clippy::cast_possible_truncation)] // All under 40.
-fn sequence(seed: u64) -> Vec<Act> {
+fn sequence(seed: u64, back: bool) -> Vec<Act> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut pick = move |n: u64| {
         x ^= x << 13;
@@ -565,6 +606,7 @@ fn sequence(seed: u64) -> Vec<Act> {
         (x >> 16) % n
     };
     let one = |_| match pick(40) {
+        0 if back => Back(10 + pick(4_000)),
         0..4 => Say,
         4 | 5 => Stop,
         6..9 => Resume,
@@ -638,7 +680,12 @@ fn whatever_happens_the_persons_last_word_holds() {
     let paused = [Say, Stop, Local, Local, StopAll(32), Global(0), Take, Look];
     let asked = [Restart, Resume, StopAll(29), Global(0), Local, Look];
     let asked_again = [Resume, Local, Look];
-    let found: [&[&[Act]]; 8] = [
+    // Stopped by a clock that was set back to before the work began.
+    let back = [Back(2_000)];
+    // A new message, and the end of the pause before the cut is seen.
+    let and_new = [Say, Local, Take, StopAll(20), Global(0), Look, Say, Local];
+    let ends_first = [ResumeAll, Global(0), Look, End, Rest, Take];
+    let found: [&[&[Act]]; 10] = [
         &[&cut, &taken, &stopped],
         &[&cut, &refused, &stopped],
         &[&kept, &resume_first],
@@ -647,6 +694,8 @@ fn whatever_happens_the_persons_last_word_holds() {
         &[&replaced, &seen_late],
         &[&waited, &late_resume],
         &[&paused, &asked, &asked_again],
+        &[&cut, &back, &stopped],
+        &[&and_new, &ends_first],
     ];
     for acts in found {
         play(&acts.concat());
@@ -659,11 +708,10 @@ fn whatever_happens_the_persons_last_word_holds() {
         251_850, 252_095, 252_535, 252_960, 253_719, 254_081, 254_388, 2_227_234,
     ];
     let once = once.map(|n| 1_798_372_000_000 + n);
-    let fails = |seed: &u64| std::panic::catch_unwind(|| play(&sequence(*seed))).is_err();
-    let failed: Vec<u64> = (1..=40)
-        .chain(once)
-        .chain(any..any + more)
-        .filter(fails)
-        .collect();
+    let steady = (1..=40).chain(once).map(|seed| (seed, false));
+    let set_back = (1..=40).chain(any..any + more).map(|seed| (seed, true));
+    let fails =
+        |(seed, back): &_| std::panic::catch_unwind(|| play(&sequence(*seed, *back))).is_err();
+    let failed: Vec<(u64, bool)> = steady.chain(set_back).filter(fails).collect();
     assert!(failed.is_empty(), "seeds {failed:?}");
 }

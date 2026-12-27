@@ -171,9 +171,17 @@ impl Order {
 
     /// Of what has an identifier that the core made then.
     pub(crate) fn made(at: Timestamp, id: &str) -> Self {
-        let number = id.len().checked_sub(10).and_then(|n| id.get(n..));
-        Self::core(at, number.and_then(|n| n.parse().ok()).unwrap_or(0))
+        Self::core(at, made_as(id).unwrap_or(0))
     }
+}
+
+/// The number of an identifier that a core made: whole, and each later than
+/// all that this core made or took in before it, whatever the clock said.
+pub(crate) fn made_as(id: &str) -> Option<u64> {
+    let made = id.rsplit('-').next()?;
+    made.trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .ok()
 }
 
 impl Timestamp {

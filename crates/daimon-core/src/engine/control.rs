@@ -743,7 +743,7 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
-            conv.fence = Some(Order::core(now, core.state.counter));
+            conv.fence = Some(core.state.counter);
             core.put_conversation(conv.clone());
             let family = core.family(conversation);
             // A chain begun here loses its human authority now, in the stop's

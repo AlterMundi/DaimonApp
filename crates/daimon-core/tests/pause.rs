@@ -924,3 +924,37 @@ fn a_time_that_is_waited_for_keeps_what_was_left_of_it() {
         assert!(!waits(&s), "it never came: {on:?}");
     }
 }
+
+/// Asked again while work is still seen running, a Resume that waits counts
+/// for all that was ordered until then: a newer pause does not hold it.
+#[test]
+fn a_second_resume_counts_against_a_newer_pause_while_work_runs() {
+    let (mut s, ids) = sim(halts(), &["c1"]);
+    let sid = &ids[0];
+    s.say("c1", "Hello");
+    s.serve(sid, "hello");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    rests(&mut s, sid, None, &[]);
+    s.exit(sid);
+    s.boot(sid);
+    let ask = |s: &mut Sim| {
+        let t = s.t();
+        let core = &mut s.core;
+        core.resume_or_tell(t, &c("c1"), human(), None).unwrap();
+        s.drain();
+    };
+    ask(&mut s);
+    rests(&mut s, sid, Some("a late wake"), &[]);
+    pause(&mut s, &["c1"]);
+    assert!(s.core.resume_kept(&c("c1")) && s.core.paused(&c("c1")));
+    ask(&mut s);
+    let last = s.obs().deliveries.pop().unwrap().text;
+    assert!(last.contains("You already asked"), "{last}");
+    assert!(s.core.resume_kept(&c("c1")) && !s.core.paused(&c("c1")));
+    let o = s.say("c1", "Go on");
+    rests(&mut s, sid, None, &[]);
+    s.serve(sid, "done");
+    assert_eq!(phase(&s, &o), Phase::Answered);
+}

@@ -293,6 +293,7 @@ impl Core {
             self.confirm_stop(&id);
             self.settle_cuts(&id);
             self.end_vetoed(&id);
+            self.tell_held(&id);
             self.free_for_person(&id);
             // A crossing gives nothing new, a new session included.
             if self.crosses(&id) {
@@ -642,7 +643,7 @@ impl Core {
                 o.audience == lead.audience
                     && destination(o) == destination(lead)
                     && !alone(o)
-                    && o.again.is_some() == lead.again.is_some()
+                    && self.gate(o) == self.gate(lead)
             })
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
@@ -794,7 +795,7 @@ impl Core {
             if o.again.is_some() {
                 input.text.push_str(AGAIN);
             }
-            if self.gate(&o) == Gate::Again {
+            if let Gate::Again(Some(_)) = self.gate(&o) {
                 input.text.push_str(PAUSED_BEFORE);
             } else if self.taken_back(&o) {
                 input.text.push_str(TAKEN_BACK);
@@ -958,10 +959,7 @@ impl Core {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
-                    && o.again.is_none()
-                    // What a pause cut is given again in a turn of its own,
-                    // which says so: here it would be read as a new order.
-                    && self.gate(o) != Gate::Again
+                    && self.gate(o) == Gate::Goes
                     && !self.waits_for_input(o)
                     && !self.waits_on_failures(o)
                     && o.audience == turn_audience

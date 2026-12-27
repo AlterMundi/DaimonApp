@@ -8,10 +8,10 @@
 //! person writes after the order is answered, in a turn of its own: the harness
 //! is let go for it. Then what was cut with an observed end is given again, once.
 //!
-//! What may be given to the harness is decided in one place, [`Core::gate`], by
-//! one order ([`Order`]): of what the person wrote, of the pause, of their
-//! Resume here, and of their Stop, which is a fence: no work from before it is
-//! given again. Nobody keeps how long clocks stood still: whoever looks at a
+//! What may be given to the harness is decided in one place, [`Core::gate`]: by
+//! one order ([`Order`]) of what the person wrote, of the pause and of their
+//! Resume here; and by their Stop, which is a fence in the core's own numbers:
+//! no work from before it is given again. Nobody keeps how long clocks stood still: whoever looks at a
 //! date asks the host ([`Core::due`]).
 //!
 //! Only work of the harnesses waits: a notice, an alert or an answer to a
@@ -20,10 +20,10 @@
 use super::Core;
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{ConversationId, HoldId, Order, Timestamp};
+use crate::ids::{ConversationId, HoldId, Order, Timestamp, TurnId, made_as};
 use crate::model::{
-    AttemptState, Author, Conversation, InterruptReason, Original, PauseRecord, Phase, TurnKind,
-    TurnResult, TurnState,
+    AttemptState, Author, Conversation, InterruptReason, Original, PauseRecord, Phase, Turn,
+    TurnKind, TurnResult, TurnState,
 };
 
 /// How much earlier than the order a clock may read, corrected as it runs.
@@ -67,11 +67,12 @@ pub enum Paused {
 }
 
 /// Whether an original may be given to the harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gate {
     Goes,
-    /// A pause cut it: it goes in a turn that says so, into no other.
-    Again,
+    /// It was given before: it goes in a turn that says so, with nothing but
+    /// what the same turn had, which a pause cut; none: it asks for one alone.
+    Again(Option<TurnId>),
     /// Until the end of the pause.
     Waits,
     /// Never: a pause cut it, and then the person stopped the conversation.
@@ -161,16 +162,31 @@ impl Core {
             }
         }
         if told {
-            let time = super::turns::people_time(until);
-            self.notice_home(
-                conversation,
-                Vec::new(),
-                format!(
-                    "Paused with the rest until {time}: what was being done here was cut, and goes on by itself then. Write here and I answer. /resume goes on now; /stop keeps this conversation stopped after that time."
-                ),
-            );
-            self.change_pause(conversation, |p| p.told = true);
+            self.tell_paused(conversation);
         }
+    }
+
+    /// Something that was cut waits here for the end of a pause: the person is
+    /// told once, also where the pause that cut it was another.
+    pub(crate) fn tell_held(&mut self, id: &ConversationId) {
+        if self.queued_of(id).any(|o| self.cut_of(o).is_some()) {
+            self.tell_paused(id);
+        }
+    }
+
+    fn tell_paused(&mut self, id: &ConversationId) {
+        let Some(until) = self.pause_of(id).filter(|p| !p.told).map(|p| p.until) else {
+            return;
+        };
+        let time = super::turns::people_time(until);
+        self.notice_home(
+            id,
+            Vec::new(),
+            format!(
+                "Paused with the rest until {time}: what was being done here was cut, and goes on by itself then. A message of yours that it had taken in is answered then too. Write here and I answer. /resume goes on now; /stop keeps this conversation stopped after that time."
+            ),
+        );
+        self.change_pause(id, |p| p.told = true);
     }
 
     fn put_pause(&mut self, id: &ConversationId, pause: Option<PauseRecord>) {
@@ -231,27 +247,32 @@ impl Core {
         self.stopped(conversation) || self.pause_of(conversation).is_some_and(paused)
     }
 
-    /// What may be given to the harness, and how: every original passes here
-    /// each time it is to be, also after its turn was withdrawn or refused.
-    pub(crate) fn gate(&self, o: &Original) -> Gate {
+    /// The turn that had taken it in last, if a pause cut that one.
+    fn cut_of(&self, o: &Original) -> Option<&Turn> {
         let given = o.attempts.iter().rev();
         let mut given = given.filter_map(|a| self.state.attempts.get(a));
         let last = given.find(|a| a.state != AttemptState::NotSent);
-        let cut = last.and_then(|a| self.state.turns.get(&a.turn));
-        let cut = cut.filter(|t| match &t.state {
+        let turn = last.and_then(|a| self.state.turns.get(&a.turn));
+        turn.filter(|t| match &t.state {
             TurnState::Finished { result, .. } => {
                 t.cut_by_pause() && matches!(result, TurnResult::Interrupted { .. })
             }
             _ => false,
-        });
+        })
+    }
+
+    /// What may be given to the harness, and how: every original passes here
+    /// each time it is to be, also after its turn was withdrawn or refused.
+    pub(crate) fn gate(&self, o: &Original) -> Gate {
+        let cut = self.cut_of(o);
         let fence = self.main_of(&o.conversation).and_then(|c| c.fence);
         let waits = |p: &PauseRecord| cut.is_some() || !self.after_order(o, p.order);
-        if cut.is_some_and(|t| Some(Order::made(t.started_at, t.id.as_str())) <= fence) {
+        if cut.is_some_and(|t| made_as(t.id.as_str()) <= fence) {
             Gate::Over
         } else if self.pause_of(&o.conversation).is_some_and(waits) {
             Gate::Waits
-        } else if cut.is_some() {
-            Gate::Again
+        } else if cut.is_some() || o.again.is_some() {
+            Gate::Again(cut.map(|t| t.id.clone()))
         } else {
             Gate::Goes
         }
@@ -294,7 +315,7 @@ impl Core {
             || !self.must_rest(id)
             || self.stopped(id)
             || self.may_run(id)
-            || !self.queued_of(id).any(|o| self.gate(o) == Gate::Goes)
+            || !(self.queued_of(id)).any(|o| !matches!(self.gate(o), Gate::Waits | Gate::Over))
         {
             return;
         }
@@ -365,7 +386,7 @@ impl Core {
     }
 
     /// What an answer in the pause says of the rest.
-    pub(crate) fn paused_line(&self, turn: &crate::ids::TurnId) -> Option<String> {
+    pub(crate) fn paused_line(&self, turn: &TurnId) -> Option<String> {
         let turn = self.state.turns.get(turn)?;
         let until = super::turns::people_time(self.pause_of(&turn.conversation)?.until);
         Some(format!("What was here before is paused until {until}."))
