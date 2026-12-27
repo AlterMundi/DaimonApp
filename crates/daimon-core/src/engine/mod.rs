@@ -531,6 +531,12 @@ pub(crate) struct Link {
     pub background: Option<Vec<String>>,
     /// The harness's id of each of them, where it gives them.
     pub task_ids: Vec<String>,
+    /// Those that ended and whose end its model reads now, in a native turn
+    /// that still runs (1.29).
+    pub reading: Vec<String>,
+    /// Its `history` calls with no answer yet: the turn that made each and the
+    /// one person who read it alone then, if one did.
+    pub recalls: BTreeMap<crate::ids::RequestId, Option<(TurnId, HumanId)>>,
     /// A Stop asked its harness to end every turn (1.15).
     pub halt: Option<Halt>,
     /// It is ended by a Stop, for what it ran by itself.

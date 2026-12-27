@@ -53,6 +53,10 @@ pub struct Reader {
     pub human: Option<PairedHuman>,
     /// The one person who will read the turn's answer, if it is one alone.
     pub alone: Option<HumanId>,
+    /// And that person is the paired human.
+    pub paired: bool,
+    /// The call names the turn that runs: no other has a reader.
+    pub named: bool,
     /// The turn that runs: a search leaves its own messages out.
     pub live: Option<TurnId>,
     /// It is kept for a project, so its documents are stored apart.
@@ -439,7 +443,11 @@ impl<'a> Record<'a> {
             .map(|(t, _)| t.clone())
             .collect();
         let mut all = self.fragments(|t| t.is_some_and(|t| of.contains(t)))?;
-        if let Some(seed) = s.seed.filter(|t| !t.trim().is_empty()) {
+        // It may quote what was said before it, and nothing says for whom that
+        // was: it is for the paired human alone.
+        let seed = s.seed.filter(|t| !t.trim().is_empty());
+        self.hidden += usize::from(seed.is_some() && !self.reader.paired);
+        if let Some(seed) = seed.filter(|_| self.reader.paired) {
             let at = all.first().map_or(Timestamp(0), |f| f.at);
             let seed = Fragment {
                 at,
@@ -528,6 +536,9 @@ impl<'a> Record<'a> {
                 "\n{} more here are for one person alone and are not shown in this turn: only a turn that nobody but that person reads has them.",
                 self.hidden
             );
+            if !self.reader.named {
+                out.push_str("This call came from no turn that runs now, so nobody is known to be its only reader.\n");
+            }
         }
         if self.cut {
             out.push_str("\nThe time for one read was over: the oldest part was not looked at.\n");
@@ -597,12 +608,13 @@ impl<'a> Record<'a> {
                 );
             }
             if let Some(seed) = s.seed.as_deref().filter(|t| !t.trim().is_empty()) {
-                let seed = crate::engine::continuity::trim(seed, AROUND);
-                let _ = writeln!(
-                    out,
-                    "    The text the core began it with: {}",
+                let seed = if self.reader.paired {
+                    let seed = crate::engine::continuity::trim(seed, AROUND);
                     margin::indented(&seed, "    ")
-                );
+                } else {
+                    "for one person alone, not shown in this turn.".into()
+                };
+                let _ = writeln!(out, "    The text the core began it with: {seed}");
             }
             shown += 1;
         }
@@ -739,7 +751,7 @@ impl std::fmt::Display for Began {
             )?,
             (None, _) => f.write_str("Nothing in this record says from when it is.")?,
         }
-        f.write_str(" If the conversation is older, what was said before that was with the old Gateway and is in its own store (telegram.sqlite3), which this tool does not read: say so instead of answering that there was nothing. The text its first session began with tells where that work was.")
+        f.write_str(" If the conversation is older, what was said before that was with the old Gateway and is in its own store (telegram.sqlite3), which this tool does not read: say so instead of answering that there was nothing. The text its first session began with, given only where your paired human alone reads, tells where that work was.")
     }
 }
 

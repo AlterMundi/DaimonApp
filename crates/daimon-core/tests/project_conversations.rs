@@ -776,6 +776,7 @@ fn a_projects_harness_at_rest_is_ended_and_starts_with_its_next_request() {
         s.event(
             &alpha,
             AdapterEvent::Background {
+                reading: Vec::new(),
                 tasks,
                 ids: Vec::new(),
                 ended: Vec::new(),
@@ -2261,6 +2262,7 @@ fn one_set_aside_holds_no_crossing_for_ever() {
     s.event(
         &child,
         AdapterEvent::Background {
+            reading: Vec::new(),
             tasks: vec!["a terminal".into()],
             ids: Vec::new(),
             ended: Vec::new(),

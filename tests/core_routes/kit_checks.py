@@ -301,6 +301,9 @@ K106 Claude's wake-ups (ScheduleWakeup) end with its process: the next prompt
 K107 The subagents of a conversation are given its project, each time one
     starts, and those of a conversation without one are given nothing; a
     harness that gives them nothing asks its session to pass it on (#1784).
+K108 A task ends and the harness's own run reads of it for longer than the core
+    waits: the adapter says that it is being read, and that it was only once
+    that run completed; one that is cut is not told as read.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -4061,6 +4064,36 @@ def k107(route):
                 assert by_hand == bool(project), prompt
 
 
+def k108(route):
+    """The end of a task, read in a run of the harness's own that goes on."""
+    with Agy((), route) as a:
+        a.open()
+
+        def behind(tid, slow):
+            a.run(tid, f'Behind [fixture:background=300,wake_slow={slow}]')
+            end = time.time() + 20
+            while time.time() < end:
+                said = a.w.wait('background', 1, a.seen)
+                if said and said.get('reading'):
+                    return said, time.time()
+            raise AssertionError(f'nobody says that it is read: {a.seen[-6:]}')
+        said, at = behind('t1', 1500)
+        assert not said.get('told'), said
+        [task] = said['reading']
+        assert any(t.get('id') == task for e in a.seen for t in e.get('ended', [])), (task, a.seen[-6:])
+        then = a.w.wait('background', 20, a.seen)
+        assert then and then['told'] == [task] and not then.get('reading'), then
+        assert time.time() - at > 1, 'told before the run that read it ended'
+        said, _ = behind('t2', 20000)
+        [cut] = said['reading']
+        n = len(a.seen)
+        a.w.send({'op': 'halt', 'order': 1, 'on': True})
+        then = a.w.wait('background', 20, a.seen)
+        assert then and not then.get('reading'), then
+        a.w.wait('background', 1, a.seen)
+        assert cut != task and not any(e.get('told') for e in a.seen[n:]), a.seen[n:]
+
+
 def k97(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -4905,6 +4938,8 @@ def main():
                        for r in ('claude-sdk', 'claude-agent-sdk')),
                      *((f"K107 {r}: the conversation's project goes to its subagents", lambda r=r: k107(r))
                        for r in ('codex', 'claude-sdk', 'acp-antigravity')),
+                     *((f'K108 {r}: an end read in a long run of its own is told as read once that completes',
+                        lambda r=r: k108(r)) for r in ('agy-sdk', 'claude-sdk')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

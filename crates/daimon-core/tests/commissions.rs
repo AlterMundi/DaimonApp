@@ -1364,6 +1364,65 @@ fn what_the_harness_told_is_not_told_again() {
     }
 }
 
+/// The harness's own run that reads the end of a task may take longer than the
+/// core waits for it: the core says nothing meanwhile, nor after it completed;
+/// where it was cut, or its worker went away, the core tells it, once.
+#[test]
+fn an_end_being_read_in_a_long_native_run_is_told_once() {
+    for goal in [false, true] {
+        for ends in ["completed", "cut", "worker gone"] {
+            let mut s = with(listing(true));
+            let sid = s.conversation("c1", "alpha");
+            s.say("c1", "review it");
+            let (turn, _) = s.start(&sid);
+            let one = json!({ "tasks": ["review"], "ids": ["t1"] });
+            background(&mut s, &sid, one);
+            s.complete(&sid, &turn, "a subagent reviews it");
+            if goal {
+                let t = s.t();
+                let what = "ship it".to_string();
+                s.core.set_goal(t, &c("c1"), what, human()).unwrap();
+                s.drain();
+                s.advance(1_000);
+            }
+            assert!(next(&mut s, &sid).is_none(), "it waits for the task");
+            let end = json!({ "task": "review", "id": "t1", "status": "failed" });
+            background(&mut s, &sid, json!({ "tasks": [], "ended": [end] }));
+            background(&mut s, &sid, json!({ "tasks": [], "reading": ["t1"] }));
+            for _ in 0..3 {
+                s.advance(config().wait_background_grace_ms + 1);
+                let given = next(&mut s, &sid);
+                assert!(given.is_none(), "{ends}, goal {goal}: {given:?}");
+            }
+            match ends {
+                "completed" => background(&mut s, &sid, json!({ "tasks": [], "told": ["t1"] })),
+                "cut" => background(&mut s, &sid, json!({ "tasks": [] })),
+                _ => {
+                    s.exit(&sid);
+                    s.boot(&sid);
+                }
+            }
+            s.advance(1);
+            let given = next(&mut s, &sid);
+            let about = |g: &Option<(TurnId, TurnInput)>| {
+                g.as_ref().is_some_and(|(_, i)| i.text.contains("«review»"))
+            };
+            assert_eq!(about(&given), ends != "completed", "{ends}: {given:?}");
+            if let Some((turn, _)) = given {
+                s.complete(&sid, &turn, "seen");
+            }
+            for _ in 0..3 {
+                s.advance(config().wait_background_grace_ms + 1);
+                let again = next(&mut s, &sid);
+                assert!(!about(&again), "{ends}: {again:?}");
+                if let Some((turn, _)) = again {
+                    s.complete(&sid, &turn, "on");
+                }
+            }
+        }
+    }
+}
+
 /// A task that fails while a turn of the human runs that has nothing to do
 /// with it: that turn completes, and the task's result is still delivered.
 #[test]

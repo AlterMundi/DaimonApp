@@ -229,6 +229,7 @@ fn a_word_of_rest_is_over_when_the_harness_moves() {
     s.event(
         &sid,
         AdapterEvent::Background {
+            reading: Vec::new(),
             tasks: vec!["a job".into()],
             ids: vec!["b1".into()],
             ended: Vec::new(),
