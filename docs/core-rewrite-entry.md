@@ -1838,7 +1838,10 @@ asked, and the commission crosses once, when it is open; it waits through a rest
 Gateway. A Stop to a topic that sleeps keeps it closed to commissions until `/resume`, also
 when nothing waited there. One that ended, expired or was
 withdrawn before that opens nothing, and so do a request with no commission number (those of
-the old engine), a rename, a heartbeat and an alert. A topic in which no turn ever ran has no
+the old engine), a rename, a heartbeat and an alert. What began a move is kept with it, and
+what comes later does not change it: if it was commissions, and all of them are withdrawn
+before the flip, the move ends there, nobody is told, and what came since begins another.
+Withdrawn after the flip, it is no failure of the class. A topic in which no turn ever ran has no
 name to be asked by: that commission is refused at once, and whoever asked reads it. When it cannot be opened, the one who
 asked reads why, and its commission is `blocked` with that; the topic itself reads nothing.
 One that never ran a turn opens with its history and the

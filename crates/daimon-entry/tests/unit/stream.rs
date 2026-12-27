@@ -622,3 +622,97 @@ fn the_ids_the_app_has_are_this_conversations() {
     let gone = dir.path().join("none.sqlite3");
     assert!(ok(Writer::new(&gone, "100", "-1001:8")).told().is_err());
 }
+
+/// A turn that ended with its answer still on its way is told to have ended
+/// once the answer is there, by the same writer: before, there was nothing to
+/// show of it. One that never shows anything stays out of the app.
+#[test]
+fn the_end_of_a_turn_is_told_once_whenever_its_answer_arrives() {
+    let whole = [
+        "t-e0000000002:running",
+        "d-e0000000006 answer",
+        "t-e0000000002:completed",
+    ];
+    let failed = [whole[0], whole[1], "t-e0000000002:failed"];
+    let refused = || TurnResult::Uncertain;
+    let pending = || DeliveryState::Pending;
+    for (seen, result, want) in [
+        // Published before it is looked at, after one look, after several.
+        (
+            vec![published()],
+            completed as fn() -> TurnResult,
+            &whole[..],
+        ),
+        (vec![pending(), published()], completed, &whole),
+        (
+            vec![pending(), pending(), published(), published()],
+            completed,
+            &whole,
+        ),
+        (vec![pending(), published()], refused, &failed),
+        // Never, or only taken out of the way.
+        (vec![pending(), pending()], completed, &[]),
+        (
+            vec![
+                pending(),
+                DeliveryState::Resolved {
+                    action: ResolveAction::Dismissed,
+                },
+            ],
+            completed,
+            &[],
+        ),
+    ] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        let observe = |state: &DeliveryState| {
+            let mut obs = observed(vec![answer(&[], state.clone())]);
+            // The other one served something internal, and shows nothing ever.
+            obs.turns = vec![
+                turn(2, false, Some(result())),
+                turn(3, false, Some(completed())),
+            ];
+            rows(&obs, "-1001:8", "e", "100", Timestamp(20))
+        };
+        for state in &seen {
+            ok(w.write(&observe(state)));
+        }
+        assert_eq!(told(&path), want, "{seen:?}");
+        // A restart finds the same.
+        let mut again = ok(Writer::new(&path, "100", "-1001:8"));
+        let done = ok(ok(again.write(&observe(&seen[seen.len() - 1]))).ok_or("waits"));
+        assert_eq!((done.new, done.conflicting), (0, 0));
+    }
+}
+
+/// The same for a step of the goal and for one that was told to run: its end
+/// is there before its answer, and is not told again with it.
+#[test]
+fn an_end_that_was_told_is_not_told_again_with_the_answer() {
+    for before in [true, false] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        let mut look = |ended: bool, state| {
+            let mut obs = observed(Vec::new());
+            obs.deliveries.extend(ended.then(|| answer(&[], state)));
+            obs.turns = vec![turn(2, true, ended.then(completed))];
+            ok(w.write(&rows(&obs, "-1001:8", "e", "100", Timestamp(20))));
+        };
+        if before {
+            look(false, DeliveryState::Pending);
+        }
+        look(true, DeliveryState::Pending);
+        look(true, published());
+        look(true, published());
+        let mut all = told(&path);
+        all.sort();
+        let want = [
+            "d-e0000000006 answer",
+            "t-e0000000002:completed",
+            "t-e0000000002:running",
+        ];
+        assert_eq!(all, want, "seen while it ran: {before}");
+    }
+}

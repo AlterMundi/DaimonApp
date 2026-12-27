@@ -537,9 +537,11 @@ impl EngineFlag {
     /// with this engine switched off it waits in the journal already
     /// (`held`), and stays there when the move fails.
     /// Never while a topic is not opted in: its handlers would not hold it.
+    /// `held`: what waits in one that sleeps, for this person, which begins it.
     pub(crate) fn moves_by_message(
         &self,
         k: SessionKey,
+        held: Option<(&daimon_engine_flag::Held, i64)>,
         at_rest: impl FnOnce() -> Result<bool>,
     ) -> Result<bool> {
         let id = key(k);
@@ -554,7 +556,10 @@ impl EngineFlag {
             return Ok(false);
         }
         let begun = self
-            .with(|s| s.begin_by_message(&id, now(), MOVE_LEASE_MS))?
+            .with(|s| match held {
+                Some((held, human)) => s.begin_by_held(held, human, now(), MOVE_LEASE_MS),
+                None => s.begin_by_message(&id, now(), MOVE_LEASE_MS),
+            })?
             .flatten();
         Ok(begun.is_some())
     }
@@ -1483,8 +1488,11 @@ mod tests {
         };
         let open = |topics: &[&str], door| with(topics, door, false);
         let f = open(&["*"], Some(&door));
-        let moves = |f: &EngineFlag, rest: bool| f.moves_by_message(K, || Ok(rest)).unwrap();
-        assert!(!f.moves_by_message(K, || unreachable!("no leave")).unwrap());
+        let moves = |f: &EngineFlag, rest: bool| f.moves_by_message(K, None, || Ok(rest)).unwrap();
+        assert!(
+            !f.moves_by_message(K, None, || unreachable!("no leave"))
+                .unwrap()
+        );
         let mut driver = FlagStore::open(&path).unwrap();
         driver.may_move(&[key(K)], now() + 60_000).unwrap();
         assert!(!moves(&open(&[], Some(&door)), true), "not opted in");

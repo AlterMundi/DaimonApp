@@ -5,23 +5,32 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
+use daimon_core::CoreConfig;
 use daimon_core::contract::{
-    AdapterEvent, CONTRACT_VERSION, Descriptor, IdentityCheck, RecoveredTurn, Request,
+    AdapterEvent, CONTRACT_VERSION, Descriptor, IdentityCheck, ProbeResult, RecoveredTurn, Request,
 };
 use daimon_core::ids::{HarnessName, OriginalId, SessionId, TurnId};
 use daimon_core::model::{InterruptCause, Spend, TurnResult};
 
 /// A core that starts again with a turn of the one before under way.
 fn restarted(dir: &tempfile::TempDir, later: u64) -> (Sim, SessionId, TurnId, OriginalId) {
+    restarted_with(dir, later, &config())
+}
+
+fn restarted_with(
+    dir: &tempfile::TempDir,
+    later: u64,
+    config: &CoreConfig,
+) -> (Sim, SessionId, TurnId, OriginalId) {
     let path = dir.path().join("core.sqlite");
     let store = daimon_core::Store::open(&path).unwrap();
-    let mut s = Sim::with(config(), store, caps());
+    let mut s = Sim::with(config.clone(), store, caps());
     let sid = s.conversation("c1", "x");
     let original = s.say("c1", "Work");
     let (turn, _) = s.start(&sid);
     let now = s.now + later;
     drop(s);
-    let s = Sim::reopen(&path, config(), caps(), now);
+    let s = Sim::reopen(&path, config.clone(), caps(), now);
     (s, sid, turn, original)
 }
 
@@ -475,4 +484,246 @@ fn a_stopping_conversation_holds_its_failed_open_retry_until_resumed() {
     assert!(s.started.iter().any(|(id, _)| id == &sid));
     s.boot(&sid);
     assert!(s.obs().conversations[0].serving);
+}
+
+fn fails(s: &mut Sim, sid: &SessionId, ended: bool) {
+    up(s, sid);
+    let reason = "a process may still write it".into();
+    let account = false;
+    s.event(
+        sid,
+        AdapterEvent::OpenFailed {
+            reason,
+            ended,
+            account,
+            gone: false,
+        },
+    );
+}
+
+fn starts(s: &mut Sim) -> usize {
+    std::mem::take(&mut s.started).len()
+}
+
+fn no_work(s: &mut Sim, sid: &SessionId) -> bool {
+    s.take_request(sid, |r| {
+        matches!(r, Request::Prepare { .. } | Request::Commit { .. })
+    })
+    .is_none()
+}
+
+/// Resumed, the conversation serves what was written meanwhile.
+fn goes_on(s: &mut Sim, sid: &SessionId, waits: &OriginalId) {
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    s.serve(sid, "served");
+    assert_eq!(s.outcome_of(waits), "settled");
+}
+
+/// The worker that waited for the owner of a stopped turn died: another finds
+/// out what became of that turn, and does nothing else. Until it knows,
+/// nothing is called stopped.
+#[test]
+fn a_stop_is_not_left_alone_when_the_worker_that_waits_for_it_dies() {
+    // The Stop comes before that worker says that it waits, while it waits, or
+    // once it is gone; the turn ended with an outcome or was interrupted.
+    for order in 0..3 {
+        for known in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, sid, turn, original) = restarted(&dir, 0);
+            if order == 0 {
+                stop(&mut s);
+            }
+            fails(&mut s, &sid, false);
+            if order == 1 {
+                stop(&mut s);
+            }
+            starts(&mut s);
+            s.exit(&sid);
+            if order == 2 {
+                stop(&mut s);
+            }
+            let waits = s.say("c1", "Then this");
+            assert_eq!(starts(&mut s), 0, "it has its pace");
+            assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+            s.advance(600);
+            assert_eq!(starts(&mut s), 1, "order {order}: nobody finds out");
+            s.advance(3_600_000);
+            assert_eq!(starts(&mut s), 0, "one at a time");
+            let t = s.t();
+            assert!(s.core.resume(t, &c("c1")).is_err(), "it may still run");
+            up(&mut s, &sid);
+            assert!(asked(&mut s, &sid), "the stop is passed on");
+            let done = TurnResult::Completed {
+                parts: Vec::new(),
+                files: Vec::new(),
+            };
+            opened(&mut s, &sid, &turn, known.then_some(done));
+            assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+            assert_eq!(s.outcome_of(&original) == "interrupted", !known);
+            assert!(no_work(&mut s, &sid), "it is stopped");
+            goes_on(&mut s, &sid, &waits);
+        }
+    }
+}
+
+/// The same with workers that end before they say anything, or say again that
+/// they wait and die: each is tried later than the one before, up to the
+/// longest wait, and never without end between two. The first that is there
+/// again is left to wait.
+#[test]
+fn workers_that_keep_dying_under_a_stop_are_started_again_at_a_bounded_pace() {
+    let dir = tempfile::tempdir().unwrap();
+    let longest = 8_000;
+    let config = CoreConfig {
+        retry_backoff_max_ms: longest,
+        ..config()
+    };
+    let (mut s, sid, turn, original) = restarted_with(&dir, 0, &config);
+    up(&mut s, &sid);
+    stop(&mut s);
+    starts(&mut s);
+    s.exit(&sid);
+    assert_eq!(starts(&mut s), 1, "once may be chance");
+    let mut waited = Vec::new();
+    for n in 0..14 {
+        // Not even up; up and gone; up, waiting and gone.
+        match n % 3 {
+            0 => {}
+            1 => up(&mut s, &sid),
+            _ => fails(&mut s, &sid, false),
+        }
+        s.exit(&sid);
+        let mut ms = 0;
+        while starts(&mut s) == 0 {
+            assert!(ms <= 2 * longest, "start {n}: never");
+            s.advance(250);
+            ms += 250;
+        }
+        assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+        waited.push(ms);
+    }
+    assert!(waited.is_sorted(), "{waited:?}");
+    assert!(waited[3] > waited[0], "{waited:?}");
+    fails(&mut s, &sid, false);
+    s.ended.clear();
+    for _ in 0..5 {
+        s.advance(3_600_000);
+    }
+    assert_eq!((starts(&mut s), s.ended.len()), (0, 0), "it waits");
+    let ended = TurnResult::interrupted(InterruptCause::WorkerEnded);
+    s.outcome(&sid, &turn, ended);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&original), "interrupted");
+    // Nothing is left to find out: what is over does not start again.
+    s.exit(&sid);
+    s.advance(3_600_000);
+    assert_eq!(starts(&mut s), 0);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+    let waits = s.say("c1", "And now");
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    assert_eq!(starts(&mut s), 1, "the resume starts it");
+    s.boot(&sid);
+    s.serve(&sid, "served");
+    assert_eq!(s.outcome_of(&waits), "settled");
+}
+
+/// The entry starts again while it is stopping, and the worker that waited
+/// before and the one that waits after both die.
+#[test]
+fn a_stop_that_was_not_confirmed_is_followed_over_a_restart_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid, turn, original) = restarted(&dir, 0);
+    fails(&mut s, &sid, false);
+    stop(&mut s);
+    s.exit(&sid);
+    let now = s.now + 100;
+    drop(s);
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    assert_eq!(starts(&mut s), 1);
+    fails(&mut s, &sid, false);
+    s.exit(&sid);
+    s.advance(600);
+    assert_eq!(starts(&mut s), 1);
+    up(&mut s, &sid);
+    assert!(asked(&mut s, &sid));
+    opened(&mut s, &sid, &turn, None);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&original), "interrupted");
+}
+
+/// No turn is left, only a lost one or a steer that nobody answered: what may
+/// still run of it is found out the same way.
+#[test]
+fn what_a_lost_turn_left_is_found_out_under_a_stop_too() {
+    for steered in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        s.say("c1", "Work");
+        let (turn, _) = s.start(&sid);
+        if steered {
+            s.say("c1", "And this");
+        }
+        s.outcome(&sid, &turn, TurnResult::Uncertain);
+        s.exit(&sid);
+        stop(&mut s);
+        fails(&mut s, &sid, false);
+        starts(&mut s);
+        s.exit(&sid);
+        s.advance(600);
+        assert_eq!(starts(&mut s), 1, "steered={steered}");
+        fails(&mut s, &sid, true);
+        assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+        // It is over: the one that said so need not be there.
+        s.exit(&sid);
+        s.advance(3_600_000);
+        if stop_state(&s).as_deref() == Some("stopping") {
+            assert_eq!(starts(&mut s), 1, "steered={steered}");
+            fails(&mut s, &sid, true);
+        }
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+    }
+}
+
+/// A new worker whose probe fails waits for nobody: it is replaced.
+#[test]
+fn a_worker_that_fails_its_probe_does_not_hold_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid, turn, _) = restarted(&dir, 0);
+    stop(&mut s);
+    let other = |s: &mut Sim, healthy| {
+        let descriptor = Descriptor {
+            contract: CONTRACT_VERSION,
+            harness: "x".into(),
+            version: "v2".into(),
+            profile: "sim".into(),
+            capabilities: caps(),
+        };
+        s.event(&sid, AdapterEvent::Descriptor { descriptor });
+        let result = ProbeResult {
+            healthy,
+            version: "v2".into(),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            quota: None,
+            writer_yielded: None,
+        };
+        s.event(&sid, AdapterEvent::Probed { result });
+    };
+    other(&mut s, false);
+    starts(&mut s);
+    s.advance(600);
+    assert_eq!(s.ended, std::slice::from_ref(&sid), "nobody finds out");
+    s.exit(&sid);
+    assert_eq!(starts(&mut s), 1);
+    other(&mut s, true);
+    assert!(s.take_open(&sid));
+    opened(&mut s, &sid, &turn, None);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
 }

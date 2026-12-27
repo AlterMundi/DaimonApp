@@ -178,7 +178,7 @@ class Host:
     def __init__(self, at, conf):
         self.at, self.conf, self.troubles, self.given, self.stops = at, conf, [], None, []
         self.classes, self.gateway_on, self.no_room = [], True, None
-        self.off = True
+        self.off, self.held, self.begun = True, [], {'id': 'hv', 'state': 'at_rest'}
         self.flag, self.entry, self.journal, self.woken, self.posted, self.told = ['flag', str(at / 'flag')], {}, [], [], [], []
 
     def wake(self, dedup, text, to=None):
@@ -195,7 +195,7 @@ class Host:
         if what == 'new-topics':
             return {'gateway': self.gateway_on}
         if what == 'held':
-            return {'off': self.off, 'held': []}
+            return {'off': self.off, 'held': self.held}
         if what == 'tell-asked':
             self.told.append(args)
             return 1
@@ -204,7 +204,7 @@ class Host:
         if what == 'class-stop':
             self.stops.append(args)
         return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [{'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}, *self.journal],
-                'moves': [{'id': 'hv', 'state': 'at_rest'}], 'obligations': getattr(self, 'obligations', [])}.get(what)
+                'moves': [self.begun], 'obligations': getattr(self, 'obligations', [])}.get(what)
 
     def full(self):
         return self.no_room
@@ -407,7 +407,7 @@ class Which(unittest.TestCase):
         """The whole way: the move, whose time the store has in milliseconds, and then open_topic.py on what it wrote."""
         self.verdict(KEY)
         at, clock, state, flagged = self.at / 'daimon-t60', [1700000005.0], ['begun'], self.host.flagged
-        self.host.flagged = lambda what, *a: [{'id': 'hv', 'conversation': KEY, 'at': 1700000000000, 'state': state[0], 'reason': None}] if what == 'moves' else flagged(what, *a)
+        self.host.flagged = lambda what, *a: [{'id': 'hv', 'conversation': KEY, 'at': 1700000000000, 'state': state[0], 'reason': None, 'cause': self.cause(person=True)}] if what == 'moves' else flagged(what, *a)
         self.host.keep = open_topic.Host.keep
 
         def move(r, *_):
@@ -691,12 +691,116 @@ class Which(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.at / 'flag')) as db, db:
             db.execute("UPDATE obligations SET state = 'withdrawn'")
         self.assertEqual((self.proved(0, turn='finished', **more), self.host.stops), ('untested', []), 'withdrawn meanwhile: no failure of its class')
-        self.host.obligations = [{'emitted_by': 'new', 'obligation': {'executor': '100:60'}}]
+        self.host.obligations = [{'emitted_by': 'new', 'obligation': {'id': 'o5', 'executor': '100:60'}}]
         self.assertEqual(self.proved(0, **more), 'passed')
         for _ in range(2):
             self.moves.after(json.loads((self.at / 'daimon-t60/move.json').read_text()), {'at': 1000})
         self.assertEqual(self.host.posted, ['This Topic was asleep; a commission of #Integradora opened it.'])
         self.assertIn('a commission of #Integradora', self.moves.seed({**more, 'goals': []}, 'codex', None))
+
+    def begins(self, cause, waits=None):
+        """One tick on a move that the Gateway began by `cause`, with `waits` in the queue by then. What it did: the record, and whether it moved.
+        The store ends a move, at its first step, when nothing of what began it waits any more."""
+        self.host.off, self.host.held = True, [waits] if waits else []
+        self.host.begun, moved = {'id': 'hv', 'conversation': KEY, 'state': 'begun', 'at': time.time() * 1000, 'cause': cause}, []
+        flagged, waiting = self.host.flagged, {a['id'] for a in (waits or {}).get('asked', ())}
+
+        def asks(what, *args):
+            if what == 'renew' and not cause['person'] and not waiting & {a['id'] for a in cause['asked']}:
+                self.host.begun.update(state='aborted', reason='withdrawn')
+                raise open_topic.Broken('flag renew: no handover hv is in progress')
+            if what == 'renew':
+                moved.append(args)
+                raise Stays('far enough')
+            return flagged(what, *args)
+
+        def run(*args, **_):  # the abort of the store
+            self.host.begun.update(state='aborted', reason=args[-1])
+            return done()
+        with mock.patch.object(self.host, 'flagged', asks), mock.patch.object(open_topic, 'run', run), contextlib.redirect_stdout(None):
+            self.assertTrue(self.moves.tick())
+        return json.loads((self.at / 'daimon-t60/move.json').read_text()), bool(moved)
+
+    def cause(self, *ids, person=False):
+        return {'conversation': KEY, 'person': person, 'asked': [{'id': i, 'name': 'Integradora', 'requester': '100:9', 'at': 5} for i in ids], 'seq': 5, 'at': 5,
+                'since': 5, 'stopped': False, 'dedup': 'tg:5' if person else f'instruction:{ids[-1]}'}
+
+    def test_what_began_a_move_is_what_began_it_and_not_what_waits_later(self):
+        for began, waits in ((self.cause('o5'), self.cause('o5', 'o9')), (self.cause('o5', 'o6'), self.cause('o6')), (self.cause('o5'), {**self.cause('o5'), 'person': True, 'dedup': 'tg:9', 'seq': 9}),
+                             (self.cause(person=True), {**self.cause(person=True), 'dedup': 'tg:9', 'seq': 9}), (self.cause('o5', person=True), None)):
+            r, moved = self.begins(began, waits)
+            self.assertTrue(moved)
+            self.assertEqual({k: r[k] for k in ('person', 'asked', 'dedup', 'seq')}, {k: began[k] for k in ('person', 'asked', 'dedup', 'seq')})
+            (self.at / 'daimon-t60/move.json').unlink()
+
+    def test_a_commission_withdrawn_before_it_opens_moves_nothing_and_is_nobodys_failure(self):
+        # With nothing else there, or with what came since, that will open it by itself.
+        for waits in (None, self.cause('o9'), {**self.cause(person=True), 'dedup': 'tg:9'}):
+            r, moved = self.begins(self.cause('o5'), waits)
+            self.assertEqual((moved, r['state'], r['person'], [a['id'] for a in r['asked']], r['why']), (False, 'aborted', False, ['o5'], 'withdrawn'))
+            self.moves.after(r, self.host.begun)
+            self.assertEqual((self.host.posted, self.host.told, self.host.woken, self.host.stops, r['cleared']), ([], [], [], [], False))
+            if waits:
+                self.moves.held = {KEY: {**waits, 'seq': 9}}
+                self.assertTrue(self.moves.again(KEY), 'what came since is tried now')
+            (self.at / 'daimon-t60/move.json').unlink()
+
+    def test_a_move_that_nothing_is_known_to_have_begun_does_not_go_on_as_the_persons(self):
+        """One that a Gateway began before it kept what began it: only words of the person moved a Topic then, and they are still there."""
+        r, moved = self.legacy(None)
+        self.assertEqual((moved, r['state'], r['person'], self.host.posted, self.host.woken, self.host.stops), (False, 'aborted', False, [], [], []))
+        r, moved = self.legacy({**self.cause(person=True)})
+        self.assertEqual((moved, r['person'], r['dedup']), (True, True, 'tg:5'))
+
+    def legacy(self, waits):
+        with contextlib.suppress(FileNotFoundError):
+            (self.at / 'daimon-t60/move.json').unlink()
+        self.host.off, self.host.held = True, [waits] if waits else []
+        self.host.begun, moved = {'id': 'hv', 'conversation': KEY, 'state': 'begun', 'at': time.time() * 1000}, []
+        with mock.patch.object(open_topic, 'run', lambda *a, **_: (self.host.begun.update(state='aborted', reason=a[-1]), done())[1]), \
+                mock.patch.object(self.moves, 'move', lambda *a: moved.append(a)), contextlib.redirect_stdout(None):
+            self.moves.tick()
+        return json.loads((self.at / 'daimon-t60/move.json').read_text()), bool(moved)
+
+    def ledger(self, **states):
+        """The ledger of the store: {obligation: its state}."""
+        (self.at / 'flag').unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(self.at / 'flag')) as db, db:
+            db.executescript('CREATE TABLE obligations(id, state); CREATE TABLE obligation_events(obligation, kind)')
+            db.executemany('INSERT INTO obligations VALUES(?, ?)', states.items())
+
+    def test_only_the_word_on_what_opened_it_proves_it(self):
+        word = lambda id, by='new': {'emitted_by': by, 'obligation': {'id': id, 'executor': KEY}}  # noqa: E731
+        one, two = ({'person': False, 'asked': self.cause(*ids)['asked'], 'dedup': 'instruction:x'} for ids in (('o5',), ('o5', 'o6')))
+        self.ledger(o5='open', o6='open', o7='open')
+        # The word on another obligation of the same Topic, or of whoever opens the Topics on this one, says nothing of it.
+        for said in ([word('o7')], [word('o5', 'old')], [word('o7'), word('o5', 'old')]):
+            self.host.obligations = said
+            self.assertEqual((self.proved(0, **one), self.host.stops), ('runs', []))
+            self.assertEqual(self.proved(0, ended=1, **one), 'failed')
+            self.host.stops.clear()
+        # Several opened it: the word on one is enough, also with the other withdrawn, and one that is left is still owed one.
+        for states, said, want in (({'o5': 'open', 'o6': 'open'}, ['o6'], 'passed'), ({'o5': 'withdrawn', 'o6': 'open'}, ['o6'], 'passed'), ({'o5': 'withdrawn', 'o6': 'open'}, [], 'failed'),
+                                   ({'o5': 'withdrawn', 'o6': 'withdrawn'}, [], 'untested'), ({'o5': 'withdrawn', 'o6': 'withdrawn'}, ['o7'], 'untested')):
+            self.ledger(o7='open', **states)
+            self.host.obligations = [word(o) for o in said]
+            self.assertEqual(self.proved(0, ended=1, **two), want, (states, said))
+            self.assertEqual(bool(self.host.stops), want == 'failed')
+            self.host.stops.clear()
+
+    def test_an_opening_that_fails_with_its_commission_withdrawn_stops_no_class(self):
+        more = {'person': False, 'asked': self.cause('o5')['asked'], 'dedup': 'instruction:o5'}
+        self.ledger(o5='withdrawn')
+        self.assertEqual((self.proved(0, state='failed', **more), self.host.stops), ('untested', []))
+        # Not even its core is there.
+        (self.at / 'daimon-t60/core/core.sqlite').unlink()
+        r = self.record(60, **more)
+        self.moves.prove(r, {'at': 1000})
+        self.assertEqual((r['scenario'], self.host.stops), ('untested', []))
+        # While it is owed an answer, it is a failure like any other.
+        self.ledger(o5='open')
+        self.assertEqual(self.proved(0, state='failed', **more), 'failed')
+        self.assertIn('commission that opened it', self.host.stops[0][1])
 
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'

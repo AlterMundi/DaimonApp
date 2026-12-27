@@ -538,26 +538,7 @@ impl FlagStore {
     /// One that was answered, refused, closed or withdrawn, or that a Stop of
     /// its asker is withdrawing, waits no more.
     pub fn asked(&self, executor: Option<&ConversationKey>) -> Result<Vec<Asked>, FlagError> {
-        let mut q = self.conn.prepare(ASKED)?;
-        let rows = q
-            .query_map(params![executor.map(ConversationKey::as_str)], |r| {
-                Ok(Asked {
-                    id: r.get(0)?,
-                    requester: ConversationKey::new(r.get::<_, String>(1)?),
-                    name: r.get(2)?,
-                    executor: ConversationKey::new(r.get::<_, String>(3)?),
-                    instruction: r.get(4)?,
-                    at: crate::store::u(r.get(5)?),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::new();
-        for one in rows {
-            if self.revoked(&one.id)?.is_none() && !crate::intent::closes(&self.conn, &one.id)? {
-                out.push(one);
-            }
-        }
-        Ok(out)
+        asked_in(&self.conn, executor)
     }
 
     /// Tells whoever commissioned something to this conversation, and waits
@@ -850,10 +831,7 @@ impl FlagStore {
     /// and an event of it is only evidence. A refusal is named also once it
     /// is read (`closed`) and when it withdrew the obligation.
     pub fn revoked(&self, obligation: &str) -> Result<Option<String>, FlagError> {
-        let why = self
-            .conn
-            .query_row(REVOKED, params![obligation], |r| r.get(0));
-        Ok(why.optional()?.flatten())
+        revoked_in(&self.conn, obligation)
     }
 
     /// One obligation by its id (review r11: a receiver reads exactly the
@@ -1003,6 +981,38 @@ impl FlagStore {
             .map(|s| serde_json::from_str(s).map_err(FlagError::from))
             .collect()
     }
+}
+
+/// [`FlagStore::asked`], also within a write.
+pub(crate) fn asked_in(
+    conn: &rusqlite::Connection,
+    executor: Option<&ConversationKey>,
+) -> Result<Vec<Asked>, FlagError> {
+    let mut q = conn.prepare(ASKED)?;
+    let rows = q
+        .query_map(params![executor.map(ConversationKey::as_str)], |r| {
+            Ok(Asked {
+                id: r.get(0)?,
+                requester: ConversationKey::new(r.get::<_, String>(1)?),
+                name: r.get(2)?,
+                executor: ConversationKey::new(r.get::<_, String>(3)?),
+                instruction: r.get(4)?,
+                at: crate::store::u(r.get(5)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for one in rows {
+        if revoked_in(conn, &one.id)?.is_none() && !crate::intent::closes(conn, &one.id)? {
+            out.push(one);
+        }
+    }
+    Ok(out)
+}
+
+fn revoked_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<String>, FlagError> {
+    let why = conn.query_row(REVOKED, params![id], |r| r.get(0));
+    Ok(why.optional()?.flatten())
 }
 
 /// Withdraws the requester's open obligations (all, or one); an intent for
