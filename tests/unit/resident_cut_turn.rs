@@ -388,18 +388,20 @@ pub(super) fn survives_every_crash_point(
             }
         }
         drop(before);
+        // What the new start would send: the parts still without a send.
         let after = open()?;
-        assert_eq!(
-            after.topic_publication_targets()?.contains(&key),
-            sent_later,
-            "{point}"
-        );
-        let again = after.topic_publication_claim(key, 100)?;
-        assert_eq!(
-            again.map(|row| row.body),
-            sent_later.then(|| told[0].clone()),
-            "{point}"
-        );
+        let mut sends = Vec::new();
+        while let Some(row) = after.topic_publication_claim(key, 100)? {
+            for (part, body) in after.topic_publication_parts(row.id, &[row.body])? {
+                assert!(after.topic_publication_reserve(row.id, part)?);
+                after.topic_publication_receipt(row.id, part, Some(901), false)?;
+                sends.push(body);
+            }
+            after.topic_publication_finish(row.id)?;
+        }
+        let expected = if sent_later { told.clone() } else { vec![] };
+        assert_eq!(sends, expected, "{point}");
+        assert!(after.topic_publication_targets()?.is_empty(), "{point}");
         let copy = rusqlite::Connection::open(&copy)?;
         assert_eq!(shown(&copy)?, told, "{point}");
     }

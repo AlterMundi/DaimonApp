@@ -4249,8 +4249,9 @@ pub(super) async fn recover_resident_turn(
     // The settled turn's stage (done, failed) on the human's original.
     super::acceptance_reactions::wake(&app.shared);
     // A reboot is not a failure of the topic: it opens no circuit.
-    if !cancel.is_cancelled()
-        && !(gone && outcome["phase"] == "uncertain")
+    let cut = gone && outcome["phase"] == "uncertain";
+    if !cut
+        && !cancel.is_cancelled()
         && let Some(failure) = super::silence::portable_failure(&outcome)
     {
         super::silence::observe(
