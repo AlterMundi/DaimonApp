@@ -44,7 +44,7 @@ def topics():
             kept = record(at)
         except (OSError, ValueError, KeyError):
             here, kept = (UNITS / f'{at.name}.service').exists(), None
-        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened') or kept.get('refused') or kept.get('silent') or (at / 'before-current').exists()):
+        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened') or kept.get('refused') or kept.get('silent')):
             found.append((name, at))
     return found
 

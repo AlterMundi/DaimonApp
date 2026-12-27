@@ -11,9 +11,10 @@ A Topic with no release that opened there has nobody to go back to: whoever open
 An answer is yes, no or not known (releases.py, `Silent`), and only a no leaves a release. With nobody who can take the Topic (`Nobody`), or where that
 is not known, nothing starts, and the same is asked again after a pause, without an end: what is wrong may be repaired, and it opens by itself. After a
 no the pause is ten minutes, and it is told at once. What is not known is asked again after 30 seconds, is told after five in a row, and from then on
-the pause grows up to those ten minutes; of a release that others can go on without, it is one of its three tries. There is one alert until the Topic
-opens, with the last reason. There, a person reads one message that no release can take it, one that it is not known, each once until it opens, and one
-when it starts again: none has the reason, which is for whoever repairs it (the alert, `daimon-release status` and the log). `use` ends the pause.
+the pause grows up to those ten minutes; of a release that others can go on without, it is one of its three tries. After a pause of ten minutes `current`
+has its three tries again, as it may be what was repaired. There is one alert until the Topic opens, with the first reason; the last one is in `daimon-release
+status` and the log. There, a person reads one message that no release can take it, one that it is not known, each once until it opens, and one
+when it has opened, which the entry says of a release that was tried: none has the reason, which is for whoever repairs it. `use` ends the pause.
 
 Only what this wrote is asked again by itself. A Topic that a person stopped or closed has a unit that nobody starts: this does not run.
 
@@ -98,8 +99,8 @@ def choose(at, now):
     """The release that starts now. `Nobody` where there is none, and `releases.Silent` where that is not known. `ran`, in the record, is the last one
     that did: it wrote the store last."""
     kept = releases.record(at)
-    # `stopped` is of a launcher from before, which left the Topic so for good: it is asked again as any other.
-    if releases.names(kept.get('refused'), now) and not kept['refused'].get('stopped'):
+    # `stopped` is of a launcher from before, which left the Topic so for good: it is asked as any other. And one where none opened has nobody to go on.
+    if releases.names(kept.get('refused'), now) and kept.get('opened') and not kept['refused'].get('stopped'):
         return kept['opened']
     kept.pop('refused', None)
     opened, ran = kept.get('opened'), kept.setdefault('ran', kept.get('opened'))
@@ -139,6 +140,9 @@ def silent(at, now, e):
     count = {'times': last.get('times', 0) + 1 if last.get('no') == no else 1, 'no': no, 'why': why, 'at': int(time.time()),
              'said': last.get('said') or {}}
     of = 'no' if no else 'not known'
+    pause = LONGEST if no else min(PAUSE * 2 ** max(0, count['times'] - SILENT), LONGEST)
+    if pause == LONGEST:
+        kept.pop('trying', None)  # nobody serves: `current` is tried again too, which may be what is repaired
 
     def keeps(told):
         count['told'] = told
@@ -148,7 +152,7 @@ def silent(at, now, e):
     keeps(count['said'].get(of, False))
     say(f'{why}. It is asked again')
     if not no and count['times'] < SILENT:
-        return PAUSE
+        return pause
     if not count['told']:
         # Written before it is sent: whatever ends this meanwhile, it is not known whether it was said, and it is never said again.
         keeps('unknown')
@@ -157,16 +161,16 @@ def silent(at, now, e):
             del count['said'][of]
         keeps(told)
     # An alert is cut at 280 characters: why it is comes last.
-    kind, text = ('not-opened', f'{now[0]} did not open, and no release can take it') if no else ('keeps-ending', f'it did not start, {count["times"]} times in a row')
+    kind, text = ('not-opened', f'{now[0]} did not open, and when this was given no release could take it') if no else ('keeps-ending', f'it did not start, {count["times"]} times in a row')
     way = '' if no else 'If this goes on, choose another release: daimon-release use REL. '
     alert(at, kind, f'{text}. {releases.TOLD[count["told"]]}. {way}{why}', now[0], kept.get('opened'), kept.get('ran'), seconds=60)
-    return LONGEST if no else min(PAUSE * 2 ** (count['times'] - SILENT), LONGEST)
+    return pause
 
 
-def starts_again(at):
-    """What could not start does now: said where it was said that it could not."""
+def starts_again(at, release):
+    """What could not start does now: said where it was said that it could not. Of one that is only tried its entry says it, once it opened (crossing.rs)."""
     kept = releases.record(at)
-    if last := kept.pop('silent', None):
+    if kept.get('opened') == release and (last := kept.pop('silent', None)):
         releases.keep(at, kept)
         if {True, 'unknown'} & set(last['said'].values()):
             tell(at, BACK)
@@ -258,7 +262,7 @@ def main(name, *args):
         if releases.record(at).get('opened') != release:
             return 1
     try:
-        starts_again(at)
+        starts_again(at, release)
         ends_often(at, release)
     except Exception as e:  # noqa: BLE001 - it is only for a notice: whatever fails in it, the Topic starts
         say(f'its starts were not counted, or what goes with them not said: {type(e).__name__}: {e}'[:300])

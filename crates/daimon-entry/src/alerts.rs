@@ -38,8 +38,7 @@
 //! docs/goal-service.md): the same operator command (for example
 //! `scripts/goal_recovery_alerts.py --config PRIVATE_JSON`) is given one
 //! `daimon-alerts/v1` projection on its standard input and answers with the
-//! service's receipt, within 8 s. Revision 1 opens, the last one resolves; only `release_refused`
-//! has others between, when its reason changes.
+//! service's receipt, within 8 s. Revision 1 opens, revision 2 resolves.
 //!
 //! Every decision (its incident id, its exact projection and the general's
 //! notice) is written to the state before it is offered anywhere; a state
@@ -594,17 +593,10 @@ pub(crate) fn open_payload(
         "source_at": now_s, "updated_at": now_s, "processing_state": "open", "work_preserved": true})
 }
 
-/// What stands for the reason of an episode that was not looked at now.
-const CONTINUES: &str = "continuing";
-
-fn next_revision(open: &Value) -> u64 {
-    open["revision"].as_u64().unwrap_or(1) + 1
-}
-
-/// Its resolution: the same provenance, the next revision.
+/// Its resolution: the same provenance, revision 2.
 pub(crate) fn resolved_payload(open: &Value, now_s: u64) -> Value {
     let mut p = open.clone();
-    p["revision"] = json!(next_revision(open));
+    p["revision"] = json!(2);
     p["processing_state"] = json!("resolved");
     p["updated_at"] = json!(now_s);
     p["summary"] = json!("The failure episode ended: the condition is no longer observed.");
@@ -662,24 +654,7 @@ pub(crate) fn decide(
         changed = true;
     }
     for (kind, reason) in now {
-        if let Some(active) = state.active.get_mut(kind) {
-            // Why no release serves it, or which does after all, changes while it
-            // lasts, and is read here alone: the same incident says it.
-            if *kind == Kind::ReleaseRefused
-                && reason != CONTINUES
-                && active.reason.as_ref() != Some(reason)
-                && state.outbox.len() < MAX_OUTBOX
-            {
-                let mut open =
-                    open_payload(a, &active.incident, *kind, reason, topic.name, seconds);
-                open["revision"] = json!(next_revision(&active.open));
-                open["source_at"] = active.open["source_at"].clone();
-                active.open = open.clone();
-                active.reason = Some(reason.clone());
-                let revised = pending(topic, None, &active.incident, *kind, Stage::Open, open);
-                state.outbox.push(revised);
-                changed = true;
-            }
+        if state.active.contains_key(kind) {
             continue;
         }
         if state.outbox.len() >= MAX_OUTBOX {
@@ -1224,7 +1199,7 @@ fn unserved(config: &Config, a: &AlertsConfig, flag: &Flag, kind: Kind, why: Str
     found.insert(kind, why);
     // What else was in progress stays so: the conversation was not observed.
     for kind in state.active.keys() {
-        found.entry(*kind).or_insert_with(|| CONTINUES.into());
+        found.entry(*kind).or_insert_with(|| "continuing".into());
     }
     decide(a, &topic, &mut state, &found, None, now());
     if let Err(e) = save(config, &state) {

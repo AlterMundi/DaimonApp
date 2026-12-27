@@ -25,9 +25,6 @@ loader.exec_module(start)
 loader = importlib.machinery.SourceFileLoader('daimon_release', str(HERE / 'daimon-release'))
 serves = importlib.util.module_from_spec(importlib.util.spec_from_loader('daimon_release', loader))
 loader.exec_module(serves)
-loader = importlib.machinery.SourceFileLoader('first_crossing', str(HERE / 'first-crossing.py'))
-crossing = importlib.util.module_from_spec(importlib.util.spec_from_loader('first_crossing', loader))
-loader.exec_module(crossing)
 
 UNIT = '''[Service]
 ExecStart={r}/core-old/bin/daimon-entry /s/entry.json
@@ -182,6 +179,16 @@ class Case(unittest.TestCase):
                 self.no = no
                 self.assertEqual(self.chosen(), 'core-old' if no else 'core-new')
                 self.assertFalse(releases.record(self.at).get('refused', {}).get('stopped'))
+        # Down, `status` names it with its reason, whatever `current` is since.
+        releases.keep(self.at, {'opened': 'core-old', 'refused': {'release': 'core-third', 'since': 5, 'why': 'a file was cut', 'stopped': True}})
+        with mock.patch.object(serves, 'ctl', lambda *_: 'inactive'), mock.patch.object(releases, 'files', lambda *_: []):
+            said = serves.look(('t60', self.at))
+        self.assertEqual((said['state'], said['why']), ('down: it did not open', 'a file was cut'))
+
+    def test_a_refusal_where_none_opened_is_asked_again(self):
+        self.points('core-new', 200)
+        releases.keep(self.at, {'ran': 'core-old', 'refused': {'release': 'core-new', 'since': 200, 'why': 'w'}})
+        self.assertEqual(self.chosen(), 'core-new')
 
 
 class Answers(unittest.TestCase):
@@ -332,8 +339,8 @@ class Answers(unittest.TestCase):
         return [releases.json.loads(c.args[0].data)['text'] for c in self.posts.call_args_list]
 
     def test_a_certain_no_is_said_once_and_opens_once_it_is_over(self):
-        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
-        asked = ('core-old', 'takes-over')
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
+        asked = ('core-new', 'takes-over')
         self.instead = {asked: self.says('no adapter of a')}
         self.assertEqual(self.started(3), [1] * 3)
         self.assertEqual(sum(c.args[0] for c in start.time.sleep.call_args_list), 3 * 600)
@@ -351,24 +358,41 @@ class Answers(unittest.TestCase):
                 self.assertIn(error, [a[2] for a in self.asked if a[1] == 'not-opened'][-1])
         self.assertNotIn('refused', releases.record(self.at))
         self.instead.clear()
-        self.assertEqual(self.started(2), ['core-old'] * 2)
+        self.assertEqual(self.started(2), ['core-new'] * 2)
         self.assertEqual(len(self.texts()), 2)
         self.assertIn('start again', self.texts()[-1])
         self.assertNotIn('silent', releases.record(self.at))
 
+    def test_with_nobody_who_serves_the_new_release_has_its_tries_again_after_the_longest_pause(self):
+        """What the reviewer did: it does not open in its tries, the one before cannot take what it wrote, and it is the new one that is repaired."""
+        for field, pauses in ((True, 1), (False, 10)):  # a no, and what is not known for as long
+            with self.subTest(no=field):
+                releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+                self.instead = {('core-old', 'takes-over'): self.says('a store of later', field)}
+                self.posts.reset_mock()
+                self.assertEqual(self.started(3 + pauses), ['core-new'] * 3 + [1] * pauses)
+                self.assertEqual(self.started(4), ['core-new'] * 3 + [1])
+                self.assertEqual(self.started(), ['core-new'])
+                self.assertEqual(len(self.texts()), 1, 'one that is only tried does not attend yet')
+                self.assertTrue(releases.record(self.at)['silent']['told'])
+                # The one before, repaired first, goes on after those tries, as ever.
+                self.instead.clear()
+                self.assertEqual(self.started(4), ['core-new'] * 2 + ['core-old'] * 2)
+                self.assertEqual((len(self.texts()), releases.record(self.at)['refused']['release']), (2, 'core-new'))
+
     def test_a_file_that_is_cut_and_put_back_opens_by_itself(self):
         """What the reviewer did: the list of servers is cut, which nobody can judge, and then it is whole."""
-        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
         for field in (False, True):  # also if a release took the cut for a no
             with self.subTest(field=field):
-                self.instead = {('core-old', 'takes-over'): self.says('EOF while parsing a string', field)}
+                self.instead = {('core-new', 'takes-over'): self.says('EOF while parsing a string', field)}
                 for _ in range(2):
                     with self.assertRaises((releases.Silent, start.Nobody)):
                         start.choose(self.at, releases.current())
                 self.assertEqual(self.started(2), [1, 1])
                 self.instead.clear()
                 kept = releases.record(self.at)
-                self.assertEqual(start.choose(self.at, releases.current()), 'core-old')
+                self.assertEqual(start.choose(self.at, releases.current()), 'core-new')
                 releases.keep(self.at, kept)
 
     def test_the_pause_grows_to_its_longest_and_ends_with_use_and_with_an_answer(self):
@@ -595,25 +619,6 @@ class Use(unittest.TestCase):
         (self.root / 'deploy-log.txt').mkdir()
         code, said = self.use()
         self.assertEqual((code, 'does not say this switch' in said, self.link.readlink().name), (0, True, 'core-new'), said)
-
-
-class Crossing(unittest.TestCase):
-    def test_a_stop_that_is_not_known_is_said_and_what_was_kept_stays(self):
-        held = tempfile.TemporaryDirectory()
-        self.addCleanup(held.cleanup)
-        at = pathlib.Path(held.name)
-        (at / 'daimon-t60').mkdir()
-        entry = at / 'daimon-t60/entry.json'
-        entry.write_text(f'{{"program": "{at}/core-old/bin/a"}}')
-        with mock.patch.object(releases, 'STATE', at), mock.patch.object(releases, 'RELEASES', at), mock.patch.object(releases, 'current', lambda: ('core-new', 1)), \
-                mock.patch.object(releases, 'files', lambda *_: [entry]), mock.patch.object(releases, 'not_taken', lambda *_: None), \
-                mock.patch.object(releases, 'state', lambda unit: 'down' if 'closing' in unit else 'up'):
-            topic = crossing.Topic('t60', None)
-            with mock.patch.object(topic, 'deploy', return_value=5):
-                said, code = topic.forward()
-                self.assertEqual((code, 'not known' in said, topic.old.exists()), (5, True, True), said)
-                said, code = topic.back('x')
-                self.assertEqual((code, 'not known' in said, topic.old.exists()), (5, True, True), said)
 
 
 class State(unittest.TestCase):

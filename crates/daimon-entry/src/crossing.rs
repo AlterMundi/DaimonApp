@@ -39,6 +39,10 @@ const OPENINGS: u32 = 3;
 /// (`scripts/topic/start-topic` keeps as many).
 const STARTS: usize = 5;
 const HOUR_S: u64 = 3600;
+/// What the person reads once it opened, where `start-topic` had said that it
+/// could not (its `BACK`), and the name of that in the store.
+const OPENS_AGAIN: &str = "Vuelvo a arrancar: una versión puede tomar esta conversación. Sigo con lo que quedó guardado.\n\nI start again: a version can take this conversation. I go on with what was kept.";
+const BACK: &str = "start again";
 /// How long after `current` was set a conversation that has not crossed is
 /// alerted.
 const LATE_MS: u64 = 24 * 3600 * 1000;
@@ -213,10 +217,22 @@ impl Crossing {
         refused.filter(|r| r.release == name(&to) && r.since == set)
     }
 
-    /// Its release opened.
-    fn opened(&self) -> Result<(), String> {
+    /// Its release opened. Where the person read that the conversation did not
+    /// start, it is told, once, before that is taken away.
+    fn opened(&self, handle: &HostHandle, conversation: &ConversationId) -> Result<(), String> {
         let mut record = read(&self.record)?;
         let own = name(&self.own);
+        if let Some(is) = record.rest.remove("silent").as_ref().and_then(told) {
+            let home = crate::ingress::home_of(conversation);
+            crate::call(handle, move |core, now| {
+                if core.told_state(BACK)?.as_ref() == Some(&is) {
+                    return Ok(());
+                }
+                core.notify_state(now, home, OPENS_AGAIN.into(), (BACK, &is))
+            })
+            .ok_or("the core did not answer")?
+            .map_err(|e: daimon_core::CoreError| e.to_string())?;
+        }
         record.refused = record.refused.filter(|r| r.release != own);
         record.rest.remove("trying");
         record.opened = Some(own);
@@ -233,15 +249,15 @@ impl Crossing {
             let mut trial = Trial::new(Instant::now());
             while this.is_tried().unwrap_or(true) {
                 std::thread::sleep(Duration::from_millis(500));
-                let id = id.clone();
-                let ask = move |core: &mut Core, now: Timestamp| (core.stands(&id), now);
+                let of = id.clone();
+                let ask = move |core: &mut Core, now: Timestamp| (core.stands(&of), now);
                 let Some((stands, now)) = crate::call(&handle, ask) else {
                     return; // It ends.
                 };
                 match trial.sees(stands, now, Instant::now()) {
                     Seen::Tried => {}
                     Seen::Opened => {
-                        if let Err(e) = this.opened() {
+                        if let Err(e) = this.opened(&handle, &id) {
                             eprintln!("daimon-entry: that it opened is not written yet: {e}");
                         }
                     }
@@ -279,7 +295,13 @@ impl Crossing {
     /// What `start-topic` wrote of the last starts: that this entry keeps
     /// ending after its release opened, in words.
     pub(crate) fn keeps_ending(&self, now_ms: u64) -> Option<String> {
-        let starts = &read(&self.record).ok()?.rest.remove("starts")?["at"];
+        let mut record = read(&self.record).ok()?;
+        if let Some(why) = nobody(&record, &name(&self.own), false) {
+            return Some(format!(
+                "whether a release can take it was not known: {why}"
+            ));
+        }
+        let starts = &record.rest.remove("starts")?["at"];
         let recent = |at: &&Value| at.as_u64().is_some_and(|at| at + HOUR_S > now_ms / 1000);
         let recent = starts.as_array()?.iter().filter(recent).count();
         (recent >= STARTS).then(|| format!("{} started {recent} times in an hour", name(&self.own)))
@@ -308,6 +330,12 @@ impl Crossing {
         if let Some(r) = self.stays() {
             return Some((true, format!("{} did not open: {}", r.release, r.why)));
         }
+        // Tried again where no release could take it: that lasts until it opens.
+        if let Some(why) =
+            (read(&self.record).ok()).and_then(|r| nobody(&r, &name(&self.own), true))
+        {
+            return Some((true, format!("no release could take it: {why}")));
+        }
         let (to, since) = self.current()?;
         let late = now_ms.saturating_sub(u64::try_from(since).ok()? * 1000) >= LATE_MS;
         (late && to != self.own).then(|| {
@@ -315,6 +343,22 @@ impl Crossing {
             (false, format!("{own} runs and current is {to}: {waits}"))
         })
     }
+}
+
+/// Which silence of `start-topic` the person was told of, or may have been.
+fn told(silent: &Value) -> Option<String> {
+    let mut said = silent["said"].as_object()?.values();
+    said.any(|how| *how == json!(true) || *how == json!("unknown"))
+        .then(|| silent["at"].to_string())
+}
+
+/// Why no release could take the conversation (`no`), or why that was not known
+/// often enough to be alerted, while this one is only tried.
+fn nobody(record: &Record, own: &str, no: bool) -> Option<String> {
+    let silent = record.rest.get("silent")?;
+    let alerted = no || silent["times"].as_u64() >= Some(STARTS as u64);
+    let lasts = record.opened.as_deref() != Some(own) && silent["no"] == json!(no) && alerted;
+    lasts.then(|| silent["why"].as_str().unwrap_or_default().to_string())
 }
 
 fn waits(handle: &HostHandle) -> String {

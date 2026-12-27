@@ -222,8 +222,12 @@ class Host:
         """{conversation: directory} of every entry of this host."""
         out = {}
         for path in STATE.glob('daimon-*/entry.json'):
-            with contextlib.suppress(ValueError, KeyError, TypeError, OSError):
+            try:
                 out[json.loads(path.read_text())['conversation']['id']] = path.parent
+            except FileNotFoundError:
+                pass  # its Topic goes
+            except (ValueError, KeyError, TypeError, OSError) as e:  # it does not start, and has nobody else to say so
+                self.troubles.append(f'entry.json of {path.parent.name.removeprefix("daimon-")} cannot be read ({type(e).__name__}): that Topic does not start')
         return out
 
     def units(self):
@@ -640,26 +644,6 @@ class Host:
             except Exception as e:  # noqa: BLE001 - one Topic that breaks never holds the others
                 self.troubles.append(f'{name}: a stop of it did not end, and it was not looked at: {type(e).__name__}: {e}'[:300])
 
-    def left_stopped(self):
-        """Starts what a start-topic from before left stopped for good, as no release could take it: the one of now asks again by itself, and takes that
-        mark away. A bridge: it goes when no installed release is older than this. What a person closed, or this for want of use, is not enabled; and
-        only that launcher wrote `stopped`."""
-        now = releases.current()
-        for name, at in releases.topics():
-            try:
-                kept = releases.record(at).get('refused')
-                if not (releases.names(kept, now) and kept.get('stopped')) or systemctl('is-enabled', at.name).stdout.strip() != 'enabled':
-                    continue
-                with open(at / 'switch.lock', 'a') as lock:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        continue
-                    if releases.state(at.name) == 'down' and not (at / 'stopping').exists():
-                        systemctl('start', at.name)
-            except Exception as e:  # noqa: BLE001 - one Topic that breaks never holds the others
-                self.troubles.append(f'{name}: it was left stopped, and is not asked again: {type(e).__name__}: {e}'[:300])
-
     def unused(self):
         """Stops the ones nobody used for `idle_days`. The next thing that comes to one opens it again."""
         waited, running = {w['conversation'] for w in self.waiting()}, self.running()
@@ -784,7 +768,6 @@ def tick(host):
         traceback.print_exc()
         host.troubles.append(f'the moves: {type(e).__name__}: {e}'[:300])
     host.again()
-    host.left_stopped()
     moved = host.moved()
     waiting = {f't{w["conversation"].split(":")[1]}': w for w in host.waiting()
                if (w['born_here'] or w['conversation'] in moved) and w['conversation'].split(':')[0] == host.chat and re.fullmatch(r'-?\d+:[1-9]\d*', w['conversation'])}
