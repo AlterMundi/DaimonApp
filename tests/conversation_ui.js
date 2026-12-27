@@ -1655,6 +1655,12 @@ function boot(readOnly=false,standalone=false,options={}) {
   await telegramChat.ui.refresh();
   assert.equal(telegramLane.children.length,telegramCount);
   assert.equal(telegramBubble.children[2].textContent,'Claude Code reached its usage limit. Your message is saved.');
+  // One the new core has says so without an instruction; one nothing tells about says nothing.
+  for(const [phase,status,said] of [['journaled','taken','Received by the session'],['completed',undefined,''],['undetermined',undefined,'']]){
+    Object.assign(telegramChat.telegramOriginals.get('telegram:42'),{phase,status,portable_phase:null,subscription_limit:undefined,received_at:null,ordering_unknown:true});
+    await telegramChat.ui.refresh();
+    assert.equal(telegramLane.children.find(card=>card.dataset.timelineKey==='input:telegram:42').children[2].textContent,said,phase);
+  }
   assert(telegramChat.requests.filter(r=>r.telegram).every(r=>r.body===undefined),'Cross-surface observation never resubmits an original');telegramChat.ui.stop();
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
@@ -2443,7 +2449,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       "session-workspace.js":["const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);"],
       "conversation.js":["const known=instructions.get(id);",
         "const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);",
-        "const route={instruction:value.instruction,phase:value.portable_phase};",
+        "const route={instruction:value.instruction,phase:value.status??value.portable_phase};",
         /^if\(value\.routing && \(!card\.value\.routing \|\| \(value\.routing\.phase==="accepted" && /,
         /^else if\(card\.value\.routing\.phase==="accepted"\)value=/],
     };

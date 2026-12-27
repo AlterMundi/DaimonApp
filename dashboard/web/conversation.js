@@ -1057,9 +1057,10 @@ window.Conversation = (() => {
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
     let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
     let telegramNewest=0,telegramLoaded=false,telegramReading=false;
-    // A Telegram message says its delivery on itself, beside the phase of its input.
+    // A Telegram message says its delivery on itself, beside the phase of its
+    // input. Where nothing tells how it stands, it says nothing.
     const telegramText=value=>{
-      const route={instruction:value.instruction,phase:value.portable_phase};
+      const route={instruction:value.instruction,phase:value.status??value.portable_phase};
       return undelivered(route) ? portableDeliveryText(statusOf(route),value.native_tool_declined,value.subscription_limit) : portableDeliveryText(statusOf(route));
     };
     const portableDeliveryText = (phase,toolDeclined,limit) => limit ? subscriptionLimitText(limit) : toolDeclined ? nativeToolDeclinedText : ({
@@ -1076,7 +1077,7 @@ window.Conversation = (() => {
       rejected:"Saved · the session did not receive this message",
       cancelled:"Saved · sending cancelled",
     })[phase];
-    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? `Telegram input retained (${value.phase}). Inspect its routing path for delivery evidence.${value.ordering_unknown?" Historical capture order unavailable.":""}${!value.received_at?" Historical capture time unavailable.":""}` : value.retired ? "Saved from an earlier conversation binding."
+    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? "" : value.retired ? "Saved from an earlier conversation binding."
       : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit)
       : (limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) ? routeText(value.routing)
       : value.target==="claude" ? ({retained:"Saved for Claude Code.",sending:"Sending to Claude Code…",matrix_received:"Received by Claude Code. Waiting for a confirmed reply.",matrix_replied:"",claude_preparing:"Preparing Claude Code…",claude_running:"Waiting for Claude Code…",claude_replied:"",retained_unsent:"Saved. Claude Code did not receive this message.",uncertain:"Delivery to Claude Code is unconfirmed.",claude_rejected:"Claude Code could not start. Your message is saved.",claude_unconfirmed:"Claude Code’s reply could not be confirmed. Your message is saved."})[value.phase]??"Check this message’s status before sending again."
