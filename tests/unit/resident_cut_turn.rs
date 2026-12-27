@@ -2,7 +2,9 @@
 //! its unit and broker, the journal has no terminal row) is settled at start:
 //! the turn fails, the original stays uncertain and is never sent again, the
 //! writer boundary is recorded, the session is free and the person is told
-//! once. A live worker, or a probe that errors, settles nothing.
+//! once. A live worker, or a probe that errors, settles nothing. What the dead
+//! broker's journal holds comes first: a complete answer is delivered, the
+//! receipts of the corrections are kept, contradictions stay retained.
 use super::*;
 use crate::interaction::{InteractionConfig, ReturnRoute, SourceInput, TransportPhase};
 use crate::models::{SessionKey, TurnRequest};
@@ -29,6 +31,8 @@ struct Fixture {
     native: String,
     owner: Value,
     first: Option<crate::interaction::Instruction>,
+    journal: std::path::PathBuf,
+    attempt: uuid::Uuid,
     _listener: Option<std::os::unix::net::UnixListener>,
 }
 
@@ -129,10 +133,10 @@ impl Fixture {
                 "resident_worker":{"systemd_run":bin.join("systemd-run"),
                     "broker_command":["/fixture/broker"],"state_root":state}}
         }))?;
-        Arc::get_mut(&mut app.shared)
-            .context("shared")?
-            .config
-            .interaction = Some(cfg);
+        let shared = Arc::get_mut(&mut app.shared).context("shared")?;
+        shared.config.interaction = Some(cfg);
+        // The tests drive the Telegram journal themselves.
+        shared.config.telegram.enabled = false;
         let store = &app.shared.store;
         let defaults = &app.shared.session_defaults;
         store.ensure_session(SessionKey::new(100, Some(1)), 100, defaults)?;
@@ -157,6 +161,8 @@ impl Fixture {
             native: NATIVE.into(),
             owner,
             first: None,
+            journal: Default::default(),
+            attempt: uuid::Uuid::new_v4(),
             _listener: None,
         };
         let first = fixture.admit(41)?;
@@ -164,7 +170,7 @@ impl Fixture {
         let (local, _) = store
             .begin_routed_portable(&first, &fixture.request(&first))?
             .context("begin")?;
-        let attempt = uuid::Uuid::new_v4();
+        let attempt = fixture.attempt;
         let scope = "a".repeat(64);
         anyhow::ensure!(store.expose_routed_portable(
             &first,
@@ -226,6 +232,7 @@ impl Fixture {
         }
         fixture.local = local;
         fixture.first = Some(first);
+        fixture.journal = directory.join("journal.sqlite");
         Ok(fixture)
     }
 
@@ -241,14 +248,73 @@ impl Fixture {
         recover_resident_turn(&self.app, recovery, &slot).await
     }
 
-    fn notices(&self) -> Result<Vec<String>> {
-        let mut rows = self.sql.prepare(
-            "SELECT json_extract(details_json,'$.text') FROM audit_log
-             WHERE action='canonical_routing_notice' AND json_extract(details_json,'$.visible')=1",
+    /// Append one retained frame to the dead broker's journal.
+    fn retain(&self, table: &str, event: Value) -> Result<()> {
+        let mut frame = json!({"schema":"daimon-gateway.claude-turn/v2",
+            "inputId":self.root_id()?,"sessionId":self.attempt});
+        frame
+            .as_object_mut()
+            .context("frame")?
+            .extend(event.as_object().context("event")?.clone());
+        let status = if table == "input" { ",'written'" } else { "" };
+        rusqlite::Connection::open(&self.journal)?.execute(
+            &format!("INSERT INTO {table} SELECT coalesce(max(seq),0)+1,?1{status} FROM {table}"),
+            [frame.to_string()],
         )?;
-        Ok(rows
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        Ok(())
+    }
+
+    fn terminal(&self, status: &str, code: i64) -> Result<()> {
+        rusqlite::Connection::open(&self.journal)?
+            .execute("INSERT INTO terminal VALUES(?1,?2)", params![status, code])?;
+        Ok(())
+    }
+
+    /// The turn accepted corrections: the release says so.
+    fn steerable(&self) -> Result<()> {
+        rusqlite::Connection::open(&self.journal)?.execute(
+            "UPDATE input SET frame=json_set(frame,'$.steering',json('true')) WHERE seq=2",
+            [],
+        )?;
+        self.retain("output", json!({"type":"steer_ready"}))
+    }
+
+    /// A correction handed to the turn, as Gateway had it when it went down.
+    fn correction(&self, update: i64) -> Result<String> {
+        let steer = self.admit(update)?;
+        self.app.shared.store.interaction_transport(
+            &steer.id,
+            100,
+            self.local,
+            TransportPhase::Steering,
+            None,
+        )?;
+        Ok(steer.id)
+    }
+
+    fn phase(&self, id: &str) -> Result<TransportPhase> {
+        Ok(self
+            .app
+            .shared
+            .store
+            .interaction_instruction(id, 100)?
+            .context("instruction")?
+            .phase)
+    }
+
+    fn turn(&self) -> Result<String> {
+        self.app
+            .shared
+            .store
+            .turn_status(self.local)?
+            .context("turn")
+    }
+
+    /// The notices retained for the person, each shown once in DaimonApp.
+    fn notices(&self) -> Result<Vec<String>> {
+        let told = notices(&self.sql)?;
+        assert_eq!(shown(&self.sql)?, told);
+        Ok(told)
     }
 
     fn root_id(&self) -> Result<String> {
@@ -262,6 +328,82 @@ impl Fixture {
             |row| row.get(0),
         )?)
     }
+}
+
+/// The durable notices of originals left uncertain.
+pub(super) fn notices(sql: &rusqlite::Connection) -> Result<Vec<String>> {
+    let mut rows = sql.prepare(
+        "SELECT body FROM topic_publications WHERE kind='uncertain_original_notice' ORDER BY id",
+    )?;
+    Ok(rows
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// What DaimonApp's conversation shows of them.
+fn shown(sql: &rusqlite::Connection) -> Result<Vec<String>> {
+    let mut rows = sql.prepare(
+        "SELECT text FROM integrator_stream
+         WHERE json_extract(doc,'$.kind')='uncertain_original_notice' ORDER BY seq",
+    )?;
+    Ok(rows
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Gateway dies at each point after the settlement and starts again: the one
+/// retained notice is still sent when it is known not sent, never repeated
+/// when its send is unknown or done, and the app shows it once throughout.
+pub(super) fn survives_every_crash_point(
+    sql: &rusqlite::Connection,
+    key: SessionKey,
+) -> Result<()> {
+    let told = notices(sql)?;
+    assert_eq!(told.len(), 1, "{told:?}");
+    for (point, sent_later) in [
+        ("settled", true),
+        ("claimed", true),
+        ("sending", false),
+        ("sent", false),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let copy = directory.path().join("store.sqlite");
+        sql.execute("VACUUM INTO ?1", [copy.to_str()])?;
+        let open = || -> Result<crate::store::Store> {
+            // The Gateway that held the store is gone.
+            rusqlite::Connection::open(&copy)?.execute("DELETE FROM app_instance_lock", [])?;
+            crate::store::Store::open(&copy, &[100], &super::super::tests::sample_defaults())
+        };
+        let before = open()?;
+        assert!(before.topic_publication_targets()?.contains(&key));
+        if point != "settled" {
+            let row = before.topic_publication_claim(key, 100)?.context("claim")?;
+            assert_eq!((&row.body, row.direct), (&told[0], true));
+            before.topic_publication_parts(row.id, std::slice::from_ref(&row.body))?;
+            if point != "claimed" {
+                assert!(before.topic_publication_reserve(row.id, 0)?);
+            }
+            if point == "sent" {
+                before.topic_publication_receipt(row.id, 0, Some(900), false)?;
+            }
+        }
+        drop(before);
+        let after = open()?;
+        assert_eq!(
+            after.topic_publication_targets()?.contains(&key),
+            sent_later,
+            "{point}"
+        );
+        let again = after.topic_publication_claim(key, 100)?;
+        assert_eq!(
+            again.map(|row| row.body),
+            sent_later.then(|| told[0].clone()),
+            "{point}"
+        );
+        let copy = rusqlite::Connection::open(&copy)?;
+        assert_eq!(shown(&copy)?, told, "{point}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -338,5 +480,232 @@ async fn a_live_or_unprobed_worker_is_never_settled() -> Result<()> {
         assert!(fixture.notices()?.is_empty());
         assert_eq!(store.resident_recoveries()?.len(), 1);
     }
+    Ok(())
+}
+
+fn answer(text: &str) -> Value {
+    json!({"type":"outcome","outcome":{"phase":"completed","sessionId":NATIVE,"text":text}})
+}
+
+#[tokio::test]
+async fn an_answer_the_dead_worker_completed_is_delivered_not_cut() -> Result<()> {
+    // The reboot came after the worker's exit was written, or just before.
+    for terminal in [true, false] {
+        let fixture = Fixture::new(Unit::Gone, false)?;
+        fixture.retain(
+            "output",
+            json!({"type":"native_progress","progress":{"text":"Working"}}),
+        )?;
+        fixture.retain("output", answer("The complete answer"))?;
+        if terminal {
+            fixture.terminal("exited", 0)?;
+        }
+        fixture.recover().await?;
+        assert_eq!(fixture.turn()?, "completed");
+        assert_eq!(
+            fixture.phase(&fixture.root_id()?)?,
+            TransportPhase::Accepted
+        );
+        assert!(!fixture.busy()?);
+        let delivered: i64 = fixture.sql.query_row(
+            "SELECT count(*) FROM interaction_results WHERE local_turn=?1
+               AND body='The complete answer'",
+            [fixture.local],
+            |row| row.get(0),
+        )?;
+        assert_eq!(delivered, 1);
+        assert!(fixture.notices()?.is_empty());
+        assert!(fixture.app.shared.store.resident_recoveries()?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn contradictory_or_missing_evidence_stays_retained() -> Result<()> {
+    for case in [
+        "failed exit",
+        "output after the answer",
+        "unanswered call",
+        "another attempt",
+        "no journal",
+    ] {
+        let fixture = Fixture::new(Unit::Gone, false)?;
+        match case {
+            "failed exit" => {
+                fixture.retain("output", answer("An answer"))?;
+                fixture.terminal("unconfirmed_output", -9)?;
+            }
+            "output after the answer" => {
+                fixture.retain("output", answer("An answer"))?;
+                fixture.retain("output", answer("Another answer"))?;
+            }
+            "unanswered call" => {
+                rusqlite::Connection::open(&fixture.journal)?.execute(
+                    "UPDATE input SET frame=json_set(frame,'$.controller',json('true')) WHERE seq=1",
+                    [],
+                )?;
+                fixture.retain(
+                    "output",
+                    json!({"type":"controller_call","callId":1,"nativeSessionId":NATIVE,
+                        "operation":"inspect","arguments":{}}),
+                )?;
+                fixture.retain("output", answer("An answer"))?;
+            }
+            "another attempt" => {
+                rusqlite::Connection::open(&fixture.journal)?.execute(
+                    "UPDATE output SET frame=json_set(frame,'$.inputId','other') WHERE seq=2",
+                    [],
+                )?;
+            }
+            _ => std::fs::remove_file(&fixture.journal)?,
+        }
+        assert!(fixture.recover().await.is_err(), "{case}");
+        assert_eq!(fixture.turn()?, "running", "{case}");
+        assert_eq!(
+            fixture.phase(&fixture.root_id()?)?,
+            TransportPhase::Submitting,
+            "{case}"
+        );
+        assert!(fixture.notices()?.is_empty(), "{case}");
+        assert_eq!(fixture.app.shared.store.resident_recoveries()?.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_commit_the_reboot_cut_in_half_is_rolled_back_and_the_rest_is_read() -> Result<()> {
+    let fixture = Fixture::new(Unit::Gone, false)?;
+    fixture.retain("output", answer("The complete answer"))?;
+    // A transaction whose pages reached the disk before its commit did: the
+    // files as the power cut leaves them, with a hot rollback journal.
+    let writer = rusqlite::Connection::open(&fixture.journal)?;
+    writer.execute_batch(
+        "PRAGMA cache_size=1; BEGIN;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400)
+         INSERT INTO output SELECT 100+i,hex(zeroblob(2000)) FROM n;",
+    )?;
+    let hot = |path: &std::path::Path| path.with_extension("sqlite-journal");
+    let cut = fixture.journal.with_file_name("cut.sqlite");
+    std::fs::copy(&fixture.journal, &cut)?;
+    std::fs::copy(hot(&fixture.journal), hot(&cut))?;
+    drop(writer);
+    std::fs::rename(&cut, &fixture.journal)?;
+    std::fs::rename(hot(&cut), hot(&fixture.journal))?;
+    fixture.recover().await?;
+    assert_eq!(fixture.turn()?, "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_corrections_of_a_cut_turn_settle_with_it() -> Result<()> {
+    for completed in [false, true] {
+        let fixture = Fixture::new(Unit::Gone, false)?;
+        fixture.steerable()?;
+        // Taken by the session; written without a receipt; never written.
+        let taken = fixture.correction(42)?;
+        let written = fixture.correction(43)?;
+        let unsent = fixture.correction(44)?;
+        // Taken too, but the stopping Gateway had already given it up.
+        let given_up = fixture.correction(45)?;
+        fixture.app.shared.store.interaction_transport(
+            &given_up,
+            100,
+            fixture.local,
+            TransportPhase::Uncertain,
+            None,
+        )?;
+        for id in [&taken, &written, &given_up] {
+            fixture.retain("input", json!({"type":"steer","id":id,"text":"x"}))?;
+        }
+        fixture.retain(
+            "output",
+            json!({"type":"steer_accepted","ids":[taken,given_up]}),
+        )?;
+        if completed {
+            let mut outcome = answer("The complete answer");
+            outcome["outcome"]["steerSubmitted"] = json!([taken, given_up]);
+            fixture.retain("output", outcome)?;
+        }
+        fixture.recover().await?;
+        for (id, phase) in [
+            (&taken, TransportPhase::Accepted),
+            (&given_up, TransportPhase::Accepted),
+            (&written, TransportPhase::Uncertain),
+            (&unsent, TransportPhase::Uncertain),
+        ] {
+            assert_eq!(fixture.phase(id)?, phase, "completed={completed}");
+        }
+        assert_eq!(
+            fixture.turn()?,
+            if completed { "completed" } else { "failed" }
+        );
+        // One notice for each original nobody can answer for, each by name.
+        let told = fixture.notices()?;
+        let mut named = vec!["Source 43", "Source 44"];
+        if !completed {
+            named.insert(0, "Source 41");
+            assert!(told[0].contains("What you added"), "{}", told[0]);
+        }
+        assert_eq!(told.len(), named.len(), "{told:?}");
+        for (text, name) in told.iter().zip(named) {
+            assert!(text.ends_with(name), "{text}");
+        }
+        assert!(fixture.app.shared.store.resident_recoveries()?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cut_notice_is_settled_with_the_turn_and_survives_every_crash() -> Result<()> {
+    let fixture = Fixture::new(Unit::Gone, false)?;
+    fixture.steerable()?;
+    let steer = fixture.correction(42)?;
+    // Written in Telegram: the notice goes there too.
+    fixture.sql.execute(
+        "UPDATE interaction_instructions SET doc=json_set(doc,'$.origin.message_id',41) WHERE id=?1",
+        [fixture.root_id()?],
+    )?;
+    // Gateway dies while it settles: nothing of the settlement stays.
+    fixture.sql.execute_batch(
+        "CREATE TRIGGER crash BEFORE INSERT ON integrator_stream
+         WHEN json_extract(NEW.doc,'$.kind')='uncertain_original_notice'
+         BEGIN SELECT RAISE(ABORT,'crash'); END;",
+    )?;
+    assert!(fixture.recover().await.is_err());
+    assert_eq!(fixture.turn()?, "running");
+    assert_eq!(
+        fixture.phase(&fixture.root_id()?)?,
+        TransportPhase::Submitting
+    );
+    assert_eq!(fixture.phase(&steer)?, TransportPhase::Steering);
+    assert!(fixture.notices()?.is_empty());
+    fixture.sql.execute_batch("DROP TRIGGER crash;")?;
+
+    fixture.recover().await?;
+    assert_eq!(fixture.notices()?.len(), 2);
+    // The correction has its own notice; the crash points are the root's.
+    fixture.sql.execute_batch(&format!(
+        "DELETE FROM integrator_stream WHERE json_extract(doc,'$.source')='{steer}';
+         DELETE FROM topic_publications WHERE source='{steer}';"
+    ))?;
+    survives_every_crash_point(&fixture.sql, fixture.key)
+}
+
+#[tokio::test]
+async fn a_worker_that_ended_without_an_answer_is_cut_however_it_exited() -> Result<()> {
+    let fixture = Fixture::new(Unit::Gone, false)?;
+    fixture.retain(
+        "output",
+        json!({"type":"outcome","outcome":{"phase":"uncertain","sessionId":NATIVE,
+            "reason":"console_exited"}}),
+    )?;
+    fixture.terminal("exited", 1)?;
+    fixture.recover().await?;
+    assert_eq!(fixture.turn()?, "failed");
+    assert_eq!(
+        fixture.phase(&fixture.root_id()?)?,
+        TransportPhase::Uncertain
+    );
+    assert_eq!(fixture.notices()?.len(), 1);
     Ok(())
 }

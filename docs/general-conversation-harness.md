@@ -237,7 +237,8 @@ owner socket with the evidence observed:
 
 The delivery becomes `settled` with `{evidence, settled_at, native_session,
 replayed: false}`; its input is never resent and later turns continue the same
-native session. Telegram cannot issue it.
+native session. Telegram cannot issue it. It does not clear an unresolved heartbeat execution
+(`claude-delivery:<turn>`): see [interaction.md](interaction.md).
 
 For an uncertain **human text original from Telegram**, use the original's
 Conversation input UUID, not a delivery or native turn ID:

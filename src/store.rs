@@ -321,6 +321,7 @@ pub(crate) mod topic_publications;
 mod topics;
 mod tribu;
 mod turn_failure_guard;
+mod uncertain_notices;
 mod unopened;
 pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
@@ -332,6 +333,9 @@ pub(crate) use topic_failure_alerts::{
 };
 pub use tribu::TribuAdmission;
 pub(crate) use turn_failure_guard::NoticeVoice;
+pub(crate) use uncertain_notices::{
+    GoneClaudeWriter, RoutedSettlement, unconfirmed_correction, unconfirmed_request,
+};
 
 use crate::{
     config::{CodexConfig, SearchMode},

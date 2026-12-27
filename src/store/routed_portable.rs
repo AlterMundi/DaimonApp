@@ -2577,9 +2577,10 @@ impl Store {
                 let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
                     .context("Resident correction is not retained")?;
                 anyhow::ensure!(
-                    (matches!(steer.phase, Phase::Steering | Phase::Accepted)
-                        || (goal_control
-                            && matches!(steer.phase, Phase::Uncertain | Phase::Rejected)))
+                    (matches!(
+                        steer.phase,
+                        Phase::Steering | Phase::Accepted | Phase::Uncertain
+                    ) || (goal_control && steer.phase == Phase::Rejected))
                         && steer.local_turn == input.local_turn
                         && steer.target_execution == input.target_execution
                         && steer.native_thread == input.native_thread
@@ -4016,6 +4017,7 @@ impl Store {
                 .context("Claude steer input missing")?;
             anyhow::ensure!(
                 (next.phase == Phase::Steering
+                    || (recovering && next.phase == Phase::Uncertain)
                     || (recovering
                         && next.phase == Phase::Accepted
                         && next.native_turn.as_deref() == Some(anchor.as_str())))
@@ -4472,24 +4474,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn retained_console_api_error(
-        &self,
-        id: &str,
-        human: i64,
-    ) -> Result<Option<String>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn
-            .query_row(
-                "SELECT json_extract(i.doc,'$.console_api_error')
-                 FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
-                 WHERE i.id=?1 AND s.human_id=?2",
-                params![id, human],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten())
-    }
-
+    #[cfg(test)]
     pub(crate) fn finish_routed_portable(
         &self,
         input: &Instruction,
@@ -4497,6 +4482,26 @@ impl Store {
         outcome: &Value,
         projection_entry: Option<SessionKey>,
         artifact_job: Option<&Value>,
+    ) -> Result<Vec<Delivery>> {
+        self.settle_routed_portable(
+            input,
+            local,
+            outcome,
+            projection_entry,
+            artifact_job,
+            &Default::default(),
+        )
+    }
+
+    /// As `finish_routed_portable`, with what only Gateway knows of the turn.
+    pub(crate) fn settle_routed_portable(
+        &self,
+        input: &Instruction,
+        local: i64,
+        outcome: &Value,
+        projection_entry: Option<SessionKey>,
+        artifact_job: Option<&Value>,
+        settlement: &super::RoutedSettlement<'_>,
     ) -> Result<Vec<Delivery>> {
         self.finish_routed_portable_inner(
             input,
@@ -4506,6 +4511,7 @@ impl Store {
             artifact_job,
             None,
             false,
+            settlement,
         )
     }
 
@@ -4525,6 +4531,7 @@ impl Store {
             None,
             None,
             true,
+            &Default::default(),
         )
     }
 
@@ -4606,6 +4613,7 @@ impl Store {
             None,
             Some((attempt, receipt)),
             false,
+            &Default::default(),
         )
     }
 
@@ -4746,7 +4754,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
             "SELECT execution_native_scope FROM turns WHERE id=?1 AND session_id=?2
-               AND native_thread_id=?3 AND execution_harness='claude' AND status='failed'",
+               AND native_thread_id=?3 AND execution_harness='claude' AND status<>'completed'",
             params![local, input.target_session, native],
             |r| r.get(0),
         )?)
@@ -4875,9 +4883,25 @@ impl Store {
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.reconcile_retired_claude_on(&tx, input, local, attempt, native, scope, boundary)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_retired_claude_on(
+        &self,
+        tx: &Connection,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        native: &str,
+        scope: &str,
+        boundary: &str,
+    ) -> Result<()> {
         anyhow::ensure!(
-            !super::stopping::fenced_on(&tx, input.target)?
-                && !super::maintenance_writer_held_on(&tx, input.target)?,
+            !super::stopping::fenced_on(tx, input.target)?
+                && !super::maintenance_writer_held_on(tx, input.target)?,
             "Topic is held"
         );
         let marker = format!("$.{boundary}");
@@ -4907,7 +4931,6 @@ impl Store {
             params![input.id, input.target_session, local, native, attempt.to_string(),self.instance_id,scope,marker,boundary],
         )?;
         anyhow::ensure!(changed == 1, "SDK turn or selected topic changed");
-        tx.commit()?;
         Ok(())
     }
 
@@ -5144,6 +5167,7 @@ impl Store {
         artifact_job: Option<&Value>,
         recovery: Option<(Uuid, &ConsoleTerminalReceipt)>,
         closed_resident: bool,
+        settlement: &super::RoutedSettlement<'_>,
     ) -> Result<Vec<Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -5302,6 +5326,7 @@ impl Store {
                 }))
         .then(|| crate::interaction::SubscriptionLimit::from_worker(outcome))
         .flatten();
+        let limited = limit.is_some();
         let mut deliveries = Vec::new();
         let mut exchange_inputs = Vec::new();
         if current.phase == Phase::Submitting
@@ -5383,7 +5408,7 @@ impl Store {
                         let steered = super::interaction::instruction_on(&tx, id, input.human_id)?
                             .context("Claude steer input missing")?;
                         anyhow::ensure!(
-                            (steered.phase == Phase::Steering
+                            (matches!(steered.phase, Phase::Steering | Phase::Uncertain)
                                 || (steered.phase == Phase::Accepted
                                     && steered.native_turn.as_deref()
                                         == Some(result_anchor.as_str())))
@@ -5807,25 +5832,46 @@ impl Store {
                 [&input.id],
             )?;
         }
-        let console_api_error = outcome["phase"] == "uncertain"
-            && outcome["reason"] == "console_api_error"
-            && current
-                .target_execution
-                .as_ref()
-                .is_some_and(|target| target.harness == Harness::Claude);
-        if console_api_error {
-            let detail = outcome["apiError"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 64)
-                .unwrap_or("api_error");
-            tx.execute(
-                "UPDATE interaction_instructions SET doc=json_set(doc,'$.console_api_error',?2) WHERE id=?1",
-                params![&input.id, detail],
+        // The notices of what stays uncertain are part of this settlement.
+        if settled.phase == Phase::Uncertain {
+            let cause = super::uncertain_notices::Cause::of_outcome(outcome)
+                .or((settlement.writer_gone && !limited)
+                    .then_some(super::uncertain_notices::Cause::Cut));
+            if let Some(cause) = cause {
+                let joined = agy_batch_on(&tx, &settled, local)?;
+                for original in std::iter::once(&settled).chain(&joined) {
+                    super::uncertain_notices::routed_on(
+                        &tx,
+                        &original.id,
+                        input.human_id,
+                        local,
+                        cause,
+                        settlement,
+                    )?;
+                }
+            }
+        }
+        for id in settlement.unresolved {
+            let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
+                .context("Unresolved correction missing")?;
+            if steer.phase != Phase::Steering || steer.local_turn != Some(local) {
+                continue; // The outcome or its native receipt settled it.
+            }
+            super::interaction::transport_on(
+                &tx,
+                id,
+                input.human_id,
+                local,
+                Phase::Uncertain,
+                None,
             )?;
-        } else {
-            tx.execute(
-                "UPDATE interaction_instructions SET doc=json_remove(doc,'$.console_api_error') WHERE id=?1",
-                [&input.id],
+            super::uncertain_notices::routed_on(
+                &tx,
+                id,
+                input.human_id,
+                local,
+                super::uncertain_notices::Cause::Correction,
+                settlement,
             )?;
         }
         if current.phase == Phase::Submitting || closed_resident {
@@ -5880,6 +5926,22 @@ impl Store {
                     '$.native_input_accepted',json('true')) WHERE id=?1",
                 params![current.id, evidence.to_string()],
             )?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(writer) = settlement.gone_writer
+            && settled.phase == Phase::Uncertain
+            && let Err(error) = self.reconcile_retired_claude_on(
+                &tx,
+                &settled,
+                local,
+                writer.attempt,
+                &writer.native,
+                &writer.scope,
+                writer.boundary,
+            )
+        {
+            // It changes nothing when it refuses: the turn settles anyway.
+            tracing::warn!(%error, "The cut Claude turn keeps its resume fence");
         }
         tx.commit()?;
         Ok(deliveries)

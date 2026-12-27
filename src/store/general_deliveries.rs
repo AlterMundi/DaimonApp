@@ -1200,7 +1200,12 @@ mod tests {
         let (first, local) = begin();
         exposed(&first, local);
         store
-            .finish_portable_turn(&first, local, &json!({"phase":"completed","text":"Done"}))
+            .finish_portable_turn(
+                &first,
+                local,
+                &json!({"phase":"completed","text":"Done"}),
+                false,
+            )
             .unwrap();
 
         let (unsent, local) = begin();
@@ -1208,7 +1213,7 @@ mod tests {
         store
             .finish_portable_turn(&unsent, local, &json!({
                 "phase":"not_submitted", "reason":"console_draft_not_submitted", "sessionId":native
-            }))
+            }), false)
             .unwrap();
         let (unknown, local) = begin();
         assert_eq!(
@@ -1223,7 +1228,7 @@ mod tests {
         store
             .finish_portable_turn(&unknown, local, &json!({
                 "phase":"uncertain", "reason":"console_original_write_unconfirmed", "sessionId":native
-            }))
+            }), false)
             .unwrap();
         let (next, local) = begin();
         assert!(
@@ -1237,6 +1242,7 @@ mod tests {
                 &next,
                 local,
                 &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+                false,
             )
             .unwrap();
         store

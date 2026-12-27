@@ -2566,9 +2566,13 @@ impl Store {
         if r.reported_revision.as_deref() == Some(revision) {
             return Ok(());
         }
-        let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
-        for offer in offers {
-            p.seen.insert(offer.key, offer.revision);
+        // Its physical close already moved the source cursors, and later batches
+        // may have moved them further: a late review only marks this batch.
+        if !closed_terminal && !r.phase.starts_with("accepted_terminal") {
+            let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
+            for offer in offers {
+                p.seen.insert(offer.key, offer.revision);
+            }
         }
         p.native_returns[index].reported_revision = Some(revision.into());
         save(&tx, &p)?;

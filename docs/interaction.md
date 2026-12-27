@@ -1436,17 +1436,32 @@ original and its outcome remain uncertain. Only a different, definitely unsent
 message may use the pinned session after reconciliation.
 
 A resident turn whose worker no longer exists is settled at start (#2052).
-After a host reboot the attempt's unit is gone with its broker, and the
-journal has no terminal row. When systemd reports the unit `inactive` or
-`failed` and nothing answers the broker's socket, the opted-in receiver
-does not reattach: the turn fails, the original stays `uncertain` and is
-never sent again, the session is freed and the person is told once, in their
-language, that the message was cut and has to be sent again. For Claude the
-same start records the terminated-writer boundary from the retained journal,
-so the next distinct original resumes the same native session. A unit that
-still runs, a broker that still answers, or a probe that errors settles
-nothing: the turn keeps its existing reattachment or stays retained for
-reconciliation. `input reconcile-claude-terminated-writer INSTRUCTION`
+After a host reboot the attempt's unit is gone with its broker. When systemd
+reports the unit `inactive` or `failed` and nothing answers the broker's
+socket, the opted-in receiver does not reattach: the same collector reads the
+broker's retained journal instead, and writes nothing to the native session.
+
+- A complete answer in the journal is delivered and the turn is `completed`,
+  also when the reboot came before the broker wrote its terminal row.
+- Without an answer the turn fails and the original stays `uncertain` and is
+  never sent again. For Claude the same start records the terminated-writer
+  boundary, so the next distinct original resumes the same native session.
+- Corrections of the turn settle with it: one with a native receipt stays
+  accepted, any other becomes `uncertain` and is never sent again.
+- A missing journal, an answer followed by more output or by a failed exit, or
+  an answer with an unanswered controller call settles nothing: the turn stays
+  retained for reconciliation. So does a unit that still runs, a broker that
+  still answers, or a probe that errors.
+
+The person is told once, in their language, about each of their originals that
+stays uncertain this way, and about one whose Claude turn ended `uncertain`
+with `console_api_error`. The notice (`uncertain_original_notice`) is a row of
+the topic publication journal, committed with the settlement: DaimonApp shows
+it from that commit, and an original written in Telegram gets it there through
+the journal's own sends. After a restart a notice known not sent is sent; one
+whose send has an unknown outcome is not repeated.
+
+`input reconcile-claude-terminated-writer INSTRUCTION`
 accepts the same proof (a failed turn, its unit gone and its broker's socket
 dead) when the journal has no terminal row; with a live broker it still needs
 the one terminal receipt.
@@ -1466,9 +1481,16 @@ also works in continuous mode without refilling resources or resetting
 counters, `general_delivery_capture` accepts attempt numbers past 3 for a
 Claude-served general, and a failed `deliver` logs its reason. A batch that
 reached the model and ended `attention_failed` or `attention_interrupted` can
-be closed with `heartbeat_reported` at its exact revision. When a Claude
-console turn ends `uncertain` with `console_api_error`, the person is told
-once in plain words in their language to send the message again.
+be closed with `heartbeat_reported` at its exact revision; that marks the
+batch and does not move the source cursors, which its close already recorded.
+
+`general settle-uncertain` settles only the delivery. A restart after a
+heartbeat delivery started its native turn (`heartbeat_native_started`) and
+before its terminal was recorded also leaves an unresolved heartbeat execution
+with the physical identity `claude-delivery:<turn>`. The command does not touch
+that execution and a start does not clear it: Codex cannot observe it, and the
+departed-owner recovery skips an execution with a physical identity. It can keep
+fencing heartbeat batches after the delivery is settled.
 
 When an ordinary SDK worker exited normally at a provider quota limit after
 some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.

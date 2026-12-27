@@ -1225,6 +1225,9 @@ fn sdk_quota_boundary_requires_the_exact_terminal_and_all_steers() -> Result<()>
     Ok(())
 }
 
+/// The terminal receipt of a broker the host took down before it wrote one.
+const BROKER_GONE: &str = "broker_gone";
+
 type Request = (Value, tokio::sync::oneshot::Sender<Result<Value>>);
 
 #[derive(Clone)]
@@ -1317,7 +1320,7 @@ impl ResidentOutput {
             ensure!(
                 matches!(
                     terminal["status"].as_str(),
-                    Some("exited" | "unconfirmed_output" | "explicit_abort")
+                    Some("exited" | "unconfirmed_output" | "explicit_abort" | BROKER_GONE)
                 ) && terminal["code"].as_i64().is_some(),
                 "Resident worker terminal receipt is invalid"
             );
@@ -1337,7 +1340,8 @@ impl ResidentOutput {
     pub(super) async fn finish(&mut self) -> Result<()> {
         let value = self.next().await?;
         ensure!(
-            value["terminal"]["status"] == "exited" && value["terminal"]["code"] == 0,
+            value["terminal"]["status"] == BROKER_GONE
+                || (value["terminal"]["status"] == "exited" && value["terminal"]["code"] == 0),
             "Resident worker exited without a verified outcome"
         );
         Ok(())
@@ -1455,25 +1459,35 @@ pub(super) struct ReattachedWorker {
     pub steer_modes: Option<crate::app::steer_modes::SteerModes>,
     pub progress_after: u64,
     pub workspace: Option<PathBuf>,
+    /// The owner released the original to the native worker.
+    pub committed: bool,
 }
 
 /// Claim only the retained process and verify the owner had released the
-/// original. No input frame is sent by this collector.
+/// original. No input frame is sent by this collector. With `gone` the caller
+/// proved the unit and its broker gone: the same receipts are then read from
+/// the journal the broker left, where a last write may be unconfirmed.
 pub(super) async fn reattach_committed(
     config: &ResidentWorkerConfig,
+    gone: bool,
     input: &str,
     attempt: &str,
     schema: &str,
     cursor: u64,
 ) -> Result<ReattachedWorker> {
     let id = uuid::Uuid::parse_str(attempt)?;
-    let socket = config
-        .state_root
-        .join(id.simple().to_string())
-        .join("worker.sock");
+    let state = config.state_root.join(id.simple().to_string());
     let binding = json!({"schema":schema,"inputId":input,"sessionId":attempt});
-    let mut stream = connect(&socket, &binding, cursor).await?;
+    let broker = if gone {
+        retained_broker(&state.join("journal.sqlite"), binding)?
+    } else {
+        let socket = state.join("worker.sock");
+        let stream = connect(&socket, &binding, cursor).await?;
+        collect(stream, socket, binding, attempt.to_owned())
+    };
+    let confirmed = |receipt: &Value| receipt["status"] == "written" || gone;
     let (
+        committed,
         seq,
         last_call,
         controller,
@@ -1487,28 +1501,34 @@ pub(super) async fn reattach_committed(
         progress_after,
         workspace,
     ) = tokio::time::timeout(ATTACH_TIMEOUT, async {
-        let start = exchange(&mut stream, json!({"operation":"input_receipt","after":0})).await?;
+        let start = broker
+            .request(json!({"operation":"input_receipt","after":0}))
+            .await?;
         ensure!(
-            start["seq"] == 1
-                && start["status"] == "written"
-                && start["receipt"]["type"] == "start",
+            start["seq"] == 1 && confirmed(&start) && start["receipt"]["type"] == "start",
             "Resident native start is unconfirmed"
         );
         let controller = start["receipt"]["controller"] == true;
         let workspace = start["receipt"]["workspace"].as_str().map(PathBuf::from);
-        let decision =
-            exchange(&mut stream, json!({"operation":"input_receipt","after":1})).await?;
+        let decision = broker
+            .request(json!({"operation":"input_receipt","after":1}))
+            .await?;
+        let committed = decision["seq"] == 2
+            && confirmed(&decision)
+            && decision["receipt"]["type"] == "submission_decision"
+            && decision["receipt"]["committed"] == true;
+        // The host may have gone down before the release was written.
         ensure!(
-            decision["seq"] == 2
-                && decision["status"] == "written"
-                && decision["receipt"]["type"] == "submission_decision"
-                && decision["receipt"]["committed"] == true,
+            committed
+                || (gone
+                    && (decision["pending"] == true
+                        || decision["receipt"]["type"] == "submission_decision")),
             "Resident original release was not confirmed"
         );
-        let progress_after =
-            exchange(&mut stream, json!({"operation":"status"})).await?["lastOutput"]
-                .as_u64()
-                .context("Resident worker did not report its output position")?;
+        let progress_after = broker.request(json!({"operation":"status"})).await?["lastOutput"]
+            .as_u64()
+            .filter(|last| *last >= cursor)
+            .context("Resident worker did not report its output position")?;
         let mut seq = 2;
         let mut last_call = 0;
         let steering = decision["receipt"]["steering"] == true;
@@ -1521,16 +1541,14 @@ pub(super) async fn reattach_committed(
         let mut interrupt_sent = false;
         let targeted_interrupt = decision["receipt"]["targetedInterrupt"] == true;
         loop {
-            let receipt = exchange(
-                &mut stream,
-                json!({"operation":"input_receipt","after":seq}),
-            )
-            .await?;
+            let receipt = broker
+                .request(json!({"operation":"input_receipt","after":seq}))
+                .await?;
             if receipt["pending"] == true {
                 break;
             }
             ensure!(
-                receipt["seq"].as_u64() == Some(seq + 1) && receipt["status"] == "written",
+                receipt["seq"].as_u64() == Some(seq + 1) && confirmed(&receipt),
                 "Resident input requires independent reconciliation"
             );
             let frame = &receipt["receipt"];
@@ -1571,6 +1589,7 @@ pub(super) async fn reattach_committed(
             seq += 1;
         }
         Ok::<_, anyhow::Error>((
+            committed,
             seq,
             last_call,
             controller,
@@ -1586,7 +1605,6 @@ pub(super) async fn reattach_committed(
         ))
     })
     .await??;
-    let broker = collect(stream, socket, binding, attempt.to_owned());
     // Rebuild correction results from immutable output, regardless of which
     // acknowledgements the departing collector had already applied.
     let read_from = if steering { 1 } else { cursor };
@@ -1610,6 +1628,7 @@ pub(super) async fn reattach_committed(
         steer_modes,
         progress_after,
         workspace,
+        committed,
     })
 }
 
@@ -1699,6 +1718,85 @@ async fn attach_new(socket: PathBuf, attempt: String) -> Result<(ResidentInput, 
         },
         ResidentOutput { broker, cursor: 0 },
     ))
+}
+
+/// Answers the collector's read requests from the journal of a broker that no
+/// longer exists. It accepts no write: nothing can reach the native worker.
+fn retained_broker(journal: &std::path::Path, binding: Value) -> Result<Broker> {
+    use rusqlite::{Connection, OpenFlags};
+    // Writable only so that SQLite can roll back a commit the reboot cut in
+    // half; a read-only connection cannot open such a journal at all.
+    let journal = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .context("The journal of the gone resident worker is unavailable")?;
+    let (requests, mut queue) = mpsc::channel::<Request>(2);
+    tokio::spawn(async move {
+        while let Some((request, response)) = queue.recv().await {
+            let _ = response.send(retained_receipt(&journal, &binding, &request));
+        }
+    });
+    Ok(Broker(requests))
+}
+
+fn retained_receipt(
+    journal: &rusqlite::Connection,
+    binding: &Value,
+    request: &Value,
+) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let next = |sql: &str| -> Result<Option<(u64, Value, String)>> {
+        let row: Option<(u64, Vec<u8>, String)> = journal
+            .query_row(sql, [request["after"].as_u64()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        row.map(|(seq, bytes, status)| {
+            ensure!(
+                bytes.len() as u64 <= BROKER_FRAME_BYTES,
+                "Oversized retained frame"
+            );
+            let frame: Value = serde_json::from_slice(&bytes)?;
+            ensure!(
+                ["schema", "inputId", "sessionId"]
+                    .iter()
+                    .all(|key| frame[key] == binding[key]),
+                "The retained journal belongs to another attempt"
+            );
+            Ok((seq, frame, status))
+        })
+        .transpose()
+    };
+    match request["operation"].as_str() {
+        Some("status") => Ok(json!({"lastOutput": journal.query_row(
+            "SELECT coalesce(max(seq),0) FROM output",
+            [],
+            |row| row.get::<_, u64>(0),
+        )?})),
+        Some("input_receipt") => Ok(
+            match next(
+                "SELECT seq,CAST(frame AS BLOB),status FROM input WHERE seq>?1 ORDER BY seq LIMIT 1",
+            )? {
+                Some((seq, frame, status)) => json!({"seq":seq,"status":status,"receipt":frame}),
+                None => json!({"pending":true}),
+            },
+        ),
+        Some("output") => {
+            if let Some((cursor, frame, _)) = next(
+                "SELECT seq,CAST(frame AS BLOB),'' FROM output WHERE seq>?1 ORDER BY seq LIMIT 1",
+            )? {
+                return Ok(json!({"cursor":cursor,"frame":frame}));
+            }
+            let mut rows = journal.prepare("SELECT status,code FROM terminal LIMIT 2")?;
+            let rows = rows
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, Option<i64>)>>>()?;
+            match rows.as_slice() {
+                [] => Ok(json!({"terminal":{"status":BROKER_GONE,"code":-1}})),
+                [(status, code)] => Ok(json!({"terminal":{"status":status,"code":code}})),
+                _ => anyhow::bail!("The retained journal has several terminal receipts"),
+            }
+        }
+        _ => anyhow::bail!("Nothing can be written to a resident worker that is gone"),
+    }
 }
 
 fn collect(

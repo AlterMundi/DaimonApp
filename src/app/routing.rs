@@ -809,10 +809,6 @@ enum NoticeFailure {
     NativeSession(i64),
     GoalControl(i64),
     NativeTool(i64),
-    /// Its turn was cut: the worker was gone after a restart.
-    Cut(i64),
-    /// The console ended the turn with an API error (e.g. authentication_failed).
-    ApiError(i64),
 }
 
 struct ExpectedNotice {
@@ -858,24 +854,6 @@ pub(super) fn context_unavailable_notice(spanish: bool) -> &'static str {
         "Tu mensaje quedó guardado, pero no llegó a la sesión: no pude adjuntarle el mensaje que citaste. Mandalo de nuevo sin citarlo."
     } else {
         "Your message is saved but did not reach the session: the message you quoted could not be attached. Send it again without the quote."
-    }
-}
-
-/// A correction the session may not have received. It names the text, because
-/// nothing sends it again: the human decides.
-fn unconfirmed_notice(text: &str, spanish: bool) -> String {
-    let mut quoted: String = text.chars().take(3000).collect();
-    if quoted.len() < text.len() {
-        quoted.push('…');
-    }
-    if spanish {
-        format!(
-            "No pude confirmar que la sesión haya recibido este mensaje. No lo repito, para no mandarlo dos veces. Si no ves una respuesta, mandalo de nuevo:\n\n{quoted}"
-        )
-    } else {
-        format!(
-            "The session may have received this message; acceptance is unconfirmed. I will not repeat it, so that it is not sent twice. If you see no answer, send it again:\n\n{quoted}"
-        )
     }
 }
 
@@ -1139,108 +1117,6 @@ pub(super) fn notice_native_tool_declined(
     );
 }
 
-/// The original's turn was cut: its worker was gone after a restart (#2052).
-/// It is uncertain and never sent again, so the person sends it again.
-pub(super) fn notice_cut_turn(shared: Arc<AppShared>, input: &Instruction, local_turn: i64) {
-    let text = cut_turn_notice(human_spanish(&shared));
-    notice_when(
-        shared,
-        input.origin.clone(),
-        text.into(),
-        Some(ExpectedNotice {
-            instruction: input.id.clone(),
-            human: input.human_id,
-            phase: P::Uncertain,
-            failure: Some(NoticeFailure::Cut(local_turn)),
-        }),
-    );
-}
-
-pub(super) fn cut_turn_notice(spanish: bool) -> &'static str {
-    if spanish {
-        "Tu mensaje quedó cortado: el proceso que lo atendía se detuvo antes de responder (por ejemplo, porque se reinició la computadora). No lo reenvío solo, para que nada se haga dos veces. Mandalo de nuevo."
-    } else {
-        "Your message was cut off: the process working on it stopped before it could answer (for example, the computer restarted). I will not send it again by myself, so that nothing is done twice. Please send it again."
-    }
-}
-
-pub(super) fn console_api_error_notice(api_error: Option<&str>, spanish: bool) -> &'static str {
-    let auth = api_error.is_some_and(|code| {
-        let lower = code.to_ascii_lowercase();
-        lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized")
-    });
-    match (auth, spanish) {
-        (true, true) => {
-            "La consola de Claude devolvió un error de acceso a la cuenta y el turno terminó sin respuesta. No reenvío tu mensaje solo, para que nada se haga dos veces. Mandalo de nuevo cuando la cuenta vuelva a estar disponible."
-        }
-        (true, false) => {
-            "The Claude console returned an account sign-in error and the turn ended without an answer. I will not send your message again by myself, so that nothing is done twice. Please send it again once the account is available."
-        }
-        (false, true) => {
-            "La consola de Claude devolvió un error de API y el turno terminó sin respuesta. No reenvío tu mensaje solo, para que nada se haga dos veces. Mandalo de nuevo."
-        }
-        (false, false) => {
-            "The Claude console returned an API error and the turn ended without an answer. I will not send your message again by myself, so that nothing is done twice. Please send it again."
-        }
-    }
-}
-
-/// The console ended a routed turn with an API error (#2052): tell the person
-/// once, in their language, without repeating the uncertain original.
-pub(super) fn notice_console_api_error(
-    shared: Arc<AppShared>,
-    input: &Instruction,
-    local_turn: i64,
-    api_error: Option<&str>,
-) {
-    let key = format!("console_api_error_notice:{local_turn}");
-    if !shared
-        .store
-        .claim_bot_state(&key, "\"noticed\"")
-        .unwrap_or(false)
-    {
-        return;
-    }
-    let _ = shared.store.original_status_claim(
-        &input.id,
-        input.human_id,
-        "console_api_error",
-        Utc::now().timestamp(),
-    );
-    let text = console_api_error_notice(api_error, human_spanish(&shared));
-    notice_when(
-        shared,
-        input.origin.clone(),
-        text.into(),
-        Some(ExpectedNotice {
-            instruction: input.id.clone(),
-            human: input.human_id,
-            phase: P::Uncertain,
-            failure: Some(NoticeFailure::ApiError(local_turn)),
-        }),
-    );
-}
-
-/// The console ended a portable general turn with an API error (#2052): tell
-/// the person once in their language.
-pub(super) fn notice_portable_console_api_error(
-    shared: Arc<AppShared>,
-    input: &crate::store::ConversationInput,
-    local_turn: i64,
-    api_error: Option<&str>,
-) {
-    let key = format!("console_api_error_notice:{local_turn}");
-    if !shared
-        .store
-        .claim_bot_state(&key, "\"noticed\"")
-        .unwrap_or(false)
-    {
-        return;
-    }
-    let text = console_api_error_notice(api_error, human_spanish(&shared));
-    notice_topic(shared, input.entry, text.into());
-}
-
 /// Whether an expected notice still describes its original when it is shown.
 fn notice_still_expected(shared: &AppShared, expected: &ExpectedNotice) -> Result<bool> {
     if matches!(expected.failure, Some(NoticeFailure::NativeSession(_)))
@@ -1267,9 +1143,6 @@ fn notice_still_expected(shared: &AppShared, expected: &ExpectedNotice) -> Resul
                     }
                     Some(NoticeFailure::NativeTool(turn)) => {
                         i.native_tool_declined && i.local_turn == Some(turn)
-                    }
-                    Some(NoticeFailure::Cut(turn)) | Some(NoticeFailure::ApiError(turn)) => {
-                        i.local_turn == Some(turn)
                     }
                     None => true,
                 }
@@ -3701,6 +3574,14 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                     }
                 }
             }
+            // This Gateway is stopping while the turn's worker is retained: its
+            // successor reads the worker's receipts and settles the correction.
+            None if app.shared.shutdown.is_cancelled()
+                && app
+                    .shared
+                    .store
+                    .resident_turn_pending(i.target)
+                    .unwrap_or(false) => {}
             _ => {
                 let settled = app.shared.store.interaction_transport(
                     &i.id,
@@ -3719,21 +3600,18 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                             .as_ref()
                             .is_none_or(|author| author["kind"] == "late_originals") =>
                     {
-                        let text = unconfirmed_notice(&i.text, human_spanish(&app.shared));
+                        let text = crate::store::unconfirmed_correction(
+                            &i.text,
+                            human_spanish(&app.shared),
+                        );
                         notice(app.shared.clone(), i.origin, text);
                     }
                     // Between sessions, nobody else would say that it may be lost.
                     Ok(Some(author)) => {
-                        let what = match author["kind"].as_str() {
-                            Some("session_request") => "a request another session sent it",
-                            Some("session_result") => "the result of a request it made",
-                            _ => return,
+                        let topic = label(&app.shared, i.target);
+                        let Some(text) = crate::store::unconfirmed_request(&author, &topic) else {
+                            return;
                         };
-                        let text = format!(
-                            "#{}: the worker may have received {what} (local request {}); acceptance is unconfirmed. It was retained without replay.",
-                            label(&app.shared, i.target),
-                            author["local_request"].as_str().unwrap_or("unknown")
-                        );
                         notice_original(app.shared.clone(), i.origin, text);
                     }
                     Ok(None) | Err(_) => {}

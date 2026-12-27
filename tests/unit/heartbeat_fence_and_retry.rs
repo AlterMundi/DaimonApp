@@ -6,7 +6,8 @@
 //! - B: owner retry (`heartbeat renew-window`) works in continuous mode and
 //!   `general_delivery_capture` accepts attempt >= 4 for a Claude-served general.
 //! - D: `heartbeat_reported` closes an `attention_failed` or
-//!   `attention_interrupted` batch that reached the model at its exact revision.
+//!   `attention_interrupted` batch that reached the model at its exact revision,
+//!   and a late one never moves the source cursors back.
 use super::inbox_tests::{exhausted_messaging_batch, item, page, selection, setup};
 use super::*;
 use crate::store::HeartbeatCommand as H;
@@ -447,4 +448,68 @@ fn failed_or_interrupted_batch_that_reached_model_can_be_acknowledged() {
         s.heartbeat_reported(100, e, &original.native, &original.id, &revision, None)
             .is_err()
     );
+}
+
+/// The physical close of a batch records the source revisions it offered. When
+/// a newer revision was attempted since then, the late acknowledgement of the
+/// first batch marks only that batch: the newer revision is not offered again.
+#[test]
+fn a_late_acknowledgement_does_not_move_the_source_cursors_back() {
+    for terminal in ["failed", "interrupted", "completed"] {
+        let (_f, s, e, source) = setup();
+        let check = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &source);
+        let first = s
+            .heartbeat_finish_check(
+                &check,
+                Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+            )
+            .unwrap()
+            .unwrap();
+        let session = s.get_session(e).unwrap().unwrap().id;
+        let local = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at)
+                 VALUES (?1,100,'','running','2026-12-27T00:00:00Z') RETURNING id",
+                [session],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        s.workflow_native_link_fresh(&first.id, local).unwrap();
+        s.workflow_native_submitting(&first.id).unwrap();
+        let physical = format!("claude-delivery:{local}");
+        s.heartbeat_native_started(local, &physical).unwrap();
+        s.heartbeat_native_terminal(local, &physical, terminal)
+            .unwrap();
+        // The close is settled by the ordinary status read.
+        s.heartbeat_control(100, e, H::Status).unwrap();
+
+        // A later batch attempts the next revision of the same source.
+        let (revision, newer) = {
+            let conn = s.conn.lock().unwrap();
+            let mut p = load(&conn, 100, session).unwrap().unwrap();
+            let envelope = &p.native_returns[0].envelope;
+            let revision = envelope["revision"].as_str().unwrap().to_owned();
+            let offers: Vec<Offer> = serde_json::from_value(envelope["offers"].clone()).unwrap();
+            assert!(!offers.is_empty());
+            for offer in &offers {
+                assert_eq!(p.seen.get(&offer.key), Some(&offer.revision), "{terminal}");
+                p.seen.insert(offer.key.clone(), "a newer revision".into());
+            }
+            save(&conn, &p).unwrap();
+            (revision, p.seen)
+        };
+        s.heartbeat_reported(100, e, &first.native, &first.id, &revision, None)
+            .unwrap();
+        let conn = s.conn.lock().unwrap();
+        let p = load(&conn, 100, session).unwrap().unwrap();
+        assert_eq!(
+            p.native_returns[0].reported_revision.as_ref(),
+            Some(&revision)
+        );
+        assert_eq!(p.seen, newer, "{terminal}");
+    }
 }

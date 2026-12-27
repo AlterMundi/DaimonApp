@@ -247,7 +247,8 @@ Allowed owner-control verbs during the pass:
   - the read-only status;
   - `general deliveries`;
   - `general settle-uncertain DELIVERY_ID EVIDENCE`, with the evidence
-    observed.
+    observed. It settles the delivery, not a heartbeat execution the same
+    restart left unresolved ([interaction.md](interaction.md)).
 
 Never send `stop` or a bare `all` (a global Stop), and never use
 `input submit` to manufacture a test.

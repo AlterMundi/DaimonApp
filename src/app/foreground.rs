@@ -3060,19 +3060,8 @@ pub(super) async fn run_portable_turn(
         tracing::warn!(%error, "General steers retained without a settled receipt");
     }
     log_topic_continuation_failure(local, engine, &outcome);
-    let deliveries = store.finish_portable_turn(input, local, &outcome)?;
-    if outcome["phase"] == "uncertain"
-        && outcome["reason"] == "console_api_error"
-        && input.tribu_source.is_none()
-        && input.private_matrix.is_none()
-    {
-        super::routing::notice_portable_console_api_error(
-            app.shared.clone(),
-            input,
-            local,
-            outcome["apiError"].as_str(),
-        );
-    }
+    let spanish = super::routing::human_spanish(&app.shared);
+    let deliveries = store.finish_portable_turn(input, local, &outcome, spanish)?;
     super::topic_publications::wake(app.shared.clone(), input.entry);
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
@@ -3652,31 +3641,34 @@ pub(super) async fn recover_resident_turn(
                 && requested.body.as_ref() == Some(&profile.transport.source)
         })
         .context("Resident worker selection changed")?;
-    // Nothing left to reattach (#2052): settled locally, before any body
-    // authentication, because nothing is written to the native session.
+    // The unit and its broker are gone (a host reboot takes both, #2052).
+    // Nothing can be reattached or written any more, but what the worker did
+    // is still in its journal: the same collector reads it from there, so an
+    // answer that was already complete is delivered, receipts are kept, and
+    // only a turn without an answer is cut. A journal that is missing or
+    // contradicts itself settles nothing.
     let attempt = uuid::Uuid::parse_str(&selected.attempt)?;
-    if resident::resident_writer_gone(config, attempt).await {
-        let schema = worker_schema(engine, profile.agy_cli);
-        return settle_gone_resident_turn(app, &selected, engine, config, cfg.entry(), schema)
-            .await;
+    let gone = resident::resident_writer_gone(config, attempt).await;
+    // Only a live worker can still act for the body.
+    if !gone {
+        let MatrixDestination::Body {
+            being_ref,
+            embodiment_id,
+        } = &profile.transport.source
+        else {
+            anyhow::bail!("Resident recovery requires an authenticated body");
+        };
+        let source = MatrixAuthor {
+            being_ref: being_ref.clone(),
+            embodiment_id: embodiment_id.clone(),
+        };
+        let (_, receiving_body) =
+            super::matrix::authenticate_foreground_body(&profile.transport, &source).await?;
+        anyhow::ensure!(
+            receiving_body == selected.body,
+            "Resident execution identity changed"
+        );
     }
-    let MatrixDestination::Body {
-        being_ref,
-        embodiment_id,
-    } = &profile.transport.source
-    else {
-        anyhow::bail!("Resident recovery requires an authenticated body");
-    };
-    let source = MatrixAuthor {
-        being_ref: being_ref.clone(),
-        embodiment_id: embodiment_id.clone(),
-    };
-    let (_, receiving_body) =
-        super::matrix::authenticate_foreground_body(&profile.transport, &source).await?;
-    anyhow::ensure!(
-        receiving_body == selected.body,
-        "Resident execution identity changed"
-    );
     let schema = worker_schema(engine, profile.agy_cli);
     let store = &app.shared.store;
     let local = input
@@ -3700,8 +3692,10 @@ pub(super) async fn recover_resident_turn(
         steer_modes,
         progress_after,
         workspace,
+        committed,
     } = resident::reattach_committed(
         config,
+        gone,
         &input.id,
         &selected.attempt,
         schema,
@@ -3712,8 +3706,16 @@ pub(super) async fn recover_resident_turn(
         store.adopt_resident_recovery(&selected, &steer_ids, &goal_clear_ids)?,
         "Resident owner, target or retained cursor changed"
     );
+    // Taken before this turn can receive a new correction: only these belong
+    // to the previous Gateway and have nobody else to settle them.
+    let unresolved: Vec<String> = store
+        .interaction_turn_inputs(local, input.human_id)?
+        .into_iter()
+        .filter(|steer| steer.phase == crate::interaction::TransportPhase::Steering)
+        .map(|steer| steer.id)
+        .collect();
     let cancel = tokio_util::sync::CancellationToken::new();
-    if targeted_interrupt && !interrupt_sent {
+    if targeted_interrupt && !interrupt_sent && !gone {
         let stop = super::stop_orders::TurnStop::new(cancel.clone());
         stop.bind(store, local);
         *cancel_slot.lock().expect("cancel mutex poisoned") = Some(stop);
@@ -3733,6 +3735,7 @@ pub(super) async fn recover_resident_turn(
         .as_deref()
         .filter(|workspace| {
             steering
+                && !gone
                 && *workspace == session.cwd.as_path()
                 && (human_authored
                     || attributed_root
@@ -3779,7 +3782,11 @@ pub(super) async fn recover_resident_turn(
         .collect::<std::collections::HashSet<_>>();
     let mut pending_goal_response = None;
     let mut steer_ready = false;
+    let mut unanswered_call = false;
+    let uncertain =
+        || json!({"phase":"uncertain","sessionId":native,"reason":"resident_writer_gone"});
     let mut progress = (engine == ForegroundEngine::Claude
+        && !gone
         && human_authored
         && input.origin.message_id.is_some()
         && !super::routing::relayed(input)
@@ -3869,6 +3876,7 @@ pub(super) async fn recover_resident_turn(
         };
         let frame = match observed {
             resident::WorkerObservation::Frame(frame) => frame,
+            resident::WorkerObservation::Exited if gone => break uncertain(),
             resident::WorkerObservation::Exited => {
                 // The independent worker exited and no native terminal frame
                 // exists. Retain the attempt as uncertain without inferring that
@@ -3956,13 +3964,15 @@ pub(super) async fn recover_resident_turn(
                 }
                 accepted_steers.extend(accepted.into_iter().map(str::to_owned));
                 super::topic_publications::wake(app.shared.clone(), input.target);
-                super::silence::steer_receipts(
-                    &app.shared,
-                    input.target,
-                    input.human_id,
-                    goal_condition.is_some(),
-                    &receipts,
-                );
+                if !gone {
+                    super::silence::steer_receipts(
+                        &app.shared,
+                        input.target,
+                        input.human_id,
+                        goal_condition.is_some(),
+                        &receipts,
+                    );
+                }
             }
             Some("steer_reply") if steering && engine == ForegroundEngine::Claude => {
                 publish_live_claude_correction(app, input, local, &frame, &accepted_steers)?;
@@ -4010,6 +4020,10 @@ pub(super) async fn recover_resident_turn(
             Some("steer_tool_decision") if steer_modes.is_some() => {
                 log_steer_tool_decision(&frame);
             }
+            // The turn this stop order ended is over; the order has no receipt.
+            Some("steer_stop") if gone && steering => {
+                steer_ids.retain(|id| frame["id"] != id.as_str());
+            }
             Some("steer_stop") if steer_modes.is_some() && steer_ready => {
                 let (stop, reason) =
                     steer_stop(&frame).context("Recovered native stop order is invalid")?;
@@ -4053,6 +4067,11 @@ pub(super) async fn recover_resident_turn(
                 );
                 if call <= replied_call {
                     // The independent worker already has the reply.
+                    continue;
+                }
+                if gone {
+                    // Nobody is left to read a reply: the call is not made.
+                    unanswered_call = true;
                     continue;
                 }
                 let retained =
@@ -4108,32 +4127,51 @@ pub(super) async fn recover_resident_turn(
                     .as_object()
                     .cloned()
                     .context("Resident worker outcome is invalid")?;
+                let completed = frame["outcome"]["phase"] == "completed";
+                let matches = submitted_worker_outcome_matches(
+                    engine,
+                    Some(native),
+                    muse_command.as_deref(),
+                    interrupt_sent,
+                    profile.agy_cli || profile.goose_topic_store_id.is_some(),
+                    &frame["outcome"],
+                );
+                if gone && !completed {
+                    // Without an answer the turn is cut, however the worker
+                    // ended; only more output would contradict that.
+                    anyhow::ensure!(
+                        matches!(output.observe().await?, resident::WorkerObservation::Exited),
+                        "Resident output continues after its outcome"
+                    );
+                    if !matches {
+                        break uncertain();
+                    }
+                }
                 anyhow::ensure!(
-                    submitted_worker_outcome_matches(
-                        engine,
-                        Some(native),
-                        muse_command.as_deref(),
-                        interrupt_sent,
-                        profile.agy_cli || profile.goose_topic_store_id.is_some(),
-                        &frame["outcome"],
-                    ),
+                    matches && (!gone || !completed || (committed && !unanswered_call)),
                     "Resident outcome needs further reconciliation"
                 );
-                output.finish().await?;
+                if !gone || completed {
+                    output.finish().await?;
+                }
                 outcome.remove("steerResults");
                 outcome.remove("gatewayQuotaRecoveryProfile");
                 outcome.remove("gatewayHandoffQuotaProfile");
                 outcome.remove("resumeUnavailableBody");
                 outcome.remove("contextUnavailable");
                 let mut outcome = Value::Object(outcome);
-                validate_steer_outcome(
+                let accounted = validate_steer_outcome(
                     engine.harness(),
                     steer_ids.len(),
                     |id| steer_ids.iter().any(|sent| sent == id),
                     &outcome,
                     &steer_results,
                     &accepted_steers,
-                )?;
+                );
+                if gone && !completed && accounted.is_err() {
+                    break uncertain();
+                }
+                accounted?;
                 if steering {
                     outcome["steerResults"] = json!(steer_results);
                 }
@@ -4171,20 +4209,48 @@ pub(super) async fn recover_resident_turn(
     if human_authored {
         retain_complete_claude_reply(engine, &mut outcome);
     }
-    let deliveries = store.finish_routed_portable(
+    let gone_writer =
+        if gone && engine == ForegroundEngine::Claude && outcome["phase"] == "uncertain" {
+            gone_claude_writer(store, config, input, local, native, attempt)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "The cut Claude turn keeps its resume fence");
+                })
+                .ok()
+        } else {
+            None
+        };
+    let deliveries = store.settle_routed_portable(
         input,
         local,
         &outcome,
         Some(cfg.entry()),
         artifact_job.as_ref(),
+        &crate::store::RoutedSettlement {
+            spanish: super::routing::human_spanish(&app.shared),
+            topic: &super::routing::label(&app.shared, input.target),
+            writer_gone: gone,
+            gone_writer: gone_writer.as_ref(),
+            unresolved: &unresolved,
+        },
     )?;
+    if gone {
+        tracing::warn!(
+            instruction = input.id,
+            phase = outcome["phase"].as_str(),
+            "Resident turn settled from its retained journal: its worker is gone"
+        );
+    }
+    // The notices retained by this settlement, wherever they were written.
+    let _ = super::topic_publications::recover(app.shared.clone());
     if outcome["phase"] == "subscription_limited" {
         // A quota-failed local session request returns through the hold pass.
         app.shared.goal_recovery_wakeup.notify_one();
     }
     // The settled turn's stage (done, failed) on the human's original.
     super::acceptance_reactions::wake(&app.shared);
+    // A reboot is not a failure of the topic: it opens no circuit.
     if !cancel.is_cancelled()
+        && !(gone && outcome["phase"] == "uncertain")
         && let Some(failure) = super::silence::portable_failure(&outcome)
     {
         super::silence::observe(
@@ -4215,6 +4281,7 @@ pub(super) async fn recover_resident_turn(
         steering.resolve(&outcome)?;
     }
     let receipt_reconciled = engine == ForegroundEngine::Claude
+        && !gone
         && outcome["phase"] == "uncertain"
         && !cancel.is_cancelled()
         && !app.shared.shutdown.is_cancelled()
@@ -4233,83 +4300,28 @@ pub(super) async fn recover_resident_turn(
     super::goals::continue_gateway_goal(app, input, &outcome);
     drop(wire_input);
     drop(output); // Release the collector lease before retiring the committed broker.
-    if resident::release_settled(config, &input.id, &outcome)
-        .await
-        .is_err()
+    if !gone
+        && resident::release_settled(config, &input.id, &outcome)
+            .await
+            .is_err()
     {
         tracing::warn!("The recovered resident worker still needs retirement");
     }
     Ok(())
 }
 
-/// The resident worker of a turn no longer exists: systemd reports its unit
-/// inactive or failed and nothing answers its broker's socket. A host reboot
-/// takes both and leaves no terminal row, so the turn would wait forever.
-/// Nothing can be reattached or written any more. The turn fails, the
-/// original stays uncertain and is never sent again, the session is freed,
-/// the Claude writer boundary is recorded so the next distinct original
-/// resumes the same native session, and the person is told once.
-#[cfg(target_os = "linux")]
-async fn settle_gone_resident_turn(
-    app: &super::App,
-    selected: &crate::store::ResidentRecovery,
-    engine: ForegroundEngine,
-    config: &crate::interaction::ResidentWorkerConfig,
-    entry: crate::models::SessionKey,
-    schema: &str,
-) -> Result<()> {
-    let store = &app.shared.store;
-    let input = &selected.instruction;
-    let local = input
-        .local_turn
-        .context("Resident result missing its local turn")?;
-    let native = input
-        .native_thread
-        .as_deref()
-        .context("Resident result missing its native thread")?;
-    let attempt = uuid::Uuid::parse_str(&selected.attempt)?;
-    anyhow::ensure!(
-        store.adopt_resident_recovery(selected, &[], &[])?,
-        "Resident owner, target or retained cursor changed"
-    );
-    let outcome = json!({"phase":"uncertain","sessionId":native,"reason":"resident_writer_gone",
-        "residentAttempt":selected.attempt,"residentSchema":schema,
-        "residentOutputCursor":selected.cursor});
-    let deliveries = store.finish_routed_portable(input, local, &outcome, Some(entry), None)?;
-    tracing::warn!(
-        instruction = input.id,
-        "Resident turn settled uncertain: its worker unit and broker are gone"
-    );
-    super::acceptance_reactions::wake(&app.shared);
-    if engine == ForegroundEngine::Claude
-        && let Err(error) = record_gone_claude_writer(store, config, input, local, native, attempt)
-    {
-        tracing::warn!(%error, "The cut Claude turn keeps its resume fence");
-    }
-    if store
-        .interaction_author(&input.id, input.human_id)?
-        .is_none()
-        && let Some(current) = store.interaction_instruction(&input.id, input.human_id)?
-    {
-        super::routing::notice_cut_turn(app.shared.clone(), &current, local);
-    }
-    super::topic_publications::wake(app.shared.clone(), input.target);
-    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
-    super::routing::publish_results(app, input.human_id, deliveries);
-    Ok(())
-}
-
 /// The terminated-writer boundary of a cut Claude turn, from its retained
 /// journal. Only the resume fence is released; the original stays uncertain.
 #[cfg(target_os = "linux")]
-fn record_gone_claude_writer(
+fn gone_claude_writer(
     store: &crate::store::Store,
     config: &crate::interaction::ResidentWorkerConfig,
     input: &crate::interaction::Instruction,
     local: i64,
     native: &str,
     attempt: uuid::Uuid,
-) -> Result<()> {
+) -> Result<crate::store::GoneClaudeWriter> {
+    // Read again: the replay may have just recorded the native acceptance.
     let current = store
         .interaction_instruction(&input.id, input.human_id)?
         .context("Retained input missing")?;
@@ -4319,18 +4331,16 @@ fn record_gone_claude_writer(
     resident::verify_terminated_claude_writer(
         config, attempt, &input.id, native, &scope, accepted, true,
     )?;
-    store.reconcile_retired_claude(
-        &current,
-        local,
+    Ok(crate::store::GoneClaudeWriter {
         attempt,
-        native,
-        &scope,
-        if accepted {
+        native: native.to_owned(),
+        scope,
+        boundary: if accepted {
             "native_claude_sdk_abort_observed"
         } else {
             "native_claude_collector_abort_boundary"
         },
-    )
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -5190,12 +5200,16 @@ pub(super) async fn run_routed_portable(
     if human_authored {
         retain_complete_claude_reply(engine, &mut outcome);
     }
-    let deliveries = store.finish_routed_portable(
+    let deliveries = store.settle_routed_portable(
         input,
         local,
         &outcome,
         Some(cfg.entry()),
         artifact_job.as_ref(),
+        &crate::store::RoutedSettlement {
+            spanish: super::routing::human_spanish(&app.shared),
+            ..Default::default()
+        },
     )?;
     if outcome["phase"] == "subscription_limited" {
         // A quota-failed local session request returns through the hold pass.
@@ -5348,17 +5362,11 @@ fn notice_routed_outcome(
     direct_original: bool,
 ) -> Result<()> {
     let store = &app.shared.store;
-    if human_authored
-        && let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)?
-        && instruction.local_turn == Some(local)
-        && instruction.phase == crate::interaction::TransportPhase::Uncertain
-        && let Some(api_error) = store.retained_console_api_error(&input.id, input.human_id)?
-    {
-        super::routing::notice_console_api_error(
+    if store.uncertain_notice_retained(&input.id, local)? {
+        // Written with the settlement; its journal sends it.
+        super::topic_publications::wake(
             app.shared.clone(),
-            &instruction,
-            local,
-            Some(&api_error),
+            crate::models::SessionKey::new(input.origin.chat_id, Some(input.origin.thread_id)),
         );
         return Ok(());
     }

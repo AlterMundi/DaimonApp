@@ -1,7 +1,7 @@
 //! #2052 comments:
 //! - E: a `console_api_error` outcome tells the person once, in plain words in
-//!   their language, through the existing notices (works in DaimonApp with
-//!   Telegram disabled).
+//!   their language, through a notice that is part of the settlement (works in
+//!   DaimonApp with Telegram disabled) and survives a crash.
 //! - B (logging): a failed `deliver` logs its reason.
 use super::*;
 use crate::config::HumanRequestLanguage;
@@ -161,7 +161,7 @@ async fn console_api_error_tells_the_person_once_in_their_language() -> Result<(
         sql.execute(
             "UPDATE interaction_instructions SET phase='submitting',
                doc=json_set(doc,'$.phase','submitting','$.native_thread',?2,
-                 '$.native_input_accepted',json('true'),'$.origin.message_id',NULL) WHERE id=?1",
+                 '$.native_input_accepted',json('true')) WHERE id=?1",
             params![&input.id, native],
         )?;
         let input = app
@@ -176,21 +176,23 @@ async fn console_api_error_tells_the_person_once_in_their_language() -> Result<(
             "apiError": api_error,
             "steerSubmitted": []
         });
-        app.shared
-            .store
-            .finish_routed_portable(&input, local, &outcome, None, None)?;
+        app.shared.store.settle_routed_portable(
+            &input,
+            local,
+            &outcome,
+            None,
+            None,
+            &crate::store::RoutedSettlement {
+                spanish: matches!(language, HumanRequestLanguage::Es),
+                ..Default::default()
+            },
+        )?;
 
         notice_routed_outcome(&app, &input, local, true, true)?;
         // A second call must not send a second notice.
         notice_routed_outcome(&app, &input, local, true, true)?;
 
-        let mut stmt = sql.prepare(
-            "SELECT json_extract(details_json,'$.text') FROM audit_log
-             WHERE action='canonical_routing_notice' AND json_extract(details_json,'$.visible')=1",
-        )?;
-        let told: Vec<String> = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let told = resident_cut_turn_tests::notices(&sql)?;
         assert_eq!(told.len(), 1, "{language:?}/{api_error}: {told:?}");
         for word in expected_words {
             assert!(
@@ -201,11 +203,78 @@ async fn console_api_error_tells_the_person_once_in_their_language() -> Result<(
         }
         assert!(!told[0].contains("console_api_error"), "{}", told[0]);
         assert!(!told[0].contains("authentication_failed"), "{}", told[0]);
+        resident_cut_turn_tests::survives_every_crash_point(&sql, key)?;
     }
 
     assert!(crate::store::cause_words("console_api_error", true).is_some());
     assert!(crate::store::cause_words("console_api_error", false).is_some());
     Ok(())
+}
+
+/// The general conversation's own turn ends the same way.
+#[test]
+fn a_general_api_error_notice_is_settled_with_its_turn() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let defaults = super::super::tests::sample_defaults();
+    let store = crate::store::Store::open(file.path(), &[100], &defaults)?;
+    let sql = rusqlite::Connection::open(file.path())?;
+    let key = SessionKey::new(100, Some(1));
+    store.ensure_session(key, 100, &defaults)?;
+    store.set_session_codex_thread(key, "entry-native")?;
+    let binding = store.execution_binding(key, 100)?.unwrap().revision;
+    let destination = crate::interaction::MatrixDestination::Body {
+        being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+        embodiment_id: format!("embodiment:{}", uuid::Uuid::new_v4()),
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let (input, _) = store.capture_portable_turn(
+        100,
+        key,
+        &binding,
+        &id,
+        "Hola",
+        &destination,
+        None,
+        Vec::new(),
+        None,
+    )?;
+    assert!(store.queue_portable_turn(&input)?);
+    assert!(store.conversation_input_claim_queue_start(100, &id)?);
+    let request = TurnRequest {
+        session_key: key,
+        from_user_id: 100,
+        prompt: "Hola".into(),
+        runtime_instructions: None,
+        attachments: vec![],
+        review_mode: None,
+        override_search_mode: None,
+    };
+    let local = store.begin_portable_turn(&input, &request)?;
+    let native = uuid::Uuid::new_v4().to_string();
+    let prepared = json!({"native_session_id":native,"native_session_scope":"a".repeat(64)});
+    assert!(store.expose_portable_turn(&input, local, &json!({}), &prepared, None)?);
+    let outcome = json!({"phase":"uncertain","sessionId":native,"reason":"console_api_error",
+        "apiError":"authentication_failed"});
+    sql.execute_batch(
+        "CREATE TRIGGER crash BEFORE INSERT ON integrator_stream
+         WHEN json_extract(NEW.doc,'$.kind')='uncertain_original_notice'
+         BEGIN SELECT RAISE(ABORT,'crash'); END;",
+    )?;
+    assert!(
+        store
+            .finish_portable_turn(&input, local, &outcome, true)
+            .is_err()
+    );
+    assert_eq!(store.turn_status(local)?.as_deref(), Some("running"));
+    sql.execute_batch("DROP TRIGGER crash;")?;
+    store.finish_portable_turn(&input, local, &outcome, true)?;
+    assert_eq!(store.turn_status(local)?.as_deref(), Some("failed"));
+    let told = resident_cut_turn_tests::notices(&sql)?;
+    assert!(
+        told[0].contains("Mandalo de nuevo") && told[0].ends_with("Hola"),
+        "{told:?}"
+    );
+    resident_cut_turn_tests::survives_every_crash_point(&sql, key)
 }
 
 #[tokio::test]
