@@ -9,6 +9,9 @@ of its configuration; without them it does nothing.
   moves.own          {CHAT:THREAD: [more arguments of its own acceptance report: --own, --word ...]}, for one that is outside its class
   moves.sueno        the sueno.json of the memory kit, and
   moves.writes       who writes in the memory by hand what its harvest answers
+  moves.not_harvested  optional: {CHAT:THREAD: why}, the Topics that the memory's harvest does not ask. Every other one of the new core is enrolled by
+                     itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake.
+                     It is kept in the sueno.json too: the kit does not read by itself what one of these lived before
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
   moves.mcp_logs     optional: [directories with a copy of ~/.cache/claude-cli-nodejs, with the time of each file], for the Claude sessions whose
                      transcript is lost: Claude deletes those logs after some weeks
@@ -219,6 +222,39 @@ class Memory:
         self.put(self.sueno, sueno, kept[0])
 
 
+    def stops(self, key, entry):
+        """One that is not asked, for a reason that somebody wrote. A sleep goes on looking whether its person is awake there."""
+        facts = self.facts(key, entry)
+        if facts['in_profile']:
+            self.leave(key, entry, ['profile'])
+        if not facts['watched']:
+            sueno, _, _ = self.read()
+            before = self.sueno.read_text()
+            sueno['watch']['entries'].append(str(entry))
+            self.put(self.sueno, sueno, before)
+
+    def not_harvested(self, out):
+        """The kit knows them from its own file, so that a sleep does not read what they lived before either."""
+        before = self.sueno.read_text()
+        sueno = json.loads(before)
+        if sueno.get('not_harvested', {}) != out:
+            sueno['not_harvested'] = out
+            self.put(self.sueno, sueno, before)
+
+    @staticmethod
+    def readable(database):
+        """Whether a sleep can read this core. One that it cannot read holds every sleep, and one with no records yet, of an opening
+        that was cut, has nothing to ask. A store that is there and is broken raises: that is told."""
+        beside = [database.with_name(database.name + end).exists() for end in ('-wal', '-shm')]
+        if not database.exists() or any(beside) != all(beside):
+            return False
+        with contextlib.closing(sqlite3.connect(f'{database.as_uri()}?mode=ro{"" if all(beside) else "&immutable=1"}', uri=True, timeout=5)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='docs'").fetchone():
+                return False
+            db.execute("SELECT id, json_extract(body, '$.author.kind') FROM docs WHERE kind IN ('original', 'turn') LIMIT 1").fetchall()
+        return True
+
+
 class Moves:
     def __init__(self, host, tools):
         self.host, self.t = host, tools  # open_topic itself: its files, its locks and its words
@@ -243,6 +279,44 @@ class Moves:
         self.human, self.chat = profile['human_id'], str(profile['chat_id'])
         # What only the person's word lets go: the general and the arbiters.
         self.named = {f'{self.chat}:{profile["topic_id"]}', *(f'{self.chat}:{a["topic_id"]}' for a in profile.get('arbiter_topics', []))}
+
+    # ---- the memory of every Topic -------------------------------------
+
+    def learns(self):
+        """Every Topic of the new core is in the memory's harvest, or named in `not_harvested` with why. A move enrols its own before the flip;
+        this one also sees those that were born here, or opened by hand. One that cannot be is a trouble: nobody else would notice.
+        Without `moves` nobody said where the memory is, and this host may have none."""
+        if self.conf is None:
+            return
+        out, new = self.conf.get('not_harvested', {}), None
+        try:
+            self.memory.not_harvested({key: str(why) for key, why in out.items() if str(why).strip()})
+        except (OSError, ValueError) as e:
+            self.host.troubles.append(f'the memory\'s harvest does not know which Topics it leaves out: {e}'[:300])
+        for key, at in sorted(self.host.entries().items()):
+            try:
+                if (at / 'opening.json').exists() and json.loads((at / 'opening.json').read_text()).get('state') == 'gone':
+                    continue  # its person deleted it: nobody would answer there
+                if not self.memory.readable(at / 'core/core.sqlite'):
+                    continue  # it did not open yet: a later tick sees it when it has something
+                if new is None:
+                    new = {o[0]['id'] if isinstance(o[0], dict) else o[0] for o in self.host.flagged('owners') if o[1]['engine'] == 'new'}
+                entry, path = json.loads((at / 'entry.json').read_text()), at / 'entry.json'
+                if key not in new or str(entry.get('being')).casefold() != self.host.entry['being'].casefold():
+                    continue
+                if key in out:
+                    if not str(out[key]).strip():
+                        raise Stays('moves.not_harvested does not say why')
+                    self.memory.stops(key, path)
+                    continue
+                facts = self.memory.facts(key, path)
+                if facts['in_profile'] and facts['watched']:
+                    continue
+                harness = entry['conversation']['harness']
+                self.memory.enrol(key, at.name.removeprefix('daimon-'), path, entry['being'], harness, self.conf['transcripts'].get(harness), self.t.run)
+                print(f'{at.name.removeprefix("daimon-")}: enrolled in the memory')
+            except (Stays, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as e:
+                self.host.troubles.append(f'{at.name.removeprefix("daimon-")} is not in the memory\'s harvest: {e}'[:300])
 
     # ---- which ones ----------------------------------------------------
 
@@ -520,10 +594,7 @@ class Moves:
             name = self.host.conf['model']  # one that never had a turn, as a new one opens
         if not name:
             raise Stays(f'no Topic is named as the model of one of {harness} (moves.models)')
-        model = self.t.Model(name)
-        if f'/{self.host.release}/' not in model.entry['adapter']['program']:
-            raise Stays(f'{name}, the model of one of {harness}, runs another release')
-        return model
+        return self.t.Model(name)
 
     def one_door(self, key, entry):
         """That the Gateway will look for its requests at the door that its entry opens: one named by hand in `doors` wins over `new_topic_door`."""
@@ -537,7 +608,7 @@ class Moves:
         own = self.conf.get('own', {}).get(key, [])
         copies = [p for s in sessions for p in self.copies(s)]
         logs = [a for d in self.conf.get('mcp_logs', ()) for a in ('--mcp-logs', d)]
-        done = self.host.report(key, entry, out, self.host.release, given_to, *own, *logs, *(['--session', *copies] if copies else []))
+        done = self.host.report(key, entry, out, given_to, *own, *logs, *(['--session', *copies] if copies else []))
         if done.returncode or not out.is_file():
             raise Stays(f'its acceptance report did not pass: {(done.stderr + done.stdout).strip()[-1500:]}')
         said = json.loads(done.stdout)
@@ -630,9 +701,9 @@ class Moves:
             # The same files that its move would have, and the same way to judge them.
             shutil.rmtree(at / 'staged', ignore_errors=True)
             (at / 'staged').mkdir(mode=0o700)
-            self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, self.host.release, model,
+            self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, model,
                             {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
-            v['class'] = self.report(key, at / f'staged/entry.json.next-{self.host.release}', at / 'acceptance.json', None, sessions).get('class')
+            v['class'] = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions).get('class')
             self.bundle(key, reads, at / 'probe.json.gz')
             v['left'] = self.closes(at)
             if (took := time.time() - v['at']) > MEASURES:
@@ -743,8 +814,8 @@ class Moves:
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
             self.step(r, 'report')
-            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, h.release, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
-            r['class'] = self.report(key, at / f'entry.json.next-{h.release}', at / 'acceptance.json', id, sessions).get('class')
+            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
+            r['class'] = self.report(key, at / 'entry.json.next', at / 'acceptance.json', id, sessions).get('class')
             self.step(r, 'rest')
             h.flagged('at-rest', id)
             if not self.continuity('prepare-r2', key).get('crosses'):
@@ -787,7 +858,7 @@ class Moves:
             self.step(r, 'entry')
             h.flagged('positioned', id)
             # The held entry imports, verifies, flips and releases by itself (crates/daimon-entry/src/handover.rs); this one only starts it.
-            done = h.deploy(h.release, '--open', name, lock=lock)
+            done = h.deploy('--open', name, lock=lock)
             r['why'] = f'deploy-topic.sh: {(done.stdout + done.stderr).strip()[-600:]}' if done.returncode else None
             self.step(r, 'deployed', up=done.returncode == 0)
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as e:
@@ -831,7 +902,7 @@ class Moves:
                         undo()
                 except Exception as e:  # noqa: BLE001
                     h.troubles.append(f'{name} did not move, and {what} is not as it was: {type(e).__name__}: {e}'[:400])
-            for path in [at / 'core', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next-*'), *at.glob('handover-*')]:
+            for path in [at / 'core', at / 'release.json', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next'), *at.glob('handover-*')]:
                 if path.exists() and not path.name.endswith('.closed.json'):
                     path.rename(at / 'aborted' / path.name)
             r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or now['reason'] == 'human stop')

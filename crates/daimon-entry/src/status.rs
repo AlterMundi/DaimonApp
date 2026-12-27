@@ -118,6 +118,23 @@ pub(crate) fn text(
     if waiting > 0 {
         lines.push(format!("Messages waiting: {waiting}"));
     }
+    // What it is asked about a project is worked beside it.
+    for p in core.projects_of(&id) {
+        let mut doing = Vec::new();
+        if p.running {
+            doing.push("working".to_string());
+        }
+        if p.queued > 0 {
+            let why = p
+                .waits_for
+                .map_or_else(String::new, |w| format!(" for {w}"));
+            doing.push(format!("{} waiting{why}", p.queued));
+        }
+        if !doing.is_empty() {
+            let doing = shortened(&doing.join(", "), SHOWN, "… [cut]");
+            lines.push(format!("Project {}: {doing}", p.project));
+        }
+    }
 
     if config.arbiter.is_some() {
         let quota = crate::core_config(config).arbiter_quota;

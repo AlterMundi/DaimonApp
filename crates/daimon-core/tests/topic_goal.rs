@@ -16,6 +16,7 @@ use daimon_core::model::{
     Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, PersonAsked, Phase,
     Report, ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
 };
+use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{CoreConfig, Store};
 
 const NO_AUTHORITY: ControllerReply = ControllerReply::Refused {
@@ -210,6 +211,7 @@ fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) -> Consultatio
             call: RequestId::new("q"),
             turn: Some(turn.clone()),
             op: ControllerOp::Consult {
+                project: None,
                 to: c(to),
                 question: "what time is it?".into(),
                 scope: ConsultScope::Conversation,
@@ -953,7 +955,7 @@ fn to_look_first_costs_them_nothing() {
         .receive_consultation_return(
             t,
             &look.id,
-            text.into(),
+            &Provenance::of(Born::Word { about: None }).tells(text),
             Some(text.into()),
             None,
             daimon_core::model::CommissionState::Done,

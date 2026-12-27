@@ -5607,7 +5607,7 @@ mod tests {
         store.set_session_codex_thread(target, "temporary").unwrap();
         store.clear_session_conversation(target).unwrap();
         let created = store
-            .interaction_creation_finish(id, 100, "telegram:fixture")
+            .interaction_creation_finish(id, 100, "telegram:fixture", None)
             .unwrap();
         let original = store.interaction_source(&created.id, 100).unwrap();
         assert_eq!(original.channel, "conversation");

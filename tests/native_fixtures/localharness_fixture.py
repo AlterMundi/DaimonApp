@@ -9,7 +9,13 @@ WebSocket guarded by its key. InitializeConversationEvent opens a cascade
 message written during a turn is taken by the running turn), the model
 writes text steps, tools are environment steps behind the PRE_TOOL hook,
 the STOP hook decides continuations (a continuation is a system step), a
-halt ends the turn with FULLY_IDLE, and errors end it with an error step, a
+halt ends the turn with FULLY_IDLE. A command left in the background keeps its
+step active and a subagent keeps its trajectory running: the run then ends
+waiting for them, with no STOP hook, and the end of each opens a run of its own
+that gives it to the model; a halt ends them and says nothing of each. A daemon
+(`task_type=daemon`) is not waited for. A command that the model cancels leaves
+no word. One whose process is killed while it waits says ever after, in that
+session, that it waits, also to a halt. Errors end it with an error step, a
 STOP hook that names the error and FULLY_IDLE with the error. The turn
 logic is the Claude fixture's, driven by the suite's directives."""
 import base64
@@ -25,8 +31,8 @@ import threading
 import time
 import uuid
 
-from claude_fixture import Harness
-from directives import first_work
+from claude_fixture import CONT, Harness
+from directives import first_work, mark, parse
 
 GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -102,6 +108,11 @@ class LocalHarness(Harness):
         mode = config.get('sessionContinuationMode', 'CREATE_OR_RESUME')
         cwd = os.getcwd()
         tdir = pathlib.Path(state) / 'projects' / ''.join(c if c.isalnum() else '-' for c in cwd)
+        # Its store is one for every workspace: a session that moved is found.
+        for kept in (pathlib.Path(state) / 'projects').glob(f'*/{self.cid}.jsonl'):
+            if kept.parent != tdir:
+                tdir.mkdir(parents=True, exist_ok=True)
+                kept.replace(tdir / kept.name)
         exists = (tdir / f'{self.cid}.jsonl').exists()
         resume = mode == 'RESUME' or (mode == 'CREATE_OR_RESUME' and exists)
         argv = ['--resume' if resume else '--session-id', self.cid]
@@ -119,6 +130,10 @@ class LocalHarness(Harness):
         self.said = ''
         self.continuing = False
         self.halted = False
+        self.silent = False   # the model goes to its tools without a word
+        self.waits = self.state / f'waits-{self.cid}'  # there while it waits; one killed then leaves it
+        self.haunted = self.resumed and self.waits.exists()
+        self.behind = []      # what goes on after a turn: (when it ends, its step or trajectory, directives)
         self.sent = None      # the Claude fixture's name of the message read last
 
     # The protocol -----------------------------------------------------
@@ -135,8 +150,97 @@ class LocalHarness(Harness):
                               'state': state, 'source': source, 'target': target,
                               'textDelta': '', 'text': text, **more})
 
+    def at(self, state, trajectory=None, **more):
+        child = {'parentTrajectoryId': self.cid, 'depth': 1} if trajectory else {}
+        self.emit(trajectoryStateUpdate={'trajectoryId': trajectory or self.cid, **child, 'state': f'STATE_{state}', **more})
+
     def idle(self, **more):
-        self.emit(trajectoryStateUpdate={'trajectoryId': self.cid, 'state': 'STATE_FULLY_IDLE', **more})
+        self.at('FULLY_IDLE', **more)
+
+    def waited(self):
+        """What the agent waits for, in the word of its state."""
+        kinds = {d.get('task_type') for _, _, d in self.behind} - {'daemon'}
+        if self.haunted and not kinds:
+            return 'WAITING_FOR_TASKS'
+        return kinds and ('WAITING_FOR_SUBAGENTS' if kinds == {'local_agent'} else 'WAITING_FOR_TASKS')
+
+    def command(self, index, state, **more):
+        self.step_update(index, f'STATE_{state}', 'SOURCE_MODEL', 'TARGET_ENVIRONMENT', 'work',
+                         runCommand={'commandLine': 'make work', 'workingDir': self.cwd, **more})
+
+    def background(self, d):
+        self.step = None  # what it says after a tool is another step
+        index = self.new_step()
+        if d.get('task_type') == 'local_agent':
+            it = uuid.uuid4().hex
+            self.step_update(index, 'STATE_ACTIVE', 'SOURCE_MODEL', 'TARGET_ENVIRONMENT', 'work', invokeSubagent={})
+            self.at('RUNNING', it)
+            self.step_update(index, 'STATE_DONE', 'SOURCE_MODEL', 'TARGET_ENVIRONMENT', 'work', invokeSubagent={})
+        else:
+            it = index
+            self.command(index, 'ACTIVE')
+        if d.get('cancelled'):
+            return
+        self.behind.append((time.monotonic() + float(d['background']) / 1000.0, it, d))
+
+    def cut(self):
+        for _, it, d in self.behind:
+            if d.get('task_type') == 'local_agent':
+                self.at('FULLY_IDLE', it)
+                (self.state / 'agent-interrupted').touch()
+        self.behind = []
+
+    def ends(self, due):
+        """The end of one of them opens a run, as 0.1.24 tells it."""
+        self.behind.remove(due)
+        _, it, d = due
+        if d.get('task_type') == 'local_agent':
+            self.at('RUNNING')
+            self.at('FULLY_IDLE', it)
+            sender, content = 'system', f'Subagent {it} has gone idle. This was the subagent\'s most recent response: done'
+        else:
+            self.command(it, 'ACTIVE')
+            self.command(it, 'DONE', exitCode=int(d.get('exit') or 0), combinedOutput='done\r\n')
+            self.at('RUNNING')
+            # Its tasks are not numbered as the steps it tells.
+            sender = f'{self.cid}/task-{it + 1}'
+            content = f'Task id "{sender}" finished with result:\n\nThe command exited with code 0.'
+        mark(self.state, 'began')
+        self.message(sender, content)
+        self.native.received('wake', content)
+        if self.nap(d.get('wake_late')):
+            return self.interrupted()
+        self.draft('Reading the result')
+        if self.nap(d.get('wake_slow')):
+            return self.interrupted()
+        mark(self.state, 'said')
+        self.answer_part(d.get('wake_text') or 'Background report')
+        reason = self.stop_hook(False)
+        if self.halted:  # while its hook was asked: the halt is of this run
+            self.halted = False
+            return self.interrupted()
+        if reason:
+            return self.turn(reason, continuation=reason[len(CONT):] if reason.startswith(CONT) else reason)
+        self.finished()
+
+    def nap(self, ms):
+        """Its own run works for this long; true once it is halted."""
+        ends = time.monotonic() + float(ms or 0) / 1000.0
+        while (left := ends - time.monotonic()) > 0:
+            try:
+                ev = self.events.get(timeout=left)
+            except queue.Empty:
+                break
+            if ev == 'EOF':
+                sys.exit(0)
+            if ev == 'HALT':
+                return True
+            self.deferred.append(ev)
+        return False
+
+    def message(self, sender, content):
+        self.step_update(self.new_step(), 'STATE_DONE', 'SOURCE_SYSTEM', 'TARGET_MODEL',
+                         f'[Message] timestamp=2026-12-25T00:00:00Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={content}')
 
     def call_hook(self, kind, args_key, args):
         """Asks the client and waits for its answer (a halt meanwhile is kept)."""
@@ -169,15 +273,22 @@ class LocalHarness(Harness):
 
     # The Claude fixture's turn, in localharness's events ----------------
     def accepted(self, text, steer=False, silent=False):
+        self.silent = 'work_first' in parse(text)
         if not steer and not self.continuing:
             self.emit(trajectoryStateUpdate={'trajectoryId': self.cid, 'state': 'STATE_RUNNING'})
         if silent:
             return
+        if self.continuing == 'trigger':
+            self.continuing = False
+            self.at('RUNNING')
+            return self.message('automated_trigger', text)
         source = 'SOURCE_SYSTEM' if self.continuing else 'SOURCE_USER'
         self.continuing = False
         self.step_update(self.new_step(), 'STATE_DONE', source, 'TARGET_MODEL', text)
 
     def draft(self, text):
+        if self.silent:
+            return  # a text before a tool is a whole step here, not a draft
         if self.step is None:
             self.step = self.new_step()
         self.step_update(self.step, 'STATE_ACTIVE', 'SOURCE_MODEL', 'TARGET_USER', text)
@@ -199,7 +310,7 @@ class LocalHarness(Harness):
     def tool(self, tool, started, message=None, refused=None):
         if started:
             self.tools = getattr(self, 'tools', {})
-            self.tools[tool] = self.new_step()
+            self.tools[tool] = self.tools.get(tool) or self.new_step()
             self.step_update(self.tools[tool], 'STATE_ACTIVE', 'SOURCE_MODEL', 'TARGET_ENVIRONMENT', 'sleep',
                              runCommand={'commandLine': 'sleep 1', 'workingDir': self.cwd})
         else:
@@ -216,15 +327,21 @@ class LocalHarness(Harness):
     def first_work(self, d, text):
         def start(tools, message):
             ran = []
+            self.new_step()  # the model's message
+            self.tools = getattr(self, 'tools', {})
             for tool in tools:
+                self.tools[tool] = self.new_step()
                 r = self.call_hook('PreTool', 'preToolArgs', {
                     'toolName': 'run_command', 'argumentsJson': '{}', 'serverName': '',
-                    'callId': str(uuid.uuid4()), 'trajectoryId': self.cid, 'stepIndex': self.index})
+                    'callId': str(uuid.uuid4()), 'trajectoryId': self.cid, 'stepIndex': self.tools[tool]})
                 if (r.get('preToolResult') or {}).get('decision') == 'DENY':
+                    self.step_update(self.tools.pop(tool), 'STATE_ERROR', 'SOURCE_MODEL', 'TARGET_USER',
+                                     'no ("denied by pre-tool hook: no")')
                     continue
                 self.tool(tool, True)
                 ran.append(tool)
             return ran
+        self.silent, self.step = False, None  # what it says after a tool is another step
         first_work(self.native, d, text, lambda t: self.answer_part(t, last=False), start,
                    lambda tool: self.tool(tool, False))
 
@@ -243,9 +360,12 @@ class LocalHarness(Harness):
         self.idle(error=message, errorCode='RESOURCE_EXHAUSTED' if kind == 'quota' else 'UNAVAILABLE')
 
     def interrupted(self):
-        self.idle()
+        self.cut()
+        self.finished()
 
     def stop_hook(self, continuation):
+        if self.waited():
+            return None  # it asks nothing while it waits
         r = self.call_hook('Stop', 'stopArgs', {'responseText': self.said, 'trajectoryId': self.cid,
                                                 'continuationCount': int(bool(continuation)),
                                                 'stopReason': 'STOP_REASON_UNSPECIFIED', 'errorMessage': ''})
@@ -256,7 +376,12 @@ class LocalHarness(Harness):
         return None
 
     def finished(self):
-        self.idle()
+        waits = self.waited()
+        if waits:
+            self.waits.touch()
+        elif self.waits.exists():
+            self.waits.unlink()
+        self.at(waits or 'FULLY_IDLE')
 
     def is_steer(self, ev):
         if isinstance(ev, dict) and ev.get('type') == 'user':
@@ -268,10 +393,23 @@ class LocalHarness(Harness):
 
     def run(self):
         while True:
-            ev = self.get(1.0)
+            ev = self.get(0.05 if self.behind else 1.0)
+            due = next((b for b in self.behind if b[0] <= time.monotonic()), None)
             if ev is None:
+                if due:
+                    self.ends(due)
+                continue
+            if ev == 'HALT' and self.waited():
+                self.interrupted()
+                continue
+            if isinstance(ev, dict) and ev.get('type') == 'trigger':
+                self.continuing = 'trigger'
+                text = ev['text']
+                self.turn(text, continuation=text[len(CONT):] if text.startswith(CONT) else text)
                 continue
             if ev == 'EOF':
+                if self.waits.exists() and not self.haunted:
+                    self.waits.unlink()
                 return
             text = self.is_steer(ev)
             if text is not None:
@@ -284,6 +422,7 @@ def main():
     state = os.environ.get('DAIMON_FIXTURE_STATE') or sys.exit('no DAIMON_FIXTURE_STATE')
     pathlib.Path(state).mkdir(parents=True, exist_ok=True)
     pathlib.Path(state, 'localharness-env.json').write_text(json.dumps(dict(os.environ)))
+    pathlib.Path(state, 'localharness.pid').write_text(str(os.getpid()))
     stdin = sys.stdin.buffer
     n = struct.unpack('<I', stdin.read(4))[0]
     pathlib.Path(state, 'localharness-input.bin').write_bytes(stdin.read(n))
@@ -325,6 +464,8 @@ def main():
         return
     h = LocalHarness(state, ws, config)
     history = [{'stepIndex': 0, 'state': 'STATE_DONE', 'source': 'SOURCE_USER', 'text': 'earlier'}] if h.resumed else []
+    if h.haunted:
+        history.append({'stepIndex': 1, 'state': 'STATE_ACTIVE', 'source': 'SOURCE_MODEL', 'text': 'work'})
     h.emit(initializeConversationResponse={'cascadeId': h.cid, 'history': history,
                                            'sandboxStatus': {'available': True}})
 
@@ -337,6 +478,8 @@ def main():
             if 'userInput' in msg:
                 text = ''.join(p.get('text', '') for p in msg['userInput'].get('parts', []))
                 h.events.put({'type': 'user', 'text': text, 'parts': msg['userInput'].get('parts', [])})
+            elif 'automatedTrigger' in msg:
+                h.events.put({'type': 'trigger', 'text': msg['automatedTrigger']})
             elif msg.get('haltRequest'):
                 h.events.put('HALT')
             elif 'callHookResponse' in msg:

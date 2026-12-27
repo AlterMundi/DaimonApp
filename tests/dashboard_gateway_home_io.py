@@ -105,7 +105,9 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def enroll(self, topic, name='worker.json'):
         output = self.root / 'worker' / name
-        grant = self.publisher.enroll(topic, output, 3600)
+        # As the owner issues it: with no end, it stands until it is revoked.
+        grant = self.publisher.enroll(topic, output)
+        self.assertNotIn('expires', {**grant, **json.loads(output.read_text())})
         return grant, output, {'authorization': json.loads(output.read_text())['authorization']}
 
     def home_get(self, path, who='Guest'):

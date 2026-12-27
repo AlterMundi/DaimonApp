@@ -900,6 +900,7 @@ struct Reader {
 
 impl Reader {
     fn read(&self, b: &Brought) -> Got {
+        let _reading = crate::crossing::Reading::begin();
         let before = match step(&self.receipt) {
             Ok(None) => None,
             Ok(Some(Step::Kept(file))) => Some(file),

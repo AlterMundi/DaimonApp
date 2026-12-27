@@ -311,7 +311,13 @@ fn a_file_is_handed_as_a_file() {
 fn only_an_answer_is_a_review() {
     use daimon_core::ids::TurnId;
     use daimon_core::model::InterruptCause;
+    let outcome = |phase: &Phase| super::outcome(phase, true);
     assert_eq!(outcome(&Phase::Interrupted), JournalOutcome::Dropped);
+    assert_eq!(
+        super::outcome(&Phase::Interrupted, false),
+        JournalOutcome::NotRun,
+        "no turn ever had it"
+    );
     assert_eq!(outcome(&Phase::Answered), JournalOutcome::Reviewed);
     assert_eq!(
         outcome(&Phase::Unanswered {

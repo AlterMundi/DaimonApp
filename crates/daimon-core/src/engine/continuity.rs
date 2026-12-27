@@ -17,13 +17,13 @@
 
 use std::fmt::Write as _;
 
-use crate::contract::Request;
+use crate::contract::{ProjectContext, Request};
 use crate::direction::DirectionFile;
 use crate::ids::{ConversationId, DeliveryId, RequestId, SessionId, Timestamp, TurnId};
 use crate::margin;
 use crate::model::{
     Author, DeliveryKind, DeliveryState, FileGiven, GoalStatus, ObligationState, Original, Phase,
-    ResolveAction, Restoration, RestoreCause, RestoreRoute, RestoredFile, Session,
+    ProjectMark, ResolveAction, Restoration, RestoreCause, RestoreRoute, RestoredFile, Session,
 };
 
 use super::Core;
@@ -339,6 +339,7 @@ impl Core {
             }
             self.put_session(s);
         }
+        self.project_compacted(sid);
     }
 
     /// The harness went on without it: why is kept until it is given.
@@ -366,6 +367,7 @@ impl Core {
             why: None,
             bound_after: None,
             goal: None,
+            project: None,
             files: Vec::new(),
             gaps: Vec::new(),
             bytes: 0,
@@ -437,10 +439,10 @@ impl Core {
             let _ = writeln!(out, "- GAP: {gap}.");
             given.gaps.push(gap);
         }
-        let workspace = self.state.conversations.get(conv).map(|c| &c.workspace);
+        let workspace = self.workspace(conv);
         let files = self.config.direction.as_ref().zip(workspace);
         files_that_direct(
-            files.map_or_else(Vec::new, |(d, w)| d.now(w)),
+            files.map_or_else(Vec::new, |(d, w)| d.now(&w)),
             &mut out,
             given,
         );
@@ -548,6 +550,9 @@ impl Core {
         if let Some(l) = self.links.get_mut(sid) {
             l.began = None;
         }
+        if let Some(p) = &given.project {
+            s.guide.clone_from(&p.revision);
+        }
         Self::keep(&mut s, given);
         self.put_session(s);
     }
@@ -566,15 +571,24 @@ impl Core {
     }
 
     /// The answer to a harness that compacted and waits: what it lost.
-    pub(crate) fn restore(&mut self, sid: &SessionId, request: RequestId) {
+    pub(crate) fn restore(
+        &mut self,
+        sid: &SessionId,
+        request: RequestId,
+        project: Option<Box<ProjectContext>>,
+    ) {
         // `None`: its prompt carried it already, or nothing is known to be lost.
         let continuity = match self.owed_back(sid, RestoreRoute::AtOnce, true) {
-            Some((given, Some(block))) => {
+            Some((mut given, block)) if block.is_some() || project.is_some() => {
+                given.project = project.as_ref().map(|p| ProjectMark {
+                    id: p.id.clone(),
+                    revision: p.revision.clone(),
+                });
                 let link = self.links.entry(sid.clone()).or_default();
                 link.restoring = Some((request.clone(), given));
-                Some(block)
+                block
             }
-            Some((given, None)) => {
+            Some((given, _)) => {
                 self.nothing_owed(sid, given.cause);
                 None
             }
@@ -585,6 +599,7 @@ impl Core {
             Request::Restore {
                 request,
                 continuity,
+                project,
             },
         );
     }

@@ -47,6 +47,7 @@ mod alerts;
 mod binding;
 mod body;
 mod commands;
+mod crossing;
 mod deliveries;
 mod direction;
 mod door;
@@ -62,6 +63,7 @@ mod maintenance;
 mod media;
 mod operator;
 mod pending;
+mod project;
 mod publication;
 mod role;
 mod rollback;
@@ -272,12 +274,49 @@ pub(crate) struct Config {
     /// record alone are.
     #[serde(default)]
     pub direction: Option<direction::Files>,
+    /// The host's projects (#1914, project.rs): the owner's list
+    /// (`daimon.projects/v1`) every entry of the host reads. None: no work
+    /// is given a project's guide.
+    #[serde(default)]
+    pub projects_registry: Option<PathBuf>,
+    /// The project this conversation works for, of that list (#1784); none:
+    /// it has none. Read when the conversation is made. In one that did
+    /// something already, another name changes it once nothing is open there,
+    /// with a new native session; `/v1/health` names what is open.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// How many turns may run at once here: the conversation's own and those
+    /// it keeps for projects together.
+    #[serde(default)]
+    pub project_conversations: Option<usize>,
+    /// How long the harness of a project's conversation stays up with
+    /// nothing to do.
+    #[serde(default)]
+    pub project_rest_ms: Option<u64>,
 }
 
 impl Config {
+    /// The configuration in a file, of the release that reads it.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(daimon_core::release::resolved)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+            .map_err(|e| format!("bad config: {e}"))
+    }
+
     /// Where the files of messages are, each named by its SHA-256.
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
+    }
+
+    /// The host's projects, if the owner lists them.
+    pub fn projects(&self) -> Option<Arc<dyn daimon_core::project::Projects>> {
+        let file = self.projects_registry.as_deref()?;
+        Some(Arc::new(project::Source::new(
+            file,
+            &self.dir.join("projects"),
+        )))
     }
 
     /// Every adapter by the harness it serves: `adapter` for
@@ -845,7 +884,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
-    if let Some(name @ ("sessions" | "bind" | "cd")) = args.first().map(String::as_str) {
+    if let Some(name @ ("sessions" | "bind" | "cd" | "set-aside")) =
+        args.first().map(String::as_str)
+    {
         std::process::exit(sessions::cli(name, &args[1..]));
     }
     if args.first().map(String::as_str) == Some("switch-harness") {
@@ -866,6 +907,17 @@ fn main() {
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("takes-over") {
+        std::process::exit(rollback::takes_over_cli(&args[1..]));
+    }
+    for (command, kind) in [
+        ("not-opened", alerts::Kind::ReleaseRefused),
+        ("keeps-ending", alerts::Kind::EntryEnds),
+    ] {
+        if args.first().is_some_and(|a| a == command) {
+            std::process::exit(alerts::told_by_start(kind, &args[1..]));
+        }
+    }
     if args.first().map(String::as_str) == Some("movable") {
         std::process::exit(handover::movable(&args[1..]));
     }
@@ -874,17 +926,14 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | movable <bundle.json.gz> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
-    let config: Config = match std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-    {
+    let config = match Config::read(Path::new(&path)) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("bad config: {e}");
+            eprintln!("{e}");
             std::process::exit(2);
         }
     };
@@ -899,6 +948,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     let t = &config.core;
     CoreConfig {
         progress_message: true,
+        shown_to: only_reader(config),
         turn_deadline_ms: t.turn_deadline_ms.unwrap_or(d.turn_deadline_ms),
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
@@ -928,6 +978,11 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .direction
             .clone()
             .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
+        projects: config.projects(),
+        project_conversations: config
+            .project_conversations
+            .unwrap_or(d.project_conversations),
+        project_rest_ms: config.project_rest_ms.unwrap_or(d.project_rest_ms),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -940,6 +995,19 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
         ingress_gate: true,
         ..d
     }
+}
+
+/// The paired human, where they alone read what the conversation shows: its
+/// home is their private chat (whose number is the person's own), and what it
+/// publishes, if anything, is for them.
+fn only_reader(config: &Config) -> Option<HumanId> {
+    let (chat, _) = config.conversation.telegram()?;
+    let them = format!("human:telegram:{}", config.human);
+    let published = config.matrix_publication.as_ref();
+    let alone = chat > 0
+        && chat.to_string() == config.human
+        && published.is_none_or(|p| p.audience.iter().all(|a| *a == them));
+    alone.then(|| HumanId::new(&config.human))
 }
 
 /// The served conversation, created once with its seed.
@@ -991,6 +1059,9 @@ fn bind_home(
     // there even before any human has written.
     core.set_home_surface(now, &home, Surface::Telegram)?;
     core.set_arbiter(now, &home, config.arbiter.is_some())?;
+    core.set_project(now, &home, config.project.clone())?;
+    // What an operator set aside for an earlier release goes on with this one.
+    core.bring_back(now)?;
     // It asks no other conversation until #1728 gives a route: an earlier
     // entry may have saved some it could, and nobody would take the question.
     core.set_reachable(now, &home, Vec::new())?;
@@ -1051,7 +1122,12 @@ fn writer_lock(
     }
 }
 
+/// Serves until the process ends, or this entry leaves for another release.
 fn run(mut config: Config) -> Result<(), String> {
+    let crossing = crossing::Crossing::open()?.map(Arc::new);
+    if let Some(c) = &crossing {
+        c.watch_opening()?;
+    }
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher::of(&config, &settings)?;
@@ -1070,6 +1146,12 @@ fn run(mut config: Config) -> Result<(), String> {
     }
     // So does a body orientation or a DMK writer that is not valid.
     body::check(&config)?;
+    if config.project.is_some() && config.projects_registry.is_none() {
+        return Err(
+            "`project` names one of the list in `projects_registry`, which is not configured"
+                .into(),
+        );
+    }
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -1122,8 +1204,11 @@ fn run(mut config: Config) -> Result<(), String> {
     ledger::install(flag.clone());
 
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
-    let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
-        .map_err(|e| e.to_string())?;
+    let mut serving = core_config(&config);
+    serving.successor = crossing
+        .clone()
+        .map(|c| c as Arc<dyn daimon_core::Successor>);
+    let mut core = Core::open(core_store, serving, Timestamp::now()).map_err(|e| e.to_string())?;
     if held {
         let ended = handover::incoming(
             &mut core,
@@ -1197,23 +1282,24 @@ fn run(mut config: Config) -> Result<(), String> {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
-    if let Some(a) = config.alerts.clone() {
+    if config.alerts.is_some() {
         let state = alert_store::load(&config)?;
-        let (handle, config, flag, identity, reports) = (
+        let (handle, config, flag, identity, reports, crossing) = (
             handle.clone(),
             config.clone(),
             flag.clone(),
             standing.clone(),
             reports.clone(),
+            crossing.clone(),
         );
         std::thread::spawn(move || {
             alerts::run(
                 &handle,
                 &config,
-                &a,
                 &flag,
                 identity.as_ref(),
                 &reports,
+                crossing.as_deref(),
                 state,
             );
         });
@@ -1273,6 +1359,7 @@ fn run(mut config: Config) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         let home = config.conversation.id.clone();
+        let crossing = crossing.clone();
         let switching = switch::Switching {
             home: home.clone(),
             harnesses,
@@ -1297,6 +1384,7 @@ fn run(mut config: Config) -> Result<(), String> {
                             standing.as_deref(),
                             &config,
                             app,
+                            crossing.as_deref(),
                             req,
                         )
                     })
@@ -1309,7 +1397,12 @@ fn run(mut config: Config) -> Result<(), String> {
         "{}",
         json!({ "status": addr.to_string(), "pid": std::process::id() })
     );
-    host.run(|| false).map_err(|e| e.to_string())
+    if let Some(c) = &crossing {
+        c.watch_serving(&handle, &config.conversation.id);
+    }
+    host.run(|| false).map_err(|e| e.to_string())?;
+    // Everything of it is in its stores; its other threads end with it.
+    std::process::exit(crossing::CROSSES);
 }
 
 /// The writer of the app's stream, for this conversation.
@@ -1336,6 +1429,27 @@ fn health(
     health
 }
 
+/// The project of the conversation, what holds a change of it, and the
+/// conversations it keeps for others: how each stands, and how many files of
+/// history their sessions left and their size, which nothing deletes.
+fn projects_health(core: &Core, home: &ConversationId) -> serde_json::Value {
+    let kept = core.projects_of(home);
+    let files = kept.iter().flat_map(|p| &p.transcripts);
+    let sizes: Vec<u64> = files
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .collect();
+    json!({
+        "conversation": core.project_stands(home),
+        "kept": kept,
+        "resident": kept.iter().filter(|p| p.resident).count(),
+        "sessions": kept.iter().map(|p| p.sessions).sum::<usize>(),
+        "history_files": sizes.len(),
+        "history_bytes": sizes.iter().sum::<u64>(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn status(
     handle: &HostHandle,
     flag: &Flag,
@@ -1343,6 +1457,7 @@ fn status(
     standing: Option<&identity::Identity>,
     config: &Config,
     app: Option<&stream_point::Switch>,
+    crossing: Option<&crossing::Crossing>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
@@ -1359,6 +1474,11 @@ fn status(
             if let Some(app) = app {
                 h["app_stream"] = app.health();
             }
+            // Which release serves, and why not yet the one that is to.
+            h["release"] = crossing.map_or_else(
+                || json!({ "error": "not started by start-topic: it follows no release" }),
+                |c| c.health(handle),
+            );
             // The rollback gate (#1823): a binary without the wake class would
             // resume these goals earlier; hold or pause them before a
             // downgrade. Only an explicit `safe: true` clears one: a core
@@ -1370,6 +1490,9 @@ fn status(
                 }),
                 None => json!({ "safe": false, "error": "the core did not answer" }),
             };
+            let home = ConversationId::new(&config.conversation.id);
+            h["projects"] = call(handle, move |core, _| projects_health(core, &home))
+                .unwrap_or_else(|| json!({ "error": "the core did not answer" }));
             // What each compaction lost and was given back (#1914).
             h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())
@@ -1423,6 +1546,36 @@ mod tests {
     /// A session runs the adapter of its own harness; `adapters` may not
     /// name the harness `adapter` serves; a harness with no adapter has no
     /// worker command.
+    /// Only a home that is the paired human's own chat, with nothing published
+    /// to anybody else, is shown to them alone.
+    #[test]
+    fn only_a_private_chat_is_shown_to_its_person_alone() {
+        let config = |home: &str, audience: Option<&[&str]>| -> Config {
+            let mut c = serde_json::json!({
+                "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
+                "conversation": {"id": home, "name": "n", "harness": "h"},
+                "flag_store": "/tmp/f", "telegram": "http://127.0.0.1:1/bot",
+                "status": "127.0.0.1:0", "ready_file": "/tmp/r", "human": "100",
+                "being": "b", "embodiment": "e"
+            });
+            if let Some(audience) = audience {
+                c["matrix_publication"] = serde_json::json!({
+                    "surface_ref": "s", "audience": audience, "signing_key_file": "/k"
+                });
+            }
+            serde_json::from_value(c).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let alone = Some(HumanId::new("100"));
+        let theirs = "human:telegram:100";
+        assert_eq!(only_reader(&config("100:8", None)), alone);
+        assert_eq!(only_reader(&config("100:8", Some(&[theirs]))), alone);
+        let shared: &[&str] = &[theirs, "human:telegram:200"];
+        assert_eq!(only_reader(&config("100:8", Some(shared))), None);
+        for home in ["-100:8", "-100100:8", "200:8", "100", "home"] {
+            assert_eq!(only_reader(&config(home, None)), None, "{home}");
+        }
+    }
+
     #[test]
     fn each_harness_runs_its_own_adapter() {
         let mut c = config();

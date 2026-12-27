@@ -19,6 +19,13 @@
 //!   served), or there is no valid revision and the entry refuses to start
 //!   ([`startup_refused`]: opened before the refusal, resolved by the next
 //!   start that serves);
+//! - `release_behind`: a day after `current` was set this entry still runs
+//!   another release (crossing.rs); it says what it waits for;
+//! - `release_refused`: the release that `current` names did not open here:
+//!   the one before serves, or nothing does ([`told_by_start`]);
+//! - `relay_down`: its relay has not listened for a minute;
+//! - `entry_ends`: the entry ended and was started five times in an hour, of a
+//!   release that had opened ([`told_by_start`]);
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
 //! - `harness_version`: the harness runs a version other than the one its
 //!   adapter was qualified with, by the adapter's own report. The turns run;
@@ -136,6 +143,10 @@ pub(crate) enum Kind {
     LoopBrake,
     GoalRecovery,
     MatrixBody,
+    ReleaseBehind,
+    ReleaseRefused,
+    RelayDown,
+    EntryEnds,
 }
 
 impl Kind {
@@ -148,6 +159,10 @@ impl Kind {
             Kind::LoopBrake => "loop_brake",
             Kind::GoalRecovery => "goal_recovery",
             Kind::MatrixBody => "matrix_body",
+            Kind::ReleaseBehind => "release_behind",
+            Kind::ReleaseRefused => "release_refused",
+            Kind::RelayDown => "relay_down",
+            Kind::EntryEnds => "entry_ends",
         }
     }
 }
@@ -306,19 +321,21 @@ pub(crate) fn failing(
         .conversations
         .iter()
         .find(|c| c.id.as_str() == conversation);
+    // The conversations it keeps for projects too (#1784), each session by
+    // itself.
+    let kept: Vec<_> = (obs.projects.iter())
+        .filter(|p| p.parent.as_str() == conversation)
+        .collect();
     let mut finished: Vec<(&TurnView, &TurnResult, u64)> = obs
         .turns
         .iter()
-        .filter(|t| t.conversation.as_str() == conversation)
+        .filter(|t| of_its_own(obs, conversation, t))
         .filter_map(|t| Some((t, t.result.as_ref()?, t.finished_at?.0)))
         .collect();
     finished.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.id.cmp(&b.0.id)));
-    if let Some(why) = turns_failing(
-        &finished,
-        conv.and_then(|c| c.session.as_ref()),
-        state,
-        now_ms,
-    ) {
+    let sessions = conv.and_then(|c| c.session.as_ref()).into_iter();
+    let mut sessions = sessions.chain(kept.iter().filter_map(|p| p.session.as_ref()));
+    if let Some(why) = sessions.find_map(|s| turns_failing(&finished, s, state, now_ms)) {
         out.insert(Kind::TopicTurns, why);
     } else if conv.is_some_and(|c| c.failures_held.is_some()) {
         // The core holds it for its failed turns (#1833): the incident lasts
@@ -328,7 +345,8 @@ pub(crate) fn failing(
     if conv.is_some_and(|c| {
         c.failed_opens as usize >= FAILURE_STREAK
             || (state.active.contains_key(&Kind::SessionStart) && !c.serving)
-    }) {
+    }) || (kept.iter()).any(|p| p.failed_opens as usize >= FAILURE_STREAK)
+    {
         out.insert(Kind::SessionStart, "session_does_not_open".into());
     }
     if conv.is_some_and(|c| c.session_state == IDENTITY_FENCE) {
@@ -402,7 +420,7 @@ pub(crate) fn failing(
 /// neutral: they neither count nor end a streak.
 fn turns_failing(
     finished: &[(&TurnView, &TurnResult, u64)],
-    session: Option<&daimon_core::ids::SessionId>,
+    session: &daimon_core::ids::SessionId,
     state: &State,
     now_ms: u64,
 ) -> Option<String> {
@@ -413,7 +431,6 @@ fn turns_failing(
             .any(|(_, r, at)| *at > since && matches!(count(r), Count::Completed));
         return (!healed).then(|| "continuing".into());
     }
-    let session = session?;
     let mut fails = Vec::new();
     for (_, r, at) in finished
         .iter()
@@ -452,12 +469,20 @@ pub(crate) fn version(report: Option<&Value>, state: &State, on: Option<&str>) -
     }
 }
 
+/// Whether a turn is the conversation's, or of one it keeps for a project.
+fn of_its_own(obs: &Observation, conversation: &str, t: &TurnView) -> bool {
+    let kept = |p: &daimon_core::ProjectView| {
+        p.parent.as_str() == conversation && p.conversation == t.conversation
+    };
+    t.conversation.as_str() == conversation || obs.projects.iter().any(kept)
+}
+
 /// When the newest failure of the current session finished, or the core held
 /// the conversation for one.
 fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
     obs.turns
         .iter()
-        .filter(|t| t.conversation.as_str() == conversation)
+        .filter(|t| of_its_own(obs, conversation, t))
         .filter(|t| t.result.as_ref().and_then(failed).is_some())
         .filter_map(|t| t.finished_at.map(|f| f.0))
         .chain(
@@ -499,6 +524,22 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
             format!("The Matrix body of the new-core topic {name} is not verified: {reason}. Its conversation goes on; it writes no memory and neither reads nor sends the tribe's messages."),
             "Inspect the body's messaging grant and its Matrix runtime (the matrix_chat custody of the topic's MCP list). The topic checks it again every few seconds and comes back by itself; no restart is needed.".into(),
         ),
+        Kind::ReleaseBehind => (
+            format!("The new-core topic {name} has not crossed to the release that serves the others in a day: {reason}. It goes on working."),
+            "Look at what it waits for (`daimon-release status`). It crosses by itself between two turns once that is over; end that work if it never will be.".into(),
+        ),
+        Kind::ReleaseRefused => (
+            format!("The new-core topic {name} is not on the release that serves the others: {reason}."),
+            "Look at the log of its unit. `daimon-release status` says whether it goes on with the release before or is stopped. It is tried again when `daimon-release use` sets a release again.".into(),
+        ),
+        Kind::RelayDown => (
+            format!("The relay of the new-core topic {name} does not listen ({reason}): nothing reaches Telegram from it. The topic goes on, in the app and with its goal."),
+            "Look at the log of its relay's unit, daimon-NAME-relay: its token, its environment file and its port. What is owed is sent once it is back.".into(),
+        ),
+        Kind::EntryEnds => (
+            format!("The entry of the new-core topic {name} keeps ending and is started again each time: {reason}. What runs when it ends is cut."),
+            "Look at the log of its unit, daimon-NAME. The way back for all is `daimon-release use` of the release before. This ends once it has not happened so often for an hour.".into(),
+        ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
             "Inspect the goal and the last continuations. A human message or a goal decision lifts it; this notice resumes nothing.".into(),
@@ -508,6 +549,19 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
             "Inspect the goal and its continuation outcomes. Acknowledging this notice does not resume work.".into(),
         ),
     }
+}
+
+/// The text as the alerts contract takes it: one line, of so many characters. A
+/// longer one is refused whole, and nobody would be told: its end is left out.
+fn within(text: &str, most: usize) -> String {
+    let mut line: String = (text.chars())
+        .map(|c| if c.is_ascii_control() { ' ' } else { c })
+        .collect();
+    if line.chars().count() > most {
+        line = line.chars().take(most - 1).collect();
+        line.push('…');
+    }
+    line
 }
 
 /// The open projection of a new episode.
@@ -520,6 +574,7 @@ pub(crate) fn open_payload(
     now_s: u64,
 ) -> Value {
     let (summary, action) = summary(kind, reason, name);
+    let (summary, action) = (within(&summary, 280), within(&action, 500));
     json!({"schema": "daimon-alerts/v1", "producer_id": a.producer_id,
         "incident_id": incident, "operation_id": incident, "revision": 1,
         "receiving_scope": a.receiving_scope, "phase": kind.name(),
@@ -978,12 +1033,15 @@ pub(crate) fn deliver(
 pub(crate) fn run(
     handle: &HostHandle,
     config: &Config,
-    a: &AlertsConfig,
     flag: &Flag,
     identity: Option<&Arc<Identity>>,
     reports: &Arc<Reports>,
+    crossing: Option<&crate::crossing::Crossing>,
     mut state: State,
 ) {
+    let Some(a) = config.alerts.as_ref() else {
+        return;
+    };
     let id = config.conversation.id.clone();
     let general = a.general.as_deref().filter(|g| *g != id);
     let topic = Topic {
@@ -1006,6 +1064,7 @@ pub(crate) fn run(
             general.unwrap_or("none")
         );
     }
+    let mut relay = Relay::of(config);
     let mut dirty = alert_store::misplaced(config).is_ok_and(|kinds| !kinds.is_empty());
     loop {
         let invalid = identity.and_then(|i| i.invalid());
@@ -1039,6 +1098,21 @@ pub(crate) fn run(
             None => (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.clone()),
         };
         found.extend(body.map(|why| (Kind::MatrixBody, why)));
+        found.extend(
+            crossing
+                .and_then(|c| c.failing(handle, at))
+                .map(|(refused, why)| {
+                    let kind = if refused {
+                        Kind::ReleaseRefused
+                    } else {
+                        Kind::ReleaseBehind
+                    };
+                    (kind, why)
+                }),
+        );
+        found.extend(relay.silent().map(|why| (Kind::RelayDown, why)));
+        let ends = crossing.and_then(|c| c.keeps_ending(at));
+        found.extend(ends.map(|why| (Kind::EntryEnds, why)));
         decide(a, &topic, &mut next, &found, newest, at);
         if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
             open.harness = report["harness"].as_str().map(str::to_string);
@@ -1075,6 +1149,35 @@ pub(crate) fn run(
     }
 }
 
+/// The relay of this entry, where it is one of this host.
+struct Relay {
+    at: Option<std::net::SocketAddr>,
+    /// Since when it does not listen.
+    since: Option<Instant>,
+}
+
+impl Relay {
+    /// A restart of it, which a crossing does, is none.
+    const SILENT: Duration = Duration::from_secs(60);
+
+    fn of(config: &Config) -> Self {
+        let url = config.telegram.strip_prefix("http://");
+        let at = url.and_then(|u| u.split('/').next()?.parse().ok());
+        Self { at, since: None }
+    }
+
+    /// Why it counts as down now.
+    fn silent(&mut self) -> Option<String> {
+        let wait = Duration::from_secs(1);
+        if std::net::TcpStream::connect_timeout(&self.at?, wait).is_ok() {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        (since.elapsed() >= Self::SILENT).then(|| "no connection for a minute".into())
+    }
+}
+
 /// The entry refuses to start for its standing identity (no valid revision
 /// to serve): the identity episode is opened, written and offered before the
 /// refusal, so it is not silent (#1848). Called only once this process holds
@@ -1084,6 +1187,41 @@ pub(crate) fn run(
 /// stays owed. The next start that serves resolves it; one that refuses
 /// again opens nothing new.
 pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, why: &str) {
+    eprintln!("daimon-entry: the standing identity refuses the start: {why}");
+    let why = "standing_identity_unreadable".into();
+    unserved(config, a, flag, Kind::Identity, why);
+}
+
+/// `daimon-entry not-opened CONFIG WHY`: `start-topic` leaves the Topic
+/// stopped, as no release can take it, and nothing else would say so.
+/// `daimon-entry keeps-ending CONFIG WHY`: it starts it once more, and the
+/// entry may not live to say it.
+pub(crate) fn told_by_start(kind: Kind, args: &[String]) -> i32 {
+    let done = (|| {
+        let [path, why] = args else {
+            return Err("usage: daimon-entry not-opened|keeps-ending <config.json> WHY".into());
+        };
+        let config = Config::read(std::path::Path::new(path))?;
+        let a = config.alerts.as_ref().ok_or("no alerts are configured")?;
+        let store = daimon_engine_flag::FlagStore::open(&config.flag_store);
+        let store = store.map_err(|e| e.to_string())?;
+        let key = ConversationKey::new(&config.conversation.id);
+        let _writer = crate::writer_lock(&config.flag_store, &key)?;
+        let flag = Flag(std::sync::Mutex::new(store));
+        unserved(&config, a, &flag, kind, why.clone());
+        Ok::<(), String>(())
+    })();
+    done.map_or_else(
+        |e| {
+            eprintln!("daimon-entry: {} is not told: {e}", kind.name());
+            1
+        },
+        |()| 0,
+    )
+}
+
+/// Opens an episode of a conversation that nobody serves now.
+fn unserved(config: &Config, a: &AlertsConfig, flag: &Flag, kind: Kind, why: String) {
     let mut state = match load(config) {
         Ok(s) => s,
         Err(e) => {
@@ -1098,12 +1236,11 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, wh
         general: a.general.as_deref().filter(|g| *g != id),
     };
     let mut found = Failing::new();
-    found.insert(Kind::Identity, "standing_identity_unreadable".into());
+    found.insert(kind, why);
     // What else was in progress stays so: the conversation was not observed.
     for kind in state.active.keys() {
         found.entry(*kind).or_insert_with(|| "continuing".into());
     }
-    eprintln!("daimon-entry: the standing identity refuses the start: {why}");
     decide(a, &topic, &mut state, &found, None, now());
     if let Err(e) = save(config, &state) {
         eprintln!("daimon-entry: alerts state not written, nothing delivered: {e}");

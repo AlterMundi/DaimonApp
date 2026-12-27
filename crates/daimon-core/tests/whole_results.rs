@@ -60,6 +60,7 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
                 question: "what does beta know?".into(),
                 scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -139,6 +140,7 @@ fn consulted_for(s: &mut Sim, ask: impl FnOnce(&mut Sim) -> OriginalId) -> (Sess
                 question: "what does beta know?".into(),
                 scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

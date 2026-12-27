@@ -45,7 +45,7 @@ def renewal_continues_in_a_new_seeded_native_session():
         after = native_of(e, e.telegram_original(obs, u3)['id'])
         assert len(after) == 1 and after[0]['id'] != old_native, after
         assert after[0]['seed'] == (f'Continuity seed: this conversation continues from native session {old_native}'
-                                    ' (archived read-only).'), after[0]['seed']
+                                    ' of reference (archived read-only). What was said there is read with the `history` tool of the daimon server, when earlier work of this conversation is needed.'), after[0]['seed']
         e.wait('the human is told', lambda o: any(m['text'].startswith('Session renewed') and
                                                  m['text'].endswith('the provider refuses the thread')
                                                  for m in e.bot.messages(*TOPIC)))

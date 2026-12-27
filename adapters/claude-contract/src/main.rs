@@ -303,11 +303,15 @@ impl Backend for Claude {
     }
     fn translate(
         &mut self,
-        _kit: &mut Kit,
+        kit: &mut Kit,
         generation: u64,
         value: serde_json::Value,
     ) -> Vec<daimon_adapter_kit::Native> {
-        self.0.translate(generation, &value)
+        self.0.translate(generation, &value, kit.project.as_deref())
+    }
+    /// Every process of Claude starts with our `SubagentStart` hook.
+    fn gives_subagents(&self) -> bool {
+        true
     }
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
         self.0.exited(generation)
@@ -344,6 +348,10 @@ impl Backend for Claude {
     }
     fn runs(&mut self, _kit: &mut Kit) -> Runs {
         self.0.runs()
+    }
+    /// The Agent SDK's profile, whose bridge starts the `claude` it names.
+    fn bridged(&self, kit: &Kit) -> bool {
+        kit.args.option("claude").is_some()
     }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();

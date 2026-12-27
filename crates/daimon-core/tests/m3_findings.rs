@@ -32,6 +32,7 @@ fn f14_consultation_returning_before_its_turn_ends() {
                 question: "is this fair?".into(),
                 scope: ConsultScope::Arbiter,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

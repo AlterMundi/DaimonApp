@@ -43,6 +43,7 @@ fn consult(to: &str) -> ControllerOp {
         question: format!("work for {to}"),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Private,
+        project: None,
     }
 }
 
@@ -323,6 +324,7 @@ fn hand(to: &str, message: Option<&OriginalId>) -> ControllerOp {
         message: message.map(|m| m.0.clone()),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Shared,
+        project: None,
     }
 }
 
@@ -411,6 +413,7 @@ fn a_message_is_handed_over_by_its_name_and_once() {
         question: " ".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Shared,
+        project: None,
     };
     assert_eq!(call(&mut s, &sid, &turn, blank), refused);
 }

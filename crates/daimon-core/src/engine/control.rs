@@ -22,9 +22,9 @@ use crate::model::{
     Author, AuthorEvidence, BindingState, BoundAfter, ConsultScope, Consultation,
     ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment, Goal,
     GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason, Obligation,
-    ObligationState, Original, Phase, ProgressText, Receipts, RefusalReason, ResolveAction,
-    ReturnAddress, Session, SessionState, Spend, StopRecord, Surface, Turn, TurnClock, TurnKind,
-    TurnResult, TurnState, WakeClass,
+    ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts, RefusalReason,
+    ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface, Turn,
+    TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -86,20 +86,18 @@ pub struct NewConversation {
     pub arbiter: bool,
 }
 
+/// How a new session reads what it does not remember.
+pub(crate) const READ_BEFORE: &str = "What was said there is read with the `history` tool of the daimon server, when earlier work of this conversation is needed.";
+
 /// The continuity seed of a session that follows `previous`, where none is
-/// given: the archived native session, and where its harness keeps the
-/// transcript, so that its history can be read.
+/// given: the archived native session, and how
+/// what was said there is read.
 pub(crate) fn archived_seed(previous: &Session) -> String {
     let native = previous.native_session.as_deref().unwrap_or("unknown");
     let harness = previous.harness.as_str();
-    match &previous.transcript {
-        Some(path) => format!(
-            "Continuity seed: this conversation continues from native session {native} of {harness} (archived read-only). Its transcript is kept at {path}; read it when earlier work of this conversation is needed."
-        ),
-        None => format!(
-            "Continuity seed: this conversation continues from native session {native} (archived read-only)."
-        ),
-    }
+    format!(
+        "Continuity seed: this conversation continues from native session {native} of {harness} (archived read-only). {READ_BEFORE}"
+    )
 }
 
 /// The key that records that the item of `key` renewed its session.
@@ -474,7 +472,9 @@ impl Core {
             "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
         );
         match reply {
-            Some(address) => self.notice(Some(conversation), address, Vec::new(), text),
+            Some(address) => {
+                self.notice(Some(conversation), address, Vec::new(), text);
+            }
             None => {
                 self.notice_home(conversation, Vec::new(), text);
             }
@@ -583,7 +583,7 @@ impl Core {
             .and_then(|s| self.state.sessions.get(&s).cloned());
         if let Some(mut old) = previous.clone() {
             old.state = SessionState::Archived;
-            old.workspace = Some(conv.workspace.clone());
+            old.workspace = self.workspace(&conv.id);
             self.put_session(old.clone());
             self.close_attempts(&old.id);
             self.effect(Effect::End {
@@ -618,8 +618,10 @@ impl Core {
             }),
             restorations: bound.map_or_else(Vec::new, |b| b.restorations.clone()),
             not_restored: bound.and_then(|b| b.not_restored.clone()),
+            guide: None,
+            lost: false,
         });
-        conv.harness = Some(harness.clone());
+        conv.harness = Some(harness);
         conv.session = Some(sid.clone());
         let id = conv.id.clone();
         self.put_conversation(conv);
@@ -655,10 +657,10 @@ impl Core {
                 self.arm_resume(&id);
             }
         }
-        self.effect(Effect::Start {
-            session: sid.clone(),
-            harness,
-        });
+        // One kept for a project starts when it has work (`wake_child`).
+        if !self.state.is_child(&id) {
+            self.start_worker(&sid);
+        }
         sid
     }
 
@@ -738,14 +740,15 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
-            // A chain this conversation began loses its human authority now,
-            // in the stop's own write: a result that arrives later (also
-            // after resume) never sends the next hop (#1634).
+            let family = core.family(conversation);
+            // A chain begun here loses its human authority now, in the stop's
+            // own write: a result that arrives later (also after resume)
+            // never sends the next hop (#1634).
             let chains: Vec<_> = core
                 .state
                 .consultations
                 .values()
-                .filter(|c| c.from == *conversation && !c.chain_revoked)
+                .filter(|c| family.contains(&c.from) && !c.chain_revoked)
                 .cloned()
                 .collect();
             for mut c in chains {
@@ -791,16 +794,11 @@ impl Core {
                     core.put_conversation(conv);
                 }
             }
-            // What it asked for and was not started yet never starts.
-            core.withdraw_topics(conversation);
-            core.drop_given_again(conversation);
-            // A check out for its goal's wait is part of what may still run.
-            core.cancel_checks(conversation);
-            if let Some(t) = core.live_turn_of(conversation) {
-                core.request_interrupt(&t, InterruptReason::Human);
+            for id in &family {
+                core.stop_work(id);
             }
             // "Stopped" is said only once the stop is confirmed (pump).
-            if core.may_run(conversation) {
+            if core.family_runs(conversation) {
                 core.say_stopped_again(conversation);
                 core.notice_home(
                     conversation,
@@ -812,10 +810,27 @@ impl Core {
         })
     }
 
+    /// Ends what a conversation that was just stopped runs and was to run.
+    fn stop_work(&mut self, id: &ConversationId) {
+        // What it asked for and was not started yet never starts.
+        self.withdraw_topics(id);
+        self.drop_given_again(id);
+        // A check out for its goal's wait is part of what may still run.
+        self.cancel_checks(id);
+        self.forget_cut(id);
+        let session = self.state.conversations.get(id).cloned();
+        if let Some(t) = self.live_turn_of(id) {
+            self.request_interrupt(&t, InterruptReason::Human);
+        } else if let Some(sid) = session.and_then(|c| c.session) {
+            // A request to continue that waits for a look: refused now.
+            self.release_held(&sid, "it was stopped before the guide was looked at");
+        }
+    }
+
     /// Refuses what would go on beside something that was stopped and may run.
     fn still_stopping(&self, conv: &Conversation) -> Result<(), CoreError> {
         // Also one that was confirmed: what may run now came after that.
-        if conv.stop.is_some() && self.may_run(&conv.id) {
+        if conv.stop.is_some() && self.family_runs(&conv.id) {
             let why = self.waits_for(&conv.id);
             return Err(CoreError::StillStopping(conv.id.clone(), why));
         }
@@ -870,6 +885,11 @@ impl Core {
             core.still_stopping(&conv)?;
             if let Some(stop) = conv.stop.take() {
                 core.found.remove(conversation);
+                // A project's worker begins once it has work.
+                for child in core.children_of(conversation) {
+                    let session = core.conversation(&child)?.session;
+                    session.map(|sid| core.ended_by_stop.remove(&sid));
+                }
                 let ended = conv.session.as_ref();
                 if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
                     core.restart_worker(conversation);
@@ -1383,7 +1403,7 @@ impl Core {
             .conversations
             .get(&session.conversation)
             .ok_or(ContinuationRefusal::Held)?;
-        if conv.stop.is_some()
+        if self.stopped(&conv.id)
             || self.ingress_owed.contains(&conv.id)
             || session.state != SessionState::Open
             || self.link(sid).leaving().is_some()
@@ -1461,7 +1481,8 @@ impl Core {
         let checked = self
             .continuation_check(sid, goal_revision)
             .and_then(|()| self.background_check(sid))
-            .and_then(|()| self.no_cut_to_tell(sid));
+            .and_then(|()| self.no_cut_to_tell(sid))
+            .and_then(|()| self.crosses_first(sid));
         let decision = match checked {
             Ok(()) => {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
@@ -1472,6 +1493,8 @@ impl Core {
                 self.native_took_wake(&session.conversation, goal_revision);
                 let turn = TurnId::new(self.next_id("t"));
                 let trial = self.trial_starts(&session.conversation);
+                let work = self.work(&session.conversation, &[]);
+                let (of, project) = self.project_for_turn(sid, &session.conversation, &work);
                 self.put_turn(Turn {
                     id: turn.clone(),
                     session: sid.clone(),
@@ -1492,6 +1515,9 @@ impl Core {
                     read: Vec::new(),
                     heard: Vec::new(),
                     messages: 0,
+                    project: of,
+                    unguided: None,
+                    project_line: None,
                     status_line: None,
                     trial,
                     for_another: false,
@@ -1514,6 +1540,7 @@ impl Core {
                 ContinuationDecision::Continue {
                     turn,
                     continuity,
+                    project,
                     note,
                 }
             }
@@ -1582,7 +1609,7 @@ impl Core {
         goal.is_some_and(|g| {
             g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
         }) && conv.is_some_and(|c| {
-            c.stop.is_none() && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
+            !self.stopped(&c.id) && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
         }) && !self.brake_holds(conversation)
             && !self.cuts_stop(conversation)
     }
@@ -1877,6 +1904,11 @@ impl Core {
         if wake.is_none() && self.background_check(sid).is_err() {
             return;
         }
+        let work = self.work(conversation, &[]);
+        if !self.guide_ready(conversation, &work) {
+            return;
+        }
+        let (of, project) = self.project_for_turn(sid, conversation, &work);
         let turn = TurnId::new(self.next_id("t"));
         let place = self.home_address(conversation).map(|home| {
             format!(
@@ -1934,6 +1966,9 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            project: of,
+            unguided: None,
+            project_line: None,
             status_line: None,
             trial,
             for_another: false,
@@ -1967,6 +2002,7 @@ impl Core {
                 turn,
                 inputs: vec![input],
                 continuity,
+                project,
             },
         );
     }
@@ -2058,7 +2094,7 @@ impl Core {
         // once: no goal and no forwarding.
         // So does one answering an arbiter consultation of another entry
         // (#1783 review), which its request says.
-        let arbiter_turn = conv.arbiter
+        let arbiter_turn = self.arbiter(&conv.id)
             || live.as_ref().is_some_and(|t| {
                 t.originals
                     .iter()
@@ -2073,20 +2109,22 @@ impl Core {
                                 })
                     })
             });
-        if op != ControllerOp::GoalGet {
+        if !matches!(op, ControllerOp::GoalGet | ControllerOp::History(_)) {
             if ended {
                 return refused(ControllerRefusal::StaleCapability);
             }
             // What it was asked is its own to report, and its work to wait for.
             let own = matches!(
                 op,
-                ControllerOp::Worker { .. } | ControllerOp::Report { .. }
+                ControllerOp::Worker { .. }
+                    | ControllerOp::Report { .. }
+                    | ControllerOp::Project { .. }
             );
-            if arbiter_turn && !own {
+            if arbiter_turn && !own && !self.passes_on(&op, live.as_ref()) {
                 return refused(ControllerRefusal::OutOfScope);
             }
             // Stopped, or stopping: only the human's controls act.
-            if conv.stop.is_some() {
+            if self.stopped(&conv.id) {
                 return refused(ControllerRefusal::Paused);
             }
             // A message given again is for a paused goal alone: what else it
@@ -2100,6 +2138,11 @@ impl Core {
             if !left && live.as_ref().is_some_and(|t| self.gives_again(t)) {
                 return refused(ControllerRefusal::OutOfScope);
             }
+        }
+        if self.state.is_child(&conv.id)
+            && let Some(why) = main_only(&op)
+        {
+            return ControllerReply::NotDone { why: why.into() };
         }
         // A continuation works for the goal revision it was opened for, as
         // Prepared checks (review of #1798, round 4): once the goal was
@@ -2141,6 +2184,7 @@ impl Core {
                 note: None,
             };
         match op {
+            ControllerOp::History(ask) => self.recall_now(&conv.id, sid, &ask),
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
                 match self.set_goal_inner(&conv.id, objective, session_author) {
@@ -2246,15 +2290,21 @@ impl Core {
                 question,
                 scope,
                 visibility,
+                project,
             } => {
                 if question.trim().is_empty() {
                     return refused(ControllerRefusal::InvalidArguments);
                 }
+                let to = match self.asked_side(&conv, live.as_ref(), to, project.as_deref()) {
+                    Ok(to) => to,
+                    Err(reply) => return *reply,
+                };
                 let ask = Ask {
-                    to,
+                    to: to.0,
                     question,
                     scope,
                     visibility,
+                    project: to.1,
                     handed: None,
                 };
                 self.send_consult(&conv, live.as_ref(), named, ask)
@@ -2264,12 +2314,18 @@ impl Core {
                 message,
                 scope,
                 visibility,
+                project,
             } => {
+                let to = match self.asked_side(&conv, live.as_ref(), to, project.as_deref()) {
+                    Ok(to) => to,
+                    Err(reply) => return *reply,
+                };
                 let hand = Hand {
-                    to,
+                    to: to.0,
                     message,
                     scope,
                     visibility,
+                    project: to.1,
                 };
                 self.hand_over(&conv, live.as_ref(), named, hand)
             }
@@ -2293,6 +2349,7 @@ impl Core {
                 state,
                 text,
             } => self.report(&conv, live.as_ref(), &commission, state, &text),
+            ControllerOp::Project { renew } => self.project_op(&conv, renew.as_deref()),
             ControllerOp::ForPerson { what, why } => {
                 self.for_person(&conv, live.as_ref(), &what, &why)
             }
@@ -2308,14 +2365,20 @@ impl Core {
                 question,
                 scope,
                 visibility,
+                project,
                 when,
                 until_ms,
             } => {
+                let to = match self.asked_side(&conv, live.as_ref(), to, project.as_deref()) {
+                    Ok(to) => to,
+                    Err(reply) => return *reply,
+                };
                 let ask = Ask {
-                    to,
+                    to: to.0,
                     question,
                     scope,
                     visibility,
+                    project: to.1,
                     handed: None,
                 };
                 let when = Until::All(when);
@@ -2429,13 +2492,85 @@ impl Core {
         }
     }
 
+    /// Whom a call asks, by its arguments, and the project it is about. With
+    /// no name it is the conversation's own side for that project. A private
+    /// message is not passed on there: the turn that answers it says that no
+    /// guide was applied.
+    fn asked_side(
+        &mut self,
+        conv: &Conversation,
+        live: Option<&Turn>,
+        to: ConversationId,
+        project: Option<&str>,
+    ) -> Result<(ConversationId, Option<String>), Box<ControllerReply>> {
+        let not = |why: &str| Err(Box::new(ControllerReply::NotDone { why: why.into() }));
+        let project = match project.map(|p| self.project_named(p)).transpose() {
+            Ok(project) => project,
+            Err(unknown) => return Err(Box::new(unknown.into())),
+        };
+        let unnamed = to.as_str().trim().is_empty();
+        if !unnamed && (to != conv.id || project.is_none()) {
+            return Ok((to, project));
+        }
+        let Some(project) = project else {
+            return not("Name who is asked, or the project it is about.");
+        };
+        if self.state.is_child(&conv.id) {
+            return not(
+                "This is the conversation of one project: answer here, and say in your answer what is of another one, so that whoever asked asks there.",
+            );
+        }
+        if self.project_of(&conv.id).as_ref() == Some(&project) {
+            return not("This conversation works for that project itself: answer here.");
+        }
+        let private = live.is_some_and(|t| {
+            let of = t
+                .originals
+                .iter()
+                .filter_map(|o| self.state.originals.get(o));
+            of.into_iter()
+                .any(|o| matches!(o.audience, crate::model::Audience::Human { .. }))
+        });
+        if private {
+            if let Some(mut t) = live.cloned() {
+                t.unguided = Some(project);
+                self.put_turn(t);
+            }
+            return not(
+                "Only the person who wrote that message may see it, so it is not passed on. Answer it here, yourself: your answer says by itself that no project guide was applied, and what you say is no ruling of the project.",
+            );
+        }
+        Ok((conv.id.clone(), Some(project)))
+    }
+
+    /// Passing a person's words on within one being is no forwarding: an
+    /// arbiter does it too.
+    fn passes_on(&self, op: &ControllerOp, live: Option<&Turn>) -> bool {
+        let to = match op {
+            ControllerOp::Consult { to, project, .. }
+            | ControllerOp::HandOver { to, project, .. } => {
+                to.as_str().trim().is_empty() && project.is_some()
+            }
+            _ => false,
+        };
+        to && live.is_some_and(|t| {
+            let of = t
+                .originals
+                .iter()
+                .filter_map(|o| self.state.originals.get(o));
+            of.into_iter().any(|o| o.author.is_human())
+        })
+    }
+
     /// Queues what a consultation asks in its target, a conversation of this
     /// core.
     pub(super) fn queue_request(&mut self, c: &Consultation) {
         self.put_original(Original {
             id: c.request.clone(),
             conversation: c.to.clone(),
-            author: Author::Conversation { id: c.from.clone() },
+            author: Author::Conversation {
+                id: self.address_of(&c.from),
+            },
             surface: Surface::Internal,
             kind: InputKind::Text,
             text: c.question.clone(),
@@ -2466,6 +2601,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            project: c.project.clone(),
         });
         self.emit(EventKind::OriginalReceived {
             original: c.request.clone(),
@@ -2480,11 +2616,19 @@ impl Core {
         live: Option<&Turn>,
         original: Option<OriginalId>,
         goal: Option<(u64, Author)>,
-        to: ConversationId,
-        question: String,
-        scope: ConsultScope,
-        visibility: crate::model::Visibility,
+        ask: Ask,
     ) -> ConsultationId {
+        let Ask {
+            to,
+            question,
+            scope,
+            visibility,
+            project,
+            ..
+        } = ask;
+        let to = self.worked_at(&to, project.as_deref());
+        let question = self.asked_outside(&to, project.as_deref(), question);
+        let project = project.map(|id| ProjectMark { id, revision: None });
         let cid = ConsultationId::new(self.next_id("c"));
         let (goal, another) = self.asked_for(&conv.id, live, goal);
         let effective_author = original
@@ -2519,6 +2663,8 @@ impl Core {
             depth: self.consult_depth(live),
             stopped_early: None,
             commission: None,
+            project,
+            left_at: self.revision_now(conv),
             withdrawn: false,
             goal_change: None,
             goal_ask: None,
@@ -2587,7 +2733,9 @@ impl Core {
                     .filter(|t| {
                         t.is_live()
                             && match scope {
-                                HoldScope::Conversation { id } => &t.conversation == id,
+                                HoldScope::Conversation { id } => {
+                                    &core.address_of(&t.conversation) == id
+                                }
                                 HoldScope::Session { id } => &t.session == id,
                             }
                     })
@@ -2679,7 +2827,19 @@ impl Core {
         }
         s.relocating_to = None;
         let conversation = s.conversation.clone();
+        if self.state.is_child(&conversation) {
+            // It is where its parent is, unless that one moved on meanwhile.
+            let there = self.workspace(&self.address_of(&conversation));
+            s.workspace = Some(workspace.clone()).filter(|w| Some(w) != there.as_ref());
+            self.put_session(s);
+            self.emit(EventKind::Relocated {
+                conversation,
+                workspace,
+            });
+            return;
+        }
         self.put_session(s);
+        self.projects_move(&conversation);
         if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
             // A session archived before they kept it worked where the
             // conversation is until this move, its first one since.
@@ -3281,6 +3441,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            project: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,
@@ -3439,5 +3600,35 @@ pub(crate) fn settle_progress(d: &mut Delivery, was: DeliveryState, now: Timesta
             d.progress = Some(ProgressText::Gone);
         }
         _ => {}
+    }
+}
+
+/// Done, in words.
+pub(crate) fn said(note: String) -> ControllerReply {
+    ControllerReply::Ok {
+        goal: None,
+        consultation: None,
+        topic: None,
+        note: Some(note),
+    }
+}
+
+/// Why a project's conversation does not do this itself, and what it does.
+fn main_only(op: &ControllerOp) -> Option<&'static str> {
+    match op {
+        ControllerOp::GoalSet { .. }
+        | ControllerOp::GoalClear
+        | ControllerOp::GoalPause
+        | ControllerOp::GoalResume
+        | ControllerOp::TopicGoal { .. } => Some(
+            "Goals belong to the main conversation, not to a project's: what is asked here is a commission, which stays open until you report it done.",
+        ),
+        ControllerOp::GoalWait { .. } => Some(
+            "A project's conversation has no goal to park: register what you wait for with register_worker (a file, a unit or a time), report progress and end the turn; its end wakes you.",
+        ),
+        ControllerOp::CreateTopic { .. } => {
+            Some("Topics belong to the main conversation: say in your answer that one is needed.")
+        }
+        _ => None,
     }
 }

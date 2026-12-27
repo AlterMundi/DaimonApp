@@ -291,7 +291,7 @@ def check(ran=None, not_run=(), text=None):
     counts, v1 = {}, {'shown': 0, 'missing': 0}
     table, errors = rows(CATALOG.read_text() if text is None else text)
     sys.path.insert(0, str(ROOT / 'tests' / 'core_routes'))
-    from routes import ROUTES  # noqa: E402 - the routes the suites run
+    from routes import ALL_ROUTES as ROUTES  # noqa: E402 - the routes the suites run
     known, seen, files, names, cited = set(ROUTES), set(), {}, {}, {}
     for r in table:
         def fail(what, r=r):

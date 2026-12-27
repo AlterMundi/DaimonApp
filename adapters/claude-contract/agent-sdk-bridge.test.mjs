@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -13,13 +13,17 @@ import test from 'node:test';
 
 import { parse, sdkOptions, waitGuard } from './agent-sdk-bridge.mjs';
 
+// Every folder of these tests is in this one, which goes at the end, also when one fails.
+const folders = mkdtempSync(join(tmpdir(), 'bridge-'));
+process.on('exit', () => rmSync(folders, { recursive: true, force: true }));
+
 const base = ['--agent-sdk-module', '/sdk/index.mjs', '--claude-executable', '/bin/claude',
   '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
   '--replay-user-messages', '--include-partial-messages'];
 const ctx = { hooks: { Stop: [] }, cwd: '/work', env: { HOME: '/h' } };
 
 test('a new session in standard mode, with the identity appended', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'bridge-'));
+  const dir = mkdtempSync(join(folders, 'mcp-'));
   const mcp = join(dir, 'mcp.json');
   writeFileSync(mcp, JSON.stringify({ mcpServers: { daimon: { type: 'stdio', command: '/bin/mcp', args: [] } } }));
   const o = sdkOptions(parse([...base, '--session-id', 's-1', '--strict-mcp-config', '--mcp-config', mcp,
@@ -112,8 +116,8 @@ const FIXTURES = '../../tests/native_fixtures/';
 const SDK = process.env.CLAUDE_AGENT_SDK_MODULE || at(`${FIXTURES}fake_agent_sdk.mjs`);
 
 function bridge(sdk = SDK, script = at('./agent-sdk-bridge.mjs')) {
-  const state = mkdtempSync(join(tmpdir(), 'bridge-state-'));
-  const cwd = mkdtempSync(join(tmpdir(), 'bridge-ws-'));
+  const state = mkdtempSync(join(folders, 'bridge-state-'));
+  const cwd = mkdtempSync(join(folders, 'bridge-ws-'));
   const child = spawn(process.execPath, [script, '--agent-sdk-module', sdk,
     '--claude-executable', at(`${FIXTURES}claude_sdk_cli`), '--session-id', '11111111-1111-4111-8111-111111111111',
     '--permission-mode', 'bypassPermissions'],
@@ -159,7 +163,7 @@ const isHook = (name) => (f) => f.request?.callback_id === name;
 // keeps the link. The bridge still runs as a program, without
 // --preserve-symlinks-main.
 function throughSymlink() {
-  const releases = mkdtempSync(join(tmpdir(), 'bridge-releases-'));
+  const releases = mkdtempSync(join(folders, 'bridge-releases-'));
   symlinkSync(dirname(at('./agent-sdk-bridge.mjs')), join(releases, 'current'));
   return join(releases, 'current', 'agent-sdk-bridge.mjs');
 }
@@ -248,7 +252,7 @@ test('SIGTERM to the bridge ends Claude', async () => {
 
 for (const end of ['', 'throw new Error("stub broke");']) {
   test(`a slow reader gets every frame, whole${end ? ', also when the SDK fails' : ''}`, async () => {
-    const stub = join(mkdtempSync(join(tmpdir(), 'bridge-stub-')), 'sdk.mjs');
+    const stub = join(mkdtempSync(join(folders, 'bridge-stub-')), 'sdk.mjs');
     writeFileSync(stub, `export const query = () => ({
       initializationResult: async () => ({}),
       async* [Symbol.asyncIterator]() {

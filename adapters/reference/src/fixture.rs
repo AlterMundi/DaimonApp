@@ -41,6 +41,7 @@
 //! | `repeat_continuations` | goal continuations give the same answer (no progress) |
 //! | `reply_empty` | in a goal's objective: its continuations say nothing |
 //! | `tool_steps` | goal continuations run a tool |
+//! | `about=PROJECT` | the consult names PROJECT; `consult=own` asks the conversation's own side for it |
 //! | `finish_after=N` | the session completes its goal at continuation N |
 //! | `slow_prepare=MS` | answer `prepare` only after MS |
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
@@ -50,6 +51,7 @@
 //! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
+//! | `subagent` | leave a subagent at work as the turn ends, which never ends and is told only to a core that asks what runs (1.27) |
 //! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
@@ -75,7 +77,8 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
     ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
-    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
+    ProjectContext, RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput,
+    WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -103,6 +106,8 @@ struct Directives {
     crash_after_accept_once: bool,
     lost_outcome_once: bool,
     consult: Option<(String, ConsultScope)>,
+    /// The project the consult is about.
+    about: Option<String>,
     goal_consult: Option<String>,
     consulted_slow: Option<u64>,
     goal: Option<String>,
@@ -141,6 +146,7 @@ struct Directives {
     file: Option<String>,
     /// Work of the harness's own that outlives the turn by that long.
     background_ms: Option<u64>,
+    subagent: bool,
 }
 
 /// The reasoning efforts the fixture takes (`--check-config`).
@@ -198,6 +204,7 @@ fn parse(text: &str) -> Directives {
                 "lost_outcome_once" => d.lost_outcome_once = true,
                 "consult" => d.consult = Some((value, ConsultScope::Conversation)),
                 "arbiter" => d.consult = Some((value, ConsultScope::Arbiter)),
+                "about" => d.about = Some(value),
                 "consulted_slow" => d.consulted_slow = value.parse().ok(),
                 "goal" => d.goal = Some(value),
                 "goal_consult" => d.goal_consult = Some(value),
@@ -234,6 +241,7 @@ fn parse(text: &str) -> Directives {
                 "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
                 "background" => d.background_ms = value.parse().ok(),
+                "subagent" => d.subagent = true,
                 _ => {}
             }
         }
@@ -347,6 +355,7 @@ fn own_work(d: &Directives, inputs: &[TurnInput]) -> Vec<ControllerOp> {
             question: "The held question".into(),
             scope: ConsultScope::Conversation,
             visibility: Visibility::Private,
+            project: d.about.clone(),
             when,
             until_ms,
         });
@@ -445,6 +454,9 @@ struct NativeRecord {
     /// reported it (#1846): a worker ended under one never gets here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     background_ended: Vec<String>,
+    /// What each turn was given of a project, in order (#1784).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<Option<ProjectContext>>,
 }
 
 struct Current {
@@ -485,6 +497,8 @@ pub struct Fixture {
     current: Option<Current>,
     /// A person's Stop waits for the answer that no turn runs (1.15).
     halted: Option<u64>,
+    /// A subagent goes on, and nobody was told (`subagent`).
+    subagent: bool,
     timers: Vec<(Instant, Timer)>,
     goal: GoalView,
     /// What the goal's next continuation consults (`goal_consult`, #1778).
@@ -519,6 +533,7 @@ impl Fixture {
             lock: None,
             current: None,
             halted: None,
+            subagent: false,
             timers: Vec::new(),
             goal_consult: None,
             goal: GoalView {
@@ -667,7 +682,17 @@ impl Fixture {
                 &recovering,
             ),
             // The reference harness has no context to compact (1.13).
-            Request::Prepare { turn, inputs, .. } => self.prepare(turn, inputs),
+            Request::Prepare {
+                turn,
+                inputs,
+                project,
+                ..
+            } => {
+                if project.is_some() || !self.record.projects.is_empty() {
+                    self.record.projects.push(project.map(|p| *p));
+                }
+                self.prepare(turn, inputs);
+            }
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => self.interrupt(&turn),
@@ -683,6 +708,20 @@ impl Fixture {
             }
             // Nor does it compact, so it asks for nothing back.
             Request::InterruptAtRest { .. } | Request::Restore { .. } => {}
+            Request::Rest => {
+                let task = |t: &(Instant, Timer)| matches!(t.1, Timer::Background(_));
+                let runs = if self.subagent {
+                    Some("a subagent of the fixture is at work")
+                } else if self.timers.iter().any(task) {
+                    Some("a background task of the fixture")
+                } else if self.current.is_some() || !self.timers.is_empty() {
+                    Some("a turn of the fixture")
+                } else {
+                    None
+                };
+                let runs = runs.map(Into::into);
+                Self::emit(&AdapterEvent::Rests { runs });
+            }
             Request::Halt { order, on } => self.halted = on.then_some(order),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
@@ -741,6 +780,7 @@ impl Fixture {
                                 question: strip(&self.goal.objective),
                                 scope: ConsultScope::Conversation,
                                 visibility: Visibility::Private,
+                                project: None,
                             },
                         });
                     }
@@ -853,6 +893,15 @@ impl Fixture {
             let _ = std::fs::write(self.state_dir.join("models.json"), list.to_string());
         }
         let path = self.state_dir.join(format!("native-{safe}.json"));
+        // Its history went away under it, as a harness's own cleanup does.
+        if self.state_dir.join(format!("native-{safe}.gone")).exists() {
+            return Self::emit(&AdapterEvent::OpenFailed {
+                reason: "no such native session".into(),
+                ended: true,
+                account: false,
+                gone: true,
+            });
+        }
         self.record = load(&path).unwrap_or_else(|| NativeRecord {
             id: id.clone(),
             workspace: workspace.to_string(),
@@ -1102,7 +1151,8 @@ impl Fixture {
             if c.directives.hand_over {
                 visibility = Visibility::Shared;
             }
-            let to = ConversationId::new(to);
+            let to = ConversationId::new(if to == "own" { "" } else { to });
+            let project = c.directives.about.clone();
             Self::emit(&AdapterEvent::ControllerCall {
                 call,
                 turn: Some(turn.clone()),
@@ -1112,6 +1162,7 @@ impl Fixture {
                         message: None,
                         scope,
                         visibility,
+                        project,
                     }
                 } else {
                     ControllerOp::Consult {
@@ -1119,6 +1170,7 @@ impl Fixture {
                         question,
                         scope,
                         visibility,
+                        project,
                     }
                 },
             });
@@ -1556,6 +1608,7 @@ impl Fixture {
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
+        self.subagent |= c.directives.subagent;
         if let Some(ms) = c.directives.background_ms {
             // Started by the turn, it goes on after it (#1846): reported as
             // the turn ends, before its outcome.

@@ -30,6 +30,19 @@ pub fn socket_path(state_dir: &Path, key: &str) -> PathBuf {
     }
 }
 
+/// What the socket of a session is named by: its native id, when this process
+/// holds the lock of it (`owned`). Before that id is known nobody holds a lock,
+/// and another adapter may open the same session: each gets a path of its own,
+/// so neither replaces nor removes the other's.
+pub fn socket_key(owned: Option<&str>, session: &str) -> std::io::Result<String> {
+    if let Some(native) = owned {
+        return Ok(native.into());
+    }
+    let mut nonce = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut nonce)?;
+    Ok(format!("{session}/{:032x}", u128::from_ne_bytes(nonce)))
+}
+
 /// Binds the socket (replacing a stale one) and forwards each request to
 /// the adapter loop as [`Msg::Bridge`].
 pub fn serve(path: &Path, tx: Sender<Msg>) -> std::io::Result<()> {
@@ -43,6 +56,38 @@ pub fn serve(path: &Path, tx: Sender<Msg>) -> std::io::Result<()> {
         }
     });
     Ok(())
+}
+
+/// A socket this process bound. Only one process at a time uses its path: the
+/// one with the lock of the session, or the only one that got that path
+/// ([`socket_key`]). It is still known by its file and not only by its path.
+pub struct Bound {
+    path: PathBuf,
+    file: (u64, u64),
+}
+
+impl Bound {
+    /// The socket at `path` as it is now.
+    pub fn at(path: &Path) -> Option<Self> {
+        let file = same_file(path)?;
+        Some(Self {
+            path: path.into(),
+            file,
+        })
+    }
+
+    /// Removes it, unless the path has somebody else's by now.
+    pub fn remove(self) {
+        if same_file(&self.path) == Some(self.file) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn same_file(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
 }
 
 fn handle(stream: UnixStream, tx: &Sender<Msg>) {
@@ -149,6 +194,16 @@ pub fn restore_answer(context: Option<&str>) -> Value {
     })
 }
 
+/// A `SubagentStart` hook's answer, the same for Claude Code and Codex: what
+/// the subagent is given beside its brief, or nothing.
+#[must_use]
+pub fn subagent_answer(context: Option<&str>) -> Value {
+    context.map_or(json!({}), |text| {
+        json!({ "hookSpecificOutput": { "hookEventName": "SubagentStart",
+            "additionalContext": text } })
+    })
+}
+
 /// The hook helper: reads the hook input on standard input, asks the
 /// adapter and prints its answer for the harness. A hook that cannot reach
 /// the adapter prints nothing: the harness goes on as if no hook ran.
@@ -168,3 +223,7 @@ pub fn hook_main(socket: &Path, event: &str) -> i32 {
     }
     0
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/bridge.rs"]
+mod tests;

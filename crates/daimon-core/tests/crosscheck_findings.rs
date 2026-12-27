@@ -18,6 +18,7 @@ use daimon_core::model::{
     Audience, Author, ConsultScope, ConsultationState, DeliveryKind, DeliveryState, InputKind,
     ReturnAddress, Surface, Visibility,
 };
+use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{CoreConfig, CoreError, Store};
 
 fn spaced(space: &str) -> CoreConfig {
@@ -277,6 +278,7 @@ fn consult(s: &mut Sim) -> (SessionId, SessionId, OriginalId, ConsultationId) {
                 question: "what does beta know?".into(),
                 scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -557,6 +559,7 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
                 question: "next hop".into(),
                 scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -726,7 +729,11 @@ fn answered_across_engines(
         .receive_consultation_return(
             t,
             &cid,
-            text,
+            &Provenance::of(Born::Carried {
+                mark: None,
+                text: &text,
+            })
+            .tells(&text),
             answer,
             None,
             daimon_core::model::CommissionState::Done,

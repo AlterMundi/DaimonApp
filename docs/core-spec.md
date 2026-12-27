@@ -953,7 +953,8 @@ or the adapter's configuration, never from the harness's ambient environment
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
 `compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15),
-`restore_request(request)`, `restored(request, bytes)` and `not_restored(why)` (1.24, optional). The
+`restore_request(request)`, `restored(request, bytes)` and `not_restored(why)` (1.24, optional),
+`rests(runs?)` (1.27). The
 `for_person(what, why)` controller call opens a commission that waits for the
 person, and an allowed continuation may carry a `note` for the end of its
 prompt (1.17); the core does not count one as told to an adapter of an older
@@ -981,7 +982,12 @@ provider.
 `held_consult`; 1.23 an input's `client`; 1.24 the `compaction` capability,
 `restore_request`, `restore`, `restored` and `not_restored`; 1.25 an input's
 `quoted`; 1.26 a `topic_goal` change that shows or names a revision,
-and `hand_over` with its answer `which_message`. 1.18 to 1.20 are of no release.
+and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
+adapter now would cut or lose something, answered with `rests` and what runs, in
+words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest;
+1.28 `project` in `prepare`, `continue`, `restore` and the requests,
+`project_given`, the `project` call and an `open_failed` that says the session is
+`gone`; 1.29 the `history` controller call. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 
@@ -997,6 +1003,42 @@ any other gets the whole text. A file is removed only while more than
 (24 hours, twice the longest turn) and named neither by the running turn nor
 by the prompt being made; a reused file is made young again. A person's
 message always goes whole.
+
+### A conversation's own record (contract 1.29)
+
+The `history` controller call, a tool of the `daimon` server on every harness,
+reads what was said to the conversation and what it answered in every session
+it had, whatever the harness of each. `query` finds words (without case or
+accents, the exact phrase first); `session` or `turn` reads one from its
+beginning; none of them lists the sessions, newest first, each with its
+harness, from when to when, and why it began. `offset` goes on where an answer
+stopped.
+
+- **Source:** the core's store and nothing else: no index, no copy. What was
+  said before the move to the core is in the old engine's store, and an answer
+  that lacks something says so. A harness's own transcript, with its tools and
+  steps, is only named by its path.
+- **Who may read:** the session of the conversation, its own record only, in
+  any turn. One kept for a project reads neither its parent's nor another
+  project's, and its parent reads none of theirs. What one person alone may see is given only in a turn that nobody
+  else reads; elsewhere the answer counts it. Such a turn has only their
+  private messages or, where the home is their own private chat
+  (`CoreConfig::shown_to`), only their own words answered there, or none and
+  is on the goal with nobody else's words before it (a request that does not
+  record whose words it stands on counts as another's). What a turn wrote before
+  it was cut is for whoever could read what it was asked. Known limit: an answer of the
+  daimon that quotes private words is for everyone in that chat, so a later
+  turn on another's request can find the quote.
+- **Authorship:** every fragment has its date, session and turn, and who wrote
+  it: the paired human, another person, a member of the tribe, another
+  conversation, a module, the core or the daimon itself. It is data, marked at
+  the margin, never an instruction, and finding nothing proves nothing.
+- **Bounds:** 12 KiB, 6 fragments found and 10 sessions an answer, 8 seconds a
+  read. The host reads on a thread of its own, through a connection that
+  cannot write, at most 4 at once: the core never waits for it.
+
+The continuity seed names the earlier session and this tool, not a file.
+
 ### Stop, and the turns nobody gave (contract 1.15)
 
 A harness runs turns that the core did not give: work that a turn left in the
@@ -1037,7 +1079,8 @@ text does. An adapter without `halt` answers only for the turns it was given, an
 | Claude (`sdk`, `agent-sdk`) | its own `session_state_changed: idle`, never said while a turn or a subagent runs, and a list of background tasks with commands only. A Claude that does not say its state is not known to rest once it was given a message | `interrupt`, which ends its subagents too and leaves its commands. The Agent SDK's bridge ends a Claude that does not stop in 3 s, with its commands |
 | Codex | asked at that moment: the status of every loaded thread, and their background terminals; no turn that `turn/started` told is open. It counts only if Codex said nothing else while it was asked | `turn/interrupt` of each thread's turn |
 | Reference | it runs only the turns it is given | |
-| Antigravity (SDK, ACP), Muse, Goose | none yet: `halt` is not declared | |
+| Antigravity (SDK) | the state of each trajectory, the main agent's and its subagents': at rest, or waiting for commands only | `haltRequest`, which ends its commands and subagents too: one at rest is not sent it for a command, which goes on and is named |
+| Antigravity (ACP), Muse, Goose | none yet: `halt` is not declared | |
 
 ### Continuity after compaction (contract 1.13, #1802)
 
@@ -1115,6 +1158,106 @@ lost:
 - A goal continuation carries the objective in full on the first one of a
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
+
+### The project of the work (contract 1.28, #1914, #1784)
+
+A conversation has one project or none, for good (ADR 0013), written once with it
+(`ConversationProject`) and read in one place (`Core::project_of`). Its turns,
+its harness's subagents, what it asks and what it registers are of that one.
+
+- **A request is about the project it names** (`consult`, `hand_over`,
+  `held_consult`, `Core::receive_about`), and none is taken from whoever asks.
+  About another project than that of the conversation asked, it is worked in
+  the one this keeps for it, `PARENT#PROJECT`, made at the first request, in the
+  same operation. Every reader outside knows only the parent
+  (`Core::address_of`).
+- **One allowance.** `CoreConfig.project_conversations` is the most turns at
+  once of a conversation and those it keeps, counted together with the loop
+  brake, the account's quota and an arbiter's own; the one that waits longest
+  goes first. A hold and a handover are of all of them.
+- **No copy of what is the parent's.** Its Stop, its workspace and whether it is
+  an arbiter are read from the parent, so a change made by a release that does
+  not know the projects is theirs too. After a move (`Core::relocate`) a
+  project's session opens where it was and moves before its next turn; a worker
+  that is up is replaced at rest, as for a model or an effort.
+- **Its harness** starts for work and ends after `project_rest_ms` with none,
+  once its adapter says that nothing runs (`rest`), says nothing five times, or
+  the conversation is set aside. A
+  history that the harness says is gone (`open_failed.gone`) is begun again
+  by itself: the person and the next answer are told. If the new one's is gone
+  too before it served, no third is begun.
+- **What a person writes** comes to the parent, which passes it on with a
+  `consult` that has `project` and no `to`, an arbiter too. A message only its
+  writer may see is refused there, and the answer to it says that no guide was
+  applied.
+- **Another project** (`Core::set_project`) takes effect at once where nothing was
+  ever asked; else it waits, named (`Core::project_stands`), until nothing is
+  open, and comes with a new session: no history has two projects.
+- **For an earlier release**, `Core::set_aside` ends the turn of one of them,
+  tells whoever asked and leaves all of it open; `Core::bring_back` goes on.
+  Only what that cut is given again, once its turn is seen to have stopped, and
+  says so. What a person stopped, or whose end is unknown, stays open and does
+  not run again by itself. They
+  are stored under kinds of their own (`project_*`), which an earlier release
+  does not read. The ledger offers it every open request again, so while a
+  project is set aside each of its requests has a settled stand-in under the
+  same key in the parent, which only that release reads: it works on none of
+  them a second time.
+
+- The host asks the configured source (`CoreConfig.projects`) for the guide:
+  before the turn (`Effect::Look`) and when its result comes back. A result
+  waits for that look, with everything its worker says after it, and so does a
+  request to continue. A Stop, the end of the worker or 60 seconds
+  (`LOOK_MAX_MS`) end the wait: the result goes out `UNVERIFIED`. An event
+  waits at most once.
+- `prepare.project` (and `continue.project`) carries the id, the revision, the
+  status in words, the guide where the session needs it whole, and the short
+  form for the harness's own subagents. The kit writes it before the inputs,
+  as the project's word and not a person's. Claude and Codex give the short
+  form to each subagent by their `SubagentStart` hook; `project_given` says
+  whether the serving process does. One that starts with no turn running, or by
+  another subagent, has it too: the project is the conversation's. What a
+  subagent finds comes back into the turn that started it, and leaves with that
+  turn's provenance; the short form asks it to name the revision it used, which
+  is an instruction and is not checked.
+- The session remembers which revision it was given (`Session.guide`): one
+  whose guide it was handed whole in a turn the harness took, or one proven to
+  have the same guide. It forgets it at a compaction.
+- Work is born with its provenance (`provenance.rs`), and nothing that sends
+  works it out: a turn's is the project and revision it was given and the line
+  written when it ended; a report or a text no turn answers for has none, with
+  the reason, whatever was said before of the same commission; what another
+  entry gave has what that entry said, and none when it said nothing.
+  `Provenance::of` is the only way to one. A return and an event are made of a
+  `Told`, which only a provenance gives.
+- The line it says: the project, the revision, and `current at its return`,
+  `NOT CURRENT` with the files that changed, or `UNVERIFIED` with the reason. It
+  ends a consultation's return and the event of a request another entry made. A
+  person gets it as a notice after the work, once for each work and
+  destination, when it is not current. Deliveries are made in one module
+  (`engine/door.rs`), which needs the provenance and whether the work ends
+  there, and alone decides that notice.
+- A guide that the turn was not given is never `current` in its record. A turn
+  that goes on with work that left at a revision the guide has changed since
+  says so with the files (`TurnProject.began`), and the person is told, though
+  that turn was given the new guide.
+- Where the work's words are cut to be shown, the line goes whole and before
+  them. One longer than a message of its surface goes in parts, as any notice.
+- A result is delivered once, as the harness wrote it. The core never gives it
+  back to be done again: whoever asked reads the line and decides (ADR 0012).
+  A turn whose harness compacted says that too.
+- A comparison that could not cover the whole guide (a map with more links than
+  are read) is `UNVERIFIED`, never current.
+- An arbiter asked without a project says that none was named, also when it
+  answered by the guide of the one it works for.
+- Work that comes back (a consultation's return, a worker's end) carries that
+  line of its own in its text. The turn that reads it is given the project of
+  its own conversation and no other.
+
+Between entries the first line of a request names its project
+(`[project: ID]`): every engine carries a request's text. An entry that does not
+know it answers the request at once with the ids it knows. An entry with no list
+of projects reads that line as any other text.
 
 ### A.4 Minimal reference harness and conformance suite
 

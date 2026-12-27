@@ -87,7 +87,11 @@ class Harness:
         tdir.mkdir(parents=True, exist_ok=True)
         self.transcript = tdir / f'{self.session}.jsonl'
         if self.o['resume'] and not self.transcript.exists():
-            print(f'No conversation found with session ID: {self.session}', file=sys.stderr)
+            # As Claude Code 2.1.354 says it: on both, before it answers anything.
+            words = f'No conversation found with session ID: {self.session}'
+            print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                              'session_id': self.session, 'errors': [words]}), flush=True)
+            print(words, file=sys.stderr)
             sys.exit(1)
         if not self.o['resume'] and self.transcript.exists():
             print(f'Error: Session ID {self.session} is already in use.', file=sys.stderr)
@@ -242,12 +246,17 @@ class Harness:
         if d.get('aside'):
             self.draft(aside(d))
         self.first_work(d, text)
+        if d.get('subagent'):
+            self.native.subagent(self.ask_hook('SubagentStart', {
+                'hook_event_name': 'SubagentStart', 'agent_id': str(uuid.uuid4()), 'agent_type': 'general-purpose'}))
         if d.get('hook_stop'):
             return self.hook_stopped()
         if d.get('long_tool'):
             self.tool('long', started=True)
         if d.get('background'):
             self.background(d)
+        if d.get('own_command'):
+            self.own_command()
         gone = False
         while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
@@ -387,6 +396,7 @@ class Sdk(Harness):
     def __init__(self, state, argv):
         super().__init__(state, argv)
         self.hooks = {}
+        self.crons = []        # the timers of this process
         self.shut = False      # its input closed
         self.n = 0
         self.sent = None       # the uuid of the user message read last
@@ -404,6 +414,7 @@ class Sdk(Harness):
         self.wakes = []
         self.waiting = {}
         self.end_first = False
+        self.command = None
         self.early = None
         self.use_servers(self.use_plugins())
 
@@ -618,7 +629,12 @@ class Sdk(Harness):
             self.emit({'type': 'system', 'subtype': 'init', 'session_id': self.session, 'capabilities':
                        ['interrupt_receipt_v1'] + ([] if self.old else ['interrupt_cancel_queued_v1'])})
         if not steer:
-            self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt': text})
+            said = self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt': text})
+            if context := (said.get('hookSpecificOutput') or {}).get('additionalContext'):
+                self.native.record.setdefault('prompt_context', []).append(context)
+            if wake := parse(text).get('wakeup'):
+                self.crons += [{'id': 'c1', 'schedule': '*/5 * * * *', 'recurring': True, 'prompt': 'a timer that comes back'},
+                               {'id': 'w1', 'schedule': '43 15 * * *', 'recurring': False, 'prompt': wake, 'loop': True}]
         if not silent:
             self.consumed.append(ident)
             self.emit({'type': 'user', 'isReplay': True, 'uuid': ident, 'session_id': self.session, 'parent_tool_use_id': None,
@@ -885,16 +901,31 @@ class Sdk(Harness):
             (self.state / 'agent-interrupted').touch()
             self.tasks()
 
+    def own_command(self):
+        """A command of the turn itself, which waits for it."""
+        self.command = f'own-{uuid.uuid4()}'
+        self.tool(self.command, started=True)
+
+    def command_over(self, status):
+        """As 2.1.354 tells the end of one, also cut with its turn: with the
+        frame of a background task that was in no list and has no file."""
+        if self.command:
+            self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session, 'task_id': 'task-' + self.command,
+                       'tool_use_id': self.command, 'status': status, 'summary': 'Wait', 'output_file': '', 'duration_ms': 1})
+            self.command = None
+
     def interrupted(self):
+        self.command_over('stopped')
         self.result(subtype='error_during_execution', is_error=True, errors=['interrupted'])
 
     def stop_hook(self, continuation):
         self.sent = None
         r = self.call_hook('Stop', {'hook_event_name': 'Stop', 'stop_hook_active': continuation,
-                                    'last_assistant_message': self.said})
+                                    'last_assistant_message': self.said, 'session_crons': self.crons})
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def finished(self):
+        self.command_over('completed')
         if self.early:
             self.notified(*self.early)
             self.early = None

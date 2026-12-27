@@ -2,6 +2,16 @@ use super::*;
 
 const AGY_161: &str = "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=consumer)";
 
+/// Writes a program by another process: a file that this one had open to write
+/// is in every process that another test starts then, and does not run (ETXTBSY).
+fn program(path: &Path, body: impl AsRef<[u8]>) {
+    let text = path.with_extension("text");
+    std::fs::write(&text, body).unwrap();
+    let mut install = std::process::Command::new("install");
+    let done = install.args(["-m", "755"]).args([&text, path]).status();
+    assert!(done.unwrap().success());
+}
+
 /// A stand-in for agy: a script that prints `version` for `--version`, with
 /// agy's build stamp and Go build settings among its bytes.
 fn fake_agy(dir: &Path, version: &str, padding: usize) -> PathBuf {
@@ -14,10 +24,7 @@ fn fake_agy(dir: &Path, version: &str, padding: usize) -> PathBuf {
         b"\npath\tgoogle3/third_party/jetski/cmd/cli/cli\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n",
     );
     bytes.extend_from_slice(b"\0changelist 1048171266 with baseline 1048171266 in a mint client\0");
-    std::fs::write(&path, bytes).unwrap();
-    let mut perm = std::fs::metadata(&path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
-    std::fs::set_permissions(&path, perm).unwrap();
+    program(&path, bytes);
     path
 }
 
@@ -100,10 +107,7 @@ fn the_owner_s_header_wins_and_no_agy_falls_back_with_the_reason() {
     assert_eq!(ua, BARE);
     assert!(why.unwrap().contains("no agy"));
     let stampless = empty.path().join("agy");
-    std::fs::write(&stampless, "#!/bin/sh\necho 1.6.1\n").unwrap();
-    let mut perm = std::fs::metadata(&stampless).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
-    std::fs::set_permissions(&stampless, perm).unwrap();
+    program(&stampless, "#!/bin/sh\necho 1.6.1\n");
     let (ua, why) = resolve(None, Some(&stampless), None, empty.path());
     assert_eq!(ua, BARE);
     assert!(why.unwrap().contains("no build stamp"));
@@ -111,10 +115,7 @@ fn the_owner_s_header_wins_and_no_agy_falls_back_with_the_reason() {
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    let mut perm = std::fs::metadata(&path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
-    std::fs::set_permissions(&path, perm).unwrap();
+    program(&path, format!("#!/bin/sh\n{body}\n"));
     path
 }
 

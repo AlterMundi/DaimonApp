@@ -42,7 +42,8 @@ cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daim
 cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
 cp $W/docs/rewrite-seed.md $PKG/seed/
 cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
-(cd $PKG && sha256sum bin/* scripts/* seed/* adapters/*/* > release.sha256)
+(cd $W && cp --parents $(cat scripts/topic/release-files.txt) $PKG/)   # v1-acceptance-record.json: fetched before with scripts/v1_acceptance.py
+(cd $PKG && find . -type f ! -name release.sha256 -printf '%P\0' | sort -z | xargs -0 sha256sum > release.sha256)
 ```
 
 ## 2. Create the topic (the human's original is required)
@@ -115,9 +116,9 @@ mkdir -p $ST && install -d -m 700 $ST/door
 cat > $ST/entry.json <<EOF
 {
   "dir": "$ST/core",
-  "adapter": {"program": "$PKG/bin/daimon-claude-adapter", "profile": "agent-sdk", "args": [
-    "--native", "$(command -v node)", "--native-arg", "$BRIDGE",
-    "--version-arg", "$BRIDGE", "--version-arg", "--version",
+  "adapter": {"program": "{release}/bin/daimon-claude-adapter", "profile": "agent-sdk", "args": [
+    "--native", "$(command -v node)", "--native-arg", "{release}/adapters/claude-contract/agent-sdk-bridge.mjs",
+    "--version-arg", "{release}/adapters/claude-contract/agent-sdk-bridge.mjs", "--version-arg", "--version",
     "--version-arg", "--claude-executable", "--version-arg", "$CLAUDE",
     "--option", "agent-sdk=$SDK", "--option", "claude=$CLAUDE",
     "--option", "model=anthropic:opus", "--option", "model-registry=$HOME/.config/daimon-models/registry.toml",
@@ -126,7 +127,7 @@ cat > $ST/entry.json <<EOF
     "--env", "HOME=$HOME",
     "--env", "PATH=$HOME/.local/bin:$HOME/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin",
     "--env", "LANG=C.UTF-8"]},
-  "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "$PKG/seed/rewrite-seed.md"},
+  "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "{release}/seed/rewrite-seed.md"},
   "cross_engine": false,
   "door": "$ST/door/door.sock",
   "flag_store": "$FLAG",
@@ -140,11 +141,11 @@ cat > $ST/entry.json <<EOF
 }
 EOF
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
-(umask 077; head -c 32 /dev/urandom | base64 > $ST/relay.secret)systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
-  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD \
-  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log \
-  --download-api http://127.0.0.1:8081
-systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
+(umask 077; head -c 32 /dev/urandom | base64 > $ST/relay.secret)
+# The two units, as in ../core-rewrite-entry.md, "The entry's units": both run RELEASES/current/scripts/topic/start-topic. The relay's
+# ExecStart ends with --token-file TOKEN_FILE --listen 127.0.0.1:18797 --chat CHAT --thread THREAD --journal FLAG --human CHAT
+# --secret-file ST/relay.secret --log ST/relay.log --download-api http://127.0.0.1:8081
+systemctl --user daemon-reload && systemctl --user enable --now daimon-rewrite-relay daimon-rewrite
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
 
@@ -329,6 +330,43 @@ stay, and its items not applied yet are held until it is there again.
 - The exchange both ways stays for when `cross_engine` is enabled (after
   review item 5 and #1576), measured as `tests/core_journeys/j_rewrite_entry.py`
   does.
+
+## 5b. Update every Topic, and go back
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u); R=/srv/development/debian/releases/daimon-core
+$R/REL/scripts/topic/daimon-release use REL        # changes nothing if REL does not read one of them, and says which
+$R/current/scripts/topic/daimon-release status     # until `on another release: 0`
+```
+
+That is all: each Topic crosses by itself between two of its turns, and the way back is
+`use` of the release before. One that has not crossed says what it waits for; let it end, or
+ask that Topic to end it. One that did not open goes on in the release it had, with its
+alert: mend it with another release, or `use` the same one again to try once more. One that
+`status` says is stopped needs a release that takes its state: `use` it, then
+`systemctl --user start daimon-NAME-relay daimon-NAME`. Rules:
+[One pointer](../core-rewrite-entry.md#one-pointer).
+
+The first time, a Topic whose files name a release is not moved by `use`. In this order:
+
+1. `use REL`, as above.
+2. #Rewrite, the first of all: its units follow `current` since before, so from step 1 on any
+   restart runs REL on its old files. It is also the model of the new Topics.
+3. Each of the others: those that `status` says follow no release at that moment, not a list of before, as
+   Topics are opened meanwhile. Ask it once, with a session request, to end its background work and its
+   turn, and then run `$R/current/scripts/topic/first-crossing.py NAME`. Exit 3: it was at work, run it again.
+
+The first run makes the unit that opens new Topics (`daimon-open-topic.service`) run from
+`current` before it touches a Topic: the opener of before cannot read files that name no release.
+If a run is cut, or finds no disk, run it again with the same name: it goes on, or has put the
+Topic back as it was. The models (`daimon-model*`) stay as they are: they are only files, and
+what is made from them names no release.
+
+To take one back after that: `first-crossing.py --back NAME` puts its files as they were
+(`STATE/before-current`) on the release that they name, if that one can take its store. The units of #Rewrite, which named `current`,
+get the release of its `entry.json` instead: `current` is another one by then. It ends with "and RELEASE runs" only if that program does. There is no `use` of a release from before all
+this; the opener's unit stays on `current`, which reads both kinds of files. That script is
+deleted once `status` says `files that name a release: 0`.
 
 ## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
 

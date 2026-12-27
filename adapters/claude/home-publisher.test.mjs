@@ -119,7 +119,8 @@ test('the Home publisher registers only for a granted paired topic and keeps the
         body,
       };
       const homePublisher = { command: ['/usr/bin/python3', '-I', publisherScript], base, grants };
-      const credential = (expires = Math.floor(Date.now() / 1000) + 3600) => JSON.stringify({
+      // With no end it stands until it is revoked.
+      const credential = expires => JSON.stringify({
         schema: 'daimon.home-topic-publisher/v1', topic: topicIdentity, authorization: token, expires,
         grant_id: 'b'.repeat(64) });
       const grant = join(grants, '63.json');

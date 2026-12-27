@@ -801,6 +801,7 @@ fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str, question: &str
         question: question.into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Shared,
+        project: None,
     };
     match call(s, sid, Some(turn), op) {
         ControllerReply::Ok {
@@ -1031,6 +1032,7 @@ fn a_declaration_and_an_arbiter_close_without_a_report() {
         question: "A or B?".into(),
         scope: ConsultScope::Arbiter,
         visibility: Visibility::Private,
+        project: None,
     };
     let reply = call(&mut s, &asker, Some(&turn), op);
     let ControllerReply::Ok {

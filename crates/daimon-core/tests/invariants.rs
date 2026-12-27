@@ -391,6 +391,7 @@ fn consultation_has_one_owner() {
                 question: "fair?".into(),
                 scope: ConsultScope::Arbiter,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -442,6 +443,7 @@ fn consultation_has_one_owner() {
                 question: "x".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -548,7 +550,7 @@ fn a_renewal_seed_names_the_archived_transcript() {
     assert_eq!(
         opened_seed(&s, &new).unwrap(),
         format!(
-            "Continuity seed: this conversation continues from native session native-{old} of alpha (archived read-only). Its transcript is kept at /state/alpha/native.jsonl; read it when earlier work of this conversation is needed."
+            "Continuity seed: this conversation continues from native session native-{old} of alpha (archived read-only). What was said there is read with the `history` tool of the daimon server, when earlier work of this conversation is needed."
         )
     );
 }
@@ -595,7 +597,7 @@ fn session_renewal_keeps_continuity_on_the_same_harness() {
     assert_eq!(
         seed,
         format!(
-            "Continuity seed: this conversation continues from native session native-{old} (archived read-only)."
+            "Continuity seed: this conversation continues from native session native-{old} of alpha (archived read-only). What was said there is read with the `history` tool of the daimon server, when earlier work of this conversation is needed."
         )
     );
     let o = s.obs();
@@ -790,7 +792,7 @@ fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
     assert_eq!(
         opened_seed(&s, &second).unwrap(),
         format!(
-            "Continuity seed: this conversation continues from native session native-{first} (archived read-only)."
+            "Continuity seed: this conversation continues from native session native-{first} of alpha (archived read-only). What was said there is read with the `history` tool of the daimon server, when earlier work of this conversation is needed."
         )
     );
     let o = s.obs();
@@ -1657,6 +1659,7 @@ fn consultation_return_keeps_part_audiences() {
                     question: "q".into(),
                     scope: ConsultScope::Conversation,
                     visibility: Visibility::Private,
+                    project: None,
                 },
             },
         );
@@ -1907,6 +1910,7 @@ fn return_before_the_consulting_turn_ends_answers_once() {
                     question: "fair?".into(),
                     scope: ConsultScope::Arbiter,
                     visibility: Visibility::Private,
+                    project: None,
                 },
             },
         );
@@ -2104,6 +2108,7 @@ fn return_carries_corrections_but_no_private_message() {
                 question: "q".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

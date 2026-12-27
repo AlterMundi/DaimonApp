@@ -583,6 +583,10 @@ const BOT_STATE: &[(&str, Writer)] = &[
     // projection, never carried with a conversation.
     ("private_projection_input", Writer::Global),
     ("private_projection_adapter", Writer::Global),
+    // The owner's alerts repair keeps the same three records.
+    ("alerts_repair", Writer::Global),
+    ("alerts_repair_input", Writer::Global),
+    ("alerts_repair_adapter", Writer::Global),
     // Digest-keyed projection cursors: rebuildable, not attributable by key.
     ("interaction-companion", Writer::Global),
     ("matrix-inbox-cursor", Writer::Global),

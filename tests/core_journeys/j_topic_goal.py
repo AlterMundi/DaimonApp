@@ -32,7 +32,10 @@ def goal(node):
 
 
 def ask(node, change, to='Beta', n=1):
-    """The person asks it in `node`; the text of the answer that comes back."""
+    """The person asks it in `node`; the text of the answer that comes back. Asked while the turn
+    that told the last answer still runs, it would be read into that turn."""
+    wait('the last answer told', lambda: all(o['phase']['phase'] == 'answered' for o in node.observe()['originals'])
+         and all(t['state'] == 'finished' for t in node.observe()['turns']), 30)
     node.say(f'Change its goal [fixture:topic_goal={to}/{change}]')
     return wait(f'the answer to {change}', lambda: len(answers(node, to)) == n and answers(node, to)[-1]['text'], 30)
 

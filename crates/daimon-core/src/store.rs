@@ -85,6 +85,17 @@ impl Store {
         })
     }
 
+    /// Where it is, so that another connection can read it; `None` in memory.
+    pub(crate) fn path(&self) -> Option<std::path::PathBuf> {
+        let path = self.conn.path().filter(|p| !p.is_empty())?;
+        Some(path.into())
+    }
+
+    /// For what reads with a connection of its own where there is a file.
+    pub(crate) const fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Every document of one kind, as stored JSON.
     pub(crate) fn load(&self, kind: &str) -> Result<Vec<String>, CoreError> {
         let mut stmt = self

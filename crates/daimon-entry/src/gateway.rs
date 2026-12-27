@@ -173,12 +173,14 @@ const WAITED: &str = "heartbeat:";
 
 /// What the Gateway is told of an original that no automatic step changes
 /// any more. Only an answer is a review. An interrupted turn (a Stop, a
-/// hold) dropped the work: it is offered again. Anything else may have had
-/// effects and proves no review: kept unreviewed, never repeated
+/// hold) dropped the work, maybe after some of it; only one that never
+/// reached a harness is told as not run. Anything else may have had effects
+/// and proves no review: kept unreviewed, never repeated
 /// (`SabioAstra` r4 #1797-5).
-pub(crate) fn outcome(phase: &Phase) -> JournalOutcome {
+pub(crate) fn outcome(phase: &Phase, reached: bool) -> JournalOutcome {
     match phase {
         Phase::Answered => JournalOutcome::Reviewed,
+        Phase::Interrupted if !reached => JournalOutcome::NotRun,
         Phase::Interrupted => JournalOutcome::Dropped,
         _ => JournalOutcome::Unreviewed,
     }
@@ -188,12 +190,13 @@ pub(crate) fn outcome(phase: &Phase) -> JournalOutcome {
 /// each (the store keeps the first anyway).
 fn report_outcomes(handle: &HostHandle, flag: &Flag, told: &mut HashSet<String>) {
     let settled = call(handle, |core, _| core.settled_by_dedup(WAITED)).unwrap_or_default();
-    for (conversation, dedup, phase) in settled {
+    for (conversation, dedup, phase, reached) in settled {
         if told.contains(&dedup) {
             continue;
         }
         let key = ConversationKey::new(conversation.as_str());
-        if let Some(Ok(())) = flag.with(|s| s.record_outcome(&key, &dedup, outcome(&phase), now()))
+        if let Some(Ok(())) =
+            flag.with(|s| s.record_outcome(&key, &dedup, outcome(&phase, reached), now()))
         {
             told.insert(dedup);
         }

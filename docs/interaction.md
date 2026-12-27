@@ -3588,6 +3588,9 @@ the target's ownership and currently selected local body and returns up to
 three attributed completed exchanges from its current conversation generation.
 The read never dispatches work or changes the selected conversation.
 
+A conversation of the new core has the `history` tool instead, on every
+harness ([core-spec](core-spec.md), *A conversation's own record*).
+
 Every allowed human message in a Telegram topic gets a two-stage visible
 receipt (`telegram.acknowledge_human_messages`, default true). Stage one, an
 immediate 👀 reaction, means Gateway received it, before routing, so a long,

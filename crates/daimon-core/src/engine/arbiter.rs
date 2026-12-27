@@ -69,10 +69,11 @@ impl Core {
     #[must_use]
     pub fn arbiter_usage(&self, conversation: &ConversationId) -> Vec<(String, ArbiterUse)> {
         let arbiter = (self.state.conversations.get(conversation)).is_some_and(|c| c.arbiter);
+        let at = self.family(conversation);
         let (day, week) = windows(self.now);
         let mut used = std::collections::BTreeMap::<String, ArbiterUse>::new();
         let asked = (self.state.originals.values())
-            .filter(|o| arbiter && &o.conversation == conversation && !declined(o))
+            .filter(|o| arbiter && at.contains(&o.conversation) && !declined(o))
             .filter(|o| o.receipts.reception.0 >= week);
         for o in asked {
             let Author::Session { id, name, .. } = &o.author else {
@@ -94,7 +95,7 @@ impl Core {
         let Author::Session { id, .. } = &o.author else {
             return;
         };
-        let usage = self.arbiter_usage(&o.conversation);
+        let usage = self.arbiter_usage(&self.address_of(&o.conversation));
         let Some((_, mut used)) = usage.into_iter().find(|(by, _)| by == id) else {
             return;
         };

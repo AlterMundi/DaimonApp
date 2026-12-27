@@ -146,7 +146,7 @@ pub async fn new_core_mcp(config: &crate::config::Config, conversation: &str) ->
 pub(crate) fn new_core_tool() -> serde_json::Value {
     serde_json::json!({
         "name": "interaction_controller",
-        "description": "The Gateway's duties of the daimon's general conversation, served while the new core owns it: heartbeat control and sources, Matrix responses and requests, workflows, attention returns, goal inspection of any topic, the coordination graph, and status/inspect of the configured private projection and alerts repair. Call operation \"capabilities\" first for the catalog. Never repeat an uncertain operation; inspect its retained outcome instead.",
+        "description": "The Gateway's duties of the daimon's general conversation, served while the new core owns it: heartbeat control and sources, Matrix responses and requests, workflows, attention returns, goal inspection of any topic, the coordination graph, and the configured private projection and alerts repair (status, inspect, and run for the Heartbeat batch you hold). Call operation \"capabilities\" first for the catalog. Never repeat an uncertain operation; inspect its retained outcome instead.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -441,4 +441,20 @@ pub async fn controller(_path: &std::path::Path, _payload: &str) -> Result<()> {
 #[cfg(not(unix))]
 pub async fn new_core_mcp(_config: &crate::config::Config, _conversation: &str) -> Result<()> {
     bail!("The new core's controller requires Unix")
+}
+
+#[cfg(test)]
+mod new_core_tool_tests {
+    /// The words the daimon reads must not keep it from running the owner's
+    /// two actions, which it can.
+    #[test]
+    fn the_tool_says_that_the_owner_actions_can_be_run() {
+        let tool = super::new_core_tool();
+        let said = tool["description"].as_str().unwrap();
+        assert!(!said.contains("status/inspect of"), "{said}");
+        assert!(
+            said.contains("private projection and alerts repair (status, inspect, and run"),
+            "{said}"
+        );
+    }
 }

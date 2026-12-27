@@ -2,13 +2,16 @@
 //! resume, its prompts, steers, hooks and halts, and the translation of its
 //! events into the kit's.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, SteerAnswer};
+use daimon_adapter_kit::{
+    BackgroundTask, End, Kit, Native, OpenReq, Picture, Proc, Runs, SteerAnswer,
+};
+use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
 use serde_json::{Value, json};
@@ -47,6 +50,35 @@ const STOPPED: &str = "The person stopped this turn.";
 
 /// Why a tool is refused when no turn of the core runs.
 const NO_TURN: &str = "No turn is running: nothing runs outside one.";
+
+/// The kit's name for the stop of a run that waits for its tasks: localharness
+/// asks no STOP hook there, and goes on only by a message.
+const WAITING: &str = "waiting";
+
+/// What it is told when it wrote its first words and stopped there.
+const GO_ON: &str = "You wrote to the person. Now go on and do what you said, \
+                     calling the tool again.";
+
+/// How often the processes of a session that waits for ever are looked at.
+const LOOK: Duration = Duration::from_secs(5);
+
+/// The longest a task is called.
+const LABEL: usize = 100;
+
+/// What a command, a workflow or another tool that goes on is called.
+fn label(s: &Value) -> String {
+    let named = [
+        &s["runCommand"]["commandLine"],
+        &s["runWorkflow"]["description"],
+        &s["text"],
+    ];
+    let named = named.iter().find_map(|v| v.as_str().map(str::trim));
+    let mut lines = named.filter(|n| !n.is_empty()).unwrap_or("a task").lines();
+    let first = lines.next().unwrap_or_default();
+    let more = lines.next().is_some() || first.chars().count() > LABEL;
+    let short: String = first.chars().take(LABEL).collect();
+    format!("{}{}", short.trim_end(), if more { "…" } else { "" })
+}
 
 /// A new native session id, as localharness names its own (32 hexadecimal digits).
 pub fn new_id() -> String {
@@ -127,6 +159,9 @@ pub struct Session {
     /// The turn's native run went idle once: what is taken after that runs
     /// on its own (a queued prompt).
     idle_seen: bool,
+    /// The run of now is one that localharness opened by itself, for the end
+    /// of a task; a prompt written meanwhile is not in it yet.
+    own: bool,
     /// A stop hook was given and its run has not gone idle yet.
     stop_open: bool,
     /// A tool was held for the first words and none ran since.
@@ -146,16 +181,52 @@ pub struct Session {
     /// a move) numbers its trajectory again, so its keys are its own.
     incarnation: Option<u64>,
     users: HashSet<String>,
-    tools: HashSet<String>,
+    tools: BTreeMap<String, String>,
     started_tools: HashSet<String>,
     texts: HashMap<String, String>,
     parted: HashSet<String>,
+    /// The trajectories that are not at rest, the main one and those of the
+    /// subagents, each in the state that localharness told last. It says
+    /// that one is fully idle only once no task nor subagent of it is left.
+    at_work: HashMap<String, String>,
+    /// The tools of the main agent that went on after a run of it, by their
+    /// step, and what each is called. One that it cancelled stays: nothing
+    /// says that it ended.
+    left: BTreeMap<String, String>,
+    /// The steps of `left` and `tools` that are commands.
+    commands: HashSet<String>,
+    /// The lines of the commands that were asked for as daemons, and the
+    /// steps of those that run.
+    daemon_lines: HashSet<String>,
+    daemons: HashSet<String>,
+    /// Its process was killed once while it waited: localharness says ever
+    /// since that it waits, at rest and to a halt too, however it is closed
+    /// and resumed. Supposed of one resumed with a step that never ended,
+    /// until it says that it is idle.
+    waits_for_ever: bool,
+    /// The last look at its processes, and whether there was none.
+    looked: Option<(Instant, bool)>,
+    /// The work in the background as the core was told of it: what the main
+    /// agent waits for, by its own word. A daemon it does not wait for.
+    listed: Vec<BackgroundTask>,
+    /// Those tools that ended, until the model is given their end.
+    ends: VecDeque<String>,
+    /// Those of `listed` whose process ended, still to be told.
+    lost: Vec<BackgroundTask>,
+    /// The step that started subagents last, and the main agent's subagents
+    /// at work, each with the step that started it.
+    invoked: Option<String>,
+    children: BTreeMap<String, Option<String>>,
     /// The model step written last.
     step: Option<String>,
+    /// The first and the last step of the tools that its last message called.
+    called: Option<(u64, u64)>,
     spend: u64,
     pictures: HashMap<String, Vec<Value>>,
     pub refusal: Option<(RefusalReason, Option<u64>)>,
     health: serde_json::Map<String, Value>,
+    /// What `works` of the health file says.
+    told_work: Option<String>,
     /// How long a move waits for localharness to confirm the new workspace.
     confirm: Option<Duration>,
     /// Why the bridge does not send agy's own `User-Agent`, when it does not.
@@ -221,6 +292,7 @@ impl Session {
 
     fn start(&mut self, kit: &mut Kit, workspace: &Path, how: Continuation) -> Result<(), String> {
         self.proc = None;
+        self.forget();
         self.interrupting = false;
         self.stop_open = false;
         let (store, app) = Self::dirs(kit)?;
@@ -356,6 +428,8 @@ impl Session {
         }
         let history = opened["initializeConversationResponse"]["history"].as_array();
         self.started |= history.is_some_and(|h| !h.is_empty());
+        self.waits_for_ever =
+            history.is_some_and(|h| h.iter().any(|s| s["state"] == "STATE_ACTIVE"));
         kit.mcp_applied(&offer);
         kit.plugins_applied(&plugins);
         self.proc = Some(p);
@@ -391,9 +465,11 @@ impl Session {
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.refusal = None;
-        // A newer model, once nothing runs.
+        // A newer model, once nothing runs: a new process ends its tasks.
+        let runs = self.runs();
         let wanted = Self::option(kit, "model").unwrap_or(config::DEFAULT_MODEL);
-        if self.prompt.is_none()
+        if runs.works.is_none()
+            && runs.background.is_empty()
             && wanted != self.model
             && let Some(mut p) = self.proc.take()
         {
@@ -483,7 +559,7 @@ impl Session {
 
     pub fn interrupt(&mut self) {
         self.stopped = true;
-        if self.prompt.is_some() || !self.steers.is_empty() {
+        if self.prompt.is_some() || !self.steers.is_empty() || !self.at_work.is_empty() {
             self.interrupting = true;
             self.send(&json!({ "haltRequest": true }));
         }
@@ -498,21 +574,27 @@ impl Session {
                 self.failed_children.clear();
                 self.prompt = Some(p.to_string());
                 self.echoed = true;
+                if token == WAITING {
+                    self.send(&json!({ "automatedTrigger": p }));
+                }
                 json!({ "decision": "CONTINUE", "reason": p })
             }
             None => json!({ "decision": "ALLOW_STOP" }),
         };
+        if token == WAITING {
+            return; // localharness asked nothing
+        }
         self.send(&json!({ "callHookResponse": { "requestId": token, "stopResult": result } }));
     }
 
     /// Why no native work may run now, if it may not: a Stop was asked
-    /// since the last prompt, or no turn of the core runs. A wake-up of
-    /// localharness outside a turn, or work of any trajectory left over
-    /// from one, has no authority of the core.
+    /// since the last prompt, or nothing is at work that a turn of the core
+    /// started (its subagents, the run that the end of its task opens): a
+    /// Stop reaches all of that (`halt`).
     fn gate(&self) -> Option<&'static str> {
         if self.stopped || self.interrupting {
             Some(STOPPED)
-        } else if self.prompt.is_none() {
+        } else if self.prompt.is_none() && self.at_work.is_empty() {
             Some(NO_TURN)
         } else {
             None
@@ -586,6 +668,23 @@ impl Session {
             .is_err()
         {
             eprintln!("cannot write {}", path.display());
+            // The gate of a close takes a file that is not there for work.
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Keeps in the health file what goes on, also after a turn: the gate of
+    /// a close (`scripts/topic/topic-unfinished.py`) sees no process of a
+    /// subagent, and one that thinks writes nothing for minutes.
+    pub fn tell_work(&mut self, kit: &Kit) {
+        let runs = self.runs();
+        let behind = !runs.background.is_empty();
+        let now = runs
+            .works
+            .or_else(|| behind.then(|| "a command in the background".into()));
+        if now != self.told_work {
+            self.told_work.clone_from(&now);
+            self.report(kit, "works", &json!(now));
         }
     }
 
@@ -735,8 +834,170 @@ impl Session {
             self.tools.clear();
             self.texts.clear();
             self.parted.clear();
+            self.forget();
             self.step = None;
         }
+    }
+
+    /// The process is another one, or none: what it ran ended with it.
+    fn forget(&mut self) {
+        self.at_work.clear();
+        self.children.clear();
+        self.left.clear();
+        self.commands.clear();
+        self.daemon_lines.clear();
+        self.daemons.clear();
+        self.ends.clear();
+        self.own = false;
+        self.lost.append(&mut self.listed);
+    }
+
+    /// The tasks that ended with their process: nobody else tells of them.
+    pub fn lost(&mut self) -> Vec<Native> {
+        let lost = std::mem::take(&mut self.lost);
+        lost.into_iter()
+            .map(|t| self.cut(t, "ended with its process"))
+            .collect()
+    }
+
+    /// The commands that the model cancelled in a session that waits for
+    /// ever. localharness tells it nowhere, and where it can say that it is
+    /// idle that is the word. Here it is that no process is left, seen twice:
+    /// one that ends by itself is told meanwhile.
+    pub fn cancelled(&mut self, kit: &Kit) -> Vec<Native> {
+        let waits = self.listed.iter().any(|t| self.commands.contains(&t.id));
+        if !self.waits_for_ever || !waits {
+            self.looked = None;
+            return Vec::new();
+        }
+        if self.looked.is_some_and(|(at, _)| at.elapsed() < LOOK) {
+            return Vec::new();
+        }
+        let none = matches!(kit.left_running(true, |_| false), Ok(p) if p.is_empty());
+        let before = self.looked.replace((Instant::now(), none));
+        if none && before.is_some_and(|(_, none)| none) {
+            return self.drop_commands();
+        }
+        Vec::new()
+    }
+
+    fn drop_commands(&mut self) -> Vec<Native> {
+        let listed = std::mem::take(&mut self.listed);
+        let (gone, stay): (Vec<_>, Vec<_>) = listed
+            .into_iter()
+            .partition(|t| self.commands.contains(&t.id));
+        self.listed = stay;
+        gone.into_iter()
+            .map(|t| {
+                self.left.remove(&t.id);
+                Native::TaskEnded {
+                    ended: TaskEnded {
+                        task: t.what,
+                        id: Some(t.id),
+                        status: Some("cancelled".into()),
+                        ..TaskEnded::default()
+                    },
+                    heard: true, // the model did it
+                    tasks: self.listed.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// A task that was cut, which localharness tells nobody.
+    fn cut(&self, task: BackgroundTask, status: &str) -> Native {
+        Native::TaskEnded {
+            ended: TaskEnded {
+                task: task.what,
+                id: Some(task.id),
+                status: Some(status.into()),
+                untold: true,
+                ..TaskEnded::default()
+            },
+            heard: false,
+            tasks: self.listed.clone(),
+        }
+    }
+
+    /// Something that went on after a run ended: the step whose turn it is
+    /// of, and its end where the core knows of it.
+    fn task_ended(
+        &mut self,
+        id: &str,
+        of: Option<String>,
+        status: &str,
+        exit_code: Option<i32>,
+    ) -> Vec<Native> {
+        let mut out = vec![Native::Woken(of)];
+        if let Some(at) = self.listed.iter().position(|t| t.id == id) {
+            let task = self.listed.remove(at);
+            if self.interrupting {
+                return vec![self.cut(task, "stopped")];
+            }
+            out.push(Native::TaskEnded {
+                ended: TaskEnded {
+                    task: task.what,
+                    id: Some(task.id),
+                    status: Some(status.into()),
+                    exit_code,
+                    ..TaskEnded::default()
+                },
+                heard: false,
+                tasks: self.listed.clone(),
+            });
+        }
+        out
+    }
+
+    /// The end of a run: what goes on after it. localharness waits for its
+    /// tasks and its subagents, and says so; one that rests has none, but for
+    /// daemons, whose end it tells the model by itself, as it told it of what
+    /// the model cancelled.
+    fn goes_on(&mut self, waits: bool, cut: bool) -> Vec<Native> {
+        self.left.append(&mut self.tools);
+        self.commands.retain(|id| self.left.contains_key(id));
+        self.daemons.retain(|id| self.left.contains_key(id));
+        let before = std::mem::take(&mut self.listed);
+        if cut {
+            // A halt ends all of it, and says nothing of each.
+            self.left.clear();
+            self.ends.clear();
+            return before.into_iter().map(|t| self.cut(t, "stopped")).collect();
+        }
+        if !waits {
+            let told = before.iter().map(|t| Native::Told(t.id.clone()));
+            return told.chain([Native::Background(Vec::new())]).collect();
+        }
+        let task = |(id, what): (&String, String)| BackgroundTask {
+            id: id.clone(),
+            what,
+        };
+        let left = self.left.iter();
+        let left = left.filter(|(id, _)| !self.daemons.contains(*id));
+        let commands = left.map(|(id, what)| (id, what.clone()));
+        let children = self.children.keys();
+        let children = children.map(|id| (id, format!("subagent {id}")));
+        self.listed = commands.chain(children).map(task).collect();
+        self.waits_for_ever |= self.listed.is_empty();
+        vec![Native::Background(self.listed.clone())]
+    }
+
+    /// What localharness gives the model to read by itself: the end of a
+    /// task or of a subagent, among other messages.
+    fn told(&mut self, text: &str) -> Option<Native> {
+        let message = text.strip_prefix("[Message] ")?;
+        let (head, content) = message.split_once(" content=")?;
+        let subagent = content.strip_prefix("Subagent ");
+        if let Some((id, _)) = subagent.and_then(|s| s.split_once(" has gone idle")) {
+            return Some(Native::Told(id.into()));
+        }
+        // It numbers its tasks otherwise than the steps it tells: they come
+        // in the order they ended.
+        let task = head.contains(&format!("sender={}/task-", self.native));
+        (task && content.contains(" finished with result"))
+            .then(|| self.ends.pop_front())
+            .flatten()
+            .map(Native::Told)
     }
 
     /// A user step with this text: the steer it names is taken. Those
@@ -809,6 +1070,7 @@ impl Session {
             "SOURCE_USER" if state == "STATE_DONE" && self.users.insert(key.clone()) => {
                 if self.prompt.is_some() && !self.echoed {
                     self.echoed = true;
+                    self.own = false;
                     self.started = true;
                     out.push(Native::Echoed);
                 } else {
@@ -819,11 +1081,32 @@ impl Session {
                 let e = s["errorMessage"].as_str().filter(|e| !e.is_empty());
                 self.error = Some(e.map_or_else(|| str_of("text"), String::from));
             }
+            "SOURCE_SYSTEM" if state == "STATE_DONE" && self.users.insert(key.clone()) => {
+                let told = self.told(&str_of("text"));
+                self.own |= told.is_some() && !self.echoed;
+                out.extend(told);
+            }
             "SOURCE_MODEL" => {
                 let action = ACTIONS.iter().any(|a| s.get(*a).is_some())
                     || s["target"] == "TARGET_ENVIRONMENT";
                 if action {
+                    let over = matches!(state.as_str(), "STATE_DONE" | "STATE_ERROR");
+                    if self.left.contains_key(&key) {
+                        if !over {
+                            return vec![Native::Busy];
+                        }
+                        self.left.remove(&key);
+                        self.ends.push_back(key.clone());
+                        let code = &s["runCommand"]["exitCode"];
+                        let code = code.as_i64().and_then(|c| i32::try_from(c).ok());
+                        let failed = state == "STATE_ERROR" || code.is_some_and(|c| c != 0);
+                        let status = if failed { "failed" } else { "completed" };
+                        return self.task_ended(&key, Some(key.clone()), status, code);
+                    }
                     out.extend(self.flush());
+                    if s.get("invokeSubagent").is_some() {
+                        self.invoked = Some(key.clone());
+                    }
                     if self.started_tools.insert(key.clone()) {
                         self.held = false;
                         out.push(Native::Work(Spend {
@@ -831,11 +1114,16 @@ impl Session {
                             seconds: 0,
                         }));
                         out.push(Native::ToolStart(key.clone()));
-                        self.tools.insert(key.clone());
+                        if s.get("runCommand").is_some() {
+                            self.commands.insert(key.clone());
+                            let line = s["runCommand"]["commandLine"].as_str();
+                            if line.is_some_and(|l| self.daemon_lines.remove(l)) {
+                                self.daemons.insert(key.clone());
+                            }
+                        }
+                        self.tools.insert(key.clone(), label(s));
                     }
-                    if matches!(state.as_str(), "STATE_DONE" | "STATE_ERROR")
-                        && self.tools.remove(&key)
-                    {
+                    if over && self.tools.remove(&key).is_some() {
                         out.push(Native::ToolEnd(key));
                     } else {
                         out.push(Native::Busy);
@@ -886,13 +1174,25 @@ impl Session {
                     self.hook_reply(&id, &json!({ "preToolResult": { "decision": "ALLOW" } }));
                     return Vec::new();
                 }
+                let asked = a["argumentsJson"].as_str().unwrap_or_default();
+                let asked: Value = serde_json::from_str(asked).unwrap_or_default();
+                if asked["IsDaemon"] == true
+                    && let Some(line) = asked["CommandLine"].as_str()
+                {
+                    self.daemon_lines.insert(line.into());
+                }
+                // A message of the model has a step of its own: the tools with
+                // none between them are of one message.
+                let n = a["stepIndex"].as_u64().unwrap_or(0);
+                let first = match self.called {
+                    Some((first, last)) if last + 1 == n => first,
+                    _ => n,
+                };
+                self.called = Some((first, n));
                 let mut out = self.flush();
                 out.push(Native::ToolAsk {
                     token: id.as_str().unwrap_or_default().into(),
-                    step: Some(format!(
-                        "{trajectory}#{}",
-                        a["stepIndex"].as_u64().unwrap_or(0)
-                    )),
+                    step: Some(format!("{trajectory}#{first}")),
                 });
                 out
             }
@@ -917,9 +1217,7 @@ impl Session {
                     // It wrote its first words and stopped there: the tool it
                     // was held from is still to call (once per hold).
                     self.held = false;
-                    let reason = "You wrote to the person. Now go on and do what you said, \
-                                  calling the tool again.";
-                    let r = json!({ "stopResult": { "decision": "CONTINUE", "reason": reason } });
+                    let r = json!({ "stopResult": { "decision": "CONTINUE", "reason": GO_ON } });
                     self.hook_reply(&id, &r);
                     return Vec::new();
                 }
@@ -945,16 +1243,69 @@ impl Session {
     }
 
     fn trajectory(&mut self, t: &Value) -> Vec<Native> {
+        self.incarnation();
         let s = |k: &str| t[k].as_str().unwrap_or_default();
+        match s("state") {
+            "STATE_FULLY_IDLE" | "STATE_CANCELLED" => self.at_work.remove(s("trajectoryId")),
+            state => (self.at_work).insert(s("trajectoryId").into(), state.into()),
+        };
         if !self.main(s("trajectoryId"), s("parentTrajectoryId")) {
             if !s("error").is_empty() {
                 let trajectory = s("trajectoryId").to_string();
                 self.child_error(&trajectory, t);
             }
+            let id = s("trajectoryId").to_string();
+            let failed = !s("error").is_empty();
+            match s("state") {
+                "STATE_FULLY_IDLE" | "STATE_CANCELLED" => {
+                    if let Some(of) = self.children.remove(&id)
+                        && self.listed.iter().any(|t| t.id == id)
+                    {
+                        let status = match s("state") {
+                            _ if failed => "failed",
+                            "STATE_CANCELLED" => "cancelled",
+                            _ => "completed",
+                        };
+                        return self.task_ended(&id, of, status, None);
+                    }
+                }
+                _ if s("parentTrajectoryId") == self.native => {
+                    let of = self.invoked.clone();
+                    self.children.entry(id).or_insert(of);
+                }
+                _ => {} // a subagent's own: its end is told there
+            }
             return vec![Native::Busy];
         }
+        let waits = s("state").starts_with("STATE_WAITING");
+        if matches!(s("state"), "STATE_FULLY_IDLE" | "STATE_CANCELLED") {
+            self.waits_for_ever = false;
+        }
         match s("state") {
-            "STATE_FULLY_IDLE" | "STATE_CANCELLED" => {
+            // The end that a halt gives follows, or this is all it says.
+            _ if waits && self.interrupting && !self.waits_for_ever => vec![Native::Busy],
+            _ if waits && self.held && self.prompt.is_some() && self.gate().is_none() => {
+                // As at the STOP hook, which localharness does not ask here.
+                self.held = false;
+                self.send(&json!({ "automatedTrigger": GO_ON }));
+                vec![Native::Busy]
+            }
+            "STATE_RUNNING" if self.prompt.is_none() => {
+                self.own = true;
+                vec![Native::Own]
+            }
+            state if waits || matches!(state, "STATE_FULLY_IDLE" | "STATE_CANCELLED") => {
+                let own = std::mem::take(&mut self.own);
+                if own && self.prompt.is_some() && !self.echoed && !self.interrupting {
+                    // The end of a run of its own: the prompt sent since is
+                    // not in it, and runs next.
+                    self.stop_open = false;
+                    self.error = None;
+                    let mut out = self.flush();
+                    out.extend(self.goes_on(waits, false));
+                    out.push(Native::Ended(End::Completed));
+                    return out;
+                }
                 if std::mem::take(&mut self.stop_open)
                     && self.prompt.is_some()
                     && !self.echoed
@@ -1002,12 +1353,42 @@ impl Session {
                 if self.steers.is_empty() {
                     self.prompt = None;
                 }
-                self.tools.clear();
+                out.extend(self.goes_on(waits, end == End::Interrupted));
+                if waits && end == End::Completed {
+                    // A goal is asked for as at the STOP hook.
+                    out.push(Native::StopHook(WAITING.into()));
+                }
                 out.push(Native::Ended(end));
                 out
             }
             _ => vec![Native::Busy],
         }
+    }
+
+    /// What localharness runs, by what it said of each trajectory.
+    pub fn runs(&self) -> Runs {
+        let mut runs = Runs::default();
+        if self.proc.is_none() {
+            return runs;
+        }
+        // One that waits with nothing left waits for ever: it rests.
+        let main = self.at_work.iter().find(|(t, _)| self.main(t, ""));
+        let waits = main.is_some_and(|(_, state)| state.starts_with("STATE_WAITING"));
+        let subagent = self.at_work.keys().any(|t| !self.main(t, ""));
+        runs.works = if subagent {
+            Some("a subagent of Antigravity is at work".into())
+        } else if waits && self.listed.iter().any(|t| !self.commands.contains(&t.id)) {
+            Some("Antigravity has a task in the background".into())
+        } else if self.prompt.is_some() || self.stop_open || (main.is_some() && !waits) {
+            Some("Antigravity is in a turn".into())
+        } else {
+            None
+        };
+        // A command is no turn: a Stop at rest names it and leaves it.
+        let commands = self.listed.iter();
+        let commands = commands.filter(|t| self.commands.contains(&t.id));
+        runs.background = commands.map(|t| t.what.clone()).collect();
+        runs
     }
 
     pub fn exited(&mut self, generation: u64) -> Vec<Native> {
@@ -1018,7 +1399,10 @@ impl Session {
         {
             self.proc = None;
             self.prompt = None;
-            return vec![Native::Gone];
+            self.forget();
+            let mut out = self.lost();
+            out.push(Native::Gone);
+            return out;
         }
         Vec::new()
     }

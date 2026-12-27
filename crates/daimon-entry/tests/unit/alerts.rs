@@ -37,6 +37,10 @@ fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
         progress: Vec::new(),
         stopped_early: None,
         rest_requested: false,
+        project: None,
+        provenance: daimon_core::provenance::Provenance::of(daimon_core::provenance::Born::Word {
+            about: None,
+        }),
         started_at: Timestamp(at.saturating_sub(10)),
         finished_at: Some(Timestamp(at)),
         goal_revision: None,
@@ -99,6 +103,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
 
 fn obs(session: &str, turns: Vec<TurnView>) -> Observation {
     Observation {
+        projects: Vec::new(),
         conversations: vec![conv(session, "open")],
         originals: Vec::new(),
         turns,
@@ -1125,4 +1130,21 @@ fn the_person_is_told_once_of_a_missing_server_and_once_that_it_is_back() {
     let (told, text) = servers(&up, Some(&told)).unwrap_or_default();
     assert!(told.is_empty() && text == "Connected again: b.", "{text}");
     assert_eq!(servers(&up, Some(&told)), None);
+}
+
+/// What refuses a release may be long, with several paths in it. The contract
+/// refuses a longer text whole, and the notice would reach nobody.
+#[test]
+fn a_long_reason_still_gives_an_alert_that_the_contract_takes() {
+    let why = format!("core-two did not open:\n{}", "ñ".repeat(600));
+    let open = open_payload(&alerts(), "i", Kind::ReleaseRefused, &why, "Rewrite", 1);
+    let said = open["summary"].as_str().unwrap_or_default();
+    assert_eq!(said.chars().count(), 280);
+    assert!(said.contains("core-two did not open: ñ") && said.ends_with('…'));
+    let short = open_payload(&alerts(), "i", Kind::ReleaseRefused, "why", "Rewrite", 1);
+    assert!(
+        short["summary"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("others: why."))
+    );
 }

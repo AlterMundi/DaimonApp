@@ -21,6 +21,7 @@ impl Core {
     ) -> Result<Option<String>, CoreError> {
         self.run(now, |core| {
             let conv = core.conversation(conversation)?;
+            core.restart_projects(conversation);
             let Some(sid) = conv.session else {
                 return Ok(None);
             };
@@ -48,12 +49,20 @@ impl Core {
 
     /// What a restart waits for, in words for a person: a turn, or a task of
     /// the harness that has not ended or whose end the model was not told.
-    fn restart_waits(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
+    pub(crate) fn restart_waits(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
         if self.live_turn_of(id).is_some() {
             return Some("the turn that runs now".into());
         }
         if self.may_run(id) {
             return Some(self.waits_for(id));
+        }
+        self.background_of(id, sid)
+    }
+
+    /// The work of its harness that a restart would lose, in words.
+    pub(crate) fn background_of(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
+        if self.is_aside(id) && !self.links.contains_key(sid) {
+            return None; // Its harness is gone, and its list with it.
         }
         let listed = self.links.get(sid).and_then(|l| l.background.clone());
         let mut tasks = listed.unwrap_or_default();
