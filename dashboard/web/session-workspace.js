@@ -70,7 +70,8 @@
     const retryHistory=button('Retry reading','Retry reading this conversation',()=>history(retryDirection));retryHistory.hidden=true;
     const entries=el('div',undefined,'session-messages');entries.setAttribute('role','log');entries.setAttribute('aria-label','Selected session messages');entries.tabIndex=0;
     const historyStatus=el('p','','session-history-status');historyStatus.setAttribute('role','status');
-    viewBar.append(heading,technicalButton);view.append(viewBar,historyStatus,retryHistory,entries);
+    const readOnlyNote=el('p','You can read this conversation here, but you cannot write to it from here yet.','session-read-only note');readOnlyNote.hidden=true;
+    viewBar.append(heading,technicalButton);view.append(viewBar,readOnlyNote,historyStatus,retryHistory,entries);
     // The view follows new messages only while the reader is at the latest
     // one; any scroll up (away from it) stops that until they return.
     let historyScrollTop=0,touchStart,followLatest=true;
@@ -236,7 +237,7 @@
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
       expanded={id:row.id,title:row.title,destination:copy(row.destination),audio_key:row.audio_key,readOnly:!row.destination};
-      technical=false;syncView();clearHistory();view.hidden=false;timeline.hidden=true;heading.textContent=row.title;
+      technical=false;syncView();clearHistory();view.hidden=false;timeline.hidden=true;heading.textContent=row.title;readOnlyNote.hidden=!expanded.readOnly;
       showRail(false);changed();if(!restore){if(expanded.readOnly)entries.focus?.();else focusComposer();}show(true);
     }
     function annotate(row){
@@ -569,6 +570,7 @@
         box.append(time);
       }
       let offset=item.next,part=item.stream?undefined:{position:item.position,id:item.id};
+      if(item.cut)box.append(el('p',`This ${item.role==='user'?'message':'answer'} is cut here. The rest cannot be read here yet.`,'note'));
       if(item.more){
         const more=button('Continue reading','Read the next part of this message',async()=>{
           const owned=historyEpoch,selection=expanded;if(!selection||more.disabled)return;
