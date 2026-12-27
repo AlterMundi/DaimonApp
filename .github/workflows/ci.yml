@@ -1247,10 +1247,6 @@ jobs:
         run: python3 -B tests/topic_dmk_io.py
       - name: DMK curation for every harness, attributed to the binding's body
         run: python3 -B tests/dmk_curate_mcp_io.py
-      - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
-        run: |
-          set -o pipefail
-          python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
       - name: What directs a conversation comes back after a compaction, through the production entry, Claude and Codex (#1914)
         run: |
           set -o pipefail
@@ -1286,7 +1282,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [journeys-old, journeys-new, parity-new, kit, stop-pool, agent-sdk, soak]
+        part: [journeys-old, journeys-new, parity-old, parity-new, kit, stop-pool, agent-sdk, soak]
     env:
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
@@ -1322,7 +1318,12 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/journeys.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
-      - name: The parity journeys of `core` with the engine flag set to the new engine on every entry point (M4 gate)
+      - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
+        if: matrix.part == 'parity-old'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" run_all
+      - name: The same parity journeys with the engine flag set to the new engine on every entry point (M4 gate)
         if: matrix.part == 'parity-new'
         env:
           CORE_JOURNEY_ENGINE: new
