@@ -1497,11 +1497,15 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   - **Until its stop is confirmed nothing is undone**, whatever interrupts it: what serves is looked at, never supposed. Files are put back only
     with both units down. A new release that has taken work is not stopped to go back: it stays, that is said (exit 3), and a second run ends it.
   - **`use` closes the interval before it**: a unit that names `current` itself while its `entry.json` names a release is made to name that one
-    before `current` moves, so a restart runs what ran. If `use` refuses, those units are as they were.
+    before `current` moves, so a restart runs what ran. They are put back only where `current` is proven to be what it was, under the lock of `use`:
+    ended or failing after the switch, or with a `current` that cannot be read, they stay, and it says which of these it is.
 - **A stop from outside** (`deploy-topic.sh --close`, `--halt`), which asks nothing of the entry that an earlier release does not have: after the readings
   of the gate its unit is frozen (cgroup), its store, its processes and its transcripts are read once more, and it is ended frozen, or thawed and left alone.
   A turn, a send or a continuation that began before the freeze is seen in the store, which the entry writes first; after it none can begin. The
-  relay is stopped last. A unit of its own does it (`closing-daimon-N`) and thaws it however it ends. The harness rule stands in both readings: for Claude and Codex
+  relay is stopped last. A unit of its own does it (`closing-daimon-N`) and thaws it however it ends. No other thing stops an entry: a main process of 0
+  is not a stop, as it is so between two starts too. Down is inactive or failed with no job in the queue (`releases.py`, `state`). For one between two
+  starts the next one is held by a condition in the runtime directory, for 60 s at most: it comes down, or it runs and is looked at like any other, or it is
+  left as it was. The harness rule stands in both readings: for Claude and Codex
   a final message and 120 s of quiet. Of Antigravity it knows less than that harness says to its adapter in a later crossing: its turn by the
   adapter's journal, and the rest by its processes and 120 s with nothing written in its store.
 
