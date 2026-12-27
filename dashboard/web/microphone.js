@@ -7,11 +7,9 @@ window.VoiceInput = (() => {
   // uncertain original for capacity. Matching confirmation/explicit discard
   // retires it. Reload only reads. Older clients retain the unknown two-item
   // envelope rather than overwriting it; use this decoder to recover both.
-  function recoveryStore(key='pending') {
-    if(!['pending','codex_voice'].includes(key))throw Error('Unknown recording recovery key');
-    if(!window.indexedDB)return;
+  function captureDatabase(){
     let opening;
-    async function db(){
+    return async function db(){
       if(!opening)opening=new Promise((resolve,reject)=>{
         let settled=false;const timer=setTimeout(()=>{settled=true;reject(Error('Local recording storage timed out'));},3000);
         const request=window.indexedDB.open('daimon-voice-recovery',1);
@@ -20,7 +18,49 @@ window.VoiceInput = (() => {
         request.onerror=request.onblocked=()=>{clearTimeout(timer);settled=true;reject(Error('Local recording storage unavailable'));};
       });
       return opening;
+    };
+  }
+  // Copies of recordings the server holds without their words yet. They live
+  // apart from the unfinished ones, so they never hold up a new recording, and
+  // the oldest leave first: the server has the original of every one. They are
+  // for the person to save; a new transcription never uses them. Each is one
+  // person's, and this is the one rule for whether it is still alive.
+  const keptAlive=(item,person,sha)=>!!item?.id&&!!item.person&&!!item.audio_sha256&&Number.isFinite(item.blob?.size)
+    &&Date.now()-item.kept_at<30*24*3600*1000&&(person===undefined||item.person===person)&&(sha===undefined||item.audio_sha256===sha);
+  function keptStore(){
+    if(!window.indexedDB)return;
+    const db=captureDatabase(),limit=16,room=20*1024*1024;
+    // Every change names exactly what it touches: one that finishes late, after
+    // someone else came in, cannot take what is theirs.
+    async function change(edit){
+      const value=await db();return new Promise((resolve,reject)=>{
+        const tx=value.transaction('capture','readwrite'),store=tx.objectStore('capture'),request=store.get('kept');let items=[];
+        const timer=setTimeout(()=>{try{tx.abort();}catch{}reject(Error('Local recording copies timed out'));},3000);
+        request.onsuccess=()=>{
+          const old=request.result,stored=old?.schema==='telecodex.voice-kept/v1'&&Array.isArray(old.items)?old.items:[];
+          items=edit(stored.filter(v=>keptAlive(v)));
+          let size=items.reduce((sum,v)=>sum+v.blob.size,0);
+          while(items.length>limit||size>room)size-=items.shift().blob.size;
+          if(items.length===stored.length&&items.every((v,n)=>v===stored[n]))return;
+          if(items.length)store.put({schema:'telecodex.voice-kept/v1',items},'kept');else store.delete('kept');
+        };
+        tx.oncomplete=()=>{clearTimeout(timer);resolve(items);};tx.onerror=tx.onabort=()=>{clearTimeout(timer);reject(Error('Local recording copies unavailable'));};
+      });
     }
+    const same=(a,b)=>a.id===b.id&&a.audio_sha256===b.audio_sha256&&a.person===b.person;
+    return {
+      // A person the page verified leaves the store to their own copies.
+      enter:person=>change(items=>items.filter(v=>keptAlive(v,person))),
+      refuse:person=>change(items=>items.filter(v=>!keptAlive(v,person))),
+      keep:({written,...item})=>change(items=>[...items.filter(v=>!same(v,item)),item]),
+      release:item=>change(items=>items.filter(v=>!same(v,item))),
+      sweep:()=>change(items=>items)
+    };
+  }
+  function recoveryStore(key='pending') {
+    if(!['pending','codex_voice'].includes(key))throw Error('Unknown recording recovery key');
+    if(!window.indexedDB)return;
+    const db=captureDatabase();
     async function operation(mode,change){
       const value=await db();return new Promise((resolve,reject)=>{
         const tx=value.transaction('capture',mode),store=tx.objectStore('capture'),request=store.get(key);let result;
@@ -146,12 +186,76 @@ window.VoiceInput = (() => {
     };
   }
 
-  function mount({api, headers, getBinding, beforeOriginal, onOriginalAttempt=()=>{}, onOriginalDiscard=()=>{}, startRead=()=>undefined, onInput, onTiming=()=>{}, onTranscript=()=>{}, getReply=()=>undefined, getPlayback=()=>undefined, getCaptureQuestions=()=>undefined, canEditDraft=()=>false, getTranscriptionProfile=()=>undefined, canFinalizeOpenAIFile=()=>false, getVisual=()=>undefined, getFiles=()=>undefined, onFilesSent=()=>{}, onVisualSent=()=>{}, pauseAudio, onActivity=()=>{}, onLevel=()=>{}, getLevelSink=()=>undefined, unauthorized, telegram, onLocalDiscard=()=>{}}) {
+  function mount({api, headers, getBinding, beforeOriginal, onOriginalAttempt=()=>{}, onOriginalDiscard=()=>{}, startRead=()=>undefined, onInput, onTiming=()=>{}, onTranscript=()=>{}, getReply=()=>undefined, getPlayback=()=>undefined, getCaptureQuestions=()=>undefined, canEditDraft=()=>false, getTranscriptionProfile=()=>undefined, canFinalizeOpenAIFile=()=>false, getVisual=()=>undefined, getFiles=()=>undefined, onFilesSent=()=>{}, onVisualSent=()=>{}, pauseAudio, onActivity=()=>{}, onLevel=()=>{}, getLevelSink=()=>undefined, unauthorized, telegram, onLocalDiscard=()=>{}, onKept=()=>{}}) {
     const box=document.querySelector('#conversation-voice'), button=document.querySelector('#conversation-talk'),send=document.querySelector('#conversation-send');
     const discard=document.querySelector('#conversation-voice-discard'), check=document.querySelector('#conversation-voice-check');
     const state=document.querySelector('#conversation-voice-state'),save=document.querySelector('#conversation-voice-save'),review=document.querySelector('#conversation-recording-review');
     const remaining=document.querySelector('#conversation-voice-remaining');
     const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=750,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
+    // `visit` numbers each time someone comes in or the page no longer knows who
+    // it is: what an earlier one was still doing changes nothing here.
+    const copies=keptStore(),kept=new Map(),saving=new Map();let person,refused,visit=0;
+    const written=value=>{const proof=value.voice?.transcription;return proof?.capture_id===value.id&&!!proof.audio_sha256&&proof.audio_sha256===value.voice.audio_sha256;};
+    const awaitsWords=value=>!written(value)&&(!!value.voice?.transcription||['preparing','preparation_unconfirmed'].includes(value.phase));
+    const copyOf=(id,sha)=>{const item=kept.get(id);return person&&sha&&keptAlive(item,person,sha)?item:undefined;};
+    function holding(items){
+      const before=new Map(kept);kept.clear();
+      for(const item of items)if(person&&keptAlive(item,person))kept.set(item.id,item);
+      for(const id of new Set([...before.keys(),...kept.keys()]))if(before.get(id)!==kept.get(id))onKept(id);
+    }
+    async function releaseCopy(value){
+      if(!written(value))return;
+      // Words that arrive while the copy is being saved end it once it is.
+      const late=saving.get(value.id);if(late?.audio_sha256===value.voice.audio_sha256)late.written=true;
+      const item=kept.get(value.id),owned=visit;
+      if(!item||item.audio_sha256!==value.voice.audio_sha256)return;
+      try{const items=await copies.release(item);if(owned===visit)holding(items);}catch{}
+    }
+    // Apart from the next recording, which does not wait for it. Whose it is, the
+    // receipt of that upload says: the page may still remember someone else.
+    async function keepCopy(value,frozen){
+      if(!copies||frozen.dictation||!awaitsWords(value))return;
+      if(!Array.isArray(value.entry_binding)||value.entry_binding[0]===undefined)return;
+      const owner=String(value.entry_binding[0]);if(person!==owner)void copiesOf(owner);
+      const item={id:frozen.id,person:owner,kept_at:Date.now(),audio_sha256:frozen.audio_sha256,mime:frozen.mime,blob:frozen.blob};
+      saving.set(item.id,item);
+      try{
+        const items=await copies.keep(item);
+        if(item.written||(person?person!==owner:refused===owner)){const left=await copies.release(item);if(person===owner)holding(left);}
+        else if(person===owner)holding(items);
+      }catch{}finally{if(saving.get(item.id)===item)saving.delete(item.id);}
+    }
+    async function reread(){const owned=visit,items=await copies.sweep();if(owned===visit)holding(items);}
+    // Each copy an earlier visit left is asked for once: its words may have come since.
+    async function copiesOf(owner){
+      if(!copies||!owner)return;
+      if(person===owner){
+        // Another page of this browser, or the days, may have ended some.
+        if(kept.size)try{await reread();}catch{}
+        return;
+      }
+      person=owner;refused=undefined;holding([]);const owned=++visit;
+      try{const items=await copies.enter(owner);if(owned!==visit)return;holding(items);}catch{return;}
+      for(const item of [...kept.values()]){
+        try{const value=await api(window.GatewayClientV1.receipt(item.id));if(owned!==visit)return;await releaseCopy(value);}
+        catch(error){if(owned!==visit)return;if(error?.status===403)void refuseCopies(owner);if([401,403].includes(error?.status)){unauthorized(error);return;}}
+      }
+    }
+    // Nobody verified: none is shown, and none ends, since a session that ran out
+    // looks the same as one that was closed.
+    function hideCopies(){person=undefined;visit++;holding([]);}
+    // This person's own conversation refused them.
+    async function refuseCopies(owner){
+      if(!copies||!owner)return;
+      refused=owner;if(person===owner)hideCopies();
+      try{await copies.refuse(owner);}catch{}
+    }
+    async function offerCopy(item){
+      const name=`recording-${item.id}.${item.mime.includes('wav')?'wav':item.mime.includes('mp4')?'m4a':item.mime.includes('ogg')?'ogg':'webm'}`;
+      if(window.NativeFiles?.save)return window.NativeFiles.save(item.blob,name);
+      const url=window.URL.createObjectURL(item.blob),link=document.createElement('a');link.href=url;link.download=name;
+      document.body.append(link);link.click();link.remove();setTimeout(()=>window.URL.revokeObjectURL(url),10000);return true;
+    }
     const recovery=recoveryStore();let restoreBinding,restoring=false,continuousOwned=false,recoveryFree=false,lastConfirmed;
     let captureOriginal;
     function originalAttempt(value){if(captureOriginal?.id===value.id)captureOriginal.attempted=true;try{onOriginalAttempt({id:value.id,binding:value.binding});}catch{}}
@@ -313,6 +417,7 @@ window.VoiceInput = (() => {
       if(old?.discard)old.discard();else if(old && old.state!=='inactive')old.stop();stopTracks();parts=[];bytes=0;phase='idle';notice(message,!!message && message!=='Recording discarded. Nothing was sent.');noticeDismissible=!!message&&!pending;controls();
     }
     function reset() {
+      hideCopies(); // Until the page verifies whose conversation comes next.
       clearStatusTimer();statusAttempts.clear();checking=false;
       restoreBinding=undefined;
       controller?.abort();controller=undefined;pending=undefined;uploading=false;
@@ -368,6 +473,7 @@ window.VoiceInput = (() => {
       onInput(value,frozen.focusVersion,observation);onVisualSent(frozen.visual);onFilesSent(frozen.files);pending=undefined;phase='idle';
       if(!frozen.avatarInterrupt||interruptionDelivered(value)){
         try{await recovery?.remove(frozen);if(recovery)recoveryFree=(await recovery.list()).length===0;}catch{recoveryFree=false;}
+        void keepCopy(value,frozen); // Its words are still to come.
       }
       const receipt=frozen.dictation&&!value.retired&&value.phase!=='retained_unsent'?'Edited message and originals saved.':value.phase==='foreground_captured'?'Voice original saved; its interpretation is pending. No work was started.':value.phase==='foreground'?'Voice original and interpretation saved in the foreground conversation.':value.phase==='answered'?'Recording and automatic transcript saved; answer recorded for the selected question.':value.retired?'This saved recording is no longer eligible to start work.':
         value.phase==='retained_unsent'?'Recording saved; no work was submitted. You can keep writing.':
@@ -381,6 +487,7 @@ window.VoiceInput = (() => {
       if(!continuousOwned&&recovery)void restore();
     }
     function observe(value,message) {
+      void releaseCopy(value);
       if(value.voice?.avatar_interrupt===true&&interruptionDelivered(value)&&recovery&&pending?.id!==value.id){
         const binding=getBinding();
         if(binding&&(!value.binding||value.binding===binding)){
@@ -682,13 +789,12 @@ window.VoiceInput = (() => {
     });
     save?.addEventListener('click',async()=>{
       if(!pending || uploading || !window.URL?.createObjectURL)return;
-      const frozen=pending,name=`recording-${frozen.id}.${frozen.mime.includes('wav')?'wav':frozen.mime.includes('mp4')?'m4a':frozen.mime.includes('ogg')?'ogg':'webm'}`;
+      const frozen=pending;
       if(window.NativeFiles?.save){
-        try {const saved=await window.NativeFiles.save(frozen.blob,name);if(pending===frozen)notice(saved?'Recording copy saved. The original is kept; nothing was resent.':'Save cancelled. The recording is kept; nothing was sent.',true);}
+        try {const saved=await offerCopy(frozen);if(pending===frozen)notice(saved?'Recording copy saved. The original is kept; nothing was resent.':'Save cancelled. The recording is kept; nothing was sent.',true);}
         catch(error){if(pending===frozen)notice(error.message||'Could not save a copy. The recording is kept.',true);}return;
       }
-      const url=window.URL.createObjectURL(frozen.blob),link=document.createElement('a');link.href=url;link.download=name;
-      document.body.append(link);link.click();link.remove();setTimeout(()=>window.URL.revokeObjectURL(url),10000);
+      void offerCopy(frozen);
       notice('Recording copy offered for download. Check its saved status or retry the same original; nothing was resent.',true);
     });
     async function checkStatus(automatic=false){
@@ -721,7 +827,7 @@ window.VoiceInput = (() => {
     window.addEventListener('online',()=>scheduleStatus(true));
     window.addEventListener('nativecapturebackground',()=>{clearStatusTimer();deactivate();});
     window.addEventListener('pagehide',()=>{clearStatusTimer();deactivate();});telegram?.onEvent?.('deactivated',()=>{clearStatusTimer();deactivate();});
-    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
+    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,copiesOf,hideCopies,refuseCopies,keepsCopy:(id,sha)=>!!copyOf(id,sha),saveCopy:async(id,sha)=>{if(copyOf(id,sha))await reread();const item=copyOf(id,sha);if(!item)throw Error('This recording is no longer on this device.');return offerCopy(item);},submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
   }
   return {mount,recoveryStore};
 })();

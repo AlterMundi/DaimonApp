@@ -109,7 +109,17 @@ raises it, so repeating the request after an error is safe. It answers what the
 input status answers. The page orders what it reads by attempt, not by arrival,
 and reads a recording still being transcribed by its id once newer messages
 push it off the list. A Gateway without `voice_again:"v1"` gets no request (409).
-A new transcription uses the server's original.
+A new transcription uses the server's original. The page's own copy is only for
+the person to save, and the card says when there is one. It is one person's, and
+is shown only while the page has verified that person. Whose it is, the receipt
+of its own upload says. It ends when
+`voice.transcription` names it by id and digest, when someone else is verified in
+that browser, when that person's own conversation refuses them (403), after 30
+days, or beyond 16 copies or 20 MiB, oldest first. Nothing unknown ends it: not a
+failed read, nor an expired session (401), which looks the same as a closed one.
+So after signing out elsewhere a recording can stay in that browser's storage,
+unseen in the page, for up to 30 days or until someone else comes in. It lives
+apart from the unfinished recordings and never holds up a new one.
 
 ### Owner-local binding
 

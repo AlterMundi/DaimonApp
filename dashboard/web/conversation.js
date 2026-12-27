@@ -433,7 +433,7 @@ window.Conversation = (() => {
       transcriptPreview.text=value.text;input.value=value.text;
       input.scrollTop=input.scrollHeight;if(value.resumed){input.focus?.();input.setSelectionRange?.(input.value.length,input.value.length);}
     }
-    const microphone = readOnly ? undefined : window.VoiceInput?.mount({api,headers,beforeOriginal:hostSurface?value=>hostSurface.prepare(value):undefined,onOriginalAttempt:value=>hostSurface?.attempt?.(value),onOriginalDiscard:value=>hostSurface?.discard?.(value),getBinding:()=>binding,onTranscript:previewTranscript,canEditDraft:()=>lastVoiceCapabilities?.can_download_files===true,onTiming:(id,stage,detail)=>{timing?.mark(id,stage,detail);hostSurface?.status({id,phase:stage},true);},startRead:()=>++inputObservation,onInput:(value,version,observation=++inputObservation)=>{observeInstructions(value,observation);if(editedPreview?.id===value.id&&editedPreview.binding===binding){if(draft.value===editedPreview.text)draft.value=editedPreview.draft;editedPreview=undefined;}hostSurface?.status(value);retainedCorrection(value);voiceSession?.release(value.id);voiceMode?.update({sent:true});inputCard(value);if(timeline)timeline.scrollTop=timeline.scrollHeight;if(version===focusVersion)clearFocus();},getReply:()=>{const reference=inputReference();return reference&&({reference,version:focusVersion});},getPlayback:()=>playbackContext(true),getTranscriptionProfile:()=>conversationServices==='openai'?(lastVoiceCapabilities?.can_openai_live_result?'openai-live':'openai'):(lastVoiceCapabilities?.can_previous_live_result?'previous-live':lastVoiceCapabilities?.voice_services_default==='openai'?'previous':undefined),canFinalizeOpenAIFile:()=>lastVoiceCapabilities?.can_openai_conversation===true,getCaptureQuestions:()=>canLimitCaptureQuestions?requestControls.captureQuestions():undefined,getFiles:()=>attachedFiles?.capture(),onFilesSent:refs=>attachedFiles?.consumed(refs),getVisual:()=>visual?.captureForVoice?visual.captureForVoice():visual?.capture(),onVisualSent:reference=>visual?.consumed(reference),pauseAudio:beginVoiceCapture,getLevelSink:value=>hostSurface?.microphoneSink(value),onLevel:value=>{if(!value)hostSurface?.silenceMicrophone();presentState({inputLevel:value});},onActivity:(value,detail)=>{captureBusy=voiceMode?.active&&voiceModePrevious?.continuous?!!voiceSession?.floor:value;presentState({capture:detail?.phase,uploading:detail?.uploading,transcribing:detail?.transcribing,pending:detail?.pending,message:detail?.message,remaining:detail?.remaining});if(!captureBusy){if(voiceEnabled && active?.interrupted)toggle.disabled=!blobUrl;drainVoice();}},unauthorized:failed,telegram,onLocalDiscard:id=>voiceSession?.release(id)});
+    const microphone = readOnly ? undefined : window.VoiceInput?.mount({api,headers,onKept:id=>{const card=inputs.get(id);if(card){card.status.textContent=phaseText(card.value);renderVoiceAgain(card);}},beforeOriginal:hostSurface?value=>hostSurface.prepare(value):undefined,onOriginalAttempt:value=>hostSurface?.attempt?.(value),onOriginalDiscard:value=>hostSurface?.discard?.(value),getBinding:()=>binding,onTranscript:previewTranscript,canEditDraft:()=>lastVoiceCapabilities?.can_download_files===true,onTiming:(id,stage,detail)=>{timing?.mark(id,stage,detail);hostSurface?.status({id,phase:stage},true);},startRead:()=>++inputObservation,onInput:(value,version,observation=++inputObservation)=>{observeInstructions(value,observation);if(editedPreview?.id===value.id&&editedPreview.binding===binding){if(draft.value===editedPreview.text)draft.value=editedPreview.draft;editedPreview=undefined;}hostSurface?.status(value);retainedCorrection(value);voiceSession?.release(value.id);voiceMode?.update({sent:true});inputCard(value);if(timeline)timeline.scrollTop=timeline.scrollHeight;if(version===focusVersion)clearFocus();},getReply:()=>{const reference=inputReference();return reference&&({reference,version:focusVersion});},getPlayback:()=>playbackContext(true),getTranscriptionProfile:()=>conversationServices==='openai'?(lastVoiceCapabilities?.can_openai_live_result?'openai-live':'openai'):(lastVoiceCapabilities?.can_previous_live_result?'previous-live':lastVoiceCapabilities?.voice_services_default==='openai'?'previous':undefined),canFinalizeOpenAIFile:()=>lastVoiceCapabilities?.can_openai_conversation===true,getCaptureQuestions:()=>canLimitCaptureQuestions?requestControls.captureQuestions():undefined,getFiles:()=>attachedFiles?.capture(),onFilesSent:refs=>attachedFiles?.consumed(refs),getVisual:()=>visual?.captureForVoice?visual.captureForVoice():visual?.capture(),onVisualSent:reference=>visual?.consumed(reference),pauseAudio:beginVoiceCapture,getLevelSink:value=>hostSurface?.microphoneSink(value),onLevel:value=>{if(!value)hostSurface?.silenceMicrophone();presentState({inputLevel:value});},onActivity:(value,detail)=>{captureBusy=voiceMode?.active&&voiceModePrevious?.continuous?!!voiceSession?.floor:value;presentState({capture:detail?.phase,uploading:detail?.uploading,transcribing:detail?.transcribing,pending:detail?.pending,message:detail?.message,remaining:detail?.remaining});if(!captureBusy){if(voiceEnabled && active?.interrupted)toggle.disabled=!blobUrl;drainVoice();}},unauthorized:failed,telegram,onLocalDiscard:id=>voiceSession?.release(id)});
     document.body.classList.toggle("standalone-conversation",standalone);
     const timeline = standalone ? $("#conversation-timeline") : undefined;
     const headerBehavior=timeline?window.ConversationHeader?.mount({timeline}):undefined;
@@ -1126,7 +1126,7 @@ window.Conversation = (() => {
     })[phase]??"";
     const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? portableDeliveryText(writtenOf(value.id)?.portable_phase) ?? retainedText(value.phase) : value.retired ? "Saved from an earlier conversation binding."
       // A recording without words was delivered to nobody yet, whoever it is for.
-      : value.voice&&value.voice_again&&value.phase==="preparation_unconfirmed" ? voiceAgainText(value.voice_again)
+      : value.voice&&value.voice_again&&value.phase==="preparation_unconfirmed" ? voiceAgainText(value.voice_again,microphone?.keepsCopy?.(value.id,value.voice.audio_sha256)===true)
       : value.voice&&value.target==="claude"&&value.phase==="preparing" ? "Confirming transcript…"
       // Gateway may take it up again after the limit or not: say what holds in both.
       : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit,value.target==="claude"&&["claude_rejected","retained_unsent"].includes(value.phase))
@@ -1139,7 +1139,7 @@ window.Conversation = (() => {
           journaled:"Sent to your conversation. Its answer will appear here.", retained_unsent:"Saved; not sent.", uncertain:"Saved; delivery unconfirmed. Check status."})[value.phase]
         || "Submission unconfirmed. Check status before sending this message again.";
     // Why a recording has no words, and why it cannot be transcribed again now.
-    function voiceAgainText(again) {
+    function voiceAgainText(again,held) {
       const failed={timeout:"The transcription took too long.",network:"The transcription service could not be reached.",quota:"The transcription service reached its usage limit.",
         refusal:"The transcription service refused it.",silence:"No words were heard in it."}[again.failure?.class]||"It could not be transcribed.";
       const refused=again.offered===true?"":{preparing:" It is being transcribed.",silence:" It has no sound, so there is nothing to transcribe.",
@@ -1148,8 +1148,8 @@ window.Conversation = (() => {
         owner_unreadable:" The conversation cannot take it right now. Check its status in a while.",not_configured:" No transcription service is set up for it.",
         attachment_missing:" A picture or file sent with it is gone, so it cannot be transcribed again.",live_receipt_missing:" It was transcribed while you spoke and those words did not arrive. It cannot be transcribed again.",
         live_voice:" Recover it from the voice conversation."}[again.why_not]||" It cannot be transcribed again now.";
-      if(again.why_not==="original_missing")return `This recording was not sent: it has no words. ${failed} Its audio is no longer on the server. To send it, record it again.`;
-      return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}`;
+      if(again.why_not==="original_missing")return `This recording was not sent: it has no words. ${failed} Its audio is no longer on the server${held?". The copy on this device is the only one left. Press Save a copy to keep it.":", and there is no copy on this device. To send it, record it again."}`;
+      return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}${held?" A copy is also kept on this device.":""}`;
     }
     function subscriptionLimitText(limit,untaken=false) {
       const window=limit.window==="five_hour" ? "5-hour usage limit"
@@ -1314,6 +1314,7 @@ window.Conversation = (() => {
       const value=card.value,waiting=!!value.voice&&value.phase==="preparation_unconfirmed";
       card.voiceAgain.hidden=readOnly||value.read_only===true||!waiting||value.voice_again?.offered!==true||!card.voiceEntry||card.voiceEntry!==binding;
       card.voiceAgain.disabled=!!card.voiceAgainBusy;
+      card.voiceCopy.hidden=readOnly||!waiting||microphone?.keepsCopy?.(value.id,value.voice.audio_sha256)!==true;
     }
     const composerCheck=$("#conversation-send-check");
     function syncComposerRecovery(){
@@ -1448,7 +1449,7 @@ window.Conversation = (() => {
         const text = node("div", "", "reply-text"), status = node("p", "", "reply-status");
         const check = node("button", "Check status / read message"); check.type = "button";
         const retry = node("button", "Retry this same message"); retry.type = "button"; retry.hidden = true;
-        const actions = node("div", undefined, "reply-actions"); const voiceAgain=node("button","Transcribe again");voiceAgain.type="button";voiceAgain.hidden=true;actions.append(check,retry);const copy=copyButton(async()=>{
+        const actions = node("div", undefined, "reply-actions"); const voiceAgain=node("button","Transcribe again"),voiceCopy=node("button","Save a copy");for(const button of [voiceAgain,voiceCopy]){button.type="button";button.hidden=true;}actions.append(check,retry);const copy=copyButton(async()=>{
           const selected=card.value,owned=inputGeneration;
           const valid=()=>inputGeneration===owned && inputs.get(selected.id)===card;
           if(!valid())throw Error("Message changed. Try again.");
@@ -1489,7 +1490,7 @@ window.Conversation = (() => {
         box.dataset.inputId=value.id;
         const time=node("time",undefined,"message-time");
         box.append(text,status,actions,routeBox,imageButton,imageView,...(timeline?[]:[trace]),time);
-        card = {box,text,time,actions,voiceAgain,imageButton,imageView,status,check,retry,value,observed,continueButton,routeBox,select,routeButton,routeNote,trace,traceSummary,traceState,traceContent,traceRefresh,traceText:new Map()};
+        card = {box,text,time,actions,voiceAgain,voiceCopy,imageButton,imageView,status,check,retry,value,observed,continueButton,routeBox,select,routeButton,routeNote,trace,traceSummary,traceState,traceContent,traceRefresh,traceText:new Map()};
         trace.addEventListener("toggle",()=>trace.open&&readTrace(card));
         traceRefresh.addEventListener("click",()=>readTrace(card));
         continueButton.addEventListener("click",()=>card.value.continuation&&selectFocus(card.value.continuation,`#${card.value.routing?.label||"session"}`));
@@ -1528,7 +1529,7 @@ window.Conversation = (() => {
             if (e.status === 401 || e.status === 403) failed(e);
           } finally {card.retryBusy=false;renderRetry(card);}
         });
-        actions.append(voiceAgain);
+        actions.append(voiceAgain,voiceCopy);
         voiceAgain.addEventListener("click", async () => {
           if (voiceAgain.hidden || card.voiceAgainBusy) return;
           const owned = inputGeneration, observation = ++inputObservation, again=card.value.voice_again;
@@ -1542,6 +1543,12 @@ window.Conversation = (() => {
             status.textContent = phaseText(card.value) + (card.value.phase==="preparation_unconfirmed"&&card.value.voice_again?.offered===true?" The request was not confirmed. You can press again: it is not transcribed twice.":"");
             if (e.status === 401 || e.status === 403) failed(e);
           } finally {card.voiceAgainBusy=false;renderVoiceAgain(card);}
+        });
+        voiceCopy.addEventListener("click", async () => {
+          voiceCopy.disabled=true;
+          try {if(await microphone.saveCopy(card.value.id,card.value.voice?.audio_sha256))status.textContent=phaseText(card.value)+" A copy was offered on this device.";}
+          catch(e) {status.textContent=phaseText(card.value)+" "+(e.message||"Could not save a copy.");}
+          finally {voiceCopy.disabled=false;}
         });
       }
       // Gateway names the entry on the page, or as the tuple of a direct receipt.
@@ -1656,12 +1663,16 @@ window.Conversation = (() => {
     }
     async function inputPage(before = 0, direction = "before", remember = true) {
       const owned = inputGeneration, observation = ++inputObservation;
-      const result = await api(gatewayClient().list({before,direction,draft:!!draftState&&before===0&&direction==='before'}));
+      const reader=inputEntryBinding?.[0];
+      let result;
+      try{result = await api(gatewayClient().list({before,direction,draft:!!draftState&&before===0&&direction==='before'}));}
+      catch(error){if(error.status===403&&reader!==undefined)void microphone?.refuseCopies?.(String(reader));throw error;}
       if (owned !== inputGeneration) return;
       if (result.binding !== binding) throw new Error("Conversation changed. Refresh before sending.");
       if (inputBinding && inputBinding !== result.binding) {resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();}
       inputBinding = result.binding;
       inputEntryBinding = Array.isArray(result.entry_binding)&&result.entry_binding.length===4?result.entry_binding:undefined;
+      if(inputEntryBinding)void microphone?.copiesOf?.(String(inputEntryBinding[0]));
       observeInstructions(result,observation);
       setCsrf(result.csrf);routingChoices=result.routing_choices||[];
       if(draftState && result.conversation_draft)draftState.bind(result.conversation_draft.owner,binding,hostedTopic);
@@ -2293,7 +2304,7 @@ window.Conversation = (() => {
         hostSurface?.disconnect();draftState?.bind();avatarWorkshop?.reset();
         onUnauthorized?.(error);
         workspace?.reset();clearFiles();
-        pause("access");stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
+        pause("access");stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); microphone?.hideCopies?.(); visual?.reset();attachedFiles?.reset();
         $("#conversation-answers").replaceChildren();
         $("#conversation-results").replaceChildren();
       } else if(!keepNative&&!(standalone && voiceEnabled && !voiceSuspended && transientConnectionError(error)))pause("observation");
