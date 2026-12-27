@@ -133,6 +133,12 @@ pub struct ConversationInput {
     /// Operator trace only; ordinary submission responses intentionally omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_failure: Option<crate::voice::VoiceFailureDiagnostic>,
+    /// The bounded reason of that failure, for the person's own answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_failure_cause: Option<crate::voice::VoiceFailureCause>,
+    /// New transcriptions of this clip the person asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_asked_again: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ConversationReply>,
     /// Text digest of an exact owned result observed at original capture.
@@ -639,7 +645,7 @@ fn trace_original_on(
         bail!("Input belongs to another conversation");
     }
     Ok(
-        json!({"id":input.id,"text":input.text,"voice_failure":input.voice_failure,"voice":input.voice.as_ref().map(|v|json!({"audio_sha256":v.audio_sha256,"mime":v.mime,"capture_stop":v.capture_stop})),"phase":input.phase,"retired":input.retired,"routing":input.routing,"channel_kind":"conversation","source_event":input.id,"update_id":null}),
+        json!({"id":input.id,"text":input.text,"voice_failure":input.voice_failure,"voice_failure_cause":input.voice_failure_cause,"voice":input.voice.as_ref().map(|v|json!({"audio_sha256":v.audio_sha256,"mime":v.mime,"capture_stop":v.capture_stop})),"phase":input.phase,"retired":input.retired,"routing":input.routing,"channel_kind":"conversation","source_event":input.id,"update_id":null}),
     )
 }
 
@@ -670,6 +676,45 @@ pub(super) fn eligible_carried_on(
         bail!("Tribu ingress is paused");
     }
     eligible_binding_carried_on(conn, input, carried)
+}
+
+/// Fixed words, for the person's client. A clip without sound is told as such:
+/// the same bytes would give the same silence.
+fn voice_again_refusal_on(
+    conn: &Connection,
+    input: &ConversationInput,
+) -> Result<Option<&'static str>> {
+    let Some(voice) = &input.voice else {
+        return Ok(Some("not_a_voice"));
+    };
+    Ok(if voice.transcription.is_some() {
+        Some("transcribed")
+    } else if input.phase == "preparing" {
+        Some("preparing")
+    } else if input.foreground_dialogue.is_some() || voice.avatar_interrupt == Some(true) {
+        Some("live_voice")
+    } else if input.phase != "preparation_unconfirmed" {
+        Some("not_failed")
+    } else if input
+        .voice_failure
+        .as_ref()
+        .is_some_and(|f| f.stage == crate::voice::VoiceFailureStage::AudioSignal)
+    {
+        Some("silence")
+    } else if input.retired
+        || super::presentation::entry_on(conn, input.human, input.entry)?
+            != (input.session, input.native.clone())
+    {
+        Some("conversation_changed")
+    } else if super::stopping::fenced_on(conn, input.entry)?
+        || super::maintenance_writer_held_on(conn, input.entry)?
+    {
+        Some("held")
+    } else if validate_source_attachments(conn, input).is_err() {
+        Some("attachment_missing")
+    } else {
+        None
+    })
 }
 
 pub(super) fn eligible_binding_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
@@ -800,7 +845,7 @@ impl Store {
             WHEN ((OLD.codex_thread_id IS NOT NULL AND OLD.codex_thread_id IS NOT NEW.codex_thread_id)
                 OR NEW.force_fresh_thread=1 OR OLD.creator_user_id!=NEW.creator_user_id)
               AND NOT ({continuity}) BEGIN
-            UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=NEW.id AND phase IN ('preparing','retained','queued','awaiting_target'); END;
+            UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=NEW.id AND phase IN ('preparing','preparation_unconfirmed','retained','queued','awaiting_target'); END;
             CREATE TRIGGER IF NOT EXISTS conversation_focus_session_deleted AFTER DELETE ON sessions BEGIN
             UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=OLD.id AND phase IN ('preparing','retained','queued','awaiting_target'); END; COMMIT;"))?;
         let recovery = conn.unchecked_transaction()?;
@@ -1778,6 +1823,8 @@ impl Store {
             capture_questions,
             voice: voice.clone(),
             voice_failure: None,
+            voice_failure_cause: None,
+            voice_asked_again: None,
             reply,
             reply_text_sha256,
             playback,
@@ -1859,6 +1906,39 @@ impl Store {
         binding: &str,
         id: &str,
     ) -> Result<(ConversationInput, bool)> {
+        self.voice_claim(human, entry, binding, id, None)
+    }
+
+    /// The person asked for a new transcription of exactly this clip. One
+    /// request claims the failed original, under its id and digest; a second
+    /// one finds it claimed. What the earlier attempt left is kept in the audit.
+    pub fn conversation_voice_again(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        audio_sha256: &str,
+    ) -> Result<(ConversationInput, bool)> {
+        self.voice_claim(human, entry, binding, id, Some(audio_sha256))
+    }
+
+    /// Why this failed clip is not offered a new transcription, if it is not.
+    pub fn conversation_voice_again_refusal(
+        &self,
+        input: &ConversationInput,
+    ) -> Result<Option<&'static str>> {
+        voice_again_refusal_on(&self.conn.lock().expect("store mutex poisoned"), input)
+    }
+
+    fn voice_claim(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        again: Option<&str>,
+    ) -> Result<(ConversationInput, bool)> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let (session, _) = super::presentation::entry_on(&tx, human, entry)?;
@@ -1866,6 +1946,35 @@ impl Store {
             bail!("Entry changed before voice recovery");
         }
         let mut input = read_on(&tx, id, human)?;
+        if let Some(audio_sha256) = again {
+            if input.entry != entry
+                || input
+                    .voice
+                    .as_ref()
+                    .is_none_or(|v| v.audio_sha256 != audio_sha256)
+            {
+                bail!("A new transcription requires the same voice original");
+            }
+            if voice_again_refusal_on(&tx, &input)?.is_some() {
+                return Ok((input, false));
+            }
+            // Asked now: a Stop of before this request does not hold it.
+            input.epoch = super::stopping::admission_epoch_on(&tx, entry)?;
+            let asked = input.voice_asked_again.unwrap_or(0).saturating_add(1);
+            input.voice_asked_again = Some(asked);
+            tx.execute(
+                "INSERT INTO audit_log(actor_user_id,action,details_json,created_at)
+                 VALUES(?1,'conversation_voice_again',?2,?3)",
+                params![
+                    human,
+                    serde_json::json!({"original":id,"audio_sha256":audio_sha256,"asked":asked,
+                        "earlier_failure":input.voice_failure.take(),
+                        "earlier_cause":input.voice_failure_cause.take()})
+                    .to_string(),
+                    now_string()
+                ],
+            )?;
+        }
         eligible_binding_on(&tx, &input)?;
         if input.entry != entry
             || input.session != session
@@ -2018,6 +2127,7 @@ impl Store {
                 interrupted: false,
                 completed_only: false,
             },
+            None,
         )
     }
 
@@ -2026,8 +2136,9 @@ impl Store {
         human: i64,
         id: &str,
         diagnostic: &crate::voice::VoiceFailureDiagnostic,
+        cause: Option<&crate::voice::VoiceFailureCause>,
     ) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE conversation_inputs SET doc=CASE WHEN json_type(doc,'$.voice_failure') IS NULL THEN json_set(doc,'$.voice_failure',json(?4)) ELSE doc END,phase=CASE WHEN phase='preparing' THEN 'preparation_unconfirmed' WHEN phase IN ('retained','queued') THEN 'retained_unsent' ELSE phase END WHERE id=?1 AND human_id=?2 AND phase IN ('preparing','retained','queued','retained_unsent','uncertain') AND instance_id=?3",params![id,human,self.instance_id,serde_json::to_string(diagnostic)?])?;
+        self.conn.lock().expect("store mutex poisoned").execute("UPDATE conversation_inputs SET doc=CASE WHEN json_type(doc,'$.voice_failure') IS NULL THEN json_patch(doc,json_object('voice_failure',json(?4),'voice_failure_cause',json(?5))) ELSE doc END,phase=CASE WHEN phase='preparing' THEN 'preparation_unconfirmed' WHEN phase IN ('retained','queued') THEN 'retained_unsent' ELSE phase END WHERE id=?1 AND human_id=?2 AND phase IN ('preparing','retained','queued','retained_unsent','uncertain') AND instance_id=?3",params![id,human,self.instance_id,serde_json::to_string(diagnostic)?,serde_json::to_string(&cause)?])?;
         Ok(())
     }
 
@@ -2294,7 +2405,7 @@ impl Store {
         Ok(json!({"schema":"telecodex.conversation-trace/v1","id":id,
             "entry_binding":[human,entry,session,native],"text":original["text"].as_str().unwrap_or_default().chars().take(2048).collect::<String>(),
             "text_next_offset":(original["text"].as_str().unwrap_or_default().chars().count()>2048).then_some(2048),
-            "voice":original["voice"],"voice_failure":original["voice_failure"],"phase":original["phase"],"retired":original["retired"],"routing":original["routing"],
+            "voice":original["voice"],"voice_failure":original["voice_failure"],"voice_failure_cause":original["voice_failure_cause"],"phase":original["phase"],"retired":original["retired"],"routing":original["routing"],
             "answer":answer.map(|a|json!({"id":a["id"],"revision":a["revision"],"recorded":true})),
             "routes":routes,"read_only":true,"result_pages":"v1",
             "evidence":"Forwarded originals are exact retained controller text, not reconstructed native relay envelopes. Native acceptance and worker coverage declarations are separate evidence."}))
@@ -4268,7 +4379,7 @@ mod tests {
                 completed_only: false,
             };
             store
-                .conversation_voice_fail_diagnostic(101, &id, &diagnostic)
+                .conversation_voice_fail_diagnostic(101, &id, &diagnostic, None)
                 .unwrap();
             assert!(
                 store
@@ -4278,7 +4389,7 @@ mod tests {
                     .is_none()
             );
             store
-                .conversation_voice_fail_diagnostic(100, &id, &diagnostic)
+                .conversation_voice_fail_diagnostic(100, &id, &diagnostic, None)
                 .unwrap();
             store
                 .conversation_voice_fail_diagnostic(
@@ -4289,6 +4400,7 @@ mod tests {
                         interrupted: false,
                         completed_only: false,
                     },
+                    None,
                 )
                 .unwrap();
             let input = store.conversation_input_read(100, key, &id).unwrap();
@@ -4377,6 +4489,133 @@ mod tests {
         );
         let conn = store.conn.lock().unwrap();
         assert_eq!(conn.query_row("SELECT count(*) FROM original_ingress_order WHERE channel='conversation' AND event_id=?1",[&id],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
+
+    #[test]
+    fn a_failed_clip_is_transcribed_again_when_the_person_asks_and_only_once() {
+        use crate::voice::{
+            VoiceFailureCause as F, VoiceFailureClass as C, VoiceFailureDiagnostic as D,
+            VoiceFailureStage as S,
+        };
+        let (_file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        let digest = clip().audio_sha256;
+        let again = |human, binding: &str, digest: &str| {
+            store.conversation_voice_again(human, key, binding, &id, digest)
+        };
+        let refusal = || {
+            let input = store.conversation_input_read(100, key, &id).unwrap();
+            store.conversation_voice_again_refusal(&input).unwrap()
+        };
+        let fail = |stage, class| {
+            store
+                .conversation_voice_fail_diagnostic(
+                    100,
+                    &id,
+                    &D {
+                        stage,
+                        interrupted: false,
+                        completed_only: false,
+                    },
+                    Some(&F {
+                        class,
+                        exit_status: Some(1),
+                    }),
+                )
+                .unwrap();
+        };
+        store
+            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
+            .unwrap();
+        assert_eq!(refusal(), Some("preparing"));
+        fail(S::TranscriptionCommand, C::Network);
+        assert_eq!(refusal(), None);
+        assert!(again(101, &binding, &digest).is_err());
+        assert!(again(100, "wrong", &digest).is_err());
+        assert!(again(100, &binding, &"0".repeat(64)).is_err());
+        // A Stop of before the request does not hold what the person asks now.
+        store
+            .save_bot_state("stop_admission_epoch:100", "later")
+            .unwrap();
+        assert!(
+            store
+                .conversation_voice_resume(100, key, &binding, &id)
+                .is_err()
+        );
+        let (claimed, fresh) = again(100, &binding, &digest).unwrap();
+        assert!(fresh && claimed.phase == "preparing" && claimed.voice_failure.is_none());
+        assert!(!again(100, &binding, &digest).unwrap().1);
+        // The new attempt's own reason replaces the earlier one, kept in the audit.
+        fail(S::TranscriptionCommand, C::Quota);
+        let failed = store.conversation_input_read(100, key, &id).unwrap();
+        assert_eq!(failed.voice_failure_cause.unwrap().class, C::Quota);
+        assert_eq!(failed.voice_asked_again, Some(1));
+        assert!(again(100, &binding, &digest).unwrap().1);
+        store
+            .conversation_voice_commit(100, &id, "Its words", voice_proof(&id))
+            .unwrap();
+        assert_eq!(refusal(), Some("transcribed"));
+        assert!(!again(100, &binding, &digest).unwrap().1);
+        // Delivery not confirmed: the words are kept, the clip is not taken again.
+        fail(S::NativeAdmission, C::Other);
+        let (kept, fresh) = again(100, &binding, &digest).unwrap();
+        assert!(!fresh && kept.phase == "retained_unsent" && kept.text == "Its words");
+        let conn = store.conn.lock().unwrap();
+        let audit: Vec<String> = conn
+            .prepare("SELECT details_json FROM audit_log WHERE action='conversation_voice_again' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(audit.len(), 2);
+        assert!(audit[0].contains("network") && audit[1].contains("quota"));
+    }
+
+    #[test]
+    fn a_clip_that_cannot_be_transcribed_again_says_why() {
+        use crate::voice::{VoiceFailureDiagnostic as D, VoiceFailureStage as S};
+        for reason in ["silence", "conversation_changed"] {
+            let (_file, store, key, binding) = setup();
+            let id = Uuid::now_v7().to_string();
+            store
+                .conversation_voice_capture(100, key, &binding, &id, clip(), true)
+                .unwrap();
+            store
+                .conversation_voice_fail_diagnostic(
+                    100,
+                    &id,
+                    &D {
+                        stage: if reason == "silence" {
+                            S::AudioSignal
+                        } else {
+                            S::TranscriptionCommand
+                        },
+                        interrupted: false,
+                        completed_only: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            if reason == "conversation_changed" {
+                store.set_session_codex_thread(key, "other-native").unwrap();
+            }
+            let page = store.conversation_input_page(100, key, 0, true).unwrap();
+            let (input, fresh) = store
+                .conversation_voice_again(
+                    100,
+                    key,
+                    page["binding"].as_str().unwrap(),
+                    &id,
+                    &clip().audio_sha256,
+                )
+                .unwrap();
+            assert!(!fresh && input.phase == "preparation_unconfirmed");
+            assert_eq!(
+                store.conversation_voice_again_refusal(&input).unwrap(),
+                Some(reason)
+            );
+        }
     }
 
     #[test]

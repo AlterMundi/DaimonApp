@@ -37,14 +37,15 @@ def qualify(binary, stop_reason="duration_limit", profile=False, default=False):
         for topic in (7,8,1):
             j.admit('Seed owned native context',topic=topic);j.wait(lambda:j.has('Initial goal turn delivered.',topic));j.idle()
         j.stop()
-        transcriber=j.root/'asr.py';transcriber.write_text('''import hashlib,json,pathlib,sys,time
+        transcriber=j.root/'asr.py';transcriber.write_text('''import hashlib,json,os,pathlib,sys,time
 root=pathlib.Path(sys.argv[1]);digest=hashlib.sha256(pathlib.Path(sys.argv[-1]).read_bytes()).hexdigest()
 item=json.loads((root/'transcripts.json').read_text())[digest]
 if '--completed-only' in sys.argv:
     result=root/('completed-'+digest+'.json')
     if not result.exists():sys.exit(2)
     print(result.read_text());sys.exit(0)
-if item.get('fail'):sys.exit(2)
+if item.get('fail'):print(json.dumps({'cause':item['fail'],'detail':'private words'}));sys.exit(2)
+if item.get('again') and os.environ.get('DAIMON_VOICE_NEW_ATTEMPT')!='1':sys.exit(3)
 with (root/'asr-calls').open('a') as output:output.write(digest+'\\n')
 while item.get('hold') and not (root/('release-'+digest)).exists():time.sleep(.02)
 print(json.dumps({'text':item['text'],'final':True}))
@@ -134,9 +135,15 @@ print(json.dumps({'text':item['text'],'final':True}))
         trace=client.get('/api/interaction/inputs/'+silent_id+'/trace',headers=headers)
         assert trace.status_code==200,trace.text
         assert trace.json()['voice_failure']=={'stage':'audio_signal','interrupted':False,'completed_only':False}
+        nothing={'offered':False,'why_not':'silence','asked':0,'failure':{'class':'silence','exit_status':None}}
+        assert status(silent_id)['voice_again']==nothing
+        def again(ident,digest):
+            return j.read('input','voice','recover',json.dumps({'binding':binding,'id':ident,'again':True,'audio_sha256':digest}))
+        again(silent_id,hashlib.sha256(silent).hexdigest())
+        assert status(silent_id)['voice_again']==nothing,'Silence is told, never tried again'
         # Failed originals recover only already completed text, preserving order/identity.
         recovery_data=audio(610);recovery_digest=register(recovery_data,'Recovered original')
-        transcripts[recovery_digest]['fail']=True
+        transcripts[recovery_digest]['fail']='network'
         (j.root/'transcripts.json').write_text(json.dumps(transcripts))
         recovery_id,r=upload(recovery_data,stop=stop_reason);assert r.status_code==200
         j.wait(lambda:status(recovery_id)['phase']=='preparation_unconfirmed')
@@ -157,13 +164,43 @@ print(json.dumps({'text':item['text'],'final':True}))
         recover();assert calls()==before_calls
         # The additional accepted original is real fixture work, not another upload.
         assert len(j.packets)==3
+        # The person asks for a new transcription of the same kept original:
+        # one request takes it, a second one finds it taken, and it is
+        # delivered once. Its reason is told as a class, without its words.
+        again_data=audio(630);again_digest=register(again_data,'Words of the second attempt.')
+        transcripts[again_digest]['fail']='quota'
+        (j.root/'transcripts.json').write_text(json.dumps(transcripts))
+        again_id,r=upload(again_data);assert r.status_code==200
+        kept=Path(str(j.root/'state.sqlite')+'.voice')/again_id
+        def failed(asked,cause):
+            j.wait(lambda:status(again_id)['phase']=='preparation_unconfirmed')
+            expected={'offered':True,'why_not':None,'asked':asked,'failure':{'class':cause,'exit_status':2}}
+            assert status(again_id)['voice_again']==expected
+            page=client.get('/api/interaction/inputs',headers=headers).json()
+            assert next(i for i in page['items'] if i['id']==again_id)['voice_again']==expected
+            assert kept.read_bytes()==again_data and 'private words' not in json.dumps(page)
+        failed(0,'quota')
+        transcripts[again_digest]['fail']='timeout';(j.root/'transcripts.json').write_text(json.dumps(transcripts))
+        again(again_id,again_digest);failed(1,'timeout')
+        transcripts[again_digest].update(fail=False,again=True,hold=True);(j.root/'transcripts.json').write_text(json.dumps(transcripts))
+        kept.rename(j.root/'aside');again(again_id,again_digest)
+        assert status(again_id)['voice_again']['why_not']=='original_missing' and status(again_id)['voice_again']['asked']==1
+        (j.root/'aside').rename(kept)
+        for _ in range(3):again(again_id,again_digest)
+        assert status(again_id)['voice_again']=={'offered':False,'why_not':'preparing','asked':2,'failure':None}
+        j.wait(lambda:again_digest in calls());(j.root/('release-'+again_digest)).touch()
+        j.wait(lambda:status(again_id)['phase']=='accepted')
+        done=status(again_id);assert done['text']=='Words of the second attempt.' and 'voice_again' not in done
+        assert done['voice']['transcription']['audio_sha256']==again_digest and not kept.exists()
+        again(again_id,again_digest);assert upload(again_data,again_id)[1].json()['new_input'] is False
+        assert calls().count(again_digest)==1 and len(j.packets)==4
         # Restoring a revoked grant cannot revive an in-flight voice capture.
         data2=audio(660);digest2=register(data2,'Must not run after authority retirement',True)
         retired,r=upload(data2);assert r.status_code==200;j.wait(lambda:digest2 in calls())
         with sqlite3.connect(j.root/'state.sqlite') as db:
             db.execute('UPDATE users SET allowed=0 WHERE tg_user_id=100');db.execute('UPDATE users SET allowed=1 WHERE tg_user_id=100')
         (j.root/('release-'+digest2)).touch();j.wait(lambda:status(retired)['phase']=='preparation_unconfirmed')
-        assert status(retired)['retired'] and len(j.packets)==3
+        assert status(retired)['retired'] and len(j.packets)==4
         # Grant restoration creates a new browser binding. An old tab cannot
         # capture input with its retired generation, even for the same UUID.
         stale=upload(data2,retired)[1];assert stale.status_code==503,stale.text
@@ -174,13 +211,14 @@ print(json.dumps({'text':item['text'],'final':True}))
         binding=current.json()['binding']
         repeated=upload(data2,retired)[1];assert repeated.status_code==200,repeated.text
         assert repeated.json()['new_input'] is False and repeated.json()['retired']
-        assert calls().count(digest2)==1 and len(j.packets)==3
+        assert calls().count(digest2)==1 and len(j.packets)==4
         # Restart closes only fixture processes, retaining uncertainty without ASR/native replay.
         data3=audio(770);digest3=register(data3,'Never replay after restart',True)
         interrupted,r=upload(data3);assert r.status_code==200;j.wait(lambda:digest3 in calls())
         j.stop();j.start();j.wait_control_socket(j.socket)
         assert status(interrupted)['phase']=='preparation_unconfirmed'
         assert upload(data3,interrupted)[1].json()['new_input'] is False and calls().count(digest3)==1
+        assert status(interrupted)['voice_again']=={'offered':True,'why_not':None,'asked':0,'failure':None}
         assert not j.messages,'Canonical microphone fabricated Telegram publication'
         print('PASS committed browser voice: actual HTTP/owner/SQLite/decoder/native, one retained clip identity, final ASR only, source order before later text, attributed worker routing, silence, duplicate/changed upload, grant ABA and restart without replay; zero models.')
     finally:

@@ -2127,6 +2127,94 @@ async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
     assert_eq!(spoken(None)["client"], json!({"surface": "voice"}));
 }
 
+/// #2045: a clip that failed while this engine had the conversation, and that
+/// the person asks to transcribe again once the new core has it: one call, one
+/// message there, whatever they press.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_clip_transcribed_again_reaches_the_engine_that_has_the_conversation_once() {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+    let (mut app, db, dir, mut driver) = general_on(Engine::Old);
+    let calls = dir.path().join("calls");
+    let script = format!(
+        r#"echo call >> '{}'
+[ "$DAIMON_VOICE_NEW_ATTEMPT" = 1 ] || {{ echo '{{"cause":"network"}}'; exit 1; }}
+echo '{{"text":"lo que dije","final":true}}'"#,
+        calls.display()
+    );
+    Arc::get_mut(&mut app.shared).unwrap().config.voice = Some(
+        serde_json::from_value(
+            json!({"transcription_command": ["/bin/sh", "-c", script, "voice"],
+            "transcriber_label": "fixture"}),
+        )
+        .unwrap(),
+    );
+    let id = uuid::Uuid::now_v7().to_string();
+    let kept = std::path::PathBuf::from(format!("{}.voice", db.path().display()));
+    std::fs::create_dir(&kept).unwrap();
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let clip = kept.join(&id);
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.2"])
+        .args(["-f", "wav"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::set_permissions(&clip, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let digest = format!("{:x}", sha2::Sha256::digest(std::fs::read(&clip).unwrap()));
+    let command = |text: String| {
+        let app = app.clone();
+        async move { conversation_inputs::command_input(&app, 100, &text).await }
+    };
+    let settled = || async {
+        for _ in 0..200 {
+            let status = command(format!("status {id}")).await.unwrap();
+            if status["phase"] != "preparing" {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the preparation did not end");
+    };
+    let binding = page_binding(&app);
+    command(format!(
+        "voice submit {}",
+        json!({"binding": binding, "id": id, "audio_sha256": digest, "mime": "audio/wav"})
+    ))
+    .await
+    .unwrap();
+    let failed = settled().await;
+    assert_eq!(failed["phase"], "preparation_unconfirmed");
+    assert_eq!(
+        failed["voice_again"],
+        json!({"offered": true, "why_not": null, "asked": 0,
+            "failure": {"class": "network", "exit_status": 1}})
+    );
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    let again = |digest: &str| {
+        command(format!(
+            "voice recover {}",
+            json!({"binding": binding, "id": id, "again": true, "audio_sha256": digest})
+        ))
+    };
+    assert!(again(&"0".repeat(64)).await.is_err());
+    let (one, two) = tokio::join!(again(&digest), again(&digest));
+    for answer in [one, two].into_iter().flatten() {
+        assert_eq!(answer["id"], id);
+    }
+    let done = settled().await;
+    assert_eq!(done["phase"], "journaled", "{done}");
+    assert_eq!(done["text"], "lo que dije");
+    assert!(done.get("voice_again").is_none() && !clip.exists());
+    again(&digest).await.unwrap();
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0].payload["text"], "lo que dije");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+}
+
 /// SabioAstra r6 #1797-1: a control whose selection names no conversation
 /// (a typo) changes none: the general stays stopped, nothing is journaled,
 /// and the person is told.

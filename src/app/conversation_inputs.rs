@@ -117,6 +117,7 @@ fn response(app: &App, input: &ConversationInput, fresh: bool) -> Result<Value> 
         }
     }
     decorate_recovery(app, input.human, input.entry, &input.id, &mut value)?;
+    decorate_voice(app, input, &mut value)?;
     value["continuation"] = json!(app.shared.store.conversation_continuation(
         input.human,
         input.entry,
@@ -182,6 +183,51 @@ fn decorate_recovery(
     }
     value["recoveries"] = json!(recoveries);
     Ok(())
+}
+/// A clip whose words are not written down: whether the person can ask for a
+/// new transcription, why not, and the bounded reason of the last failure.
+/// Nothing here starts one.
+fn decorate_voice(app: &App, input: &ConversationInput, value: &mut Value) -> Result<()> {
+    let Some(voice) = input.voice.as_ref().filter(|voice| {
+        voice.transcription.is_none()
+            && matches!(
+                input.phase.as_str(),
+                "preparing" | "preparation_unconfirmed"
+            )
+    }) else {
+        return Ok(());
+    };
+    let mut why_not = app.shared.store.conversation_voice_again_refusal(input)?;
+    if why_not.is_none() {
+        let configured = app.shared.config.voice.as_ref().is_some_and(|config| {
+            config
+                .select_new_attempt(voice.transcription_profile.as_deref())
+                .is_ok()
+        });
+        if !configured {
+            why_not = Some("not_configured");
+        } else if !voice_original(app, &input.id).is_file() {
+            why_not = Some("original_missing");
+        }
+    }
+    // A failure of an earlier release, or outside the command, has no class of
+    // its own; one a restart interrupted recorded nothing.
+    let failure = input.voice_failure.as_ref().map(|failure| {
+        input
+            .voice_failure_cause
+            .or_else(|| crate::voice::VoiceFailureCause::of_stage(failure.stage))
+            .unwrap_or(crate::voice::VoiceFailureCause {
+                class: crate::voice::VoiceFailureClass::Other,
+                exit_status: None,
+            })
+    });
+    value["voice_again"] = json!({"offered":why_not.is_none(),"why_not":why_not,
+        "asked":input.voice_asked_again.unwrap_or(0),"failure":failure});
+    Ok(())
+}
+/// Where the client's upload keeps an original until its words are committed.
+fn voice_original(app: &App, id: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.voice", app.shared.config.db_path.display())).join(id)
 }
 fn choices(app: &App) -> Result<Value> {
     let profile = super::routing::profile(&app.shared)?;
@@ -748,6 +794,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         result["voice_available"] = json!(app.shared.config.voice.is_some());
         result["voice_original_hold"] = json!("v1");
         result["voice_avatar_interrupt"] = json!("v1");
+        result["voice_again"] = json!("v1");
         result["foreground_retention"] = json!("v1");
         #[cfg(unix)]
         {
@@ -795,10 +842,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         return Ok(result);
     }
     if let Some(body) = args.strip_prefix("voice submit-human ") {
-        return boxed(|| voice_submit(app, human, cfg.entry(), body, false, true)).await;
+        return boxed(|| voice_submit(app, human, cfg.entry(), body, VoiceMode::Submit, true))
+            .await;
     }
     if let Some(body) = args.strip_prefix("voice submit ") {
-        return boxed(|| voice_submit(app, human, cfg.entry(), body, false, false)).await;
+        return boxed(|| voice_submit(app, human, cfg.entry(), body, VoiceMode::Submit, false))
+            .await;
     }
     if let Some(body) = args.strip_prefix("voice recover ") {
         #[derive(Deserialize)]
@@ -806,12 +855,30 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         struct Recovery {
             binding: String,
             id: String,
+            /// The person asks for a new transcription of exactly this clip.
+            /// Without it, only an already completed transcript is read.
+            #[serde(default)]
+            again: bool,
+            #[serde(default)]
+            audio_sha256: Option<String>,
         }
         let selected: Recovery = serde_json::from_str(body)?;
         let input = app
             .shared
             .store
             .conversation_input_read(human, cfg.entry(), &selected.id)?;
+        if selected.again {
+            anyhow::ensure!(
+                selected.audio_sha256.is_some()
+                    && selected.audio_sha256.as_ref()
+                        == input.voice.as_ref().map(|voice| &voice.audio_sha256),
+                "A new transcription requires the same voice original"
+            );
+            let answer = response(app, &input, false)?;
+            if answer["voice_again"]["offered"] != true {
+                return Ok(answer);
+            }
+        }
         if !matches!(
             input.phase.as_str(),
             "preparation_unconfirmed" | "foreground_captured"
@@ -831,7 +898,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             payload["foreground_dialogue"] = json!(dialogue);
         }
         let payload = payload.to_string();
-        return boxed(|| voice_submit(app, human, cfg.entry(), &payload, true, portable_paired))
+        let mode = if selected.again {
+            VoiceMode::Again
+        } else {
+            VoiceMode::Completed
+        };
+        return boxed(|| voice_submit(app, human, cfg.entry(), &payload, mode, portable_paired))
             .await;
     }
     if let Some((body, paired)) = args
@@ -926,6 +998,13 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             for item in items {
                 if let Some(id) = item["id"].as_str().map(str::to_owned) {
                     decorate_recovery(app, human, cfg.entry(), &id, item)?;
+                    if item["voice"].is_object() {
+                        let input =
+                            app.shared
+                                .store
+                                .conversation_input_read(human, cfg.entry(), &id)?;
+                        decorate_voice(app, &input, item)?;
+                    }
                 }
             }
         }
@@ -2554,15 +2633,25 @@ struct VoiceSubmit {
     capture_questions: Option<std::collections::BTreeMap<String, String>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoiceMode {
+    Submit,
+    /// Recovery that only reads an already completed transcript.
+    Completed,
+    /// The new transcription the person asked for.
+    Again,
+}
+
 async fn voice_submit(
     app: &App,
     human: i64,
     entry: SessionKey,
     body: &str,
-    recover: bool,
+    mode: VoiceMode,
     paired_actor: bool,
 ) -> Result<Value> {
     use crate::store::ConversationVoice;
+    let recover = mode != VoiceMode::Submit;
     let mut request: VoiceSubmit = serde_json::from_str(body)?;
     // Classic clients and unfinished local recordings carry no profile. Keep
     // their original route; new clients freeze the selected default explicitly.
@@ -2590,18 +2679,23 @@ async fn voice_submit(
     if request.defer_foreground && request.foreground_dialogue.is_none() {
         bail!("Deferred completion requires a foreground capture");
     }
-    let mut config = app
+    let config = app
         .shared
         .config
         .voice
         .as_ref()
-        .context("Voice input is not configured")?
-        .select_profile(request.transcription_profile.as_deref())?;
+        .context("Voice input is not configured")?;
+    let profile = request.transcription_profile.as_deref();
+    let mut config = if mode == VoiceMode::Again {
+        config.select_new_attempt(profile)?
+    } else {
+        config.select_profile(profile)?
+    };
     // A deferred acoustic reservation starts no recognizer and therefore does
     // not require an unused completed-transcript command. Ordinary foreground
     // recovery still selects only its configured completed reader.
-    let completed_only =
-        recover || (request.foreground_dialogue.is_some() && !request.defer_foreground);
+    let completed_only = mode == VoiceMode::Completed
+        || (request.foreground_dialogue.is_some() && !request.defer_foreground);
     if completed_only {
         config.transcription_command = config
             .completed_transcription_command
@@ -2747,7 +2841,20 @@ async fn voice_submit(
             portable.as_ref(),
         )?
     };
-    if recover {
+    if mode == VoiceMode::Again {
+        let audio_sha256 = input
+            .voice
+            .as_ref()
+            .map(|voice| voice.audio_sha256.clone())
+            .context("Missing voice capture")?;
+        (input, fresh) = app.shared.store.conversation_voice_again(
+            human,
+            entry,
+            &request.binding,
+            &request.id,
+            &audio_sha256,
+        )?;
+    } else if recover {
         (input, fresh) = app.shared.store.conversation_voice_resume(
             human,
             entry,
@@ -2857,15 +2964,22 @@ async fn voice_submit(
                     crate::voice::VoiceFailureStage::Unclassified,
                 );
                 diagnostic.completed_only = completed_only;
+                let cause = crate::voice::VoiceFailureCause::from_error(&error);
                 if worker
                     .shared
                     .store
-                    .conversation_voice_fail_diagnostic(human, &captured.id, &diagnostic)
+                    .conversation_voice_fail_diagnostic(
+                        human,
+                        &captured.id,
+                        &diagnostic,
+                        cause.as_ref(),
+                    )
                     .is_err()
                 {
                     tracing::warn!("Voice failure diagnostic could not be retained");
                 }
                 tracing::warn!(stage=?diagnostic.stage, interrupted=diagnostic.interrupted,
+                    class=?cause.map(|c| c.class), exit_status=?cause.and_then(|c| c.exit_status),
                     "Committed conversation voice preparation unconfirmed; no automatic retry");
             }
         });

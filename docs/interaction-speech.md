@@ -641,7 +641,9 @@ New browser captures freeze their live-only profile before permission and retain
 PCM WAV plus recovery v6 metadata. Complete/commit the existing stream once;
 read its source/binding/model-checked result unchanged. Missing completion stays
 held with audio preserved; completed-only recovery may read a later exact receipt
-but cannot start another recognition. Existing compressed/historical captures
+but cannot start another recognition. Only the person's own request for a new
+transcription ([Transcribe again](interaction-v02.md#transcribe-again)) hands such an
+original to its provider's file profile, once per request. Existing compressed/historical captures
 retain their selected route. Never reinterpret those originals during rollout.
 
 Synthetic qualification: `tests/single_live_voice_http_io.py NATIVE_BINARY`

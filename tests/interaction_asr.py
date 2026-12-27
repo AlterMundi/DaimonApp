@@ -316,6 +316,16 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.calls(),1)
         states=[json.loads(p.read_text()) for p in (self.root/'cache').glob('*/state.json')]
         self.assertEqual(states[0]['phase'],'unconfirmed')
+
+    def test_the_person_can_ask_an_uncertain_helper_again(self):
+        self.source.write_bytes(b'failed operation')
+        for calls in (1,2):
+            with self.assertRaises(asr.RenderError):asr.process(self.source,self.binding,new_attempt=calls==2)
+            self.assertEqual(self.calls(),calls)
+        with self.assertRaises(asr.RenderError):self.run_asr()
+        with self.assertRaises(asr.RenderError):asr.process(self.source,self.binding,completed_only=True,new_attempt=True)
+        self.assertEqual(self.calls(),2)
+
     def test_protected_reservation_blocks_new_audio_before_helper(self):
         self.cfg['max_cache_bytes']=asr.MAX_JOB;self.write_config()
         self.source.write_bytes(b'failed operation')
@@ -510,6 +520,45 @@ class OpenAIOriginal(unittest.TestCase):
             with self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):self.run_asr()
             with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome'):self.run_asr()
             self.assertEqual(recognizer.transcribe.call_count,1)
+
+    def test_the_person_can_ask_an_unknown_call_again_and_its_text_is_kept(self):
+        from unittest.mock import Mock
+        recognizer=Mock();recognizer.transcribe.side_effect=[OSError('Lost response'),'Its words']
+        with patch.object(asr,'openai_recognizer',return_value=recognizer), \
+             patch.object(asr,'probe_duration',return_value=(1,b'\1\0'*16000)):
+            with self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):self.run_asr()
+            with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome'):
+                asr.process(self.source,self.binding,completed_only=True,new_attempt=True)
+            for _ in range(2):
+                self.assertEqual(asr.process(self.source,self.binding,new_attempt=True)['text'],'Its words')
+            self.assertEqual(self.run_asr()['text'],'Its words')
+        self.assertEqual(recognizer.transcribe.call_count,2)
+
+    def test_a_failed_call_names_a_fixed_class_and_nothing_else(self):
+        from unittest.mock import Mock
+        # As dashboard's recognizer and its HTTP library name them; neither is
+        # a dependency of this adapter's own tests.
+        class Unavailable(Exception):
+            def __init__(self,status=None):self.status=status;super().__init__('private')
+        class TransportError(Exception):pass
+        class TimeoutException(TransportError):pass
+        def lost(error):
+            try:
+                try:raise error
+                except TransportError:raise Unavailable() from None
+            except Unavailable as raised:return raised
+        for error,cause in ((Unavailable(429),'quota'),(Unavailable(400),'refusal'),
+                (Unavailable(503),'other'),(lost(TimeoutException('private')),'timeout'),
+                (lost(TransportError('private')),'network'),(OSError('private'),'other')):
+            recognizer=Mock();recognizer.transcribe.side_effect=error
+            output=io.StringIO()
+            with patch.object(asr,'openai_recognizer',return_value=recognizer), \
+                 patch.object(asr,'probe_duration',return_value=(1,b'\1\0'*16000)), \
+                 patch.object(sys,'argv',['asr','--binding',str(self.binding),str(self.source)]), \
+                 patch.dict(os.environ,{asr.NEW_ATTEMPT:'1'}),patch('sys.stdout',output):
+                self.assertEqual(asr.main(),1)
+            self.assertEqual(json.loads(output.getvalue()),{'ok':False,'error':'interaction-asr-unavailable',
+                'cause':cause,'automatic_retry':False})
 
     def test_uncertain_openai_calls_do_not_exhaust_the_cache_for_later_originals(self):
         # An unknown OpenAI outcome stays retained and never replayed, but it

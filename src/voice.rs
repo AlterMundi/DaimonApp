@@ -52,6 +52,72 @@ impl VoiceFailureDiagnostic {
     }
 }
 
+/// Why a preparation failed, as a fixed class. A newer word reads as `other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceFailureClass {
+    Timeout,
+    Network,
+    Quota,
+    Refusal,
+    Silence,
+    #[serde(other)]
+    Other,
+}
+
+/// The bounded reason of a failed command: its exit status, when it ended by
+/// itself, and a class. Never its output, its arguments or a path. Kept beside
+/// `VoiceFailureDiagnostic`, whose older readers refuse a field they do not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceFailureCause {
+    pub class: VoiceFailureClass,
+    #[serde(default)]
+    pub exit_status: Option<i32>,
+}
+impl std::fmt::Display for VoiceFailureCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Voice command failed: {:?}", self.class)?;
+        match self.exit_status {
+            Some(status) => write!(f, ", exit status {status}"),
+            None => Ok(()),
+        }
+    }
+}
+impl std::error::Error for VoiceFailureCause {}
+impl VoiceFailureCause {
+    /// A failed command may name its class in its JSON answer (`"cause"`), as
+    /// `scripts/interaction_asr.py` does. Only the class is read from it.
+    fn exited(status: std::process::ExitStatus, output: &[u8]) -> Self {
+        let class = serde_json::from_slice::<serde_json::Value>(output)
+            .ok()
+            .and_then(|answer| serde_json::from_value(answer.get("cause")?.clone()).ok())
+            .unwrap_or(VoiceFailureClass::Other);
+        Self {
+            class,
+            exit_status: status.code(),
+        }
+    }
+
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        if let Some(cause) = error.downcast_ref::<Self>() {
+            return Some(*cause);
+        }
+        Self::of_stage(*error.downcast_ref::<VoiceFailureStage>()?)
+    }
+
+    /// The Gateway's own check: the clip carries no sound.
+    pub fn of_stage(stage: VoiceFailureStage) -> Option<Self> {
+        (stage == VoiceFailureStage::AudioSignal).then_some(Self {
+            class: VoiceFailureClass::Silence,
+            exit_status: None,
+        })
+    }
+}
+
+/// Set for the command only when the person asked for a new transcription: a
+/// command that keeps an unknown earlier outcome may then try once more.
+const NEW_ATTEMPT: &str = "DAIMON_VOICE_NEW_ATTEMPT";
+
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_SECONDS: usize = 120;
 
@@ -196,6 +262,9 @@ pub struct VoiceConfig {
     pub default_transcription_profile: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
+    /// Not configuration: this one preparation was asked for again.
+    #[serde(skip)]
+    pub new_attempt: bool,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,6 +293,20 @@ impl VoiceConfig {
         config.transcription_profiles.clear();
         config.default_transcription_profile = None;
         config.validate()?;
+        Ok(config)
+    }
+
+    /// The transcriber of a new transcription the person asked for: the one
+    /// frozen with the original. A live profile only reads the result of its
+    /// own ended session, so its provider's file profile takes the clip, as the
+    /// app does itself when a live session gave no text.
+    pub fn select_new_attempt(&self, profile: Option<&str>) -> Result<Self> {
+        let mut config = self.select_profile(match profile {
+            Some("openai-live") => Some("openai"),
+            Some("previous-live") => Some("previous"),
+            frozen => frozen,
+        })?;
+        config.new_attempt = true;
         Ok(config)
     }
 
@@ -335,8 +418,9 @@ async fn bounded(mut command: Command, limit: usize, timeout: u64) -> Result<Vec
         if output.len() > limit {
             bail!("Voice command output exceeded bound");
         }
-        if !child.wait().await?.success() {
-            bail!("Voice command did not complete successfully");
+        let status = child.wait().await?;
+        if !status.success() {
+            bail!(VoiceFailureCause::exited(status, &output));
         }
         Ok(())
     })
@@ -344,7 +428,13 @@ async fn bounded(mut command: Command, limit: usize, timeout: u64) -> Result<Vec
     // Also collect descendants left by a failed, timed-out or early-exiting adapter.
     drop(group);
     let _ = child.wait().await;
-    result.context("Voice preparation expired; no automatic retry")??;
+    match result {
+        Ok(ended) => ended?,
+        Err(_) => bail!(VoiceFailureCause {
+            class: VoiceFailureClass::Timeout,
+            exit_status: None,
+        }),
+    }
     Ok(output)
 }
 #[cfg(not(unix))]
@@ -403,6 +493,10 @@ pub async fn transcribe_committed(
     }
     let mut command = Command::new(&config.transcription_command[0]);
     command.args(&config.transcription_command[1..]).arg(path);
+    command.env_remove(NEW_ATTEMPT);
+    if config.new_attempt {
+        command.env(NEW_ATTEMPT, "1");
+    }
     let transcription_started = std::time::Instant::now();
     let output = bounded(command, 64 * 1024, config.timeout_seconds)
         .await
@@ -1023,5 +1117,96 @@ mod failure_diagnostic_tests {
             VoiceFailureStage::SourceRead
         );
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    async fn failed(script: &str, timeout: u64, new_attempt: bool) -> VoiceFailureCause {
+        let root = tempfile::tempdir().unwrap();
+        let clip = root.path().join("clip.wav");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.2"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut config: VoiceConfig = serde_json::from_value(serde_json::json!({
+            "transcription_command": ["/bin/sh", "-c", script, "voice"],
+            "transcriber_label": "Synthetic fixture", "timeout_seconds": timeout}))
+        .unwrap();
+        config.new_attempt = new_attempt;
+        let error = transcribe_committed(&config, &clip, None, Some("capture"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            VoiceFailureDiagnostic::from_error(&error, VoiceFailureStage::Unclassified).stage,
+            VoiceFailureStage::TranscriptionCommand
+        );
+        let told = format!("{error:#}");
+        assert!(
+            !told.contains("private") && !told.contains("clip.wav"),
+            "{told}"
+        );
+        VoiceFailureCause::from_error(&error).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_command_leaves_its_exit_status_and_class_and_nothing_it_said() {
+        use VoiceFailureClass as C;
+        for (script, class, exit_status) in [
+            ("echo private >&2; exit 7", C::Other, Some(7)),
+            (
+                r#"echo '{"cause":"network","detail":"private"}'; exit 1"#,
+                C::Network,
+                Some(1),
+            ),
+            (r#"echo '{"cause":"quota"}'; exit 1"#, C::Quota, Some(1)),
+            (r#"echo '{"cause":"refusal"}'; exit 1"#, C::Refusal, Some(1)),
+            (
+                r#"echo '{"cause":"private words"}'; exit 1"#,
+                C::Other,
+                Some(1),
+            ),
+            ("echo private; kill -9 $$", C::Other, None),
+        ] {
+            assert_eq!(
+                failed(script, 20, false).await,
+                VoiceFailureCause { class, exit_status },
+                "{script}"
+            );
+        }
+        let expired = failed("sleep 30", 1, false).await;
+        assert_eq!((expired.class, expired.exit_status), (C::Timeout, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_new_transcription_the_person_asked_for_is_told_to_the_command() {
+        let script = r#"[ "$DAIMON_VOICE_NEW_ATTEMPT" = 1 ] && exit 3; exit 4"#;
+        assert_eq!(failed(script, 20, false).await.exit_status, Some(4));
+        assert_eq!(failed(script, 20, true).await.exit_status, Some(3));
+    }
+
+    #[test]
+    fn a_live_profile_is_transcribed_again_by_its_providers_file_profile() {
+        let mut config: VoiceConfig = serde_json::from_value(serde_json::json!({
+            "transcription_command": ["base"], "transcriber_label": "base",
+            "transcription_profiles": {
+                "openai": {"transcription_command": ["file"], "transcriber_label": "file"},
+                "openai-live": {"transcription_command": ["live"], "transcriber_label": "live"}}}))
+        .unwrap();
+        for (frozen, command) in [
+            (None, "base"),
+            (Some("openai"), "file"),
+            (Some("openai-live"), "file"),
+        ] {
+            let selected = config.select_new_attempt(frozen).unwrap();
+            assert_eq!(selected.transcription_command, [command]);
+            assert!(selected.new_attempt);
+        }
+        // No fallback to the base command or to another provider.
+        assert!(config.select_new_attempt(Some("previous-live")).is_err());
+        config.transcription_profiles.remove("openai");
+        assert!(config.select_new_attempt(Some("openai-live")).is_err());
     }
 }
