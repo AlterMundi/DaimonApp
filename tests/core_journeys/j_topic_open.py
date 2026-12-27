@@ -226,7 +226,7 @@ elif verb in ('enable', 'disable'):
         mark = RUN / f'{name}.enabled'
         mark.touch() if verb == 'enable' else mark.unlink(missing_ok=True)
 elif verb == 'is-enabled':
-    print('enabled' if (RUN / f'{names[0]}.enabled').exists() else 'disabled')
+    print('\n'.join('enabled' if (RUN / f'{n}.enabled').exists() else 'disabled' for n in names))
 elif verb == 'show':
     main = pid(names[0])
     if 'ControlGroup' in props:

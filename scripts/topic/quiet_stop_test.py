@@ -126,14 +126,15 @@ class Case(unittest.TestCase):
         UNITS.mkdir(parents=True, exist_ok=True)
         for unit in (self.unit, self.relay):
             self.addCleanup((UNITS / f'{unit}.service').unlink)
-        (UNITS / f'{self.relay}.service').write_text('[Service]\nExecStart=/bin/sleep 1000\n')
+        (UNITS / f'{self.relay}.service').write_text('[Service]\nExecStart=/bin/sleep 1000\n[Install]\nWantedBy=default.target\n')
         self.addCleanup(self.gone)
         self.restarts('on-failure', 0.1)
+        ctl('enable', self.unit, self.relay)
         self.start()
 
     def restarts(self, when, seconds, limit=0):
         (UNITS / f'{self.unit}.service').write_text(f'[Unit]\nStartLimitIntervalSec=60\nStartLimitBurst={limit or 1000}\n[Service]\nExecStart={sys.executable} {self.at}/bin/daimon-entry {self.at}/entry.json\n'
-                                                    f'Restart={when}\nRestartSec={seconds}\nKillMode=process\n')
+                                                    f'Restart={when}\nRestartSec={seconds}\nKillMode=process\n[Install]\nWantedBy=default.target\n')
         ctl('daemon-reload')
 
     def group(self):
@@ -169,7 +170,7 @@ class Case(unittest.TestCase):
         return ctl('show', '-p', 'ActiveState', '--value', self.unit)
 
     def nothing_is_left(self):
-        self.assertFalse((UNITS / f'{self.unit}.service.d').exists())
+        self.assertFalse((UNITS / f'{self.unit}.service.d/closing.conf').exists())
         self.assertNotIn('closing', ctl('show', '-p', 'DropInPaths', '--value', self.unit))
 
     def start(self):
@@ -181,6 +182,7 @@ class Case(unittest.TestCase):
     def gone(self):
         self.signal_all(signal.SIGCONT)
         shutil.rmtree(UNITS / f'{self.unit}.service.d', ignore_errors=True)
+        ctl('disable', self.unit, self.relay)
         ctl('stop', self.unit, self.relay)
         ctl('reset-failed', self.unit, self.relay)
 
@@ -353,7 +355,7 @@ REAL --user --wait --collect --quiet /bin/systemctl --user daemon-reload; exec R
 
     def test_only_one_that_owes_a_start_is_started(self):
         ctl('stop', self.unit, self.relay)
-        for owed, down in ((None, True), ('', True), ('1 1\n', True), ('restart\n', False)):
+        for owed, down in ((None, True), ('', True), ('1 1\n', True), ('restart:0\n', False)):
             with self.subTest(owed=owed):
                 if owed is not None:
                     (self.at / 'stopping').write_text(owed)
@@ -430,10 +432,10 @@ h = o.Host.__new__(o.Host); h.troubles = []; h.releases = pathlib.Path({str(self
                 (UNITS / f'{self.unit}.service.d').mkdir()
                 (UNITS / f'{self.unit}.service.d/closing.conf').write_text('[Service]\nExecCondition=/bin/false\n')
                 ctl('daemon-reload')
-                (self.at / 'stopping').write_text('restart\n')
+                (self.at / 'stopping').write_text('restart:0\n')
                 self.tool(tool, text)
                 self.assertIn('could not be taken away', self.again())
-                self.assertEqual((self.pids(), (self.at / 'stopping').read_text()), (before, 'restart\n'))
+                self.assertEqual((self.pids(), (self.at / 'stopping').read_text().split()), (before, ['restart:0']))
                 (self.home / 'tools' / tool).unlink()
                 self.assertEqual(self.again(), '[]')
                 self.assertNotIn('0', self.pids())
@@ -442,7 +444,7 @@ h = o.Host.__new__(o.Host); h.troubles = []; h.releases = pathlib.Path({str(self
 
     def test_one_that_does_not_run_after_its_start_is_said_and_stays_owed(self):
         ctl('stop', self.unit, self.relay)
-        (self.at / 'stopping').write_text('restart\n')
+        (self.at / 'stopping').write_text('restart:0\n')
         self.tool('systemctl', '[[ "$*" = *" start "* ]] && exit 0; exec REAL "$@"\n')
         self.assertIn('not known', self.again())
         self.assertTrue((self.at / 'stopping').exists())
@@ -624,7 +626,9 @@ fi
         relay = self.pids()[1]
         self.between()
         code, said = self.deploy('--halt')
-        self.assertEqual((code, self.active(), self.pids()), (1, 'activating', ['0', relay]), said)
+        self.assertEqual((code, self.active(), self.pids()), (5, 'activating', ['0', relay]), said)
+        self.assertEqual(self.again(), '[]')
+        self.assertNotIn('0', self.pids())
         self.nothing_is_left()
 
     def test_one_that_systemd_would_start_again_after_its_stop_stays_down(self):

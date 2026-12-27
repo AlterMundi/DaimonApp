@@ -54,7 +54,7 @@ def inside(command):
         run.chmod(0o700)
         home.mkdir()
         (run / 'systemd/user/basic.target').write_text('[Unit]\nDescription=Its bus, and nothing else of the host\nRequires=dbus.socket\nAfter=dbus.socket\n')
-        env = {**{k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'SYSTEMD_', 'NOTIFY_', 'LISTEN_'))},
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'SYSTEMD_', 'NOTIFY_', 'LISTEN_', 'MEMORY_PRESSURE_'))},
                'OWN_MANAGER': at, 'HOME': str(home), 'XDG_RUNTIME_DIR': str(run), 'DBUS_SESSION_BUS_ADDRESS': f'unix:path={run}/bus'}
         with open(pathlib.Path(at, 'manager.log'), 'w+') as log:
             manager = subprocess.Popen(['/bin/sh', '-c', f'echo $$ >{scope}/manager/cgroup.procs && exec /usr/lib/systemd/systemd --user --unit=basic.target'],

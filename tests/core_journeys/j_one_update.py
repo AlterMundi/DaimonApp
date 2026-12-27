@@ -724,7 +724,7 @@ def u26():
         h.used('core-two')
         left = cross(h, 't61')
         now = files(h, 't61')
-        assert left[0] == 1 and 'could not be stopped' in left[1] and not {now[0], *now[2:]} & {*old}, left
+        assert left[0] == 5 and 'not known' in left[1] and not {now[0], *now[2:]} & {*old}, left
         (h.releases / 'core-two/bin/daimon-entry').write_text((h.releases / 'core-two/bin/daimon-entry').read_text().replace(f'echo stop >{fails};', ''))
         fails.unlink()
         done = cross(h, 't61')
