@@ -77,7 +77,7 @@ use std::time::{Duration, Instant};
 use daimon_core::host::HostHandle;
 use daimon_core::model::{GoalStatus, InterruptCause, TurnResult};
 use daimon_core::observe::{Observation, TurnView};
-use daimon_engine_flag::{ConversationKey, EntryPoint, IngressKind};
+use daimon_engine_flag::{ConversationKey, EntryPoint, FlagStore, IngressKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -413,11 +413,17 @@ pub(crate) fn failing(
     out
 }
 
-/// The person paused everything for this long: the goal had no step to end its
-/// chain with, so that time does not count towards its alert.
-pub(crate) fn stands(state: &mut State, for_ms: u64) {
-    if let Some(chain) = &mut state.goal {
-        chain.since_ms += for_ms;
+/// How long the goal's failures have to go on before they are told. While the
+/// person had everything paused it had no step to end their chain with, so that
+/// time does not count, also what passed with no entry here or between looks.
+pub(crate) fn told_after(state: &State, flag: &FlagStore, key: &str, now_ms: u64, ms: u64) -> u64 {
+    let since = state.goal.as_ref().map_or(now_ms, |c| c.since_ms);
+    match flag.paused_ms(&ConversationKey::new(key), since, now_ms) {
+        Ok(stood) => ms.saturating_add(stood),
+        Err(e) => {
+            eprintln!("daimon-entry: how long everything was paused could not be read: {e}");
+            ms
+        }
     }
 }
 
@@ -1073,18 +1079,17 @@ pub(crate) fn run(
         );
     }
     let mut relay = Relay::of(config);
-    let mut looked = None;
     let mut dirty = alert_store::misplaced(config).is_ok_and(|kinds| !kinds.is_empty());
     loop {
         let invalid = identity.and_then(|i| i.invalid());
         let (conv, mut next) = (id.clone(), state.clone());
         let goal_after_ms = a.goal_after_seconds * 1000;
+        let goal_after_ms = flag
+            .with(|s| told_after(&state, s, &id, now(), goal_after_ms))
+            .unwrap_or(goal_after_ms);
         let Some(observed) = call(handle, move |core, _| {
             let now = now();
             let obs = core.observe();
-            if core.paused(&daimon_core::ids::ConversationId::new(&conv)) {
-                stands(&mut next, now.saturating_sub(looked.unwrap_or(now)));
-            }
             let found = failing(
                 &obs,
                 &conv,
@@ -1100,7 +1105,6 @@ pub(crate) fn run(
             return;
         };
         let (mut found, newest, mut next, at, on) = observed;
-        looked = Some(at);
         let harness = reports.latest("harness.json");
         if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
             found.insert(Kind::HarnessVersion, why);

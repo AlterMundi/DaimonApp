@@ -9,6 +9,7 @@ fn a_clock_set_back_in_the_middle_gives_it_no_more_time() {
         at,
         until: at + length,
         ended: None,
+        since: at,
     };
     let (mut seen, start) = (Seen::default(), Instant::now());
     let after = |ms| start + Duration::from_millis(ms);

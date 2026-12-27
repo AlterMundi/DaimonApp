@@ -2441,6 +2441,10 @@ pub struct StopRecord {
     /// that one confirms, and withdrawn by another Stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Author>,
+    /// When they asked for that: a pause of everything they ordered later is
+    /// not ended by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_asked: Option<Timestamp>,
     /// The goal revision this Stop paused (it was active when the Stop came):
     /// the conversation's Resume resumes that goal too, unless it changed
     /// since. A goal paused apart from the Stop stays paused.
@@ -2554,6 +2558,11 @@ pub struct Conversation {
     /// it, and that of those it keeps for projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause: Option<PauseRecord>,
+    /// When its person last resumed it, by the surface's date: a pause of
+    /// everything that they ordered before that, and that comes later, does
+    /// not hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_at: Option<Timestamp>,
     /// Conversations it may consult (from signed membership, never a static
     /// list; F7). Updated by the membership module.
     pub reachable: Vec<ConversationId>,

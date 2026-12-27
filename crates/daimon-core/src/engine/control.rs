@@ -146,6 +146,7 @@ impl Core {
                 arbiter: new.arbiter,
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
+                resumed_at: None,
                 kept_texts: Vec::new(),
                 untold_cuts: Vec::new(),
                 home_surface: None,
@@ -764,6 +765,7 @@ impl Core {
                     confirmed_at: None,
                     said: false,
                     resume: None,
+                    resume_asked: None,
                     paused_goal: None,
                 });
                 core.put_conversation(conv.clone());
@@ -855,7 +857,9 @@ impl Core {
             .and_then(|c| c.stop.as_ref())
             .map(|s| s.by.clone());
         match by {
-            Some(by) => self.resume_from(now, conversation, by, Some(AuthorEvidence::Presumed)),
+            Some(by) => {
+                self.resume_from(now, conversation, by, Some(AuthorEvidence::Presumed), now)
+            }
             None => self.run(now, |core| {
                 let conv = core.conversation(conversation)?;
                 core.still_stopping(&conv)
@@ -874,22 +878,24 @@ impl Core {
         conversation: &ConversationId,
         by: Author,
     ) -> Result<(), CoreError> {
-        self.resume_from(now, conversation, by, None)
+        self.resume_from(now, conversation, by, None, now)
     }
 
-    fn resume_from(
+    /// `asked`: when they asked for it, which is before now where it waited.
+    pub(crate) fn resume_from(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
         evidence: Option<AuthorEvidence>,
+        asked: Timestamp,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
-            core.lift_pause(conversation);
+            core.resumed_out(conversation, asked);
+            conv = core.conversation(conversation)?;
             if let Some(stop) = conv.stop.take() {
-                conv.pause = core.conversation(conversation)?.pause;
                 core.found.remove(conversation);
                 core.workers_again(conversation);
                 conv.automatic = crate::model::Automatic::default();
@@ -916,15 +922,22 @@ impl Core {
     /// conversation. One that only a new worker holds up, with nothing seen at
     /// work, is not refused but done once that one confirms. If work is seen
     /// before that, it stands, and whoever asks again is told so.
+    ///
+    /// `asked`: when they wrote it, by the surface's date, or when it was
+    /// taken. It ends the Stop, and takes the conversation out of a pause of
+    /// everything ordered before that, not of one ordered after it.
     pub fn resume_or_tell(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
+        asked: Timestamp,
     ) -> Result<(), CoreError> {
         let again = by.clone();
-        self.run(now, |core| match core.resume_as(now, conversation, by) {
-            Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again) => Ok(()),
+        self.run(now, |core| match core.resume_from(now, conversation, by, None, asked) {
+            Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again, asked) => {
+                Ok(())
+            }
             Err(CoreError::StillStopping(id, why)) => {
                 let kept = core.resume_kept(&id);
                 let text = if kept {

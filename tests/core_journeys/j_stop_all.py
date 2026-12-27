@@ -9,14 +9,16 @@ P1. switched off, which is how it ships: nothing is stopped, not even the topic
     else's words, a forwarded message and DaimonApp stop nothing.
 P2. the person orders it in a topic of the old engine. A turn that runs is cut
     and says so; one line says how many stopped, on which host and until when,
-    and another names what cannot be told and what has no process.
+    and another names what cannot be told and what has no process. Asked in a
+    group, the group reads none of it.
 P3. meanwhile the person is answered where they write; an alert for them
     arrives; a heartbeat, a request and a goal wait; no commission is checked;
     an entry that starts again is still paused; an earlier release is refused.
 P4. it ends with nobody doing anything: what was cut is given again once and
     answered once, the request returns to who asked, the goal goes on and the
     heartbeat is read.
-P5. /stop in a topic during it keeps that one stopped after /resume all, and
+P5. a /resume all from before the order that comes after it ends nothing.
+    /stop in a topic during it keeps that one stopped after /resume all, and
     /resume takes one out.
 P6. a row that the Gateway did not write is told to the person, who ends it.
 
@@ -36,6 +38,7 @@ from j_rewrite_entry import cli, report, wait
 
 WINDOW = 140  # seconds left of the fifteen minutes; the entries bound what they write in a chat in a minute
 HOST = pathlib.Path('/proc/sys/kernel/hostname').read_text().strip()
+PERSON, GROUP = 100, -500  # the person's private chat with the bot, and one that others read
 LEFT = [WINDOW]  # what each order leaves: the person's messages are all as much older, so that the order is not from before them
 ACCEPTED = ("import json, sys; p = json.load(sys.stdin); print(json.dumps({'schema': 'daimon-alerts/v1', 'accepted_at': 1, 'idempotent': False,"
             " **{k: p[k] for k in ('producer_id', 'incident_id', 'revision')}}))")
@@ -82,6 +85,12 @@ def said(x, needle):
     """What the Gateway wrote to the person."""
     with x.j.lock:
         return [m[0]['text'] for m in x.j.messages if needle in (m[0].get('text') or '')]
+
+
+def heard(x, chat):
+    """What anybody reads in this chat."""
+    with x.j.lock:
+        return [m[0].get('text') or '' for m in x.j.messages if m[0]['chat']['id'] == chat]
 
 
 def pauses(x):
@@ -146,6 +155,11 @@ def paused(x, nine, ten, eleven):
     [summary] = wait('and told what stopped', lambda: said(x, f'stopped on {HOST}'), 30)
     assert summary.startswith(f'4 stopped on {HOST}.') and 'not known: #Eleven.' in summary, summary
     assert f'#{x.chat}:12' in summary.splitlines()[-1] and 'no process' in summary, summary
+    x.j.admit('/stop all status', topic=7, message_fields={**sent(), 'chat': {'id': GROUP, 'type': 'supergroup'}})
+    x.j.sent_originals.pop()  # of the group: the check at the end looks for each one in the private chat
+    wait('the group reads where the answer is', lambda: heard(x, GROUP))
+    assert heard(x, GROUP) == ['I answered you in our private chat.'], heard(x, GROUP)
+    assert len([t for t in heard(x, PERSON) if '#Eleven' in t]) == 2, heard(x, PERSON)
     for topic in (nine, eleven):  # by its own entry, within that limit: not in order with the summary
         wait('each one cut says so', lambda topic=topic: topic.posts('Paused with the rest'), 75)
     counts = {'cut_and_told': [len(t.posts('Paused with the rest')) for t in (nine, eleven)],
@@ -202,8 +216,8 @@ def after(x, nine, ten, eleven, until, steps):
     [asked] = x.observe()['consultations']
     counts = {'given': len(given), 'says_why': 'paused everything' in given[-1], 'answered': len(eleven.posts('it is built')),
               'request_given': len(nine.read('Ask')), 'returns': len(asked['commission']['returns']), 'blocked': asked['commission']['state'] == 'blocked',
-              'beats': len(ten.read('a beat to read')), 'told_again': len(said(x, f'stopped on {HOST}'))}
-    assert counts == {'given': 2, 'says_why': True, 'answered': 1, 'request_given': 2, 'returns': 1, 'blocked': False, 'beats': 1, 'told_again': 1}, counts
+              'beats': len(ten.read('a beat to read')), 'told_again': len(said(x, f'stopped on {HOST}')) - 2}  # the summary and the status that was asked for
+    assert counts == {'given': 2, 'says_why': True, 'answered': 1, 'request_given': 2, 'returns': 1, 'blocked': False, 'beats': 1, 'told_again': 0}, counts
     report('P4 it ends by itself and all goes on, once', counts)
 
 
@@ -213,11 +227,14 @@ def taken_out(x, ten, eleven):
     wait('both work', lambda: ten.runs() and eleven.runs())
     LEFT[0] = 600
     order(x)
-    wait('all is paused', lambda: len(said(x, f'stopped on {HOST}')) == 2, 30)
+    wait('all is paused', lambda: len(said(x, f'stopped on {HOST}')) == 3, 30)
     eleven.say('/stop')
     wait('that one is stopped', lambda: state(x)[eleven.key] == 'lifted', 20)
     ten.say('/resume')
     wait('that one goes on', lambda: ten.posts('done again'), 60)
+    x.j.admit('/resume all', topic=7, message_fields={'date': sent()['date'] - 60})
+    wait('one from before is said to change nothing', lambda: said(x, 'it changed nothing'))
+    assert pauses(x)[-1][4] is None, pauses(x)
     x.j.admit('/resume all', topic=7)
     wait('the person is told', lambda: said(x, 'go on. Those you stopped'))
     time.sleep(8)

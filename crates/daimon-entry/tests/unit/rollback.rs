@@ -1,3 +1,4 @@
+use daimon_engine_flag::{PauseAsk, PauseOrder};
 use serde_json::json;
 
 use super::*;
@@ -84,10 +85,18 @@ fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
         at: now,
         until: now + 600_000,
         ended: None,
+        since: now,
+    };
+    let order = |number, asks| PauseOrder {
+        id: format!("tg:{number}"),
+        sent: now,
+        number,
+        asks,
     };
     let mut flag = FlagStore::open(&store).unwrap();
     assert_eq!(paused(&path, 2), Ok(None));
-    flag.pause_all(&row).unwrap();
+    flag.decide_pause(&order(1, PauseAsk::Stand(row.clone())), now)
+        .unwrap();
     assert_eq!(paused(&path, 2), Ok(Some(Timestamp(row.until))));
     // The second order counts, and not the first that the core still has.
     let kept = |order: &str, lifted| PauseRecord {
@@ -103,6 +112,7 @@ fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
     assert_eq!(held(kept("tg:0", true)), Some(Timestamp(row.until)));
     // The person took this conversation out of it.
     assert_eq!(held(kept("tg:1", true)), None);
-    flag.resume_all(now + 1).unwrap();
+    flag.decide_pause(&order(2, PauseAsk::End), now + 1)
+        .unwrap();
     assert_eq!(paused(&path, 2), Ok(None));
 }

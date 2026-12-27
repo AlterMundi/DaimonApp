@@ -48,7 +48,8 @@ fn message(id: i64, text: &str, with: Value) -> Update {
 fn said(app: &App, update: &Update) -> String {
     let text = telegram_ingress::typed_text(update).unwrap();
     let (name, args) = normalize_command(text, None).unwrap();
-    answer(app, update, read(&name, &args).unwrap()).unwrap()
+    let asked = exact(text, None).then(|| read(&name, &args).unwrap());
+    reply(app, update, proven(app, update), asked).unwrap()
 }
 
 #[test]
@@ -169,6 +170,122 @@ fn a_late_order_or_one_that_is_switched_off_stops_nothing_and_says_so() {
     assert_eq!(flag.pause().unwrap(), None);
 }
 
+/// Another number of slashes, another bot's name, or one while this bot's own
+/// is not known: it may not be for this one.
+#[test]
+fn only_an_order_written_exactly_to_this_bot_counts() {
+    for (text, bot, is) in [
+        ("/stop all", None, true),
+        ("  /stop all", None, true),
+        ("/Resume all", Some("a_bot"), true),
+        ("/stop@A_Bot all", Some("a_bot"), true),
+        ("//stop all", Some("a_bot"), false),
+        ("///resume all", None, false),
+        ("/stop@a_bot all", None, false),
+        ("/stop@a_bot all", Some(""), false),
+        ("/stop@b_bot all", Some("a_bot"), false),
+        ("/stop@ all", Some("a_bot"), false),
+        ("/stop@a_bot@a_bot all", Some("a_bot"), false),
+    ] {
+        assert_eq!(exact(text, bot), is, "{text} to {bot:?}");
+    }
+    let (app, _db, _dir, flag) = app(true);
+    for (n, text) in ["//stop all", "/stop@some_bot all"].iter().enumerate() {
+        let told = said(&app, &message(n as i64, text, json!({})));
+        assert!(told.starts_with("Nothing was changed"), "{text}: {told}");
+    }
+    assert_eq!(flag.pause().unwrap(), None);
+    said(&app, &message(3, "/stop all", json!({})));
+    said(&app, &message(4, "//resume all", json!({})));
+    let now = crate::engine_flag::now();
+    assert!(flag.pause().unwrap().unwrap().holds(now));
+}
+
+/// Where others read, they learn nothing of this person's topics: neither at
+/// once, nor when asked how it stands, nor from what is told later.
+#[tokio::test]
+async fn what_names_topics_goes_only_to_the_private_chat() {
+    let (mut app, _db, _dir, mut flag) = app(true);
+    let (url, calls) = super::super::engine_flag_admission_tests::telegram_stub().await;
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.telegram = crate::telegram::TelegramClient::new("t".into(), url);
+    let key = ConversationKey::topic(100, 8);
+    flag.register_conversation(&key, "Garden", 1).unwrap();
+    let heard = || -> Vec<(i64, i64, String)> {
+        std::mem::take(&mut *calls.lock().unwrap())
+            .iter()
+            .filter_map(|call| call.strip_prefix("sendMessage "))
+            .map(|body| serde_json::from_str::<Value>(body).unwrap())
+            .map(|m| {
+                let at = |field: &str| m[field].as_i64().unwrap_or_default();
+                let text = m["text"].as_str().unwrap().to_string();
+                (at("chat_id"), at("message_thread_id"), text)
+            })
+            .collect()
+    };
+    let group = json!({"chat": {"id": -500, "type": "supergroup"}, "message_thread_id": 9});
+    let all = [
+        ("/stop all", "I am stopping"),
+        ("/stop all status", "Paused until"),
+        ("/resume all", "go on"),
+    ];
+    for (n, (text, says)) in all.iter().enumerate() {
+        assert!(take(&app, &message(n as i64 + 1, text, group.clone())).await);
+        if n == 0 {
+            watch(&app).await;
+        }
+        let heard = heard();
+        let (there, private): (Vec<_>, Vec<_>) = heard.into_iter().partition(|m| m.0 == -500);
+        assert_eq!(there.len(), 1, "{text}: {there:?}");
+        assert_eq!(there[0].2, "I answered you in our private chat.");
+        assert!(
+            private.iter().all(|m| (m.0, m.1) == (100, 1)),
+            "{private:?}"
+        );
+        assert!(private[0].2.contains(says), "{text}: {private:?}");
+        let named = private.iter().any(|m| m.2.contains("#Garden"));
+        assert_eq!(named, n < 2, "{text}: {private:?}");
+    }
+    // In the private chat it is answered in the topic where it was written.
+    take(&app, &message(9, "/stop all", json!({}))).await;
+    watch(&app).await;
+    let heard = heard();
+    assert_eq!(heard.len(), 2);
+    assert!(heard.iter().all(|m| (m.0, m.1) == (100, 7)), "{heard:?}");
+}
+
+/// Each topic hands over its own messages, and one that is being made holds
+/// them: what the person wrote last counts, and they are told what was done.
+#[test]
+fn what_the_person_wrote_last_counts_whatever_comes_first() {
+    let (app, _db, _dir, flag) = app(true);
+    let now = || crate::engine_flag::now();
+    let sent = |ago: u64| json!({"date": now() / 1000 - ago});
+    said(&app, &message(1, "/stop all", sent(60)));
+    said(&app, &message(3, "/stop all", sent(20)));
+    let late = said(&app, &message(2, "/resume all", sent(40)));
+    assert!(
+        late.contains("it changed nothing") && late.contains("Paused until"),
+        "{late}"
+    );
+    let row = flag.pause().unwrap().unwrap();
+    assert!(row.id == "tg:3" && row.holds(now()));
+    // An end that finds nothing to end is kept as well.
+    said(&app, &message(4, "/resume all", sent(15)));
+    let none = said(&app, &message(6, "/resume all", sent(5)));
+    assert!(none.starts_with("Everything is not paused"), "{none}");
+    let late = said(&app, &message(5, "/stop all", sent(10)));
+    assert!(
+        late.contains("it changed nothing") && late.contains("not paused"),
+        "{late}"
+    );
+    assert!(!flag.pause().unwrap().unwrap().holds(now()));
+    // Read again, it says what is so and not that it stops anything.
+    let again = said(&app, &message(3, "/stop all", sent(20)));
+    assert!(!again.contains("I am stopping"), "{again}");
+    assert!(again.contains("not paused"), "{again}");
+}
+
 /// The outcome is told once; a row that this Gateway did not write is told
 /// to the person as such, also once.
 #[tokio::test]
@@ -181,14 +298,21 @@ async fn a_row_from_elsewhere_is_told_to_the_person() {
     watch(&app).await;
     assert_eq!(told(&app).as_deref(), Some("tg:1"));
     let at = crate::engine_flag::now();
-    let foreign = Pause {
-        id: "by-hand".into(),
-        person: "100".into(),
-        at,
-        until: at + 60_000,
-        ended: None,
+    let id = "by-hand".to_string();
+    let foreign = PauseOrder {
+        id: id.clone(),
+        sent: at + 1_000,
+        number: 1,
+        asks: PauseAsk::Stand(Pause {
+            id,
+            person: "100".into(),
+            at,
+            until: at + 60_000,
+            ended: None,
+            since: at,
+        }),
     };
-    assert!(flag.pause_all(&foreign).unwrap());
+    flag.decide_pause(&foreign, at).unwrap();
     watch(&app).await;
     assert_eq!(told(&app).as_deref(), Some("by-hand"));
     assert!(!kept(&app.shared).unwrap().own.contains(&foreign.id));

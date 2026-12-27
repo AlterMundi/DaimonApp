@@ -639,6 +639,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             reachable: Vec::new(),
             automatic: daimon_core::model::Automatic::default(),
             untold_pause: None,
+            resumed_at: None,
             kept_texts: Vec::new(),
             untold_cuts: Vec::new(),
             arbiter: false,
@@ -774,6 +775,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             at,
             said: false,
             resume: None,
+            resume_asked: None,
             paused_goal: None,
         }
     });

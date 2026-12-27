@@ -8,7 +8,7 @@
 
 use super::{Core, Found, Halt, Link};
 use crate::contract::Request;
-use crate::ids::{ConversationId, SessionId};
+use crate::ids::{ConversationId, SessionId, Timestamp};
 use crate::model::{Author, StopRecord, Turn};
 
 /// Its human was told that it stopped, and nothing since.
@@ -127,9 +127,14 @@ impl Core {
         }
     }
 
-    /// Keeps the resume by `by` for the moment a new worker confirms the Stop.
-    /// False where that is not all it waits for.
-    pub(crate) fn resumes_later(&mut self, id: &ConversationId, by: &Author) -> bool {
+    /// Keeps the resume by `by`, asked at `asked`, for the moment a new worker
+    /// confirms the Stop. False where that is not all it waits for.
+    pub(crate) fn resumes_later(
+        &mut self,
+        id: &ConversationId,
+        by: &Author,
+        asked: Timestamp,
+    ) -> bool {
         if self.found.contains_key(id) {
             return false;
         }
@@ -140,6 +145,7 @@ impl Core {
             return false;
         };
         stop.resume = Some(by.clone());
+        stop.resume_asked = Some(asked);
         self.put_conversation(conv);
         true
     }

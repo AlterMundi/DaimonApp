@@ -24,7 +24,20 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   the one exception to C10, and only for ordering and ending it: how it stands is
   read with `/stop all status` or `daimon-engine-flag STORE pause`. Any
   process of the same user can write that store, as it can everything else here; a
-  row the Gateway did not write is told to the person at once.
+  row the Gateway did not write is told to the person at once. The order is written
+  exactly: one slash, and no bot's name but this one's, which has to be known.
+- **Who reads it:** the person alone. Every answer that names topics or says how
+  things stand, the later summary too, goes to their private chat with the bot, whose
+  number is their own. Ordered in a group, the group reads only that it was answered
+  in private.
+- **What was written last counts:** each topic hands over its own messages, and one
+  that is being made holds them, so an earlier message may be read after a later one.
+  Each order and each end is decided once, by Telegram's date and number, in one
+  transaction of the flag store, and kept (`pause_orders`), also when it changed
+  nothing: an earlier one that comes later neither begins nor ends a pause. The answer
+  says what was really done. A `/resume` in one topic counts the same way: it does not
+  take the topic out of a pause ordered after it, also where it waited for a Stop to
+  be seen through, and one written after the order does, also where it was read first.
 - **How:** the Gateway (`src/app/stop_all.rs`) writes one row, who and until when,
   in the flag store that the entries share. Each entry
   (`crates/daimon-entry/src/pause.rs`) reads it ten times a second, and before
@@ -45,10 +58,17 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   it reached and claims no more.
 - **No clock runs against anybody:** no commission is checked or goes to `blocked`,
   no wait expires, no goal is reported as failing for that time. Every date is later
-  by as long as it stood still.
+  by as long as it stood still: a wait for "in 90 seconds" has what was left of them.
+  How long that was is read from the rows, not from who was looking: an entry that was
+  down for a part of a pause or for all of it, or found it ended early, counts what it
+  really stood, once. `FlagStore::paused_ms` says it of any conversation, for who does
+  not serve it.
 - **The end:** its date, also where nothing was running to see it. A clock that is
   set back does not lengthen it. A turn that was cut
-  with an observed end is given again, once, saying that it was cut. One whose
+  with an observed end is given again, once, saying that it was cut, and in a turn of
+  its own: never into one that is answering something else. The same goes for a message
+  that the harness says only later it had taken in. A `/stop` there before that ends it,
+  and so does a quota that ran out after the work began. One whose
   end is not known, as when its entry died before or after the order, stays
   uncertain, is told and is not given again. Requests between
   conversations stay open and go on.

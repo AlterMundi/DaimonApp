@@ -432,7 +432,7 @@ fn flag_db(dir: &TempDir) -> rusqlite::Connection {
 
 /// A Telegram API that accepts every call (a sent message is message 1), and
 /// the calls it received, in order (method and body).
-async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
+pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
     let calls = Arc::new(StdMutex::new(Vec::new()));
     let log = calls.clone();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

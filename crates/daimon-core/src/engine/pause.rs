@@ -20,11 +20,25 @@ use crate::events::EventKind;
 use crate::ids::{ConversationId, HoldId, Timestamp};
 use crate::model::{
     AttemptState, Author, GoalStatus, InterruptReason, Original, PauseRecord, Phase, TurnKind,
-    TurnResult, TurnState,
+    TurnResult, TurnState, Wait, WakeOn,
 };
 
 /// How much earlier than the order a clock may read, corrected as it runs.
 const CLOCK_SLIPS_MS: u64 = 60_000;
+
+/// A pause of everything, as its row says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseRow {
+    /// The order: its key at the door.
+    pub order: String,
+    /// When the person ordered it.
+    pub at: Timestamp,
+    /// When it began to stand on this host.
+    pub since: Timestamp,
+    /// Until when it stands or stood: its date, the person's word or the
+    /// pause that took its place.
+    pub end: Timestamp,
+}
 
 /// How a conversation stands in the pause.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,71 +73,148 @@ impl Core {
         at: Timestamp,
         until: Timestamp,
     ) -> Result<(), CoreError> {
+        let row = PauseRow {
+            order: order.into(),
+            at,
+            since: now,
+            end: until,
+        };
+        self.run(now, |core| core.place(conversation, &row))
+    }
+
+    /// The pauses of everything of this host, the oldest first, as their rows
+    /// say them: those that are over too, which this conversation may have
+    /// passed with nobody serving it, or in less time than between two looks.
+    /// Each counts once, for as long as it really stood.
+    pub fn take_pauses(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        rows: &[PauseRow],
+    ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.pauses_due();
-            let mut conv = core.conversation(conversation)?;
-            if until <= core.now || conv.pause.as_ref().is_some_and(|p| p.order == order) {
-                return Ok(());
-            }
-            if conv.pause.as_ref().is_some_and(|p| p.lifted) {
-                // Its own clocks are settled before another begins.
-                core.pause_over(conversation);
-                conv = core.conversation(conversation)?;
-            }
-            let before = conv.pause.take();
-            let since = before.map_or(core.now, |p| p.since);
-            conv.pause = Some(PauseRecord {
-                order: order.into(),
-                at,
-                until,
-                since,
-                freed: Vec::new(),
-                lifted: false,
-            });
-            core.put_conversation(conv);
-            core.pause_event(order, "placed");
-            let mut cut = false;
-            for id in core.family(conversation) {
-                core.cancel_checks(&id);
-                let Some(t) = core.live_turn_of(&id) else {
-                    continue;
-                };
-                // The order was read late, and this answers what the person
-                // wrote after it. A step of the goal that took that in is work
-                // from before: it is cut, and the message given again at once.
-                let mut given = t.originals.iter().filter_map(|o| core.original(o).ok());
-                if t.kind == TurnKind::Originals
-                    && !t.originals.is_empty()
-                    && given.all(|o| core.passes_pause(&o))
-                {
-                    core.freed(&id);
+            for (i, row) in rows.iter().enumerate() {
+                let had = core.conversation(conversation)?.pause;
+                let had = had.filter(|p| p.order == row.order);
+                let key = format!("pause:{}", row.order);
+                if row.end > now {
+                    core.apply_once(now, &key, |core, _| core.place(conversation, row))?;
                     continue;
                 }
-                core.request_interrupt(&t, InterruptReason::Hold);
-                let Some(mut t) = core.state.turns.get(&t.id).cloned() else {
-                    continue;
-                };
-                // One that a Stop or its deadline ends keeps that end.
-                if t.is_live()
-                    && matches!(t.interrupt_requested, Some((_, InterruptReason::Hold)))
+                let next = rows.get(i + 1).filter(|n| n.since <= row.end);
+                if had.as_ref().is_some_and(|p| !p.lifted)
+                    && let Some(next) = next
                 {
-                    cut |= t.state != TurnState::Preparing;
-                    t.for_pause = true;
-                    core.put_turn(t);
+                    // Another took its place: what stood still stands still.
+                    core.goes_on_as(conversation, next, next.end <= now);
+                    continue;
                 }
+                core.apply_once(now, &format!("{key}:over"), |core, _| {
+                    if had.is_some() {
+                        core.pause_over(conversation, row.end);
+                    } else if !core.applied(&key)? {
+                        core.stood_still(conversation, row.since, row.end);
+                    }
+                    Ok(())
+                })?;
             }
-            if cut {
-                let time = super::turns::people_time(until);
-                core.notice_home(
+            Ok(())
+        })
+    }
+
+    /// The pause this conversation has lasts as long as the one that took its
+    /// place, and is that one where nothing is left to cut for it (`over`).
+    fn goes_on_as(&mut self, conversation: &ConversationId, row: &PauseRow, over: bool) {
+        let conv = self.state.conversations.get(conversation).cloned();
+        if let Some(mut conv) = conv
+            && let Some(pause) = conv.pause.as_mut()
+        {
+            pause.until = row.end;
+            if over {
+                pause.order.clone_from(&row.order);
+            }
+            self.put_conversation(conv);
+        }
+    }
+
+    /// One that is over, and that this conversation did not have.
+    fn stood_still(&mut self, conversation: &ConversationId, since: Timestamp, end: Timestamp) {
+        for id in self.family(conversation) {
+            self.waits_later(&id, since, end);
+            self.checks_later(&id, since, end);
+        }
+    }
+
+    fn place(&mut self, conversation: &ConversationId, row: &PauseRow) -> Result<(), CoreError> {
+        let core = self;
+        let (order, at, until) = (row.order.as_str(), row.at, row.end);
+        core.pauses_due();
+        let mut conv = core.conversation(conversation)?;
+        if until <= core.now || conv.pause.as_ref().is_some_and(|p| p.order == order) {
+            return Ok(());
+        }
+        if conv.pause.as_ref().is_some_and(|p| p.lifted) {
+            // Its own clocks are settled before another begins.
+            core.pause_over(conversation, core.now);
+            conv = core.conversation(conversation)?;
+        }
+        let before = conv.pause.take();
+        let since = before.map_or(row.since.min(core.now), |p| p.since);
+        // They resumed it after they ordered this, and that came first.
+        let lifted = conv.resumed_at.is_some_and(|resumed| resumed >= at);
+        conv.pause = Some(PauseRecord {
+            order: order.into(),
+            at,
+            until,
+            since,
+            freed: Vec::new(),
+            lifted,
+        });
+        core.put_conversation(conv);
+        core.pause_event(order, "placed");
+        if lifted {
+            core.pause_event(order, "lifted");
+            return Ok(());
+        }
+        let mut cut = false;
+        for id in core.family(conversation) {
+            core.cancel_checks(&id);
+            let Some(t) = core.live_turn_of(&id) else {
+                continue;
+            };
+            // The order was read late, and this answers what the person
+            // wrote after it. A step of the goal that took that in is work
+            // from before: it is cut, and the message given again at once.
+            let mut given = t.originals.iter().filter_map(|o| core.original(o).ok());
+            if t.kind == TurnKind::Originals
+                && !t.originals.is_empty()
+                && given.all(|o| core.passes_pause(&o))
+            {
+                core.freed(&id);
+                continue;
+            }
+            core.request_interrupt(&t, InterruptReason::Hold);
+            let Some(mut t) = core.state.turns.get(&t.id).cloned() else {
+                continue;
+            };
+            // One that a Stop or its deadline ends keeps that end.
+            if t.is_live() && matches!(t.interrupt_requested, Some((_, InterruptReason::Hold))) {
+                cut |= t.state != TurnState::Preparing;
+                t.for_pause = true;
+                core.put_turn(t);
+            }
+        }
+        if cut {
+            let time = super::turns::people_time(until);
+            core.notice_home(
                     conversation,
                     Vec::new(),
                     format!(
                         "Paused with the rest until {time}: what was being done here was cut, and goes on by itself then. Write here and I answer. /resume goes on now; /stop keeps this conversation stopped after that time."
                     ),
                 );
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// The person ended the pause of everything before its date.
@@ -133,7 +224,7 @@ impl Core {
         conversation: &ConversationId,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.pause_over(conversation);
+            core.pause_over(conversation, now);
             Ok(())
         })
     }
@@ -149,6 +240,29 @@ impl Core {
     #[must_use]
     pub fn paused(&self, conversation: &ConversationId) -> bool {
         self.pause_of(conversation).is_some_and(|p| !p.lifted)
+    }
+
+    /// The end of the pause that holds this conversation and that a Resume of
+    /// `asked` does not end, for it was ordered later.
+    pub(crate) fn pause_after(
+        &self,
+        conversation: &ConversationId,
+        asked: Timestamp,
+    ) -> Option<Timestamp> {
+        let held = self.pause_of(conversation).filter(|p| !p.lifted);
+        held.filter(|p| asked < p.at).map(|p| p.until)
+    }
+
+    /// The person resumes the conversation, by a message of `asked`.
+    pub(crate) fn resumed_out(&mut self, conversation: &ConversationId, asked: Timestamp) {
+        if self.pause_after(conversation, asked).is_none() {
+            self.lift_pause(conversation);
+        }
+        let conv = self.state.conversations.get(conversation).cloned();
+        if let Some(mut conv) = conv.filter(|c| c.resumed_at.is_none_or(|at| at < asked)) {
+            conv.resumed_at = Some(asked);
+            self.put_conversation(conv);
+        }
     }
 
     /// Whether nobody's commission is checked: they are asked of others too,
@@ -227,8 +341,13 @@ impl Core {
             self.force_phase(&o, Phase::Interrupted);
             self.release_obligation(&o);
         }
-        // One that is still ending.
-        if let Some(mut t) = self.live_turn_of(id).filter(|t| t.for_pause) {
+        // One that is still ending, and one that ended and whose worker has
+        // not said yet whether it had taken a message in.
+        let turns = self.state.turns.values();
+        let turns = turns.filter(|t| &t.conversation == id && t.for_pause);
+        let turns = turns.filter(|t| t.is_live() || self.has_open(&t.id));
+        let turns: Vec<_> = turns.cloned().collect();
+        for mut t in turns {
             t.for_pause = false;
             self.put_turn(t);
         }
@@ -284,11 +403,11 @@ impl Core {
         let all = self.state.conversations.values().filter(due);
         let due: Vec<ConversationId> = all.map(|c| c.id.clone()).collect();
         for id in due {
-            self.pause_over(&id);
+            self.pause_over(&id, self.now);
         }
     }
 
-    fn pause_over(&mut self, conversation: &ConversationId) {
+    fn pause_over(&mut self, conversation: &ConversationId, end: Timestamp) {
         let Some(mut conv) = self.state.conversations.get(conversation).cloned() else {
             return;
         };
@@ -297,7 +416,7 @@ impl Core {
         };
         self.put_conversation(conv);
         self.pause_event(&pause.order, "released");
-        let end = self.now.min(pause.until);
+        let end = end.min(self.now).min(pause.until);
         if !pause.lifted {
             self.unpause(conversation, pause.since, end);
         }
@@ -322,20 +441,16 @@ impl Core {
     }
 
     fn waits_later(&mut self, id: &ConversationId, since: Timestamp, end: Timestamp) {
-        let later = |at: Timestamp, from: Timestamp| at.plus(stood(since.max(from), end));
         if let Some(mut g) = self.state.goals.get(id).cloned()
             && g.status == GoalStatus::Active
             && let Some(wait) = g.waiting.as_mut()
-            && let Some(deadline) = wait.deadline
         {
-            wait.deadline = Some(later(deadline, wait.since));
+            wait_later(wait, since, end);
             self.put_goal(g);
         }
         for mut c in self.asked_by(id) {
-            if let Some(wait) = c.commission.as_mut().and_then(|m| m.wait.as_mut())
-                && let Some(deadline) = wait.deadline
-            {
-                wait.deadline = Some(later(deadline, wait.since));
+            if let Some(wait) = c.commission.as_mut().and_then(|m| m.wait.as_mut()) {
+                wait_later(wait, since, end);
                 self.put_consultation(c);
             }
         }
@@ -426,6 +541,24 @@ impl Core {
 /// lasts longer than its length.
 fn over(pause: &PauseRecord, now: Timestamp) -> bool {
     pause.until <= now || now.plus(CLOCK_SLIPS_MS) < pause.at
+}
+
+/// A wait keeps the time it had left: until its deadline, and until each time
+/// that it waits for. All of these were asked for as "so long from now"; one
+/// that had come before the pause began stays so.
+fn wait_later(wait: &mut Wait, since: Timestamp, end: Timestamp) {
+    let from = since.max(wait.since);
+    let stood = stood(from, end);
+    if let Some(deadline) = wait.deadline.as_mut() {
+        *deadline = deadline.plus(stood);
+    }
+    for on in std::iter::once(&mut wait.on).chain(&mut wait.also) {
+        if let WakeOn::Time { at } = on
+            && *at > from
+        {
+            *at = at.plus(stood);
+        }
+    }
 }
 
 /// How long a clock that began at `from` stood still until `end`.

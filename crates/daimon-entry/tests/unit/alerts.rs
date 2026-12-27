@@ -2,6 +2,7 @@ use super::*;
 use daimon_core::ids::{ConversationId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{Author, Brake, Goal, RefusalReason, ResultPart, Spend};
 use daimon_core::observe::{ConversationView, TurnView};
+use daimon_engine_flag::{Pause, PauseAsk, PauseOrder, PauseState};
 
 const KEY: &str = "100:8";
 const S1: &str = "100:8~1";
@@ -1153,7 +1154,7 @@ fn a_long_reason_still_gives_an_alert_that_the_contract_takes() {
 /// that time is not held against it.
 #[test]
 fn a_pause_of_everything_does_not_count_towards_the_alert_of_a_goal() {
-    let mut state = State {
+    let state = State {
         goal: Some(GoalChain {
             revision: 1,
             session: S1.into(),
@@ -1162,9 +1163,40 @@ fn a_pause_of_everything_does_not_count_towards_the_alert_of_a_goal() {
         }),
         ..State::default()
     };
-    stands(&mut state, 15 * MIN);
-    assert_eq!(state.goal.unwrap().since_ms, 1_000 + 15 * MIN);
-    let mut none = State::default();
-    stands(&mut none, MIN);
-    assert!(none.goal.is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let mut flag = FlagStore::open(&dir.path().join("flag")).unwrap();
+    let key = ConversationKey::new(KEY);
+    let after = |state: &State, flag: &FlagStore, now| told_after(state, flag, KEY, now, 10 * MIN);
+    assert_eq!(after(&state, &flag, 20 * MIN), 10 * MIN);
+    // Nobody looked while it stood, and it was ended before its date.
+    for (n, since, asks) in [
+        (1, 2 * MIN, Some(17 * MIN)),
+        (2, 5 * MIN, None),
+        (3, 6 * MIN, Some(21 * MIN)),
+    ] {
+        let id = format!("tg:{n}");
+        let asks = asks.map_or(PauseAsk::End, |until| {
+            PauseAsk::Stand(Pause {
+                id: id.clone(),
+                person: "100".into(),
+                at: since,
+                until,
+                ended: None,
+                since,
+            })
+        });
+        let order = PauseOrder {
+            id,
+            sent: since,
+            number: n,
+            asks,
+        };
+        flag.decide_pause(&order, since).unwrap();
+    }
+    assert_eq!(after(&state, &flag, 9 * MIN), (10 + 3 + 3) * MIN);
+    // The person took this one out: from there its time counts.
+    flag.answer_pause("tg:3", &key, (PauseState::Lifted, ""), 8 * MIN)
+        .unwrap();
+    assert_eq!(after(&state, &flag, 60 * MIN), (10 + 3 + 2) * MIN);
+    assert_eq!(after(&State::default(), &flag, 60 * MIN), 10 * MIN);
 }

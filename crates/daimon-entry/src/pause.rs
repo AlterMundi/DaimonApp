@@ -6,21 +6,22 @@
 
 use std::time::{Duration, Instant};
 
-use daimon_core::engine::Paused;
+use daimon_core::engine::{PauseRow, Paused};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::{Core, CoreError};
-use daimon_engine_flag::{ConversationKey, Pause, PauseState};
+use daimon_engine_flag::{ConversationKey, Pause, PauseSpan, PauseState};
 
 use crate::{Config, Flag, call, now};
 
-/// What this process did with the newest row.
+/// What this process did with the rows.
 #[derive(Default)]
 pub(crate) struct Seen {
     /// When this process has to see it over, whatever the clock says then.
     ends: Option<(String, Instant)>,
-    /// The pause that is over here: nothing is asked of the core for it.
-    over: Option<String>,
+    /// The last row that is over here: nothing is asked of the core for it, or
+    /// for the ones before.
+    over: u64,
     /// The last answer written: of which pause, and what.
     said: Option<(String, PauseState, String)>,
 }
@@ -41,33 +42,39 @@ impl Seen {
     }
 }
 
-/// The newest row; `None`: there is none, or it could not be read, and what
-/// the core has stands.
-fn newest(flag: &Flag) -> Option<Pause> {
-    match flag.with(|s| s.pause()) {
-        Some(Ok(row)) => row,
+/// The rows after the `n`th, the oldest first, also those that are over: this
+/// entry may not have run while they stood. None where they could not be read,
+/// and what the core has stands.
+fn rows(flag: &Flag, n: u64) -> Vec<PauseSpan> {
+    match flag.with(|s| s.pauses_after(n)) {
+        Some(Ok(rows)) => rows,
         failed => {
             eprintln!("daimon-entry: whether everything is paused could not be read: {failed:?}");
-            None
+            Vec::new()
         }
     }
 }
 
-/// Gives the core the newest row, and says how the conversation stands.
+/// Gives the core the rows, the newest of which may still hold, and says how
+/// the conversation stands.
 fn apply(
     core: &mut Core,
     now: Timestamp,
     conv: &ConversationId,
-    (row, holds): (&Pause, bool),
+    (rows, holds): (&[PauseSpan], bool),
 ) -> Result<Option<(PauseState, String)>, CoreError> {
-    let known = core.pause_of(conv).map(|p| p.order.as_str());
-    if holds {
-        if known != Some(&row.id) {
-            core.pause_everything(now, conv, &row.id, Timestamp(row.at), Timestamp(row.until))?;
+    let given = rows.iter().enumerate().map(|(i, row)| {
+        // Over also by the time this process saw go by, whatever its date says.
+        let last = i + 1 == rows.len();
+        let end = Timestamp(row.end);
+        PauseRow {
+            order: row.pause.id.clone(),
+            at: Timestamp(row.pause.at),
+            since: Timestamp(row.pause.since),
+            end: if last && holds { end } else { end.min(now) },
         }
-    } else if known.is_some() {
-        core.end_pause(now, conv)?;
-    }
+    });
+    core.take_pauses(now, conv, &given.collect::<Vec<_>>())?;
     Ok(core.pause_state(conv).map(|p| match p {
         Paused::Stopping(what) => (PauseState::Stopping, what),
         Paused::Stopped { mute: true, .. } => (PauseState::Mute, String::new()),
@@ -77,29 +84,32 @@ fn apply(
     }))
 }
 
-/// Before the core is served: nothing that waited begins ahead of the row.
+/// Before the core is served: nothing that waited begins ahead of the rows,
+/// and nothing has expired in the time that they stood.
 pub(crate) fn before_serving(core: &mut Core, config: &Config, flag: &Flag) {
     let conv = ConversationId::new(&config.conversation.id);
-    if let Some(row) = newest(flag)
-        && let Err(e) = apply(core, Timestamp::now(), &conv, (&row, row.holds(now())))
-    {
+    let rows = rows(flag, 0);
+    let holds = rows.last().is_some_and(|newest| newest.pause.holds(now()));
+    if let Err(e) = apply(core, Timestamp::now(), &conv, (&rows, holds)) {
         eprintln!("daimon-entry: the pause of everything was not applied at start: {e}");
     }
 }
 
-/// One pass: the newest row applied, and the answer beside it.
+/// One pass: the rows applied, and the answer beside the newest.
 pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, seen: &mut Seen) {
-    let Some(row) = newest(flag) else {
+    let rows = rows(flag, seen.over);
+    let Some(PauseSpan { n, pause: row, .. }) = rows.last().cloned() else {
         return;
     };
-    if seen.over.as_ref() == Some(&row.id) {
-        return;
-    }
-    let at = now();
-    let holds = seen.holds(&row, at, Instant::now());
-    let (conv, given) = (ConversationId::new(&config.conversation.id), row.clone());
+    let holds = seen.holds(&row, now(), Instant::now());
+    let conv = ConversationId::new(&config.conversation.id);
+    let before = rows
+        .iter()
+        .rev()
+        .nth(1)
+        .map_or(seen.over, |before| before.n);
     let state = match call(handle, move |core, now| {
-        apply(core, now, &conv, (&given, holds))
+        apply(core, now, &conv, (&rows, holds))
     }) {
         Some(Ok(state)) => state,
         Some(Err(e)) => {
@@ -108,8 +118,8 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, seen: &mut
         }
         None => return,
     };
+    seen.over = if holds { before } else { n };
     if !holds {
-        seen.over = Some(row.id);
         return;
     }
     let Some((state, detail)) = state else {

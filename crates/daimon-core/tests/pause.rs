@@ -10,7 +10,7 @@ use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, ControllerReply, Request,
     SteerAck, TurnInput, WaitCondition,
 };
-use daimon_core::engine::Paused;
+use daimon_core::engine::{PauseRow, Paused};
 use daimon_core::ids::{OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Author, CommissionState, ConsultScope, GoalStatus, InterruptCause, Phase, TurnResult,
@@ -758,4 +758,358 @@ fn one_whose_harness_the_pause_ended_stands_alone() {
     s.exit(&ids[0]);
     s.advance(1_000);
     assert_eq!(s.core.stands(&c("c1")), daimon_core::engine::Stands::Alone);
+}
+
+fn stand(s: &mut Sim, id: &str, all: &[(&str, u64, u64)]) {
+    let rows: Vec<PauseRow> = all
+        .iter()
+        .map(|(order, since, end)| PauseRow {
+            order: (*order).into(),
+            at: Timestamp(*since),
+            since: Timestamp(*since),
+            end: Timestamp(*end),
+        })
+        .collect();
+    let now = s.t();
+    s.core.take_pauses(now, &c(id), &rows).unwrap();
+    s.drain();
+}
+
+fn resumed(s: &mut Sim, id: &str, asked: Timestamp) {
+    let now = s.t();
+    s.core.resume_or_tell(now, &c(id), human(), asked).unwrap();
+    s.drain();
+}
+
+fn steered(s: &mut Sim, sid: &SessionId, input: &TurnInput) {
+    s.event(
+        sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt.clone(),
+            ack: SteerAck::Incorporated,
+            unread: false,
+        },
+    );
+}
+
+fn steer(s: &mut Sim, sid: &SessionId) -> Option<TurnInput> {
+    match s.take_request(sid, |r| matches!(r, Request::Steer { .. })) {
+        Some(Request::Steer { input, .. }) => Some(input),
+        _ => None,
+    }
+}
+
+/// The pause ends while the person is being answered: what it had cut is no
+/// new order for that answer.
+#[test]
+fn what_was_cut_is_given_in_its_own_turn_not_into_an_answer() {
+    let (mut s, ids) = sim(halts(), &["c1"]);
+    let sid = &ids[0];
+    let cut_one = s.say("c1", "build it");
+    let (turn, _) = s.start(sid);
+    let end = order(&mut s, &["c1"], "tg:1", 5_000);
+    cut(&mut s, sid, &turn);
+    rests(&mut s, sid, None, &[]);
+    s.advance(1_000);
+    s.say("c1", "how far is it?");
+    let (answer, inputs) = s.start(sid);
+    assert_eq!((inputs.len(), text(&inputs)), (1, "how far is it?"));
+    until(&mut s, end);
+    s.advance(1_000);
+    let given = steer(&mut s, sid);
+    assert!(given.is_none(), "into another turn: {given:?}");
+    s.complete(sid, &answer, "half");
+    let (turn, inputs) = s.start(sid);
+    assert_eq!(inputs.len(), 1);
+    assert!(text(&inputs).contains("paused everything"), "{inputs:?}");
+    s.complete(sid, &turn, "built");
+    assert_eq!(phase(&s, &cut_one), Phase::Answered);
+    s.advance(60_000);
+    assert!(s.take_prepare(sid).is_none(), "once");
+}
+
+/// The harness says only after its turn was cut that it had taken a message in.
+#[test]
+fn a_late_receipt_leads_to_one_continuation_or_none() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Nothing,
+        Stopped,
+        NoQuota,
+        Silence,
+    }
+    for then in [Then::Nothing, Then::Stopped, Then::NoQuota, Then::Silence] {
+        let (mut s, ids) = sim(halts(), &["c1"]);
+        let sid = &ids[0];
+        s.say("c1", "build it");
+        let (turn, _) = s.start(sid);
+        let late = s.say("c1", "and pay for it");
+        let input = steer(&mut s, sid).expect("it is steered");
+        let end = pause(&mut s, &["c1"]);
+        let cause = if then == Then::NoQuota {
+            InterruptCause::QuotaAfterWork { observed_spend: 1 }
+        } else {
+            InterruptCause::Requested
+        };
+        let parts = Vec::new();
+        s.outcome(sid, &turn, TurnResult::Interrupted { cause, parts });
+        match then {
+            Then::Stopped => {
+                let t = s.t();
+                s.core.stop(t, &c("c1"), &human()).unwrap();
+                s.drain();
+            }
+            Then::Silence => {
+                for _ in 0..5 {
+                    s.advance(60_000);
+                }
+                s.exit(sid);
+                s.boot(sid);
+                s.advance(60_000);
+                let was = phase(&s, &late);
+                assert!(matches!(was, Phase::Uncertain { .. }), "{was:?}");
+            }
+            _ => {}
+        }
+        steered(&mut s, sid, &input);
+        rests(&mut s, sid, None, &[]);
+        until(&mut s, end);
+        if then == Then::Stopped {
+            let t = s.t();
+            resumed(&mut s, "c1", t);
+        }
+        let mut given = 0;
+        for _ in 0..4 {
+            s.advance(5_000);
+            let Some((turn, inputs)) = s.take_prepare(sid) else {
+                continue;
+            };
+            for i in inputs.iter().filter(|i| i.original == late) {
+                assert!(i.text.contains("paused everything"), "{i:?}");
+                given += 1;
+            }
+            s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+            for i in inputs {
+                let (turn, attempt) = (turn.clone(), i.attempt);
+                s.event(sid, AdapterEvent::Accepted { turn, attempt });
+            }
+            s.complete(sid, &turn, "done");
+        }
+        let was = phase(&s, &late);
+        assert_eq!(
+            given,
+            usize::from(then == Then::Nothing),
+            "{then:?} {was:?}"
+        );
+        let right = match then {
+            Then::Nothing => was == Phase::Answered,
+            Then::Stopped => was == Phase::Interrupted,
+            Then::NoQuota => matches!(was, Phase::Reconciliation { .. }),
+            Then::Silence => matches!(was, Phase::Uncertain { .. }),
+        };
+        assert!(right, "{then:?} {was:?}");
+    }
+}
+
+/// "In 90 seconds" is as far away when the pause ends as when it began, alone
+/// or beside another condition.
+#[test]
+fn a_time_that_is_waited_for_keeps_what_was_left_of_it() {
+    let time = || WaitCondition::Time { after_ms: 90_000 };
+    let file = WaitCondition::File {
+        path: "/w/done".into(),
+    };
+    let any = WaitCondition::Any {
+        of: vec![file, time()],
+    };
+    for on in [time(), any] {
+        let (mut s, ids) = sim(caps(), &["c1"]);
+        let sid = &ids[0];
+        s.say("c1", "hello");
+        s.serve(sid, "hello");
+        goal(&mut s, "c1");
+        let turn = step(&mut s, sid).unwrap();
+        let wait = ControllerOp::GoalWait {
+            reason: "the build".into(),
+            on: on.clone(),
+            deadline_ms: None,
+            every_ms: None,
+        };
+        call(&mut s, sid, &turn, wait);
+        s.complete(sid, &turn, "I wait");
+        s.advance(30_000);
+        let end = pause(&mut s, &["c1"]);
+        until(&mut s, end);
+        s.advance(50_000);
+        let waits = |s: &Sim| s.obs().goals[0].waiting.is_some();
+        assert!(waits(&s), "it came early: {on:?}");
+        s.advance(15_000);
+        assert!(!waits(&s), "it never came: {on:?}");
+    }
+}
+
+/// The entry was down for a part of the pause or for all of it: what counts is
+/// how long that stood, once.
+#[test]
+fn the_time_that_a_pause_stood_counts_also_with_nobody_serving() {
+    let min = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "hello");
+    s.serve(&sid, "hello");
+    goal(&mut s, "c1");
+    let turn = step(&mut s, &sid).unwrap();
+    let wait = ControllerOp::GoalWait {
+        reason: "the build".into(),
+        on: WaitCondition::File {
+            path: "/w/done".into(),
+        },
+        deadline_ms: Some(60 * min),
+        every_ms: None,
+    };
+    call(&mut s, &sid, &turn, wait);
+    s.complete(&sid, &turn, "I wait");
+    let deadline = |s: &Sim| {
+        let g = &s.obs().goals[0];
+        g.waiting.as_ref().and_then(|w| w.deadline).unwrap().0
+    };
+    let (first, begin) = (deadline(&s), s.now);
+    let at = |m: u64| begin + m * min;
+    // Placed here; it ended early, two minutes later, with nobody here.
+    stand(&mut s, "c1", &[("tg:1", at(0), at(15))]);
+    assert!(s.core.paused(&c("c1")));
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), at(16));
+    let one = ("tg:1", at(0), at(2));
+    stand(&mut s, "c1", &[one]);
+    assert!(!s.core.paused(&c("c1")));
+    assert_eq!(deadline(&s) - first, 2 * min);
+    drop(s);
+    // A whole one passed, and one was replaced by another that still stands.
+    let mut s = Sim::reopen(&path, config(), caps(), at(30));
+    let all = [
+        one,
+        ("tg:2", at(17), at(18)),
+        ("tg:3", at(20), at(25)),
+        ("tg:4", at(25), at(40)),
+    ];
+    for _ in 0..2 {
+        stand(&mut s, "c1", &all);
+    }
+    assert!(s.core.paused(&c("c1")));
+    assert_eq!(deadline(&s) - first, (2 + 1 + 5) * min);
+    drop(s);
+    // The last one was replaced too, while nobody was here, and that is over.
+    let mut s = Sim::reopen(&path, config(), caps(), at(50));
+    let mut all = all.to_vec();
+    all[3].2 = at(32);
+    all.push(("tg:5", at(32), at(45)));
+    stand(&mut s, "c1", &all);
+    assert!(!s.core.paused(&c("c1")));
+    assert_eq!(deadline(&s) - first, (2 + 1 + 5 + 20) * min);
+    s.boot(&sid);
+    s.advance(min);
+    assert_eq!(deadline(&s) - first, (2 + 1 + 5 + 20) * min);
+}
+
+/// One that stands and is replaced while nobody is here does not end first.
+#[test]
+fn a_pause_that_another_replaced_while_nobody_served_counts_once() {
+    let min = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    s.conversation("c2", "alpha");
+    let sid = s.obs().conversations[0].session.clone().unwrap();
+    s.say("c1", "get a verdict");
+    let (turn, _) = s.start(&sid);
+    consult(&mut s, &sid, &turn, "c2");
+    let deadline = |s: &Sim| s.obs().consultations[0].deadline.0;
+    let (first, begin) = (deadline(&s), s.now);
+    let at = |m: u64| begin + m * min;
+    stand(&mut s, "c1", &[("tg:1", at(0), at(15))]);
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), at(17));
+    let all = [("tg:1", at(0), at(5)), ("tg:2", at(5), at(20))];
+    stand(&mut s, "c1", &all);
+    assert!(s.core.paused(&c("c1")));
+    let end = at(20) - s.now;
+    s.advance(end);
+    assert_eq!(deadline(&s) - first, 20 * min);
+}
+
+/// A Resume that waits for a Stop to be seen through is of when it was asked:
+/// it does not end a pause ordered after it, also across a restart.
+#[test]
+fn a_resume_that_was_kept_does_not_end_a_later_pause() {
+    for restarts in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), halts());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "hello");
+        s.serve(&sid, "hello");
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        rests(&mut s, &sid, None, &[]);
+        s.exit(&sid);
+        s.boot(&sid);
+        let t = s.t();
+        resumed(&mut s, "c1", t);
+        assert!(s.core.stopped(&c("c1")) && s.core.resume_kept(&c("c1")));
+        s.advance(500);
+        let end = pause(&mut s, &["c1"]);
+        if restarts {
+            let now = s.now;
+            drop(s);
+            s = Sim::reopen(&path, config(), halts(), now + 500);
+            s.boot(&sid);
+        }
+        let waits = s.module("c1", "an event");
+        rests(&mut s, &sid, None, &[]);
+        assert!(!s.core.stopped(&c("c1")), "the Stop is over, as asked");
+        assert!(s.core.paused(&c("c1")), "the later order stands");
+        s.advance(5_000);
+        assert!(s.take_prepare(&sid).is_none());
+        rests(&mut s, &sid, None, &[]);
+        until(&mut s, end);
+        s.serve(&sid, "seen");
+        assert!(phase(&s, &waits).is_terminal());
+    }
+}
+
+/// What the person wrote last counts, in whatever order it is read here.
+#[test]
+fn a_resume_and_an_order_count_by_when_they_were_written() {
+    let (mut s, ids) = sim(halts(), &["c1", "c2"]);
+    s.advance(400_000);
+    let at = Timestamp(s.now / 1_000 * 1_000 - 10_000);
+    let (before, after) = (Timestamp(at.0 - 5_000), at.plus(5_000));
+    let place = |s: &mut Sim, id: &str| {
+        let now = s.t();
+        s.core
+            .pause_everything(now, &c(id), "tg:1", at, at.plus(WINDOW))
+            .unwrap();
+        s.drain();
+    };
+    place(&mut s, "c1");
+    resumed(&mut s, "c1", before);
+    assert!(s.core.paused(&c("c1")), "an earlier Resume ended it");
+    resumed(&mut s, "c1", after);
+    assert_eq!(state(&s, "c1"), Some(Paused::Lifted));
+    // Here the Resume was read first, with nothing to resume yet.
+    s.say("c2", "work");
+    let (turn, _) = s.start(&ids[1]);
+    resumed(&mut s, "c2", after);
+    place(&mut s, "c2");
+    assert_eq!(state(&s, "c2"), Some(Paused::Lifted));
+    let asked = |r: &Request| matches!(r, Request::Interrupt { .. });
+    assert!(s.take_request(&ids[1], asked).is_none(), "it was cut");
+    s.complete(&ids[1], &turn, "done");
 }

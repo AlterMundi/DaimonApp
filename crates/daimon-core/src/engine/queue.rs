@@ -374,6 +374,8 @@ impl Core {
         }
         let again = stop.said;
         let resume = stop.resume.take_if(|_| rests);
+        // One kept with no date is of before any pause.
+        let asked = stop.resume_asked.unwrap_or(Timestamp(0));
         stop.said |= !rests;
         stop.confirmed_at = rests.then_some(self.now);
         let (by, evidence) = (Some(stop.by.clone()), stop.evidence);
@@ -390,12 +392,19 @@ impl Core {
         if !again || self.found.contains_key(id) {
             let mut text = self.stopped_text(id);
             if resume.is_some() {
-                text.push_str(" I resume it now, as you asked.");
+                let more = match self.pause_after(id, asked) {
+                    None => " I resume it now, as you asked.".into(),
+                    Some(until) => format!(
+                        " Its Stop is over, as you asked. You paused everything after that: it goes on with the rest at {}, or with /resume.",
+                        super::turns::people_time(until)
+                    ),
+                };
+                text.push_str(&more);
             }
             self.notice_home(id, Vec::new(), text);
         }
         if let Some(by) = resume
-            && self.resume_as(self.now, id, by).is_ok()
+            && self.resume_from(self.now, id, by, None, asked).is_ok()
         {
             // Let go of before it is given anything.
             for id in self.family(id) {
@@ -949,6 +958,9 @@ impl Core {
                     && o.phase == Phase::Queued
                     && first_class(o)
                     && o.again.is_none()
+                    // What a pause cut is given again in a turn of its own,
+                    // which says so: here it would be read as a new order.
+                    && !self.paused_before(o)
                     && !self.waits_for_input(o)
                     && !self.waits_on_failures(o)
                     && o.audience == turn_audience

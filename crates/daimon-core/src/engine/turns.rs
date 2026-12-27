@@ -649,11 +649,17 @@ impl Core {
                 TurnResult::Completed { parts, files } => {
                     self.answer_late(&turn.id, &oid, parts, files);
                 }
-                TurnResult::Interrupted { .. } if turn.for_pause => {
-                    self.force_phase(&oid, Phase::Queued);
-                }
-                TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
-                    self.force_phase(&oid, Phase::Interrupted);
+                // It was told that nobody knows what came of it: it is not
+                // given again after that.
+                TurnResult::Interrupted { .. }
+                    if turn.for_pause && matches!(o.phase, Phase::Uncertain { .. }) => {}
+                TurnResult::Interrupted { cause, .. } if asked_to_stop(&turn) => {
+                    self.after_cut(&turn, cause, &oid);
+                    if matches!(cause, InterruptCause::QuotaAfterWork { .. })
+                        && !self.owes_cut(&turn)
+                    {
+                        self.tell_quota(&turn, vec![oid.clone()]);
+                    }
                 }
                 // What its turn told was not told for this one.
                 _ => self.mark_uncertain(&oid, &turn),
@@ -889,27 +895,10 @@ impl Core {
                     self.tell_deadline(&turn, &exposed, parts, stopped);
                 }
                 for oid in &exposed {
-                    // Given again once the pause is over; nobody is told that
-                    // it ended, for it did not.
-                    if turn.for_pause && !matches!(cause, InterruptCause::QuotaAfterWork { .. }) {
-                        self.force_phase(oid, Phase::Queued);
-                        continue;
-                    }
-                    let phase = match cause {
-                        InterruptCause::QuotaAfterWork { .. } => Phase::Reconciliation {
-                            cause: cause.clone(),
-                        },
-                        _ => Phase::Interrupted,
-                    };
-                    self.force_phase(oid, phase);
-                    self.release_obligation(oid);
+                    self.after_cut(&turn, cause, oid);
                 }
                 if matches!(cause, InterruptCause::QuotaAfterWork { .. }) && !self.owes_cut(&turn) {
-                    self.notice_home(
-                        &turn.conversation,
-                        exposed.clone(),
-                        "The quota ran out after the work started. The work so far is kept for reconciliation; nothing is sent again automatically.".into(),
-                    );
+                    self.tell_quota(&turn, exposed.clone());
                 }
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
@@ -949,7 +938,31 @@ impl Core {
         }
     }
 
-    fn has_open(&self, turn: &TurnId) -> bool {
+    /// What becomes of a message that a cut turn had taken in, whether that is
+    /// known at its end or later: given again after a pause, once, unless a
+    /// Stop came meanwhile (`drop_paused`); else it is over.
+    fn after_cut(&mut self, turn: &Turn, cause: &InterruptCause, oid: &OriginalId) {
+        let phase = match cause {
+            InterruptCause::QuotaAfterWork { .. } => Phase::Reconciliation {
+                cause: cause.clone(),
+            },
+            // Nobody is told that it ended, for it did not.
+            _ if turn.for_pause => return self.force_phase(oid, Phase::Queued),
+            _ => Phase::Interrupted,
+        };
+        self.force_phase(oid, phase);
+        self.release_obligation(oid);
+    }
+
+    fn tell_quota(&mut self, turn: &Turn, covers: Vec<OriginalId>) {
+        self.notice_home(
+            &turn.conversation,
+            covers,
+            "The quota ran out after the work started. The work so far is kept for reconciliation; nothing is sent again automatically.".into(),
+        );
+    }
+
+    pub(crate) fn has_open(&self, turn: &TurnId) -> bool {
         let mut of_it = self.attempts_of(turn).into_iter();
         of_it.any(|a| a.state == AttemptState::ExposedUnconfirmed)
     }

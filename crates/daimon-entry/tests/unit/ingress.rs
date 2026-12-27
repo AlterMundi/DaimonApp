@@ -92,6 +92,7 @@ fn stops_from_a_command_or_a_typed_stop_order_are_controls() {
                 id: HumanId::new("100")
             },
             reply: home(&c, Some(41)),
+            asked: None,
         }
     );
     assert_eq!(
@@ -1196,8 +1197,8 @@ fn goal_commands_are_answered_once_with_what_they_did() {
             Item::Goal { author, op, reply } => core.apply_once(now, key, |core, now| {
                 apply_goal(core, now, &c, &conv, op, author, reply)
             }),
-            Item::Resume { author, reply } => core.apply_once(now, key, |core, now| {
-                resume_and_tell_goal(core, now, &conv, &author, reply)
+            Item::Resume { author, reply, .. } => core.apply_once(now, key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &author, reply, now)
             }),
             Item::Control(op) => core.apply_once(now, key, |core, now| {
                 control(
@@ -1245,6 +1246,63 @@ fn goal_commands_are_answered_once_with_what_they_did() {
     run(&mut core, "j5", Item::Control("stop".into()));
     assert_eq!(run(&mut core, "j6", resume("r2")), ["Resumed."]);
     assert!(run(&mut core, "j6", resume("r2")).is_empty());
+}
+
+/// A `/resume` counts from when it was written: read after a pause of
+/// everything that the person ordered later, it does not end it here, and the
+/// person is told so.
+#[test]
+fn a_resume_from_before_a_pause_does_not_end_it() {
+    use daimon_core::ids::Timestamp;
+    let c = config();
+    let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+    let at = Timestamp(2_000_000);
+    let mut core = daimon_core::Core::open(store, crate::core_config(&c), at)
+        .unwrap_or_else(|e| panic!("{e}"));
+    crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+    let conv = ConversationId::new(&c.conversation.id);
+    core.pause_everything(at, &conv, "tg:9", at, at.plus(900_000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut resume = |sent: Option<u64>| {
+        let mut u = update("/resume");
+        if let Some(sent) = sent {
+            u["message"]["date"] = json!(sent);
+        }
+        // Read by the entry a minute after the order.
+        let read = Timestamp(2_060_000);
+        let entry = entry(EntryPoint::Telegram, IngressKind::Control, u);
+        let Item::Resume {
+            author,
+            reply,
+            asked,
+        } = dated(item(&c, &entry), read.0)
+        else {
+            panic!("not a Resume");
+        };
+        resume_and_tell_goal(
+            &mut core,
+            read,
+            &conv,
+            &author,
+            reply,
+            asked.unwrap_or(read),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let told = core.observe().deliveries.last().map(|d| d.text.clone());
+        (core.paused(&conv), told.unwrap_or_default())
+    };
+    let (paused, told) = resume(Some(1_990));
+    assert!(paused, "{told}");
+    assert!(
+        told.starts_with("Nothing was changed: you paused everything after you wrote this"),
+        "{told}"
+    );
+    // With no date, it was written when it was taken.
+    let (paused, told) = resume(None);
+    assert!(
+        !paused && told.starts_with("Resumed: this conversation"),
+        "{told}"
+    );
 }
 
 /// A Stop is told once to whoever asked it, wherever the conversation's own
@@ -1502,10 +1560,13 @@ fn only_the_paired_human_resumes() {
         Item::Resume {
             author: paired.clone(),
             reply: home(&c, Some(41)),
+            asked: None,
         }
     );
-    assert!(matches!(typed(json!(100)), Item::Resume { author, reply }
-        if author == paired && reply.surface == Surface::Web));
+    assert!(
+        matches!(typed(json!(100)), Item::Resume { author, reply, .. }
+        if author == paired && reply.surface == Surface::Web)
+    );
     assert!(
         matches!(control(EntryPoint::Web, json!("100")), Item::Resume { author, .. }
         if author == paired)

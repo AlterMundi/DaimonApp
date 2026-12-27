@@ -207,6 +207,7 @@ impl Core {
                 revision: 0,
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
+                resumed_at: None,
                 kept_texts: Vec::new(),
                 untold_cuts: Vec::new(),
                 told_closed: false,

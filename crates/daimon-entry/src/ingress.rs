@@ -47,9 +47,11 @@ pub(crate) enum Item {
     Control(String),
     /// The paired human's Resume of the conversation (the author verified at
     /// ingress), applied once and answered at `reply`, where it was asked.
+    /// `asked`: when they wrote it, by the surface's date, or when it was taken.
     Resume {
         author: Author,
         reply: ReturnAddress,
+        asked: Option<daimon_core::ids::Timestamp>,
     },
     /// The paired human's `/renew [REASON]` (the author verified at
     /// ingress), answered once at `reply`, where the command came from.
@@ -668,9 +670,13 @@ fn apply(
             })
             .map(|_| ())
         }),
-        Item::Resume { author, reply } => call(handle, move |core, now| {
+        Item::Resume {
+            author,
+            reply,
+            asked,
+        } => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
-                resume_and_tell_goal(core, now, &conv, &author, reply)
+                resume_and_tell_goal(core, now, &conv, &author, reply, asked.unwrap_or(now))
             })
             .map(|_| ())
         }),
@@ -1098,7 +1104,11 @@ fn goal_command(config: &Config, args: &str, author: Option<Author>, reply: Retu
 /// goal stay as they are.
 fn resume_command(config: &Config, author: Option<Author>, reply: ReturnAddress) -> Item {
     match author {
-        Some(author) if author == human(config) => Item::Resume { author, reply },
+        Some(author) if author == human(config) => Item::Resume {
+            author,
+            reply,
+            asked: None,
+        },
         _ => Item::Tell(
             reply,
             "Only the paired human can resume this conversation. Nothing was changed.".into(),
@@ -1367,6 +1377,7 @@ pub(crate) fn resume_and_tell_goal(
     conv: &ConversationId,
     author: &Author,
     reply: ReturnAddress,
+    asked: daimon_core::ids::Timestamp,
 ) -> Result<(), CoreError> {
     use daimon_core::model::GoalStatus;
     let paused_before = core
@@ -1375,7 +1386,7 @@ pub(crate) fn resume_and_tell_goal(
     let was_stopped = core.stopped(conv);
     let was_paused = core.paused(conv);
     let asked_before = core.resume_kept(conv);
-    match core.resume_or_tell(now, conv, author.clone()) {
+    match core.resume_or_tell(now, conv, author.clone(), asked) {
         // Without a home the core could not tell it: told below.
         Ok(()) | Err(CoreError::StillStopping(..)) => {}
         Err(err) => return Err(err),
@@ -1398,6 +1409,20 @@ pub(crate) fn resume_and_tell_goal(
         return core.notify(now, reply, text).map(|_id| ());
     }
     let goal = core.goal(conv).map(|g| (g.status, g.revision));
+    let still = core.pause_of(conv).filter(|p| !p.lifted);
+    let still = still.map(|p| daimon_core::engine::people_time(p.until));
+    if let Some(until) = still {
+        // Ordered after this was written, though it was read before.
+        let stop = if was_stopped {
+            "Its Stop is over, but you paused everything after you wrote this"
+        } else {
+            "Nothing was changed: you paused everything after you wrote this"
+        };
+        let text = format!(
+            "{stop}. It goes on with the rest at {until}; /resume now takes it out before."
+        );
+        return core.notify(now, reply, text).map(|_id| ());
+    }
     let text = match goal {
         _ if was_paused && !was_stopped => {
             "Resumed: this conversation goes on. The others stay paused until the time that was set, or /resume all."
@@ -1447,6 +1472,9 @@ fn dated(mut item: Item, at: u64) -> Item {
         && let Some(envelope) = &mut i.envelope
     {
         envelope.taken_at = Some(daimon_core::ids::Timestamp(at));
+    }
+    if let Item::Resume { asked, .. } = &mut item {
+        asked.get_or_insert(daimon_core::ids::Timestamp(at));
     }
     item
 }
@@ -1926,8 +1954,13 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
             id: HumanId::new(id.to_string()),
         });
         let reply = self::home(config, m["message_id"].as_i64());
-        return command(config, &name, args, sender, reply)
+        let mut item = command(config, &name, args, sender, reply)
             .unwrap_or_else(|| unavailable(&asked(&name, args)));
+        if let Item::Resume { asked, .. } = &mut item {
+            let sent = m["date"].as_u64();
+            *asked = sent.map(|s| daimon_core::ids::Timestamp(s * 1_000));
+        }
+        return item;
     }
     if c["stop_phrase"] == true {
         return Item::Control("stop".into());
