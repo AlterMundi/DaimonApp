@@ -39,3 +39,13 @@ fn the_base_context_settings_block_a_downgrade() {
     assert!(!blockers.iter().any(|b| b.contains("automatic_limit")));
     assert!(refused_settings(&json!({"dir": "/x", "human": "1"})).is_empty());
 }
+
+/// Whatever a file of the Topic names of its release has to be there.
+#[test]
+fn what_a_release_lacks_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    std::fs::write(dir.path().join("bin/a"), "").unwrap();
+    let text = r#"{"program": "{release}/bin/a", "args": ["--x={release}/bin/b", "P={release}/bin/a:{release}/c d"], "dir": "{release}"}"#;
+    assert_eq!(missing(text, dir.path()), ["bin/b", "c"]);
+}

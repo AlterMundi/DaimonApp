@@ -48,7 +48,7 @@ impl Core {
 
     /// What a restart waits for, in words for a person: a turn, or a task of
     /// the harness that has not ended or whose end the model was not told.
-    fn restart_waits(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
+    pub(crate) fn restart_waits(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
         if self.live_turn_of(id).is_some() {
             return Some("the turn that runs now".into());
         }

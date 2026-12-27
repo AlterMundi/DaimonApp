@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::journal::safe;
 use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport, Waited,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, SteerAnswer, Transport, Waited,
 };
 use daimon_core::contract::{
     AdapterEvent, Capabilities, CompactionSupport, ControllerOp, ControllerReply, GoalView,
@@ -57,6 +57,8 @@ const MAX_PAGES: usize = 200;
 #[derive(Default)]
 pub(crate) struct Muse {
     proc: Option<Proc>,
+    /// It was not opened as nobody is signed in with the subscription.
+    unsigned: bool,
     /// The session Muse runs, its durable log and whether it has a user message.
     session: String,
     /// Whether no prompt was sent to it, and the session it goes on from.
@@ -266,7 +268,9 @@ impl Muse {
             let account = kit
                 .rpc(&mut p, "account/read", &json!({}), START)
                 .map_err(|e| format!("account/read: {e}"))?;
-            Self::subscribed(&account)?;
+            let signed = Self::subscribed(&account);
+            self.unsigned = signed.is_err();
+            signed?;
         }
         let mut session = session.map(str::to_string);
         let mut opened = Self::open_session(kit, &mut p, cwd, session.as_deref(), timeout);
@@ -955,6 +959,10 @@ impl Backend for Muse {
         true
     }
 
+    fn no_account(&self) -> bool {
+        self.unsigned
+    }
+
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
         if req.identity.len() > MAX_IDENTITY_BYTES || req.identity.contains('\0') {
             return Err(format!(
@@ -1047,6 +1055,26 @@ impl Backend for Muse {
         } else {
             Err("Muse does not read".into())
         }
+    }
+
+    /// Muse counts all it has to tell yet. A schedule is in its own store and
+    /// outlives this process.
+    fn runs(&mut self, kit: &mut Kit) -> Runs {
+        let mut runs = Runs::default();
+        if self.proc.is_none() {
+            return runs;
+        }
+        if self.running.is_some() || self.ours.is_some() {
+            runs.works = Some("Muse is in a turn".into());
+            return runs;
+        }
+        let params = json!({ "sessionId": self.session });
+        runs.works = match self.call(kit, "session/read", &params) {
+            Ok(read) if read["session"]["quiescent"] == true => None,
+            Ok(_) => Some("Muse has work in the background, or a result not told yet".into()),
+            Err(e) => Some(format!("Muse does not say what it runs ({e})")),
+        };
+        runs
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {

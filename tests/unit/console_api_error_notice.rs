@@ -227,6 +227,7 @@ fn a_general_api_error_notice_is_settled_with_its_turn() -> Result<()> {
         embodiment_id: format!("embodiment:{}", uuid::Uuid::new_v4()),
     };
     let id = uuid::Uuid::new_v4().to_string();
+    store.general_telegram_origin(&id, 700)?;
     let (input, _) = store.capture_portable_turn(
         100,
         key,

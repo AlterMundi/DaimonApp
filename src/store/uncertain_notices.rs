@@ -12,13 +12,21 @@ use serde_json::Value;
 pub(super) const KIND: &str = "uncertain_original_notice";
 
 /// Rechecked when the row is claimed and again in the transaction that sends:
-/// an original settled or queued since then gets no late notice.
+/// an original settled or queued since then gets no late notice. One of the
+/// general proven unsent since then keeps this one, which still holds.
 pub(super) const SCOPE: &str = r#"(p.kind='uncertain_original_notice' AND (
     EXISTS(SELECT 1 FROM interaction_instructions i JOIN interaction_sources x ON x.id=i.input_id
       WHERE i.id=p.source AND x.human_id=p.human_id AND i.phase='uncertain'
         AND json_extract(i.doc,'$.local_turn')=t.id)
     OR EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=p.source AND c.human_id=p.human_id
-        AND c.local_turn=t.id AND c.phase='claude_unconfirmed')))"#;
+        AND c.local_turn=t.id
+        AND c.phase IN ('claude_unconfirmed','claude_rejected','retained_unsent'))))"#;
+
+/// It answers the original where it was written. One that the person wrote to
+/// the general in the app goes to Telegram only where the general is shown.
+pub(super) const DIRECT: &str = "(p.kind='uncertain_original_notice'
+    AND (NOT EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=p.source)
+      OR EXISTS(SELECT 1 FROM general_telegram_originals o WHERE o.input_id=p.source)))";
 
 /// How Gateway settles a routed turn, beyond the worker's own outcome.
 #[derive(Default)]
@@ -195,7 +203,9 @@ pub(super) fn routed_on(
     Ok(())
 }
 
-/// The same for an original of the general conversation.
+/// The same for an original of the general conversation. A message has one
+/// notice: refused before and told so, it gets no other; if that notice was not
+/// sent yet, the same row now says what became of the message.
 pub(super) fn general_on(
     conn: &Connection,
     input: &ConversationInput,
@@ -204,6 +214,39 @@ pub(super) fn general_on(
     spanish: bool,
 ) -> Result<()> {
     if input.tribu_source.is_some() || input.private_matrix.is_some() {
+        return Ok(());
+    }
+    let refused: Option<(i64, bool)> = conn
+        .query_row(
+            "SELECT p.id,p.phase NOT IN ('ready','publishing')
+               OR EXISTS(SELECT 1 FROM topic_publication_parts x
+                 WHERE x.publication=p.id AND x.phase<>'ready')
+             FROM topic_publications p WHERE p.kind='turn_failure_notice'
+               AND p.source='original:'||?1 AND p.session_id=?2 AND p.phase<>'retired'",
+            params![input.id, input.session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((publication, told)) = refused {
+        if !told {
+            // A transport that holds the row loses it, with what it prepared.
+            conn.execute(
+                "DELETE FROM topic_publication_parts WHERE publication=?1",
+                [publication],
+            )?;
+            conn.execute(
+                "UPDATE topic_publications
+                 SET kind=?2,source=?3,local_turn=?4,body=?5,phase='ready',instance_id=''
+                 WHERE id=?1",
+                params![
+                    publication,
+                    KIND,
+                    input.id,
+                    local,
+                    cause.notice(&input.text, false, spanish)
+                ],
+            )?;
+        }
         return Ok(());
     }
     conn.execute(

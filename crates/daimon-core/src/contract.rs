@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 26,
+    minor: 27,
 };
 
 impl ContractVersion {
@@ -37,6 +37,11 @@ impl ContractVersion {
     /// continuation; an older one drops it.
     pub(crate) fn reads_notes(self) -> bool {
         (self.major, self.minor) >= (1, 17)
+    }
+
+    /// Whether an adapter of this version answers [`Request::Rest`].
+    pub(crate) fn rests(self) -> bool {
+        (self.major, self.minor) >= (1, 27)
     }
 
     /// True when an adapter declaring `self` can serve this core.
@@ -956,6 +961,10 @@ pub enum Request {
         /// False: the person resumed it.
         on: bool,
     },
+    /// Contract 1.27: this core would leave for another release. Say what the
+    /// harness runs that would end or be lost with this worker. Changes
+    /// nothing. Answered by [`AdapterEvent::Rests`].
+    Rest,
     /// Mirror the core goal.
     GoalSync {
         /// Goal.
@@ -1021,6 +1030,10 @@ pub enum AdapterEvent {
         /// session is this one's, though it cannot open. Absent: not known.
         #[serde(default)]
         ended: bool,
+        /// The harness says that its account does not serve, for example a
+        /// login that expired (1.27): no other release would open it.
+        #[serde(default)]
+        account: bool,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {
@@ -1148,6 +1161,14 @@ pub enum AdapterEvent {
         /// (`runs`) and stopped. It ends with the worker.
         #[serde(default)]
         background: Vec<String>,
+    },
+    /// Answer to [`Request::Rest`] (1.27).
+    Rests {
+        /// What still runs, in words for a person; also that the adapter
+        /// cannot tell. Without it nothing runs: evidence of the harness
+        /// now, never an assumption.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<String>,
     },
     /// The goal was mirrored.
     GoalSynced {

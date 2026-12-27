@@ -36,11 +36,12 @@ pub mod margin;
 pub mod model;
 pub mod observe;
 pub mod process;
+pub mod release;
 pub mod report;
 pub mod segment;
 pub mod store;
 pub mod wake;
 
-pub use engine::{Core, CoreConfig, Effect};
+pub use engine::{Core, CoreConfig, Effect, Stands, Successor};
 pub use error::CoreError;
 pub use store::Store;

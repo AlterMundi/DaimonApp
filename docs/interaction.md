@@ -1364,6 +1364,11 @@ earlier completed turn in the same scope can preserve that session for the next
 original. This does not retry the rejected root, clear a hold, or make an
 uncertain outcome safe to replay.
 
+A Claude turn the console loop guard stopped (the worker's interrupted
+outcome with reason `console_loop_guard_stopped`, its cancelled list and the
+same session) is a confirmed interrupt boundary, also for a turn with no root
+instruction such as a heartbeat delivery: the next turn resumes that session.
+
 The original with the resume failure is never sent to the replacement
 automatically. The Gateway logs the failed continuation reason and local turn.
 Codex also supports an
@@ -1460,6 +1465,13 @@ the topic publication journal, committed with the settlement: DaimonApp shows
 it from that commit, and an original written in Telegram gets it there through
 the journal's own sends. After a restart a notice known not sent is sent; one
 whose send has an unknown outcome is not repeated.
+
+A message to a Claude-served general has one notice in all, this one or the
+one that no turn took it (`docs/silence-supervision.md`). If it was refused
+first and that notice was not sent yet, the same row now says how the turn
+ended; if it was sent, nothing is added. If the owner proves later that the
+session never received the message, this notice still stands and no other is
+written.
 
 `input reconcile-claude-terminated-writer INSTRUCTION`
 accepts the same proof (a failed turn, its unit gone and its broker's socket

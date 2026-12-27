@@ -3062,6 +3062,10 @@ pub(super) async fn run_portable_turn(
     log_topic_continuation_failure(local, engine, &outcome);
     let spanish = super::routing::human_spanish(&app.shared);
     let deliveries = store.finish_portable_turn(input, local, &outcome, spanish)?;
+    if outcome["phase"] != "completed" {
+        // A message that no turn took is told now, not at the next round.
+        app.shared.goal_recovery_wakeup.notify_one();
+    }
     super::topic_publications::wake(app.shared.clone(), input.entry);
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())

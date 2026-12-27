@@ -31,6 +31,7 @@ use crate::{bridge, launch, mcp, render};
 mod halt;
 pub use halt::Runs;
 mod owner;
+mod rest;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// After the core went away, what the session writes outside any turn has
@@ -348,6 +349,11 @@ pub trait Backend {
     }
     /// Opens or resumes the native session; returns its id.
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String>;
+    /// The last opening failed as the harness says that its account does not
+    /// serve: it is not signed in.
+    fn no_account(&self) -> bool {
+        false
+    }
     /// Before a turn: restarts a native process that went away, or one that
     /// runs another model than the option `model` names now.
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String>;
@@ -412,6 +418,16 @@ pub trait Backend {
             works: Some("the harness does not say what it runs".into()),
             ..Runs::default()
         }
+    }
+    /// Whether the harness runs this program for itself, below its own
+    /// process: no work of a turn.
+    fn runs_program(&self, _kit: &Kit, _exe: &Path) -> bool {
+        false
+    }
+    /// Whether the harness runs behind a program of this adapter's: what
+    /// that one starts is the harness.
+    fn bridged(&self, _kit: &Kit) -> bool {
+        false
     }
     /// Stops whatever turn the harness runs by itself.
     fn halt(&mut self, kit: &mut Kit) {
@@ -567,6 +583,9 @@ pub struct Kit {
     /// When the Matrix body was last checked, and how many looks in a row were
     /// against it ([`Kit::watch_body`]).
     pub(crate) body_look: Option<Instant>,
+    /// The command lines of the servers that the harness runs by its own
+    /// definition.
+    pub(crate) their_servers: Vec<Vec<String>>,
     pub(crate) body_against: u32,
     /// The session's standing text but the offer ([`Kit::standing_for`]).
     pub(crate) composer: Option<crate::context::Composer>,
@@ -1024,6 +1043,8 @@ pub(crate) struct Driver<B: Backend> {
     outside_draft: String,
     /// A person stopped the conversation: no turn runs.
     halt: Option<halt::Halt>,
+    /// The core asked whether the harness is at rest.
+    asked_rest: Option<rest::Asked>,
     /// The turn behind each wake since the last native result outside a turn
     /// (None: not known).
     woken: Vec<Option<TurnId>>,
@@ -1150,6 +1171,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         prepared: std::sync::Mutex::new(None),
         not_connected: Vec::new(),
         body_look: None,
+        their_servers: Vec::new(),
         body_against: 0,
         composer: None,
         usage: Vec::new(),
@@ -1233,6 +1255,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         outside: false,
         outside_draft: String::new(),
         halt: None,
+        asked_rest: None,
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
@@ -1586,6 +1609,7 @@ impl<B: Backend> Driver<B> {
             self.answer_tools();
             self.words_due();
             self.halt_due();
+            self.rests_due();
             if let Some((_, Some(at))) = self.sync_pending
                 && Instant::now() >= at
             {
@@ -1816,6 +1840,7 @@ impl<B: Backend> Driver<B> {
                     self.restore_let_go(STOPPED);
                 }
             }
+            Request::Rest => self.asked_rest = Some(rest::Asked::now()),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 let now = self.b.goal_sync(&mut self.kit, &goal);
@@ -2065,6 +2090,7 @@ impl<B: Backend> Driver<B> {
         Kit::emit(&AdapterEvent::OpenFailed {
             reason,
             ended: self.alone,
+            account: self.b.no_account(),
         });
     }
 
@@ -2255,9 +2281,9 @@ impl<B: Backend> Driver<B> {
         self.kit.choose_model()?;
         // What waits left in the stream is the old process's, and so before
         // a replacement, as after the calls `revive` makes.
-        self.dispatch_left();
+        let _ = self.dispatch_left();
         let revived = self.b.revive(&mut self.kit);
-        self.dispatch_left();
+        let _ = self.dispatch_left();
         if revived.is_err() {
             self.kit.withdraw_reports();
         }
@@ -2855,10 +2881,13 @@ impl<B: Backend> Driver<B> {
     }
 
     /// Dispatches, in order, the native messages a wait outside the main loop
-    /// left in the stream; other messages stay for the main loop.
-    fn dispatch_left(&mut self) {
+    /// left in the stream; other messages stay for the main loop. True where
+    /// there was any.
+    fn dispatch_left(&mut self) -> bool {
+        let mut any = false;
         let native = |m: &Msg| matches!(m, Msg::Native { .. } | Msg::NativeExit { .. });
         while let Waited::Took(m) = self.kit.wait_msg(Duration::ZERO, native, |_| false) {
+            any = true;
             match m {
                 Msg::Native { generation, value } => {
                     self.trace(&value);
@@ -2872,6 +2901,7 @@ impl<B: Backend> Driver<B> {
                 _ => {}
             }
         }
+        any
     }
 
     /// Nothing waits any more: a prompt that is due goes out, in a process

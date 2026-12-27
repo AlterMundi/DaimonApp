@@ -967,7 +967,8 @@ pub(in crate::store) fn local_fence_on(conn: &Connection, p: &Parent) -> Result<
 }
 
 /// Proved never submitted and never exposed on a native turn or general
-/// delivery. Only a batch with this proof may be automatically re-admitted.
+/// delivery, or exposed on a turn whose worker proved that it wrote nothing.
+/// Only a batch with this proof may be automatically re-admitted.
 pub(in crate::store) fn proven_unsent_on(
     conn: &Connection,
     native: &str,
@@ -982,7 +983,10 @@ pub(in crate::store) fn proven_unsent_on(
     Ok(conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM turns WHERE id=?1
              AND execution_harness='claude'
-             AND (native_thread_id IS NOT NULL OR execution_body IS NOT NULL))
+             AND (native_thread_id IS NOT NULL OR execution_body IS NOT NULL)
+             AND NOT EXISTS(SELECT 1 FROM bot_state
+               WHERE key='claude_console_unreleased:'||turns.id
+                 AND value=json_quote(turns.resident_attempt)))
            AND NOT EXISTS(SELECT 1 FROM general_deliveries WHERE local_turn=?1
              AND phase IN ('sending','delivered','uncertain'))",
         [local],

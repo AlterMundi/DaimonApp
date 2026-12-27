@@ -24,7 +24,11 @@ MAX_TEXT_BYTES = 16384
 
 
 class MatrixExecutionError(ValueError):
-    pass
+    """`reason` is an optional stable code an owner may log; never content."""
+
+    def __init__(self, *args, reason=None):
+        super().__init__(*args)
+        self.reason = reason
 
 
 def canonical(value):

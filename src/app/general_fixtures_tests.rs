@@ -115,6 +115,10 @@ if os.path.exists(os.path.join(state, "declare")):
         answer += "\n<daimon-result>" + json.dumps(dict(requests=requests, covered=[current.group(1)],
                                                          completed=requests, deferred=[])) + "</daimon-result>"
 outcome = dict(phase="completed", sessionId=native, text=answer)
+# The next turn, once, is a console draft that never reached Enter.
+if os.path.exists(os.path.join(state, "unsent")):
+    os.remove(os.path.join(state, "unsent"))
+    outcome = dict(phase="not_submitted", sessionId=native, reason="console_draft_not_submitted")
 # While `quota` exists, the provider refuses the turn before any work.
 if os.path.exists(os.path.join(state, "quota")):
     outcome = dict(phase="subscription_limited", sessionId=native, workObserved=False, terminalObserved=True,
@@ -708,6 +712,95 @@ async fn owner_settles_an_uncertain_delivery_and_the_general_continues() {
         receipt(&uncertain)["settlement"]["evidence"],
         "The console shows the input was answered"
     );
+}
+
+/// An automatic input whose console draft was never submitted blocks nobody:
+/// the person's next message is answered in the same native session, and the
+/// input is delivered later, once.
+async fn never_written_blocks_nobody(app: &App, fixture: &Fixture, native: &Value) {
+    let entry = fixture.entry;
+    let unsent = wait_for("the input that was never written", || {
+        deliveries(app, entry)
+            .into_iter()
+            .find(|d| d["phase"] == "retained_unsent")
+    })
+    .await;
+    let answered = human_original(app, entry, "Are you there").await;
+    reply(app, &answered).await;
+    let starts = fixture.starts();
+    let last = starts.last().unwrap();
+    assert_eq!(last["humanOriginal"], true);
+    assert_eq!(&last["resume"]["sessionId"], native);
+
+    let mut again = None;
+    for _ in 0..8 {
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        heartbeat::recover_unsent(app).await.unwrap();
+        workflows::recover_unsent(app).await.unwrap();
+        again = deliveries(app, entry)
+            .into_iter()
+            .find(|d| d["source"] == unsent["source"] && d["phase"] == "delivered");
+        if again.is_some() {
+            break;
+        }
+    }
+    let again = again.expect("what was never written is delivered later");
+    assert_eq!(&again["native_session"], native);
+    let sent = fixture.starts().len();
+    heartbeat::recover_unsent(app).await.unwrap();
+    workflows::recover_unsent(app).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(fixture.starts().len(), sent);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_return_never_written_leaves_the_general_answering() {
+    let fixture = Fixture::new(false, true);
+    let entry = fixture.entry;
+    let target = SessionKey::new(entry.chat_id, Some(5));
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.ensure_session(target, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(target, "worker-native")
+        .unwrap();
+    let first = human_original(&app, entry, "Start").await;
+    reply(&app, &first).await;
+    flag(&fixture.path("unsent"), true);
+    let returned = app
+        .shared
+        .store
+        .test_routed_result(entry, target, "a request");
+    workflows::returned(app.clone(), &returned, HUMAN).unwrap();
+    wait_for("the return's start", || {
+        (fixture.starts().len() == 2).then_some(())
+    })
+    .await;
+    let native = fixture.starts()[1]["resume"]["sessionId"].clone();
+    assert!(native.is_string());
+    never_written_blocks_nobody(&app, &fixture, &native).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_heartbeat_never_written_leaves_the_general_answering() {
+    let fixture = Fixture::new(true, false);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    configure_mailbox_heartbeat(&app, entry);
+    let first = human_original(&app, entry, "Start").await;
+    reply(&app, &first).await;
+    fixture.mail("1");
+    flag(&fixture.path("unsent"), true);
+    tick_now(&app, entry).await;
+    wait_for("the heartbeat's start", || {
+        (fixture.starts().len() == 2).then_some(())
+    })
+    .await;
+    let native = fixture.starts()[1]["resume"]["sessionId"].clone();
+    assert!(native.is_string());
+    never_written_blocks_nobody(&app, &fixture, &native).await;
 }
 
 /// A fixture Tribu configuration selecting the general conversation.

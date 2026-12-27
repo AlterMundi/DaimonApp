@@ -193,6 +193,7 @@ fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
 }
 
 // A portable topic keeps the latest native session after its explicit renewal.
+// A turn whose worker proved that it wrote nothing names no session.
 fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<String>> {
     Ok(conn
         .query_row(
@@ -201,11 +202,85 @@ fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<S
           AND prior.execution_generation=active.execution_generation
           AND prior.execution_harness=active.execution_harness
          WHERE active.id=?1 AND prior.id<active.id AND prior.id>?2 AND prior.native_thread_id IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||prior.id
+             AND value=json_quote(prior.resident_attempt))
          ORDER BY prior.id DESC LIMIT 1",
             params![local, claude_renewal_cutoff_on(conn, local)?],
             |row| row.get(0),
         )
         .optional()?)
+}
+
+/// The worker's own word that it wrote nothing of an input that Gateway had
+/// committed: it ended before the write, or its draft never reached Enter.
+fn proven_unsubmitted(outcome: &serde_json::Value) -> bool {
+    outcome["phase"] == "not_submitted"
+        && matches!(
+            outcome["reason"].as_str(),
+            Some("gateway_submission_not_recorded" | "console_draft_not_submitted")
+        )
+}
+
+/// The one input of this turn, over a Claude turn `t`: a delivery or a
+/// message of the person, with nothing else steered into it.
+const CARRIES_ONE_INPUT: &str = "(SELECT count(*) FROM (
+    SELECT id FROM general_deliveries WHERE local_turn=t.id
+    UNION ALL SELECT id FROM conversation_inputs WHERE local_turn=t.id))=1";
+
+/// A turn of the general whose worker proved that it wrote nothing takes the
+/// marker of an original that was never released: the session goes on from
+/// the turn before it. False when anything may have reached the session.
+fn retain_unsubmitted_general_turn_on(
+    tx: &Connection,
+    local: i64,
+    outcome: &serde_json::Value,
+) -> Result<bool> {
+    if !proven_unsubmitted(outcome) {
+        return Ok(false);
+    }
+    // A worker that ended before the write names no session.
+    let unnamed = outcome["reason"] == "gateway_submission_not_recorded"
+        && outcome.get("sessionId").is_none_or(|id| id.is_null());
+    Ok(tx.execute(
+        &format!(
+            "INSERT INTO bot_state(key,value)
+             SELECT 'claude_console_unreleased:'||t.id,json_quote(t.resident_attempt) FROM turns t
+              WHERE t.id=?1 AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+                AND (?3 OR t.native_thread_id=?2) AND {CARRIES_ONE_INPUT}"
+        ),
+        params![local, outcome["sessionId"].as_str(), unnamed],
+    )? == 1)
+}
+
+/// The marker a console loop-guard stop leaves on its Claude turn: the
+/// native session it stopped. The worker closed the turn from the guard's
+/// own record as an interrupt Gateway did not send (with its receipt, the
+/// cancelled list and the same session), so the session is at a confirmed
+/// interrupt boundary even when the turn has no root instruction, as a
+/// heartbeat or another general delivery has none.
+pub(crate) const CLAUDE_LOOP_GUARD_STOP: &str = "claude_loop_guard_stop:";
+
+fn retain_claude_loop_guard_stop_on(
+    tx: &Connection,
+    local: i64,
+    outcome: &serde_json::Value,
+) -> Result<()> {
+    if outcome["phase"] != "interrupted"
+        || outcome["reason"] != "console_loop_guard_stopped"
+        || !outcome["cancelled"].is_array()
+    {
+        return Ok(());
+    }
+    let Some(native) = outcome["sessionId"].as_str() else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO bot_state(key,value)
+         SELECT ?1||id,json_quote(native_thread_id) FROM turns
+          WHERE id=?2 AND execution_harness='claude' AND native_thread_id=?3",
+        params![CLAUDE_LOOP_GUARD_STOP, local, native],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -323,6 +398,7 @@ mod tribu;
 mod turn_failure_guard;
 mod uncertain_notices;
 mod unopened;
+mod unsent_messages;
 pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub(crate) use new_topic_harness::NewTopicPolicy;
@@ -635,6 +711,8 @@ impl Store {
             db_path: db_path.to_path_buf(),
         };
         store.init_schema()?;
+        #[cfg(test)]
+        crate::continuity::refuse_unclassified_bot_state(&store.conn.lock().unwrap())?;
         store.init_new_topic_harness()?;
         store.init_tribu()?;
         store.init_interactions()?;
@@ -4125,7 +4203,7 @@ mod tests {
                 Some(rusqlite::ErrorCode::DatabaseBusy)
             );
             tx.execute(
-                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('store-writer','1')",
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('last_update_id','1')",
                 [],
             )
             .unwrap();

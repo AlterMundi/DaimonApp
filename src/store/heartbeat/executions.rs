@@ -473,6 +473,22 @@ impl Store {
         save(&conn, local, &r)?;
         Ok(stopping)
     }
+    /// The worker proved that it wrote nothing after the commit: the admission
+    /// `physical`, which is Gateway's own, ends as never submitted.
+    pub(crate) fn heartbeat_native_unwritten(&self, local: i64, physical: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if let Some(mut r) = load(&conn, local)? {
+            anyhow::ensure!(
+                r["physical"].as_str() == Some(physical) && r["phase"] != "transferred",
+                "Heartbeat terminal identity changed"
+            );
+            r["physical"] = Value::Null;
+            r["phase"] = json!("terminal");
+            r["terminal_status"] = json!("not_submitted");
+            save(&conn, local, &r)?;
+        }
+        Ok(())
+    }
     pub(crate) fn heartbeat_native_not_submitted(&self, local: i64) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         if let Some(mut r) = load(&conn, local)? {

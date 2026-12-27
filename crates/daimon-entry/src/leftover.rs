@@ -8,6 +8,7 @@
 //! invocation.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use daimon_core::ids::HarnessName;
 use daimon_core::lease;
@@ -48,10 +49,7 @@ fn end(args: &[String]) -> Result<String, (i32, String)> {
     let (Some(session), Some(pid), Some(start)) = (session, pid, start) else {
         return Err(usage());
     };
-    let config: Config = std::fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        .map_err(|e| (2, format!("bad config: {e}")))?;
+    let config = Config::read(Path::new(path)).map_err(|e| (2, e))?;
     let launcher = EntryLauncher::of(&config, &std::sync::Arc::default()).map_err(|e| (2, e))?;
     let mut dirs = BTreeSet::from([launcher.state_dir.clone()]);
     dirs.extend(launcher.adapters.keys().filter_map(|harness| {

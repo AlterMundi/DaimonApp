@@ -167,6 +167,11 @@ pub(super) fn tell_failing_topics(
             crate::config::HumanRequestLanguage::Es
         ),
         general: shared.config.interaction.as_ref().map(|cfg| cfg.entry()),
+        general_projected: shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| super::topic_publications::enabled(shared, cfg.entry(), human)),
     };
     let now = Utc::now().timestamp();
     match shared

@@ -1334,6 +1334,10 @@ impl Backend for Codex {
         runs
     }
 
+    fn runs_program(&self, _kit: &Kit, exe: &Path) -> bool {
+        exe.ends_with("codex-code-mode-host")
+    }
+
     fn halt(&mut self, kit: &mut Kit) {
         self.interrupt(kit);
         for (thread, turn) in self.others.clone() {

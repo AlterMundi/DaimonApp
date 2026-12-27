@@ -124,6 +124,11 @@
         {
           "description": "The session could not be opened.",
           "properties": {
+            "account": {
+              "default": false,
+              "description": "The harness says that its account does not serve, for example a\nlogin that expired (1.27): no other release would open it.",
+              "type": "boolean"
+            },
             "ended": {
               "default": false,
               "description": "All that an earlier worker of the session ran has ended (1.10): the\nsession is this one's, though it cannot open. Absent: not known.",
@@ -474,6 +479,26 @@
           "required": [
             "event",
             "order"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer to [`Request::Rest`] (1.27).",
+          "properties": {
+            "event": {
+              "const": "rests",
+              "type": "string"
+            },
+            "runs": {
+              "description": "What still runs, in words for a person; also that the adapter\ncannot tell. Without it nothing runs: evidence of the harness\nnow, never an assumption.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event"
           ],
           "type": "object"
         },
@@ -2696,6 +2721,19 @@
             "op",
             "order",
             "on"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.27: this core would leave for another release. Say what the\nharness runs that would end or be lost with this worker. Changes\nnothing. Answered by [`AdapterEvent::Rests`].",
+          "properties": {
+            "op": {
+              "const": "rest",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
           ],
           "type": "object"
         },
