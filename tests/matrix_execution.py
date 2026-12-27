@@ -2391,6 +2391,160 @@ class AuthenticatedGroupHostTests(unittest.TestCase):
                 server.server_close()
 
 
+@dataclass(frozen=True)
+class MailboxMessaging:
+    """Answers each method with one retained native result; records calls."""
+
+    results: dict
+    calls: list
+    timeout_seconds: float = 10
+    deadline_ns: int | None = None
+
+    def invoke(self, method, params):
+        self.calls.append((method, params))
+        return {}, self.results[method]
+
+
+class MailboxResponseReceiptTests(unittest.TestCase):
+    """#2054: the group mailbox reports a reply as its own delivery report.
+
+    The report is produced by the SDK's actual `MailboxChannel.inspect` over
+    an actual `Outbox` table (the code `messaging.reply` and
+    `messaging.delivery` return through on a mailbox channel). Rows are put
+    in that table directly: sealing and the signed recipient receipt are the
+    mailbox's own concern, not this adapter's.
+    """
+
+    source = {"being_ref": "dm:being:v1:" + "A" * 43, "embodiment_id": "embodiment:source"}
+    peer = {"being_ref": "dm:being:v1:" + "B" * 43, "embodiment_id": "embodiment:peer"}
+
+    def setUp(self):
+        try:
+            from daimon_matrix import mailbox
+        except ImportError:
+            self.skipTest("The pinned SDK predates the group mailbox")
+        self.mailbox = mailbox
+        directory = __import__("tempfile").TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.outbox = mailbox.Outbox(
+            Path(directory.name) / "outbox.sqlite", sender="source@host",
+            directory=None, transport=None,
+        )
+        self.addCleanup(self.outbox.close)
+        self.parent = {
+            "inbox_sequence": 4, "message_id": str(uuid.uuid4()),
+            "message_hash": "b" * 64, "thread_id": str(uuid.uuid4()),
+            "author": dict(self.peer), "destination": None,
+            "response_context": None, "coordination": None,
+            "text": "A group question.", "state": "available",
+        }
+        self.intent = {
+            "source": dict(self.source), "channel_id": "tribe", "parent": self.parent,
+            "send_id": str(uuid.uuid4()), "text": "An attributed answer.",
+            "effect_not_after_ms": int(time.time() * 1000) + 60_000,
+        }
+
+    def commit(self, recipient, state, attempts=0, error=None, send_id=None):
+        message_id = str(uuid.uuid5(uuid.UUID(send_id or self.intent["send_id"]), recipient))
+        with self.outbox._store.transaction() as db:
+            db.execute(
+                "INSERT INTO outbox (message_id, recipient, envelope_sha256, envelope,"
+                " payload, state, attempts, last_error) VALUES (?,?,?,?,?,?,?,?)",
+                (message_id, recipient, "0" * 64, b"{}", b"", state, attempts, error),
+            )
+
+    def report(self, echo=None):
+        standing = SimpleNamespace(
+            outbox=self.outbox, mailbox=SimpleNamespace(echo_of=lambda send_id: echo)
+        )
+        return self.mailbox.MailboxChannel.inspect(
+            standing, client_id="integrator", send_id=self.intent["send_id"]
+        )
+
+    def client(self, method, result, ok=True):
+        calls = []
+        response = {"ok": True, "result": result} if ok else {"ok": False, "error": result}
+        messaging = MailboxMessaging({method: response}, calls)
+        from matrix_operator import EnrolledOwnerClient
+        return EnrolledOwnerClient(messaging=messaging, verified_source=dict(self.source)), calls
+
+    def reply(self, result, ok=True):
+        client, calls = self.client("messaging.reply", result, ok)
+        with patch("matrix_operator.inbox", return_value={"items": [self.parent]}):
+            return operator_respond(self.intent, client, timeout=5), calls
+
+    def test_delivered_mailbox_reply_is_a_receipt_of_the_retained_intent(self):
+        self.commit("peer@medusa", "entregado")
+        report = self.report(echo={"state": "published", "error": None})
+        self.assertEqual(report["recipients"][0]["state"], "entregado")
+        outcome, calls = self.reply(report)
+        self.assertEqual(outcome["schema"], "daimon.matrix-response-outcome/v1")
+        self.assertEqual(outcome["send_id"], self.intent["send_id"])
+        self.assertEqual(outcome["parent_message_id"], self.parent["message_id"])
+        self.assertEqual(outcome["delivery"], report)
+        self.assertEqual([method for method, _ in calls], ["messaging.reply"])
+
+    def test_accepted_and_retrying_mailbox_reply_is_still_reported(self):
+        self.commit("peer@medusa", "enviado", attempts=2, error="no_route")
+        self.commit("other@host", "entregado")
+        report = self.report()
+        self.assertEqual(report["state"], "enviado")
+        outcome, _ = self.reply(report)
+        self.assertEqual(
+            {leg["recipient"]: leg["retrying"] for leg in outcome["delivery"]["recipients"]},
+            {"peer@medusa": True, "other@host": False},
+        )
+
+    def test_status_reads_the_outbox_through_delivery_only(self):
+        self.commit("peer@medusa", "entregado")
+        client, calls = self.client("messaging.delivery", self.report())
+        outcome = operator_respond(self.intent, client, timeout=5, inspect_only=True)
+        self.assertEqual(outcome["delivery"]["state"], "entregado")
+        self.assertEqual(
+            calls,
+            [("messaging.delivery", {"channel_id": "tribe", "send_id": self.intent["send_id"]})],
+        )
+
+    def test_unknown_foreign_or_altered_reports_stay_refused_with_a_reason(self):
+        # No outbox row for this send: the mailbox knows nothing of it.
+        client, _ = self.client("messaging.delivery", self.report())
+        with self.assertRaises(MatrixExecutionError) as refused:
+            operator_respond(self.intent, client, timeout=5, inspect_only=True)
+        self.assertEqual(refused.exception.reason, "mailbox_delivery_unknown")
+        self.commit("peer@medusa", "entregado")
+        delivered = self.report()
+        foreign = delivered | {"send_id": str(uuid.uuid4())}
+        widened = delivered | {"author": dict(self.source)}
+        claimed = delivered | {"state": "entregado", "recipients": delivered["recipients"]
+                               + [{"recipient": "late@host", "state": "enviado",
+                                   "retrying": False, "last_error": None}]}
+        for altered in (foreign, widened, claimed):
+            client, _ = self.client("messaging.delivery", altered)
+            with self.assertRaises(MatrixExecutionError) as refused:
+                operator_respond(self.intent, client, timeout=5, inspect_only=True)
+            self.assertEqual(refused.exception.reason, "mailbox_report_invalid")
+        client, _ = self.client(
+            "messaging.delivery", {"code": "messaging_rejected", "retryable": False}, ok=False
+        )
+        with self.assertRaises(MatrixExecutionError) as refused:
+            operator_respond(self.intent, client, timeout=5, inspect_only=True)
+        self.assertEqual(refused.exception.reason, "messaging_rejected")
+
+
+class HostFailureRecordTests(unittest.TestCase):
+    def test_host_failure_names_only_a_reason_code(self):
+        from matrix_operator import host_failure
+        self.assertEqual(
+            host_failure(MatrixExecutionError("text of a peer", reason="mailbox_delivery_unknown")),
+            {"error": "MatrixExecutionError", "reason": "mailbox_delivery_unknown"},
+        )
+        self.assertEqual(
+            host_failure(MatrixExecutionError("x", reason="Not a code: peer text")),
+            {"error": "MatrixExecutionError"},
+        )
+        self.assertEqual(host_failure(OSError("/private/path")), {"error": "OSError"})
+
+
 class HostClientTests(unittest.TestCase):
     def setUp(self):
         self.fixture = client_fixtures.ClientFixture()

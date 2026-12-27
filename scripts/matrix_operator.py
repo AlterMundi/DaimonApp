@@ -724,7 +724,8 @@ def respond(value, client, *, timeout=10, inspect_only=False):
         )
         if page["items"] != [parent]:
             raise MatrixExecutionError(
-                "Selected native original differs from retained parent"
+                "Selected native original differs from retained parent",
+                reason="parent_differs",
             )
         method = "messaging.reply"
         params = {
@@ -750,7 +751,19 @@ def respond(value, client, *, timeout=10, inspect_only=False):
         method = "messaging.delivery"
         params = {"channel_id": value["channel_id"], "send_id": value["send_id"]}
     _, response = selected.invoke(method, params)
-    result = response.get("result", {}) if response.get("ok") is True else {}
+    if response.get("ok") is not True:
+        error = response.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        raise MatrixExecutionError(
+            "Native response refused",
+            reason=code if reason_code(code) else "native_refused",
+        )
+    result = response.get("result")
+    if isinstance(result, dict) and "schema" not in result and "recipients" in result:
+        mailbox_report(result, value["send_id"])
+        return response_outcome(value, result)
+    if not isinstance(result, dict):
+        result = {}
     expected_parent = {
         "message_id": parent["message_id"],
         "message_hash": parent["message_hash"],
@@ -765,7 +778,10 @@ def respond(value, client, *, timeout=10, inspect_only=False):
         or result.get("thread_id") != parent["thread_id"]
         or result.get("response_context") != expected_parent
     ):
-        raise MatrixExecutionError("Native response differs from retained intent")
+        raise MatrixExecutionError(
+            "Native response differs from retained intent",
+            reason="response_differs_from_intent",
+        )
     identifier(result.get("message_id"))
     if not isinstance(result.get("message_hash"), str) or not re.fullmatch(
         r"[0-9a-f]{64}", result["message_hash"]
@@ -789,16 +805,90 @@ def respond(value, client, *, timeout=10, inspect_only=False):
             raise MatrixExecutionError(
                 "A direct reply must preserve its native recipient kind"
             )
+    return response_outcome(value, result)
+
+
+MAILBOX_STATES = frozenset({"enviado", "entregado", "fallo"})
+
+
+def reason_code(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) is not None
+
+
+def mailbox_report(result, send_id):
+    """Check the group mailbox's own delivery report of one retained send.
+
+    A mailbox channel answers `messaging.reply` and `messaging.delivery` with
+    `MailboxChannel.inspect`: {send_id, state, recipients, echo}, one leg per
+    recipient mailbox from its outbox (`enviado` committed locally,
+    `entregado` the recipient mailbox's signed receipt, `fallo` a terminal
+    refusal) plus `legacy_*` legs for peers still on the replaced channel. The
+    mailbox already verified the parent and kept its audience; this binds the
+    report to the retained send identity. A report naming no leg is not a
+    receipt: the outcome stays unknown and nothing is sent again.
+    """
+    invalid = MatrixExecutionError(
+        "Mailbox delivery report differs from retained intent",
+        reason="mailbox_report_invalid",
+    )
+    legs = result.get("recipients")
+    if (
+        set(result) != {"send_id", "state", "recipients", "echo"}
+        or result["send_id"] != send_id
+        or result["state"] not in MAILBOX_STATES
+        or not isinstance(legs, list)
+        or len(legs) > 256
+        or not (result["echo"] is None or isinstance(result["echo"], dict))
+    ):
+        raise invalid
+    if not legs:
+        raise MatrixExecutionError(
+            "No retained mailbox delivery for this send",
+            reason="mailbox_delivery_unknown",
+        )
+    mailbox_states = set()
+    for leg in legs:
+        if not isinstance(leg, dict) or not (
+            isinstance(leg.get("recipient"), str) and 0 < len(leg["recipient"]) <= 320
+        ):
+            raise invalid
+        if set(leg) == {"recipient", "state", "retrying", "last_error"}:
+            if (
+                leg["state"] not in MAILBOX_STATES
+                or type(leg["retrying"]) is not bool
+                or not (leg["last_error"] is None
+                        or isinstance(leg["last_error"], str) and 0 < len(leg["last_error"]) <= 128)
+            ):
+                raise invalid
+            mailbox_states.add(leg["state"])
+        elif set(leg) == {"recipient", "state"}:
+            if not (isinstance(leg["state"], str)
+                    and re.fullmatch(r"legacy_[a-z_]{1,32}", leg["state"])):
+                raise invalid
+        else:
+            raise invalid
+    # The mailbox's overall state is derived from its own legs only.
+    overall = (
+        "entregado" if mailbox_states == {"entregado"}
+        else "fallo" if mailbox_states == {"fallo"}
+        else "enviado"
+    )
+    if result["state"] != overall:
+        raise invalid
+
+
+def response_outcome(value, result):
     output = {
         "schema": "daimon.matrix-response-outcome/v1",
         "send_id": value["send_id"],
-        "parent_message_id": parent["message_id"],
+        "parent_message_id": value["parent"]["message_id"],
         "delivery": result,
         "meaning": "Native authored/receipt evidence, not model incorporation, task completion or human hearing",
     }
     if len(canonical(output).encode()) > 65536:
         raise MatrixExecutionError(
-            "Bounded response receipt required; inspect retained native outcome"
+            "Bounded response receipt required; inspect retained native outcome",
+            reason="response_receipt_unbounded",
         )
     return output
 
@@ -1114,6 +1204,14 @@ def receiving_command(
     )
 
 
+def host_failure(error):
+    """The only failure record the owner reads: a class and a stable code."""
+    record = {"error": type(error).__name__}
+    if reason_code(getattr(error, "reason", None)):
+        record["reason"] = error.reason
+    return record
+
+
 def write_host_outcome(result):
     output = canonical(result)
     if len(output.encode()) > 65536:
@@ -1268,5 +1366,5 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         # Credentials, original text, local paths and SDK diagnostics stay local.
-        print(json.dumps({"error": type(error).__name__}), file=sys.stderr)
+        print(json.dumps(host_failure(error)), file=sys.stderr)
         raise SystemExit(1)

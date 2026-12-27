@@ -83,15 +83,66 @@ fn status(conn: &Connection, human: i64, entry: SessionKey, id: &str) -> Result<
     }
     if handling["outcome"].is_object() {
         let native = &handling["outcome"]["delivery"];
-        let members = native["members"]
-            .as_array()
-            .map(|m| m.iter().take(8).cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        handling["outcome"] = json!({"message_id":native["message_id"],"message_hash":native["message_hash"],"thread_id":native["thread_id"],"author":native["author"],"response_context":native["response_context"],"destination":native["destination"],"native_schema":native["schema"],"members":members,"more_members":native["members"].as_array().is_some_and(|m|m.len()>8),"observation":"Authenticated native member receiving-copy receipts, not all-body/model uptake; complete evidence remains in the owning SDK journal"});
+        handling["outcome"] = if mailbox_report(native) {
+            let legs = native["recipients"]
+                .as_array()
+                .map(|l| l.iter().take(8).cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            json!({"mailbox_state":native["state"],"recipients":legs,"more_recipients":native["recipients"].as_array().is_some_and(|l|l.len()>8),"observation":"Group mailbox delivery report: entregado is the recipient mailbox's signed commit, enviado is committed here and still being delivered, fallo a terminal refusal; not model uptake, task completion or human hearing"})
+        } else {
+            let members = native["members"]
+                .as_array()
+                .map(|m| m.iter().take(8).cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            json!({"message_id":native["message_id"],"message_hash":native["message_hash"],"thread_id":native["thread_id"],"author":native["author"],"response_context":native["response_context"],"destination":native["destination"],"native_schema":native["schema"],"members":members,"more_members":native["members"].as_array().is_some_and(|m|m.len()>8),"observation":"Authenticated native member receiving-copy receipts, not all-body/model uptake; complete evidence remains in the owning SDK journal"})
+        };
     }
-    Ok(
-        json!({"source":source["id"],"revision":source["revision"],"current":source["current"],"handling":handling,"meaning":"Review/defer and authored response are separate; native receipts do not prove comprehension, completion or human hearing"}),
-    )
+    let uncertain = handling["phase"] == "uncertain";
+    let mut out = json!({"source":source["id"],"revision":source["revision"],"current":source["current"],"handling":handling,"meaning":"Review/defer and authored response are separate; native receipts do not prove comprehension, completion or human hearing"});
+    if uncertain {
+        out["next"] = json!(UNCERTAIN_NEXT);
+    }
+    Ok(out)
+}
+/// What the model is told of an unknown outcome (#2054).
+const UNCERTAIN_NEXT: &str = "This body has not read a receipt for this send yet: its outcome is unknown, not failed. Use action inspect, which only reads the native delivery receipt; the heartbeat also rechecks it. Never send it again, and do not ask the peer whether to repeat it.";
+/// The group mailbox answers with its own delivery report
+/// (`MailboxChannel.inspect`): `{send_id, state, recipients, echo}`, no schema.
+fn mailbox_report(delivery: &Value) -> bool {
+    delivery.get("schema").is_none() && delivery["recipients"].is_array()
+}
+/// Checks one mailbox report, already checked by the host adapter, and tells
+/// whether every recipient mailbox committed it (`entregado`, its signed
+/// receipt). `enviado` (committed here, retrying), `fallo` and the `legacy_*`
+/// legs of peers on the replaced channel are submitted, not proved.
+fn mailbox_proved(delivery: &Value) -> Result<bool> {
+    let fields = delivery.as_object().map(|o| {
+        let mut keys = o.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    });
+    let Some(legs) = delivery["recipients"]
+        .as_array()
+        .filter(|legs| !legs.is_empty() && legs.len() <= 256)
+    else {
+        bail!("Invalid owner-host mailbox delivery report")
+    };
+    let mailbox_state = |s: &str| matches!(s, "enviado" | "entregado" | "fallo");
+    anyhow::ensure!(
+        fields.as_deref() == Some(&["echo", "recipients", "send_id", "state"][..])
+            && delivery["state"].as_str().is_some_and(mailbox_state)
+            && (delivery["echo"].is_null() || delivery["echo"].is_object())
+            && legs.iter().all(|leg| {
+                leg["recipient"]
+                    .as_str()
+                    .is_some_and(|r| !r.is_empty() && r.len() <= 320)
+                    && leg["state"]
+                        .as_str()
+                        .is_some_and(|s| mailbox_state(s) || s.starts_with("legacy_"))
+            }),
+        "Invalid owner-host mailbox delivery report"
+    );
+    Ok(legs.iter().all(|leg| leg["state"] == "entregado"))
 }
 /// A separate mutable outgoing projection; never changes an incoming offer revision.
 pub(in crate::store) fn presentation_on(
@@ -313,38 +364,51 @@ impl Store {
             let intent = &previous["intent"];
             let parent = &intent["parent"];
             let delivery = &result["delivery"];
-            let expected_parent = json!({"message_id":id,"message_hash":parent["message_hash"],"sender_being_ref":parent["author"]["being_ref"],"sender_embodiment_id":parent["author"]["embodiment_id"]});
             anyhow::ensure!(
                 result["schema"] == "daimon.matrix-response-outcome/v1"
                     && result["send_id"] == send
                     && result["parent_message_id"] == id
-                    && matches!(
-                        delivery["schema"].as_str(),
-                        Some("dm.tribe.delivery/v1" | "dm.tribe.direct-delivery/v1")
-                    )
                     && delivery["send_id"] == send
-                    && delivery["author"] == intent["source"]
-                    && delivery["thread_id"] == parent["thread_id"]
-                    && delivery["response_context"] == expected_parent
-                    && delivery["message_id"].as_str().is_some_and(canonical_uuid)
-                    && delivery["message_hash"].as_str().is_some_and(hash)
-                    && (previous["outcome"].is_null()
-                        || (previous["outcome"]["delivery"]["message_id"]
-                            == delivery["message_id"]
-                            && previous["outcome"]["delivery"]["message_hash"]
-                                == delivery["message_hash"]))
                     && serde_json::to_vec(&result)?.len() <= 65536,
                 "Invalid owner-host response receipt"
             );
-            let peers = delivery["members"]
-                .as_array()
-                .map(|m| {
-                    m.iter()
-                        .filter(|p| p["being_ref"] != intent["source"]["being_ref"])
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let proved = !peers.is_empty() && peers.iter().all(|p| p["receiving_copy"] == "proved");
+            let proved = if mailbox_report(delivery) {
+                // The mailbox already verified the parent and kept its
+                // audience; its report is bound by the retained send identity.
+                anyhow::ensure!(
+                    previous["outcome"].is_null()
+                        || mailbox_report(&previous["outcome"]["delivery"]),
+                    "Invalid owner-host response receipt"
+                );
+                mailbox_proved(delivery)?
+            } else {
+                let expected_parent = json!({"message_id":id,"message_hash":parent["message_hash"],"sender_being_ref":parent["author"]["being_ref"],"sender_embodiment_id":parent["author"]["embodiment_id"]});
+                anyhow::ensure!(
+                    matches!(
+                        delivery["schema"].as_str(),
+                        Some("dm.tribe.delivery/v1" | "dm.tribe.direct-delivery/v1")
+                    ) && delivery["author"] == intent["source"]
+                        && delivery["thread_id"] == parent["thread_id"]
+                        && delivery["response_context"] == expected_parent
+                        && delivery["message_id"].as_str().is_some_and(canonical_uuid)
+                        && delivery["message_hash"].as_str().is_some_and(hash)
+                        && (previous["outcome"].is_null()
+                            || (previous["outcome"]["delivery"]["message_id"]
+                                == delivery["message_id"]
+                                && previous["outcome"]["delivery"]["message_hash"]
+                                    == delivery["message_hash"])),
+                    "Invalid owner-host response receipt"
+                );
+                let peers = delivery["members"]
+                    .as_array()
+                    .map(|m| {
+                        m.iter()
+                            .filter(|p| p["being_ref"] != intent["source"]["being_ref"])
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                !peers.is_empty() && peers.iter().all(|p| p["receiving_copy"] == "proved")
+            };
             if previous["phase"] != "recipient_copy_proved" || proved {
                 previous["phase"] = json!(if proved {
                     "recipient_copy_proved"
@@ -369,9 +433,13 @@ impl Store {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/matrix_response_receipt.rs"]
+mod receipt_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn setup() -> (
+    pub(super) fn setup() -> (
         tempfile::NamedTempFile,
         Store,
         SessionKey,
@@ -404,7 +472,7 @@ mod tests {
             .to_owned();
         (f, s, e, owner, id, revision)
     }
-    fn call(
+    pub(super) fn call(
         s: &Store,
         e: SessionKey,
         owner: &crate::store::HeartbeatInboxSource,
@@ -412,7 +480,7 @@ mod tests {
     ) -> Result<Value> {
         s.matrix_response_prepare(100, e, "entry-native", "human-physical", c, owner, 15)
     }
-    fn reply(id: &str, revision: &str) -> Command {
+    pub(super) fn reply(id: &str, revision: &str) -> Command {
         Command::Reply {
             message_id: id.into(),
             revision: revision.into(),
