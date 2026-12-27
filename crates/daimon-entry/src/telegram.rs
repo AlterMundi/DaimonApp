@@ -431,6 +431,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
             } else {
                 let mut body = address(&d);
                 body["text"] = json!(d.text);
+                if d.quiet {
+                    body["disable_notification"] = json!(true);
+                }
                 if let Some(buttons) = buttons(handle, config, &d) {
                     body["reply_markup"] = buttons;
                 }
@@ -1550,7 +1553,16 @@ fn react(config: &Config, r: &SurfaceReceipt) -> Sent {
 
 fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) -> Sent {
     let url = format!("{}/{method}", config.telegram);
-    http::post(&url, &[("Content-Type", kind)], body, wait)
+    refused(http::post(&url, &[("Content-Type", kind)], body, wait))
+}
+
+/// What the relay could not begin to send (it made no connection to Telegram,
+/// so nothing was written) is what no relay took. Only its own word for it
+/// counts: any other 502 may have arrived.
+fn refused(sent: Sent) -> Sent {
+    let not_sent = matches!(&sent, Sent::Answered { status: 502, body }
+        if serde_json::from_slice::<Value>(body).is_ok_and(|v| v["relay"] == "not_sent"));
+    if not_sent { Sent::Refused } else { sent }
 }
 
 /// The buttons of what `/pending` shows, and of `/status`, as it stands when it is sent.
@@ -2161,6 +2173,38 @@ pub(crate) mod writer_tests {
         assert!(published, "{states:?}");
         assert_eq!(w.posted("sendPhoto"), 1, "the photo is not posted again");
         assert_eq!(w.posted("sendDocument"), 1);
+    }
+
+    /// The relay says that it could not begin to send: that is owed again and
+    /// arrives once. Any other 502 may have arrived: it is posted once, and
+    /// uncertain.
+    #[test]
+    fn only_what_the_relay_did_not_begin_to_send_is_sent_again() {
+        use daimon_core::model::DeliveryState as S;
+        for (name, body, posts) in [
+            ("not-sent", r#"{"ok":false,"relay":"not_sent"}"#, 2),
+            ("maybe-sent", r#"{"ok":false,"description":"relay"}"#, 1),
+        ] {
+            let failed = AtomicBool::new(false);
+            let w = Writer::start(name, answered_with_a_picture, move |_, _| {
+                if failed.swap(true, Ordering::Relaxed) {
+                    return (200, r#"{"ok":true,"result":{"message_id":9}}"#.into());
+                }
+                (502, body.into())
+            });
+            let over = w.until(Duration::from_secs(10), move |core| {
+                core.observe().deliveries.iter().any(|d| {
+                    d.file.is_some()
+                        && match d.state {
+                            S::Published { .. } => posts == 2,
+                            S::Uncertain { .. } => posts == 1,
+                            _ => false,
+                        }
+                })
+            });
+            assert!(over, "{:?}", w.handle.call(|h| h.core.observe().deliveries));
+            assert_eq!(w.posted("sendPhoto"), posts, "{name}");
+        }
     }
 
     /// Review of #1777, round 2: the document after a refused photo is a

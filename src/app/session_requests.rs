@@ -1270,7 +1270,9 @@ pub(super) fn answer_new_engine_within(app: &App, patience: Patience) -> Result<
         // One request that cannot be read does not hold the others.
         let standing = flag.foreign(caller).and_then(|foreign| {
             Ok(if foreign {
-                app.shared.store.new_engine_standing(&of.id)?
+                app.shared
+                    .store
+                    .new_engine_standing(&of.id, flag.old_engine_off())?
             } else {
                 None
             })
@@ -1301,6 +1303,13 @@ pub(super) fn answer_new_engine_within(app: &App, patience: Patience) -> Result<
             continue;
         };
         let event = format!("{id}:gateway:{what}:{}", standing.target.id);
+        if what == "unopened" {
+            let text = format!("[Gateway] The request is blocked. {why}");
+            if let Err(error) = flag.tell_asked(&taken.obligation.executor, what, true, &text) {
+                tracing::warn!(request = %id, "A notice to the new engine waits: {error:#}");
+            }
+            continue;
+        }
         let (kind, text) = if last {
             (
                 daimon_engine_flag::EventKind::FinalUnconfirmed,
@@ -1371,18 +1380,36 @@ fn notice(
                  again by itself. Do not send it again."
             ),
         )),
-        (State::Queued, None)
-            if seen >= patience.ended && flag.asleep(standing.target.target).unwrap_or(false) =>
-        {
-            Some((
-                false,
-                "asleep",
-                "That topic sleeps: the engine that served it is switched off, and it opens on \
-                 the new one when the person writes in it. A request does not wake it. Yours is \
-                 kept and given to it then: do not send it again. If it cannot wait, tell the \
-                 person, or withdraw it."
-                    .to_string(),
-            ))
+        // Whoever opens it says the rest (`FlagStore::tell_asked`).
+        (State::Queued, None) if flag.asleep(standing.target.target).unwrap_or(false) => {
+            let said = |e: &String| {
+                (e.split_once(daimon_engine_flag::OPENER)).is_some_and(|(_, n)| n != "unopened")
+            };
+            if flag.opens_asleep().unwrap_or(false) {
+                (seen >= patience.ended && !taken.events.iter().any(said)).then(|| {
+                    (
+                        false,
+                        "asleep",
+                        "That topic was asleep and is being opened on the new engine for it, \
+                         which can take some minutes. Yours is kept and given to it when it \
+                         opens: do not send it again. If it does not open, you are told why."
+                            .to_string(),
+                    )
+                })
+            } else {
+                // After a restart of the host the opener starts some moments later.
+                (seen >= patience.ended * 3).then(|| {
+                    (
+                        false,
+                        "unopened",
+                        "That topic sleeps: the engine that served it is switched off, and \
+                         nothing opens such topics on the new one now. Yours is kept, and given \
+                         to it if it opens later: do not send it again. Withdraw it if it is not \
+                         needed any more."
+                            .to_string(),
+                    )
+                })
+            }
         }
         // Seen here a while too: a restart sends again what a door had taken.
         (State::Queued, None) if queued >= patience.queued && seen >= patience.ended => Some((

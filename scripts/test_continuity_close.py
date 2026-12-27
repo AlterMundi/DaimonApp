@@ -334,7 +334,7 @@ def crossing():
             ALTER TABLE interaction_session_requests ADD COLUMN human_id INTEGER;
             CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE interaction_session_authors(input_id TEXT PRIMARY KEY, doc TEXT);
-            CREATE TABLE interaction_workflows(id TEXT PRIMARY KEY, phase TEXT);
+            CREATE TABLE interaction_workflows(id TEXT PRIMARY KEY, phase TEXT, doc TEXT);
             CREATE TABLE interaction_deliveries(id TEXT PRIMARY KEY, request_id TEXT, doc TEXT);
             CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY, payload_json TEXT, status TEXT, turn_id INTEGER);
             CREATE TABLE general_deliveries(id TEXT PRIMARY KEY, session_id INTEGER, kind TEXT, body TEXT, phase TEXT, local_turn INTEGER, native_session TEXT, settlement TEXT);
@@ -347,7 +347,8 @@ def crossing():
                 ('g-had',15,'heartbeat_attention','w','retained_unsent',1,'n',NULL),('g-runs',15,'heartbeat_attention','w','retained_unsent',2,NULL,NULL),
                 ('g-far',16,'heartbeat_attention','w','retained_unsent',1,NULL,NULL);
             INSERT INTO bot_state VALUES('stop_admission_epoch:1','now');
-            INSERT INTO interaction_workflows VALUES('w-old','withdrawn'),('w-live','active');
+            INSERT INTO interaction_workflows VALUES('w-old','withdrawn','{}'),('w-live','active','{"plan":{"expires_at":"2999-01-01T00:00:00Z"}}'),
+                ('w-past','active','{"plan":{"expires_at":"2026-12-10T00:00:00.123456789+00:00"}}'),('w-odd','active','{"plan":{"expires_at":"soon"}}'),('w-bare','active','{}');
         """)
         f.executescript("""CREATE TABLE obligations(id TEXT PRIMARY KEY, state TEXT);
                            CREATE TABLE obligation_events(obligation TEXT, kind TEXT);
@@ -362,7 +363,7 @@ def crossing():
                 c.execute("INSERT INTO interaction_session_requests VALUES(?,1,2,?,'requested',?,1)", (request, key, json.dumps({'epoch': epoch})))
             if workflow:
                 c.execute('INSERT INTO interaction_session_authors VALUES(?,?)', (f's-{key}', json.dumps({'kind': 'workflow_step', 'workflow': workflow})))
-        want = {'waits': 'asked', 'told': 'closed', 'gone': 'closed', 'stopped': 'closed', 'sent': 'cut', 'moved': 'closed', 'step': 'closed', 'ran': 'cut'}
+        want = {'waits': 'asked', 'told': 'closed', 'gone': 'closed', 'stopped': 'closed', 'sent': 'cut', 'moved': 'closed', 'step': 'closed', 'past': 'closed', 'ran': 'cut'}
         put('waits', plain, request='r-waits')
         put('told', plain, request='r-told')
         put('gone', plain, request='r-gone')
@@ -370,6 +371,7 @@ def crossing():
         put('sent', sent, request='r-sent')
         put('moved', moved)
         put('step', plain, workflow='w-old')
+        put('past', plain, workflow='w-past')
         put('ran', '{"text":"x","phase":"uncertain","native_turn":"t"}', 'uncertain', request='r-ran')
         put('answered', '{"text":"x","phase":"accepted"}', 'accepted', request='r-answered')
         # A result that is not of a request done leaves its asker waiting: one put off, one that covers another, one that only ended.
@@ -390,7 +392,7 @@ def crossing():
         delivery = lambda key, state='retained_unsent', session=15: {'table': 'general_deliveries', 'key': key, 'column': 'phase', 'state': state, 'session': session, 'doc_sha256': sha('w')}  # noqa: E731
         listed += [delivery('g-watch'), delivery('g-alert', 'retained'), delivery('g-back'), delivery('g-tribu'), delivery('g-new'), {**delivery('w-said'), 'table': 'conversation_inputs'}]
         before, rec = everything(), os.path.join(d, 'moved.json')
-        counted = {'closed': 9, 'asked': 1, 'cut': 5, 'travels': 3, 'told': 1,
+        counted = {'closed': 10, 'asked': 1, 'cut': 5, 'travels': 3, 'told': 1,
                    'deliveries': {'heartbeat_attention': 1, 'topic_failure_alert': 1, 'session_return': 1, 'tribu': 1, 'a kind of tomorrow': 1}}
         assert run('check', db, pending(d, *listed, held), fl)['as'] == counted and everything() == before
         assert run('close', db, pending(d, *listed, held), rec, fl, '--crossing')['as'] == counted
@@ -399,6 +401,12 @@ def crossing():
             phase, doc = now[key]
             assert (phase == 'uncertain') == (key in ('sent', 'ran')) and doc.get('moved', {}).get('as', 'closed') == became, (key, phase, doc)
         assert everything()[1] == [('closed_by_move',)] and now['answered'][0] == 'accepted' and 'moved' not in now['answered'][1]
+        # A workflow past its date gives no step again: its step is closed unsent, how it stood is kept, and its row is not written.
+        assert {r['key']: r['workflow'] for r in json.load(open(rec))['rows'] if r.get('workflow')} == {
+            'step': {'id': 'w-old', 'phase': 'withdrawn', 'expires_at': None},
+            'past': {'id': 'w-past', 'phase': 'active', 'expires_at': '2026-12-10T00:00:00.123456789+00:00'}}
+        assert now['past'][1]['owner_retirement']['previous_phase'] == 'retained_unsent'
+        assert c.execute("SELECT phase FROM interaction_workflows WHERE id='w-past'").fetchone() == ('active',)
         # One of the Gateway's own notices is closed; what may carry words of a person never is, only.
         assert {k: (p, s and json.loads(s).get('as')) for k, p, s in everything()[2]} == {
             **{k: ('closed_by_move', 'closed') for k in ('g-watch', 'g-alert', 'g-back')}, **{k: ('closed_by_move', 'travels') for k in ('g-tribu', 'g-new')},
@@ -406,15 +414,16 @@ def crossing():
         assert everything()[3] == [('w-far', 'retained_unsent'), ('w-runs', 'retained'), ('w-said', 'closed_by_move')]
         f.execute('DELETE FROM handovers')
         f.commit()
-        assert run('reopen', db, rec, fl)['reopened'] == 18 and everything() == before
+        assert run('reopen', db, rec, fl)['reopened'] == 19 and everything() == before
         for bad, why in (({**delivery('w-runs', 'retained'), 'table': 'conversation_inputs'}, 'still running'), ({**delivery('w-far', session=16), 'table': 'conversation_inputs'}, 'not of this conversation'),
                          ({**delivery('w-said', 'queued'), 'table': 'conversation_inputs'}, 'not closed by this act'), (delivery('g-had'), 'may have it'), (delivery('g-runs'), 'may have it'), (delivery('g-far', session=16), 'not of this conversation'),
                          (delivery('g-watch', 'retained'), 'export again'), (delivery('g-watch', 'queued'), 'not closed by this act')):
             assert why in run('check', db, pending(d, bad), fl, ok=False)['error'], bad
         # Somebody waits for the step of a workflow that runs, and it has no way across.
-        put('live', plain, workflow='w-live')
-        c.commit()
-        assert 'which still runs' in run('check', db, pending(d, item('live', plain)), fl, ok=False)['error']
+        for key in ('live', 'odd', 'bare', 'gone-away'):
+            put(f'of-{key}', plain, workflow=f'w-{key}')
+            c.commit()
+            assert 'which still runs' in run('check', db, pending(d, item(f'of-{key}', plain)), fl, ok=False)['error'], key
 
 
 if __name__ == '__main__':

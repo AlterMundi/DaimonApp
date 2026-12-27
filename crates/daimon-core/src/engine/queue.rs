@@ -8,7 +8,7 @@ use super::{Core, Effect, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{AttemptId, ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
@@ -1128,15 +1128,18 @@ impl Core {
         address: ReturnAddress,
         covers: Vec<OriginalId>,
         text: String,
-    ) {
+    ) -> Vec<DeliveryId> {
         let texts = match address.surface.text_limit() {
             Some(limit) => crate::segment::segments(&text, limit),
             None => vec![text],
         };
         let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-        for (part, text) in (0..).zip(texts) {
-            self.notice_part(conversation, &address, &covers, text, (part, parts));
-        }
+        (0..)
+            .zip(texts)
+            .map(|(part, text)| {
+                self.notice_part(conversation, &address, &covers, text, (part, parts))
+            })
+            .collect()
     }
 
     fn notice_part(
@@ -1146,7 +1149,7 @@ impl Core {
         covers: &[OriginalId],
         text: String,
         (part, parts): (u32, u32),
-    ) {
+    ) -> DeliveryId {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
         let audience = covers
@@ -1179,13 +1182,15 @@ impl Core {
             late: None,
             said: None,
             progress: None,
+            quiet: false,
         });
         self.emit(EventKind::Delivery {
-            delivery: id,
+            delivery: id.clone(),
             state: "pending".into(),
             by: None,
             reason: None,
         });
+        id
     }
 
     /// Whether a session is one that a worker serves.

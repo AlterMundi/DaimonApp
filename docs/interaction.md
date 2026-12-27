@@ -1496,9 +1496,11 @@ owner settles it with `general settle-uncertain DELIVERY_ID EVIDENCE`
 continues the same native session. Refusals caused by a local fence (an
 unsettled uncertain general delivery or an unresolved heartbeat execution) do
 not spend a heartbeat batch's delivery attempt; a proven-unsent
-(`retained_unsent`) heartbeat batch re-admits by itself with bounded back-off
-(2 s, 5 s, then 60 s doubling up to 1 h) once the fence clears, while a batch
-that may have reached the model is never sent again. `heartbeat renew-window`
+(`retained_unsent`) heartbeat batch re-admits by itself (2 s, 5 s) once the
+fence clears. Out of its three attempts it is retired and its originals are
+offered in a fresh batch, with the back-off of its lane
+([interaction-heartbeat.md](interaction-heartbeat.md)). A batch that may have
+reached the model is never sent again. `heartbeat renew-window`
 also works in continuous mode without refilling resources or resetting
 counters, `general_delivery_capture` accepts attempt numbers past 3 for a
 Claude-served general, and a failed `deliver` logs its reason. A batch that
@@ -1511,8 +1513,12 @@ heartbeat delivery started its native turn (`heartbeat_native_started`) and
 before its terminal was recorded also leaves an unresolved heartbeat execution
 with the physical identity `claude-delivery:<turn>`. The command does not touch
 that execution and a start does not clear it: Codex cannot observe it, and the
-departed-owner recovery skips an execution with a physical identity. It can keep
-fencing heartbeat batches after the delivery is settled.
+departed-owner recovery skips an execution with a physical identity. It keeps
+fencing heartbeat batches after the delivery is settled, until `heartbeat
+resume-lane` of the batch's lane ends it, past its bound. That order in turn does
+not settle the delivery. The incident names both. Only when the delivery journal
+itself had recorded that nothing was sent does the first check after the restart
+end that execution as never submitted, and the batch is tried again.
 
 When an ordinary SDK worker exited normally at a provider quota limit after
 some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
@@ -3223,9 +3229,9 @@ native boundary, then distinguishes `accepted`, `rejected`, `uncertain` and
 and an unresolved submission to `uncertain`. With the existing adapter explicitly
 enabled, the maintenance heartbeat can claim the same retained known-unsent intent
 again after2 then5 seconds, at most3 total attempts and4 claims per heartbeat
-(heartbeat batches do not spend attempts against a local fence and continue
-re-admitting proven-unsent batches with bounded exponential back-off up to 1 h
-so a lane is never silenced without end).
+(heartbeat batches go one at a time, only with proof that they were not sent,
+and do not spend attempts against a local fence; one out of attempts is retired
+by its lane, so a lane is never silenced without end).
 It rechecks current authority, binding, generation, expiry, unreported source and
 revision; it does not discover new events on startup. Submitting, uncertain,
 rejected and acknowledged returns are never retried automatically. Attempts and

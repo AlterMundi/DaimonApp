@@ -99,6 +99,14 @@ fn the_status_says_what_runs_and_what_waits() {
     let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
     let line = "Harness version: 3, not the qualified one (2)";
     assert!(has(&told, line), "{told}");
+    write(
+        "mcp-servers.json",
+        json!({"harness": "h", "body": {"state": "unverified", "reason": "no socket"},
+               "servers": [{"name": "notes", "connected": false}, {"name": "drive", "connected": true}]}),
+    );
+    let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
+    assert!(has(&told, "MCP servers not connected: notes"), "{told}");
+    assert!(told.contains("Matrix body: not verified") && told.contains("no socket"));
     let told = text(&core, Timestamp(2_000), &c, &started(&c, "other"), &chosen);
     assert!(has(&told, "Model: family:one"), "another's report: {told}");
 
@@ -220,4 +228,137 @@ fn both_holds_are_shown() {
         "held after failed turns since 1970-01-01T00:00:00Z, until your next message; nothing is tried: the loop brake holds what waits; the loop brake holds it too"
     );
     assert!(!held_words(Timestamp(0), Some("it tries"), false).contains("loop brake"));
+}
+
+#[test]
+fn topic_snapshot_projects_goal_revision_model_effort_and_usage() {
+    let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let c = config(root.path());
+    let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+    let mut core = daimon_core::Core::open(store, crate::core_config(&c), Timestamp(1_000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+    let conv = ConversationId::new("100:1");
+    let person = crate::human(&c);
+    let reports = started(&c, "h");
+    let state = root.path().join("adapter");
+    std::fs::create_dir_all(&state).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        state.join("model.json"),
+        json!({"harness": "h", "model": "one-2", "effort": "high"}).to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let now = Timestamp(1_796_000_000_000);
+    std::fs::write(
+        state.join("usage.json"),
+        json!({"harness": "h", "windows": [
+            {"minutes": 300, "used_percent": 20.0, "resets_at": 1_796_003_600, "seen_at": 1_795_999_990},
+            {"minutes": 10_080, "used_percent": 35.5, "resets_at": 1_796_090_000, "seen_at": 1_795_999_990}
+        ]})
+        .to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    core.human_goal(
+        Timestamp(3_000),
+        &conv,
+        daimon_core::engine::HumanGoal::Set("ship it".into()),
+        person.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let ts = core
+        .topic_status(&conv)
+        .unwrap_or_else(|| panic!("no topic"));
+    let snap = super::topic_snapshot(&ts, now, &c, &reports, &Chosen::default());
+    assert_eq!(snap["conversation"], "100:1");
+    assert_eq!(snap["harness"], "h");
+    assert_eq!(snap["model"], "one-2");
+    assert_eq!(snap["effort"], "high");
+    assert_eq!(snap["execution"], "idle");
+    assert_eq!(snap["goal_state"], "active");
+    assert_eq!(snap["goal_revision"], 1);
+    assert_eq!(snap["tools_running"], false);
+    assert_eq!(snap["waiting_for_human"], false);
+    assert_eq!(snap["usage"]["session_available_percent"], 80.0);
+    assert_eq!(snap["usage"]["session_seen_at"], 1_795_999_990);
+    assert_eq!(snap["usage"]["weekly_available_percent"], 64.0);
+    assert_eq!(snap["usage"]["weekly_seen_at"], 1_795_999_990);
+
+    core.stop(Timestamp(4_000), &conv, &person)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let ts_paused = core
+        .topic_status(&conv)
+        .unwrap_or_else(|| panic!("no topic"));
+    let snap_paused = super::topic_snapshot(&ts_paused, now, &c, &reports, &Chosen::default());
+    assert_eq!(snap_paused["goal_state"], "paused");
+    assert_eq!(snap_paused["stopped"], true);
+}
+
+#[test]
+fn topic_snapshot_projects_waiting_for_human_without_pending_text_and_clears_on_resolve() {
+    use daimon_core::contract::{ControllerOp, ControllerReply};
+    let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let c = config(root.path());
+    let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+    let mut core = daimon_core::Core::open(store, crate::core_config(&c), Timestamp(1_000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+    let conv = ConversationId::new("100:1");
+    let reports = started(&c, "h");
+    let now = Timestamp(1_796_000_000_000);
+
+    // Nothing open -> waiting_for_human is false.
+    let ts0 = core
+        .topic_status(&conv)
+        .unwrap_or_else(|| panic!("no topic"));
+    assert!(!ts0.waiting_for_human);
+    let snap0 = super::topic_snapshot(&ts0, now, &c, &reports, &Chosen::default());
+    assert_eq!(snap0["waiting_for_human"], false);
+
+    // Open a pending item for the person (the exact one /pending lists).
+    let token = core
+        .controller_token(&conv)
+        .unwrap_or_else(|| panic!("no controller token"));
+    let secret_what = "approve-private-action";
+    let secret_why = "private-details-must-not-leak";
+    let reply = core
+        .controller(
+            Timestamp(5_000),
+            &token,
+            ControllerOp::ForPerson {
+                what: secret_what.into(),
+                why: secret_why.into(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    let item_id = match reply {
+        ControllerReply::Ok {
+            consultation: Some(id),
+            ..
+        } => id.0,
+        other => panic!("expected open pending item, got {other:?}"),
+    };
+    assert_eq!(core.blocked_commissions(&conv).len(), 1);
+    let ts_open = core
+        .topic_status(&conv)
+        .unwrap_or_else(|| panic!("no topic"));
+    assert!(ts_open.waiting_for_human);
+    let snap_open = super::topic_snapshot(&ts_open, now, &c, &reports, &Chosen::default());
+    assert_eq!(snap_open["waiting_for_human"], true);
+    let serialized = snap_open.to_string();
+    assert!(!serialized.contains(secret_what), "{serialized}");
+    assert!(!serialized.contains(secret_why), "{serialized}");
+
+    // Resolve the item (/pending done) -> waiting_for_human becomes false.
+    let cleared = core
+        .take_off(Timestamp(6_000), &conv, &item_id)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(cleared.is_some());
+    assert!(core.blocked_commissions(&conv).is_empty());
+    let ts_done = core
+        .topic_status(&conv)
+        .unwrap_or_else(|| panic!("no topic"));
+    assert!(!ts_done.waiting_for_human);
+    let snap_done = super::topic_snapshot(&ts_done, now, &c, &reports, &Chosen::default());
+    assert_eq!(snap_done["waiting_for_human"], false);
 }

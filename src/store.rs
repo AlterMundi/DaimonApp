@@ -518,6 +518,8 @@ pub struct Store {
     /// The owner's harness for topics first seen from now on; see
     /// docs/interaction.md#default-harness-for-new-topics.
     new_topic_policy: std::sync::OnceLock<NewTopicPolicy>,
+    /// Who owns each conversation; see `Store::moved`.
+    engine_flag: std::sync::OnceLock<std::sync::Arc<crate::engine_flag::EngineFlag>>,
     /// Test databases live in temporary files that can be removed before
     /// the store closes; see `remove_orphan_sidecars`.
     #[cfg(test)]
@@ -707,6 +709,7 @@ impl Store {
             presentation_reader: Mutex::new(presentation_reader),
             instance_id,
             new_topic_policy: std::sync::OnceLock::new(),
+            engine_flag: std::sync::OnceLock::new(),
             #[cfg(test)]
             db_path: db_path.to_path_buf(),
         };

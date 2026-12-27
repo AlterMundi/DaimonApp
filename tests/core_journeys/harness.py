@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -685,6 +686,7 @@ def run(cases):
         except Exception as e:  # noqa: BLE001 - report every failing case
             failed.append(name)
             print(f'FAIL {name}: {e}', flush=True)
+            print(traceback.format_exc(), end='', flush=True)
     if failed:
         print('failed:', ', '.join(failed))
         sys.exit(1)

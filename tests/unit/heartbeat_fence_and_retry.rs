@@ -1,8 +1,8 @@
 //! #2052 comments:
 //! - A: local fences (uncertain general delivery, unresolved execution) do not
 //!   spend a heartbeat batch's attempts; a proven-unsent batch is re-admitted
-//!   by itself with a bounded back-off once the fence clears, and a batch that
-//!   may have reached the model is never sent again.
+//!   by itself once the fence clears, until it is out of attempts and its lane
+//!   retires it, and a batch that may have reached the model is never sent again.
 //! - B: owner retry (`heartbeat renew-window`) works in continuous mode and
 //!   `general_delivery_capture` accepts attempt >= 4 for a Claude-served general.
 //! - D: `heartbeat_reported` closes an `attention_failed` or
@@ -167,77 +167,56 @@ fn local_fence_does_not_spend_heartbeat_attempt_and_readmits_when_cleared() {
 }
 
 #[test]
-fn proven_unsent_batch_readmits_with_bounded_backoff_and_never_sends_uncertain() {
+fn proven_unsent_batch_readmits_by_itself_until_its_lane_retires_it() {
     let (_f, s, e, source) = setup();
     let original = exhausted_messaging_batch(&s, e, &source);
     let session = s.get_session(e).unwrap().unwrap().id;
-
-    // A legacy batch stuck at attempts=3, retry_after=None (proven not_submitted)
-    // gets a bounded back-off instead of silences the Messaging lane forever.
-    let now = Utc::now().timestamp();
-    assert!(
-        s.heartbeat_returns_recover_unsent(100, e)
-            .unwrap()
-            .is_empty()
-    );
-    {
+    let set = |attempts, phase: &str, retry| {
         let conn = s.conn.lock().unwrap();
         let mut p = load(&conn, 100, session).unwrap().unwrap();
-        let retry_after = p.native_returns[0]
-            .retry_after
-            .expect("proven-unsent batch must be armed with bounded backoff");
-        assert!(
-            retry_after >= now + 55 && retry_after <= now + 65,
-            "expected ~60s backoff, got {}",
-            retry_after - now
-        );
-        p.native_returns[0].retry_after = Some(0);
+        let r = &mut p.native_returns[0];
+        (r.attempts, r.retry_after) = (attempts, retry);
+        r.phase = phase.into();
         save(&conn, &p).unwrap();
-    }
-    let admitted = s.heartbeat_returns_recover_unsent(100, e).unwrap();
-    assert_eq!(admitted.len(), 1);
-    assert_eq!(admitted[0].id, original.id);
-    assert_eq!(admitted[0].attempts, 4);
+    };
+    let retry_after = || {
+        let conn = s.conn.lock().unwrap();
+        load(&conn, 100, session).unwrap().unwrap().native_returns[0].retry_after
+    };
+    let recover = || s.heartbeat_returns_recover_unsent(100, e).unwrap();
 
-    // If attempt 4 also fails before submission, back-off grows and stays bounded (<= 3600s).
-    let now = Utc::now().timestamp();
-    s.workflow_native_outcome_attempt(&original.id, 4, "retained_unsent", None)
+    // Nobody armed its retry: it arms itself, and waits for it.
+    for (attempts, seconds) in [(0, 2), (1, 2), (2, 5)] {
+        set(attempts, "retained_unsent", None);
+        let now = Utc::now().timestamp();
+        assert!(recover().is_empty());
+        let at = retry_after().expect("armed");
+        assert!((now + seconds..=now + seconds + 2).contains(&at));
+        assert!(recover().is_empty(), "not before its time");
+        set(attempts, "retained_unsent", Some(0));
+        let admitted = recover();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].id, original.id);
+        assert_eq!(admitted[0].attempts, attempts + 1);
+    }
+
+    // Out of attempts it is not tried again, whatever its retry says. Its lane
+    // retires it ten minutes after it was made, and that offers its sources.
+    set(3, "retained_unsent", Some(0));
+    assert!(recover().is_empty());
+    let made = uuid_ms(&original.id).unwrap();
+    s.heartbeat_lane_recover(100, e, Some(&source), made + 9 * 60_000)
         .unwrap();
-    assert!(
-        s.heartbeat_returns_recover_unsent(100, e)
-            .unwrap()
-            .is_empty(),
-        "must respect back-off before retry_after elapses"
+    assert_eq!(
+        s.heartbeat_control(100, e, H::Status).unwrap()["producer"]["pending"],
+        true
     );
-    {
-        let conn = s.conn.lock().unwrap();
-        let mut p = load(&conn, 100, session).unwrap().unwrap();
-        let retry_after = p.native_returns[0]
-            .retry_after
-            .expect("backoff after attempt 4");
-        assert!(
-            retry_after >= now + 115 && retry_after <= now + 125,
-            "expected ~120s backoff after attempt 4, got {}",
-            retry_after - now
-        );
-        // Check ceiling at high attempt count.
-        p.native_returns[0].attempts = 20;
-        p.native_returns[0].phase = "reserved".into();
-        save(&conn, &p).unwrap();
-    }
-    let now = Utc::now().timestamp();
-    s.workflow_native_outcome_attempt(&original.id, 20, "retained_unsent", None)
+    s.heartbeat_lane_recover(100, e, Some(&source), made + 11 * 60_000)
         .unwrap();
-    {
-        let conn = s.conn.lock().unwrap();
-        let p = load(&conn, 100, session).unwrap().unwrap();
-        let retry_after = p.native_returns[0].retry_after.expect("bounded ceiling");
-        assert!(
-            retry_after >= now + 3595 && retry_after <= now + 3605,
-            "expected 3600s cap, got {}",
-            retry_after - now
-        );
-    }
+    let status = s.heartbeat_control(100, e, H::Status).unwrap();
+    assert_eq!(status["producer"]["pending"], false);
+    assert_eq!(status["producer"]["unoffered_inbox"], true);
+    assert!(recover().is_empty());
 
     // A batch that MAY have reached the model is NEVER re-admitted.
     for case in ["uncertain_phase", "unknown_execution", "exposed_turn"] {

@@ -29,6 +29,8 @@
 //! daimon-engine-flag STORE begin KEY new LEASE_MS REPORT
 //! daimon-engine-flag STORE may-move SECONDS [KEY...]
 //! daimon-engine-flag STORE moves
+//! daimon-engine-flag STORE held HUMAN
+//! daimon-engine-flag STORE tell-asked KEY NAME waits|blocked TEXT
 //! daimon-engine-flag STORE renew ID LEASE_MS
 //! daimon-engine-flag STORE at-rest ID
 //! daimon-engine-flag STORE writer ID none|not-declared|EVIDENCE
@@ -245,13 +247,24 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         }
         "moves" => value(store.moves_by_message()),
         // The mover again, on each of its ticks: whether the old engine is
-        // switched off, and what this person said that waits for it.
+        // switched off, and what waits for it: what this person said, and what
+        // other conversations commissioned.
         "held" => {
             let human = arg(args, 1)?.parse().map_err(|_| "HUMAN is no number")?;
             store.mover_looked(t).map_err(|e| e.to_string())?;
             let off = store.is_off().map_err(|e| e.to_string())?;
             let held = if off { store.held(human) } else { Ok(Vec::new()) };
             Ok(json!({"off": off, "held": held.map_err(|e| e.to_string())?}))
+        }
+        // How the opening of a conversation stands, for whoever commissioned
+        // something to it.
+        "tell-asked" => {
+            let blocked = match arg(args, 3)? {
+                "blocked" => true,
+                "waits" => false,
+                other => return Err(format!("{other}: waits or blocked")),
+            };
+            value(store.tell_asked(&key()?, arg(args, 2)?, blocked, arg(args, 4)?, t))
         }
         "renew" => value(store.renew(arg(args, 1)?, t, num(args, 2)?)),
         "at-rest" => value(store.at_rest(arg(args, 1)?, t)),

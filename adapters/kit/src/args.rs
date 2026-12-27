@@ -2,7 +2,7 @@
 //!
 //! `ADAPTER --profile P --state-dir D [--native PROGRAM] [--native-arg A]...
 //! [--version-arg A]... [--env K=V]... [--env-file K=PATH]... [--option K=V]... [--mcp-servers LIST]
-//! [--plugin-dir DIRECTORY]... [--test-faults] [--check-config]`
+//! [--plugin-dir DIRECTORY]... [--test-faults] [--check-config] [--check-body]`
 //!
 //! `{state_dir}` in a native argument, a version argument or an environment
 //! value is replaced by the state directory. The harness gets exactly the
@@ -10,6 +10,8 @@
 //! to this user (mode 0600).
 //!
 //! `--check-config` reads the configuration and exits: 0, or 2 with the reason.
+//! `--check-body` prints whether the Matrix body that the harness signs as is
+//! verified now (`body`: null without one), and exits: it starts nothing.
 //!
 //! Helpers the harness launches (stripped of any environment):
 //! `ADAPTER --mcp SOCKET [--placeholder K=V]...`, `ADAPTER --hook SOCKET EVENT`
@@ -47,6 +49,8 @@ pub struct Args {
     pub record: Option<Box<crate::WorkRecord>>,
     /// The plugin directories the owner selected (`--plugin-dir`).
     pub plugins: Vec<PathBuf>,
+    /// Only say how the Matrix body stands (`--check-body`).
+    pub check_body: bool,
     /// Only check the configuration (`--check-config`).
     pub check: bool,
     /// Backend options.
@@ -166,6 +170,7 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                 a.plugins.push(directory);
             }
             "--check-config" => a.check = true,
+            "--check-body" => a.check_body = true,
             "--tool" => tools.push(value()?),
             "--signs-as" => {
                 signs_as = Some(pair(&value()?).map(|(h, list)| (h, PathBuf::from(list)))?);

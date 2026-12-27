@@ -13,6 +13,7 @@ use daimon_core::model::{Goal, GoalStatus};
 use daimon_core::segment::shortened;
 use serde_json::Value;
 
+use crate::binding::Stands;
 use crate::settings::Chosen;
 use crate::{Config, Reports};
 
@@ -73,13 +74,9 @@ pub(crate) fn text(
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
     lines.push(context(reports.of(harness, CONTEXT).as_ref()));
     lines.extend(offered(reports.of(harness, HARNESS).as_ref()));
-    lines.extend(crate::binding::read(reports).map(|b| match b.unverified {
-        None => "Matrix body: verified".into(),
-        Some(why) => format!(
-            "Matrix body: not verified, so no memory is written and the tribe's messages are neither read nor sent. Reason: {}",
-            shortened(&why, SHOWN / 2, "… [cut]")
-        ),
-    }));
+    lines.extend(matrix_body(reports));
+
+    lines.extend(servers_missing(reports));
 
     let turn = seen.turns.iter().find(|t| {
         t.conversation == id && matches!(t.state.as_str(), "preparing" | "running" | "recovering")
@@ -147,6 +144,39 @@ pub(crate) fn text(
         lines.push(format!("Session: {session} (revision {})", c.revision));
     }
     lines.join("\n")
+}
+
+/// Whether the Matrix body is verified, and why not; nothing where there is no
+/// body.
+fn matrix_body(reports: &Reports) -> Option<String> {
+    let why = match crate::binding::stands(reports) {
+        Stands::Verified => None,
+        Stands::Lost(_, why) => Some(why),
+        Stands::Without => return None,
+        Stands::Unknown => crate::binding::read(reports)?.unverified,
+    };
+    Some(why.map_or("Matrix body: verified".into(), |why| {
+        format!(
+            "Matrix body: not verified, so no memory is written and the tribe's messages are neither read nor sent. Reason: {}",
+            shortened(&why, SHOWN / 2, "… [cut]")
+        )
+    }))
+}
+
+/// The MCP servers that the harness says it has not connected, the core's own
+/// too. The model reads the same with every message.
+fn servers_missing(reports: &Reports) -> Option<String> {
+    let report = reports.latest("mcp-servers.json")?;
+    let of = |key: &str| report[key].as_array().into_iter().flatten();
+    let names: Vec<&str> = of("servers")
+        .chain(of("core"))
+        .filter(|s| s["connected"] == false)
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    (!names.is_empty()).then(|| {
+        let names = shortened(&names.join(", "), SHOWN / 2, "… [cut]");
+        format!("MCP servers not connected: {names}")
+    })
 }
 
 /// A conversation held for its failed turns: since when, what it tries by
@@ -281,6 +311,99 @@ fn usage(reported: Option<&Value>, now: Timestamp) -> Vec<String> {
         return vec!["Usage: the harness has told none".into()];
     }
     lines
+}
+
+/// Compact structured topic status for `/v1/health`: the core's live state
+/// joined with the harness/model/effort/quota already tracked for `/status`.
+pub(crate) fn topic_snapshot(
+    ts: &daimon_core::observe::TopicStatus,
+    now: Timestamp,
+    config: &Config,
+    reports: &Reports,
+    chosen: &Chosen,
+) -> Value {
+    let harness = ts
+        .harness
+        .as_deref()
+        .unwrap_or(&config.conversation.harness);
+    let adapters = config.harness_adapters().unwrap_or_default();
+    let configured = |key: &str| adapters.get(harness).and_then(|a| a.option(key));
+    let reported = reports.of(harness, MODEL);
+    let choice = chosen.of(harness);
+    let pick = |key: &str, selected: Option<String>| -> Option<String> {
+        selected
+            .or_else(|| {
+                reported
+                    .as_ref()
+                    .and_then(|r| r[key].as_str())
+                    .map(str::to_owned)
+            })
+            .or_else(|| configured(key).map(str::to_owned))
+    };
+    let model = pick("model", choice.model);
+    let effort = pick("effort", choice.effort);
+    let seconds = now.0 / 1000;
+    let mut usage_map = serde_json::Map::new();
+    if let Some(windows) = reports
+        .of(harness, USAGE)
+        .and_then(|r| r["windows"].as_array().cloned())
+    {
+        for w in windows {
+            let Some(resets) = w["resets_at"].as_u64().filter(|at| *at > seconds) else {
+                continue;
+            };
+            let Some(used) = w["used_percent"].as_f64().filter(|u| u.is_finite()) else {
+                continue;
+            };
+            let Some(seen) = w["seen_at"].as_u64() else {
+                continue;
+            };
+            let prefix = match w["minutes"].as_u64() {
+                Some(10_080) => "weekly",
+                Some(300) => "session",
+                _ => continue,
+            };
+            let left = (100.0 - used).clamp(0.0, 100.0).floor();
+            usage_map.insert(
+                format!("{prefix}_available_percent"),
+                serde_json::json!(left),
+            );
+            usage_map.insert(format!("{prefix}_resets_at"), serde_json::json!(resets));
+            usage_map.insert(format!("{prefix}_seen_at"), serde_json::json!(seen));
+        }
+    }
+    let mut out = serde_json::json!({
+        "conversation": ts.conversation,
+        "harness": harness,
+        "execution": ts.execution,
+        "queued": ts.queued,
+        "goal_state": ts.goal_state,
+        "waiting_for_human": ts.waiting_for_human,
+        "stopped": ts.stopped,
+        "error": ts.error,
+    });
+    if let Some(m) = model {
+        out["model"] = serde_json::json!(m);
+    }
+    if let Some(e) = effort {
+        out["effort"] = serde_json::json!(e);
+    }
+    if let Some(at) = ts.work_started_at {
+        out["work_started_at"] = serde_json::json!(at);
+    }
+    if let Some(rev) = ts.goal_revision {
+        out["goal_revision"] = serde_json::json!(rev);
+    }
+    if let Some(tools) = ts.tools_running {
+        out["tools_running"] = serde_json::json!(tools);
+    }
+    if let Some(at) = ts.last_conversation_at {
+        out["last_conversation_at"] = serde_json::json!(at);
+    }
+    if !usage_map.is_empty() {
+        out["usage"] = Value::Object(usage_map);
+    }
+    out
 }
 
 #[cfg(test)]

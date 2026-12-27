@@ -51,8 +51,9 @@ use crate::ids::{
     OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
-    Attempt, BindingState, Consultation, ConsultationState, Conversation, Delivery, DeliveryState,
-    Goal, Hold, ModuleRecord, Original, Phase, ProgressText, Session, TopicCreation, Turn,
+    Attempt, Audience, BindingState, Consultation, ConsultationState, Conversation, Delivery,
+    DeliveryKind, DeliveryState, Goal, Hold, ModuleRecord, Original, Phase, ProgressText,
+    ResolveAction, Session, Surface, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -142,6 +143,9 @@ pub struct CoreConfig {
     /// new external result, before it pauses (the loop brake, #1636):
     /// continuations of a goal no human set, and rounds of consultations.
     pub automatic_limit: u32,
+    /// The same for a conversation on one of these harnesses, instead of
+    /// `automatic_limit`: it follows the harness it is on.
+    pub automatic_limits: BTreeMap<String, u32>,
     /// How long after each failed turn a conversation held for its failed
     /// automatic turns (#1833) tries one thing that waits, the last wait
     /// repeated: a failure that ends by itself needs no person to go on.
@@ -225,6 +229,7 @@ impl Default for CoreConfig {
             progress_message: false,
             shown_to: None,
             automatic_limit: 50,
+            automatic_limits: BTreeMap::new(),
             failure_trials_ms: [30, 60, 120, 360].map(|m| m * 60 * 1000).into(),
             consult_chain_limit: 5,
             human_goal_limit: 500,
@@ -369,9 +374,74 @@ pub(crate) struct Indexes {
     pub asked: BTreeSet<ConsultationId>,
     /// Requests of other entries whose commission has a check date here.
     pub owed: BTreeSet<OriginalId>,
+    /// Latest visible human original or published/settled answer/file per conversation.
+    pub last_exchange: HashMap<ConversationId, Timestamp>,
 }
 
 impl Indexes {
+    fn note_exchange(&mut self, conv: &ConversationId, at: Timestamp) {
+        self.last_exchange
+            .entry(conv.clone())
+            .and_modify(|prev| {
+                if at > *prev {
+                    *prev = at;
+                }
+            })
+            .or_insert(at);
+    }
+
+    fn delivery_exchange(
+        d: &Delivery,
+        conversations: &BTreeMap<ConversationId, Conversation>,
+        turns: &BTreeMap<TurnId, Turn>,
+    ) -> Option<(ConversationId, Timestamp)> {
+        if !matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File) {
+            return None;
+        }
+        let at = match &d.state {
+            DeliveryState::Published { at, .. } => *at,
+            DeliveryState::Resolved {
+                action: ResolveAction::Settled,
+            } => d.created_at,
+            _ => return None,
+        };
+        let conv = d
+            .turn
+            .as_ref()
+            .and_then(|t| turns.get(t))
+            .map(|t| t.conversation.clone())
+            .or_else(|| d.conversation.clone())
+            .or_else(|| {
+                (d.destination.surface == Surface::Telegram)
+                    .then(|| ConversationId::new(&d.destination.conversation))
+            })?;
+        let at_home = d.destination.conversation == conv.0;
+        let shown = match d.destination.surface {
+            Surface::Telegram => at_home,
+            Surface::Web => !at_home,
+            _ => false,
+        };
+        let visible = match &d.audience {
+            Audience::Everyone => true,
+            Audience::Human { id } => conversations
+                .get(&conv)
+                .is_some_and(|c| c.participants.contains(id)),
+            Audience::Conversation { .. } => false,
+        };
+        (shown && visible).then_some((conv, at))
+    }
+
+    fn note_delivery(
+        &mut self,
+        d: &Delivery,
+        conversations: &BTreeMap<ConversationId, Conversation>,
+        turns: &BTreeMap<TurnId, Turn>,
+    ) {
+        if let Some((conv, at)) = Self::delivery_exchange(d, conversations, turns) {
+            self.note_exchange(&conv, at);
+        }
+    }
+
     fn consultation(&mut self, c: &Consultation, add: bool) {
         if add && c.state == ConsultationState::Open {
             self.asked.insert(c.id.clone());
@@ -381,6 +451,9 @@ impl Indexes {
     }
 
     fn original(&mut self, o: &Original, add: bool) {
+        if add && o.author.is_human() {
+            self.note_exchange(&o.conversation, o.receipts.reception);
+        }
         if add && o.commission.as_ref().is_some_and(|m| m.check_at.is_some()) {
             self.owed.insert(o.id.clone());
         } else {
@@ -484,6 +557,8 @@ pub(crate) struct Link {
     pub ending: Option<Listened>,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
+    /// It did not open, and does not say that it waits to (1.29).
+    pub gave_up: bool,
     /// Its process, once the host tried to end it and could not see that it
     /// and all it started have ended, and since when.
     pub unended: Option<(u32, Listened)>,
@@ -724,6 +799,9 @@ impl State {
         }
         for d in decode::<Delivery>(store, "delivery")? {
             state.idx.delivery(&d, true);
+            state
+                .idx
+                .note_delivery(&d, &state.conversations, &state.turns);
             state.deliveries.insert(d.id.clone(), d);
         }
         for c in decode::<Consultation>(store, "consultation")? {
@@ -755,6 +833,22 @@ impl State {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         Ok(state)
+    }
+
+    pub(crate) fn recompute_exchange(&mut self, conv: &ConversationId) {
+        self.idx.last_exchange.remove(conv);
+        for o in self.originals.values() {
+            if &o.conversation == conv && o.author.is_human() {
+                self.idx.note_exchange(conv, o.receipts.reception);
+            }
+        }
+        for d in self.deliveries.values() {
+            if let Some((_, at)) = Indexes::delivery_exchange(d, &self.conversations, &self.turns)
+                .filter(|(c, _)| c == conv)
+            {
+                self.idx.note_exchange(conv, at);
+            }
+        }
     }
 
     fn body(&self, kind: &str, id: &str) -> Result<Option<String>, serde_json::Error> {
@@ -1135,6 +1229,9 @@ impl Core {
             self.state.idx.delivery(&old, false);
         }
         self.state.idx.delivery(&v, true);
+        self.state
+            .idx
+            .note_delivery(&v, &self.state.conversations, &self.state.turns);
         let id = v.id.clone();
         self.state.deliveries.insert(id.clone(), v);
         self.see_taken_out(&id);

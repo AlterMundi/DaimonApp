@@ -171,6 +171,19 @@ struct MatrixInboxRecovery {
     recovery: Option<CheckObservation>,
 }
 
+/// A batch ended with no outcome, with the sources it fenced (key and exact
+/// revision) and no later batch took since.
+#[derive(Clone, Serialize, Deserialize)]
+struct Awaiting {
+    return_id: String,
+    revision: String,
+    offers: Vec<(String, String)>,
+    ended_at_unix_ms: i64,
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::store) struct Parent {
     #[serde(default)]
@@ -246,6 +259,29 @@ pub(in crate::store) struct Parent {
     /// Automatic recovery of broken lanes: reason, since, attempts, back-off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     lane_recovery: BTreeMap<String, Value>,
+    /// Exhausted batches proved never sent that this Gateway retired by itself,
+    /// by lane: the last one, how many in a row and since when nothing of the
+    /// lane got through. `open` until a batch does, or none is left to offer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unsent_retired: BTreeMap<String, Value>,
+    /// The last batches that an explicit resume ended with no outcome, and what
+    /// arrived about each later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ended_by_resume: Vec<Value>,
+    /// The batches journaled for the new core that a resume ended with no
+    /// outcome. Apart from the receipts above, which only show the last ones:
+    /// each waits here for its outcome, up to [`MAX_AWAITING`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    awaiting_outcome: Vec<Awaiting>,
+    /// Those that left that bound without one: how many, and the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcomes_given_up: Option<Value>,
+    /// The last outcome that came for one of them, and what it released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_late_outcome: Option<Value>,
+    /// Places of the cursor that an explicit resume added.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cursor_granted: usize,
     /// Last check start per lane.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     lane_checks: BTreeMap<String, i64>,
@@ -329,6 +365,12 @@ fn remember_reviewed_reports(p: &mut Parent, now: i64) {
         history.drain(..excess);
     }
 }
+/// The revision was fenced but never handled.
+fn forget_reviewed(p: &mut Parent, key: &str, revision: &str) {
+    if let Some(history) = p.reviewed_reports.get_mut(key) {
+        history.retain(|(known, _)| known != revision);
+    }
+}
 
 /// An owned-report offer whose exact state was reviewed recently: nothing
 /// actionable is new, so no batch (and no model turn) is offered for it.
@@ -368,27 +410,177 @@ fn fit_batch(
     }
 }
 
+/// Places of the cursor (`Parent::seen`) before an owner grants more.
+const CURSOR_ROOM: usize = 256;
+/// From here on the cursor lets go what can never be offered again.
+const CURSOR_FILLING: usize = 192;
+/// Progress already offered that stays exact in the cursor once it fills; older
+/// progress is behind `Parent::progress_start`.
+const PROGRESS_KEPT: usize = 64;
+
+/// How many attempted sources the cursor admits.
+fn cursor_room(p: &Parent) -> usize {
+    CURSOR_ROOM + p.cursor_granted
+}
+/// The sources of the batches with no outcome yet, of every lane, that the
+/// cursor does not hold: each will need its place, in whatever order they end.
+fn in_flight_keys(p: &Parent) -> std::collections::BTreeSet<String> {
+    p.native_returns
+        .iter()
+        .filter(|r| open_batch(r))
+        .flat_map(|r| r.envelope["offers"].as_array().into_iter().flatten())
+        .filter_map(|offer| offer["key"].as_str())
+        .filter(|key| !p.seen.contains_key(*key))
+        .map(str::to_owned)
+        .collect()
+}
+fn cursor_used(p: &Parent) -> usize {
+    p.seen.len() + in_flight_keys(p).len()
+}
+/// Bytes kept free for what the batches with no outcome still have to write.
+fn settlement_bytes(p: &Parent) -> usize {
+    1024 * p
+        .native_returns
+        .iter()
+        .filter(|r| open_batch(r))
+        .count()
+        .max(1)
+}
+
+/// A cursor that fills lets go the attempted sources that can never be offered
+/// again: gone, ended, answered, no longer configured, or progress behind its
+/// frontier. A source that could still be offered is never let go: that would
+/// repeat it.
+fn prune_cursor_on(conn: &Connection, p: &mut Parent) -> Result<()> {
+    if cursor_used(p) < CURSOR_FILLING {
+        return Ok(());
+    }
+    advance_progress_on(conn, p)?;
+    let mut gone = Vec::new();
+    for key in p.seen.keys() {
+        let ended = if let Some(id) = key.strip_prefix("matrix-inbox:") {
+            conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM interaction_matrix_inbox WHERE entry_session=?1 AND human_id=?2 AND message_id=?3)",params![p.session,p.human,id], |r|r.get(0))?
+        } else if let Some(id) = key.strip_prefix("matrix:") {
+            conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM interaction_matrix_results WHERE human_id=?1 AND message_id=?2 AND reported_revision IS NULL)",params![p.human,id], |r|r.get(0))?
+        } else if let Some(row) = progress_row(key) {
+            row <= p.progress_start
+                || conn.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM interaction_native_messages WHERE rowid=?1)",
+                    [row],
+                    |r| r.get(0),
+                )?
+        } else if let Some((id, _)) = key
+            .strip_prefix("workflow:")
+            .and_then(|rest| rest.rsplit_once(':'))
+        {
+            // Neither an ended workflow nor its expiry ever changes back.
+            conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM interaction_workflows WHERE id=?1 AND human_id=?2 AND phase='active' AND julianday(json_extract(doc,'$.plan.expires_at'))>julianday('now'))",params![id,p.human], |r|r.get(0))?
+        } else if let Some(id) = key.strip_prefix("report:") {
+            !p.contract.reports.iter().any(|source| source.id == id)
+        } else {
+            false
+        };
+        if ended {
+            gone.push(key.clone());
+        }
+    }
+    for key in gone {
+        p.seen.remove(&key);
+    }
+    // What an owner granted ends with the need.
+    if cursor_used(p) < CURSOR_FILLING {
+        p.cursor_granted = 0;
+    }
+    Ok(())
+}
+fn progress_row(key: &str) -> Option<i64> {
+    key.strip_prefix("progress:native:")?.parse().ok()
+}
+/// Progress is offered in order, so all that comes before the first one not yet
+/// attempted needs one mark and not one place each. The newest keep theirs.
+fn advance_progress_on(conn: &Connection, p: &mut Parent) -> Result<()> {
+    let mut rows: Vec<i64> = p.seen.keys().filter_map(|key| progress_row(key)).collect();
+    rows.sort_unstable();
+    let Some(last) = rows.len().checked_sub(PROGRESS_KEPT + 1).map(|i| rows[i]) else {
+        return Ok(());
+    };
+    let start = p.progress_start;
+    'pages: while p.progress_start < last {
+        let at = p.progress_start;
+        let (next, offers) =
+            super::super::presentation::heartbeat_progress_on(conn, p.human, p.entry, at, at)?;
+        for offer in &offers {
+            let Some(row) = progress_row(&offer.key) else {
+                break 'pages;
+            };
+            let settled = p.seen.get(&offer.key) == Some(&offer.revision)
+                && !p
+                    .awaiting_outcome
+                    .iter()
+                    .any(|a| a.offers.iter().any(|(key, _)| *key == offer.key));
+            if row > last || !settled {
+                break 'pages;
+            }
+            p.progress_start = row;
+        }
+        if next <= at {
+            break;
+        }
+        p.progress_start = p.progress_start.max(next.min(last));
+    }
+    if p.progress_start > start {
+        p.progress_after = p.progress_after.max(p.progress_start);
+    }
+    Ok(())
+}
+/// An explicit resume of a cursor that is still full after letting go what it
+/// can: its sources stay fenced, and it gets room for as many again.
+fn grant_cursor_on(conn: &Connection, p: &mut Parent) -> Result<Option<Value>> {
+    prune_cursor_on(conn, p)?;
+    let used = cursor_used(p);
+    if used < cursor_room(p) {
+        return Ok(None);
+    }
+    while cursor_room(p) < used + CURSOR_ROOM {
+        p.cursor_granted += CURSOR_ROOM;
+    }
+    tracing::warn!(
+        used,
+        room = cursor_room(p),
+        "Heartbeat cursor full; an explicit resume gave it more room"
+    );
+    Ok(Some(
+        json!({"used":used,"room":cursor_room(p),"sources_offered_again":false}),
+    ))
+}
+
 fn select_batch(p: &mut Parent, lanes: &[Vec<Offer>; 5], progress_next: Option<i64>) -> Vec<Offer> {
     let mut selected = vec![];
     let mut lane = usize::from(p.next_lane);
     let mut positions = [0, 0, 0, 0, 0];
-    for _ in 0..4 {
+    // The place of each source is taken when it is offered, not when its batch
+    // ends: the batches of the other lanes have theirs already.
+    let mut taken = in_flight_keys(p);
+    while selected.len() < 4 {
         for _ in 0..lanes.len() {
             if positions[lane] < lanes[lane].len() {
                 break;
             }
             lane = (lane + 1) % lanes.len();
         }
-        if let Some(offer) = lanes[lane].get(positions[lane]) {
-            let new_keys = selected
-                .iter()
-                .filter(|offer: &&Offer| !p.seen.contains_key(&offer.key))
-                .count();
-            if p.seen.contains_key(&offer.key) || p.seen.len() + new_keys < 256 {
-                selected.push(offer.clone());
+        let Some(offer) = lanes[lane].get(positions[lane]) else {
+            break;
+        };
+        if p.seen.contains_key(&offer.key)
+            || taken.contains(&offer.key)
+            || p.seen.len() + taken.len() < cursor_room(p)
+        {
+            if !p.seen.contains_key(&offer.key) {
+                taken.insert(offer.key.clone());
             }
-            positions[lane] += 1;
+            selected.push(offer.clone());
         }
+        positions[lane] += 1;
         lane = (lane + 1) % lanes.len();
     }
     p.next_lane = !p.next_lane;
@@ -450,8 +642,13 @@ fn metadata_limits(conn: &Connection, p: &Parent) -> Result<(usize, usize)> {
 pub(super) fn save(conn: &Connection, p: &Parent) -> Result<()> {
     let raw = serde_json::to_string(p)?;
     let (returns, bytes) = metadata_limits(conn, p)?;
+    // New work stops at the admission limits. What was admitted always settles,
+    // also from a state that was full already: each return may still write its
+    // four sources and its receipt.
     anyhow::ensure!(
-        p.seen.len() <= 256 && p.native_returns.len() <= returns && raw.len() <= bytes,
+        p.seen.len() <= cursor_room(p) + 4 * returns
+            && p.native_returns.len() <= returns
+            && raw.len() <= bytes + 1024 * returns,
         "Heartbeat metadata capacity reached; retained evidence was preserved"
     );
     conn.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key(p.human,p.session),raw])?;
@@ -485,12 +682,12 @@ const MAX_CARRIED_EPOCHS: usize = 16;
 /// Work admitted before the Stop is never resubmitted: re-arming waits while any
 /// execution is owned or stopping, or any return is reserved, submitting,
 /// uncertain, or accepted without a recorded review. Global and lane pauses are unchanged.
-fn rearm_after_stop_on(conn: &Connection, p: &mut Parent) -> Result<bool> {
+fn rearm_after_stop_on(conn: &Connection, p: &mut Parent, moved: bool) -> Result<bool> {
     let current = super::super::stopping::admission_epoch_on(conn, p.entry)?;
     if current == p.epoch
         || super::super::stopping::fenced_on(conn, p.entry)?
         || super::super::maintenance_writer_held_on(conn, p.entry)?
-        || executions::unresolved_on(conn, p.human, p.entry)?
+        || unresolved_here_on(conn, p.human, p.entry, moved)?
         || p.native_returns.iter().any(|r| {
             // An accepted batch already recorded as reviewed is settled work.
             matches!(r.phase.as_str(), "reserved" | "submitting" | "uncertain")
@@ -599,10 +796,12 @@ impl Store {
             let Some(session) = key.rsplit(':').next().and_then(|s| s.parse::<i64>().ok()) else {
                 continue;
             };
-            if rearm && let Some(mut p) = load(&tx, human, session)? {
-                rearm_after_stop_on(&tx, &mut p)?;
+            let parent = load(&tx, human, session)?;
+            let moved = parent.as_ref().is_some_and(|p| self.moved(p.entry));
+            if rearm && let Some(mut p) = parent {
+                rearm_after_stop_on(&tx, &mut p, moved)?;
             }
-            let status = status_on(&tx, human, session)?;
+            let status = status_on(&tx, human, session, moved)?;
             states.push((
                 session,
                 status["state"].as_str().unwrap_or("unknown").to_owned(),
@@ -677,9 +876,17 @@ fn admission_current(
     Ok(true)
 }
 fn offers_current(conn: &Connection, p: &Parent, r: &WorkflowReturn) -> Result<bool> {
-    let admission = true;
     let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
-    for offer in offers {
+    for offer in &offers {
+        if !offer_current(conn, p, offer)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn offer_current(conn: &Connection, p: &Parent, offer: &Offer) -> Result<bool> {
+    let admission = true;
+    {
         if offer.key == "matrix-inbox-status" {
             if p.contract.matrix_inbox.is_none()
                 || p.inbox_state
@@ -727,7 +934,7 @@ fn offers_current(conn: &Connection, p: &Parent, r: &WorkflowReturn) -> Result<b
                 return Ok(false);
             }
         } else if offer.key.starts_with("review-task:") {
-            if !super::review::live(conn, p)? || !super::review::task_current(conn, p, &offer)? {
+            if !super::review::live(conn, p)? || !super::review::task_current(conn, p, offer)? {
                 return Ok(false);
             }
         } else if offer.key.starts_with("report:") {
@@ -847,13 +1054,19 @@ pub(in crate::store) fn configure_on(
             messaging_waiting_since_ms: None,
             lane_alerts: BTreeMap::new(),
             lane_recovery: BTreeMap::new(),
+            unsent_retired: BTreeMap::new(),
+            ended_by_resume: vec![],
+            awaiting_outcome: vec![],
+            outcomes_given_up: None,
+            last_late_outcome: None,
+            cursor_granted: 0,
             lane_checks: BTreeMap::new(),
             last_offer_ms: BTreeMap::new(),
             native_returns: vec![],
         },
     )
 }
-pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<Value> {
+pub(super) fn status_on(conn: &Connection, human: i64, session: i64, moved: bool) -> Result<Value> {
     let Some(p) = load(conn, human, session)? else {
         return Ok(json!({"state":"not_configured"}));
     };
@@ -871,7 +1084,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<V
         && p.checks >= p.contract.max_checks
     {
         "check_capacity"
-    } else if p.seen.len() >= 256 {
+    } else if p.seen.len() >= cursor_room(&p) {
         "cursor_capacity"
     } else if p.native_returns.len() >= metadata_limits(conn, &p)?.0 {
         "receipt_capacity"
@@ -909,7 +1122,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<V
             "originals":"retained; exact attempted revisions are not automatically replayed"})
         });
     Ok(
-        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"inbox_rebind":p.inbox_rebind,"inbox_excluded":p.inbox_excluded.len(),"messaging_waiting_since_ms":p.messaging_waiting_since_ms,"lane_health":match control_on(conn, human, session)? {Some(control) => json!(lane_health_on(conn, &p, &control, None, Utc::now().timestamp_millis())?), None => json!({})},"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
+        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":cursor_room(&p),"cursor_reserved":in_flight_keys(&p).len(),"awaiting_outcome":p.awaiting_outcome.len(),"outcomes_given_up":p.outcomes_given_up,"last_late_outcome":p.last_late_outcome,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"inbox_rebind":p.inbox_rebind,"inbox_excluded":p.inbox_excluded.len(),"messaging_waiting_since_ms":p.messaging_waiting_since_ms,"lane_health":match control_on(conn, human, session)? {Some(control) => json!(lane_health_on(conn, &p, &control, None, Utc::now().timestamp_millis(), moved)?), None => json!({})},"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
     )
 }
 pub(in crate::store) fn retained(
@@ -930,10 +1143,16 @@ pub(in crate::store) fn retained(
             .any(|r| r.phase == "retained_unsent")
     }))
 }
-/// Proved never submitted. Before linking to a local turn the return itself is
-/// the proof; a linked return needs its own exact terminal execution receipt on
-/// the same native thread with an explicit null physical turn.
-fn unsubmitted_on(conn: &Connection, native: &str, r: &WorkflowReturn) -> Result<bool> {
+/// Proved never sent, the only proof on which a batch is tried again or its
+/// sources offered again. Before linking to a local turn the return itself is
+/// the proof. A linked one needs its own exact terminal execution receipt on
+/// the same native thread, with an explicit null physical turn, and a turn that
+/// wrote nothing ([`wrote_nothing_on`]).
+pub(in crate::store) fn proven_unsent_on(
+    conn: &Connection,
+    native: &str,
+    r: &WorkflowReturn,
+) -> Result<bool> {
     if !matches!(r.phase.as_str(), "reserved" | "retained_unsent")
         || r.reported_revision.is_some()
         || r.native_turn.is_some()
@@ -944,67 +1163,406 @@ fn unsubmitted_on(conn: &Connection, native: &str, r: &WorkflowReturn) -> Result
     let Some(local) = r.local else {
         return Ok(true);
     };
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='heartbeat_execution:'||?1 AND json_extract(value,'$.source')=?2 AND json_extract(value,'$.native')=?3 AND json_extract(value,'$.phase')='terminal' AND json_type(value,'$.physical')='null' AND json_extract(value,'$.terminal_status')='not_submitted')",params![local,r.id,native],|row|row.get::<_,bool>(0))?)
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='heartbeat_execution:'||?1 AND json_extract(value,'$.source')=?2 AND json_extract(value,'$.native')=?3 AND json_extract(value,'$.phase')='terminal' AND json_type(value,'$.physical')='null' AND json_extract(value,'$.terminal_status')='not_submitted')",params![local,r.id,native],|row|row.get::<_,bool>(0))?
+        && wrote_nothing_on(conn, local, false)?)
 }
-/// The local turn holds no native receipt: no native session was recorded on
-/// it, it is not running, and no general delivery of it reached the native
-/// session or is waiting for its outcome.
-fn never_exposed_on(conn: &Connection, local: i64) -> Result<bool> {
+/// The local turn gave nothing to its native session: it ended without naming
+/// one, or its worker proved that it wrote nothing; and no general delivery of
+/// it was sent or waits for its outcome. A Codex turn names its thread before
+/// it writes, so that says nothing against its receipt, except (`any`) when
+/// something else already called the batch uncertain.
+fn wrote_nothing_on(conn: &Connection, local: i64, any: bool) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM turns WHERE id=?1
-             AND (native_thread_id IS NOT NULL OR execution_body IS NOT NULL OR status='running'))
+             AND (?2 OR execution_harness='claude')
+             AND (status='running'
+               OR ((native_thread_id IS NOT NULL OR execution_body IS NOT NULL)
+                 AND NOT EXISTS(SELECT 1 FROM bot_state
+                   WHERE key='claude_console_unreleased:'||turns.id
+                     AND value=json_quote(turns.resident_attempt)))))
            AND NOT EXISTS(SELECT 1 FROM general_deliveries WHERE local_turn=?1
              AND phase IN ('sending','delivered','uncertain'))",
-        [local],
+        params![local, any],
         |row| row.get::<_, bool>(0),
     )?)
 }
-/// True while a local fence blocks heartbeat admission: an unresolved
-/// heartbeat execution or an unsettled uncertain general delivery.
-pub(in crate::store) fn local_fence_on(conn: &Connection, p: &Parent) -> Result<bool> {
-    Ok(executions::unresolved_on(conn, p.human, p.entry)?
-        || super::super::general_deliveries::uncertain_on(conn, p.session)?)
+/// A restart cut the hand-off to the general after its delivery journal had
+/// recorded that nothing was sent, and before the batch and its execution did.
+/// The proof is there: they are written as that journal says.
+fn settle_cut_unsent_on(conn: &Connection, native: &str, r: &mut WorkflowReturn) -> Result<bool> {
+    let Some(local) = r.local.filter(|_| {
+        matches!(r.phase.as_str(), "submitting" | "uncertain")
+            && r.reported_revision.is_none()
+            && r.native_turn.is_none()
+            && r.collection_local.is_none()
+    }) else {
+        return Ok(false);
+    };
+    let Some(mut execution) = executions::load(conn, local)? else {
+        return Ok(false);
+    };
+    let physical = &execution["physical"];
+    let own = physical.is_null() || *physical == json!(format!("claude-delivery:{local}"));
+    let open = matches!(execution["phase"].as_str(), Some("owned" | "stopping"))
+        || (execution["phase"] == "terminal" && execution["terminal_status"] == "not_submitted");
+    let unsent: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM general_deliveries
+           WHERE local_turn=?1 AND source=?2 AND phase='retained_unsent')",
+        params![local, r.id],
+        |row| row.get(0),
+    )?;
+    if !own
+        || !open
+        || !unsent
+        || execution["source"] != r.id
+        || execution["native"] != native
+        || !wrote_nothing_on(conn, local, true)?
+    {
+        return Ok(false);
+    }
+    execution["physical"] = Value::Null;
+    execution["phase"] = json!("terminal");
+    execution["terminal_status"] = json!("not_submitted");
+    executions::save(conn, local, &execution)?;
+    r.phase = "retained_unsent".into();
+    r.retry_after = Some(Utc::now().timestamp() + 2);
+    Ok(true)
 }
-
-/// Proved never submitted and never exposed on a native turn or general
-/// delivery, or exposed on a turn whose worker proved that it wrote nothing.
-/// Only a batch with this proof may be automatically re-admitted.
-pub(in crate::store) fn proven_unsent_on(
+/// An exhausted original proved never sent, with no owner-selected retry, is
+/// never admitted again. Kept pending it wedges its lane: a
+/// still-current original is never retired by a check, so nothing later is
+/// offered (production 2026-12-20 and 2026-12-22, Integradora). Its originals
+/// were never accepted, so the attempted-source cursor never advanced and once
+/// it is retired the next check offers them once, in a fresh batch. Admitted,
+/// uncertain or physical executions never qualify.
+fn exhausted_unsent_on(
     conn: &Connection,
     native: &str,
     r: &WorkflowReturn,
+    lane: Option<HeartbeatLane>,
 ) -> Result<bool> {
-    if !unsubmitted_on(conn, native, r)? {
-        return Ok(false);
-    }
-    let Some(local) = r.local else {
-        return Ok(true);
-    };
-    Ok(conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM turns WHERE id=?1
-             AND execution_harness='claude'
-             AND (native_thread_id IS NOT NULL OR execution_body IS NOT NULL)
-             AND NOT EXISTS(SELECT 1 FROM bot_state
-               WHERE key='claude_console_unreleased:'||turns.id
-                 AND value=json_quote(turns.resident_attempt)))
-           AND NOT EXISTS(SELECT 1 FROM general_deliveries WHERE local_turn=?1
-             AND phase IN ('sending','delivered','uncertain'))",
-        [local],
-        |row| row.get::<_, bool>(0),
-    )?)
+    Ok(r.phase == "retained_unsent"
+        && r.automatic_retry_exhausted()
+        && lane.is_none_or(|lane| of_lane(r, lane))
+        && proven_unsent_on(conn, native, r)?
+        && !owner_window_retry_on(conn, r)?)
 }
-
+fn of_lane(r: &WorkflowReturn, lane: HeartbeatLane) -> bool {
+    r.attention_activation
+        .as_ref()
+        .is_some_and(|a| a.lane == lane)
+}
+/// The batch has no outcome yet.
+fn open_batch(r: &WorkflowReturn) -> bool {
+    r.reported_revision.is_none()
+        && !matches!(
+            r.phase.as_str(),
+            "retired_unsent"
+                | "attention_failed"
+                | "attention_interrupted"
+                | "accepted_terminal_unreviewed"
+        )
+}
+/// Whether the conversation, the one native session that every lane shares,
+/// can take a batch now: not while an execution of it is unresolved or one of
+/// its deliveries is uncertain, since it would refuse. It holds no lane: what
+/// waits spends no attempt, and [`pending_in`] alone says which lane is taken.
+/// Not for a conversation that has `moved` (see [`Store::moved`]).
+pub(in crate::store) fn local_fence_on(conn: &Connection, p: &Parent, moved: bool) -> Result<bool> {
+    Ok(unresolved_here_on(conn, p.human, p.entry, moved)?
+        || (!moved && super::super::general_deliveries::uncertain_on(conn, p.session)?))
+}
+/// An unresolved execution in the native session that the conversation has now.
+fn unresolved_here_on(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    moved: bool,
+) -> Result<bool> {
+    Ok(!moved && executions::unresolved_on(conn, human, entry)?)
+}
+/// The delivery whose settlement the conversation waits for: none when it has
+/// `moved`.
+fn uncertain_here_on(
+    conn: &Connection,
+    session: i64,
+    moved: bool,
+) -> Result<Option<(String, i64)>> {
+    if moved {
+        return Ok(None);
+    }
+    super::super::general_deliveries::oldest_uncertain_on(conn, session)
+}
+/// The oldest uncertain delivery of the general, once past the bound of a batch
+/// with no outcome. No heartbeat order settles it: its owner does, with what
+/// was observed.
+fn unsettled_delivery_on(
+    conn: &Connection,
+    session: i64,
+    now: i64,
+    moved: bool,
+) -> Result<Option<(String, i64)>> {
+    Ok(uncertain_here_on(conn, session, moved)?
+        .filter(|(_, since)| now - since >= RETAINED_UNDISPATCHED_MS))
+}
+/// What a resume leaves waiting beside the batches: see [`local_fence_on`].
+pub(super) fn unsettled_on(conn: &Connection, session: i64, moved: bool) -> Result<Option<Value>> {
+    Ok(
+        uncertain_here_on(conn, session, moved)?.map(
+            |(id, since)| {
+                json!({"delivery_id":id,"since_unix_ms":since,
+                    "why":"The general may have received it, and takes nothing more until its owner settles it. No heartbeat order does that.",
+                    "order":settle_order(&id)})
+            },
+        ),
+    )
+}
+fn settle_order(delivery: &str) -> String {
+    format!("general settle-uncertain {delivery} EVIDENCE")
+}
 fn pending(p: &Parent) -> bool {
-    p.native_returns.iter().any(|r| {
-        r.reported_revision.is_none()
-            && !matches!(
-                r.phase.as_str(),
-                "retired_unsent"
-                    | "attention_failed"
-                    | "attention_interrupted"
-                    | "accepted_terminal_unreviewed"
-            )
+    p.native_returns.iter().any(open_batch)
+}
+/// A batch with no outcome holds its own lane, never another, and past its
+/// bound it is an incident ([`overdue`]).
+fn pending_in(p: &Parent, lane: HeartbeatLane) -> bool {
+    p.native_returns
+        .iter()
+        .any(|r| open_batch(r) && of_lane(r, lane))
+}
+/// Why the lane is broken by a batch that has waited past its bound for an
+/// outcome. The time in which a turn of the conversation ran does not count,
+/// except for one that can no longer be tried; of the turns of the new core
+/// nothing is known here, so a batch journaled for it has a longer bound.
+fn overdue(r: &WorkflowReturn, turns: &[(i64, Option<i64>)], now: i64) -> Option<&'static str> {
+    let at = uuid_ms(&r.id).filter(|_| open_batch(r))?;
+    let unsent = matches!(r.phase.as_str(), "retained_unsent" | "reserved");
+    let (busy, bound) = if r.phase == super::bridge::JOURNALED {
+        (0, JOURNALED_HELD_MS)
+    } else if r.phase == "retained_unsent" && r.automatic_retry_exhausted() {
+        (0, RETAINED_UNDISPATCHED_MS)
+    } else {
+        (turns_ran_ms(turns, at, now), RETAINED_UNDISPATCHED_MS)
+    };
+    (now - at - busy >= bound).then_some(if unsent {
+        "retained_batch_undispatched"
+    } else {
+        "batch_without_outcome"
     })
+}
+/// The batches of `lane` (of every lane with `None`) that a resume leaves
+/// held, each with the reason.
+pub(super) fn held_on(
+    conn: &Connection,
+    human: i64,
+    session: i64,
+    lane: Option<HeartbeatLane>,
+) -> Result<Vec<Value>> {
+    let Some(p) = load(conn, human, session)? else {
+        return Ok(vec![]);
+    };
+    p.native_returns
+        .iter()
+        .filter(|r| open_batch(r) && lane.is_none_or(|lane| of_lane(r, lane)))
+        .map(|r| {
+            let why = match r.phase.as_str() {
+                super::bridge::JOURNALED => {
+                    "Given to the new core, which has not recorded its outcome. An hour after it was made, resume-lane ends it as unreviewed."
+                }
+                "retained_unsent" if proven_unsent_on(conn, &p.native, r)? => {
+                    "Not sent yet: it waits for its next attempt."
+                }
+                "reserved" => {
+                    "Not handed over yet. After half an hour with no turn running, resume-lane ends it; if it is proven unsent, its sources are offered again."
+                }
+                _ => {
+                    "It may have been delivered, and it is not repeated without proof that it was not. After half an hour with no turn running, resume-lane ends it as unreviewed."
+                }
+            };
+            Ok(json!({"lane":r.attention_activation.as_ref().map(|a| a.lane),"return_id":r.id,
+                "phase":r.phase,"made_at_unix_ms":uuid_ms(&r.id),"why":why}))
+        })
+        .collect()
+}
+/// A resume of its own lane ends a batch past its bound of which nobody knows
+/// the outcome: unreviewed, its sources not offered again, since only an
+/// explicit order may accept that doubt. The execution kept for it no longer
+/// holds the checks. One whose hand-off failed, proven unsent, ends with its
+/// sources offered again. What arrives later is recorded ([`note_late`]).
+fn end_unknown_on(
+    conn: &Connection,
+    p: &mut Parent,
+    lane: Option<HeartbeatLane>,
+    now: i64,
+) -> Result<Vec<Value>> {
+    let Some(lane) = lane else {
+        return Ok(vec![]);
+    };
+    let turns = recent_turns_on(conn, p.session)?;
+    let mut ended = vec![];
+    for index in 0..p.native_returns.len() {
+        let r = &p.native_returns[index];
+        if !of_lane(r, lane) || overdue(r, &turns, now).is_none() {
+            continue;
+        }
+        let unsent = proven_unsent_on(conn, &p.native, r)?;
+        if r.phase == "retained_unsent" && unsent {
+            continue; // It is tried again, or retired when out of attempts.
+        }
+        let receipt = json!({"lane":lane,"return_id":r.id,"phase_before":r.phase,
+            "ended_at_unix_ms":now,"by":"resume","reviewed":false,"may_have_been_delivered":!unsent,
+            "sources_offered_again":unsent});
+        if let Some(local) = r.local
+            && let Some(mut execution) = executions::load(conn, local)?
+            && execution["source"] == r.id
+            && matches!(execution["phase"].as_str(), Some("owned" | "stopping"))
+        {
+            // A known physical turn is still observed until it ends.
+            if execution["physical"].is_null() {
+                execution["phase"] = json!("terminal");
+                execution["terminal_status"] = json!("unknown");
+            } else {
+                execution["phase"] = json!("transferred");
+            }
+            executions::save(conn, local, &execution)?;
+        }
+        if unsent {
+            p.native_returns[index].phase = "retired_unsent".into();
+        } else {
+            if receipt["phase_before"] == super::bridge::JOURNALED {
+                await_outcome(p, index, now)?;
+            }
+            settle_unreviewed(p, index)?;
+        }
+        p.ended_by_resume.push(receipt.clone());
+        ended.push(receipt);
+    }
+    let excess = p.ended_by_resume.len().saturating_sub(MAX_ENDED);
+    p.ended_by_resume.drain(..excess);
+    Ok(ended)
+}
+/// Keeps looking for the outcome of a batch that a resume ends without one.
+/// Past the bound the oldest is given up, which is recorded: its sources stay
+/// fenced, as those of any batch with no outcome.
+fn await_outcome(p: &mut Parent, index: usize, now: i64) -> Result<()> {
+    let r = &p.native_returns[index];
+    let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
+    let awaiting = Awaiting {
+        return_id: r.id.clone(),
+        revision: r.envelope["revision"].as_str().unwrap_or_default().into(),
+        offers: offers.into_iter().map(|o| (o.key, o.revision)).collect(),
+        ended_at_unix_ms: now,
+    };
+    p.awaiting_outcome.push(awaiting);
+    while p.awaiting_outcome.len() > MAX_AWAITING {
+        let old = p.awaiting_outcome.remove(0);
+        tracing::warn!(batch = %old.return_id, "The outcome of an ended heartbeat batch is no longer waited for; its sources stay fenced");
+        let count = p
+            .outcomes_given_up
+            .as_ref()
+            .map_or(0, |g| g["count"].as_u64().unwrap_or(0));
+        p.outcomes_given_up = Some(json!({"count":count + 1,"last_return_id":old.return_id,
+            "ended_at_unix_ms":old.ended_at_unix_ms,"given_up_at_unix_ms":now}));
+    }
+    Ok(())
+}
+/// A new batch takes these sources: what becomes of an ended one no longer
+/// says anything about them.
+fn claim(p: &mut Parent, selected: &[Offer]) {
+    for awaiting in &mut p.awaiting_outcome {
+        awaiting.offers.retain(|(key, revision)| {
+            !selected
+                .iter()
+                .any(|o| o.key == *key && o.revision == *revision)
+        });
+    }
+}
+/// The late outcome of a batch that a resume had ended, once. Only proof that
+/// it never ran releases its sources, those still fenced at its revision and
+/// that no later batch took. True when there was something to record.
+pub(super) fn late_outcome(p: &mut Parent, id: &str, outcome: &str, now: i64) -> bool {
+    let Some(at) = p.awaiting_outcome.iter().position(|a| a.return_id == id) else {
+        return false;
+    };
+    let awaiting = p.awaiting_outcome.remove(at);
+    let mut released = 0;
+    if outcome == "not_run" {
+        for (key, revision) in &awaiting.offers {
+            forget_reviewed(p, key, revision);
+            if p.seen.get(key) == Some(revision) {
+                p.seen.remove(key);
+                released += 1;
+            }
+        }
+    }
+    note_late(p, id, "new_core", json!(outcome));
+    if let Some(receipt) = p.ended_by_resume.iter_mut().find(|r| r["return_id"] == id) {
+        receipt["sources_offered_again"] = json!(released > 0);
+        receipt["sources_released"] = json!(released);
+    }
+    if let Some(r) = p.native_returns.iter_mut().find(|r| r.id == id)
+        && r.reported_revision.is_none()
+    {
+        if outcome == "reviewed" {
+            r.reported_revision = Some(awaiting.revision);
+            r.phase = "accepted_terminal_reviewed".into();
+        } else if outcome == "not_run" {
+            r.phase = "attention_interrupted".into();
+        }
+    }
+    p.last_late_outcome = Some(json!({"return_id":id,"outcome":outcome,
+        "sources_released":released,"at_unix_ms":now}));
+    true
+}
+/// Records what arrived about a batch after a resume ended it. By itself it
+/// changes neither its end nor its sources.
+pub(super) fn note_late(p: &mut Parent, id: &str, what: &str, value: Value) -> bool {
+    let Some(receipt) = p.ended_by_resume.iter_mut().find(|r| r["return_id"] == id) else {
+        return false;
+    };
+    if receipt["arrived_later"][what] == value {
+        return false;
+    }
+    receipt["arrived_later"][what] = value;
+    true
+}
+/// A startup callback of a batch that a resume ended meanwhile.
+pub(in crate::store) fn late_callback_on(
+    conn: &Connection,
+    id: &str,
+    phase: &str,
+    native_turn: Option<&str>,
+) -> Result<()> {
+    let Some((mut p, _)) = load_return(conn, id)? else {
+        return Ok(());
+    };
+    if note_late(
+        &mut p,
+        id,
+        "delivery",
+        json!({"state":phase,"native_turn":native_turn}),
+    ) {
+        save(conn, &p)?;
+    }
+    Ok(())
+}
+/// The batches ended with no outcome of the new core that a late one may name.
+pub(super) fn ended_journaled(p: &Parent) -> Vec<(String, String)> {
+    p.awaiting_outcome
+        .iter()
+        .map(|a| (a.return_id.clone(), a.revision.clone()))
+        .collect()
+}
+/// The batch ends with no review: its sources are fenced, never offered again,
+/// and no review is invented.
+pub(super) fn settle_unreviewed(p: &mut Parent, index: usize) -> Result<()> {
+    let offers: Vec<Offer> =
+        serde_json::from_value(p.native_returns[index].envelope["offers"].clone())?;
+    for offer in offers {
+        p.seen.insert(offer.key, offer.revision);
+    }
+    p.native_returns[index].phase = "accepted_terminal_unreviewed".into();
+    Ok(())
 }
 
 /// A proved terminal physical execution is not proof of semantic review.
@@ -1078,7 +1636,6 @@ fn settle_terminal_attention_on(conn: &Connection, p: &mut Parent) -> Result<()>
         r.phase = phase.into();
         // No reported_revision, retry, refund, response or completion is invented.
     }
-    anyhow::ensure!(p.seen.len() <= 256, "Heartbeat attempted-source capacity");
     Ok(())
 }
 /// Retain exact terminal proof before the separate execution cache retires it.
@@ -1094,6 +1651,12 @@ pub(super) fn settle_observed_return_on(conn: &Connection, local: i64, source: &
     let Some(mut parent) = load(conn, parts[0].parse()?, parts[1].parse()?)? else {
         return Ok(());
     };
+    let status = executions::load(conn, local)?
+        .map(|e| e["terminal_status"].clone())
+        .unwrap_or_default();
+    if note_late(&mut parent, source, "turn", status) {
+        save(conn, &parent)?;
+    }
     let Some(index) = parent.native_returns.iter().position(|r| r.id == source) else {
         return Ok(());
     };
@@ -1118,19 +1681,28 @@ pub(super) fn settle_observed_return_on(conn: &Connection, local: i64, source: &
 }
 
 /// `lane` is the resumed lane for a lane command, `None` for global resume.
+/// The receipts of the batches it ended with no outcome, and the room it gave a
+/// full cursor.
 pub(super) fn resume_on(
     conn: &Connection,
     human: i64,
     entry: SessionKey,
     generation: u64,
     lane: Option<HeartbeatLane>,
-) -> Result<()> {
+) -> Result<(Vec<Value>, Option<Value>)> {
     let (session, _) = super::super::presentation::entry_on(conn, human, entry)?;
     let Some(mut p) = load(conn, human, session)? else {
-        return Ok(());
+        return Ok((vec![], None));
     };
+    let now = clock_ms();
     if bound(conn, &p)? {
         let native = p.native.clone();
+        // The owner says to try again: the next offer waits no more.
+        for (name, record) in &mut p.unsent_retired {
+            if lane.is_none_or(|lane| lane_name(lane) == *name) {
+                record["next_offer_at_unix_ms"] = json!(now);
+            }
+        }
         for r in &mut p.native_returns {
             // Explicit owner resume may recover a refusal before native input,
             // or a return only labeled uncertain although its own execution
@@ -1149,32 +1721,17 @@ pub(super) fn resume_on(
                             && e["phase"] == "terminal"
                             && e["physical"].is_null()
                             && e["terminal_status"] == "not_submitted"
-                    }) && (r.phase == "rejected" || never_exposed_on(conn, local)?)
+                    }) && (r.phase == "rejected" || wrote_nothing_on(conn, local, true)?)
                     {
                         r.phase = "retained_unsent".into();
                     }
                 }
             }
-            if unsubmitted_on(conn, &native, r)? {
-                // An exhausted original proved never submitted, with no
-                // owner-selected retry, can never be admitted again. Kept
-                // pending it wedges its lane: a still-current Messaging
-                // original is never retired by a check, so no later mail is
-                // offered (production 2026-12-20, Integradora). Explicit owner
-                // resume retires it instead. Its originals were never accepted,
-                // so the attempted-source cursor never advanced and the next
-                // check offers them once, in a fresh batch. Admitted, uncertain
-                // or physical executions never reach this branch. Only global
-                // resume or a resume of the batch's own lane retires it.
-                if r.phase == "retained_unsent"
-                    && lane.is_none_or(|lane| {
-                        r.attention_activation
-                            .as_ref()
-                            .is_some_and(|a| a.lane == lane)
-                    })
-                    && r.automatic_retry_exhausted()
-                    && !owner_window_retry_on(conn, r)?
-                {
+            if proven_unsent_on(conn, &native, r)? {
+                // Explicit owner resume retires an exhausted original (see
+                // `exhausted_unsent_on`). Only global resume or a resume of
+                // the batch's own lane does.
+                if exhausted_unsent_on(conn, &native, r, lane)? {
                     r.phase = "retired_unsent".into();
                     r.retry_after = None;
                     continue;
@@ -1199,9 +1756,12 @@ pub(super) fn resume_on(
                 }
             }
         }
-        save(conn, &p)?;
     }
-    Ok(())
+    // Also with the binding retired by a Stop, which such a batch keeps retired.
+    let ended = end_unknown_on(conn, &mut p, lane, now)?;
+    let granted = grant_cursor_on(conn, &mut p)?;
+    save(conn, &p)?;
+    Ok((ended, granted))
 }
 
 pub(super) fn renew_window_on(
@@ -1227,7 +1787,7 @@ pub(super) fn renew_window_on(
     anyhow::ensure!(
         p.stopped_reason.is_none()
             && (continuous || p.checks < p.contract.max_checks)
-            && p.seen.len() < 256
+            && p.seen.len() < cursor_room(&p)
             && p.native_returns.len() < metadata_limits(conn, &p)?.0,
         "Producer capacity exhausted; renewal cannot reset counters or evidence"
     );
@@ -1238,7 +1798,7 @@ pub(super) fn renew_window_on(
         .filter(|r| r.reported_revision.is_none() && r.phase != "retired_unsent")
     {
         anyhow::ensure!(
-            unsubmitted_on(conn, &p.native, r)?,
+            proven_unsent_on(conn, &p.native, r)?,
             "Pending native return is not proven unsent; renewal refused"
         );
         if r.automatic_retry_exhausted() {
@@ -1311,7 +1871,7 @@ pub(super) fn renew_observation_on(
             && ceiling
                 .checked_sub(p.checks)
                 .is_some_and(|remaining| remaining <= 1024)
-            && p.seen.len() < 256
+            && p.seen.len() < cursor_room(&p)
             && p.native_returns.len() < metadata_limits(conn, &p)?.0,
         "Select a nondecreasing cumulative observation ceiling with1–1024 remaining checks; evidence capacity and counters cannot reset"
     );
@@ -1378,7 +1938,7 @@ pub(super) fn rebind_inbox_on(
         "The producer already reads this inbox owner"
     );
     anyhow::ensure!(
-        p.stopped_reason.is_none() && !pending(&p),
+        p.stopped_reason.is_none() && !pending_in(&p, HeartbeatLane::Messaging),
         "Resolve pending heartbeat work before changing its inbox owner"
     );
     super::super::matrix::inbox::seed_cursor_on(
@@ -1433,11 +1993,19 @@ pub(crate) const LANE_CHECK_STALE_MS: i64 = 10 * 60 * 1000;
 const SOURCE_FAILING_MS: i64 = 10 * 60 * 1000;
 /// A batch retained for the idle recovery longer than this was never dispatched.
 const RETAINED_UNDISPATCHED_MS: i64 = 30 * 60 * 1000;
+/// A batch journaled for the new core has no outcome after this long.
+const JOURNALED_HELD_MS: i64 = 60 * 60 * 1000;
 /// A finite observation contract renews itself this long before it expires.
 pub(crate) const AUTO_RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 /// Automatic recovery back-off: first retry after this, doubling up to an hour.
 const RECOVERY_BACKOFF_MS: i64 = 60 * 1000;
 const RECOVERY_BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
+/// Receipts kept of batches that a resume ended; their batches stay with them.
+const MAX_ENDED: usize = 8;
+/// Batches ended with no outcome whose late one is still looked for.
+const MAX_AWAITING: usize = 32;
+/// Sources kept of one stall of a lane (`unsent_retired`).
+const MAX_UNSENT_SOURCES: usize = 64;
 
 fn control_on(conn: &Connection, human: i64, session: i64) -> Result<Option<Control>> {
     conn.query_row(
@@ -1471,7 +2039,7 @@ fn producer_state_on(conn: &Connection, p: &Parent) -> Result<&'static str> {
         "expired"
     } else if !continuous && p.checks >= p.contract.max_checks {
         "check_capacity"
-    } else if p.seen.len() >= 256 {
+    } else if p.seen.len() >= cursor_room(p) {
         "cursor_capacity"
     } else if p.native_returns.len() >= metadata_limits(conn, p)?.0 {
         "receipt_capacity"
@@ -1500,10 +2068,86 @@ fn active_lanes(p: &Parent, control: &Control) -> Vec<HeartbeatLane> {
     .collect()
 }
 
+/// The time of the producer's checks and offers; the tests move it.
+fn clock_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(at) = tests_clock::now() {
+        return at;
+    }
+    Utc::now().timestamp_millis()
+}
+fn batch_uuid() -> Uuid {
+    #[cfg(test)]
+    if let Some(at) = tests_clock::now() {
+        let (secs, ms) = (at.div_euclid(1000), at.rem_euclid(1000));
+        return Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            secs as u64,
+            ms as u32 * 1_000_000,
+        ));
+    }
+    Uuid::now_v7()
+}
+#[cfg(test)]
+mod tests_clock {
+    std::thread_local!(static AT: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) });
+    pub(super) fn now() -> Option<i64> {
+        AT.get()
+    }
+    pub(super) fn set(at: i64) {
+        AT.set(Some(at));
+    }
+}
+
 fn uuid_ms(id: &str) -> Option<i64> {
     let uuid = Uuid::parse_str(id.rsplit(':').next()?).ok()?;
     let (secs, nanos) = uuid.get_timestamp()?.to_unix();
     Some(secs as i64 * 1000 + i64::from(nanos / 1_000_000))
+}
+
+/// When the conversation's latest turns ran, newest first (`None`: still).
+fn recent_turns_on(conn: &Connection, session: i64) -> Result<Vec<(i64, Option<i64>)>> {
+    let ms = |at: String| {
+        chrono::DateTime::parse_from_rfc3339(&at)
+            .ok()
+            .map(|at| at.timestamp_millis())
+    };
+    let mut q = conn.prepare(
+        "SELECT started_at,completed_at,status FROM turns WHERE session_id=?1 ORDER BY id DESC LIMIT 64",
+    )?;
+    let rows = q
+        .query_map([session], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(started, completed, status)| {
+            let started = ms(started)?;
+            match completed.and_then(ms) {
+                Some(completed) => Some((started, Some(completed))),
+                None if status == "running" => Some((started, None)),
+                None => None,
+            }
+        })
+        .collect())
+}
+/// How long, between the two instants, one of these turns was running.
+fn turns_ran_ms(turns: &[(i64, Option<i64>)], from: i64, to: i64) -> i64 {
+    let (mut ran, mut until) = (0, to);
+    for (started, completed) in turns {
+        let end = completed.unwrap_or(to).min(until);
+        let start = (*started).max(from);
+        if end > start {
+            ran += end - start;
+            until = start;
+        }
+    }
+    ran
 }
 
 /// Per-lane health: last check, last offer, contract windows and the lane's
@@ -1515,10 +2159,13 @@ fn lane_health_on(
     control: &Control,
     configured: Option<&HeartbeatInboxSource>,
     now: i64,
+    moved: bool,
 ) -> Result<BTreeMap<String, Value>> {
     let state = producer_state_on(conn, p)?;
     let continuous = super::resources::continuous_on(conn, p.session, p.human)?;
     let resources = resources::status_on(conn, p.session, p.human).unwrap_or(Value::Null);
+    let turns = recent_turns_on(conn, p.session)?;
+    let unsettled = unsettled_delivery_on(conn, p.session, now, moved)?;
     let mut health = BTreeMap::new();
     for lane in active_lanes(p, control) {
         let name = lane_name(lane);
@@ -1546,13 +2193,27 @@ fn lane_health_on(
             .flatten()
             .filter(|c| c.activation.lane == lane)
             .max_by_key(|c| c.sequence);
-        let undispatched = p.native_returns.iter().any(|r| {
-            r.attention_activation
-                .as_ref()
-                .is_some_and(|a| a.lane == lane)
-                && r.reported_revision.is_none()
-                && matches!(r.phase.as_str(), "retained_unsent" | "reserved")
-                && uuid_ms(&r.id).is_some_and(|at| now - at >= RETAINED_UNDISPATCHED_MS)
+        let retired = p.unsent_retired.get(&name);
+        let overdue = p
+            .native_returns
+            .iter()
+            .filter(|r| of_lane(r, lane))
+            .find_map(|r| overdue(r, &turns, now).map(|reason| (r, reason)));
+        let overdue = match overdue {
+            // Nothing tries it again, so it is not one that waits to be sent.
+            Some((r, "retained_batch_undispatched")) if !proven_unsent_on(conn, &p.native, r)? => {
+                Some("batch_without_outcome")
+            }
+            other => other.map(|(_, reason)| reason),
+        }
+        .or_else(|| {
+            // Retired and offered again without one getting through: the
+            // same stall.
+            retired
+                .filter(|r| r["open"] == true)
+                .and_then(|r| r["since_unix_ms"].as_i64())
+                .filter(|since| now - since >= RETAINED_UNDISPATCHED_MS)
+                .map(|_| "retained_batch_undispatched")
         });
         let mut reason: Option<&str> = None;
         if state != "configured" {
@@ -1582,11 +2243,13 @@ fn lane_health_on(
                 .is_none_or(|at| now - at >= SOURCE_FAILING_MS)
         {
             reason = Some("source_failing");
-        } else if undispatched {
-            reason = Some("retained_batch_undispatched");
+        } else if overdue.is_some() {
+            reason = overdue;
         } else if last_check.is_some_and(|at| now - at >= LANE_CHECK_STALE_MS) {
             // No evidence yet (a fresh producer) is not a stall.
             reason = Some("checks_stalled");
+        } else if unsettled.is_some() {
+            reason = Some("general_delivery_uncertain");
         }
         health.insert(
             name.clone(),
@@ -1599,6 +2262,9 @@ fn lane_health_on(
                 "resources_expires_at_unix_ms":resources["contract"]["expires_at_unix_ms"],
                 "mode":if continuous {"continuous"} else {"finite"},
                 "recovery":p.lane_recovery.get(&name),
+                "unsent_retired":retired,
+                "unsettled_delivery":unsettled.as_ref().map(|(id, _)| id),
+                "ended_by_resume":p.ended_by_resume.iter().rfind(|e| e["lane"] == name),
                 "alert":p.lane_alerts.get(&name)}),
         );
     }
@@ -1641,6 +2307,153 @@ fn auto_renew_observation_on(conn: &Connection, p: &mut Parent, now: i64) -> Res
     Ok(true)
 }
 
+/// The lane's stall is over: a batch of it got through, or a check that could
+/// offer found nothing left. A check that could not offer (the conversation is
+/// busy, the lane's next offer waits, no resources) says nothing of it.
+fn end_unsent_stall(p: &mut Parent, lane: HeartbeatLane, ended: &str, now: i64) {
+    if let Some(record) = p.unsent_retired.get_mut(&lane_name(lane))
+        && record["open"] == true
+    {
+        record["open"] = json!(false);
+        record["ended"] = json!(ended);
+        record["ended_at_unix_ms"] = json!(now);
+    }
+}
+/// The sources named by the batches retired in this stall, the newest revision
+/// of each.
+fn unsent_sources(p: &Parent, lane: &str, r: &WorkflowReturn) -> BTreeMap<String, Value> {
+    let mut sources: BTreeMap<String, Value> = p
+        .unsent_retired
+        .get(lane)
+        .filter(|record| record["open"] == true)
+        .and_then(|record| serde_json::from_value(record["sources"].clone()).ok())
+        .unwrap_or_default();
+    for offer in r.envelope["offers"].as_array().into_iter().flatten() {
+        if let Some(key) = offer["key"].as_str()
+            && (sources.len() < MAX_UNSENT_SOURCES || sources.contains_key(key))
+        {
+            sources.insert(key.to_owned(), offer["revision"].clone());
+        }
+    }
+    sources
+}
+/// Whether a source of this stall still waits, although a check of the lane
+/// found nothing to offer: workflows and progress are read by pages, so an
+/// empty page is not the end of them.
+fn unsent_still_waiting_on(conn: &Connection, p: &Parent, lane: HeartbeatLane) -> Result<bool> {
+    let Some(record) = p
+        .unsent_retired
+        .get(&lane_name(lane))
+        .filter(|record| record["open"] == true)
+    else {
+        return Ok(false);
+    };
+    if !matches!(
+        lane,
+        HeartbeatLane::WorkflowReturns | HeartbeatLane::SessionProgress
+    ) {
+        return Ok(false);
+    }
+    let sources: BTreeMap<String, String> =
+        serde_json::from_value(record["sources"].clone()).unwrap_or_default();
+    for (key, revision) in sources {
+        let offer = Offer {
+            key,
+            revision,
+            evidence: Value::Null,
+        };
+        if p.seen.get(&offer.key) != Some(&offer.revision) && offer_current(conn, p, &offer)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// A batch retired unsent never keeps a place that a new one needs: at the
+/// producer's bound the oldest go first. Every other outcome stays.
+fn release_retired_on(conn: &Connection, p: &mut Parent) -> Result<()> {
+    let (returns, bytes) = metadata_limits(conn, p)?;
+    while p.native_returns.len() >= returns
+        || serde_json::to_vec(p)?.len() > bytes - settlement_bytes(p)
+    {
+        let Some(index) = p
+            .native_returns
+            .iter()
+            .position(|r| r.phase == "retired_unsent")
+        else {
+            break;
+        };
+        p.native_returns.remove(index);
+    }
+    Ok(())
+}
+
+/// The Gateway's own recovery of a lane whose batch is exhausted and proved
+/// never sent: what an explicit owner resume does, ten minutes after the batch
+/// was made. Each batch is retired once and recorded; while they keep failing
+/// the lane's next offer waits longer each time, up to an hour from the last.
+/// Whatever keeps the batches from getting through is still told: the lane's
+/// incident counts from the first of them, not from the newest.
+fn retire_exhausted_on(
+    conn: &Connection,
+    p: &mut Parent,
+    lane: HeartbeatLane,
+    now: i64,
+) -> Result<()> {
+    let name = lane_name(lane);
+    if let Some(record) = p.unsent_retired.get(&name)
+        && record["open"] == true
+    {
+        let at = record["at_unix_ms"].as_i64().unwrap_or(0);
+        let through = p.native_returns.iter().any(|r| {
+            of_lane(r, lane)
+                && uuid_ms(&r.id).is_some_and(|made| made >= at)
+                && !matches!(
+                    r.phase.as_str(),
+                    "retired_unsent"
+                        | "reserved"
+                        | "retained_unsent"
+                        | "submitting"
+                        | "rejected"
+                        | "uncertain"
+                )
+        });
+        if through {
+            end_unsent_stall(p, lane, "a_batch_got_through", now);
+        }
+    }
+    let record = p.unsent_retired.get(&name).filter(|r| r["open"] == true);
+    let (count, since) = record.map_or((0, None), |r| {
+        (
+            r["count"].as_u64().unwrap_or(0),
+            r["since_unix_ms"].as_i64(),
+        )
+    });
+    let between = LANE_CHECK_STALE_MS
+        .saturating_mul(1 << count.min(8))
+        .min(RECOVERY_BACKOFF_MAX_MS);
+    for index in 0..p.native_returns.len() {
+        let r = &p.native_returns[index];
+        let Some(made) = uuid_ms(&r.id).filter(|made| now - made >= LANE_CHECK_STALE_MS) else {
+            continue;
+        };
+        if !exhausted_unsent_on(conn, &p.native, r, Some(lane))? {
+            continue;
+        }
+        let sources = unsent_sources(p, &name, &p.native_returns[index]);
+        let r = &mut p.native_returns[index];
+        r.phase = "retired_unsent".into();
+        r.retry_after = None;
+        tracing::warn!(lane = %name, batch = %r.id, attempts = r.attempts, in_a_row = count + 1,
+            "Heartbeat batch never sent and out of attempts: retired, its sources are offered again");
+        let record = json!({"open":true,"since_unix_ms":since.unwrap_or(made),"at_unix_ms":now,
+            "count":count + 1,"next_offer_at_unix_ms":now.max(made + between),"return_id":r.id,"attempts":r.attempts,"sources":sources,
+            "proof":"never_submitted","next":"its sources are offered once in a fresh batch"});
+        p.unsent_retired.insert(name, record);
+        p.next_check_ms = 0;
+        break;
+    }
+    Ok(())
+}
 /// One automatic recovery attempt for a broken lane, with exponential back-off.
 /// Only model-free, authority-free repairs run here; the rest stay alerts.
 fn recover_lane_on(
@@ -1650,6 +2463,7 @@ fn recover_lane_on(
     reason: &str,
     configured: Option<&HeartbeatInboxSource>,
     now: i64,
+    moved: bool,
 ) -> Result<()> {
     let record = p.lane_recovery.get(lane).cloned().unwrap_or(Value::Null);
     if record["reason"] != reason {
@@ -1677,13 +2491,13 @@ fn recover_lane_on(
     let outcome: Result<&str> = match reason {
         "inbox_source_mismatch" => match configured {
             // The mailbox moved: read the configured owner from its own start.
-            Some(source) if !pending(p) => {
+            Some(source) if !pending_in(p, HeartbeatLane::Messaging) => {
                 let session = p.session;
                 let human = p.human;
                 let entry = p.entry;
                 save(conn, p)?;
                 let recovery = p.lane_recovery.clone();
-                let result = if executions::unresolved_on(conn, human, entry)? {
+                let result = if unresolved_here_on(conn, human, entry, moved)? {
                     Err(anyhow::anyhow!("Heartbeat execution unresolved"))
                 } else {
                     rebind_inbox_on(conn, human, entry, 0, source.clone(), 0, vec![])
@@ -1702,39 +2516,15 @@ fn recover_lane_on(
             _ => Err(anyhow::anyhow!("pending heartbeat work blocks the rebind")),
         },
         "retained_batch_undispatched" => {
-            if local_fence_on(conn, p)? {
+            // The retries arm themselves (`recover_contexts_on`) and one out of
+            // attempts was retired just before this.
+            p.next_check_ms = 0;
+            if local_fence_on(conn, p, moved)? {
                 Err(anyhow::anyhow!(
-                    "local fence holds retained heartbeat batch"
+                    "the conversation takes nothing: unresolved execution or uncertain delivery"
                 ))
             } else {
-                let mut armed = false;
-                let mut scheduled = false;
-                for r in &mut p.native_returns {
-                    if r.reported_revision.is_some()
-                        || r.phase != "retained_unsent"
-                        || r.attention_activation
-                            .as_ref()
-                            .is_none_or(|a| lane_name(a.lane) != lane)
-                    {
-                        continue;
-                    }
-                    if proven_unsent_on(conn, &p.native, r)? {
-                        if r.retry_after.is_none() {
-                            r.retry_after = Some(now / 1000);
-                            armed = true;
-                        } else {
-                            scheduled = true;
-                        }
-                    }
-                }
-                p.next_check_ms = 0;
-                if armed {
-                    Ok("retained_batch_armed")
-                } else if scheduled {
-                    Ok("check_made_due")
-                } else {
-                    Err(anyhow::anyhow!("retained batch is not proven unsent"))
-                }
+                Ok("check_made_due")
             }
         }
         // Make the lane's next check due now; a live loop serves it at once.
@@ -1806,7 +2596,7 @@ pub(super) fn production_recovery_on(
             .iter()
             .filter(|r| r.reported_revision.is_none() && r.automatic_retry_exhausted())
         {
-            if unsubmitted_on(conn, &p.native, r)? {
+            if proven_unsent_on(conn, &p.native, r)? {
                 anyhow::ensure!(
                     retry.is_none(),
                     "Select exact recovery when multiple exhausted originals exist"
@@ -1833,7 +2623,7 @@ pub(in crate::store) fn owner_window_retry_on(
     let Some((p, _)) = load_return(conn, &r.id)? else {
         return Ok(false);
     };
-    if !unsubmitted_on(conn, &p.native, r)? {
+    if !proven_unsent_on(conn, &p.native, r)? {
         return Ok(false);
     }
     for key in [
@@ -1862,19 +2652,24 @@ pub(in crate::store) fn owner_window_retry_on(
 /// Retire only resolved cache detail during continuous operation. Signed
 /// originals, authoring/delivery receipts and native turns stay in their owning
 /// journals. The persistent inbox frontier prevents replay after retirement.
-fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
+fn compact_resolved_on(conn: &Connection, p: &mut Parent, moved: bool) -> Result<()> {
     // Pending entries normally hold retirement. At capacity they cannot: a
     // pending retry needs a check, and a full queue refuses every check. Then
-    // retire only resolved entries and keep the pending ones.
+    // retire only resolved entries and keep the pending ones. Nor when the
+    // cursor fills: one lane may be held long while the others go on.
     let at_capacity = p.native_returns.len() + 1 >= metadata_limits(conn, p)?.0;
     if !super::resources::continuous_on(conn, p.session, p.human)?
-        || super::executions::unresolved_on(conn, p.human, p.entry)?
-        || (pending(p) && !at_capacity)
+        || unresolved_here_on(conn, p.human, p.entry, moved)?
+        || (pending(p) && !at_capacity && cursor_used(p) < CURSOR_FILLING)
     {
         return Ok(());
     }
     let mut completed = Vec::new();
     for (i, r) in p.native_returns.iter().enumerate() {
+        // What arrives late about it still needs it.
+        if p.ended_by_resume.iter().any(|e| e["return_id"] == r.id) {
+            continue;
+        }
         // At capacity, terminal outcomes that were never reported retire too
         // (oldest first, the newest are kept below); otherwise they fill the
         // queue for good. The error log records that this happened.
@@ -1940,6 +2735,7 @@ fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
         AND handling IS NULL ORDER BY rowid DESC LIMIT -1 OFFSET 64)",
         params![p.session, p.human],
     )?;
+    // Also below its filling: the rows just retired.
     let mut remove = Vec::new();
     for key in p.seen.keys() {
         if let Some(id) = key.strip_prefix("matrix-inbox:") {
@@ -1955,13 +2751,13 @@ fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
     Ok(())
 }
 
-fn check_on(conn: &Connection, c: &Check) -> Result<Option<Parent>> {
+fn check_on(conn: &Connection, c: &Check, moved: bool) -> Result<Option<Parent>> {
     let Some(p) = load(conn, c.human, c.session)? else {
         return Ok(None);
     };
     if p.stopped_reason.is_some()
-        || executions::unresolved_on(conn, c.human, c.entry)?
-        || p.seen.len() >= 256
+        || unresolved_here_on(conn, c.human, c.entry, moved)?
+        || p.seen.len() >= cursor_room(&p)
         || p.native_returns.len() >= metadata_limits(conn, &p)?.0
         || p.checks != c.sequence
         || p.binding != c.binding
@@ -1996,6 +2792,7 @@ impl Store {
         human: i64,
         entry: SessionKey,
     ) -> Result<Option<Check>> {
+        let moved = self.moved(entry);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let (session, _) = super::super::presentation::entry_on(&tx, human, entry)?;
@@ -2009,7 +2806,7 @@ impl Store {
                 |r| r.get::<_, String>(0),
             )
             .map(|raw| serde_json::from_str(&raw))??;
-        if rearm_after_stop_on(&tx, &mut p)? {
+        if rearm_after_stop_on(&tx, &mut p, moved)? {
             tx.commit()?;
             // The adopted epoch is durable before any later check or admission.
             return Ok(None);
@@ -2050,7 +2847,9 @@ impl Store {
             save(&tx, &p)?;
         }
         settle_terminal_attention_on(&tx, &mut p)?;
-        compact_resolved_on(&tx, &mut p)?;
+        release_retired_on(&tx, &mut p)?;
+        compact_resolved_on(&tx, &mut p, moved)?;
+        prune_cursor_on(&tx, &mut p)?;
         let available = [
             (
                 HeartbeatLane::Messaging,
@@ -2076,8 +2875,9 @@ impl Store {
             return Ok(None);
         };
         // Restart keeps original uncertainty and the same bounded retry journal.
+        let native = p.native.clone();
         for r in &mut p.native_returns {
-            if r.instance != self.instance_id {
+            if r.instance != self.instance_id && !settle_cut_unsent_on(&tx, &native, r)? {
                 if r.phase == "reserved" {
                     r.phase = "retained_unsent".into();
                     r.retry_after = Some(Utc::now().timestamp() + 2)
@@ -2092,18 +2892,27 @@ impl Store {
             tracing::warn!("Heartbeat resumed after a batch size stop; batches now fit");
             p.stopped_reason = None;
         }
-        let now = Utc::now().timestamp_millis();
+        // Nor does a full document once its retired detail made room again.
+        if p.stopped_reason.as_deref() == Some("document_capacity")
+            && serde_json::to_vec(&p)?.len() + 16 * 1024 < metadata_limits(&tx, &p)?.1
+        {
+            tracing::warn!("Heartbeat resumed after a document size stop; it has room again");
+            p.stopped_reason = None;
+        }
+        let now = clock_ms();
         // A finite observation contract renews itself before it expires.
         auto_renew_observation_on(&tx, &mut p, now)?;
         if p.stopped_reason.is_some()
-            || executions::unresolved_on(&tx, human, entry)?
+            || unresolved_here_on(&tx, human, entry, moved)?
             || now < p.next_check_ms
             || (!super::resources::continuous_on(&tx, p.session, p.human)?
                 && (now >= p.contract.expires_at_unix_ms || p.checks >= p.contract.max_checks))
-            || p.seen.len() >= 256
+            || p.seen.len() >= cursor_room(&p)
             || p.native_returns.len() >= metadata_limits(&tx, &p)?.0
         {
-            if p.seen.len() >= 256 || p.native_returns.len() >= metadata_limits(&tx, &p)?.0 {
+            if p.seen.len() >= cursor_room(&p)
+                || p.native_returns.len() >= metadata_limits(&tx, &p)?.0
+            {
                 // Capacity must never stop attention silently.
                 tracing::error!(
                     seen = p.seen.len(),
@@ -2172,7 +2981,7 @@ impl Store {
     }
     pub(crate) fn heartbeat_check_current(&self, c: &Check) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(check_on(&conn, c)?.is_some())
+        Ok(check_on(&conn, c, self.moved(c.entry))?.is_some())
     }
     pub(crate) fn heartbeat_claim_response_receipt(
         &self,
@@ -2185,7 +2994,7 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         if !selection.belongs(check.human, check.entry, source)
-            || !check_on(&tx, check)?.is_some_and(|parent| {
+            || !check_on(&tx, check, self.moved(check.entry))?.is_some_and(|parent| {
                 parent
                     .last_check
                     .is_some_and(|observation| observation.outcome == "succeeded")
@@ -2243,9 +3052,10 @@ impl Store {
         >,
         allow_attention: bool,
     ) -> Result<Option<ReturnDispatch>> {
+        let moved = self.moved(c.entry);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let mut tx = conn.transaction()?;
-        let Some(mut p) = check_on(&tx, c)? else {
+        let Some(mut p) = check_on(&tx, c, moved)? else {
             return Ok(None);
         };
         let (human, entry, session) = (c.human, c.entry, c.session);
@@ -2297,7 +3107,7 @@ impl Store {
         }
         let retaining_review =
             !allow_attention && c.activation.lane == HeartbeatLane::Reports && p.review.is_some();
-        let now = Utc::now().timestamp_millis();
+        let now = clock_ms();
         let error = (c.matrix_inbox.is_some() && p.inbox_state.as_deref() != Some("available"))
             .then(|| "matrix_inbox_unavailable".to_owned())
             .or_else(|| {
@@ -2341,7 +3151,7 @@ impl Store {
                 waiting.then(|| p.messaging_waiting_since_ms.unwrap_or(now));
         }
         if (!allow_attention && !retaining_review)
-            || super::super::general_deliveries::uncertain_on(&tx, session)?
+            || local_fence_on(&tx, &p, moved)?
             || !resources::status_on(&tx, session, human)
                 .is_ok_and(|status| status["state"] == "available")
         {
@@ -2355,7 +3165,7 @@ impl Store {
         let mut retire = vec![];
         for (index, r) in p.native_returns.iter().enumerate() {
             if r.reported_revision.is_none()
-                && unsubmitted_on(&tx, &p.native, r)?
+                && proven_unsent_on(&tx, &p.native, r)?
                 && !current(&tx, &p, r, true)?
             {
                 retire.push(index)
@@ -2364,7 +3174,14 @@ impl Store {
         for index in retire {
             p.native_returns[index].phase = "retired_unsent".into();
         }
-        if pending(&p) {
+        let lane = c.activation.lane;
+        let backing_off = p.unsent_retired.get(&lane_name(lane)).is_some_and(|r| {
+            r["open"] == true
+                && r["next_offer_at_unix_ms"]
+                    .as_i64()
+                    .is_some_and(|at| now < at)
+        });
+        if pending_in(&p, lane) || backing_off {
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
@@ -2439,11 +3256,22 @@ impl Store {
         let progress_before = p.progress_after;
         let mut selected = select_batch(&mut p, &lanes, progress_next);
         if selected.is_empty() {
+            let no_room = lanes.iter().any(|offers| !offers.is_empty());
+            if no_room {
+                tracing::warn!(
+                    used = cursor_used(&p),
+                    "Heartbeat sources wait for a place in the cursor"
+                );
+            }
+            let read = c.matrix_inbox.is_none() || p.inbox_state.as_deref() == Some("available");
+            if read && !no_room && !unsent_still_waiting_on(&tx, &p, c.activation.lane)? {
+                end_unsent_stall(&mut p, c.activation.lane, "nothing_left_to_offer", now);
+            }
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
         }
-        let id = format!("heartbeat:{human}:{session}:{}", Uuid::now_v7());
+        let id = format!("heartbeat:{human}:{session}:{}", batch_uuid());
         let finite_review = c.activation.lane == HeartbeatLane::Reports && p.review.is_some();
         let purpose = if finite_review {
             super::review::purpose_on(&tx, &p)?
@@ -2514,12 +3342,14 @@ impl Store {
             attention_generation: r.attention_generation,
         };
         p.native_returns.push(r);
+        claim(&mut p, &selected);
         p.last_offer_ms.insert(lane_name(c.activation.lane), now);
         if c.activation.lane == HeartbeatLane::Messaging && !retaining_review {
             p.messaging_waiting_since_ms = None;
         }
-        // Reserve room for this receipt's ACK and at most four new cursor keys.
-        if serde_json::to_vec(&p)?.len() > metadata_limits(&tx, &p)?.1 - 1024 {
+        release_retired_on(&tx, &mut p)?;
+        // Reserve room for the ACK of every open receipt and its new cursor keys.
+        if serde_json::to_vec(&p)?.len() > metadata_limits(&tx, &p)?.1 - settlement_bytes(&p) {
             p.native_returns.pop();
             p.stopped_reason = Some("document_capacity".into());
             save(&tx, &p)?;
@@ -2579,6 +3409,7 @@ impl Store {
             }
         }
         p.native_returns[index].reported_revision = Some(revision.into());
+        note_late(&mut p, id, "reviewed", json!(true));
         save(&tx, &p)?;
         tx.commit()?;
         Ok(())
@@ -2642,6 +3473,7 @@ impl Store {
         configured: Option<&HeartbeatInboxSource>,
         now: i64,
     ) -> Result<()> {
+        let moved = self.moved(entry);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let Ok((session, _)) = super::super::presentation::entry_on(&tx, human, entry) else {
@@ -2656,10 +3488,15 @@ impl Store {
             return Ok(());
         }
         auto_renew_observation_on(&tx, &mut p, now)?;
-        let health = lane_health_on(&tx, &p, &control, configured, now)?;
+        if bound(&tx, &p)? {
+            for lane in active_lanes(&p, &control) {
+                retire_exhausted_on(&tx, &mut p, lane, now)?;
+            }
+        }
+        let health = lane_health_on(&tx, &p, &control, configured, now, moved)?;
         for (lane, value) in &health {
             match value["reason"].as_str() {
-                Some(reason) => recover_lane_on(&tx, &mut p, lane, reason, configured, now)?,
+                Some(reason) => recover_lane_on(&tx, &mut p, lane, reason, configured, now, moved)?,
                 None => {
                     p.lane_recovery.remove(lane);
                 }
@@ -2683,6 +3520,7 @@ impl Store {
         configured: Option<&HeartbeatInboxSource>,
         now_ms: i64,
     ) -> Result<usize> {
+        let moved = self.moved(entry);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let Ok((session, _)) = super::super::presentation::entry_on(&tx, human, entry) else {
@@ -2691,10 +3529,64 @@ impl Store {
         let Some(mut p) = load(&tx, human, session)? else {
             return Ok(0);
         };
-        let health = match control_on(&tx, human, session)? {
-            Some(control) => lane_health_on(&tx, &p, &control, configured, now_ms)?,
+        let control = control_on(&tx, human, session)?;
+        let health = match &control {
+            Some(control) => lane_health_on(&tx, &p, control, configured, now_ms, moved)?,
             None => BTreeMap::new(),
         };
+        // The batch whose execution is unresolved stops the checks and the
+        // retries of every lane: ending another one would free nothing.
+        let stopping = executions::selected(&tx, human, entry)?
+            .into_iter()
+            .filter(|e| !moved && matches!(e["phase"].as_str(), Some("owned" | "stopping")))
+            .find_map(|e| {
+                p.native_returns
+                    .iter()
+                    .find(|r| open_batch(r) && e["source"] == r.id)
+                    .and_then(|r| r.attention_activation.as_ref())
+                    .map(|a| a.lane)
+            });
+        // The exact order that ends the batch of a lane; checks that stopped
+        // may wait for the batch of another.
+        let order = |lane: &str, reason: &str| -> Option<String> {
+            if reason == "cursor_capacity" {
+                let control = control.as_ref()?;
+                let own = control
+                    .lanes
+                    .iter()
+                    .find(|(own, _)| lane_name(**own) == lane);
+                let generation = own.map_or(0, |(_, l)| l.generation);
+                return Some(format!(
+                    "heartbeat resume-lane {lane} {} {generation}",
+                    control.generation
+                ));
+            }
+            let open = |own: bool| {
+                p.native_returns
+                    .iter()
+                    .filter(|r| open_batch(r))
+                    .filter_map(|r| r.attention_activation.as_ref())
+                    .find(|a| !own || lane_name(a.lane) == lane)
+            };
+            let waits = matches!(reason, "checks_stalled" | "retained_batch_undispatched");
+            let held = match stopping.filter(|_| waits) {
+                Some(lane) => lane,
+                None => {
+                    open(true)
+                        .or_else(|| open(false).filter(|_| reason == "checks_stalled"))?
+                        .lane
+                }
+            };
+            let control = control.as_ref()?;
+            let generation = control.lanes.get(&held).map_or(0, |l| l.generation);
+            Some(format!(
+                "heartbeat resume-lane {} {} {generation}",
+                lane_name(held),
+                control.generation
+            ))
+        };
+        // Told from the start: an incident says its orders only once.
+        let unsettled = uncertain_here_on(&tx, session, moved)?;
         let now = now_ms / 1000;
         let mut payloads = vec![];
         let lanes: std::collections::BTreeSet<String> =
@@ -2703,6 +3595,7 @@ impl Store {
             let reason = health.get(&lane).and_then(|h| h["reason"].as_str());
             match (reason, p.lane_alerts.get(&lane).cloned()) {
                 (Some(reason), None) => {
+                    let order = order(&lane, reason);
                     let incident = format!("heartbeat-{lane}-{session}-{now_ms}");
                     p.lane_alerts.insert(
                         lane.clone(),
@@ -2724,20 +3617,59 @@ impl Store {
                         "retained_batch_undispatched" => format!(
                             "A heartbeat {lane} batch has waited more than 30 minutes without reaching the conversation."
                         ),
+                        "batch_without_outcome" => format!(
+                            "A heartbeat {lane} batch may have been delivered, but nothing says what became of it, and its lane offers nothing new. To end it accepting that doubt: {}",
+                            order.as_deref().unwrap_or("heartbeat resume-lane")
+                        ),
                         "contract_expiring" => format!(
                             "The heartbeat {lane} observation contract is about to expire and did not renew itself."
                         ),
                         "inference_resources_unavailable" => format!(
                             "The heartbeat {lane} lane has no available inference resources."
                         ),
+                        "cursor_capacity" => format!(
+                            "The heartbeat {lane} lane offers nothing new: the cursor of attempted sources is full and all of them could still come back."
+                        ),
+                        "general_delivery_uncertain" => format!(
+                            "The heartbeat {lane} lane offers nothing new: the general may have received a delivery whose outcome nobody knows, and takes nothing more until its owner settles it."
+                        ),
                         other => format!("The heartbeat {lane} lane is not operational: {other}."),
                     };
+                    let mut action = "Read heartbeat status (producer.lane_health). The Gateway retries model-free recovery with back-off; inbox moves wait 30 minutes for an owner rebind-inbox. Work is kept; no reply or work was started.".to_owned();
+                    if let Some((delivery, _)) = &unsettled {
+                        // Two facts, two orders: neither settles the other.
+                        action = "Read heartbeat status (producer.lane_health). Work is kept; nothing is sent twice.".to_owned();
+                        if let Some(order) = &order {
+                            action += &format!(
+                                " This order {}: {order} (if stale, take the generations from the status).",
+                                if reason == "cursor_capacity" {
+                                    "gives the cursor more room"
+                                } else {
+                                    "ends the batch past its bound"
+                                }
+                            );
+                        }
+                        action += &format!(
+                            " And the owner settles the general's uncertain delivery, with what was seen of it: {}",
+                            settle_order(delivery)
+                        );
+                    } else if let Some(order) =
+                        order.as_ref().filter(|_| reason == "cursor_capacity")
+                    {
+                        action += &format!(
+                            " This order gives the cursor more room and offers nothing again: {order} (if refused as stale, take the generations from the status)."
+                        );
+                    } else if let Some(order) = &order {
+                        action += &format!(
+                            " Past its bound, this order ends the batch: {order} (if refused as stale, take the generations from the status). If it is proven unsent its sources are offered again; if it may have been delivered, they are not."
+                        );
+                    }
                     payloads.push(json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
                         "incident_id":incident,"operation_id":incident,"revision":1,
                         "receiving_scope":settings.receiving_scope,"phase":format!("heartbeat_{lane}"),
                         "resource_ref":settings.resource_ref,"severity":"warning",
                         "problem_code":"dispatch_unresolved","summary":summary,
-                        "action":"Read heartbeat status (producer.lane_health). The Gateway retries model-free recovery with back-off; inbox moves wait 30 minutes for an owner rebind-inbox. Work is kept; no reply or work was started.",
+                        "action":action,
                         "source_at":now,"updated_at":now,"processing_state":"open","work_preserved":true}));
                 }
                 (None, Some(open)) => {
@@ -3487,7 +4419,7 @@ mod inbox_tests {
         let pinned = serde_json::to_value(&parent.native_returns[..8]).unwrap();
         let seen = parent.seen.clone();
         for index in 16..208 {
-            compact_resolved_on(&conn, &mut parent).unwrap();
+            compact_resolved_on(&conn, &mut parent, false).unwrap();
             assert_eq!(parent.native_returns.len(), 16);
             assert_eq!(
                 serde_json::to_value(&parent.native_returns[..8]).unwrap(),
@@ -3506,7 +4438,7 @@ mod inbox_tests {
             next.local = Some(local);
             parent.native_returns.push(next);
         }
-        compact_resolved_on(&conn, &mut parent).unwrap();
+        compact_resolved_on(&conn, &mut parent, false).unwrap();
         assert_eq!(parent.native_returns.len(), 16);
         save(&conn, &parent).unwrap();
         drop(conn);
@@ -3618,7 +4550,7 @@ mod inbox_tests {
                     .iter()
                     .all(|r| r.phase == "accepted_terminal_reviewed")
             );
-            compact_resolved_on(&conn, &mut observed).unwrap();
+            compact_resolved_on(&conn, &mut observed, false).unwrap();
             assert_eq!(observed.native_returns.len(), 16);
             assert_eq!(
                 serde_json::to_value(&observed.native_returns[..8]).unwrap(),
@@ -3702,7 +4634,7 @@ mod inbox_tests {
             });
         }
         p.native_returns[15].reported_revision = None;
-        compact_resolved_on(&conn, &mut p).unwrap();
+        compact_resolved_on(&conn, &mut p, false).unwrap();
         assert_eq!(
             p.native_returns.len(),
             16,
@@ -3717,7 +4649,7 @@ mod inbox_tests {
             14
         );
         p.native_returns[15].reported_revision = Some("reviewed".into());
-        compact_resolved_on(&conn, &mut p).unwrap();
+        compact_resolved_on(&conn, &mut p, false).unwrap();
         assert_eq!(p.native_returns.len(), 8);
         assert_eq!(p.native_returns[0].id, "completed:8");
         assert_eq!(
@@ -3760,7 +4692,7 @@ mod inbox_tests {
         p.native_returns[0].reported_revision = None;
         p.native_returns[0].phase = "retained_unsent".into();
         p.native_returns[0].local = None;
-        compact_resolved_on(&conn, &mut p).unwrap();
+        compact_resolved_on(&conn, &mut p, false).unwrap();
         assert_eq!(p.native_returns.len(), 9);
         assert_eq!(p.native_returns[0].id, "full:0");
         p.native_returns.truncate(1);
@@ -4267,30 +5199,28 @@ mod inbox_tests {
             )
             .unwrap()
             .unwrap();
+        exhaust(s, e, &original, 700);
+        original
+    }
+    /// The three attempts of this batch ended proved `not_submitted`.
+    fn exhaust(s: &Store, e: SessionKey, original: &ReturnDispatch, local: i64) {
         let conn = s.conn.lock().unwrap();
         let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
         let mut p = load(&conn, 100, session).unwrap().unwrap();
-        assert_eq!(
-            p.native_returns[0]
-                .attention_activation
-                .as_ref()
-                .unwrap()
-                .lane,
-            HeartbeatLane::Messaging
-        );
-        p.native_returns[0].phase = "retained_unsent".into();
-        p.native_returns[0].attempts = 3;
-        p.native_returns[0].retry_after = None;
-        p.native_returns[0].local = Some(700);
+        let r = p.native_returns.iter_mut().find(|r| r.id == original.id);
+        let r = r.unwrap();
+        r.phase = "retained_unsent".into();
+        r.attempts = 3;
+        r.retry_after = None;
+        r.local = Some(local);
         super::super::executions::save(
             &conn,
-            700,
+            local,
             &json!({"phase":"terminal","physical":null,"source":original.id,
                 "native":p.native,"terminal_status":"not_submitted"}),
         )
         .unwrap();
         save(&conn, &p).unwrap();
-        original
     }
     fn return_phases(s: &Store, e: SessionKey) -> Vec<(String, String)> {
         let conn = s.conn.lock().unwrap();
@@ -4311,6 +5241,1073 @@ mod inbox_tests {
         let generation = lane_generation(s, e, name);
         s.heartbeat_control(100, e, H::ResumeLane { lane, generation })
             .unwrap();
+    }
+
+    /// The Gateway's ticks, one a minute, with the producer's own checks. Every
+    /// batch it offers ends out of attempts and proved never sent.
+    pub(super) struct Stall {
+        pub(super) _files: (tempfile::NamedTempFile, tempfile::NamedTempFile),
+        pub(super) s: Store,
+        pub(super) e: SessionKey,
+        pub(super) source: HeartbeatInboxSource,
+        pub(super) settings: crate::config::GoalRecoveryAlerts,
+        pub(super) start: i64,
+        pub(super) minute: i64,
+        pub(super) next_turn: i64,
+        pub(super) batches: Vec<ReturnDispatch>,
+        /// The batches go through from this minute on.
+        pub(super) repaired: i64,
+        /// In how many of each four checks the conversation is busy.
+        pub(super) busy: i64,
+        /// Only this lane's batches fail; the others go through.
+        pub(super) only: Option<HeartbeatLane>,
+        /// Every so many minutes the other lanes have something new.
+        pub(super) news: i64,
+    }
+    impl Stall {
+        /// Mail waits from the first minute, and `reports` also has an incident.
+        pub(super) fn new(reports: bool) -> Self {
+            let (f, s, e, source) = setup();
+            let report = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(report.path(), r#"{"offers":[{"incident_id":"i-1"}]}"#).unwrap();
+            let settings = crate::config::GoalRecoveryAlerts {
+                command: vec!["fixture".into()],
+                human_id: 100,
+                producer_id: "fixture".into(),
+                receiving_scope: "fixture".into(),
+                resource_ref: "service-fixture".into(),
+                after_seconds: 600,
+            };
+            let mut this = Self {
+                _files: (f, report),
+                s,
+                e,
+                source,
+                settings,
+                start: Utc::now().timestamp_millis(),
+                minute: 0,
+                next_turn: 700,
+                batches: vec![],
+                repaired: i64::MAX,
+                busy: 0,
+                only: None,
+                news: i64::MAX,
+            };
+            let path = this._files.1.path().to_path_buf();
+            this.edit(|p| {
+                p.contract.max_checks = 1024;
+                if reports {
+                    p.contract.reports = vec![HeartbeatReportSource {
+                        id: "disks".into(),
+                        path,
+                        pointers: vec!["/offers".into()],
+                    }];
+                }
+            });
+            this
+        }
+        pub(super) fn parent(&self) -> Parent {
+            let conn = self.s.conn.lock().unwrap();
+            let (session, _) =
+                super::super::super::presentation::entry_on(&conn, 100, self.e).unwrap();
+            load(&conn, 100, session).unwrap().unwrap()
+        }
+        pub(super) fn edit(&mut self, change: impl FnOnce(&mut Parent)) {
+            let mut p = self.parent();
+            change(&mut p);
+            save(&self.s.conn.lock().unwrap(), &p).unwrap();
+        }
+        pub(super) fn run(&mut self, minutes: i64) {
+            for _ in 0..minutes {
+                self.minute += 1;
+                let now = self.start + self.minute * 60_000;
+                tests_clock::set(now);
+                let (s, e, source) = (&self.s, self.e, Some(&self.source));
+                s.heartbeat_lane_recover(100, e, source, now).unwrap();
+                s.heartbeat_lane_alerts_prepare(&self.settings, 100, e, source, now)
+                    .unwrap();
+                // Mail is as old as the simulated time in which it came.
+                let selected = selection(s, e, &self.source);
+                let last = 1 + (self.minute / self.news) as u64;
+                if selected.after < last {
+                    let mail = (selected.after + 1..=last).map(item).collect();
+                    s.matrix_inbox_retain(&selected, page(&selected, mail))
+                        .unwrap();
+                    let at = chrono::DateTime::from_timestamp_millis(now).unwrap();
+                    let conn = s.conn.lock().unwrap();
+                    conn.execute(
+                        "UPDATE interaction_matrix_inbox SET created_at=?1
+                         WHERE rowid=(SELECT max(rowid) FROM interaction_matrix_inbox)",
+                        [at.to_rfc3339()],
+                    )
+                    .unwrap();
+                }
+                let Some(c) = s.heartbeat_begin_check(100, e).unwrap() else {
+                    continue;
+                };
+                let read = c.matrix_inbox.as_ref().map(|_| {
+                    let selected = selection(s, e, &self.source);
+                    Ok((selected.clone(), page(&selected, vec![])))
+                });
+                let free = self.minute % 4 >= self.busy;
+                let batch = s.heartbeat_finish_observation(&c, read, free).unwrap();
+                let Some(batch) = batch else {
+                    continue;
+                };
+                let fails = self.only.is_none_or(|lane| lane == c.activation.lane);
+                if self.minute >= self.repaired || !fails {
+                    let offers = batch_offers(&batch);
+                    self.edit(|p| {
+                        let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
+                        let r = r.unwrap();
+                        r.phase = "accepted_terminal_reviewed".into();
+                        r.reported_revision = r.envelope["revision"].as_str().map(str::to_owned);
+                        p.seen.extend(offers);
+                    });
+                } else {
+                    exhaust(s, e, &batch, self.next_turn);
+                }
+                self.next_turn += 1;
+                self.batches.push(batch);
+            }
+        }
+        /// The incidents of a lane: `(minute, revision)` of each notice.
+        pub(super) fn told(&self, lane: &str) -> Vec<(i64, i64)> {
+            let conn = self.s.conn.lock().unwrap();
+            let mut q = conn
+                .prepare("SELECT payload FROM goal_recovery_alert_outbox ORDER BY rowid")
+                .unwrap();
+            q.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|raw| serde_json::from_str::<Value>(&raw.unwrap()).unwrap())
+                .filter(|v| v["phase"] == format!("heartbeat_{lane}"))
+                .map(|v| {
+                    let at = v["updated_at"].as_i64().unwrap();
+                    let minute = (at * 1000 - self.start + 30_000).div_euclid(60_000);
+                    (minute, v["revision"].as_i64().unwrap())
+                })
+                .collect()
+        }
+        pub(super) fn count(&self, lane: &str) -> u64 {
+            let record = &self.parent().unsent_retired[lane];
+            assert_eq!(record["open"], true, "{lane}: {record}");
+            record["count"].as_u64().unwrap()
+        }
+    }
+    fn batch_offers(batch: &ReturnDispatch) -> Vec<(String, String)> {
+        let output: Value = serde_json::from_str(&batch.output).unwrap();
+        let offers: Vec<Offer> =
+            serde_json::from_value(output["evidence"]["offers"].clone()).unwrap();
+        offers.into_iter().map(|o| (o.key, o.revision)).collect()
+    }
+
+    #[test]
+    fn the_gateway_itself_retires_a_batch_proved_never_sent_once_and_tells_a_lasting_stall() {
+        let mut x = Stall::new(false);
+        x.run(1);
+        let first = x.batches[0].id.clone();
+        x.run(9);
+        assert_eq!(x.parent().native_returns[0].phase, "retained_unsent");
+        x.run(1);
+        let p = x.parent();
+        assert_eq!(p.native_returns[0].phase, "retired_unsent");
+        assert_eq!(p.unsent_retired["messaging"]["return_id"], first);
+        assert_eq!(x.batches.len(), 2, "its sources are offered once more");
+        assert_eq!(batch_offers(&x.batches[0]), batch_offers(&x.batches[1]));
+        x.run(169);
+        // Ten minutes, twenty, forty and then an hour between them; each is
+        // retired ten minutes after it was made.
+        assert_eq!((x.count("messaging"), x.batches.len()), (5, 5));
+        let made: Vec<_> = x
+            .batches
+            .iter()
+            .map(|b| (uuid_ms(&b.id).unwrap() - x.start) / 60_000)
+            .collect();
+        assert_eq!(made, [1, 11, 31, 71, 131]);
+        let told = x.told("messaging");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!((30..=32).contains(&told[0].0), "{told:?}");
+    }
+
+    #[test]
+    fn two_lanes_stuck_at_once_are_one_incident_each_until_each_really_ends() {
+        let mut x = Stall::new(true);
+        x.run(180);
+        for lane in ["messaging", "reports"] {
+            let told = x.told(lane);
+            assert_eq!(told.len(), 1, "{lane}: {told:?}");
+            assert_eq!(told[0].1, 1);
+            assert!(x.count(lane) >= 2, "{lane}: the back-off grows");
+        }
+        assert!(x.batches.len() <= 10, "{}", x.batches.len());
+        // Repaired: each lane's batch gets through, and only then it ends.
+        x.repaired = x.minute;
+        x.run(90);
+        for lane in ["messaging", "reports"] {
+            let told = x.told(lane);
+            assert_eq!(told.len(), 2, "{lane}: {told:?}");
+            assert_eq!(told[1].1, 2, "resolved");
+            let record = x.parent().unsent_retired[lane].clone();
+            assert_eq!(record["ended"], "a_batch_got_through", "{lane}: {record}");
+        }
+    }
+
+    #[test]
+    fn one_stuck_lane_neither_delays_nor_breaks_the_other() {
+        for (stuck, name, healthy) in [
+            (HeartbeatLane::Reports, "reports", "messaging"),
+            (HeartbeatLane::Messaging, "messaging", "reports"),
+        ] {
+            let mut x = Stall::new(true);
+            (x.only, x.news) = (Some(stuck), 25);
+            let mut waited = vec![];
+            for round in 0..12 {
+                if round > 0 && stuck == HeartbeatLane::Messaging {
+                    let report = json!({"offers":[{"incident_id":format!("new-{round}")}]});
+                    std::fs::write(x._files.1.path(), report.to_string()).unwrap();
+                }
+                let from = if round == 0 { 0 } else { x.minute };
+                let offered = |x: &Stall| {
+                    let p = x.parent();
+                    p.native_returns
+                        .iter()
+                        .filter(|r| r.phase == "accepted_terminal_reviewed")
+                        .filter_map(|r| uuid_ms(&r.id))
+                        .max()
+                        .map_or(0, |at| (at - x.start) / 60_000)
+                };
+                x.edit(|p| p.native_returns.retain(|r| r.reported_revision.is_none()));
+                x.run(if round == 0 { 24 } else { 25 });
+                let at = offered(&x);
+                assert!(at > 0, "{healthy}: nothing got through in round {round}");
+                waited.push(at - from);
+            }
+            assert!(waited.iter().all(|w| *w <= 3), "{healthy}: {waited:?}");
+            assert!(x.told(healthy).is_empty(), "{:?}", x.told(healthy));
+            assert_eq!(x.told(name).len(), 1, "{name}: {:?}", x.told(name));
+            assert!(x.count(name) >= 5, "{name}: the back-off grows");
+        }
+    }
+
+    #[test]
+    fn only_one_of_two_unsent_batches_is_tried_at_a_time() {
+        let mut x = Stall::new(true);
+        x.run(2);
+        assert_eq!(x.batches.len(), 2, "one of each lane");
+        x.edit(|p| {
+            for r in &mut p.native_returns {
+                (r.attempts, r.retry_after, r.local) = (1, Some(0), None);
+            }
+        });
+        for _ in 0..2 {
+            let tried = x.s.heartbeat_returns_recover_unsent(100, x.e).unwrap();
+            assert_eq!(tried.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_batch_journaled_without_an_outcome_is_an_incident_that_a_resume_can_end() {
+        let mut x = Stall::new(true);
+        (x.only, x.news) = (Some(HeartbeatLane::Reports), 25);
+        x.run(2);
+        x.edit(|p| {
+            for r in &mut p.native_returns {
+                if of_lane(r, HeartbeatLane::Reports) {
+                    r.phase = super::super::bridge::JOURNALED.into();
+                    r.native_turn = Some("flag-journal".into());
+                    r.local = None;
+                }
+            }
+        });
+        x.run(50);
+        assert!(x.told("reports").is_empty(), "it may still be at work");
+        let resume = |x: &Stall| {
+            let generation = lane_generation(&x.s, x.e, "reports");
+            let lane = HeartbeatLane::Reports;
+            x.s.heartbeat_control(100, x.e, H::ResumeLane { lane, generation })
+                .unwrap()["resume"]["still_held"]
+                .clone()
+        };
+        let held = resume(&x);
+        assert_eq!(held[0]["phase"], "journaled", "{held}");
+        assert!(held[0]["why"].as_str().unwrap().contains("new core"));
+        x.run(58);
+        let told = x.told("reports");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!((61..=63).contains(&told[0].0), "{told:?}");
+        assert_eq!(
+            x.parent().lane_alerts["reports"]["reason"],
+            "batch_without_outcome"
+        );
+        assert!(x.told("messaging").is_empty(), "its lane only");
+        let mail = |x: &Stall| {
+            let lane = |b: &&ReturnDispatch| b.output.contains("matrix-inbox:");
+            x.batches.iter().filter(lane).count()
+        };
+        assert!(mail(&x) >= 4, "{}", mail(&x));
+        assert_eq!(resume(&x), json!([]), "ended by the resume");
+        std::fs::write(x._files.1.path(), r#"{"offers":[{"incident_id":"i-2"}]}"#).unwrap();
+        let before = x.batches.len();
+        x.run(3);
+        assert_eq!(x.told("reports").last().unwrap().1, 2, "resolved");
+        let fresh = &x.batches[before..];
+        assert!(
+            fresh.iter().any(|b| b.output.contains("report:disks")),
+            "{fresh:?}"
+        );
+    }
+
+    /// The Reports batch may have been sent and its acknowledgment was lost: its
+    /// execution stays owned, with no physical turn known.
+    fn uncertain_reports() -> (Stall, ReturnDispatch, i64) {
+        let mut x = Stall::new(true);
+        (x.only, x.news) = (Some(HeartbeatLane::Reports), 25);
+        x.run(2);
+        let batch = x.batches.iter().find(|b| b.output.contains("report:disks"));
+        let batch = batch.unwrap().clone();
+        let p = x.parent();
+        let local: i64 = {
+            let conn = x.s.conn.lock().unwrap();
+            conn.query_row(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,assistant_text,started_at)
+                 VALUES(?1,100,'','failed','','2026-12-10') RETURNING id",
+                [p.session],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let r = p.native_returns.iter().find(|r| r.id == batch.id).unwrap();
+        let execution = json!({"local":local,"generation":r.attention_generation,
+            "activation":r.attention_activation,"source":batch.id,"native":p.native,
+            "physical":null,"phase":"owned","terminal_status":null});
+        executions::save(&x.s.conn.lock().unwrap(), local, &execution).unwrap();
+        x.edit(|p| {
+            let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
+            let r = r.unwrap();
+            (r.phase, r.attempts, r.local) = ("uncertain".into(), 1, Some(local));
+        });
+        (x, batch, local)
+    }
+    fn receipts(p: &Parent) -> Value {
+        serde_json::to_value(p).unwrap()["ended_by_resume"].clone()
+    }
+    pub(super) fn resume_reports(x: &Stall) -> Value {
+        let status = x.s.heartbeat_control(100, x.e, H::Status).unwrap();
+        x.s.heartbeat_control(
+            100,
+            x.e,
+            H::SetLanePaused {
+                lane: HeartbeatLane::Reports,
+                paused: false,
+                generation: status["lanes"]["reports"]["generation"].as_u64().unwrap(),
+                global_generation: status["generation"].as_u64().unwrap(),
+            },
+        )
+        .unwrap()["resume"]
+            .clone()
+    }
+
+    /// Attempted sources that could all still come back, so none is let go.
+    fn fill(x: &mut Stall, places: usize) {
+        x.edit(|p| {
+            for n in 0..places {
+                p.seen.insert(format!("review-task:kept-{n}"), "r".into());
+            }
+        });
+    }
+    /// Every batch with no outcome is journaled for the new core: `(id, revision)`.
+    fn journal(x: &mut Stall) -> Vec<(String, String)> {
+        let mut held = vec![];
+        x.edit(|p| {
+            for r in p.native_returns.iter_mut().filter(|r| open_batch(r)) {
+                r.phase = super::super::bridge::JOURNALED.into();
+                r.native_turn = Some("flag-journal".into());
+                r.local = None;
+                let revision = r.envelope["revision"].as_str().unwrap();
+                held.push((r.id.clone(), revision.to_owned()));
+            }
+        });
+        held
+    }
+    fn restart(x: &mut Stall) {
+        let other = tempfile::NamedTempFile::new().unwrap();
+        x.s = Store::open(other.path(), &[100], &crate::store::tests::defaults()).unwrap();
+        x.s = Store::open(x._files.0.path(), &[100], &crate::store::tests::defaults()).unwrap();
+    }
+    pub(super) fn new_incident(x: &Stall, id: &str) {
+        let report = json!({"offers":[{"incident_id":id}]});
+        std::fs::write(x._files.1.path(), report.to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_lanes_share_the_places_of_the_cursor_and_each_batch_can_settle() {
+        for (kept, admitted) in [(254, 2), (255, 1)] {
+            for reversed in [false, true] {
+                let mut x = Stall::new(true);
+                fill(&mut x, kept);
+                x.run(4);
+                let mut held = journal(&mut x);
+                assert_eq!(held.len(), admitted, "{kept} kept: one place each");
+                if reversed {
+                    held.reverse();
+                }
+                restart(&mut x);
+                for (n, (id, revision)) in held.iter().enumerate() {
+                    if (n == 0) == reversed {
+                        x.s.heartbeat_journal_reported(id, revision).unwrap();
+                    } else {
+                        x.s.heartbeat_journal_unreviewed(id, revision).unwrap();
+                    }
+                }
+                assert_eq!(x.parent().seen.len(), 256);
+                // Full of sources that may come back: told with the order that
+                // gives room, and nothing is offered twice.
+                let before = x.batches.len();
+                x.run(3);
+                assert_eq!(x.batches.len(), before);
+                let status = x.s.heartbeat_control(100, x.e, H::Status).unwrap();
+                assert_eq!(status["producer"]["state"], "cursor_capacity");
+                let told: Vec<String> = {
+                    let conn = x.s.conn.lock().unwrap();
+                    let mut q = conn
+                        .prepare("SELECT payload FROM goal_recovery_alert_outbox")
+                        .unwrap();
+                    q.query_map([], |r| r.get(0))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect()
+                };
+                assert!(
+                    told.iter()
+                        .any(|t| t.contains("heartbeat resume-lane reports"))
+                );
+                for raw in &told {
+                    let incident: Value = serde_json::from_str(raw).unwrap();
+                    assert!(incident["action"].as_str().unwrap().len() <= 500, "{raw}");
+                    assert!(incident["summary"].as_str().unwrap().len() <= 280, "{raw}");
+                }
+                let resumed = resume_reports(&x);
+                assert_eq!(resumed["cursor_enlarged"]["used"], 256, "{resumed}");
+                assert_eq!(resume_reports(&x)["cursor_enlarged"], Value::Null, "once");
+                new_incident(&x, "i-2");
+                x.run(4);
+                let fresh: Vec<_> = x.batches[before..].iter().flat_map(batch_offers).collect();
+                assert!(fresh.iter().any(|(k, _)| k == "report:disks"), "{fresh:?}");
+                assert!(!fresh.iter().any(|(k, _)| k.starts_with("review-task:")));
+                // The one that found no place was not lost.
+                let mail = |b: &ReturnDispatch| b.output.contains("matrix-inbox:");
+                assert!(x.batches.iter().any(mail));
+            }
+        }
+    }
+
+    /// A store of before: both lanes were admitted for one last place.
+    #[test]
+    fn a_cursor_already_over_its_places_settles_and_an_explicit_resume_frees_it() {
+        for reversed in [false, true] {
+            for by_resume in [false, true] {
+                let mut x = Stall::new(true);
+                fill(&mut x, 254);
+                x.run(4);
+                let mut held = journal(&mut x);
+                assert_eq!(held.len(), 2);
+                x.edit(|p| {
+                    p.seen.insert("review-task:one-more".into(), "r".into());
+                });
+                if reversed {
+                    held.reverse();
+                }
+                if by_resume {
+                    x.run(61);
+                    let ended = resume_reports(&x);
+                    assert_eq!(ended["ended"].as_array().unwrap().len(), 1, "{ended}");
+                    resume_lane(&x.s, x.e, HeartbeatLane::Messaging, "messaging");
+                } else {
+                    for (id, revision) in &held {
+                        x.s.heartbeat_journal_reported(id, revision).unwrap();
+                    }
+                    assert_eq!(x.parent().seen.len(), 257);
+                    restart(&mut x);
+                    x.run(2);
+                    assert_eq!(resume_reports(&x)["cursor_enlarged"]["used"], 257);
+                }
+                let p = x.parent();
+                assert_eq!((pending(&p), p.seen.len()), (false, 257));
+                assert!(cursor_room(&p) >= 512);
+                new_incident(&x, "i-2");
+                let before = x.batches.len();
+                x.run(4);
+                assert!(x.batches.len() > before, "the checks go on");
+            }
+        }
+    }
+
+    #[test]
+    fn a_filled_cursor_lets_go_only_what_can_never_be_offered_again() {
+        let mut x = Stall::new(true);
+        x.edit(|p| p.contract.session_progress = true);
+        let (session, first) = {
+            let conn = x.s.conn.lock().unwrap();
+            let (session, _) =
+                super::super::super::presentation::entry_on(&conn, 100, x.e).unwrap();
+            drop(conn);
+            let other = SessionKey::new(100, Some(2));
+            x.s.ensure_session(other, 100, &crate::store::tests::defaults())
+                .unwrap();
+            x.s.set_session_codex_thread(other, "worker-native")
+                .unwrap();
+            let conn = x.s.conn.lock().unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                   VALUES('asked',100,{session},'entry-native','accepted','{{}}','i','2026-12-10');
+                 INSERT INTO turns(session_id,from_user_id,prompt,status,assistant_text,started_at,execution_harness,native_thread_id)
+                   SELECT id,100,'','completed','','2026-12-10','codex','worker-native' FROM sessions WHERE thread_id=2;"
+            ))
+            .unwrap();
+            let turn = conn.last_insert_rowid();
+            for n in 0..200 {
+                conn.execute(
+                    "INSERT INTO interaction_native_messages(local_turn,native_thread,native_turn,item_id,phase,text,observed_at,presentation_input)
+                     VALUES(?1,'worker-native','t',?2,'commentary','step','2026-12-10','asked')",
+                    params![turn, format!("i{n}")],
+                )
+                .unwrap();
+            }
+            (session, conn.last_insert_rowid() - 199)
+        };
+        assert!(session > 0);
+        let mut offers = vec![];
+        {
+            let conn = x.s.conn.lock().unwrap();
+            let mut after = first - 1;
+            while offers.len() < 200 {
+                let (next, page) = super::super::super::presentation::heartbeat_progress_on(
+                    &conn,
+                    100,
+                    x.e,
+                    first - 1,
+                    after,
+                )
+                .unwrap();
+                assert!(next > after, "{} of 200", offers.len());
+                (after, _) = (next, offers.extend(page));
+            }
+        }
+        let revision = |row: i64| {
+            let key = format!("progress:native:{row}");
+            let offer = offers.iter().find(|o| o.key == key).unwrap();
+            (key, offer.revision.clone())
+        };
+        let open = first + 100;
+        x.edit(|p| {
+            p.progress_start = first - 1;
+            p.progress_after = first + 199;
+            p.seen
+                .extend((first..first + 200).filter(|r| *r != open).map(revision));
+            for n in 0..20 {
+                p.seen.insert(format!("workflow:ended-{n}:0"), "r".into());
+            }
+            p.seen.insert("report:retired".into(), "r".into());
+            p.seen.insert("matrix:answered".into(), "r".into());
+        });
+        let conn = x.s.conn.lock().unwrap();
+        let mut p = load(&conn, 100, session).unwrap().unwrap();
+        prune_cursor_on(&conn, &mut p).unwrap();
+        // The frontier stops before the one never attempted.
+        assert_eq!(p.progress_start, open - 1);
+        assert_eq!(p.seen.len(), 99, "{:?}", p.seen.keys());
+        assert!(p.seen.keys().all(|k| k.starts_with("progress:")));
+        // Attempted at last: only the newest keep a place each.
+        p.seen.extend([revision(open)]);
+        p.seen
+            .extend((0..150).map(|n| (format!("review-task:{n}"), "r".into())));
+        prune_cursor_on(&conn, &mut p).unwrap();
+        let progress = p.seen.keys().filter(|k| k.starts_with("progress:"));
+        assert_eq!(progress.count(), PROGRESS_KEPT);
+        // Nothing of it is offered again.
+        let (_, again) = super::super::super::presentation::heartbeat_progress_on(
+            &conn,
+            100,
+            x.e,
+            p.progress_start,
+            p.progress_start,
+        )
+        .unwrap();
+        assert!(!again.is_empty());
+        assert!(
+            again
+                .iter()
+                .all(|o| p.seen.get(&o.key) == Some(&o.revision))
+        );
+    }
+
+    /// Nine batches journaled for the new core, each ended by a resume: one of
+    /// mail, then eight of reports.
+    fn nine_ends() -> (Stall, Vec<(String, String)>) {
+        let mut x = Stall::new(true);
+        let mut ended = vec![];
+        for n in 0..9 {
+            new_incident(&x, &format!("i-{n}"));
+            x.run(4);
+            let source = ["matrix-inbox:", "report:disks"][usize::from(n > 0)];
+            for (id, revision) in journal(&mut x) {
+                let of = |b: &&ReturnDispatch| b.id == id && b.output.contains(source);
+                if x.batches.iter().any(|b| of(&b)) {
+                    ended.push((id, revision));
+                } else {
+                    x.s.heartbeat_journal_reported(&id, &revision).unwrap();
+                }
+            }
+            x.run(61);
+            if n == 0 {
+                resume_lane(&x.s, x.e, HeartbeatLane::Messaging, "messaging");
+            } else {
+                resume_reports(&x);
+            }
+            assert_eq!(x.parent().awaiting_outcome.len(), n + 1);
+        }
+        (x, ended)
+    }
+
+    #[test]
+    fn the_late_outcome_of_the_first_of_nine_ended_batches_is_not_lost() {
+        for (outcome, released) in [("not_run", 1), ("dropped", 0)] {
+            let (mut x, ended) = nine_ends();
+            assert_eq!(receipts(&x.parent()).as_array().unwrap().len(), MAX_ENDED);
+            assert_eq!(x.s.heartbeat_ended_journaled(100, x.e).unwrap(), ended);
+            let before = x.batches.len();
+            x.run(5);
+            assert_eq!(x.batches.len(), before, "fenced");
+            restart(&mut x);
+            let (first, _) = &ended[0];
+            for _ in 0..2 {
+                x.s.heartbeat_journal_late(100, x.e, first, outcome)
+                    .unwrap();
+            }
+            let left = x.s.heartbeat_ended_journaled(100, x.e).unwrap();
+            assert_eq!(left, ended[1..]);
+            let late = x.parent().last_late_outcome.unwrap();
+            assert_eq!(late["return_id"], json!(first));
+            assert_eq!(late["sources_released"], released, "{late}");
+            x.run(5);
+            assert_eq!(x.batches.len() - before, released, "{outcome}: once");
+            if released > 0 {
+                let again = batch_offers(&x.batches[before]);
+                assert_eq!(
+                    again,
+                    batch_offers(x.batches.iter().find(|b| b.id == *first).unwrap())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_batch_that_never_ran_and_nobody_took_since_releases_its_sources() {
+        // An older review of the same state does not hold it: it came back
+        // after the time in which a review counts as recent.
+        for (outcome, newer) in [("not_run", false), ("dropped", false), ("not_run", true)] {
+            let mut x = Stall::new(true);
+            x.run(2);
+            for state in ["i-1", "i-2", "i-1"] {
+                new_incident(&x, state);
+                x.run(4);
+                for (id, revision) in journal(&mut x) {
+                    if state == "i-1" && x.minute > 1500 {
+                        continue;
+                    }
+                    x.s.heartbeat_journal_reported(&id, &revision).unwrap();
+                }
+                if state == "i-2" {
+                    x.minute += 25 * 60;
+                }
+            }
+            let held = x.parent();
+            let held = held.native_returns.iter().find(|r| open_batch(r));
+            let id = held.expect("the state that came back").id.clone();
+            x.run(61);
+            assert_eq!(resume_reports(&x)["ended"][0]["return_id"], json!(id));
+            if newer {
+                // Another state, and 25 hours later the same one, reviewed.
+                for state in ["i-2", "i-1"] {
+                    new_incident(&x, state);
+                    x.minute += 25 * 60;
+                    x.run(4);
+                    for (id, revision) in journal(&mut x) {
+                        x.s.heartbeat_journal_reported(&id, &revision).unwrap();
+                    }
+                }
+            }
+            let fenced = x.parent().seen["report:disks"].clone();
+            let before = x.batches.len();
+            x.s.heartbeat_journal_late(100, x.e, &id, outcome).unwrap();
+            let p = x.parent();
+            let receipt = &receipts(&p)[0];
+            let released = outcome == "not_run" && !newer;
+            assert_eq!(receipt["arrived_later"]["new_core"], outcome);
+            assert_eq!(receipt["sources_offered_again"], released, "{receipt}");
+            assert_eq!(p.seen.get("report:disks") != Some(&fenced), released);
+            x.run(5);
+            assert_eq!(x.batches.len() - before, usize::from(released), "{outcome}");
+        }
+    }
+
+    #[test]
+    fn an_outcome_that_never_comes_is_given_up_in_the_open() {
+        let mut x = Stall::new(true);
+        x.run(2);
+        x.edit(|p| {
+            for n in 0..=MAX_AWAITING {
+                await_outcome(p, 0, n as i64).unwrap();
+            }
+        });
+        let p = x.parent();
+        assert_eq!(p.awaiting_outcome.len(), MAX_AWAITING);
+        let status = x.s.heartbeat_control(100, x.e, H::Status).unwrap();
+        assert_eq!(status["producer"]["outcomes_given_up"]["count"], 1);
+    }
+
+    #[test]
+    fn only_a_resume_of_its_lane_ends_a_batch_that_may_have_been_delivered() {
+        let (mut x, batch, _) = uncertain_reports();
+        x.run(20);
+        let early = resume_reports(&x);
+        assert_eq!(early["ended"], json!([]), "not past its bound: {early}");
+        assert_eq!(early["still_held"][0]["return_id"], batch.id);
+        x.run(300);
+        assert!(
+            x.parent()
+                .native_returns
+                .iter()
+                .any(|r| r.phase == "uncertain")
+        );
+        // Told, with the exact order.
+        let status = x.s.heartbeat_control(100, x.e, H::Status).unwrap();
+        let order = format!(
+            "heartbeat resume-lane reports {} {}",
+            status["generation"], status["lanes"]["reports"]["generation"]
+        );
+        {
+            let conn = x.s.conn.lock().unwrap();
+            let mut q = conn
+                .prepare("SELECT payload FROM goal_recovery_alert_outbox")
+                .unwrap();
+            let told: Vec<Value> = q
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|raw| serde_json::from_str(&raw.unwrap()).unwrap())
+                .collect();
+            assert!(!told.is_empty());
+            for incident in told {
+                let (action, summary) = (&incident["action"], &incident["summary"]);
+                assert!(action.as_str().unwrap().contains(&order), "{incident}");
+                assert!(action.as_str().unwrap().len() <= 500, "{incident}");
+                assert!(summary.as_str().unwrap().len() <= 280, "{incident}");
+            }
+        }
+        // A global resume does not accept the doubt.
+        let generation = x.s.heartbeat_control(100, x.e, H::Pause).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        let global = x.s.heartbeat_control(100, x.e, H::Resume { generation });
+        let global = global.unwrap()["resume"].clone();
+        assert_eq!(global["ended"], json!([]), "{global}");
+        assert_eq!(global["still_held"][0]["return_id"], batch.id);
+        // The order of its lane does, and says so.
+        let done = resume_reports(&x);
+        assert_eq!(done["still_held"], json!([]), "{done}");
+        let ended = &done["ended"][0];
+        assert_eq!(ended["return_id"], batch.id, "{done}");
+        assert_eq!(ended["may_have_been_delivered"], true);
+        assert_eq!(ended["sources_offered_again"], false);
+        assert_eq!(resume_reports(&x)["ended"], json!([]), "once");
+        // The checks go on in every lane; its sources do not come back.
+        let before = x.batches.len();
+        x.run(10);
+        assert!(
+            x.batches[before..]
+                .iter()
+                .all(|b| b.output.contains("matrix-inbox:"))
+        );
+        assert!(x.batches.len() > before);
+        std::fs::write(x._files.1.path(), r#"{"offers":[{"incident_id":"i-2"}]}"#).unwrap();
+        x.run(3);
+        assert!(x.batches.last().unwrap().output.contains("report:disks"));
+        assert_eq!(x.told("reports").last().unwrap().1, 2, "resolved");
+    }
+
+    #[test]
+    fn what_arrives_after_a_batch_was_ended_is_recorded_once_and_breaks_nothing() {
+        let (mut x, batch, local) = uncertain_reports();
+        x.run(60);
+        assert_eq!(resume_reports(&x)["ended"][0]["return_id"], batch.id);
+        let before = x.parent();
+        let find = |p: &Parent| {
+            let r = p.native_returns.iter().find(|r| r.id == batch.id);
+            r.unwrap().clone()
+        };
+        let revision = find(&before).envelope["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for _ in 0..2 {
+            // The lost acknowledgment, the end of its turn, then its review.
+            x.s.heartbeat_native_started(local, "late-turn").unwrap();
+            x.s.workflow_native_outcome_attempt(&batch.id, 1, "accepted", Some("late-turn"))
+                .unwrap();
+            x.s.heartbeat_native_terminal(local, "late-turn", "completed")
+                .unwrap();
+            x.s.heartbeat_reported(100, x.e, &batch.native, &batch.id, &revision, None)
+                .unwrap();
+        }
+        let p = x.parent();
+        let late = &receipts(&p)[0]["arrived_later"];
+        assert_eq!(late["delivery"]["native_turn"], "late-turn", "{late}");
+        assert_eq!(
+            (&late["turn"], &late["reviewed"]),
+            (&json!("completed"), &json!(true))
+        );
+        assert_eq!(receipts(&p).as_array().unwrap().len(), 1);
+        assert_eq!(p.seen, before.seen, "its sources stay as they were");
+        assert_eq!(p.native_returns.len(), before.native_returns.len());
+        assert_eq!(find(&p).attempts, 1);
+        assert_eq!(
+            find(&p).reported_revision.as_deref(),
+            Some(revision.as_str())
+        );
+        assert!(!pending_in(&p, HeartbeatLane::Reports));
+        assert!(
+            x.s.heartbeat_returns_recover_unsent(100, x.e)
+                .unwrap()
+                .is_empty()
+        );
+        let offered = x.batches.len();
+        x.run(10);
+        let again = |b: &ReturnDispatch| b.output.contains("report:disks");
+        assert!(!x.batches[offered..].iter().any(again), "not offered again");
+        assert_eq!(find(&x.parent()).phase, "accepted_terminal_reviewed");
+        // A late proof that it was not sent is recorded too.
+        let (mut x, batch, local) = uncertain_reports();
+        x.run(60);
+        resume_reports(&x);
+        x.s.heartbeat_native_not_submitted(local).unwrap();
+        x.s.workflow_native_outcome_attempt(&batch.id, 1, "retained_unsent", None)
+            .unwrap();
+        let p = x.parent();
+        let late = &receipts(&p)[0]["arrived_later"];
+        assert_eq!(late["delivery"]["state"], "retained_unsent");
+        assert!(!pending_in(&p, HeartbeatLane::Reports));
+    }
+
+    #[test]
+    fn the_order_ends_a_batch_whose_hand_off_failed_and_its_sources_come_back() {
+        let (mut x, batch, _) = uncertain_reports();
+        x.edit(|p| {
+            // Never linked to a turn, and the correction was not written.
+            let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
+            let r = r.unwrap();
+            (r.phase, r.local) = ("reserved".into(), None);
+        });
+        x.s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM bot_state WHERE key LIKE 'heartbeat_execution:%'",
+                [],
+            )
+            .unwrap();
+        x.only = None;
+        x.repaired = 0;
+        x.run(20);
+        assert_eq!(resume_reports(&x)["still_held"][0]["return_id"], batch.id);
+        x.run(40);
+        let offered = x.batches.len();
+        let done = resume_reports(&x);
+        assert_eq!(done["still_held"], json!([]), "{done}");
+        assert_eq!(done["ended"][0]["return_id"], batch.id, "{done}");
+        assert_eq!(done["ended"][0]["may_have_been_delivered"], false);
+        // A worker that still had it cannot send it.
+        assert!(x.s.workflow_native_submitting(&batch.id).is_err());
+        x.run(4);
+        let again = |b: &&ReturnDispatch| b.output.contains("report:disks");
+        assert_eq!(x.batches[offered..].iter().filter(again).count(), 1);
+        assert_eq!(x.told("reports").last().unwrap().1, 2, "resolved");
+    }
+
+    #[test]
+    fn a_batch_that_a_stop_left_uncertain_can_be_ended_and_the_producer_returns() {
+        let (mut x, batch, _) = uncertain_reports();
+        x.edit(|p| p.epoch = "before-the-stop".into());
+        x.run(60);
+        let offered = x.batches.len();
+        assert_eq!(resume_reports(&x)["ended"][0]["return_id"], batch.id);
+        x.run(4);
+        assert_eq!(x.parent().epoch, batch.epoch, "re-armed");
+        assert!(x.batches.len() > offered);
+    }
+
+    #[test]
+    fn a_stall_of_a_conversation_often_busy_is_one_incident_and_backs_off() {
+        for reports in [false, true] {
+            let mut x = Stall::new(reports);
+            x.busy = 3;
+            x.run(240);
+            let told = x.told("messaging");
+            assert_eq!(told.len(), 1, "{reports}: {told:?}");
+            assert!(x.count("messaging") >= if reports { 2 } else { 4 });
+            let most = if reports { 12 } else { 6 };
+            assert!(x.batches.len() <= most, "{}", x.batches.len());
+        }
+    }
+
+    #[test]
+    fn a_stall_whose_sources_went_away_ends_with_the_check_that_finds_none() {
+        let mut x = Stall::new(true);
+        x.run(100);
+        let report = x._files.1.path().to_path_buf();
+        // Reviewed by hand meanwhile: neither source is new any more.
+        let seen: Vec<_> = x.batches.iter().flat_map(batch_offers).collect();
+        x.edit(|p| p.seen.extend(seen));
+        x.run(80);
+        assert!(report.exists());
+        for lane in ["messaging", "reports"] {
+            let record = x.parent().unsent_retired[lane].clone();
+            assert_eq!(record["ended"], "nothing_left_to_offer", "{lane}: {record}");
+            assert_eq!(x.told(lane).last().unwrap().1, 2, "{lane} resolved");
+        }
+    }
+
+    #[test]
+    fn a_retired_batch_takes_no_place_of_a_finite_heartbeat() {
+        let mut x = Stall::new(false);
+        x.run(1);
+        x.edit(|p| {
+            // Fourteen more retired before it: every place of a finite one.
+            for n in 0..14 {
+                let mut old = p.native_returns[0].clone();
+                old.id = format!("heartbeat:100:1:{}", Uuid::now_v7());
+                old.phase = "retired_unsent".into();
+                p.native_returns.insert(n, old);
+            }
+        });
+        x.run(240);
+        let p = x.parent();
+        assert!(x.batches.len() >= 5, "still offered: {}", x.batches.len());
+        assert!(p.native_returns.len() < 16);
+        assert_eq!(p.stopped_reason, None);
+        let told = x.told("messaging");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            p.lane_alerts["messaging"]["reason"], "input_taken_without_offer",
+            "never the capacity"
+        );
+        // A place that something else took is not given.
+        x.edit(|p| {
+            while p.native_returns.len() < 16 {
+                let mut kept = p.native_returns[0].clone();
+                kept.id = format!("heartbeat:100:1:{}", Uuid::now_v7());
+                kept.phase = "accepted_terminal_unreviewed".into();
+                p.native_returns.push(kept);
+            }
+            for r in &mut p.native_returns {
+                r.phase = "accepted_terminal_unreviewed".into();
+            }
+        });
+        let conn = x.s.conn.lock().unwrap();
+        let mut p = {
+            let (session, _) =
+                super::super::super::presentation::entry_on(&conn, 100, x.e).unwrap();
+            load(&conn, 100, session).unwrap().unwrap()
+        };
+        release_retired_on(&conn, &mut p).unwrap();
+        assert_eq!(p.native_returns.len(), 16);
+    }
+
+    #[test]
+    fn a_batch_that_waits_for_a_long_turn_is_no_stall_until_it_could_be_sent() {
+        let mut x = Stall::new(true);
+        x.run(3);
+        let batch = x.batches.iter().find(|b| b.output.contains("disks"));
+        let id = batch.map_or_else(|| x.batches[0].id.clone(), |b| b.id.clone());
+        let minute = 60_000;
+        let made = uuid_ms(&id).unwrap();
+        x.edit(|p| {
+            // As the finite review keeps one while a turn runs: not tried yet.
+            p.native_returns.retain(|r| r.id == id);
+            let r = &mut p.native_returns[0];
+            r.attempts = 1;
+            r.local = None;
+            r.attention_activation.as_mut().unwrap().lane = HeartbeatLane::Reports;
+        });
+        let session = x.parent().session;
+        let at = |ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .to_rfc3339()
+        };
+        x.s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,assistant_text,started_at) VALUES(?1,100,'long','running','',?2)",
+                params![session, at(made - minute)],
+            )
+            .unwrap();
+        let reason = |now| {
+            let conn = x.s.conn.lock().unwrap();
+            let p = load(&conn, 100, session).unwrap().unwrap();
+            let control = control_on(&conn, 100, session).unwrap().unwrap();
+            let mut p = p;
+            p.lane_checks.insert("reports".into(), now);
+            let health = lane_health_on(&conn, &p, &control, None, now, false).unwrap();
+            health["reports"]["reason"].clone()
+        };
+        assert_eq!(reason(made + 45 * minute), Value::Null, "only busy");
+        x.s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET status='completed',completed_at=?1 WHERE prompt='long'",
+                [at(made + 45 * minute)],
+            )
+            .unwrap();
+        assert_eq!(reason(made + 74 * minute), Value::Null);
+        assert_eq!(reason(made + 76 * minute), "retained_batch_undispatched");
+    }
+
+    #[test]
+    fn a_batch_that_may_have_been_sent_is_never_retired_by_the_gateway_itself() {
+        let day = 24 * 60 * 60 * 1000;
+        for (phase, execution) in [
+            ("uncertain", json!({"terminal_status":"not_submitted"})),
+            ("retained_unsent", json!({"terminal_status":"uncertain"})),
+            ("retained_unsent", json!({"physical":"native-turn"})),
+            ("retained_unsent", json!({"phase":"owned"})),
+            ("retained_unsent", json!({"native":"another"})),
+        ] {
+            let (_f, s, e, source) = setup();
+            let original = exhausted_messaging_batch(&s, e, &source);
+            {
+                let conn = s.conn.lock().unwrap();
+                let (session, _) =
+                    super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+                let mut p = load(&conn, 100, session).unwrap().unwrap();
+                p.native_returns[0].phase = phase.into();
+                save(&conn, &p).unwrap();
+                let mut record = super::super::executions::load(&conn, 700).unwrap().unwrap();
+                for (field, value) in execution.as_object().unwrap() {
+                    record[field] = value.clone();
+                }
+                super::super::executions::save(&conn, 700, &record).unwrap();
+            }
+            let now = uuid_ms(&original.id).unwrap() + day;
+            s.heartbeat_lane_recover(100, e, Some(&source), now)
+                .unwrap();
+            assert_eq!(
+                return_phases(&s, e),
+                vec![(original.id, phase.to_owned())],
+                "{execution}"
+            );
+        }
     }
 
     #[test]
@@ -4445,7 +6442,7 @@ mod inbox_tests {
             "native":p.native,"terminal_status":"not_submitted"});
         let proves = |receipt: &Value, r: &WorkflowReturn| {
             super::super::executions::save(&conn, 700, receipt).unwrap();
-            unsubmitted_on(&conn, &p.native, r).unwrap()
+            proven_unsent_on(&conn, &p.native, r).unwrap()
         };
         assert!(proves(&exact, &r));
         let mut wrong_native = exact.clone();
@@ -5579,6 +7576,9 @@ mod inbox_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/unit/heartbeat_cut_lane.rs"]
+mod heartbeat_cut_lane_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/heartbeat_fence_and_retry.rs"]
 mod heartbeat_fence_and_retry_tests;

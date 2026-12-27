@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 28,
+    minor: 29,
 };
 
 impl ContractVersion {
@@ -1062,6 +1062,11 @@ pub enum AdapterEvent {
         /// login that expired (1.27): no other release would open it.
         #[serde(default)]
         account: bool,
+        /// This worker waits for whoever may still write the session, passes a
+        /// stop on to it, and opens the session after it (1.29). Absent: not
+        /// known, and the core may replace this worker, also under a Stop.
+        #[serde(default)]
+        waits: bool,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {

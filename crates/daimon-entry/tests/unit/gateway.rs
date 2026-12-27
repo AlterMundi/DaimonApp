@@ -33,6 +33,7 @@ fn the_gateway_gets_the_core_delivery_id_and_its_app_address() {
         late: None,
         said: None,
         progress: None,
+        quiet: false,
     };
     let g = handed(&config, &d);
     assert_eq!(
@@ -297,6 +298,7 @@ fn a_file_is_handed_as_a_file() {
         late: None,
         said: None,
         progress: None,
+        quiet: false,
     };
     let g = handed(&config, &d);
     assert_eq!(g.text, "", "no file name pretends to be the file");
@@ -304,14 +306,20 @@ fn a_file_is_handed_as_a_file() {
     assert_eq!((f.name.as_str(), f.sha256.len(), f.bytes), ("r.pdf", 64, 3));
 }
 
-/// #1785: a batch whose turn was interrupted (a Stop) is offered again;
+/// #1785: only a batch that no turn had is offered again after a Stop, and
 /// only an answered one is reviewed. Unanswered, uncertain and
 /// reconciliation keep their uncertainty (`SabioAstra` r4 #1797-5).
 #[test]
 fn only_an_answer_is_a_review() {
     use daimon_core::ids::TurnId;
     use daimon_core::model::InterruptCause;
+    let outcome = |phase: &Phase| super::outcome(phase, true);
     assert_eq!(outcome(&Phase::Interrupted), JournalOutcome::Dropped);
+    assert_eq!(
+        super::outcome(&Phase::Interrupted, false),
+        JournalOutcome::NotRun,
+        "no turn ever had it"
+    );
     assert_eq!(outcome(&Phase::Answered), JournalOutcome::Reviewed);
     assert_eq!(
         outcome(&Phase::Unanswered {

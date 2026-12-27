@@ -42,12 +42,12 @@ impl Store {
                 "resource_ref":settings.resource_ref,"severity":"error",
                 "problem_code":"dispatch_unresolved",
                 "summary": if open {
-                    "The old engine is switched off and nothing opens its Topics on the new core: what people wrote there waits."
+                    "The old engine is switched off and nothing opens its Topics on the new core: what was written or commissioned there waits."
                 } else {
                     "The Topics that wait are looked at again, or the old engine serves again."
                 },
                 "action": if open {
-                    "Look at the timer of scripts/topic/open_topic.py and at `moves` in its configuration. What was written is kept in the journal and is taken when it works again."
+                    "Look at the timer of scripts/topic/open_topic.py and at `moves` in its configuration. It is kept, and is taken when it works again."
                 } else {
                     "No action is needed. This notice started no work."
                 },

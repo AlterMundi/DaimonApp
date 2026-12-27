@@ -3294,8 +3294,14 @@ impl Store {
 
     /// How a request of a conversation of the new engine stands here: its
     /// helper's results, and why it has none. None once it is no longer
-    /// requested.
-    pub(crate) fn new_engine_standing(&self, id: &str) -> Result<Option<NewEngineStanding>> {
+    /// requested. `off`: this engine is switched off, and starts nothing: what
+    /// it never started waits for its topic to open on the new one, also after
+    /// a restart.
+    pub(crate) fn new_engine_standing(
+        &self,
+        id: &str,
+        off: bool,
+    ) -> Result<Option<NewEngineStanding>> {
         use crate::interaction::TransportPhase as Phase;
         let conn = self.conn.lock().expect("store mutex poisoned");
         let raw: Option<String> = conn
@@ -3345,7 +3351,8 @@ impl Store {
                 }
                 Phase::Submitting | Phase::Steering | Phase::Accepted if running => S::Working,
                 Phase::RetainedUnsent
-                    if super::portable_rollout::deferred_on(&conn, &target.id)? =>
+                    if (off && !started)
+                        || super::portable_rollout::deferred_on(&conn, &target.id)? =>
                 {
                     S::Queued
                 }
@@ -6342,8 +6349,29 @@ mod tests {
         assert_eq!(author["human_parent"]["channel"], "telegram:1");
         assert_eq!(author["session"], json!(born));
 
-        // How it stands, and a Stop of the old engine's topics.
-        let state = || store.new_engine_standing(&call.id).unwrap().unwrap().state;
+        // How it stands, also after a restart, and a Stop of the old engine's
+        // topics.
+        let kept = |phase: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions
+                 SET phase=?2, doc=json_set(doc,'$.phase',?2) WHERE id=?1",
+                [call.target_instruction.as_str(), phase],
+            )
+            .unwrap();
+        };
+        kept("retained_unsent");
+        let off = |off| (store.new_engine_standing(&call.id, off)).unwrap().unwrap();
+        assert!(matches!(off(false).state, NewEngineState::Ended(_)));
+        assert_eq!(off(true).state, NewEngineState::Queued);
+        kept("queued");
+        let state = || {
+            store
+                .new_engine_standing(&call.id, false)
+                .unwrap()
+                .unwrap()
+                .state
+        };
         assert_eq!(state(), NewEngineState::Queued);
         store
             .save_bot_state("stop_admission_epoch:100", "later")

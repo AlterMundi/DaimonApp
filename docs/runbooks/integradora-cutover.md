@@ -198,6 +198,9 @@ queued). The entry records each heartbeat original's fate in the flag store
 - `dropped`: a Stop interrupted its turn. The batch is settled
   `attention_interrupted` without fencing its sources, so the next check
   offers them again.
+  After a `resume-lane` ended the batch, a late `dropped` offers nothing again:
+  the turn may have done part of it.
+- `not_run`: it ended before any harness had it. Its sources are offered again.
 
 While the flag cannot be read the Gateway produces no new batch: a batch
 journaled before a crash is found by its key first, never offered again

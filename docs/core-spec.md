@@ -736,7 +736,15 @@ backstops as they are. Codex is not woken by such work and says nothing: there
 the pause stays, with its notice; so it does where a woken session writes no text. The rest are backstops:
 `human_goal_limit` (500) continuations of a goal a human set, who leaves it
 working on purpose, and `automatic_limit` (50) continuations of goals the
-session set itself, or rounds of consultations. At any of them the
+session set itself, or rounds of consultations. `automatic_limits` gives
+another value by harness, and a conversation has that of the harness it is on;
+an entry computes them from the account (core-rewrite-entry.md). Who lifts a
+pause depends on what caused it, and the notice, the answer of `goal_resume`
+and the alert say it in the same words: always a person (a message, or their
+decision on the goal); for a spent chain of consultations also a module's
+event, but no returned answer; for the other bounds also a new answer; for the
+idle and quick streaks also background work of its own that ends; for turns
+that were cut only a person. The session's `goal_resume` lifts none. At any of them the
 conversation pauses: the reason is stored on it (`automatic.paused`) and on its active goal
 (`braked`), and told once at its home; continuations are refused `braked`, a
 return waits in the queue (served or steered only once the pause is lifted),
@@ -819,7 +827,12 @@ the conversation. A change of harness is refused the same way. *That nothing run
 is one fact, that the session opens is another*: a worker that has the session to
 itself, and ended what the last one ran, says so also when it cannot open it
 (`open_failed` with `ended`, 1.10). Then the stop is confirmed, and the
-conversation can be resumed or given another harness.
+conversation can be resumed or given another harness. One that says it without
+`ended` waits for whoever may still write the session, says so (`waits`, 1.29) and
+opens after it, or else it ends, unless it holds the lock of the session (a new
+one that its harness refused): then it stays and refuses what it is given. One
+that says neither and stays, as an earlier adapter may too, is replaced also under
+a stop: the next one, at the usual pace, finds out what became of the turn.
 *An accepted original always has an owner* (#1667, #1665). A turn that its
 worker does not get ready in `prepare_deadline_ms` (3 minutes) is proven unsent:
 the worker is ended and the originals are `retained_unsent`, with the usual
@@ -853,7 +866,9 @@ outlives a restart").
 A session that does not open (`open_failed`, a worker that ends before it opens,
 an adapter that does not start) is tried again with a new worker after
 `retry_backoff_ms`, doubled each time up to `retry_backoff_max_ms`, and at once
-when a human writes. From the second failure in a row its human is told why and
+when a human writes. While the conversation is stopped, that retry waits
+(nothing is started or ended for it), and is tried at once on `/resume`,
+keeping its back-off count. From the second failure in a row its human is told why and
 what they can do, once until it opens, and then that it is open again
 (`Conversation.told_closed`, stored: a renewed session, or the next start of the
 entry, may be what ends it).
@@ -985,7 +1000,7 @@ provider.
 and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
 adapter now would cut or lose something, answered with `rests` and what runs, in
 words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest;
-1.28 the `history` controller call and `reading` in `background`. 1.18 to 1.20 are of no release.
+1.28 the `history` controller call and `reading` in `background`, 1.29 `waits` in `open_failed`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 

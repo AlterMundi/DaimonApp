@@ -338,6 +338,12 @@ pub trait Backend {
     fn check_options(&self, _args: &Args) -> Result<(), String> {
         Ok(())
     }
+    /// Whether the account this runs on may be one of the pool that others
+    /// share, though no pool is given (`account-pool`): `--check-config` tells
+    /// the entry, which gives it fewer automatic turns.
+    fn may_share_an_account(&self) -> bool {
+        false
+    }
     /// The standing identity goes into the first prompts (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
@@ -980,6 +986,8 @@ pub(crate) struct Driver<B: Backend> {
     journal: Journal,
     jpath: Option<PathBuf>,
     lock: Option<owner::Lock>,
+    /// The session's socket when this process has to clear it.
+    own_socket: Option<bridge::Bound>,
     session: Option<SessionId>,
     /// The turns a session that did not open was to recover.
     unsettled: Vec<TurnId>,
@@ -1117,10 +1125,24 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             eprintln!("profile {} takes no plugins", args.profile);
             2
         }
+        Ok(Mode::Adapter(args)) if args.check_body => {
+            let servers = args.servers.as_ref();
+            let harness = backend.listed_as(&args.profile);
+            println!(
+                "{}",
+                json!({ "body": servers.and_then(|s| s.body_said(harness)) })
+            );
+            0
+        }
         Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
-            // The model a worker would open with, for the entry.
+            // The model a worker would open with and whose account, for the entry.
             Ok(model) => {
-                println!("{}", json!({ "model": model }));
+                let pool = match args.option("account-pool") {
+                    Some(_) => "yes",
+                    None if backend.may_share_an_account() => "may_be",
+                    None => "no",
+                };
+                println!("{}", json!({ "model": model, "account_pool": pool }));
                 0
             }
             Err(e) => {
@@ -1216,6 +1238,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         journal: Journal::default(),
         jpath: None,
         lock: None,
+        own_socket: None,
         session: None,
         unsettled: Vec::new(),
         alone: false,
@@ -1773,6 +1796,10 @@ impl<B: Backend> Driver<B> {
             return None;
         }
         self.b.shutdown(&mut self.kit);
+        // Before the lock goes: the next adapter may bind the same path.
+        if let Some(socket) = self.own_socket.take() {
+            socket.remove();
+        }
         drop(self.lock.take());
         Some(0)
     }
@@ -1919,17 +1946,17 @@ impl<B: Backend> Driver<B> {
         if req.native.is_none() {
             req.fresh = self.b.new_native_id();
         }
-        let key = req
-            .native
-            .clone()
-            .or_else(|| req.fresh.clone())
-            .unwrap_or_else(|| req.session.0.clone());
+        let owned = req.native.clone().or_else(|| req.fresh.clone());
+        let key = match bridge::socket_key(owned.as_deref(), &req.session.0) {
+            Ok(key) => key,
+            Err(e) => return self.open_failed(format!("bridge: {e}")),
+        };
         self.session = Some(req.session.clone());
         self.seed = seed;
         self.unsettled = recovering.to_vec();
         // Exclusivity first: a second worker of the same native session waits
         // here, and only then takes over the socket the hooks reach.
-        if let Some(n) = req.native.clone().or_else(|| req.fresh.clone()) {
+        if let Some(n) = owned.clone() {
             match self.take_lock(&n, &req, recovering) {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -1952,12 +1979,19 @@ impl<B: Backend> Driver<B> {
             }
         }
         req.socket = bridge::socket_path(&state, &key);
+        if let Some(before) = self.own_socket.take() {
+            before.remove();
+        }
         if let Err(e) =
             bridge::serve(&req.socket, self.kit.sender()).and_then(|()| self.reachable(&req.socket))
         {
             self.open_failed(format!("bridge: {e}"));
             return;
         }
+        // One of its own, or outside the state folder, is nobody's to clear.
+        self.own_socket = (owned.is_none() || !req.socket.starts_with(&state))
+            .then(|| bridge::Bound::at(&req.socket))
+            .flatten();
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -2088,11 +2122,24 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    fn open_failed(&self, reason: String) {
+    /// The session does not open here. A worker that has it to itself stays:
+    /// it answers a stop of what ran before (`settle_unopened`). So does one
+    /// that holds its lock, a new session's: it refuses what it is given. Any
+    /// other waits for nobody and ends, as when its core leaves: the core
+    /// starts the next one, at its pace.
+    fn open_failed(&mut self, reason: String) {
+        self.tell_unopened(reason, false);
+        if !self.alone && self.lock.is_none() {
+            self.on_closed();
+        }
+    }
+
+    fn tell_unopened(&self, reason: String, waits: bool) {
         Kit::emit(&AdapterEvent::OpenFailed {
             reason,
             ended: self.alone,
             account: self.b.no_account(),
+            waits,
         });
     }
 
@@ -3427,7 +3474,7 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
             "The human stopped this chain: answer with what you have; a new human message authorizes consulting again."
         }
         R::Paused => {
-            "The human stopped this conversation (or the loop brake is spent for calls made while no turn runs): nothing runs until the human sends /resume, or until the next message or result; goal_resume lifts a braked goal from any turn."
+            "The human stopped this conversation (only their /resume lifts that), or the loop brake holds it and no turn runs: a person's message here lifts it always; goal_resume says what else does, and does not lift it."
         }
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
         R::NoAuthority => {

@@ -90,6 +90,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         failures_held: None,
         failures_retry_at: None,
         failures_trial: None,
+        lifted_by: None,
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,
@@ -361,6 +362,25 @@ fn identity_matches_the_fence_reason_exactly() {
     let mut o = obs(S1, Vec::new());
     o.goals = vec![goal(S1, 1, true)];
     assert!(failing(&o, KEY, None, &mut state, 0, 1).contains_key(&Kind::LoopBrake));
+}
+
+/// The alert names the reason of the pause and what lifts it, as the core does.
+#[test]
+fn a_loop_brake_alert_says_why_and_what_lifts_it() {
+    let mut o = obs(S1, Vec::new());
+    o.conversations[0].loop_paused = Some(daimon_core::model::LoopPause {
+        reason: "50 rounds of requests".into(),
+        at: Timestamp(1),
+        stalled: false,
+    });
+    o.conversations[0].lifted_by = Some("Only a message lifts it.".into());
+    let found = failing(&o, KEY, None, &mut State::default(), 0, 1);
+    let reason = &found[&Kind::LoopBrake];
+    let open = open_payload(&alerts(), "i", Kind::LoopBrake, reason, "Rewrite", 1);
+    let text = |key: &str| open[key].as_str().unwrap_or_default().to_string();
+    assert!(text("summary").ends_with("or its goal: 50 rounds of requests."));
+    assert!(text("action").starts_with("Only a message lifts it. "));
+    assert_eq!(text("problem_code"), "dispatch_unresolved");
 }
 
 #[test]
@@ -1090,41 +1110,6 @@ fn a_version_that_is_not_qualified_is_one_episode() {
     assert_eq!(version(None, &moved, Some("other")), None);
     assert_eq!(look(&mut state, Some(&report("2"))), 2);
     assert!(state.active.is_empty());
-}
-
-/// The person is told of each server once, and once that it is back; a
-/// harness that does not say what connected tells nothing.
-#[test]
-fn the_person_is_told_once_of_a_missing_server_and_once_that_it_is_back() {
-    let report = |of: &[(&str, Option<bool>)]| {
-        let one = |(name, has): &(&str, Option<bool>)| match has {
-            Some(has) => json!({ "name": name, "state": "configured", "connected": has }),
-            None => json!({ "name": name, "state": "configured" }),
-        };
-        json!({ "servers": of.iter().map(one).collect::<Vec<_>>() })
-    };
-    assert_eq!(servers(&Value::Null, None), None);
-    let own = json!({ "servers": [], "core": [{ "name": "daimon", "connected": false }] });
-    assert_eq!(servers(&own, None).unwrap_or_default().0, "daimon");
-    assert_eq!(servers(&report(&[("a", None)]), Some("a")), None);
-    let down = report(&[("a", Some(false)), ("b", Some(true))]);
-    let (told, text) = servers(&down, None).unwrap_or_default();
-    assert!(
-        told == "a" && text.contains("did not connect: a."),
-        "{text}"
-    );
-    assert_eq!(servers(&down, Some(&told)), None);
-    let other = report(&[("a", Some(true)), ("b", Some(false))]);
-    let (told, text) = servers(&other, Some(&told)).unwrap_or_default();
-    assert!(
-        told == "b" && text.contains("did not connect: b."),
-        "{text}"
-    );
-    assert!(text.contains("Connected again: a."), "{text}");
-    let up = report(&[("a", Some(true)), ("b", Some(true))]);
-    let (told, text) = servers(&up, Some(&told)).unwrap_or_default();
-    assert!(told.is_empty() && text == "Connected again: b.", "{text}");
-    assert_eq!(servers(&up, Some(&told)), None);
 }
 
 /// What refuses a release may be long, with several paths in it. The contract

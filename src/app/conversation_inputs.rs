@@ -1262,11 +1262,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     } else if selects || selected.is_some() {
         crate::engine_flag::Route::Here(None)
     } else if web_stop(&request.text, plain) {
-        app.shared.engine_flag.stop_first(
+        app.shared.engine_flag.stop_or_keep(
             cfg.entry(),
             crate::engine_flag::EntryPoint::Web,
             &dedup,
             || control_item("stop"),
+            || super::telegram_ingress::at_rest(app, cfg.entry()),
         )?
     } else {
         // The files go with the journal item as files (SabioAstra r4

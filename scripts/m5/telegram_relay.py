@@ -91,6 +91,52 @@ PIECE = 256 * 1024
 MAX_BODY = 51_000_000
 
 
+# How long a connection to the Bot API may take to be made, by address: less in
+# all than the entry waits for a text, so that it reads that nothing was sent.
+CONNECT = 4
+
+
+class NotSent(OSError):
+    """No connection was made: not a byte of the request was written."""
+
+
+def forward(request, timeout):
+    """urlopen, which tells the two apart: NotSent when its first connection was
+    not made (a name that does not resolve, a refusal, no answer to the
+    connection or to its TLS), and any other error for what may have arrived.
+    urllib gives URLError for both."""
+    began = []
+
+    def connection(base):
+        class Connection(base):
+            def connect(self):
+                self.timeout = min(CONNECT, timeout)
+                try:
+                    super().connect()
+                except OSError as e:
+                    if began:  # a redirect: the first request was written
+                        raise
+                    raise NotSent(type(e).__name__) from e
+                began.append(True)
+                self.sock.settimeout(timeout)
+        return Connection
+
+    class Plain(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(connection(http.client.HTTPConnection), req)
+
+    class Tls(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(connection(http.client.HTTPSConnection), req, context=self._context)
+
+    try:
+        return urllib.request.build_opener(Plain, Tls).open(request, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except urllib.error.URLError as e:
+        raise e.reason if isinstance(e.reason, OSError) else e from None
+
+
 class TooLarge(Exception):
     """A file over --max-download."""
 
@@ -316,6 +362,7 @@ def main():
                 note({'refused': 'downloadFile', 'reason': 'too large'})
                 return self.reply(413, {'ok': False, 'description': 'relay: too large'})
             except (OSError, sqlite3.Error) as e:
+                note({'method': 'downloadFile', 'failed': type(e).__name__})
                 return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}'})
             except (KeyError, TypeError, ValueError, http.client.HTTPException):
                 return self.reply(400, {'ok': False, 'description': 'relay: bad request'})
@@ -383,12 +430,22 @@ def main():
             req = urllib.request.Request(f'{a.api}/bot{token}/{method}', data=body,
                                          headers={'Content-Type': content_type}, method='POST')
             try:
-                with urllib.request.urlopen(req, timeout=120 if field else 20) as r:
-                    code, out = r.status, r.read()
-            except urllib.error.HTTPError as e:
-                code, out = e.code, e.read()
-            except OSError as e:
-                return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}'})
+                try:
+                    with forward(req, 120 if field else 20) as r:
+                        code, out = r.status, r.read()
+                except urllib.error.HTTPError as e:
+                    code, out = e.code, e.read()
+                    if code == 502:
+                        # The API had it, whatever it says: a 502 that the entry reads is only this relay's own word.
+                        note({'method': method, 'failed': 'HTTP 502', 'written': True})
+                        return self.reply(502, {'ok': False, 'description': 'relay: HTTP 502, it may have arrived'})
+            except NotSent as e:
+                # Proven: the entry sends it again. Nothing else here says `relay`.
+                note({'method': method, 'failed': str(e), 'written': False})
+                return self.reply(502, {'ok': False, 'description': f'relay: {e}, nothing was sent', 'relay': 'not_sent'})
+            except (OSError, http.client.HTTPException) as e:
+                note({'method': method, 'failed': type(e).__name__, 'written': True})
+                return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}, it may have arrived'})
             entry = {'method': method, 'status': code}
             if method == 'sendMessage' and code == 200:
                 try:

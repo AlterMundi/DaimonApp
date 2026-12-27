@@ -449,6 +449,14 @@ class Host:
             record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
                                      f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
                                      action, 'topic_opening')
+            # Whoever commissioned something to one that slept, and has no word of it yet, is told as the person is.
+            if record.get('moved') and cause != 'full' and record.get('asked_told') != (once := f'{cause}:{record["since"]}'):
+                try:
+                    self.flagged('tell-asked', record['conversation'], once, 'blocked', move_topic.ASKED[0].format(
+                        name=record['name'], how='moved to the new engine and does not answer there', why=how.format(**(why or {})), next=move_topic.ASKED[1]))
+                    record['asked_told'] = once
+                except Broken as e:
+                    self.troubles.append(f'who asked something of {at.name} could not be told: {e}'[:300])
             # A Topic that moved has no way back: whoever repairs is woken, a list is not enough.
             woke = f'{at.name}:{record["since"]}:{cause}'
             if record.get('moved') and cause != 'full' and record.get('woke') != woke:
@@ -551,9 +559,14 @@ class Host:
                     return False
             return self.open(name, at, record, lock.fileno())
 
+    def works(self, at, record):
+        """Whether its harness took anything since it opened last. What waits behind a turn that goes on is the queue of one that works, not one that does not answer."""
+        since = max(record['opened'][-1:], default=0) * 1000
+        return bool(self.read(at / 'core/core.sqlite', "SELECT 1 FROM docs WHERE kind = 'original' AND json_extract(body, '$.receipts.incorporation') >= ? LIMIT 1", since))
+
     def look(self, at, record, waits):
         """One that runs: whether the harness has what came. Until then it is not served."""
-        if not waits and (record['state'] == 'served' or not owed(at / 'core/core.sqlite')['not_taken']):
+        if not waits and (record['state'] == 'served' or not owed(at / 'core/core.sqlite')['not_taken'] or self.works(at, record)):
             if record['state'] != 'served' or record['alert'] or record['seen']:
                 record.update(state='served', tries=0, said={}, why=None, seen=0)
                 record['alert'] = ended(record['alert'], 'The new Topic has its entry, and its harness took what came to it.')
@@ -562,7 +575,7 @@ class Host:
         if not record['seen']:
             record['seen'] = int(time.time())
             self.keep(at, record)
-        if time.time() - max(record['seen'], *record['opened'][-1:]) > TAKES:
+        if time.time() - record['seen'] > TAKES:  # since it was first seen open, which a slow start does not shorten
             record['state'] = 'open'
             self.tell(at, record, 'stuck')
         return False
@@ -580,7 +593,10 @@ class Host:
             record.update(state='opening', why=why['en'])
             self.tell(at, record, 'full', why)
             return False
+        # Its harness may take what waits while the start still waits for it to stay open: it opens from before its start on. One that runs already was started by an attempt that was cut.
+        began = record.get('began') or record['since'] if runs else 0
         record.update(state='opening', tries=record['tries'] + 1, since=int(time.time()), release=self.release, asked=False)
+        record['began'] = began or record['since']
         self.keep(at, record)
         try:
             if not runs:
@@ -599,7 +615,7 @@ class Host:
             else:
                 self.keep(at, record)
             return True
-        record.update(state='open', opened=[*record['opened'], int(time.time())][-20:], tries=0, why=None)
+        record.update(state='open', opened=[*record['opened'], record['began']][-20:], seen=0, tries=0, why=None)
         self.keep(at, record)
         print(f'{name}: open')
         return True
@@ -772,6 +788,11 @@ def tick(host):
         except Exception as e:  # noqa: BLE001 - one Topic that breaks never holds the others
             traceback.print_exc()
             host.troubles.append(f'{name}: {type(e).__name__}: {e}'[:300])
+    try:
+        move_topic.Moves(host, sys.modules[__name__]).learns()
+    except Exception as e:  # noqa: BLE001 - the memory never holds a Topic
+        traceback.print_exc()
+        host.troubles.append(f'the enrolment in the memory: {type(e).__name__}: {e}'[:300])
     looked = STATE / 'daimon-open-topic/looked'
     if not looked.exists() or time.time() - looked.stat().st_mtime > 3600:
         looked.touch()

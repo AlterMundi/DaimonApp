@@ -417,14 +417,23 @@ impl EngineFlag {
                 .is_ok_and(|mut said| said.insert(instruction.into()))
     }
 
-    /// The events of the ledger of what a conversation asked or executes.
-    pub(crate) fn events_of(
+    /// What the ledger says was told of an obligation.
+    pub(crate) fn said_of(
         &self,
-        k: SessionKey,
-    ) -> Result<Vec<daimon_engine_flag::ObligationEvent>> {
-        Ok(self
-            .with(|s| s.obligation_events(&key(k)))?
-            .unwrap_or_default())
+        id: &str,
+    ) -> Result<
+        Vec<(
+            String,
+            daimon_engine_flag::EventKind,
+            daimon_engine_flag::Engine,
+        )>,
+    > {
+        Ok(self.with(|s| s.said_of(id))?.unwrap_or_default())
+    }
+
+    /// Whether the ledger holds this event.
+    pub(crate) fn holds_event(&self, event_id: &str) -> Result<bool> {
+        Ok(self.with(|s| s.holds_event(event_id))?.unwrap_or_default())
     }
 
     /// Records the door's answer; true when it is news.
@@ -537,9 +546,11 @@ impl EngineFlag {
     /// with this engine switched off it waits in the journal already
     /// (`held`), and stays there when the move fails.
     /// Never while a topic is not opted in: its handlers would not hold it.
+    /// `held`: what waits in one that sleeps, for this person, which begins it.
     pub(crate) fn moves_by_message(
         &self,
         k: SessionKey,
+        held: Option<(&daimon_engine_flag::Held, i64)>,
         at_rest: impl FnOnce() -> Result<bool>,
     ) -> Result<bool> {
         let id = key(k);
@@ -554,13 +565,16 @@ impl EngineFlag {
             return Ok(false);
         }
         let begun = self
-            .with(|s| s.begin_by_message(&id, now(), MOVE_LEASE_MS))?
+            .with(|s| match held {
+                Some((held, human)) => s.begin_by_held(held, human, now(), MOVE_LEASE_MS),
+                None => s.begin_by_message(&id, now(), MOVE_LEASE_MS),
+            })?
             .flatten();
         Ok(begun.is_some())
     }
 
-    /// What this person said to conversations of this engine, switched off,
-    /// that nobody has taken yet.
+    /// What this person said, or other conversations commissioned, to
+    /// conversations of this engine, switched off, that nobody has taken yet.
     pub(crate) fn held(&self, human: i64) -> Result<Vec<daimon_engine_flag::Held>> {
         if !self.off {
             return Ok(Vec::new());
@@ -666,6 +680,27 @@ impl EngineFlag {
                 Route::Journaled
             }
         })
+    }
+
+    /// The same, where nothing of it may be running (`at_rest`): with this
+    /// engine switched off the Stop is then kept in the journal, though
+    /// nothing waits there. It has nothing to stop here, and holds the
+    /// conversation closed to what others commission until its person takes
+    /// it back.
+    pub(crate) fn stop_or_keep(
+        &self,
+        k: SessionKey,
+        entry: EntryPoint,
+        dedup: &str,
+        payload: impl Fn() -> Value,
+        at_rest: impl FnOnce() -> Result<bool>,
+    ) -> Result<Route> {
+        let route = self.stop_first(k, entry, dedup, &payload)?;
+        if route == Route::Journaled || !self.asleep(k)? || !at_rest()? {
+            return Ok(route);
+        }
+        let _confirm = self.confirm_on_drop(route);
+        self.admit(k, entry, IngressKind::Control, dedup, payload)
     }
 
     /// The conversation's ownership when the flag applies to it: whether
@@ -898,6 +933,19 @@ impl EngineFlag {
         text: &str,
     ) -> Result<()> {
         self.with(|s| s.emit_notice(obligation, event_id, kind, text, Engine::Old, now()))?;
+        Ok(())
+    }
+
+    /// The word of the opening of a conversation that sleeps, for whoever
+    /// commissioned something to it.
+    pub(crate) fn tell_asked(
+        &self,
+        executor: &daimon_engine_flag::ConversationKey,
+        name: &str,
+        blocked: bool,
+        text: &str,
+    ) -> Result<()> {
+        self.with(|s| s.tell_asked(executor, name, blocked, text, now()))?;
         Ok(())
     }
 
@@ -1255,6 +1303,42 @@ mod tests {
         }
     }
 
+    /// Kept, so that no commission opens it; what may still run is stopped here.
+    #[test]
+    fn a_stop_to_one_that_sleeps_is_kept_where_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("flag.sqlite");
+        let open = |off| {
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: store.clone(),
+                topics: vec!["*".into()],
+                cross_engine: true,
+                doors: Default::default(),
+                old_engine_off: off,
+                new_topic_door: None,
+            }))
+            .unwrap()
+        };
+        let stop = |f: &EngineFlag, dedup: &str, at_rest| {
+            let payload = || serde_json::json!({"x_control": {"command": "/stop", "args": ""}});
+            f.stop_or_keep(K, EntryPoint::Telegram, dedup, payload, || Ok(at_rest))
+                .unwrap()
+        };
+        let on = open(false);
+        let here = stop(&on, "tg:1", true);
+        assert!(matches!(here, Route::Here(Some(_))), "this engine serves");
+        drop(on.confirm_on_drop(here));
+        drop(on);
+        let f = open(true);
+        let running = stop(&f, "tg:2", false);
+        assert!(matches!(running, Route::Here(Some(_))));
+        drop(f.confirm_on_drop(running));
+        assert_eq!(stop(&f, "tg:3", true), Route::Journaled);
+        assert_eq!(stop(&f, "tg:3", true), Route::Journaled, "the same again");
+        let kept = FlagStore::open(&store).unwrap().journal(&key(K)).unwrap();
+        assert_eq!(kept.len(), 1);
+    }
+
     /// #1694: a door opens requests to its conversation alone, and only while
     /// the new engine owns it. One the door did not take is due again later;
     /// one it took is not sent again by this process.
@@ -1413,8 +1497,11 @@ mod tests {
         };
         let open = |topics: &[&str], door| with(topics, door, false);
         let f = open(&["*"], Some(&door));
-        let moves = |f: &EngineFlag, rest: bool| f.moves_by_message(K, || Ok(rest)).unwrap();
-        assert!(!f.moves_by_message(K, || unreachable!("no leave")).unwrap());
+        let moves = |f: &EngineFlag, rest: bool| f.moves_by_message(K, None, || Ok(rest)).unwrap();
+        assert!(
+            !f.moves_by_message(K, None, || unreachable!("no leave"))
+                .unwrap()
+        );
         let mut driver = FlagStore::open(&path).unwrap();
         driver.may_move(&[key(K)], now() + 60_000).unwrap();
         assert!(!moves(&open(&[], Some(&door)), true), "not opted in");

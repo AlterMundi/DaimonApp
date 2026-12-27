@@ -212,7 +212,7 @@ struct AppShared {
     worker_budget: Arc<attention::WorkerBudget>,
     /// The engine flag (core M4): every entry point resolves the owning
     /// engine of a conversation here before it accepts anything.
-    engine_flag: crate::engine_flag::EngineFlag,
+    engine_flag: Arc<crate::engine_flag::EngineFlag>,
     shutdown: CancellationToken,
 }
 
@@ -688,8 +688,11 @@ impl App {
             me.as_ref().map(|bot| bot.id)
         }
         .unwrap_or(0);
-        let engine_flag = crate::engine_flag::EngineFlag::open(config.engine_flag.as_ref())?;
+        let engine_flag = Arc::new(crate::engine_flag::EngineFlag::open(
+            config.engine_flag.as_ref(),
+        )?);
         engine_flag.name_store(&config.db_path)?;
+        store.set_engine_flag(engine_flag.clone())?;
         Ok(Self {
             shared: Arc::new(AppShared {
                 heartbeat_loop: StdMutex::new(None),

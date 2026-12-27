@@ -92,6 +92,24 @@ pub(super) fn generation_current_on(
 }
 
 impl Store {
+    /// The engine flag of the Gateway, once, at startup.
+    pub(crate) fn set_engine_flag(
+        &self,
+        flag: std::sync::Arc<crate::engine_flag::EngineFlag>,
+    ) -> Result<()> {
+        self.engine_flag
+            .set(flag)
+            .map_err(|_| anyhow::anyhow!("The engine flag is already set"))
+    }
+    /// Whether the new core owns the conversation, asked of the engine flag
+    /// each time (the store keeps no record of it). It has another native
+    /// session there: an execution or a delivery that this engine left
+    /// unresolved says nothing about it. Unknown is not moved.
+    pub(in crate::store) fn moved(&self, entry: SessionKey) -> bool {
+        self.engine_flag
+            .get()
+            .is_some_and(|flag| flag.foreign(entry).unwrap_or(false))
+    }
     /// Actual owner-selected production defaults; no counter, hour or gate reset.
     pub fn heartbeat_production_defaults(
         &self,
@@ -144,7 +162,7 @@ impl Store {
             !executions::unresolved_on(&tx, human, entry)?,
             "Heartbeat execution unresolved"
         );
-        let status = producer::status_on(&tx, human, session)?;
+        let status = producer::status_on(&tx, human, session, self.moved(entry))?;
         anyhow::ensure!(
             matches!(
                 status["state"].as_str(),
@@ -313,6 +331,7 @@ impl Store {
         entry: SessionKey,
         command: HeartbeatCommand,
     ) -> Result<Value> {
+        let moved = self.moved(entry);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let (session, native) = super::presentation::entry_on(&tx, human, entry)?;
@@ -369,6 +388,7 @@ impl Store {
             }
             other => other,
         };
+        let (mut ended, mut granted) = (vec![], None);
         let lane_change = match &command {
             HeartbeatCommand::PauseLane { lane } => Some((*lane, true, None)),
             HeartbeatCommand::ResumeLane { lane, generation } => {
@@ -404,9 +424,16 @@ impl Store {
                     &native,
                     control.generation,
                 )?;
-                producer::resume_on(&tx, human, entry, control.generation, Some(lane))?;
+                (ended, granted) =
+                    producer::resume_on(&tx, human, entry, control.generation, Some(lane))?;
             }
         }
+        // What a resume ended, and what it leaves held, is said in its answer.
+        let resumed = match &command {
+            HeartbeatCommand::Resume { .. } => Some(None),
+            HeartbeatCommand::ResumeLane { lane, .. } => Some(Some(*lane)),
+            _ => None,
+        };
         let initial_configuration = raw.is_none()
             && matches!(
                 &command,
@@ -481,7 +508,8 @@ impl Store {
                         &native,
                         control.generation,
                     )?;
-                    producer::resume_on(&tx, human, entry, control.generation, None)?;
+                    (ended, granted) =
+                        producer::resume_on(&tx, human, entry, control.generation, None)?;
                 }
             }
         }
@@ -495,7 +523,7 @@ impl Store {
         // A damaged resource record must never roll back the pause fence.
         let resources = resources::status_on(&conn, session, human)
             .unwrap_or_else(|_| json!({"state":"unavailable"}));
-        let producer = producer::status_on(&conn, human, session)
+        let producer = producer::status_on(&conn, human, session, moved)
             .unwrap_or_else(|_| json!({"state":"unavailable"}));
         let renewal: Option<String> = conn
             .query_row(
@@ -509,11 +537,13 @@ impl Store {
             .map(serde_json::from_str::<Value>)
             .transpose()
             .unwrap_or_else(|_| Some(json!({"state":"unavailable"})));
-        Ok(
-            json!({"schema":"telecodex.heartbeat-control/v1","admission_paused":control.paused,"generation":control.generation,"changed_at":control.changed_at,"lanes":lanes::status(&control),
+        let mut value = json!({"schema":"telecodex.heartbeat-control/v1","admission_paused":control.paused,"generation":control.generation,"changed_at":control.changed_at,"lanes":lanes::status(&control),
             "controls":{"schema":"telecodex.heartbeat-controls/v1","conditional_global":true,"conditional_lane":true,"actions":["set_paused","set_lane_paused"],"configuration_activates":false},
-            "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false}),
-        )
+            "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false});
+        if let Some(lane) = resumed {
+            value["resume"] = json!({"ended":ended,"cursor_enlarged":granted,"still_held":producer::held_on(&conn, human, session, lane)?,"unsettled_delivery":producer::unsettled_on(&conn, session, moved)?});
+        }
+        Ok(value)
     }
 }
 

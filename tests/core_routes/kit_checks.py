@@ -158,7 +158,7 @@ K52 Without the subscription account no Muse session opens, starts or moves:
     what is left in one can run before any prompt (#1631).
 K54 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
-    valid one is served, with one notice, and one when it is valid (#1605).
+    valid one is served and the health says why; no notice (#1605).
     A resumed Codex thread is told the new text once; Codex itself goes on with
     the instructions the thread began with.
 K59 What the core sent to a worker that died before it read it never reached the
@@ -301,12 +301,23 @@ K106 Claude's wake-ups (ScheduleWakeup) end with its process: the next prompt
 K107 A task ends and the harness's own run reads of it for longer than the core
     waits: the adapter says that it is being read, and that it was only once
     that run completed; one that is cut is not told as read.
+K108 A worker that cannot open and has neither the session to itself nor its lock
+    says why and ends, with its harness, whatever failed: only one that waits
+    for the owner stays without them. One that has the session to itself stays,
+    and answers a stop; one that has the lock of a new session stays, and
+    refuses what it is given.
+K109 Through the production entry, a Stop while the next worker cannot open: it is
+    tried again at the core's pace and nothing is called stopped while nobody
+    knows; once it can open, the Stop is confirmed and /resume goes on. Where
+    that worker has the session to itself, or nothing ran before in it, the Stop
+    is confirmed at once.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
 usage: kit_checks.py TARGET_DIR
 """
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -322,6 +333,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 
 from routes import ALL_ROUTES, FIXTURE, ROUTES, adapter_args, program
@@ -3705,12 +3717,12 @@ def k54_entry():
     try:
         served(lambda health, view: health['standing_identity'] == 'valid' and open_now(view) and not told(view))
         file.write_text('x' * (16 * 1024 + 1))
-        for _ in range(2):  # one notice, also after a restart
+        for _ in range(2):  # also after a restart
             served(lambda health, view: 'over the limit' in health['standing_identity'] and open_now(view)
-                   and len(told(view)) == 1)
+                   and not told(view))
             assert own(given()) == 'I am Kit.', 'not the last valid revision'
         file.write_text('I am Kit again.')
-        served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
+        served(lambda health, view: health['standing_identity'] == 'valid' and not told(view)
                and own(given()) == 'I am Kit again.')
     finally:
         own_processes.end(root)
@@ -4782,6 +4794,254 @@ def k68_unwritten():
     left_turn('claude-sdk', 'Work [fixture:slow=300,soak=unwritten]', body)
 
 
+def folder(path):
+    """A folder where a file goes: it can be neither opened nor replaced. What puts the file back."""
+    aside = path.with_name(path.name + '-aside')
+    if path.exists():
+        path.rename(aside)
+    path.mkdir()
+
+    def back():
+        path.rmdir()
+        if aside.exists():
+            aside.rename(path)
+    return back
+
+
+def of_session(state, suffix):
+    [lock] = pathlib.Path(state).glob('adapter-*.lock')
+    return lock.with_suffix(suffix)
+
+
+def socket_of(state):
+    """Where a worker of the session binds once it holds its lock (bridge.rs)."""
+    native, h = json.loads(of_session(state, '.json').read_text())['native'], 0xcbf29ce484222325
+    for b in (native + str(state)).encode():
+        h = (h ^ b) * 0x100000001b3 % (1 << 64)
+    local = pathlib.Path(state) / f'b-{h:016x}.sock'
+    return local if len(str(local)) < 100 else pathlib.Path(tempfile.gettempdir()) / f'daimon-adapter-{local.name}'
+
+
+def cut(path):
+    whole = path.read_bytes()
+    path.write_bytes(whole[:len(whole) // 2])
+    return lambda: path.write_bytes(whole)
+
+
+# What fails as a used session opens, and whether its worker has the session to
+# itself by then.
+NOT_OPENED = {
+    'its lock cannot be opened': (lambda state: folder(of_session(state, '.lock')), False),
+    'who had it cannot be read': (lambda state: folder(of_session(state, '.owner')), False),
+    'who has it cannot be written': (lambda state: folder(of_session(state, '.owner-tmp')), False),
+    'its journal is damaged': (lambda state: cut(of_session(state, '.json')), True),
+    'its socket cannot be bound': (lambda state: folder(socket_of(state)), True),
+}
+
+
+def k108(route):
+    for what, (breaks, alone) in NOT_OPENED.items():
+        def body(a, following, state, what=what, breaks=breaks, alone=alone):
+            a.p.kill()
+            a.p.wait()
+            back = breaks(state)
+            b, seen = following(['t1'], stop=True), []
+            got = b.wait('open_failed', 10, seen)
+            assert got and got['ended'] == alone and not got['waits'], f'{route}, {what}: {seen}'
+            if alone:
+                out = b.wait('outcome', 5, seen)
+                assert out and out['result']['result'] == 'interrupted', f'{route}, {what}: {seen}'
+                time.sleep(1)
+                assert b.p.poll() is None, f'{route}, {what}: it ended with the session its own'
+                b.close()
+            else:
+                assert b.p.wait(5) == 0, f'{route}, {what}'
+                assert b.wait('outcome', 0.5, seen) is None, f'{route}, {what}: {seen}'
+            back()
+            c = following(['t1'], stop=True)
+            assert c.wait('opened', 15), f'{route}, {what}: not opened once it can'
+            assert not ends(state), f'{route}, {what}: the turn went on'
+            runs(c, 't2')
+        left_turn(route, 'Work [fixture:slow=60000,soak=unopened,deaf]', body)
+
+    def held(a, following, state):
+        """Somebody its record does not name has the lock: it waits, and says that it does."""
+        a.p.kill()
+        a.p.wait()
+        with open(of_session(state, '.lock'), 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            b, seen = following(['t1'], stop=True), []
+            got = b.wait('open_failed', 10, seen)
+            assert got and got['waits'] and not got['ended'], f'{route}: {seen}'
+            assert b.wait('outcome', 6, seen) is None and b.p.poll() is None, f'{route}: {seen}'
+            assert not [m for m in seen if m['event'] == 'opened'], f'{route}: {seen}'
+        assert b.wait('opened', 15, seen), f'{route}: not opened after the owner: {seen}'
+        assert [m['event'] for m in seen].count('open_failed') == 1, f'{route}: {seen}'
+        runs(b, 't2')
+    left_turn(route, 'Work [fixture:slow=60000,soak=held,deaf]', held)
+
+
+# Codex's thread, before the adapter hears of it.
+FIRST = """#!/usr/bin/env python3
+import json, pathlib, subprocess, sys
+p = subprocess.Popen([{fixture!r}, *sys.argv[1:]], stdout=subprocess.PIPE)
+for line in p.stdout:
+    try:
+        thread = json.loads(line)['result']['thread']['id']
+        pathlib.Path({state!r}, f'adapter-{{thread}}.lock').mkdir(exist_ok=True)
+    except (ValueError, KeyError, TypeError):
+        pass
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+"""
+
+
+def k108_new():
+    def opens(route, extra=(), before_open=lambda w: None, stays=False, folder_name='state', env=None):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k108-'))
+        state, ws = root / folder_name, root / 'ws'
+        ws.mkdir()
+        if extra == 'first':
+            native = root / 'native'
+            native.write_text(FIRST.format(fixture=FIXTURE, state=str(state)))
+            native.chmod(0o755)
+            extra = ('--native', str(native))
+        w = Worker(route, str(state), 'h', extra, env=env)
+        try:
+            assert w.wait('descriptor', 20)
+            before_open(w)
+            w.send(open_req(str(ws)))
+            seen = []
+            got = w.wait('open_failed', 20, seen)
+            assert got and not got['ended'] and not got['waits'], f'{route}: {seen}'
+            if stays:
+                for request in turn('t1', 'Not taken'):
+                    w.send(request)
+                out = w.wait('outcome', 5, seen)
+                assert out and out['result']['result'] == 'refused_before_work', f'{route}: {seen}'
+                time.sleep(1)
+                assert w.p.poll() is None, f'{route}: it ended with the lock its own'
+                return got['reason']
+            tree = below(w.p.pid)
+            assert w.p.wait(10) == 0 and not left(tree), f'{route}: {left(tree)}'
+            return got['reason']
+        finally:
+            w.close()
+            own_processes.end(root)
+            shutil.rmtree(root, ignore_errors=True)
+
+    def no_more_files(w):
+        """It has the files it has, and opens no other."""
+        time.sleep(0.5)
+        most = max(int(f.name) for f in pathlib.Path(f'/proc/{w.p.pid}/fd').iterdir()) + 1
+        resource.prlimit(w.p.pid, resource.RLIMIT_NOFILE, (most, most))
+    assert opens('codex', before_open=no_more_files).startswith('bridge: '), 'its own name'
+    assert opens('codex', 'first').startswith('lock: '), 'the lock of the thread it got'
+    # Claude's id, and so its lock, is known before the harness starts.
+    for route in ('codex', 'acp-antigravity', 'claude-sdk', 'claude-agent-sdk'):
+        opens(route, ('--native', '/nowhere/harness'), stays=route.startswith('claude'))
+        # The socket of a long state directory goes to the temporary one.
+        why = opens(route, folder_name='s' * 100, env={'TMPDIR': '/nowhere'}, stays=route.startswith('claude'))
+        assert why.startswith('bridge: '), f'{route}: {why}'
+
+
+def k109(route):
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_entry_commands import command, topic
+    from j_files import Rig, wait
+
+    def counted(root):
+        """The adapter, that writes down each start. Its harness says its
+        version, and starts nothing else while `refused` is there."""
+        args, native = adapter_args(route), root / 'native.sh'
+        real = args[args.index('--native') + 1]
+        native.write_text(f'#!/bin/sh\nfor a; do case "$a" in version|--version) exec {real} "$@";; esac; done\n[ -e {root}/refused ] && exit 1\nexec {real} "$@"\n')
+        native.chmod(0o700)
+        path = root / 'adapter.sh'
+        path.write_text(f'#!/bin/sh\ncase "$*" in *--check-*) ;; *) date +%s.%N >> {root}/starts;; esac\nexec {pathlib.Path(program(TARGET, route)).resolve()} "$@"\n')
+        path.chmod(0o700)
+        return {'program': str(path), 'profile': ROUTES[route][1], 'args': [*args, '--native', str(native)]}
+
+    # K108 has every failure; here one of each kind.
+    for what, early in (('its lock cannot be opened', True), ('its lock cannot be opened', False), ('its socket cannot be bound', False)):
+        breaks, alone = NOT_OPENED[what]
+        at = f'{route}, {what}, the Stop {"before" if early else "after"}'
+        with Rig(adapter=counted, core={'retry_backoff_ms': 1000}) as x:
+            def starts(since=0, x=x):
+                return [t for t in map(float, (x.root / 'starts').read_text().split()) if t > since]
+
+            def refused(text, says, x=x):
+                command(x, text)
+                wait(f'{at}: {text} is answered', lambda: x.texts(says))
+            state = x.root / 'entry' / 'adapter'
+            x.say('Before')
+            wait('the answer', lambda: x.texts('Before'))
+            x.say('Work [fixture:slow=60000,deaf]')
+            wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+            time.sleep(0.5)
+            _, owner = said_of(state)
+            x.entry.kill()
+            x.entry.wait(10)
+            for p in (owner['worker'], *owner['natives']):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(p['pid'], signal.SIGKILL)
+            time.sleep(0.5)
+            back, since = breaks(state), time.time()
+            if early:
+                command(x, '/stop')
+            x.start()
+            wait(f'{at}: it is tried', lambda: starts(since))
+            if not early:
+                time.sleep(0.7)
+                command(x, '/stop')
+            if alone:
+                wait(f'{at}: stopped, though it cannot open', lambda: topic(x)['stop_state'] == 'stopped', 20)
+            else:
+                time.sleep(12)
+                assert topic(x)['stop_state'] == 'stopping', at
+                gaps = [b - a for a, b in zip(starts(since), starts(since)[1:], strict=False)]
+                assert 2 <= len(gaps) <= 4 and all(gap > 0.9 * 2 ** n for n, gap in enumerate(gaps)), f'{at}: {gaps}'
+                refused('/resume', 'Not resumed')
+                refused('/new', 'Not renewed')
+            assert not x.texts('Reply: Work'), at
+            back()
+            wait(f'{at}: stopped', lambda: topic(x)['stop_state'] == 'stopped', 30)
+            before = len(starts())
+            time.sleep(2)
+            assert len(starts()) == before, f'{at}: started while stopped'
+            command(x, '/resume')
+            wait(f'{at}: resumed', lambda: not topic(x)['stopped'])
+            x.say('After')
+            wait(f'{at}: the next answer', lambda: x.texts('After'), 40)
+            assert sum(t['state'] == 'running' for t in x.observe()['turns']) == 0, at
+
+    def refused_first(root):
+        (root / 'refused').touch()
+        return counted(root)
+    at = f'{route}, a new session that its harness refuses'
+    with Rig(adapter=refused_first, core={'retry_backoff_ms': 1000}) as x:
+        def starts():
+            return [float(t) for t in (x.root / 'starts').read_text().split()]
+        x.say('Before')
+        wait(f'{at}: tried again', lambda: len(starts()) >= 3, 30)
+        gaps = [b - a for a, b in zip(starts(), starts()[1:], strict=False)]
+        # The first may be short: what a person writes tries at once.
+        assert all(gap > 0.9 for gap in gaps[1:]), f'{at}: {gaps}'
+        command(x, '/stop')
+        wait(f'{at}: stopped', lambda: topic(x)['stop_state'] == 'stopped', 20)
+        time.sleep(1)
+        before = len(starts())
+        time.sleep(6)
+        assert len(starts()) == before and topic(x)['stop_state'] == 'stopped', f'{at}: started while stopped'
+        (x.root / 'refused').unlink()
+        command(x, '/resume')
+        wait(f'{at}: resumed', lambda: not topic(x)['stopped'])
+        x.say('After')
+        wait(f'{at}: both are answered', lambda: x.texts('Before') and x.texts('After'), 40)
+        assert len(starts()) == before + 1, f'{at}: {starts()}'
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -4866,7 +5126,7 @@ def main():
                      ('K52 Muse opens nothing without the subscription account', k52),
                      ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
                      ('K54 a resumed Codex thread is told its new standing identity once', k54_resumed),
-                     ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
+                     ('K54 an invalid standing identity holds nothing and shows in the health', k54_entry),
                      ('K59 what a dying worker never read is known as never given', k59),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),
@@ -4916,6 +5176,11 @@ def main():
                        for r in ('claude-sdk', 'claude-agent-sdk')),
                      *((f'K107 {r}: an end read in a long run of its own is told as read once that completes',
                         lambda r=r: k107(r)) for r in ('agy-sdk', 'claude-sdk')),
+                     *((f'K108 {r}: a worker that cannot open and waits for nobody ends', lambda r=r: k108(r))
+                       for r in ('codex', 'claude-agent-sdk', 'acp-antigravity')),
+                     ('K108 the same for a new session', k108_new),
+                     *((f'K109 {r}: a Stop is confirmed once what kept the next worker from opening is gone',
+                        lambda r=r: k109(r)) for r in ('codex', 'claude-agent-sdk', 'acp-antigravity')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
@@ -4934,6 +5199,7 @@ def main():
         except Exception as ex:  # noqa: BLE001
             failed.append(name)
             print('FAIL', name + ':', ex, flush=True)
+            print(traceback.format_exc(), end='', flush=True)
     sys.exit(1 if failed else 0)
 
 

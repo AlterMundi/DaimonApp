@@ -113,7 +113,15 @@ fn main() {
             );
             std::process::exit(2);
         }
-        println!("{}", serde_json::json!({ "model": model }));
+        let pool = if options.iter().any(|o| o.starts_with("account-pool=")) {
+            "yes"
+        } else {
+            "no"
+        };
+        println!(
+            "{}",
+            serde_json::json!({ "model": model, "account_pool": pool })
+        );
         return;
     }
     let version = version
