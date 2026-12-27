@@ -291,8 +291,14 @@ def at_work(x, needle):
 def written(x, answer):
     """The harness's own files (its session store, not the adapter's) that have
     the answer, and not only the message that asks for it."""
-    own = [p for p in (x.root / 'entry' / 'adapter').glob('*/**/*') if p.is_file()]
-    return [p for p in own if re.search(f'(?<!reply=){answer}', p.read_text(errors='replace'))]
+    found = []
+    for p in (x.root / 'entry' / 'adapter').glob('*/**/*'):
+        try:
+            if p.is_file() and re.search(f'(?<!reply=){answer}', p.read_text(errors='replace')):
+                found.append(p)
+        except FileNotFoundError:
+            pass  # The harness renamed it between the listing and the read.
+    return found
 
 
 def cut_by_a_crash(route):
