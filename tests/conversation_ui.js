@@ -148,7 +148,6 @@ function boot(readOnly=false,standalone=false,options={}) {
     if (url.pathname.startsWith("/gateway/v1/originals/")) {
       statusReads.push(url.pathname);
       if (heldStatus) {const held=heldStatus;heldStatus=undefined;held.started();await held.promise;if(held.fail)throw new TypeError("Delayed status failure");}
-      if(options.receiptStatus)throw Object.assign(Error("Receipt refused"),{status:options.receiptStatus});
       return originals.get(url.pathname.split("/").at(-1));
     }
     if (url.pathname === "/gateway/v1/originals") {
@@ -224,7 +223,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   vm.runInContext(fs.readFileSync("dashboard/web/requests.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/gateway-client.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/microphone.js", "utf8"), context);
-  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},copiesOf:who=>options.copies?.push(who),hideCopies:()=>options.copies?.push('hidden'),refuseCopies:who=>options.copies?.push('refused '+who),keepsCopy:()=>options.copies?.at(-1)==='100',pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
+  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},reviewCopies:async who=>{options.reviews?.push(who);return options.review?options.review(who):new Map(options.held||[]);},saveCopy:async(id,sha)=>{if(options.saveFails)throw Error(options.saveFails);options.saves?.push([id,sha]);return true;},pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
   if(options.continuous){
     context.window.ContinuousConversation={create(hooks){continuousHooks=hooks;return continuousSession={active:false,floor:false,originals:[],canReconnect(){return !this.active;},reconnect(){continuousCalls.push(['reconnect']);this.start();},start(){this.active=true;continuousCalls.push(['start']);hooks.onState({active:true,starting:false,floor:false,pending:false});},hold(){this.active=false;continuousCalls.push(['hold']);return options.continuousHold?.();},release:id=>continuousCalls.push(['release',id])};}};
     if(options.continuousDriver){
@@ -323,7 +322,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     show(){document.hidden=false;for(const fn of documentEvents.get('visibilitychange')||[])fn();},
     playbackContext(){return capture.getPlayback();},
     microphoneSelection(){return capture.getReply();},
-    transcriptionProfile(){return capture.getTranscriptionProfile();},microphoneConfigs,
+    transcriptionProfile(){return capture.getTranscriptionProfile();},voiceCapture:()=>capture,microphoneConfigs,
     capture(){capture.pauseAudio();capture.onActivity(true);},
     finishCapture(){capture.onActivity(false);},
     capturedInput(value){capture.onInput(value);},
@@ -2213,7 +2212,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     page.ui.stop();
   }
   for(const [again,said] of [[{offered:false,why_not:"held",asked:0,failure:null},/could not be transcribed\. Transcribing is on hold for now/],
-      [{offered:false,why_not:"original_missing",asked:0,failure:{class:"timeout",exit_status:null}},/^This recording was not sent: it has no words\. The transcription took too long\. Its audio is no longer on the server, and there is no copy on this device/],
+      [{offered:false,why_not:"original_missing",asked:0,failure:{class:"timeout",exit_status:null}},/^This recording was not sent: it has no words\. The transcription took too long\. Its audio is no longer on the server\. To send it, record it again/],
       [{offered:false,why_not:"live_receipt_missing",asked:0,failure:null},/cannot be transcribed again/],
       [{offered:false,why_not:"a_later_reason",asked:0,failure:{class:"a_later_class"}},/could not be transcribed\. It cannot be transcribed again now/],
       [undefined,/^Recording saved; transcription unconfirmed/]]){
@@ -2233,7 +2232,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   {
     const page=boot();page.originals.set("clip",{...wordless(failedOnce),target:"claude"});await page.ui.refresh();
     const clip=clipOf(page);assert.match(clip.status(),/service could not be reached/);assert.equal(clip.again.hidden,false);
-    page.originals.set("clip",{...wordless({offered:false,why_not:"original_missing",asked:2,failure:null}),target:"claude"});await page.ui.refresh();assert.match(clip.status(),/no copy on this device/);
+    page.originals.set("clip",{...wordless({offered:false,why_not:"original_missing",asked:2,failure:null}),target:"claude"});await page.ui.refresh();assert.match(clip.status(),/record it again/);
     page.originals.set("clip",{...wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"),target:"claude"});await page.ui.refresh();
     assert.equal(clip.status(),"Confirming transcript…");page.ui.stop();
   }
@@ -2261,28 +2260,30 @@ function boot(readOnly=false,standalone=false,options={}) {
     await page.ui.refresh();assert.equal(page.statusReads.length,read,"A settled one is not read again");
     assert.equal(page.recoveryPosts.length,0,"Following it asks for nothing");page.ui.stop();
   }
-  // The kept copies follow the person: named by the entry, gone with the access.
+  // A copy on this device is offered while the last answer about it stands. The
+  // review is asked at every refresh, for whoever the list was read for.
   {
-    const options={capture:true,copies:[],inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]},page=boot(false,false,options);
-    page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();const clip=clipOf(page);
-    assert(options.copies.length&&options.copies.every(who=>who==="100"));
+    const sha="c".repeat(64),options={capture:true,reviews:[],saves:[],held:[["clip",sha]],inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]},page=boot(false,false,options);
+    const settle=()=>new Promise(resolve=>setTimeout(resolve,5)),refresh=async()=>{const asked=options.reviews.length;await page.ui.refresh();await until(()=>options.reviews.length>asked);await settle();};
+    page.originals.set("clip",wordless(failedOnce));await refresh();const clip=clipOf(page);
+    assert(options.reviews.every(who=>who==="100"));
     assert.match(clip.status(),/A copy is also kept on this device/);assert.equal(clip.copy.hidden,false);
-    page.originals.set("clip",wordless({offered:false,why_not:"original_missing",asked:2,failure:null}));await page.ui.refresh();
-    assert.match(clip.status(),/no longer on the server.*The copy on this device is the only one left\. Press Save a copy/);assert.equal(clip.copy.hidden,false);
-    page.failPage("TypeError");await page.ui.refresh();assert(!options.copies.includes("hidden"),"A lost connection is not a lost access");
-    page.failPage("Denied",401);await page.ui.refresh();assert.equal(options.copies.at(-1),"hidden");
-    options.copies.length=0;await page.ui.refresh();options.listStatus=401;await page.ui.refresh();
-    assert(!options.copies.some(what=>what.startsWith("refused")),"A session that ran out refuses nobody");
-    options.listStatus=undefined;await page.ui.refresh();options.listStatus=403;await page.ui.refresh();
-    assert(options.copies.includes("refused 100"));page.ui.stop();
-  }
-  // The same for a receipt read by its id, once newer messages push it off the list.
-  for(const status of [401,403]){
-    const options={capture:true,copies:[],inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]},page=boot(false,false,options);
-    page.originals.set("clip",wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"));await page.ui.refresh();
-    for(let n=2;n<14;n++)page.originals.set("later-"+n,{id:"later-"+n,text:"Later "+n,phase:"accepted",sequence:n});
-    options.receiptStatus=status;await page.ui.refresh();await until(()=>options.copies.includes("hidden"));
-    assert.equal(options.copies.includes("refused 100"),status===403);page.ui.stop();
+    await clip.copy.handlers.click();assert.deepEqual(JSON.parse(JSON.stringify(options.saves)),[["clip",sha]]);assert.match(clip.status(),/A copy was offered on this device/);
+    options.saveFails="The server did not answer.";await clip.copy.handlers.click();assert.match(clip.status(),/The server did not answer\.$/);
+    page.originals.set("clip",wordless({offered:false,why_not:"original_missing",asked:2,failure:null}));await refresh();
+    assert.match(clip.status(),/no longer on the server\. The copy on this device is the only one left\. Press Save a copy/);assert.equal(clip.copy.hidden,false);
+    // No answer, or one about other audio: nothing is offered, and nothing is said of a copy.
+    for(const held of [[],[["clip","f".repeat(64)]]]){
+      options.held=[["clip",sha]];await refresh();assert.equal(clip.copy.hidden,false);
+      options.held=held;await refresh();assert.equal(clip.copy.hidden,true);assert.match(clip.status(),/no longer on the server\. To send it, record it again/);
+    }
+    // The list could not be read: the copies are asked for all the same.
+    options.held=[["clip",sha]];await refresh();options.held=[];options.listStatus=503;await refresh();assert.equal(clip.copy.hidden,true);
+    // A new copy asks at once. An answer that arrives after a later one, or after the access ended, shows nothing.
+    options.listStatus=undefined;const answers=[];options.review=()=>new Promise(resolve=>answers.push(resolve));
+    page.voiceCapture().onKept();page.voiceCapture().onKept();assert.equal(answers.length,2);answers[1](new Map());answers[0](new Map([["clip",sha]]));await settle();assert.equal(clip.copy.hidden,true);
+    page.voiceCapture().onKept();const asked=options.reviews.length;options.listStatus=401;await page.ui.refresh();await settle();answers[2](new Map([["clip",sha]]));await settle();
+    assert.equal(options.reviews.length,asked,"Without access nobody is asked for");assert.equal(clip.copy.hidden,true);page.ui.stop();
   }
   // Offered in the list, refused when asked: the reason shows and nothing was used up.
   {

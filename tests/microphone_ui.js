@@ -3,11 +3,11 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const until=async fn=>{for(let n=0;n<100;n++){if(fn())return;await new Promise(yes=>setTimeout(yes,5));}throw Error('Expected microphone transition did not occur');};
 const deferred=()=>{let resolve;return {promise:new Promise(yes=>{resolve=yes;}),resolve:value=>resolve(value)};};
 function memoryRecovery(){
- const values=new Map(),writes=[],late={};let last; // Who was verified last: no recording.
+ const values=new Map(),writes=[],late={};
  const db={createObjectStore(){},close(){},transaction(_name,mode){
    const tx={aborted:false,abort(){this.aborted=true;this.onabort?.();},objectStore(){return {
-     get(key){const request={};if(key==='kept-owner'){queueMicrotask(()=>{request.result=last;request.onsuccess?.();});return request;}queueMicrotask(()=>{request.result=values.get(key);request.onsuccess?.();queueMicrotask(async()=>{if(key==='kept')await late.told;if(key==='pending'&&mode==='readonly')await late.list;if(!tx.aborted)tx.oncomplete?.();});});return request;},
-     put(value,key){assert.equal(mode,'readwrite');if(key==='kept-owner'){last=value;return;}values.set(key,value);writes.push(value);},delete(key){assert.equal(mode,'readwrite');values.delete(key);}
+     get(key){const request={};queueMicrotask(()=>{request.result=values.get(key);request.onsuccess?.();queueMicrotask(async()=>{if(key==='kept')await late.told;if(!tx.aborted)tx.oncomplete?.();});});return request;},
+     put(value,key){assert.equal(mode,'readwrite');values.set(key,value);writes.push(value);},delete(key){assert.equal(mode,'readwrite');values.delete(key);}
    };}};return tx;
  }};
  return {values,writes,late,open(){const request={result:db};queueMicrotask(()=>request.onsuccess?.());return request;}};
@@ -28,7 +28,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   stop(){if(this.state==='inactive')return;this.state='inactive';queueMicrotask(()=>{this.events.dataavailable({data:new Blob(['synthetic finalized audio'])});this.events.stop();});}
  }
  const media=()=>({stopped:0,getTracks(){return [{stop:()=>this.stopped++}];}});
- const window={GatewayClientV1:require('../dashboard/web/gateway-client.js'),indexedDB:recovery,confirm(message){confirmations.push(message);return confirmDiscard;},isSecureContext:true,MediaRecorder:Recorder,crypto,addEventListener(n,fn){events[n]=fn;},navigator:{mediaDevices:{async getUserMedia(){mediaRequests++;if(mediaFailure)throw mediaFailure;if(permission)return permission.promise;return media();}}}};
+ const window={...(originalEvents.files?{NativeFiles:originalEvents.files}:{}),GatewayClientV1:require('../dashboard/web/gateway-client.js'),indexedDB:recovery,confirm(message){confirmations.push(message);return confirmDiscard;},isSecureContext:true,MediaRecorder:Recorder,crypto,addEventListener(n,fn){events[n]=fn;},navigator:{mediaDevices:{async getUserMedia(){mediaRequests++;if(mediaFailure)throw mediaFailure;if(permission)return permission.promise;return media();}}}};
  const cueContexts=[],cueTones=[];
  if(cues)window.AudioContext=class{
   constructor(){this.state='running';this.currentTime=0;cueContexts.push(this);}
@@ -65,8 +65,8 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   setTimeout(fn,ms){const t={fn,ms};timers.push(t);return t;},clearTimeout(t){if(t)t.closed=true;}});
  vm.runInContext(fs.readFileSync('dashboard/web/voice-mode.js','utf8'),context);
  vm.runInContext(fs.readFileSync('dashboard/web/microphone.js','utf8'),context);
- let ui;ui=window.VoiceInput.mount({onKept:id=>originalEvents.kept?.(id),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();originalEvents.onUnauthorized?.(ui);},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;if(mode==='signed-out')error.status=401;if(mode==='refused')error.status=403;throw error;}return value;}});
- mode=originalEvents.first;ui.configure(true,live);if(originalEvents.person!==null)ui.copiesOf('100');
+ let ui;ui=window.VoiceInput.mount({onKept:()=>originalEvents.kept?.(),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);const fault=originalEvents.receiptError?.[route.split('/').at(-1)]||originalEvents.receiptError;if(Number.isInteger(fault))throw Object.assign(Error('No answer'),{status:fault});if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
+ ui.configure(true,live);
  return {splitControls,visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
   wakeLock:value=>{window.navigator.wakeLock=value;},confirmation:value=>{confirmDiscard=value;},confirmations,
   button:()=>nodes.get('#conversation-talk'),state:()=>nodes.get('#conversation-voice-state').textContent,
@@ -306,151 +306,89 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  assert.equal(afterReload.uploads[0].headers['X-Input-Id'],retained.id);assert.equal(afterReload.uploads[0].body,retained.blob);
  assert.equal(storage.values.has('pending'),false,'Only a matching receipt retires local recovery');
  // A recording the server holds without its words keeps its copy here, apart from
- // the unfinished ones, until exactly its words arrive.
+ // the unfinished ones. The store has only bytes: whether one is offered or saved
+ // is what the server answers about that recording at that moment.
  {
-  const store=memoryRecovery(),told=[],page=boot(false,store,false,false,undefined,{kept:id=>told.push(id)});
+  const store=memoryRecovery(),told=[],page=boot(false,store,false,false,undefined,{kept:()=>told.push(1)});
   await until(()=>!page.button().disabled);page.captureState('preparation_unconfirmed');
-  await page.click();page.click();await until(()=>store.values.has('kept')&&!store.values.has('pending'));
-  const saved=page.received[0],copy=store.values.get('kept').items[0];
-  assert.equal(copy.id,saved.id);assert.equal(copy.audio_sha256,saved.voice.audio_sha256);assert.equal(copy.blob,page.uploads[0].body);
-  assert(page.ui.keepsCopy(saved.id,saved.voice.audio_sha256));assert(!page.ui.keepsCopy(saved.id,'f'.repeat(64)));await assert.rejects(page.ui.saveCopy(saved.id,'f'.repeat(64)),/no longer on this device/);assert.deepEqual(told,[saved.id]);assert(!page.ui.ownsSend(),'A kept copy never holds up the next recording');
-  page.ui.observe({...saved,phase:'preparing'});page.ui.observe({...saved,phase:'accepted'});
-  page.ui.observe({...saved,phase:'accepted',voice:{audio_sha256:'f'.repeat(64),transcription:{capture_id:saved.id,audio_sha256:'f'.repeat(64)}}});
-  for(const proof of [{capture_id:saved.id},{capture_id:saved.id,audio_sha256:'e'.repeat(64)},{capture_id:'another',audio_sha256:saved.voice.audio_sha256}])
-   page.ui.observe({...saved,phase:'accepted',voice:{...saved.voice,transcription:proof}});
-  await new Promise(resolve=>setTimeout(resolve,5));
-  assert(store.values.has('kept'),'Only the words of this same audio release its copy');
-  page.ui.observe({...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id,audio_sha256:saved.voice.audio_sha256}}});
-  await until(()=>!store.values.has('kept'));assert(!page.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
-  // Another visit asks once for each copy: without words, or without an answer, it stays.
-  for(const answer of [undefined,{...saved},{...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id,audio_sha256:saved.voice.audio_sha256}}}]){
-   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[copy]});const visit=boot(false,store);
-   if(answer)visit.originals.set(saved.id,answer);
-   await until(()=>visit.statusReads.length===1);await new Promise(resolve=>setTimeout(resolve,5));
-   assert.equal(store.values.has('kept'),!answer?.voice.transcription);assert.equal(visit.ui.keepsCopy(saved.id,saved.voice.audio_sha256),!answer?.voice.transcription);
-   visit.ui.copiesOf('100');assert.equal(visit.statusReads.length,1);assert.equal(visit.uploads.length,0);
-  }
-  // Nobody else finds it, it ends by itself, and it goes with the person's access.
-  const put=extra=>store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[{...copy,...extra}]});
-  for(const extra of [{person:'101'},{person:undefined},{kept_at:-31*24*3600*1000}]){
-   put(extra);const other=boot(false,store);await until(()=>!store.values.has('kept'));assert(!other.ui.keepsCopy(saved.id,saved.voice.audio_sha256));assert.equal(other.statusReads.length,0);
-  }
-  put({});const leaving=boot(false,store);await until(()=>leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
-  leaving.ui.reset();await new Promise(resolve=>setTimeout(resolve,5));assert(store.values.has('kept'),'A changed conversation is still the same person');
-  leaving.ui.hideCopies();assert(!leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));await new Promise(resolve=>setTimeout(resolve,5));assert(store.values.has('kept'),'An expired session ends no copy');
-  leaving.ui.copiesOf('100');await until(()=>leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
-  await leaving.ui.refuseCopies('100');assert(!store.values.has('kept'));assert(!leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
-  // Bounded: the oldest copies leave first.
-  store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:Array.from({length:16},(_,n)=>({...copy,id:'old-'+n}))});
-  const full=boot(false,store);await until(()=>!full.button().disabled);await full.click();full.click();
-  await until(()=>store.values.get('kept').items.at(-1).id===full.received[0]?.id);
-  assert.equal(store.values.get('kept').items.length,16);assert.equal(store.values.get('kept').items[0].id,'old-1');
-  // What one person's visit was still doing cannot touch the next one's copies,
-  // nor give the first one back what their access took.
-  const sha=saved.voice.audio_sha256,row=(id,person)=>({...copy,id,person,kept_at:1000}),ids=()=>Array.from(store.values.get('kept')?.items||[],v=>v.id);
-  store.values.delete('kept');
-  {
-   const turn=boot(false,store);await until(()=>!turn.button().disabled);turn.captureState('preparation_unconfirmed');
-   const told=deferred();store.late.told=told.promise;
-   await turn.click();turn.click();await until(()=>ids().length===1);const mine=turn.received[0].id;
-   store.late.told=undefined;turn.ui.reset();turn.ui.hideCopies();turn.ui.copiesOf('101');
-   await until(()=>!ids().includes(mine));store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('theirs','101'),row(mine,'100')]});
-   told.resolve();await until(()=>!ids().includes(mine));assert.deepEqual(ids(),['theirs'],'A late save takes back only itself');
-   assert(!turn.ui.keepsCopy(mine,sha));
-  }
-  {
-   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100'),row('two','100')]});
-   const turn=boot(false,store);await until(()=>turn.ui.keepsCopy('two',sha)&&turn.statusReads.length===2);
-   const told=deferred();store.late.told=told.promise;
-   turn.ui.observe({id:'one',phase:'accepted',voice:{audio_sha256:sha,transcription:{capture_id:'one',audio_sha256:sha}}});await until(()=>ids().length===1);
-   store.late.told=undefined;const gone=turn.ui.refuseCopies('100');told.resolve();await gone;await new Promise(resolve=>setTimeout(resolve,5));
-   assert.deepEqual(ids(),[]);assert(!turn.ui.keepsCopy('two',sha),'A late release does not bring back what access took');
-  }
-  // Recorded before the page read whose conversation it is: its receipt says so.
-  {
-   const early=boot(false,store,false,false,undefined,{person:null});await until(()=>!early.button().disabled);
-   early.captureState('preparing');await early.click();early.click();await until(()=>early.received.length===1&&!store.values.has('pending'));
-   const id=early.received[0].id;await until(()=>ids().length===1);assert.deepEqual(ids(),[id]);
-   assert(!early.ui.keepsCopy(id,sha),'Whose it is does not say who is here');early.ui.copiesOf('100');await until(()=>early.ui.keepsCopy(id,early.received[0].voice.audio_sha256));
-   await early.ui.refuseCopies('100');
-  }
-  // Whose it is comes from its own receipt, never from the person before.
-  for(const changed of [true,false]){
-   store.values.delete('kept');const turned=boot(false,store,false,false,undefined,{entry:'101'});await until(()=>!turned.button().disabled);
-   if(changed){turned.ui.reset();turned.bind('new-binding');turned.ui.configure(true);}await until(()=>!turned.button().disabled);turned.captureState('preparation_unconfirmed');
-   await turned.click();turned.click();await until(()=>turned.received.length===1&&ids().length===1);
-   assert.equal(store.values.get('kept').items[0].person,'101');turned.ui.copiesOf('101');await new Promise(resolve=>setTimeout(resolve,5));
-   assert.deepEqual(ids(),[turned.received[0].id]);assert(turned.ui.keepsCopy(turned.received[0].id,sha));
-   store.values.delete('kept');const nobody=boot(false,store,false,false,undefined,{entry:null});await until(()=>!nobody.button().disabled);nobody.captureState('preparing');
-   await nobody.click();nobody.click();await until(()=>nobody.received.length===1&&!store.values.has('pending'));await new Promise(resolve=>setTimeout(resolve,5));assert.deepEqual(ids(),[]);
-  }
-  // Another page of this browser ended it: this one offers it no more.
-  {
-   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100')]});
-   const here=boot(false,store);await until(()=>here.ui.keepsCopy('one',sha)&&here.statusReads.length===1);
-   const there=boot(false,store,false,false,undefined,{person:null});there.ui.copiesOf('101');await until(()=>!store.values.has('kept'));
-   await assert.rejects(here.ui.saveCopy('one',sha),/no longer on this device/);assert(!here.ui.keepsCopy('one',sha));
-   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100')]});here.ui.reset();here.ui.copiesOf('100');await until(()=>here.ui.keepsCopy('one',sha));
-   store.values.delete('kept');here.ui.copiesOf('100');await until(()=>!here.ui.keepsCopy('one',sha));
-  }
-  // The next recording does not wait for the copy, and words that arrive while
-  // it is being saved end it.
-  {
-   const slow=boot(false,store);await until(()=>!slow.button().disabled);slow.captureState('preparing');
-   const told=deferred();store.late.told=told.promise;await slow.click();slow.click();await until(()=>ids().length===1);
-   await until(()=>!slow.button().disabled);assert(!slow.ui.ownsSend());await slow.click();assert.equal(slow.mediaRequests(),2);slow.ui.hold();
-   const said=slow.received[0];slow.ui.observe({...said,phase:'accepted',voice:{...said.voice,transcription:{capture_id:said.id,audio_sha256:said.voice.audio_sha256}}});
-   store.late.told=undefined;told.resolve();await until(()=>!store.values.has('kept'));assert(!slow.ui.keepsCopy(said.id,said.voice.audio_sha256));
-   store.values.delete('pending');
-  }
-  // Whatever happens between the receipt and the save finds it: its words, a
-  // session that ran out, a refusal, or someone else, here or in another page.
-  for(const event of ['words','expired','refused','another','another page']){
-   store.values.clear();const race=boot(false,store);await until(()=>!race.button().disabled);race.captureState('preparing');
-   const list=deferred();await race.click();store.late.list=list.promise;race.click();await until(()=>race.received.length===1&&!store.values.has('pending'));
-   const taken=race.received[0],audio=taken.voice.audio_sha256;assert.deepEqual(ids(),[]);let there;
-   if(event==='words')race.ui.observe({...taken,phase:'accepted',voice:{...taken.voice,transcription:{capture_id:taken.id,audio_sha256:audio}}});
-   if(event==='expired'){race.ui.reset();race.ui.hideCopies();}
-   if(event==='refused'){race.ui.reset();await race.ui.refuseCopies('100');}
-   if(event==='another'){race.ui.reset();race.ui.copiesOf('101');}
-   if(event==='another page'){
-    there=boot(false,store,false,false,undefined,{person:null,entry:'101'});there.advance(5);there.ui.copiesOf('101');await new Promise(resolve=>setTimeout(resolve,5));
+  await page.click();page.click();await until(()=>told.length===1&&!store.values.has('pending'));
+  const saved=page.received[0],sha=saved.voice.audio_sha256,copy=store.values.get('kept').items[0];
+  assert.deepEqual(Object.keys(copy).sort(),['audio_sha256','blob','id','kept_at','mime','person']);
+  assert.equal(copy.id,saved.id);assert.equal(copy.person,'100');assert.equal(copy.audio_sha256,sha);assert.equal(copy.blob,page.uploads[0].body);
+  assert(!page.ui.ownsSend(),'A kept copy never holds up the next recording');
+  const row=(id,person='100',extra={})=>({...copy,id,person,...extra}),ids=()=>Array.from(store.values.get('kept')?.items||[],v=>v.id);
+  const put=(...items)=>store.values.set('kept',{schema:'telecodex.voice-kept/v1',items});
+  const receipt=(id,extra={})=>({...saved,id,...extra}),words=(id,audio_sha256=sha)=>receipt(id,{phase:'accepted',voice:{...saved.voice,transcription:{capture_id:id,audio_sha256}}});
+  const offered=async(who,person='100')=>Array.from((await who.ui.reviewCopies(person)).keys());
+  // What the server says of a recording, and what becomes of its copy: only a
+  // definite answer ends one, and only the right one offers it.
+  const gone=/no copy to save on this device any more/,unanswered=/did not answer about this recording/;
+  for(const [name,answer,shown,left,refusal] of [
+    ['no words yet',receipt('one'),true,true],
+    ['its audio is gone there',receipt('one',{voice_again:{offered:false,why_not:'original_missing',asked:1,failure:null}}),true,true],
+    ['words of other audio',words('one','e'.repeat(64)),true,true],
+    ['its words',words('one'),false,false,gone],
+    ['another person',receipt('one',{entry_binding:['101',{chat_id:1,thread_id:null},1,'n']}),false,false,gone],
+    ['another recording',receipt('one',{voice:{audio_sha256:'f'.repeat(64)}}),false,false,gone],
+    ['whose it is, unsaid',receipt('one',{entry_binding:undefined}),false,true,unanswered],
+    ['offline',undefined,false,true,unanswered],['signed out',401,false,true,unanswered],['server fault',503,false,true,unanswered],
+    ['refused',403,false,false,gone],['not there',404,false,false,gone]]){
+   for(const act of ['review','save']){
+    put(row('one'));const given=[],visit=boot(false,store,false,false,undefined,{files:{save:(blob,name)=>{given.push(name);return true;}},receiptError:Number.isInteger(answer)?answer:undefined});
+    if(answer&&!Number.isInteger(answer))visit.originals.set('one',answer);
+    if(act==='review')assert.deepEqual(await offered(visit),shown?['one']:[],name);
+    else if(shown)assert.equal(await visit.ui.saveCopy('one',sha),true,name);
+    else await assert.rejects(visit.ui.saveCopy('one',sha),refusal,name);
+    assert.deepEqual(given,act==='save'&&shown?['recording-one.webm']:[],name);
+    assert.deepEqual(ids(),left?['one']:[],name);assert.equal(visit.statusReads.length,1,name);assert.equal(visit.uploads.length,0,'Asking never sends it');
+    assert.equal(visit.unauthorized(),[401,403].includes(answer)?1:0,name);
    }
-   if(event.startsWith('another'))store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('theirs','101')]});
-   store.late.list=undefined;list.resolve();await new Promise(resolve=>setTimeout(resolve,15));
-   assert.deepEqual(ids(),{expired:[taken.id],another:['theirs'],'another page':['theirs']}[event]||[],event);
-   assert(!race.ui.keepsCopy(taken.id,audio),event);await assert.rejects(race.ui.saveCopy(taken.id,audio));
-   if(event==='expired'){race.ui.copiesOf('100');await until(()=>race.ui.keepsCopy(taken.id,audio));}
-   if(there){race.advance(9);race.ui.reset();race.ui.copiesOf('100');await until(()=>!ids().length);}
   }
-  store.values.clear();
-  // A receipt that says the access ended asks for no other. A session that ran
-  // out hides the copies; a refusal ends that person's, and only theirs.
-  for(const [first,left] of [['signed-out',['one','two']],['refused',[]]]){
-   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100'),row('two','100')]});
-   const out=boot(false,store,false,false,undefined,{first,onUnauthorized:page=>page.hideCopies()});
-   await until(()=>out.unauthorized()===1);await new Promise(resolve=>setTimeout(resolve,5));
-   assert.deepEqual(ids(),left);assert.equal(out.statusReads.length,1);assert(!out.ui.keepsCopy('two',sha));
-  }
+  // Another digest of the same recording is another copy; without one, nobody is asked.
+  put(row('one'));page.statusReads.length=0;await assert.rejects(page.ui.saveCopy('one','f'.repeat(64)),gone);assert.deepEqual(ids(),['one']);assert.equal(page.statusReads.length,0);
+  // Whoever is verified here takes away what is someone else's, and what is too old.
+  put(row('theirs','101'),row('nobody',''),row('old','100',{kept_at:-31*24*3600*1000}),row('one'));
+  {const here=boot(false,store);here.originals.set('one',receipt('one'));assert.deepEqual(await offered(here),['one']);assert.deepEqual(ids(),['one']);assert.equal(here.statusReads.length,1);}
+  // A fault about one recording does not hide the others. Without a connection or access, no other is asked for.
+  put(row('one'),row('two'));{const some=boot(false,store,false,false,undefined,{receiptError:{one:503}});some.originals.set('two',receipt('two'));assert.deepEqual(await offered(some),['two']);assert.deepEqual(ids(),['one','two']);}
+  {const cut=boot(false,store);assert.deepEqual(await offered(cut),[]);assert.deepEqual(ids(),['one','two']);assert.equal(cut.statusReads.length,1);}
+  put(row('one'),row('two'));{const off=boot(false,store,false,false,undefined,{receiptError:401});assert.deepEqual(await offered(off),[]);assert.deepEqual(ids(),['one','two']);assert.equal(off.statusReads.length,1);}
+  // Two pages of one browser, whatever one of them remembers. Someone else comes
+  // in there: the copy leaves, even one this page writes late.
   {
-   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('theirs','101')]});
-   const none=boot(false,store,false,false,undefined,{person:null});await none.ui.refuseCopies('100');assert.deepEqual(ids(),['theirs']);
+   put();const here=boot(false,store),there=boot(false,store);await until(()=>!here.button().disabled);here.captureState('preparing');
+   const late=deferred();store.late.told=late.promise;await here.click();here.click();await until(()=>ids().length===1);
+   await until(()=>!here.button().disabled);assert(!here.ui.ownsSend(),'The next recording does not wait for the copy');
+   store.late.told=undefined;const mine=here.received[0],row0=store.values.get('kept');
+   assert.deepEqual(await offered(there,'101'),[]);assert.deepEqual(ids(),[]);
+   store.values.set('kept',row0);late.resolve();await new Promise(resolve=>setTimeout(resolve,5));
+   // The session is the other person's now, so the server gives this page no answer.
+   here.originals.delete(mine.id);assert.deepEqual(await offered(here),[]);await assert.rejects(here.ui.saveCopy(mine.id,mine.voice.audio_sha256),unanswered);
+   there.originals.set(mine.id,mine);assert.deepEqual(await offered(there,'101'),[]);assert.deepEqual(ids(),[],'The next refresh of the other person takes it');
   }
-  // A save that finishes after the session ran out stays; after a refusal it goes.
-  for(const refusal of [false,true]){
-   store.values.delete('kept');const turn=boot(false,store);await until(()=>!turn.button().disabled);turn.captureState('preparation_unconfirmed');
-   const told=deferred();store.late.told=told.promise;await turn.click();turn.click();await until(()=>ids().length===1);const mine=turn.received[0].id;
-   store.late.told=undefined;turn.ui.reset();turn.ui.hideCopies();
-   if(refusal){const row0=store.values.get('kept');await turn.ui.refuseCopies('100');store.values.set('kept',row0);}
-   told.resolve();await new Promise(resolve=>setTimeout(resolve,10));assert.deepEqual(ids(),refusal?[]:[mine]);assert(!turn.ui.keepsCopy(mine,sha));
-  }
-  // A page left open lets go of an old copy too, and tells its card.
+  // Its words came through the other page, or that page ended it while this one asked.
   {
-   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100')]});const cards=[];
-   const open=boot(false,store,false,false,undefined,{kept:id=>cards.push(id)});await until(()=>open.ui.keepsCopy('one',sha)&&open.statusReads.length===1);
-   open.advance(31*24*3600*1000);assert(!open.ui.keepsCopy('one',sha));await assert.rejects(open.ui.saveCopy('one',sha));
-   cards.length=0;open.ui.copiesOf('100');await until(()=>!store.values.has('kept'));await until(()=>cards.length===1);assert.equal(open.statusReads.length,1);
+   put(row('one'));const here=boot(false,store),there=boot(false,store);here.originals.set('one',receipt('one'));assert.deepEqual(await offered(here),['one']);
+   there.originals.set('one',words('one'));assert.deepEqual(await offered(there),[]);await assert.rejects(here.ui.saveCopy('one',sha),gone);
+   put(row('one'));const answer=here.holdReceipt(),saving=here.ui.saveCopy('one',sha);await until(()=>here.statusReads.length===2);
+   assert.deepEqual(await offered(there),[]);answer.resolve();await assert.rejects(saving,gone);assert.deepEqual(ids(),[]);
   }
+  // Words that arrive before the copy is written: the next question ends it.
+  {
+   put();const slow=boot(false,store);await until(()=>!slow.button().disabled);slow.captureState('preparing');await slow.click();slow.click();await until(()=>ids().length===1);
+   const said=slow.received[0];slow.originals.set(said.id,{...said,phase:'accepted',voice:{...said.voice,transcription:{capture_id:said.id,audio_sha256:said.voice.audio_sha256}}});
+   assert.deepEqual(await offered(slow),[]);assert.deepEqual(ids(),[]);
+  }
+  // Whose it is comes from its own receipt. Without one, nothing is kept.
+  for(const [entry,person] of [['101','101'],[null,undefined]]){
+   store.values.clear();const turned=boot(false,store,false,false,undefined,{entry});await until(()=>!turned.button().disabled);turned.captureState('preparation_unconfirmed');
+   await turned.click();turned.click();await until(()=>turned.received.length===1&&!store.values.has('pending'));await new Promise(resolve=>setTimeout(resolve,5));
+   assert.equal(store.values.get('kept')?.items[0].person,person);
+  }
+  // Bounded: the oldest copies leave first.
+  put(...Array.from({length:16},(_,n)=>row('old-'+n)));
+  const full=boot(false,store);await until(()=>!full.button().disabled);await full.click();full.click();
+  await until(()=>full.received.length===1&&ids().at(-1)===full.received[0].id);assert.equal(ids().length,16);assert.equal(ids()[0],'old-1');
   // A message whose words came with it leaves nothing behind.
   const clean=memoryRecovery(),direct=boot(false,clean);await until(()=>!direct.button().disabled);direct.captureState('accepted');
   await direct.click();direct.click();await until(()=>direct.received.length===1);await until(()=>!clean.values.has('pending'));assert.equal(clean.values.size,0);

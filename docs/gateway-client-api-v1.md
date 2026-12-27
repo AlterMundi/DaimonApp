@@ -110,18 +110,22 @@ input status answers. The page orders what it reads by attempt, not by arrival,
 and reads a recording still being transcribed by its id once newer messages
 push it off the list. A Gateway without `voice_again:"v1"` gets no request (409).
 A new transcription uses the server's original. The page's own copy is only for
-the person to save, and the card says when there is one. It is one person's, and
-is shown only while the page has verified that person. Whose it is, the receipt
-of its own upload says. That does not say who is here now: until the page
-reads that person's list, the copy is kept unseen. Beside the copies the browser
-keeps who was verified last and when, with no recording. It ends when
-`voice.transcription` names it by id and digest, when someone else is verified in
-that browser, when that person's own conversation refuses them (403), after 30
-days, or beyond 16 copies or 20 MiB, oldest first. Nothing unknown ends it: not a
-failed read, nor an expired session (401), which looks the same as a closed one.
-So after signing out elsewhere a recording can stay in that browser's storage,
-unseen in the page, for up to 30 days or until someone else comes in. It lives
-apart from the unfinished recordings and never holds up a new one.
+the person to save. The browser stores its bytes with whose it is (from the
+receipt of its own upload), its id, digest and date, and nothing else; the page
+does not decide from memory. A copy is offered, and again saved, only after the
+page asks for that recording's receipt at that moment and the answer names the
+same person, the same digest and no words. The Gateway answers this too for a
+recording whose audio it lost (`why_not:"original_missing"`). Any other definite
+answer deletes the copy: its words came, it is another recording or another
+person's, or 403, 404 or 410. No answer offers nothing and deletes nothing: no
+connection, an expired session (401), a 5xx, or a receipt that does not name its
+owner. The Gateway client routes answer 503 for another person's recording, so
+those copies do not end by asking. Each refresh first deletes every copy that is
+not of the person the page just read the list for. A copy also ends after 30 days,
+or beyond 16 copies or 20 MiB, oldest first. So after signing out, a recording can
+stay in that browser's storage, not offered to anyone, until the next person's
+first refresh or 30 days. It lives apart from the unfinished recordings and never
+holds up a new one.
 
 ### Owner-local binding
 
