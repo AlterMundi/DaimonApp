@@ -8,7 +8,7 @@ mod common;
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, BackgroundSupport, Capabilities, ContinuationDecision, ControllerOp,
-    ControllerRefusal, ControllerReply, Request, TaskEnded, TurnInput, WaitCondition,
+    ControllerRefusal, ControllerReply, Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::engine::{Ended, Incoming, Watch};
 use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
@@ -941,6 +941,75 @@ fn an_executor_that_forgets_is_reminded() {
     assert!(input.text.contains("Yes, ready."), "{}", input.text);
     s.complete(&asker, &turn, "Ready.");
     assert_eq!(stand(&s, &id), (CommissionState::Done, false));
+}
+
+/// A request that comes while its executor works on something else, where the
+/// harness takes messages into a running turn: it is not put into that turn,
+/// whose end would leave it with nobody. It gets the next turn, with nobody's
+/// message in between, and one that closes without a report is woken again
+/// with the request (reported by another daimon of the old engine, where a
+/// request that entered a running turn was forgotten at its end).
+#[test]
+fn a_request_during_a_turn_is_not_lost_with_that_turn() {
+    // Of a conversation of this core.
+    let (mut s, _, executor, id, working) = asked_of(true);
+    outlives_the_turn(&mut s, &executor, &working.unwrap(), "c2", &id);
+    assert!(stand(&s, &id).1, "still open");
+    // Of another entry.
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let (turn, _) = s.start(&sid);
+    let from = Author::Session {
+        id: "100:7".into(),
+        name: None,
+        request: "r1".into(),
+        parent: None,
+        depth: 0,
+        arbiter: false,
+        words: None,
+    };
+    s.request_from("c1", "is it ready?", from);
+    outlives_the_turn(&mut s, &sid, &turn, "c1", "r1");
+    assert_eq!(s.core.commissions_owed(&c("c1")), ["r1"], "still open");
+}
+
+fn outlives_the_turn(s: &mut Sim, sid: &SessionId, turn: &TurnId, conv: &str, id: &str) {
+    let steer = |s: &mut Sim| s.take_request(sid, |r| matches!(r, Request::Steer { .. }));
+    assert!(steer(s).is_none(), "the request entered the running turn");
+    // The harness of this test does take one there.
+    s.say(conv, "and the docs?");
+    let Some(Request::Steer { input, .. }) = steer(s) else {
+        panic!("the person's message was not offered");
+    };
+    assert!(!input.text.contains("is it ready?"), "{}", input.text);
+    s.event(
+        sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+            unread: false,
+        },
+    );
+    assert!(steer(s).is_none(), "nor behind the person's");
+    // The turn ends and says nothing of the request.
+    s.complete(sid, turn, "worked");
+    let (turn, input) = next(s, sid).expect("the request wakes it by itself");
+    assert!(input.text.contains("is it ready?"), "{}", input.text);
+    s.complete(sid, &turn, "Other things are done.");
+    for n in 1..=2 {
+        assert!(next(s, sid).is_none(), "not before its date");
+        s.advance((CHECK << (n - 1)) + 1);
+        let (turn, input) = next(s, sid).expect("woken with the request");
+        assert!(
+            input.text.contains(&format!("Reminder {n}"))
+                && input.text.contains(id)
+                && input.text.contains("is it ready?"),
+            "{}",
+            input.text
+        );
+        s.complete(sid, &turn, "Something else.");
+    }
 }
 
 /// An executor that never reports: a bounded number of reminders, then
