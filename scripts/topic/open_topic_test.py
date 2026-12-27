@@ -1,6 +1,7 @@
 """open_topic.py without a host: what a new Topic takes from its model, what is said, and what is not stopped.
 The opening itself is tests/core_journeys/j_topic_open.py."""
 import contextlib
+import fcntl
 import io
 import json
 import pathlib
@@ -352,6 +353,20 @@ class Case(unittest.TestCase):
             self.assertEqual((tell.call_args.args[2], record['state']), ('stuck', 'open'))
             host.look(at, record, None)
         self.assertEqual((record['state'], record['seen']), ('served', 0))
+
+    def test_a_stop_whose_end_nobody_saw_is_gone_on_with_also_in_one_set_up_by_hand(self):
+        for name in ('t60', 'by-hand', 't61', 't62', 't63'):
+            at = self.at(name)
+            if name != 't63':
+                (at / 'stopping').touch()
+        (self.at('t61') / 'move.json').write_text('{"state": "moving"}')  # its move ends it
+        host = self.host()
+        with open(self.at('t62') / 'switch.lock', 'a') as lock:  # who asked is still there
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.object(host, 'deploy', side_effect=[mock.Mock(returncode=5, stdout='not known'), mock.Mock(returncode=0)]) as deploy:
+                host.again()
+        self.assertEqual([c.args for c in deploy.call_args_list], [('--again', 'by-hand'), ('--again', 't60')])
+        self.assertEqual(host.troubles, ['by-hand: not known'])
 
     def test_one_with_a_goal_or_used_lately_is_not_stopped_and_one_unreadable_does_not_stop_the_rest(self):
         now, long_ago = time.time(), time.time() - 30 * 86400

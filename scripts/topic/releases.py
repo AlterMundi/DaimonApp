@@ -84,7 +84,10 @@ def copy_core(at, release):
 def state(unit):
     """`up`, `down` or `between`: the one place that says of a unit that it is down. A main process of 0 does not: it is so too between two starts,
     and the next one takes work at once. Down is inactive or failed with no job in the queue; what cannot be read is not down."""
-    done = subprocess.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Job', unit], capture_output=True, text=True, timeout=60)
+    try:
+        done = subprocess.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Job', unit], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 'between'
     said = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
     runs, job = said.get('MainPID', '0') != '0', said.get('Job', '') not in ('', '0')
     if done.returncode or job:

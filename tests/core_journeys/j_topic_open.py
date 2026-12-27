@@ -16,8 +16,8 @@ Not real here, and what may differ on a host:
   same code. On a host it is the one of that run, or the release has none;
 - `systemctl` runs each unit's ExecStart and starts it again when it fails or
   ends with 75, as its Restart says, and nothing else of it: no order, no
-  slice, no limit of starts, no limit of time of the timer's own unit. A frozen
-  cgroup is the stopped processes below its program, and `systemd-run`
+  slice, no limit of starts, no limit of time of the timer's own unit. Its
+  cgroup is a list of the processes below its program, and `systemd-run`
   runs its command and then its ExecStopPost; both are tried on the real one by scripts/topic/quiet_stop_test.py;
 - the harness is the reference adapter. It checks its list of servers and starts
   none; a real one signs in, starts them, and takes longer to be there;
@@ -157,13 +157,19 @@ def group(name):
     at.mkdir(exist_ok=True)
     return at
 
+def members(name, main):
+    """The processes of its cgroup, now: also those of before whose parent ended."""
+    procs = group(name) / 'cgroup.procs'
+    was = [int(p) for p in procs.read_text().split()] if procs.exists() else []
+    alive = [p for p in was if pathlib.Path(f'/proc/{p}').exists()]
+    new = procs.with_suffix('.new')
+    new.write_text(''.join(f'{p}\n' for p in dict.fromkeys(q for p in (main, *alive) if p for q in tree(p))))
+    new.replace(procs)
+
 def runs(name):
-    """One run of its program; whether it is started again. Its cgroup is frozen and thawed here, as the kernel does it, by its file."""
+    """One run of its program; whether it is started again."""
     if (pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / f'systemd/user/{name}.service.d/closing.conf').exists():
         return False  # its condition
-    freeze, events, frozen = group(name) / 'cgroup.freeze', group(name) / 'cgroup.events', []
-    freeze.write_text('0\n')
-    events.write_text('frozen 0\n')
     text = (UNITS / f'{name}.service').read_text().replace('%h', str(pathlib.Path.home()))
     env = dict(os.environ)
     for f in re.findall(r'(?m)^EnvironmentFile=(.*)$', text):
@@ -172,16 +178,7 @@ def runs(name):
     with open(RUN / f'{name}.log', 'ab') as log:
         p = subprocess.Popen(shlex.split(command), stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
     (RUN / name).write_text(str(p.pid))
-    while (code := p.poll()) is None or frozen:
-        if (asked := freeze.read_text().strip()) == '1' and not frozen:
-            frozen = tree(p.pid)
-            signals(frozen, signal.SIGSTOP)
-            events.write_text('frozen 1\n')
-        elif asked == '0' and frozen:
-            signals(frozen, signal.SIGCONT)
-            frozen = []
-            events.write_text('frozen 0\n')
-        time.sleep(0.02)
+    code = p.wait()
     return code not in (0, -signal.SIGTERM) and 'Restart=on-failure' in text
 
 def stop(name):
@@ -211,13 +208,6 @@ def tree(root):
         found += of.get(p, [])
     return found
 
-def signals(pids, number):
-    for p in pids:
-        try:
-            os.kill(p, number)
-        except ProcessLookupError:
-            pass
-
 if (RUN / 'fails').exists() and verb in (RUN / 'fails').read_text().split():
     sys.exit(f'fake systemctl: no {verb} now')
 if verb == 'start':
@@ -239,12 +229,11 @@ elif verb == 'is-enabled':
     print('enabled' if (RUN / f'{names[0]}.enabled').exists() else 'disabled')
 elif verb == 'show':
     main = pid(names[0])
-    said = {'ControlGroup': f'/../../..{group(names[0])}' if supervised(names[0]) else '', 'MainPID': main, 'Job': '',
+    if 'ControlGroup' in props:
+        members(names[0], main)
+    said = {'ControlGroup': f'/../../..{group(names[0])}' if supervised(names[0]) else '', 'MainPID': main, 'Job': '', 'Restart': 'on-failure',
             'ActiveState': 'active' if main else 'activating' if supervised(names[0]) else 'inactive'}
     print('\n'.join(str(said[p]) if '--value' in given else f'{p}={said[p]}' for p in props))
-elif verb == 'kill':  # a stopped process takes it when it goes on, before anything else
-    signals([pid(names[0])], signal.SIGTERM)
-    signals([pid(names[0])], signal.SIGCONT)
 elif verb == 'cat':
     print((UNITS / f'{names[0]}.service').read_text())
 elif verb == 'is-active':

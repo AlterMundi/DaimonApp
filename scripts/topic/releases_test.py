@@ -22,6 +22,9 @@ loader.exec_module(start)
 loader = importlib.machinery.SourceFileLoader('daimon_release', str(HERE / 'daimon-release'))
 serves = importlib.util.module_from_spec(importlib.util.spec_from_loader('daimon_release', loader))
 loader.exec_module(serves)
+loader = importlib.machinery.SourceFileLoader('first_crossing', str(HERE / 'first-crossing.py'))
+crossing = importlib.util.module_from_spec(importlib.util.spec_from_loader('first_crossing', loader))
+loader.exec_module(crossing)
 
 UNIT = '''[Service]
 ExecStart={r}/core-old/bin/daimon-entry /s/entry.json
@@ -291,7 +294,30 @@ class Use(unittest.TestCase):
         self.assertEqual((code, 'does not say this switch' in said, self.link.readlink().name), (0, True, 'core-new'), said)
 
 
+class Crossing(unittest.TestCase):
+    def test_a_stop_that_is_not_known_is_said_and_what_was_kept_stays(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        at = pathlib.Path(held.name)
+        (at / 'daimon-t60').mkdir()
+        entry = at / 'daimon-t60/entry.json'
+        entry.write_text(f'{{"program": "{at}/core-old/bin/a"}}')
+        with mock.patch.object(releases, 'STATE', at), mock.patch.object(releases, 'RELEASES', at), mock.patch.object(releases, 'current', lambda: ('core-new', 1)), \
+                mock.patch.object(releases, 'files', lambda *_: [entry]), mock.patch.object(releases, 'not_taken', lambda *_: None), \
+                mock.patch.object(releases, 'state', lambda unit: 'down' if 'closing' in unit else 'up'):
+            topic = crossing.Topic('t60', None)
+            with mock.patch.object(topic, 'deploy', return_value=5):
+                said, code = topic.forward()
+                self.assertEqual((code, 'not known' in said, topic.old.exists()), (5, True, True), said)
+                said, code = topic.back('x')
+                self.assertEqual((code, 'not known' in said, topic.old.exists()), (5, True, True), said)
+
+
 class State(unittest.TestCase):
+    def test_a_manager_that_does_not_answer_says_of_none_that_it_is_down(self):
+        with mock.patch.object(releases.subprocess, 'run', side_effect=subprocess.TimeoutExpired('systemctl', 60)):
+            self.assertEqual(releases.state('daimon-t60'), 'between')
+
     def test_only_inactive_or_failed_with_no_job_is_down(self):
         for active, pid, job, code, says in (('inactive', 0, '', 0, 'down'), ('failed', 0, '', 0, 'down'), ('active', 7, '', 0, 'up'), ('activating', 0, '', 0, 'between'),
                                              ('inactive', 0, '12', 0, 'between'), ('failed', 0, '12', 0, 'between'), ('active', 7, '12', 0, 'between'),

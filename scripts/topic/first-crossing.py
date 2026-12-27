@@ -12,7 +12,8 @@ First of all the timer's unit that opens new Topics is made to follow `current`:
 It stops the Topic only if deploy-topic.sh --close finds it idle (exit 3 otherwise: run it again), copies core/, writes its files with no release in
 them, and starts it. When that fails at any step, its files are put back and the release of before is started, unless what the new one wrote cannot be
 read by it: then it stays stopped, and this and `daimon-release status` say so. The new one may have taken work by then: it is stopped only with nothing
-in its hands (deploy-topic.sh --halt), and otherwise left as it is, exit 3: run it again, which looks at it anew. No file is written before both units
+in its hands (deploy-topic.sh --halt), and otherwise left as it is, exit 3: run it again, which looks at it anew. Exit 5: it is not known
+whether it stopped; run it again too. No file is written before both units
 are down. Told to end (TERM), it comes to the end of the stop or of the way back that goes on: before the Topic was stopped nothing is, after it the
 Topic is put back. A unit of before that names `current` is put back with the release that
 entry.json names in its place: `current` is another one by then. That the release of before runs is looked at, not supposed. What it had is in STATE/before-current. Cut in the middle, run it again: it goes on."""
@@ -72,12 +73,16 @@ class Topic:
     def pinned(self):
         return any(releases.pinned(p.read_text()) for p in self.files())
 
-    def runs(self):
-        """Or is about to: only what is down is written under."""
-        until = time.monotonic() + 180  # a stop that was asked and whose asker ended (deploy-topic.sh) comes to its end first
+    def closes(self):
+        """A stop that was asked and whose asker ended (deploy-topic.sh) comes to its end first: whether it did not, in its time."""
+        until = time.monotonic() + 200
         while (closes := releases.state(f'closing-daimon-{self.name}') != 'down') and time.monotonic() < until:
             time.sleep(1)
-        return closes or releases.state(self.units[1]) != 'down'
+        return closes
+
+    def runs(self):
+        """Or is about to: only what is down is written under."""
+        return self.closes() or releases.state(self.units[1]) != 'down'
 
     def deploy(self, what):
         env = {**os.environ, 'DAIMON_CORE_RELEASES': str(releases.RELEASES), 'DAIMON_TOPIC_LOCK_FD': str(self.lock.fileno())}
@@ -101,6 +106,8 @@ class Topic:
             if self.runs() and self.pinned():
                 self.keep()
                 code = self.deploy('--close')
+                if code == 5 or self.closes():  # what was kept stays: the next run goes on from what it finds
+                    return f'{self.name}: it is not known whether it stopped, and no file was changed. Run this again with it', 5
                 if self.runs():  # whatever it says or became of it: nothing was stopped, and there is nothing to undo
                     shutil.rmtree(self.old)
                     return f'{self.name}: not stopped' + (', and nothing was changed: it was told to end' if TOLD else ''), code or 1
@@ -157,7 +164,8 @@ class Topic:
     def back(self, why):
         """Its files as they were, and the release of before: once both units are down, with nothing cut."""
         if code := self.deploy('--halt'):
-            return f'{self.name}: {why}. NOT put back, and no file was changed: ' + ('it has work in hand, which is not cut. Run this again with it' if code == 3 else 'it could not be stopped'), code
+            return f'{self.name}: {why}. NOT put back, and no file was changed: ' + ('it has work in hand, which is not cut. Run this again with it' if code == 3
+                                                                                      else 'it is not known whether it stopped. Run this again with it' if code == 5 else 'it could not be stopped'), code
         before = self.before()
         if kept := releases.record(self.at):  # another ran here
             # The state of the release of before (core-3f906962) is of number 1, which it cannot say.
@@ -173,8 +181,8 @@ class Topic:
         ctl('daemon-reload')
         (self.at / 'release.json').unlink(missing_ok=True)
         ctl('reset-failed', *self.units)
-        for act in ('enable', 'start'):
-            ctl(act, *self.units)
+        ctl('enable', *self.units)
+        self.deploy('--again')
         until, seen, last = time.monotonic() + 60, 0, None
         while seen < 5 and time.monotonic() < until:  # the same two processes for 5 s: one that is started again and again does not run
             time.sleep(1)
