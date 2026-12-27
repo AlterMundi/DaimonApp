@@ -401,6 +401,23 @@ if(require.main===module)(async()=>{
       assert.deepEqual(all(topicThread(j.events,told)),all(page.thread('b')));
       Date.now=clock;
     }
+    // An earlier page that was asked for first and arrives last does not undo
+    // what a newer read said.
+    for(const [word,said] of [['taken',received],['cancelled',withdrawn],['carried',received]]){
+      const j=journal(),told={'i-old':{status:'retained_unsent'}};
+      j.original('b','old','old',{channel:'conversation'});j.instruction('b','old','retained_unsent');
+      for(let n=0;n<256;n++)j.turn('b',7000+n,'completed');
+      let release,held;const wait=new Promise(yes=>{release=yes;}),entered=new Promise(yes=>{held=yes;});
+      const late=IntegratorStream.create({api:async route=>{
+        const page=JSON.parse(JSON.stringify(server(j.events,[],told)(route)));
+        if(/before=[1-9]/.test(route)){held();await wait;}
+        return page;
+      }});
+      await late.initial();await entered;
+      j.instruction('b','old',word);told['i-old']={status:word};await late.follow();
+      release();await late.backfill();
+      assert.deepEqual(status(late.thread('b')),{old:said},'The older page arrives last: '+word);
+    }
     // Many waiting: one bounded read at a time, the longest unread first.
     const many=journal(),asked=[];
     for(let n=0;n<300;n++){many.original('b','m'+n,'m'+n);many.instruction('b','m'+n,'queued');}

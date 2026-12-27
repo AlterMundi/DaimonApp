@@ -280,14 +280,15 @@
     const topics = new Map(), listeners = new Set();
     let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
     let loading, following, backfilling;
-    // One status per instruction, replaced by each read that names it, and the
-    // topic that shows it. The unsettled ones are read again now and then, the
+    // One status per instruction, replaced by each read that names it unless
+    // that read started before the one it has, and the topic that shows it. The unsettled ones are read again now and then, the
     // longest unread first.
     const instructions = new Map(), shownIn = new Map(), open = new Set();
-    let checkedAt = 0;
-    function observe(named, changed) {
-      for (const [id, now] of Object.entries(named || {})) {
+    let checkedAt = 0, reads = 0;
+    function observe(named, changed, at) {
+      for (const [id, told] of Object.entries(named || {})) {
         const known = instructions.get(id);
+        const now = known?.at > at ? known : { ...told, at };
         instructions.set(id, now);
         const topic = shownIn.get(id);
         if (topic === undefined) continue;
@@ -316,7 +317,7 @@
       return page;
     }
     // Earlier pages extend each topic's head, later pages its tail.
-    function ingest({ items, instructions: named }, direction) {
+    function ingest({ items, instructions: named, at }, direction) {
       const changed = new Set();
       for (const event of items)
         if (event.source === "interaction_instructions" && typeof event.topic === "string" && event.doc?.instruction)
@@ -339,14 +340,14 @@
         }
       }
       for (const topic of changed) index(topic).version++;
-      observe(named, changed);
+      observe(named, changed, at);
       if (changed.size) for (const listener of listeners) listener(changed);
       return changed;
     }
     async function read(direction, cursor, owned) {
-      const page = valid(await api(route(direction, cursor)));
+      const at = ++reads, page = valid(await api(route(direction, cursor)));
       if (owned !== generation) throw unavailable("Integrator stream reset");
-      return page;
+      return { ...page, at };
     }
     async function earlierPage(owned) {
       const page = await read("before", first || 0, owned);
@@ -405,12 +406,12 @@
       const changed = new Set();
       if (!open.size || !visible() || Date.now() - checkedAt < CHECK_MS) return changed;
       checkedAt = Date.now();
-      const asked = [...open].slice(0, CHECKED);
+      const asked = [...open].slice(0, CHECKED), at = ++reads;
       const page = await api("gateway/v1/stream?instructions=" + asked.join(","));
       if (owned !== generation || page?.schema !== SCHEMA) return changed;
       // What is no longer told stands as it was last read.
       for (const id of asked) open.delete(id);
-      observe(page.instructions, changed);
+      observe(page.instructions, changed, at);
       if (changed.size) for (const listener of listeners) listener(changed);
       return changed;
     }

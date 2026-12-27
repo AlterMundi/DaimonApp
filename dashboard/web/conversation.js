@@ -433,7 +433,7 @@ window.Conversation = (() => {
       transcriptPreview.text=value.text;input.value=value.text;
       input.scrollTop=input.scrollHeight;if(value.resumed){input.focus?.();input.setSelectionRange?.(input.value.length,input.value.length);}
     }
-    const microphone = readOnly ? undefined : window.VoiceInput?.mount({api,headers,beforeOriginal:hostSurface?value=>hostSurface.prepare(value):undefined,onOriginalAttempt:value=>hostSurface?.attempt?.(value),onOriginalDiscard:value=>hostSurface?.discard?.(value),getBinding:()=>binding,onTranscript:previewTranscript,canEditDraft:()=>lastVoiceCapabilities?.can_download_files===true,onTiming:(id,stage,detail)=>{timing?.mark(id,stage,detail);hostSurface?.status({id,phase:stage},true);},onInput:(value,version)=>{if(editedPreview?.id===value.id&&editedPreview.binding===binding){if(draft.value===editedPreview.text)draft.value=editedPreview.draft;editedPreview=undefined;}hostSurface?.status(value);retainedCorrection(value);voiceSession?.release(value.id);voiceMode?.update({sent:true});inputCard(value);if(timeline)timeline.scrollTop=timeline.scrollHeight;if(version===focusVersion)clearFocus();},getReply:()=>{const reference=inputReference();return reference&&({reference,version:focusVersion});},getPlayback:()=>playbackContext(true),getTranscriptionProfile:()=>conversationServices==='openai'?(lastVoiceCapabilities?.can_openai_live_result?'openai-live':'openai'):(lastVoiceCapabilities?.can_previous_live_result?'previous-live':lastVoiceCapabilities?.voice_services_default==='openai'?'previous':undefined),canFinalizeOpenAIFile:()=>lastVoiceCapabilities?.can_openai_conversation===true,getCaptureQuestions:()=>canLimitCaptureQuestions?requestControls.captureQuestions():undefined,getFiles:()=>attachedFiles?.capture(),onFilesSent:refs=>attachedFiles?.consumed(refs),getVisual:()=>visual?.captureForVoice?visual.captureForVoice():visual?.capture(),onVisualSent:reference=>visual?.consumed(reference),pauseAudio:beginVoiceCapture,getLevelSink:value=>hostSurface?.microphoneSink(value),onLevel:value=>{if(!value)hostSurface?.silenceMicrophone();presentState({inputLevel:value});},onActivity:(value,detail)=>{captureBusy=voiceMode?.active&&voiceModePrevious?.continuous?!!voiceSession?.floor:value;presentState({capture:detail?.phase,uploading:detail?.uploading,transcribing:detail?.transcribing,pending:detail?.pending,message:detail?.message,remaining:detail?.remaining});if(!captureBusy){if(voiceEnabled && active?.interrupted)toggle.disabled=!blobUrl;drainVoice();}},unauthorized:failed,telegram,onLocalDiscard:id=>voiceSession?.release(id)});
+    const microphone = readOnly ? undefined : window.VoiceInput?.mount({api,headers,beforeOriginal:hostSurface?value=>hostSurface.prepare(value):undefined,onOriginalAttempt:value=>hostSurface?.attempt?.(value),onOriginalDiscard:value=>hostSurface?.discard?.(value),getBinding:()=>binding,onTranscript:previewTranscript,canEditDraft:()=>lastVoiceCapabilities?.can_download_files===true,onTiming:(id,stage,detail)=>{timing?.mark(id,stage,detail);hostSurface?.status({id,phase:stage},true);},startRead:()=>++inputObservation,onInput:(value,version,observation=++inputObservation)=>{observeInstructions(value,observation);if(editedPreview?.id===value.id&&editedPreview.binding===binding){if(draft.value===editedPreview.text)draft.value=editedPreview.draft;editedPreview=undefined;}hostSurface?.status(value);retainedCorrection(value);voiceSession?.release(value.id);voiceMode?.update({sent:true});inputCard(value);if(timeline)timeline.scrollTop=timeline.scrollHeight;if(version===focusVersion)clearFocus();},getReply:()=>{const reference=inputReference();return reference&&({reference,version:focusVersion});},getPlayback:()=>playbackContext(true),getTranscriptionProfile:()=>conversationServices==='openai'?(lastVoiceCapabilities?.can_openai_live_result?'openai-live':'openai'):(lastVoiceCapabilities?.can_previous_live_result?'previous-live':lastVoiceCapabilities?.voice_services_default==='openai'?'previous':undefined),canFinalizeOpenAIFile:()=>lastVoiceCapabilities?.can_openai_conversation===true,getCaptureQuestions:()=>canLimitCaptureQuestions?requestControls.captureQuestions():undefined,getFiles:()=>attachedFiles?.capture(),onFilesSent:refs=>attachedFiles?.consumed(refs),getVisual:()=>visual?.captureForVoice?visual.captureForVoice():visual?.capture(),onVisualSent:reference=>visual?.consumed(reference),pauseAudio:beginVoiceCapture,getLevelSink:value=>hostSurface?.microphoneSink(value),onLevel:value=>{if(!value)hostSurface?.silenceMicrophone();presentState({inputLevel:value});},onActivity:(value,detail)=>{captureBusy=voiceMode?.active&&voiceModePrevious?.continuous?!!voiceSession?.floor:value;presentState({capture:detail?.phase,uploading:detail?.uploading,transcribing:detail?.transcribing,pending:detail?.pending,message:detail?.message,remaining:detail?.remaining});if(!captureBusy){if(voiceEnabled && active?.interrupted)toggle.disabled=!blobUrl;drainVoice();}},unauthorized:failed,telegram,onLocalDiscard:id=>voiceSession?.release(id)});
     document.body.classList.toggle("standalone-conversation",standalone);
     const timeline = standalone ? $("#conversation-timeline") : undefined;
     const headerBehavior=timeline?window.ConversationHeader?.mount({timeline}):undefined;
@@ -891,9 +891,24 @@ window.Conversation = (() => {
     // one that started earlier and ends later does not undo it.
     const instructions = new Map();
     function observeInstructions(value,observation) {
-      for(const [id,now] of Object.entries(value?.instructions||{}))
-        if(!(instructions.get(id)?.observation>observation))instructions.set(id,{...now,observation});
+      const changed=new Set();
+      for(const [id,now] of Object.entries(value?.instructions||{})) {
+        const known=instructions.get(id);
+        if(known?.observation>observation)continue;
+        instructions.set(id,{...now,observation});
+        if(known?.status!==now.status)changed.add(id);
+      }
+      // Whatever read said it, every message it is about says it now.
+      if(changed.size)for(const card of inputs.values())
+        if(changed.has(card.value.routing?.instruction??card.value.instruction))showStatus(card);
       return value;
+    }
+    function showStatus(card) {
+      card.status.textContent=phaseText(card.value);
+      updateAvatarAdmission(card.value);
+      renderRetry(card);
+      if(card.value.id===latestComposerId)inputNotice(card.value);
+      inputActivity();
     }
     // The one status of an original, for every place that shows it.
     const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);
@@ -1265,7 +1280,6 @@ window.Conversation = (() => {
         const value=observeInstructions(await api(gatewayClient().trace(card.value.id)),observation);
         if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
         if(value.id!==card.value.id || value.schema!=="telecodex.conversation-trace/v1")throw new Error("Wrong routing observation");
-        card.status.textContent=phaseText(card.value);
         const original=node("section");
         original.append(node("h3",value.voice?"Voice transcript":"Original text"),node("p",value.text||"No transcript is confirmed yet.","reply-text"));
         traceTextMore(card,original,original.children[1],"original",value.text_next_offset);

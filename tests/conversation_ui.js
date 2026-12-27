@@ -2381,6 +2381,25 @@ function boot(readOnly=false,standalone=false,options={}) {
         if(sent)assert.equal(now,plain,"Limit: "+why);else assert.match(now,limited,"Limit: "+why);
       ui.ui.stop();panel.ui.stop();
     }
+    // A recording's confirmation is a read like any other.
+    for(const [phase,status,said] of [["cancelled","taken",/sent to this session/],["retained_unsent","carried",/received as context/]]){
+      const voice=boot(false,false,{capture:true});await voice.ui.refresh();
+      voice.capturedInput({id:"spoken",text:"Spoken",binding:"fixture",phase:"routed",sequence:1,voice:{},instructions:{"i-spoken":{status}},
+        routing:{target:{thread_id:7},label:"Alpha",instruction:"i-spoken",phase}});
+      assert.match(voice.nodes.get("#conversation-inputs").children[0].children[1].textContent,said);voice.ui.stop();
+    }
+    // What the routing path reads changes the whole message, not only its text.
+    {
+      const read=boot(),held={id:"held",text:"Held",binding:"fixture",sequence:1,phase:"routed",stands:{status:"retained_unsent"},
+        recoveries:[{instruction:"i-held",label:"Alpha"}],routing:{target:{thread_id:7},label:"Alpha",instruction:"i-held",phase:"retained_unsent"}};
+      read.originals.set("held",held);await read.ui.refresh();
+      const card=read.nodes.get("#conversation-inputs").children[0],deep=(from,test)=>{for(const n of from.children||[]){if(test(n))return n;const found=deep(n,test);if(found)return found;}};
+      const again=deep(card,n=>n.textContent==="Try again with #Alpha");assert.equal(again.hidden,false);
+      read.originals.set("held",{...held,stands:{status:"carried"}});
+      const path=deep(card,n=>n.className==="routing-trace");path.open=true;await path.children[3].handlers.click();
+      assert.match(card.children[1].textContent,/received as context/);
+      assert.equal(again.hidden,true,"Nothing is left to try again");read.ui.stop();
+    }
     // A read that started earlier and ends later does not undo a newer one.
     const late=boot(),routing={target:{thread_id:7},label:"Alpha",instruction:"i-late",phase:"queued"};
     late.originals.set("late",{id:"late",text:"Late",sequence:1,phase:"routed",routing,stands:{status:"queued"}});
@@ -2403,7 +2422,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       "gateway-client.js":["return route?.transport_phase ?? route?.phase;"],
       "integrator-stream.js":["const now = instructions.get(original.instruction);","const known = instructions.get(id);",/^if \(phase && \(waiting \|\| SETTLED_LABELS\.has\(phase\)\)\) original\.portable_phase = phase;$/],
       "session-workspace.js":["const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);"],
-      "conversation.js":["if(!(instructions.get(id)?.observation>observation))instructions.set(id,{...now,observation});",
+      "conversation.js":["const known=instructions.get(id);",
         "const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);",
         "const route={instruction:value.instruction,phase:value.portable_phase};",
         /^if\(value\.routing && \(!card\.value\.routing \|\| \(value\.routing\.phase==="accepted" && /,

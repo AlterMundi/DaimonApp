@@ -31,6 +31,10 @@ BINDING = 'a' * 64
 ENTRY = [100, {'chat_id': 100, 'thread_id': 1}, 1, 'entry']
 ORIGINAL_OPERATIONS = {'original.list', 'original.submit', 'original.receipt', 'original.trace', 'original.updates'}
 
+RUNNING_TABLES = '''CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT,session_id INTEGER,from_user_id INTEGER,
+        execution_generation TEXT,execution_harness TEXT,native_thread_id TEXT);
+    CREATE TABLE conversation_entry_generations(session_id INTEGER PRIMARY KEY,generation TEXT);'''
+
 
 def valid(definition, value):
     jsonschema.validate(value, {**SCHEMA, '$ref': '#/$defs/' + definition})
@@ -50,7 +54,8 @@ class GatewayClientOriginals(unittest.TestCase):
                 INSERT INTO sessions VALUES(1,100,1,100,'entry',0,'Entry',0,''),(2,100,7,100,'worker',0,'Worker',0,''),
                     (3,100,8,101,'foreign',0,'Foreign',0,'');
                 CREATE TABLE turns(id INTEGER PRIMARY KEY,session_id INTEGER,from_user_id INTEGER,started_at TEXT,
-                    status TEXT,completed_at TEXT,native_thread_id TEXT);
+                    status TEXT,completed_at TEXT,native_thread_id TEXT,execution_generation TEXT,execution_harness TEXT);
+                CREATE TABLE conversation_entry_generations(session_id INTEGER PRIMARY KEY,generation TEXT);
                 CREATE TABLE interaction_native_messages(local_turn INTEGER,presentation_input TEXT,text TEXT,
                     native_thread TEXT,native_turn TEXT,item_id TEXT,phase TEXT,observed_at TEXT);
                 CREATE TABLE conversation_inputs(id TEXT PRIMARY KEY,human_id INTEGER);
@@ -146,7 +151,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                                                        headers=self.owner).json())
         self.assertEqual(trace.json(), self.local.trace(body['id']))
         with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("INSERT INTO turns VALUES(5,1,100,'','running',NULL,'entry')")
+            db.execute("INSERT INTO turns(id,session_id,from_user_id,started_at,status,native_thread_id) VALUES(5,1,100,'','running','entry')")
             rows = [(5, body['id'], 'Progress %d' % n, 'entry', 'nt', 'item-%d' % n, 'commentary', 't%d' % n)
                     for n in range(9)]
             rows += [(5, body['id'], 'Final', 'entry', 'nt', 'final', 'final_answer', 't9'),
@@ -291,9 +296,9 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             rows.append((late, 'retained_unsent', json.dumps({'human_id': 100, 'late_context': receipt})))
             expected[late] = False
         with closing(sqlite3.connect(':memory:')) as db:
-            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
-            db.execute('CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT)')
-            db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', rows)
+            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT,session_id INTEGER DEFAULT 2)')
+            db.executescript(RUNNING_TABLES)
+            db.executemany('INSERT INTO interaction_instructions(id,phase,doc) VALUES(?,?,?)', rows)
             told = self.provider.instructions_now(expected, db)
         self.assertEqual({ident: now['status'] == 'carried' for ident, now in told.items()}, expected)
 
@@ -304,23 +309,31 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         page = (ROOT / 'dashboard/web/gateway-client.js').read_text()
         listed = page[page.index('STATUSES = Object.freeze(['):]
         self.assertEqual(json.loads(listed[listed.index('['):listed.index(']') + 1]), words)
+        own = {'session_id': 2, 'from_user_id': 100, 'execution_generation': 'g', 'execution_harness': 'claude', 'native_thread_id': 'n'}
+        foreign = (('session_id', 3), ('from_user_id', 101), ('execution_generation', 'h'),
+                   ('execution_harness', 'muse'), ('native_thread_id', 'm'))
         rows, expected, packet = [], {}, str(uuid.uuid4())
         for phase in phases:
             for core in (None, {'journal': 'j'}):
                 for late in (None, {'instruction': packet}):
                     for accepted in (None, True):
-                        for turn in (None, 1, 2):  # None, running, completed.
+                        for turn in (None, *range(1, 8)):  # None, running, completed, and not its own.
                             ident = str(uuid.uuid4())
                             rows.append((ident, phase, json.dumps({key: value for key, value in (
                                 ('human_id', 100), ('new_core_journal', core), ('late_context', late),
-                                ('native_input_accepted', accepted), ('local_turn', turn)) if value is not None})))
+                                ('native_input_accepted', accepted), ('local_turn', turn), ('native_thread', 'n'),
+                                ('target_execution', {'harness': 'claude'})) if value is not None})))
                             expected[ident] = {'local_turn': turn, 'status': 'taken' if core else 'carried' if late
                                                else 'received' if (phase, accepted, turn) == ('submitting', True, 1) else phase}
         with closing(sqlite3.connect(':memory:')) as db:
-            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
-            db.execute('CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT)')
-            db.executemany('INSERT INTO turns VALUES(?,?)', ((1, 'running'), (2, 'completed')))
-            db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', [*rows, (packet, 'accepted', '{"human_id":100}')])
+            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT,session_id INTEGER DEFAULT 2)')
+            db.executescript(RUNNING_TABLES)
+            db.executemany('INSERT INTO turns VALUES(?,?,?,?,?,?,?)', (
+                (1, 'running', *own.values()), (2, 'completed', *own.values()),
+                # A running turn that is not its own in one of the five.
+                *((n, 'running', *{**own, key: value}.values()) for n, (key, value) in enumerate(foreign, 3))))
+            db.execute("INSERT INTO conversation_entry_generations VALUES(2,'g'),(3,'g')")
+            db.executemany('INSERT INTO interaction_instructions(id,phase,doc) VALUES(?,?,?)', [*rows, (packet, 'accepted', '{"human_id":100}')])
             told = self.provider.instructions_now(expected, db)
         self.assertEqual(told, expected)
 
@@ -358,10 +371,10 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                     (100, 2, 'reply', 'interaction_native_messages', 'n:t:f', '2026-12-07T10:00:04.000Z', 'Topic reply',
                      '{"local_turn":5}'),
                     (100, 99, 'status', 'turns', '9:completed', '2026-12-07T10:00:05.000Z', None, 'not json')]
-            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
+            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT,session_id INTEGER)')
             named = {name: str(uuid.uuid4()) for name in ('crossed', 'withdrawn', 'back', 'held', 'foreign',
                                                           'carried', 'taken', 'left', 'packet', 'given', 'kept')}
-            db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', [
+            db.executemany('INSERT INTO interaction_instructions(id,phase,doc) VALUES(?,?,?)', [
                 (named['crossed'], 'cancelled', '{"human_id":100,"new_core_journal":{"journal":"j"}}'),
                 (named['withdrawn'], 'cancelled', '{"human_id":100}'), (named['back'], 'queued', '{"human_id":100}'),
                 (named['held'], 'accepted', '{"human_id":100,"local_turn":22}'), (named['foreign'], 'queued', '{"human_id":101}'),

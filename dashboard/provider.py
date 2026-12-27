@@ -818,7 +818,9 @@ class Provider:
         at a time; this reads the same receipt and packet for a whole page.
         This copy goes away with that engine.
         received: the native session has it and works on it, although Gateway
-        settles its phase only when the turn ends.
+        settles its phase only when the turn ends. Its condition is Gateway's
+        own (DIRECT_PORTABLE_TELEGRAM_OUTCOME): the turn is of this same
+        session, human, generation, harness and native thread.
         Otherwise, its phase.
         """
         named = sorted({value for value in named if isinstance(value, str)})
@@ -833,8 +835,12 @@ class Provider:
                     WHERE p.id=json_extract(i.doc,'$.late_context.instruction')
                       AND (p.phase='accepted' OR json_extract(p.doc,'$.native_input_accepted')=1)) THEN 'carried'
                 WHEN i.phase='submitting' AND json_extract(i.doc,'$.native_input_accepted')=1
-                    AND EXISTS(SELECT 1 FROM turns t WHERE t.id=json_extract(i.doc,'$.local_turn')
-                      AND t.status='running') THEN 'received'
+                    AND EXISTS(SELECT 1 FROM turns t
+                      JOIN conversation_entry_generations g ON g.session_id=t.session_id AND g.generation=t.execution_generation
+                      WHERE t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=i.session_id
+                        AND t.from_user_id=json_extract(i.doc,'$.human_id') AND t.status='running'
+                        AND t.execution_harness=json_extract(i.doc,'$.target_execution.harness')
+                        AND t.native_thread_id=json_extract(i.doc,'$.native_thread')) THEN 'received'
                 ELSE i.phase END,json_extract(i.doc,'$.local_turn')
             FROM interaction_instructions i WHERE i.id IN ({','.join('?' * len(named))})
               AND json_extract(i.doc,'$.human_id')=?''', (*named, self.human))}
