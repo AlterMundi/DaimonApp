@@ -698,6 +698,14 @@ async fn the_cut_notice_is_settled_with_the_turn_and_survives_every_crash() -> R
 /// still end in another cut, and then it is the one that is sent.
 #[tokio::test]
 async fn a_cut_notice_waits_while_its_message_goes_again() -> Result<()> {
+    // The sender that found it gone finishes before or after the next cut.
+    for late in [false, true] {
+        a_cut_notice_waits(late).await?;
+    }
+    Ok(())
+}
+
+async fn a_cut_notice_waits(late: bool) -> Result<()> {
     let fixture = Fixture::new(Unit::Gone, false)?;
     let id = fixture.root_id()?;
     fixture.sql.execute(
@@ -730,12 +738,16 @@ async fn a_cut_notice_waits_while_its_message_goes_again() -> Result<()> {
     store.topic_publication_parts(claimed.id, std::slice::from_ref(&claimed.body))?;
     goes("retained_unsent")?;
     assert!(!store.topic_publication_reserve(claimed.id, 0)?);
-    store.topic_publication_finish(claimed.id)?;
-    assert_eq!(row()?, "ready");
-    for phase in ["retained_unsent", "submitting", "steering", "queued"] {
-        goes(phase)?;
-        assert!(store.topic_publication_claim(fixture.key, 100)?.is_none());
-        assert_eq!(row()?, "ready", "{phase}");
+    if late {
+        goes("queued")?;
+    } else {
+        store.topic_publication_finish(claimed.id)?;
+        assert_eq!(row()?, "ready");
+        for phase in ["retained_unsent", "submitting", "steering", "queued"] {
+            goes(phase)?;
+            assert!(store.topic_publication_claim(fixture.key, 100)?.is_none());
+            assert_eq!(row()?, "ready", "{phase}");
+        }
     }
 
     // Its next turn is cut too.
@@ -764,6 +776,10 @@ async fn a_cut_notice_waits_while_its_message_goes_again() -> Result<()> {
     )?;
     assert_eq!(fixture.phase(&id)?, TransportPhase::Uncertain);
     assert_eq!(fixture.notices()?, told);
+    if late {
+        store.topic_publication_finish(claimed.id)?;
+        assert_eq!(row()?, "ready");
+    }
     survives_every_crash_point(&fixture.sql, fixture.key)?;
 
     // Taken by a turn, it needs none.
@@ -774,6 +790,216 @@ async fn a_cut_notice_waits_while_its_message_goes_again() -> Result<()> {
     )?;
     assert!(store.topic_publication_claim(fixture.key, 100)?.is_none());
     assert_eq!(row()?, "retired");
+    Ok(())
+}
+
+/// What happens to a topic's message whose notice is being sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Turn {
+    /// Its owner proves it unsent and it is on its way again.
+    Again,
+    /// The turn that had it is cut.
+    Cut,
+    /// A turn answers it.
+    Taken,
+}
+
+/// What a sender does with the notice, one store call each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sender {
+    Claim,
+    Reserve,
+    /// Telegram's answer arrives, if anything was reserved.
+    Answered,
+    Finish,
+    Release,
+}
+
+/// How Telegram answers a send that was reserved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    Sent,
+    Unknown,
+    /// It proves that nothing was sent.
+    CoolingDown,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    Message(Turn),
+    Sender(Sender),
+}
+
+/// Every order of both, each keeping its own.
+fn interleaved(message: &[Turn], sender: &[Sender]) -> Vec<Vec<Event>> {
+    let with = |first: Event, rest: Vec<Vec<Event>>| {
+        rest.into_iter()
+            .map(move |rest| [vec![first], rest].concat())
+            .collect::<Vec<_>>()
+    };
+    match (message, sender) {
+        ([], []) => vec![vec![]],
+        ([], [next, rest @ ..]) => with(Event::Sender(*next), interleaved(&[], rest)),
+        ([next, rest @ ..], []) => with(Event::Message(*next), interleaved(rest, &[])),
+        ([turn, turns @ ..], [step, steps @ ..]) => [
+            with(Event::Message(*turn), interleaved(turns, sender)),
+            with(Event::Sender(*step), interleaved(message, steps)),
+        ]
+        .concat(),
+    }
+}
+
+/// A notice that was never sent is not retired while its original is uncertain
+/// or on its way again, and one that was sent, or may have been, is not sent
+/// again: in every order of the message with the steps of a sender.
+#[tokio::test]
+async fn every_order_of_a_topics_message_and_its_sender_tells_it_once() -> Result<()> {
+    use Sender::*;
+    use Turn::*;
+    let fixture = Fixture::new(Unit::Gone, false)?;
+    let id = fixture.root_id()?;
+    fixture.sql.execute(
+        "UPDATE interaction_instructions SET doc=json_set(doc,'$.origin.message_id',41) WHERE id=?1",
+        [&id],
+    )?;
+    fixture.recover().await?;
+    let store = &fixture.app.shared.store;
+    let sql = &fixture.sql;
+    sql.pragma_update(None, "synchronous", "OFF")?;
+    let is = |phase: &str| {
+        sql.execute(
+            "UPDATE interaction_instructions SET phase=?2,
+               doc=json_set(doc,'$.phase',?2,'$.local_turn',?3) WHERE id=?1",
+            params![id, phase, fixture.local],
+        )
+    };
+    let cut = || -> Result<()> {
+        is("uncertain")?;
+        store.test_cut_notice(&id, 100, fixture.local)
+    };
+    // The phase of the notice, and whether a part of it was reserved.
+    let row = || -> Result<(String, bool)> {
+        Ok(sql.query_row(
+            "SELECT p.phase,EXISTS(SELECT 1 FROM topic_publication_parts x
+               WHERE x.publication=p.id AND x.phase<>'ready')
+             FROM topic_publications p WHERE p.kind='uncertain_original_notice'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    };
+    let mut failed = Vec::new();
+    let mut orders = 0;
+    for message in [
+        &[Again, Cut][..],
+        &[Again, Taken],
+        &[Again, Cut, Again, Cut],
+        &[Again, Cut, Again, Taken],
+    ] {
+        // The second is a sender that stops before it has an answer.
+        for sender in [
+            &[Claim, Reserve, Answered, Finish, Release][..],
+            &[Claim, Reserve, Release],
+        ] {
+            for order in interleaved(message, sender) {
+                for answer in [Answer::Sent, Answer::Unknown, Answer::CoolingDown] {
+                    orders += 1;
+                    sql.execute_batch(
+                        "DELETE FROM topic_publication_parts;
+                         DELETE FROM topic_publications WHERE kind='uncertain_original_notice';
+                         DELETE FROM integrator_stream
+                          WHERE json_extract(doc,'$.kind')='uncertain_original_notice';",
+                    )?;
+                    cut()?;
+                    let mut told = 0_usize;
+                    let mut held = None;
+                    let (mut sending, mut cooling) = (false, false);
+                    let mut wrong = None;
+                    // The oldest text is the only one, so a claim says nothing new.
+                    let claim = || -> Result<Option<i64>> {
+                        let Some(claimed) = store.topic_publication_claim(fixture.key, 100)? else {
+                            return Ok(None);
+                        };
+                        store.topic_publication_parts(claimed.id, &[claimed.body])?;
+                        Ok(Some(claimed.id))
+                    };
+                    let mut now = Cut;
+                    for event in &order {
+                        match event {
+                            Event::Message(turn) => {
+                                now = *turn;
+                                match turn {
+                                    Again => drop(is("retained_unsent")?),
+                                    Cut => cut()?,
+                                    Taken => drop(is("accepted")?),
+                                }
+                            }
+                            Event::Sender(Claim) => held = claim()?,
+                            Event::Sender(step) => {
+                                let Some(id) = held else { continue };
+                                match step {
+                                    Reserve => {
+                                        sending = store.topic_publication_reserve(id, 0)?;
+                                        told += usize::from(sending);
+                                    }
+                                    Answered if !sending => {}
+                                    Answered => match answer {
+                                        Answer::CoolingDown => {
+                                            store.topic_publication_retry(id, 0)?;
+                                            cooling = true;
+                                            told -= 1;
+                                        }
+                                        _ => store.topic_publication_receipt(
+                                            id,
+                                            0,
+                                            (answer == Answer::Sent).then_some(900),
+                                            false,
+                                        )?,
+                                    },
+                                    // After a cooldown the drain only releases.
+                                    Finish if cooling => {}
+                                    Finish => store.topic_publication_finish(id)?,
+                                    _ => store.topic_publication_release(id)?,
+                                }
+                            }
+                        }
+                        let (phase, reserved) = row()?;
+                        if now != Taken && !reserved && phase == "retired" {
+                            wrong.get_or_insert(format!("retired unsent at {event:?}"));
+                        }
+                    }
+                    // The next wakes.
+                    for _ in 0..2 {
+                        if let Some(id) = claim()? {
+                            if store.topic_publication_reserve(id, 0)? {
+                                told += 1;
+                                store.topic_publication_receipt(id, 0, Some(901), false)?;
+                            }
+                            store.topic_publication_finish(id)?;
+                        }
+                    }
+                    if told > 1 || (now == Cut && told == 0) {
+                        wrong.get_or_insert(format!("told {told} times"));
+                    }
+                    let (phase, _) = row()?;
+                    if matches!(phase.as_str(), "ready" | "publishing") {
+                        wrong.get_or_insert(format!("left {phase}"));
+                    }
+                    if shown(sql)?.len() != 1 {
+                        wrong.get_or_insert("not shown once in the app".into());
+                    }
+                    if let Some(wrong) = wrong {
+                        failed.push(format!("{wrong}: {answer:?} {order:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {orders}:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
     Ok(())
 }
 

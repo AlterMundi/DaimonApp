@@ -1479,7 +1479,9 @@ written.
 
 A topic's original can go on its way again after its cut, when the owner proves
 that its session never received it. A notice not sent yet then waits: it is
-sent if that turn is cut too, and retired if a turn takes the message.
+sent if that turn is cut too, and retired if a turn takes the message. This
+holds at every step of a sender: one that was refused the send keeps the notice
+if the message is uncertain again when it finishes.
 
 `input reconcile-claude-terminated-writer INSTRUCTION`
 accepts the same proof (a failed turn, its unit gone and its broker's socket

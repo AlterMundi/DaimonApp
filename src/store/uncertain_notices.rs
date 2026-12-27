@@ -255,6 +255,13 @@ pub(super) fn general_on(
 }
 
 impl Store {
+    /// The notice of a cut, as the settlement writes it.
+    #[cfg(test)]
+    pub(crate) fn test_cut_notice(&self, id: &str, human: i64, local: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        routed_on(&conn, id, human, local, Cause::Cut, &Default::default())
+    }
+
     /// The original is uncertain and has its durable notice, of this turn or of
     /// one before it.
     pub(crate) fn uncertain_notice_retained(&self, id: &str) -> Result<bool> {

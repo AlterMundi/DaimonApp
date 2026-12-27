@@ -1691,10 +1691,16 @@ impl Store {
     }
 
     /// What was not sent is retired, except the notice of a message that no turn
-    /// is known to have taken: it went on its way between the claim and the send.
+    /// is known to have taken: it went on its way between the claim and the send,
+    /// and may even be back when this is read.
     pub fn topic_publication_finish(&self, id: i64) -> Result<()> {
+        // It can be claimed now, or waits.
+        let uncertain_notice_owed = format!(
+            "p.kind='uncertain_original_notice' AND ({NOTICE_WAITS}
+              OR EXISTS(SELECT 1 FROM turns t WHERE t.id=p.local_turn AND {UNCERTAIN_NOTICE_SCOPE}))"
+        );
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(&format!("UPDATE topic_publications AS p SET phase=CASE WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase IN ('sending','uncertain')) THEN 'uncertain' WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase='rejected') THEN 'rejected' WHEN NOT EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase!='sent') THEN 'sent' WHEN p.kind='turn_failure_notice' AND p.source LIKE 'original:%' AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=substr(p.source,10) AND {DEBT}) THEN 'ready' WHEN p.kind='uncertain_original_notice' AND {NOTICE_WAITS} THEN 'ready' ELSE 'retired' END WHERE id=?1 AND phase='publishing' AND instance_id=?2"),params![id,&self.instance_id])?;
+        conn.execute(&format!("UPDATE topic_publications AS p SET phase=CASE WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase IN ('sending','uncertain')) THEN 'uncertain' WHEN EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase='rejected') THEN 'rejected' WHEN NOT EXISTS(SELECT 1 FROM topic_publication_parts x WHERE x.publication=?1 AND x.phase!='sent') THEN 'sent' WHEN p.kind='turn_failure_notice' AND p.source LIKE 'original:%' AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=substr(p.source,10) AND {DEBT}) THEN 'ready' WHEN {uncertain_notice_owed} THEN 'ready' ELSE 'retired' END WHERE id=?1 AND phase='publishing' AND instance_id=?2"),params![id,&self.instance_id])?;
         Ok(())
     }
 
