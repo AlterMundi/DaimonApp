@@ -9,6 +9,12 @@ permissions:
 concurrency:
   group: telecodex-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+# The repository ruleset "master: CI green before a merge" requires these jobs by
+# name: scope, matrix-execution, matrix-host, routing-evaluation, deploy-tool,
+# speech-rendering, activity, audio, text, core, core-dependencies,
+# v1-acceptance, dashboard, and ledger of core-forward-port.yml. `text` and
+# `v1-acceptance` answer for the jobs they need. Renaming or removing one here
+# holds every merge until the ruleset names it too. Nobody bypasses it.
 jobs:
   scope:
     runs-on: ubuntu-latest

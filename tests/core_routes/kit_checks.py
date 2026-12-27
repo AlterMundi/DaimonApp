@@ -4684,6 +4684,8 @@ def k95(route, extra=()):
         else:
             switches = json.loads((state / 'claude-switches.json').read_text())
             assert switches.get('CLAUDE_CODE_DISABLE_FAST_MODE') == '1', switches
+            assert switches.get('CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK') == '1', switches
+            assert switches.get('CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK') == '1', switches
             argv = json.loads((state / 'claude-argv.json').read_text())
             flat = [x for a in argv for x in (a.split('=', 1) if a.startswith('--settings=') else [a])]
             settings = flat[flat.index('--settings') + 1] if '--settings' in flat else None
