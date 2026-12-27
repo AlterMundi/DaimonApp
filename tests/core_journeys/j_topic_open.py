@@ -927,8 +927,8 @@ def o10():
         h.used('core-two')
         ask(x, h, 60, 'the third time', times=3)
         refused = json.loads((h.state / 'daimon-t60/release.json').read_text())['refused']
-        counts = {'release': h.release_of('t60'), 'alerts': h.told(), 'why': 'a store of later' in refused['why'], 'stopped': refused['stopped']}
-        assert counts == {'release': ['core-one'] * 3, 'alerts': [], 'why': True, 'stopped': False}, counts
+        counts = {'release': h.release_of('t60'), 'alerts': h.told(), 'why': 'a store of later' in refused['why']}
+        assert counts == {'release': ['core-one'] * 3, 'alerts': [], 'why': True}, counts
         report('O10 one whose entry is gone opens again, and never on a release that cannot take its state', counts)
 
 

@@ -211,7 +211,10 @@ class Case(unittest.TestCase):
         # One day of ticks, one each minute.
         for what, answer, posts, end, words in (
                 ('taken', None, 1, 'said', 'the person was told'), ('lost', lambda: lost, 1, 'unknown', 'not known whether the person was told'),
-                ('502', lambda: self.refused(502, b'{}'), 1, 'unknown', 'not known whether the person was told'), ('gone', gone, 1, 'gone', None),
+                ('502', lambda: self.refused(502, b'{}'), 1, 'unknown', 'not known whether the person was told'),
+                # Telegram itself has not the word of a relay.
+                ('not of a relay', lambda: self.refused(502, b'{"relay": "not_sent"}'), 1, 'unknown', 'not known whether the person was told'),
+                ('says it otherwise', lambda: self.refused(502, b'{"not_sent": false}'), 1, 'unknown', 'not known whether the person was told'), ('gone', gone, 1, 'gone', None),
                 ('closed', closed, open_topic.POSTS, 'refused', 'was NOT told'), ('limited', limit, 24 * 3600 // 720, None, 'not told yet'), ('no net', lambda: off, 1440, None, 'not told yet')):
             host, at, record, clock, flagged = self.host(), self.at(), NEW('100:60', 'Garden'), [1000000.0], []
             record['state'] = 'failed'
@@ -230,6 +233,37 @@ class Case(unittest.TestCase):
                 self.assertEqual({c.args[1]['incident_id'] for c in publish.call_args_list}, {record['alert']['value']['incident_id']})
             else:
                 self.assertEqual((publish.call_count, record['alert'], record['state']), (0, None, 'gone'))
+
+    def test_what_start_topic_said_of_it_is_not_said_again(self):
+        """One that no release can take is neither opened again nor told as one that does not answer: its own start asks again. Also with its relay down."""
+        for told, says in ((True, 0), ('unknown', 0), (False, 1)):
+            host, at, record = self.host(), self.at(), {**NEW('100:60', 'Garden'), 'state': 'served', 'seen': 1}
+            (at / 'opening.json').write_text(json.dumps(record))
+            (at / 'release.json').write_text(json.dumps({'opened': 'core-old', 'silent': {'no': True, 'told': told}}))
+            with mock.patch.object(host, 'units', return_value={'daimon-t60'}), mock.patch.object(host, 'tell') as tell, mock.patch.object(host, 'open') as opens:
+                host.care('t60', {'conversation': '100:60', 'name': 'x'})
+            self.assertEqual((tell.call_count, opens.call_count), (says, 0), told)
+
+    def test_only_what_a_launcher_left_stopped_is_started_again(self):
+        """Neither what a person closed or stopped, nor what is of another `current`, nor one where the release before goes on."""
+        now = releases.current()
+        mark = {'release': now[0], 'since': now[1], 'why': 'w'}
+        cases = {'t60': ({'refused': {**mark, 'stopped': True}}, 'enabled', 'down', True), 't61': ({'refused': {**mark, 'stopped': True}}, 'disabled', 'down', False),
+                 't62': ({'silent': {'no': True}}, 'enabled', 'down', False), 't63': ({'refused': mark}, 'enabled', 'down', False),
+                 't64': ({'refused': {**mark, 'since': 1, 'stopped': True}}, 'enabled', 'down', False), 't65': ({'refused': {**mark, 'stopped': True}}, 'enabled', 'up', False)}
+        started = []
+        for name, (kept, *_) in cases.items():
+            (self.at(name) / 'release.json').write_text(json.dumps({'opened': 'core-old', **kept}))
+
+        def systemctl(what, unit):
+            if what == 'start':
+                started.append(unit)
+            return mock.Mock(stdout=cases[unit.removeprefix('daimon-')][1] + '\n')
+        host = self.host()
+        with mock.patch.object(releases, 'topics', lambda: [(n, self.at(n)) for n in cases]), mock.patch.object(open_topic, 'systemctl', systemctl), \
+                mock.patch.object(releases, 'state', lambda unit: cases[unit.removeprefix('daimon-')][2]):
+            host.left_stopped()
+        self.assertEqual((started, host.troubles), ([f'daimon-{n}' for n, c in cases.items() if c[3]], []))
 
     def test_one_that_ends_while_it_says_it_does_not_say_it_twice(self):
         host, at, record = self.host(), self.at(), NEW('100:60', 'Garden')

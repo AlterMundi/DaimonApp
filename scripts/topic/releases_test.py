@@ -121,8 +121,11 @@ class Case(unittest.TestCase):
         self.chosen()
         self.no['core-old'] = 'a store of later'
         self.points('core-old', 500)
-        self.assertEqual([self.chosen(), self.chosen()], [None, None])
-        self.assertEqual(releases.entry.call_count, 1)
+        for _ in range(2):
+            with self.assertRaisesRegex(start.Nobody, 'a store of later'):
+                self.chosen()
+        del self.no['core-old']  # it is repaired: the same question opens it
+        self.assertEqual(self.chosen(), 'core-old')
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):
@@ -158,15 +161,27 @@ class Case(unittest.TestCase):
         self.assertFalse((self.at / 'before').exists())
         releases.entry.assert_not_called()  # the entry that serves gives the alert
 
-    def test_with_nobody_who_can_take_it_it_stays_stopped_and_is_told_once(self):
+    def test_with_nobody_who_can_take_it_it_is_asked_again_until_somebody_can(self):
         releases.keep(self.at, {'opened': 'core-old'})
         self.points('core-new', 200)
         for _ in range(3):
             self.chosen()
         self.no['core-old'] = 'a store of later'
-        self.assertEqual([self.chosen(), self.chosen()], [None, None])
-        self.assertEqual(releases.entry.call_count, 1)
-        self.assertIn('a store of later', releases.record(self.at)['refused']['why'])
+        for _ in range(2):
+            with self.assertRaisesRegex(start.Nobody, 'a store of later.*3 tries'):
+                self.chosen()
+        self.assertNotIn('refused', releases.record(self.at))
+        del self.no['core-old']
+        self.assertEqual([self.chosen(), self.chosen()], ['core-old'] * 2)
+
+    def test_what_a_launcher_of_before_left_stopped_is_asked_as_any_other(self):
+        for no in ({}, {'core-old': 'x', 'core-new': 'y'}):
+            with self.subTest(no=no):
+                self.points('core-new', 200)
+                releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old', 'refused': {'release': 'core-new', 'since': 200, 'why': 'w', 'stopped': True}})
+                self.no = no
+                self.assertEqual(self.chosen(), 'core-old' if no else 'core-new')
+                self.assertFalse(releases.record(self.at).get('refused', {}).get('stopped'))
 
 
 class Answers(unittest.TestCase):
@@ -273,7 +288,9 @@ class Answers(unittest.TestCase):
                 self.instead.clear()
                 self.assertEqual(self.started(2), ['core-old'] * 2)
                 kept = releases.record(self.at)
-                self.assertEqual((kept['refused']['stopped'], kept['ran'], 'silent' in kept), (False, 'core-old', False))
+                self.assertEqual((kept['refused']['release'], kept['ran'], 'silent' in kept), ('core-new', 'core-old', False))
+                self.assertIn('start again', releases.json.loads(self.posts.call_args.args[0].data)['text'])
+                self.assertEqual(self.posts.call_count, 2)
 
     def test_what_is_open_keeps_the_topic_where_it_opened_and_a_silence_of_that_does_not_stop_it(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
@@ -282,7 +299,7 @@ class Answers(unittest.TestCase):
         self.instead = {('core-new', 'rollback-check'): self.times_out}
         # Not known: the tries of core-old, and then the one that opened here goes on. It is asked nothing of what it wrote itself.
         self.assertEqual(self.started(5), [1] * 3 + ['core-new'] * 2)
-        self.assertEqual((releases.record(self.at)['refused']['stopped'], self.count('not-opened')), (False, 0))
+        self.assertEqual((releases.record(self.at)['refused']['release'], self.count('not-opened')), ('core-old', 0))
         self.instead.clear()
         self.points('core-old', 300)  # set again
         self.assertEqual(self.started(2), ['core-new'] * 2)
@@ -307,14 +324,50 @@ class Answers(unittest.TestCase):
                 self.assertEqual(self.started(2), ['core-old'] * 2)
                 self.assertNotIn('silent', releases.record(self.at))
 
-    def test_a_certain_no_stops_it_and_says_so(self):
-        no = '{"ok": false, "state": 1, "error": "the conversation is on muse, which is not configured", "incompatible": true}'
+    def says(self, error, field=True):
+        text = releases.json.dumps({'ok': False, 'state': 1, 'error': error, 'incompatible': field})
+        return lambda: mock.Mock(returncode=1, stdout=text, stderr='')
+
+    def texts(self):
+        return [releases.json.loads(c.args[0].data)['text'] for c in self.posts.call_args_list]
+
+    def test_a_certain_no_is_said_once_for_each_cause_and_opens_once_it_is_over(self):
         releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
-        self.instead = {('core-old', 'takes-over'): lambda: mock.Mock(returncode=1, stdout=no, stderr='')}
-        self.assertEqual(self.started(2), [0, 0])
-        kept = releases.record(self.at)['refused']
-        self.assertTrue(kept['stopped'] and 'on muse' in kept['why'], kept)
-        self.assertEqual((self.count('not-opened'), self.count('takes-over')), (1, 1))
+        asked = ('core-old', 'takes-over')
+        self.instead = {asked: self.says('no adapter of a')}
+        self.assertEqual(self.started(3), [1] * 3)
+        self.assertEqual(sum(c.args[0] for c in start.time.sleep.call_args_list), 3 * 600)
+        self.assertEqual((self.count('not-opened'), self.count('takes-over'), self.count('keeps-ending')), (3, 3, 0))
+        [first] = self.texts()
+        self.assertTrue('cannot attend' in first and 'no adapter of a' in first, first)
+        with mock.patch.object(serves, 'ctl', lambda *_: 'active'):
+            said = serves.look(('t60', self.at))
+        self.assertTrue(said['state'].startswith('down: no release can take it') and 'The person was told' in said['why'], said)
+        # Another cause is said, and the first one, back again, is not. What is not known in between is not told at once.
+        for error, field, texts in (('b is not configured', True, 2), ('no adapter of a', True, 2), ('database is locked', False, 2), ('b is not configured', True, 2)):
+            self.instead = {asked: self.says(error, field)}
+            self.assertEqual((self.started(2), len(self.texts())), ([1] * 2, texts), error)
+        self.assertNotIn('refused', releases.record(self.at))
+        self.instead.clear()
+        self.assertEqual(self.started(2), ['core-old'] * 2)
+        self.assertEqual(len(self.texts()), 3)
+        self.assertIn('start again', self.texts()[-1])
+        self.assertNotIn('silent', releases.record(self.at))
+
+    def test_a_file_that_is_cut_and_put_back_opens_by_itself(self):
+        """What the reviewer did: the list of servers is cut, which nobody can judge, and then it is whole."""
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
+        for field in (False, True):  # also if a release took the cut for a no
+            with self.subTest(field=field):
+                self.instead = {('core-old', 'takes-over'): self.says('EOF while parsing a string', field)}
+                for _ in range(2):
+                    with self.assertRaises((releases.Silent, start.Nobody)):
+                        start.choose(self.at, releases.current())
+                self.assertEqual(self.started(2), [1, 1])
+                self.instead.clear()
+                kept = releases.record(self.at)
+                self.assertEqual(start.choose(self.at, releases.current()), 'core-old')
+                releases.keep(self.at, kept)
 
     def test_the_pause_grows_to_its_longest_and_ends_with_use_and_with_an_answer(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
@@ -356,6 +409,8 @@ class Answers(unittest.TestCase):
         off = urllib.error.URLError
         for n, (answer, posts, told) in enumerate((
                 (None, 1, True), *((a, 4, False) for a in (off(ConnectionRefusedError()), off(socket.gaierror()), says(429), says(502, b'{"ok": false, "relay": "not_sent"}'))),
+                *((says(*a), 1, 'unknown') for a in ((502, b'{"not_sent": false}'), (502, b'{"relay": "other", "why": "not_sent"}'), (502, b'["not_sent"]'), (502, b'"not_sent"'),
+                                                     (500, b'{"relay": "not_sent"}'), (502, b'{"relay": "not_sent"'))),
                 *((a, 1, 'unknown') for a in (says(502), says(500), http.client.RemoteDisconnected('x'), http.client.BadStatusLine('x'), ConnectionResetError(), TimeoutError(),
                                               off(TimeoutError()))), (says(403), 1, 'refused'), (says(400), 1, 'refused'))):
             with self.subTest(n=n):

@@ -1,7 +1,7 @@
 """The release that serves each Topic. `current`, the link beside the releases, is the only place that names the one to serve; what a Topic has
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
-tried, one that did not open and is not tried again until `current` is set again, when the last starts were (`starts`), and how many in a row had no answer
-(`silent`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
+(`starts`), and that nothing could start, why, and what was said of it (`silent`). Read by start-topic, daimon-release and the scripts that open a Topic."""
 import http.client
 import json
 import os
@@ -35,7 +35,7 @@ def current():
 
 def topics():
     """[(name, directory)] of every Topic that has served: one that runs, was closed or is down. A model, which is files that others are made from,
-    never did, nor did one that did not open yet, which is of whoever opens it. One that was left stopped before any release opened here is one."""
+    never did, nor did one that did not open yet, which is of whoever opens it. One that no release could take before any opened here is one."""
     found = []
     for path in sorted(STATE.glob('daimon-*/entry.json')):
         at, name = path.parent, path.parent.name.removeprefix('daimon-')
@@ -44,7 +44,7 @@ def topics():
             kept = record(at)
         except (OSError, ValueError, KeyError):
             here, kept = (UNITS / f'{at.name}.service').exists(), None
-        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened') or kept.get('refused') or (at / 'before-current').exists()):
+        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened') or kept.get('refused') or kept.get('silent') or (at / 'before-current').exists()):
             found.append((name, at))
     return found
 
@@ -162,9 +162,19 @@ def not_taken(release, at, tmp=None):
         return str(e)
 
 
-def send(ask):
+def not_begun(code, body):
+    """Whether the relay of an entry says that nothing of it was sent (telegram_relay.py). Only its own word for it, as the entry reads it (telegram.rs,
+    `refused`): any other 502 may have arrived."""
+    try:
+        return code == 502 and json.loads(body)['relay'] == 'not_sent'
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def send(ask, relay=False):
     """(whether it was sent, the code of the answer, its text) of one message for a Topic. `None` for the first where the answer was lost or is of one
-    that cannot know: it may have arrived, and nobody sends it again. Only what surely was not sent, or was refused, is `False`."""
+    that cannot know: it may have arrived, and nobody sends it again. Only what surely was not sent, or was refused, is `False`. `relay`: it goes by the
+    relay of an entry, and not to Telegram itself, which has no such word."""
     try:
         with urllib.request.urlopen(ask, timeout=20):
             return True, 200, b''
@@ -173,8 +183,7 @@ def send(ask):
             body = e.read()
         except (OSError, http.client.HTTPException):
             body = b''
-        # The relay of an entry says so where it knows (telegram_relay.py).
-        return (None if e.code >= 500 and b'"not_sent"' not in body else False), e.code, body
+        return (None if e.code >= 500 and not (relay and not_begun(e.code, body)) else False), e.code, body
     except urllib.error.URLError as e:
         return (False if isinstance(e.reason, (ConnectionRefusedError, socket.gaierror)) else None), None, b''
     except (OSError, http.client.HTTPException):

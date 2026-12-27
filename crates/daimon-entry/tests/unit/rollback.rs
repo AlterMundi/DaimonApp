@@ -66,7 +66,7 @@ fn only_what_was_looked_at_is_incompatible() {
                 "adapter": {{"program": "/none", "profile": "p"}}{more}}}"#,
             dir.path()
         );
-        std::fs::write(&at, body).unwrap();
+        std::fs::write(&at, &body).unwrap();
         takes_over(&at).unwrap_err()
     };
     let proved = |e: &Unfit| matches!(e, Unfit::Proved(_));
@@ -85,6 +85,18 @@ fn only_what_was_looked_at_is_incompatible() {
         matches!(&cut, Unfit::Unseen(w) if w.contains("settings")),
         "{cut:?}"
     );
+    std::fs::remove_file(dir.path().join("settings.json")).unwrap();
+    // The same configuration, cut wherever it may be, also after a key that this
+    // release does not know, says nothing. Whole again, it does.
+    config(r#", "of_a_later_release": 1"#);
+    let whole = std::fs::read(&at).unwrap();
+    for end in 0..whole.len() {
+        std::fs::write(&at, &whole[..end]).unwrap();
+        let cut = takes_over(&at).unwrap_err();
+        assert!(!proved(&cut), "cut at {end}: {cut:?}");
+    }
+    std::fs::write(&at, &whole).unwrap();
+    assert!(proved(&takes_over(&at).unwrap_err()));
     std::fs::remove_file(&at).unwrap();
     assert!(matches!(takes_over(&at), Err(Unfit::Unseen(_))));
 
@@ -104,8 +116,21 @@ fn only_what_was_looked_at_is_incompatible() {
     );
 }
 
-/// A store that another process holds, or that is cut, was not looked at; one
-/// whose documents this release does not know was.
+/// A list of servers that is cut names a file that is of nobody.
+#[test]
+fn a_document_that_is_cut_proves_nothing() {
+    let whole = br#"{"mcpServers": {"a": {"command": "{release}/bin/daimon-entry"}}}"#;
+    let read = |body: &[u8]| document::<serde::de::IgnoredAny>("list", body).map(drop);
+    assert_eq!(read(whole), Ok(()));
+    for end in 0..whole.len() {
+        assert!(matches!(read(&whole[..end]), Err(Unfit::Unseen(_))));
+    }
+    let later = document::<crate::settings::Chosen>("chosen", br#""later""#);
+    assert!(matches!(later, Err(Unfit::Proved(_))));
+}
+
+/// A store that another process holds, that is cut, or whose documents did not
+/// decode, which does not say whether they are whole, proves nothing.
 #[test]
 fn a_store_that_is_busy_is_not_known() {
     let dir = tempfile::tempdir().unwrap();
@@ -146,7 +171,7 @@ fn a_store_that_is_busy_is_not_known() {
         .unwrap();
     drop(writes);
     assert!(
-        matches!(look(&live), Err(Unfit::Proved(_))),
+        matches!(look(&live), Err(Unfit::Unseen(_))),
         "{:?}",
         look(&live)
     );

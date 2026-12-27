@@ -104,9 +104,8 @@ pub(crate) fn takes_over_cli(args: &[String]) -> i32 {
     i32::from(read.is_err())
 }
 
-/// What `takes-over` says. Only with `incompatible` is it a no: it stops a
-/// Topic that nobody else can take. Without it the release could not look, and
-/// is asked again (`scripts/topic/releases.py`).
+/// What `takes-over` says. Only with `incompatible` is it a no. Without it the
+/// release could not look (`scripts/topic/releases.py`).
 fn answer(read: &Result<(), Unfit>) -> Value {
     let mut said = json!({ "ok": read.is_ok(), "state": STATE, "error": null });
     if let Err(unfit) = read {
@@ -132,16 +131,6 @@ impl Unfit {
         let (Self::Proved(why) | Self::Unseen(why)) = self;
         why
     }
-
-    /// A document of the Topic that did not decode. One that is whole JSON
-    /// holds what this release does not know; one that is not may be cut.
-    fn decoding(what: &str, e: &serde_json::Error) -> Self {
-        let why = format!("{what}: {e}");
-        match e.classify() {
-            serde_json::error::Category::Data => Self::Proved(why),
-            _ => Self::Unseen(why),
-        }
-    }
 }
 
 impl From<String> for Unfit {
@@ -153,7 +142,6 @@ impl From<String> for Unfit {
 impl From<CoreError> for Unfit {
     fn from(e: CoreError) -> Self {
         match &e {
-            CoreError::Encoding(json) => Self::decoding("the store", json),
             CoreError::Store(why) => Self::Unseen(format!("{e}: {why}")),
             _ => Self::Unseen(e.to_string()),
         }
@@ -165,6 +153,15 @@ impl From<Unfit> for String {
         let (Unfit::Proved(why) | Unfit::Unseen(why)) = unfit;
         why
     }
+}
+
+/// A document of the Topic, read. One that is not a whole JSON document may be
+/// cut, or be written now: it proves nothing, whatever its start says. Only
+/// what is whole and is not of this form is a no.
+fn document<T: serde::de::DeserializeOwned>(what: &str, body: &[u8]) -> Result<T, Unfit> {
+    let why = |e: serde_json::Error| format!("{what}: {e}");
+    serde_json::from_slice::<serde::de::IgnoredAny>(body).map_err(why)?;
+    serde_json::from_slice(body).map_err(|e| Unfit::Proved(why(e)))
 }
 
 /// The files of the release that a text of the Topic names, as `{release}/X`,
@@ -187,7 +184,7 @@ fn missing(text: &str, release: &Path) -> Result<Vec<String>, String> {
 fn read_config(path: &Path) -> Result<Config, Unfit> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let body = daimon_core::release::resolved(body)?;
-    serde_json::from_slice(&body).map_err(|e| Unfit::decoding("bad config", &e))
+    document("bad config", &body)
 }
 
 /// What was chosen in the conversation, which a later release may have
@@ -195,9 +192,10 @@ fn read_config(path: &Path) -> Result<Config, Unfit> {
 fn chosen_reads(config: &Config) -> Result<(), Unfit> {
     let path = config.dir.join("settings.json");
     match std::fs::read(&path) {
-        Ok(body) => serde_json::from_slice::<crate::settings::Chosen>(&body)
-            .map(drop)
-            .map_err(|e| Unfit::decoding(&format!("settings {}", path.display()), &e)),
+        Ok(body) => {
+            document::<crate::settings::Chosen>(&format!("settings {}", path.display()), &body)
+                .map(drop)
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Unfit::Unseen(format!("settings {}: {e}", path.display()))),
     }
@@ -216,6 +214,7 @@ fn takes_over(path: &Path) -> Result<(), Unfit> {
         .filter_map(|a| a.mcp_servers.as_deref());
     for file in lists.chain([path]) {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        document::<serde::de::IgnoredAny>(&file.display().to_string(), text.as_bytes())?;
         if let Some(lost) = missing(&text, &release)?.first() {
             let file = file.display();
             return Err(Unfit::Proved(format!(

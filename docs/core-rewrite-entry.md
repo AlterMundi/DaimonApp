@@ -1494,16 +1494,22 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 - **One that does not open** in three tries goes back by itself to the last
   that opened, with one alert (`release_refused`), and is not tried again until
   `current` is set again. The last that opened goes on at once if it wrote the store last. Otherwise it is asked whether it reads the Topic,
-  and the one that wrote the store what it left. If neither can take the Topic it stays stopped, with
-  the alert. `status` and `/v1/health` (`release`) say `did not open`.
+  and the one that wrote the store what it left. If neither can take the Topic it does not attend, with
+  the alert, and the same is asked again. `status` and `/v1/health` (`release`) say `did not open`.
 - **An answer is yes, no or not known.** Only a whole one is a yes or a no: a program that does not run, that takes over 60 seconds, or that says
   what is none is *not known*. That one could not look (a busy store, a copy that failed) is
   *not known* too. A no is what was read and proved: of `takes-over`, an error with `incompatible: true`; of `rollback-check`, a list of what it left. An error
   without that field, which is all that a release from before it says, is *not known*; that goes when no older one is installed.
-  *Not known* never stops a Topic: `start-topic` ends with 1 after 30 seconds, and systemd starts it again,
-  without an end. Of a release that is tried it is one of the three tries. After five in a row (7.5 minutes where the first question has no answer; 18 at the very most) there is one alert
-  (`entry_ends`), which says how to choose another release, and one message in the Topic, noted before it is sent: only one that surely was not sent is sent again, and one that may
-  have arrived is never said to have been told, neither there nor in `status`. From then on the pause doubles up to ten minutes; `use` ends it, and an answer begins all of it again (`silent` in `release.json`). Questions are asked only at a crossing: a release
+  A document of the Topic that is not whole JSON (a list of servers that is cut) proves nothing, and neither does a store that does not decode.
+- **Neither ends a Topic for good.** With no release that can take it, or where that is not known, `start-topic` starts nothing, waits and ends with 1; systemd starts
+  it again, and it asks the same, without an end: once what was wrong is repaired the Topic opens by itself. After a no it waits ten minutes, and tells it at once
+  (`release_refused`). What is not known is asked again after 30 seconds; of a release that is tried it is one of the three tries. After five in a row (7.5 minutes where
+  the first question has no answer; 18 at the very most) it is told too (`entry_ends`, which says how to choose another release), and from then on the pause doubles up to
+  the same ten minutes. `use` ends the pause. The alert stays open until the Topic opens. The person reads one message in the Topic for each thing that is wrong, with its
+  reason, and one when it starts again. A message is noted before it is sent: only one that surely was not sent (it made no connection, Telegram's limit, or the
+  relay's own `relay: not_sent`) is sent again, and one that may have arrived is never said to have been told, neither there nor in `status` (`silent` in `release.json`).
+  What a person stopped or closed is not asked: its unit does not run, and nothing here starts it. A Topic that a launcher from before this left stopped
+  (`stopped` in `refused`, which nothing writes any more) is started by the next tick of `open_topic.py`, if its unit is still enabled. Questions are asked only at a crossing: a release
   is never asked about what it wrote itself, so an ordinary restart asks none.
   The 60 seconds: on a made store of 100 MB and 94,000 records, larger than the largest one that is served (90 MB), with four times more work than
   CPUs on the host, `takes-over` takes 3.5 to 4.8 seconds and `rollback-check` 6.7 to 7.5; the time grows with the store, so one eight times as large still fits.
@@ -1512,7 +1518,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 - **A relay that does not come up** later, in the release that already opened, keeps nothing down: the entry serves without
   it, and after a minute there is one alert (`relay_down`), until it is back.
 - **`status`** counts the Topics on another release, those that did not open, those that are down (they do not run or do not
-  answer, and nobody closed them) and those that are stopped with nobody who can take them, also when the first crossing left them so. Whoever watches the host reads those counts (`--json`).
+  answer, and nobody closed them), which are also those that no release can take, and says why, also when the first crossing left them so. Whoever watches the host reads those counts (`--json`).
 - **One that has not crossed** after a day has one alert (`release_behind`), with
   what it waits for. It is never forced, and it goes on working.
 - **What outlives a crossing**: whatever runs in a session or unit of its own
