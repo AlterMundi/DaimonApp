@@ -597,6 +597,16 @@ class Which(unittest.TestCase):
         self.moves.prove(r, {'at': 1000})
         return json.loads((at / 'move.json').read_text())['scenario']
 
+    def part(self, state):
+        """How the second part of the answer stands now."""
+        with contextlib.closing(sqlite3.connect(self.at / 'daimon-t60/core/core.sqlite')) as db, db:
+            db.execute("UPDATE docs SET body = json_set(body, '$.state', json(?)) WHERE id = 'd01'", (json.dumps(state),))
+
+    def again(self, **more):
+        r = self.record(60, **more)
+        self.moves.prove(r, {'at': 1000})
+        return r['scenario']
+
     def test_one_that_moved_is_well_with_one_answer_and_else_its_class_stops(self):
         self.assertEqual(self.proved(1), 'passed')
         self.assertEqual(self.proved(0), 'runs')
@@ -625,6 +635,19 @@ class Which(unittest.TestCase):
                 db.execute("UPDATE docs SET body = json_set(body, '$.state', json(?)) WHERE kind = 'delivery'", (json.dumps(state),))
             self.moves.after(r, {'at': 1000})
             self.assertEqual(r['scenario'], 'passed')
+            r['scenario'] = 'unconfirmed'
+        # A part that is sent again, or that nobody will send, is not confirmed: neither at first nor when it is looked at again.
+        self.alone = False
+        for state in ('pending', 'sending', 'dismissed'):
+            self.assertEqual(self.proved(1, delivery='uncertain', ended=1), 'unconfirmed')
+            self.part({'state': 'resolved', 'action': 'dismissed'} if state == 'dismissed' else {'state': state})
+            self.moves.after(r, {'at': 1000})
+            self.assertEqual(r['scenario'], 'unconfirmed', state)
+            soon, late = (self.again(ended=e) for e in (time.time(), 1))
+            self.assertEqual((soon, late), ('unconfirmed' if state == 'dismissed' else 'runs', 'unconfirmed'), state)
+            self.part({'state': 'published'})
+            self.moves.after(r, {'at': 1000})
+            self.assertEqual(r['scenario'], 'passed', state)
             r['scenario'] = 'unconfirmed'
         # No answer, two, or one of a turn that did not complete: as before.
         self.alone = True
