@@ -120,6 +120,23 @@ pub fn addressed(project: &str, text: &str) -> String {
     format!("{LINE}{project}]\n{text}")
 }
 
+/// Whether a conversation that `has` this project, or none yet, may be given
+/// this one: its project is for good.
+///
+/// # Errors
+/// It may not, and why.
+pub fn stays(conversation: &str, has: Option<&str>, given: Option<&str>) -> Result<(), String> {
+    match has {
+        Some(has) if given != Some(has) => {
+            let given = given.map_or("none".into(), |p| format!("project {p}"));
+            Err(format!(
+                "{conversation} is for project {has}, for good, and its settings give it {given}: nothing was changed. Give it project {has} there again; work of another project has its own conversation"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The project a request's first line names, if it does.
 #[must_use]
 pub fn asked_about(text: &str) -> Option<&str> {

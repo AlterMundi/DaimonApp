@@ -49,6 +49,7 @@ class Node:
     core = {}  # the entry's `core` settings, for a journey that changes them
     own = {}  # by name, settings of one entry
     more = {}  # other settings of the entry
+    projects = {}  # its projects.json
     harness, adapter = 'reference', {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey', 'args': []}
 
     def __init__(self, root, bot, flag, thread, name):
@@ -83,6 +84,8 @@ class Node:
             'status': '127.0.0.1:0', 'ready_file': str(root / 'ready.json'),
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             **({'core': self.core} if self.core else {}), **self.more, **self.own.get(name, {})}))
+        if self.projects:
+            (root / 'projects.json').write_text(json.dumps(self.projects))
         self.start()
 
     def start(self):

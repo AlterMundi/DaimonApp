@@ -17,13 +17,15 @@
 //! - `POST /v1/set-aside` `{conversation}`: sets the conversation kept for
 //!   one project aside, before an earlier release takes over
 //!   ([`daimon_core::Core::set_aside`]); `rollback-check` names which.
+//!   `--all` for a conversation is every one with open work, and `--back`
+//!   takes back what is aside, as each start does.
 //! - `session`: the one the operator saw; another one now is refused, so a
 //!   request sent again acts once.
 //! - `daimon-entry sessions CONFIG...`, `daimon-entry bind CONFIG --to
 //!   SESSION --reason TEXT [--session ID]`, `daimon-entry cd CONFIG PATH
-//!   [--session ID]`, `daimon-entry set-aside CONFIG CONVERSATION`: the same requests to the running entry of a config,
-//!   found by its `ready_file`. `--all-stopped` for a conversation is every one of a
-//!   topic whose entry is stopped, for `start-topic`.
+//!   [--session ID]`, `daimon-entry set-aside CONFIG CONVERSATION`: the same
+//!   requests to the running entry of a config, found by its `ready_file`.
+//!   `set-aside CONFIG --all` is done in the store itself where no entry runs.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -134,6 +136,14 @@ pub(crate) fn serve(
 fn act(host: &mut Host, conv: &ConversationId, asked: Asked) -> Result<Value, CoreError> {
     let now = daimon_core::ids::Timestamp::now();
     if let Asked::SetAside { conversation } = &asked {
+        match conversation.as_str() {
+            "--all" => return all_aside(&mut host.core, conv, now),
+            "--back" => {
+                host.core.bring_back(now)?;
+                return Ok(json!({ "back": conv }));
+            }
+            _ => {}
+        }
         let of = |p: &daimon_core::ProjectView| &p.conversation == conversation;
         if !host.core.projects_of(conv).iter().any(of) {
             return Err(CoreError::UnknownConversation(conversation.clone()));
@@ -205,7 +215,7 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
         let how = match name {
             "bind" => "bind <config.json> --to SESSION --reason TEXT [--session ID]",
             "cd" => "cd <config.json> PATH [--session ID]",
-            "set-aside" => "set-aside <config.json> CONVERSATION | --all-stopped",
+            "set-aside" => "set-aside <config.json> CONVERSATION | --all | --back",
             _ => "sessions <config.json>...",
         };
         (2, format!("usage: daimon-entry {how}"))
@@ -219,8 +229,8 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
         let [conversation] = rest else {
             return Err(usage());
         };
-        if conversation == "--all-stopped" {
-            return all_aside(config).map_err(|e| (1, e));
+        if let Some(done) = in_the_store(config, conversation).map_err(|e| (1, e))? {
+            return Ok(done);
         }
         return ask(
             config,
@@ -254,26 +264,37 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
     settled(config, &body["workspace"], asked)
 }
 
-/// Sets every conversation kept for a project aside, with the entry stopped: a
-/// release that did not open leaves the topic to the one before it, which does
-/// not know them (`scripts/topic/start-topic`).
-fn all_aside(config: &str) -> Result<String, String> {
-    let config = crate::Config::read(std::path::Path::new(config))?;
-    if std::net::TcpStream::connect(config.status.as_str()).is_ok() {
-        return Err("the entry runs: name the conversation".into());
+/// Sets every conversation kept for a project aside that has open work.
+fn all_aside(core: &mut Core, home: &ConversationId, now: Timestamp) -> Result<Value, CoreError> {
+    let open: Vec<_> = core.project_work(home).into_iter().map(|w| w.0).collect();
+    for id in &open {
+        core.set_aside(now, id)?;
     }
-    let path = config.dir.join("core.sqlite");
-    let store = daimon_core::Store::open(&path).map_err(|e| e.to_string())?;
-    let mut core = Core::open(store, crate::core_config(&config), Timestamp::now())
-        .map_err(|e| e.to_string())?;
+    Ok(json!({ "set_aside": open }))
+}
+
+/// `--all` and `--back` where no entry runs, holding its place meanwhile; the
+/// next start takes back what is aside. None: one runs, and is asked.
+fn in_the_store(config: &str, conversation: &str) -> Result<Option<String>, String> {
+    if !["--all", "--back"].contains(&conversation) {
+        return Ok(None);
+    }
+    let config = crate::Config::read(Path::new(config))?;
+    let key = daimon_engine_flag::ConversationKey::new(&config.conversation.id);
+    let Ok(_writer) = crate::writer_lock(&config.flag_store, &key) else {
+        return Ok(None);
+    };
     let home = ConversationId::new(&config.conversation.id);
-    let open = core.project_work(&home);
-    for (id, _) in &open {
-        core.set_aside(Timestamp::now(), id)
-            .map_err(|e| e.to_string())?;
+    if conversation == "--back" {
+        return Ok(Some(json!({ "back": home }).to_string()));
     }
-    let ids: Vec<&str> = open.iter().map(|(id, _)| id.as_str()).collect();
-    Ok(json!({ "set_aside": ids }).to_string())
+    let store = daimon_core::Store::open(&config.dir.join("core.sqlite"));
+    let store = store.map_err(|e| e.to_string())?;
+    let now = Timestamp::now();
+    let mut core =
+        Core::open(store, crate::core_config(&config), now).map_err(|e| e.to_string())?;
+    let done = all_aside(&mut core, &home, now).map_err(|e| e.to_string())?;
+    Ok(Some(done.to_string()))
 }
 
 /// Waits for the harness to confirm a move.

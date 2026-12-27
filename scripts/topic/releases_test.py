@@ -49,7 +49,7 @@ class Case(unittest.TestCase):
         (self.at / 'core/core.sqlite').write_text('x')
         self.points('core-old', 100)
         self.no, self.asked = {}, []  # release: why it does not take the Topic; who was asked, and of whose store
-        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'not_taken', self.asks),
+        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'takes', self.asks),
                                 (releases, 'entry', mock.Mock(return_value=mock.Mock(returncode=0)))):
             patch = mock.patch.object(of, name, value)
             patch.start()
@@ -57,7 +57,7 @@ class Case(unittest.TestCase):
 
     def asks(self, release, _, wrote=None, tmp=None):  # noqa: ARG002
         self.asked.append((release, wrote))
-        return self.no.get(release)
+        return self.no.get(release), release
 
     def points(self, release, since):
         (self.root / 'current').unlink(missing_ok=True)
@@ -164,6 +164,175 @@ class Case(unittest.TestCase):
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
         self.assertEqual(releases.entry.call_count, 1)
         self.assertIn('a store of later', releases.record(self.at)['refused']['why'])
+
+
+class Answers(unittest.TestCase):
+    """What the releases say is yes, no, or not known. `core-old` is from before the conversations of projects, and `core-new` knows them. Only their
+    programs are stood in for."""
+
+    def setUp(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.root = pathlib.Path(held.name)
+        self.at = self.root / 'daimon-t60'
+        self.at.mkdir()
+        (self.at / 'entry.json').write_text('{"conversation": {"id": "100:60"}, "telegram": "http://127.0.0.1:9/bot"}')
+        for d in ('core-old', 'core-new'):
+            (self.root / d).mkdir()
+        self.points('core-new', 100)
+        self.instead, self.open, self.asked = {}, False, []  # what one says in place of its answer; whether a project has open work; what was asked
+        self.posts = mock.MagicMock()
+        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'STATE', self.root), (releases, 'topics', lambda: [('t60', self.at)]),
+                                (releases, 'entry', self.entry), (start, 'relay_runs', lambda *_: True), (start, 'say', mock.Mock()),
+                                (start.time, 'sleep', mock.Mock()), (start.urllib.request, 'urlopen', self.posts), (serves, 'whole', lambda _: None)):
+            patch = mock.patch.object(of, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    points = Case.points
+
+    def entry(self, release, what, _, *args, **__):
+        self.asked.append((release, what, *args))
+        if instead := self.instead.get((release, what)):
+            return instead()
+        if what == 'set-aside':
+            self.open = args == ('--back',)
+        said = {'takes-over': {'ok': True, 'state': 1 + (release == 'core-new'), 'error': None},
+                'rollback-check': {'ok': not self.open, 'blockers': ['open work of a project'] * self.open}}.get(what, {'ok': True})
+        return mock.Mock(returncode=int(not said['ok']), stdout=releases.json.dumps(said), stderr='')
+
+    def started(self, times=1):
+        """What starts by the unit come to: the release that serves, or the code it ends with. systemd starts it again unless that is 0."""
+        ends = []
+        for _ in range(times):
+            ran = []
+            with mock.patch.object(start, 'become', lambda program, *_, ran=ran, **__: ran.append(program.parts[-3])):
+                code = start.main('t60')
+            ends.append(ran[0] if ran else code)
+        return ends
+
+    def count(self, what):
+        return sum(a[1] == what for a in self.asked)
+
+    @staticmethod
+    def times_out():
+        raise subprocess.TimeoutExpired('daimon-entry', releases.ANSWERS)
+
+    def test_only_a_whole_answer_is_one(self):
+        def cannot_run():
+            raise FileNotFoundError('daimon-entry')
+
+        def said(code, text):
+            return lambda: mock.Mock(returncode=code, stdout=text, stderr='')
+        none = [self.times_out, cannot_run, *(said(c, t) for c in (0, 1) for t in ('', 'Killed', '{}', '[]', 'null', '"x"', '{"ok": null}', '{"ok": 1}', '{"ok": "yes"}')),
+                said(0, '{"ok": false, "state": 1, "error": "x"}'), said(1, '{"ok": true, "state": 1}'), said(1, '{"ok": false, "state": 1}'), said(0, '{"ok": true}'),
+                said(0, '{"ok": true, "state": "2"}'), said(-9, '{"ok": true, "state": 1}')]
+        for n, instead in enumerate(none):
+            self.instead = {('core-old', 'takes-over'): instead}
+            with self.subTest(n=n), self.assertRaises(releases.Silent):
+                releases.takes('core-old', self.at)
+            self.assertIn('does not answer', releases.not_taken('core-old', self.at))
+        self.instead = {('core-old', 'takes-over'): said(1, '{"ok": false, "state": 1, "error": "bad config"}')}
+        self.assertEqual(releases.takes('core-old', self.at), ('core-old does not read this Topic: bad config', 'core-old'))
+        self.instead.clear()
+        self.assertEqual(releases.takes('core-old', self.at, 'core-new'), (None, None))
+        self.open = True
+        self.assertEqual(releases.takes('core-old', self.at, 'core-new'), ('core-new left what core-old cannot take: open work of a project', 'core-new'))
+        self.assertEqual(self.asked[-1], ('core-new', 'rollback-check', '--for', 1))
+
+    def test_a_silence_sets_nothing_aside_and_stops_nothing_however_long_it_is(self):
+        # core-new did not open in its tries: core-old is to go on.
+        for silent in (('core-old', 'takes-over'), ('core-new', 'rollback-check')):
+            with self.subTest(silent=silent):
+                releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
+                self.instead, self.open = {silent: self.times_out}, True
+                self.asked.clear()
+                self.posts.reset_mock()
+                self.assertEqual(self.started(4), [1] * 4)
+                self.assertEqual((self.count('keeps-ending'), self.posts.call_count), (0, 0))
+                self.assertEqual(self.started(3), [1] * 3)
+                self.assertEqual((self.count('set-aside'), self.count('not-opened'), self.posts.call_count), (0, 0, 1))
+                self.assertIn('5 times in a row', next(a[2] for a in self.asked if a[1] == 'keeps-ending'))
+                self.assertIn('cannot start', releases.json.loads(self.posts.call_args.args[0].data)['text'])
+                self.assertNotIn('refused', releases.record(self.at))
+                start.time.sleep.assert_called_with(start.PAUSE)
+                # An answer: what is open is set aside, by a no, and the count is over.
+                self.instead.clear()
+                self.assertEqual(self.started(2), ['core-old'] * 2)
+                kept = releases.record(self.at)
+                self.assertEqual((self.count('set-aside'), kept['refused']['stopped'], kept['ran'], 'silent' in kept), (1, False, 'core-old', False))
+
+    def test_silences_are_counted_in_a_row(self):
+        # The way back by `use` to the one that opened: nobody else is to take it.
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
+        for _ in range(3):
+            self.instead = {('core-new', 'takes-over'): self.times_out}
+            self.assertEqual(self.started(4), [1] * 4)
+            self.instead.clear()
+            self.assertEqual(self.started(), ['core-new'])
+            releases.keep(self.at, {**releases.record(self.at), 'ran': 'core-old'})
+        self.assertEqual((self.count('keeps-ending'), self.posts.call_count), (0, 0))
+
+    def test_one_that_could_not_be_told_in_the_topic_is_told_with_the_next(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
+        self.instead = {('core-new', 'takes-over'): self.times_out}
+        self.posts.side_effect = OSError
+        self.started(6)
+        self.posts.side_effect = None
+        self.started(3)
+        self.assertEqual(self.posts.call_count, 3)
+
+    def test_a_silent_new_release_has_its_tries(self):
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        self.instead = {('core-new', 'takes-over'): self.times_out}
+        self.assertEqual(self.started(5), [1] * 3 + ['core-old'] * 2)
+        self.assertIn('no answer', releases.record(self.at)['refused']['why'])
+        self.assertEqual([p.name for p in self.at.iterdir() if p.name != 'release.json'], ['entry.json'])
+
+    def test_no_release_is_asked_of_what_it_wrote_itself(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.instead = {(r, w): self.times_out for r in ('core-old', 'core-new') for w in ('takes-over', 'rollback-check')}
+        self.assertEqual((self.started(3), self.asked), (['core-new'] * 3, []))
+
+    def use(self, release):
+        out = io.StringIO()
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+        with contextlib.redirect_stdout(out), mock.patch.object(releases, 'half', lambda *_: {}):
+            try:
+                serves.use(release)
+            except SystemExit as e:
+                return f'{out.getvalue()}{e}'
+        return out.getvalue()
+
+    def test_use_of_the_one_before_leaves_nothing_for_it_to_know(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.open = True
+        self.assertIn('core-old serves now', self.use('core-old'))
+        self.assertIn(('core-new', 'set-aside', '--all'), self.asked)
+        self.assertFalse(self.open)
+
+    def test_a_topic_that_is_not_ready_stays_and_says_why(self):
+        for silent, why in ((lambda: mock.Mock(returncode=1, stdout='', stderr='the entry has no control_secret'), 'no control_secret'), (self.times_out, 'not known')):
+            self.points('core-new', 100)
+            releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+            self.instead, self.open = {('core-new', 'set-aside'): silent}, True
+            said = self.use('core-old')
+            self.assertRegex(said, f'(?s)t60 is not ready for core-old, and stays where it is.*{why}.*core-old serves now')
+
+    def test_one_that_the_switch_would_leave_stopped_holds_it(self):
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new'})
+        self.instead, self.open = {('core-new', 'set-aside'): lambda: mock.Mock(returncode=1, stdout='', stderr='refused')}, True
+        said = self.use('core-old')
+        self.assertRegex(said, '(?s)t60: core-new left what core-old cannot take.*Nothing changed')
+        self.assertEqual((self.root / 'current').readlink().name, 'core-new')
+
+    def test_what_was_set_aside_for_a_switch_that_failed_goes_on(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.open = True
+        (self.root / 'current.new').mkdir()
+        self.assertIn('Nothing changed', self.use('core-old'))
+        self.assertEqual((self.open, self.asked[-1]), (True, ('core-new', 'set-aside', '--back')))
 
 
 class Use(unittest.TestCase):

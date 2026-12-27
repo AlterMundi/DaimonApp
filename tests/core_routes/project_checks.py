@@ -96,6 +96,9 @@ class Project:
         return self.git('rev-parse', 'HEAD')
 
 
+FOUR = ('projects_registry', 'project', 'project_conversations', 'project_rest_ms')
+
+
 def served_by(route, listing, listed=True, **more):
     """A production entry with a route's real adapter over its fixture."""
     from j_direct import Node  # here, where the catalog's check reads which entry a case runs
@@ -103,7 +106,8 @@ def served_by(route, listing, listed=True, **more):
         'harness': route, 'adapter': routes.entry_adapter(BIN.resolve(), route)}
     return type('Served', (Node,), {
         **harness,
-        'more': {**({'projects_registry': str(listing.list)} if listed else {}), **more}})
+        'projects': {**({'projects_registry': str(listing.list)} if listed else {}), **{k: v for k, v in more.items() if k in FOUR}},
+        'more': {k: v for k, v in more.items() if k not in FOUR}})
 
 
 @contextlib.contextmanager
@@ -132,9 +136,9 @@ def entries(*served, listed=True):
 
 
 def records(node):
-    """What the native sessions of an entry were given."""
+    """What the native sessions of an entry were given; not what start-topic copied of them (`before`)."""
     found = []
-    for path in sorted(node.root.rglob('native-*.json')):
+    for path in sorted(p for p in node.root.rglob('native-*.json') if 'before' not in p.relative_to(node.root).parts):
         with contextlib.suppress(ValueError):
             found.append(json.loads(path.read_text()))
     return found

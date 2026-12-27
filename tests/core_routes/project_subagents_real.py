@@ -75,7 +75,7 @@ def nested(o, harness, model):
         del args[args.index('--profile'):][:2]
         node = type('Real', (Node,), {
             'harness': harness, 'adapter': {'program': program, 'profile': profile, 'args': args},
-            'more': {'projects_registry': str(project.list)}})(
+            'projects': {'projects_registry': str(project.list)}})(
                 root / 'beta', alpha.bot, alpha.flag_path, 20, 'Beta')
         try:
             # Another conversation asks: a person is owed words before any tool.

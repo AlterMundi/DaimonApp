@@ -34,6 +34,79 @@ use daimon_core::margin::{indented, name};
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use serde::Deserialize;
 
+/// The settings of projects of one conversation: `projects.json`, beside its
+/// `entry.json`. They live there alone, as an earlier release refuses a
+/// configuration with a setting that it does not know, and never looks at
+/// this file: the way back to it moves nothing.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    /// The host's projects (#1914): the owner's list (`daimon.projects/v1`)
+    /// every entry of the host reads. None: no work is given a project's
+    /// guide.
+    #[serde(default)]
+    pub projects_registry: Option<PathBuf>,
+    /// The project this conversation works for, of that list (#1784), for
+    /// good; none: it has none. One that worked already has its first once
+    /// nothing is open there, with a new native session; `/v1/health` names
+    /// what is open.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// How many turns may run at once here: the conversation's own and those
+    /// it keeps for projects together.
+    #[serde(default)]
+    pub project_conversations: Option<usize>,
+    /// How long the harness of a project's conversation stays up with
+    /// nothing to do.
+    #[serde(default)]
+    pub project_rest_ms: Option<u64>,
+}
+
+/// Where they are, and which.
+const FILE: &str = "projects.json";
+const SETTINGS: [&str; 4] = [
+    "projects_registry",
+    "project",
+    "project_conversations",
+    "project_rest_ms",
+];
+
+impl Settings {
+    /// Those beside this configuration. With no such file there are none; one
+    /// that cannot be read is an error, never "none".
+    pub(crate) fn beside(config: &Path) -> Result<Self, String> {
+        let path = config.with_file_name(FILE);
+        let failed = |e: String| format!("{}: {e}", path.display());
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(failed(e.to_string())),
+            Ok(_) => {}
+        }
+        let body = std::fs::read(&path).map_err(|e| failed(e.to_string()))?;
+        // An object: serde would read `[]` as one with nothing set.
+        let read: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&body).map_err(|e| failed(e.to_string()))?;
+        let read: Self = serde_json::from_value(read.into()).map_err(|e| failed(e.to_string()))?;
+        if read.project.is_some() && read.projects_registry.is_none() {
+            return Err(failed(
+                "`project` names one of the list in `projects_registry`, which is not there".into(),
+            ));
+        }
+        Ok(read)
+    }
+
+    /// Refuses one of them in `entry.json`: each has one place.
+    pub(crate) fn elsewhere(entry: &[u8]) -> Result<(), String> {
+        let read: serde_json::Value = serde_json::from_slice(entry).map_err(|e| e.to_string())?;
+        let found = SETTINGS.iter().find(|k| read.get(**k).is_some());
+        found.map_or(Ok(()), |k| {
+            Err(format!(
+                "`{k}` is not a setting of this file: its one place is {FILE}, beside it"
+            ))
+        })
+    }
+}
+
 const SCHEMA: &str = "daimon.projects/v1";
 const MAP: &str = "NORTE.md";
 const RULES: &str = "AGENTS.md";

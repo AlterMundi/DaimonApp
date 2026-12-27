@@ -21,9 +21,11 @@ C8. a project's conversation at rest ends its harness, and its next request
     goes on in the same native session.
 C9. the harness no longer has its history: it begins again once, by itself, and
     both the person and whoever asks are told.
-C10. the settings give a conversation another project while a turn of the first
-    is open: health and the person are told what holds it, the other project
-    can be asked meanwhile, and it changes by itself, in a new session.
+C10. the settings give a conversation its first project while a turn is open:
+    health and the person are told what holds it, the project can be asked
+    meanwhile, and it has it by itself, in a new session. It is for good: with
+    another one there, with none, or with no file or one that cannot be read,
+    the entry does not open, says why, and the project is still there.
 C11. before an earlier release takes over, `rollback-check` names the
     commission, its conversation and the order that sets it aside; whoever asked
     is told, and with this release again it is answered, once.
@@ -145,11 +147,11 @@ def set_aside(node):
     """Does what `rollback-check` says: its order, as it is written."""
     [named] = [b for b in check(node) if 'kept for one project' in b]
     # The release before this one follows `current` (1), and does not see them; this one does.
-    assert check(node, 1) == ['remove `projects_registry` from the configuration', named] and check(node, 2) == []
-    order = shlex.split(named.split('set it aside with `')[1].split('`')[0])
+    assert check(node, 1) == [named] and check(node, 2) == []
+    order = shlex.split(named.split('(`')[1].split('`')[0])
     assert order[:2] == ['daimon-entry', 'set-aside'], named
     done = subprocess.run([str(BIN / order[0]), *order[1:]], capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0 and 'set aside' in done.stdout, done
+    assert done.returncode == 0 and json.loads(done.stdout)['set_aside'], done
     return named
 
 
@@ -327,17 +329,18 @@ def gone(route):
 
 
 def configured(route):
-    with entries(('Beta', route, {'project': 'alpha-net'}), ('Alpha', BOTH[1])) as (_, beta, alpha):
+    with entries(('Beta', route), ('Alpha', BOTH[1])) as (_, beta, alpha):
         beta.say('Work [fixture:slow=9000,reply=done with it]')
-        wait('its turn', lambda: live(beta) and any(CRITERION in t for t in texts(native(beta, main(beta)))), 40)
+        wait('its turn', lambda: live(beta) and texts(native(beta, main(beta))), 40)
         first = main(beta)['native_session']
         stop(beta)
-        path = beta.root / 'entry.json'
-        path.write_text(json.dumps({**json.loads(path.read_text()), 'project': 'beta-net'}))
+        path = beta.root / 'projects.json'
+        given_it = json.dumps({**json.loads(path.read_text()), 'project': 'beta-net'})
+        path.write_text(given_it)
         beta.start()
         held = health(beta)['conversation']
-        assert (held['project'], held['wanted']['project']) == ('alpha-net', 'beta-net') and held['open'], held
-        # The other project has its own conversation meanwhile, and holds it too.
+        assert 'project' not in held and held['wanted'] == 'beta-net' and held['open'], held
+        # The project has its own conversation meanwhile, and holds it too.
         ask(alpha, 'Beta', 'beta-net', 'report=done:closed+reply=Of the second')
         back(alpha, 'Of the second')
         wait('the answer', lambda: 'done with it' in given(beta), 60)
@@ -348,6 +351,17 @@ def configured(route):
         wait('its answer', lambda: 'with the second' in given(beta), 60)
         r = native(beta, main(beta))
         assert r['id'] != first and OTHER in '\n'.join(texts(r)), r
+        rest(beta)
+        stop(beta)
+        for wrong, why in ((given_it.replace('beta-net', 'alpha-net'), 'is for project beta-net'), ('{}', 'give it none'), (None, 'give it none'), ('{', 'projects.json: ')):
+            path.unlink(missing_ok=True)
+            if wrong is not None:
+                path.write_text(wrong)
+            done = subprocess.run([str(BIN / 'daimon-entry'), str(beta.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+            assert done.returncode == 1 and why in done.stderr, (wrong, done)
+        path.write_text(given_it)
+        beta.start()
+        assert health(beta)['conversation'] == {'project': 'beta-net'} and main(beta)['native_session'] == r['id']
 
 
 def set_apart(route):
@@ -456,6 +470,6 @@ if __name__ == '__main__':
          ('C7 more requests than turns at once', crowded),
          ("C8 a project's harness at rest ends and comes back", at_rest_on_each),
          ('C9 a history that is gone is begun again once and told', gone_on_each),
-         ('C10 a project changed in the settings waits for what is open', configured_on_each),
+         ('C10 a first project waits for what is open, and is for good', configured_on_each),
          ('C11 a commission is set aside for an earlier release and goes on', set_apart_on_each),
          ("C12 the main conversation moves and the projects' go after it", moved_on_each)])

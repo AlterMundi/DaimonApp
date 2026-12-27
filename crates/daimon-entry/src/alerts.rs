@@ -26,6 +26,9 @@
 //! - `relay_down`: its relay has not listened for a minute;
 //! - `entry_ends`: the entry ended and was started five times in an hour, of a
 //!   release that had opened ([`told_by_start`]);
+//! - `opening_refused`: the settings of projects or the store refuse the
+//!   start, until one serves; apart from `entry_ends`, which its starts bring
+//!   and which would hide the reason;
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
 //! - `harness_version`: the harness runs a version other than the one its
 //!   adapter was qualified with, by the adapter's own report. The turns run;
@@ -147,6 +150,7 @@ pub(crate) enum Kind {
     ReleaseRefused,
     RelayDown,
     EntryEnds,
+    OpeningRefused,
 }
 
 impl Kind {
@@ -163,6 +167,7 @@ impl Kind {
             Kind::ReleaseRefused => "release_refused",
             Kind::RelayDown => "relay_down",
             Kind::EntryEnds => "entry_ends",
+            Kind::OpeningRefused => "opening_refused",
         }
     }
 }
@@ -539,6 +544,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::EntryEnds => (
             format!("The entry of the new-core topic {name} keeps ending and is started again each time: {reason}. What runs when it ends is cut."),
             "Look at the log of its unit, daimon-NAME. The way back for all is `daimon-release use` of the release before. This ends once it has not happened so often for an hour.".into(),
+        ),
+        Kind::OpeningRefused => (
+            format!("The new-core topic {name} does not open: {reason}"),
+            "Put right what the reason names; the log of its unit, daimon-NAME, has it whole. It is started again each time and opens by itself then.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
@@ -1190,6 +1199,12 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, wh
     eprintln!("daimon-entry: the standing identity refuses the start: {why}");
     let why = "standing_identity_unreadable".into();
     unserved(config, a, flag, Kind::Identity, why);
+}
+
+/// The same where the settings of projects or the store refuse the start: it is
+/// started again and again, and no start of it lives to say why.
+pub(crate) fn opening_refused(config: &Config, a: &AlertsConfig, flag: &Flag, why: &str) {
+    unserved(config, a, flag, Kind::OpeningRefused, why.into());
 }
 
 /// `daimon-entry not-opened CONFIG WHY`: `start-topic` leaves the Topic

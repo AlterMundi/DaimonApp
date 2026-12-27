@@ -1024,6 +1024,29 @@ fn a_refused_start_keeps_and_delivers_what_is_owed_to_the_general() {
     );
 }
 
+/// Its starts are many in an hour, which is alerted by itself: that one, open
+/// since before, does not take the reason of a start that is refused later.
+#[test]
+fn a_refused_opening_says_why_though_the_entry_is_known_to_keep_ending() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let (config, a) = config_in(dir.path(), Some("100:7"));
+    let flag = Flag(std::sync::Mutex::new(
+        daimon_engine_flag::FlagStore::open(&dir.path().join("flag.sqlite"))
+            .unwrap_or_else(|e| panic!("{e}")),
+    ));
+    unserved(&config, &a, &flag, Kind::EntryEnds, "five starts".into());
+    for _ in 0..2 {
+        opening_refused(&config, &a, &flag, "projects.json: it cannot be read");
+    }
+    let told = flag
+        .with(|s| s.journal(&ConversationKey::new("100:7")))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let texts: Vec<_> = told.iter().map(|e| e.payload["text"].to_string()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("projects.json: it cannot be read"));
+}
+
 /// #1989 review: the core holds a conversation after three failures however
 /// slowly they came; the incident follows the hold, not the hour.
 #[test]

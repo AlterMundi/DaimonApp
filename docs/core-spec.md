@@ -1020,11 +1020,9 @@ stopped.
   steps, is only named by its path.
 - **Who may read:** the session of the conversation, its own record only, in
   any turn. One kept for a project reads neither its parent's nor another
-  project's, and its parent reads none of theirs. A conversation whose own
-  project was changed reads what it did for the earlier ones too, each session
-  and fragment with the project its turn worked for, and none where it had
-  none; what the answer's head says of all of it holds there too, and the guide
-  in force is the current project's (ADR 0013, 6). What one person alone may see is given only in a turn that nobody
+  project's, and its parent reads none of theirs. Each session and
+  fragment says the project its turn worked for, and none where it had none, as
+  before a conversation had its project (ADR 0013, 6). What one person alone may see is given only in a turn that nobody
   else reads; elsewhere the answer counts it. Such a turn has only their
   private messages or, where the home is their own private chat
   (`CoreConfig::shown_to`), only their own words answered there, or none and
@@ -1201,9 +1199,10 @@ its harness's subagents, what it asks and what it registers are of that one.
   `consult` that has `project` and no `to`, an arbiter too. A message only its
   writer may see is refused there, and the answer to it says that no guide was
   applied.
-- **Another project** (`Core::set_project`) takes effect at once where nothing was
-  ever asked; else it waits, named (`Core::project_stands`), until nothing is
-  open, and comes with a new session: no history has two projects.
+- **It is bound in one place** (`Core::set_project`). The first one takes effect
+  at once where nothing was ever asked; else it waits, named
+  (`Core::project_stands`), until nothing is open, and comes with a new session.
+  Another one, or none, where there is one is refused, and nothing changes.
 - **For an earlier release**, `Core::set_aside` ends the turn of one of them,
   tells whoever asked and leaves all of it open; `Core::bring_back` goes on.
   Only what that cut is given again, once its turn is seen to have stopped, and

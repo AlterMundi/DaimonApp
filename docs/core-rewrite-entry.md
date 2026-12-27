@@ -728,6 +728,11 @@ lost there, not the work (`tests/core_routes/direction_checks.py` takes a
 conversation there and back when it is given an earlier release).
 ## The host's projects (#1914, `src/project.rs`)
 
+The settings of projects are in a file of their own, `projects.json`, beside
+`entry.json`, and in no other place: one of them in `entry.json` is refused with
+its name. A Topic with no such file has no project; one that is there and cannot
+be read stops the opening. `open_topic.py` gives a new Topic its model's.
+
 `projects_registry` names one owner-held JSON file (a regular file only its
 owner can write), the same for every entry of the host and read at each use: a
 project is added, renamed or removed with no restart.
@@ -785,21 +790,19 @@ request about a project is in *One project for each conversation* below.
 | A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
 | More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
 
-`projects_registry` is refused by an earlier entry: `rollback-check` names it.
-The project of what is under way is lost there, not the work
+The project of what is under way is lost in an earlier release, not the work
 (`tests/core_routes/project_rollback.py` takes a conversation there and back).
 
 ## One project for each conversation (#1784)
 
-A conversation has one project or none, fixed since it was made (ADR 0013).
+A conversation has one project or none, for good (ADR 0013).
 
 ```json
-"project": "my-project",
-"project_conversations": 3,
-"project_rest_ms": 600000
+{"projects_registry": "/path/to/projects.json", "project": "my-project",
+ "project_conversations": 3, "project_rest_ms": 600000}
 ```
 
-All three are optional, at the top level, and need `projects_registry`.
+All of `STATE/projects.json` is optional, and `project` needs `projects_registry`.
 `project` is the one this conversation works for; without it, it has none, as
 an arbiter's. It does not depend on `arbiter`: whoever is asked about a project
 it does not have keeps a conversation apart for that project, and answers in its
@@ -815,7 +818,7 @@ passed on with `consult`, `project` and no `to`; a message only its writer may
 see is not, and its answer says that no project guide was applied.
 
 `GET /v1/health` has them under `projects`: `conversation` (the project it has,
-the one its settings want and what is open), `kept` (each project's: its session,
+the first one that waits for what is open), `kept` (each project's: its session,
 whether its harness is up, what waits and why, what is open), and the figures to
 set the time by, `resident`, `sessions`, `history_files` and `history_bytes`.
 Nothing deletes a history. `/status` says which projects work or wait.
@@ -824,30 +827,29 @@ Nothing deletes a history. `/status` says which projects work or wait.
 |---|---|
 | Asked about a project with no name given | Answered in the main conversation; an arbiter's answer says that none was named: ask again with it |
 | More turns than `project_conversations` | The rest wait, the oldest first; `kept` says for what |
-| `project` changed in the settings with something open | The entry starts with the project it has; the person is told once what is open, and it changes by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the other project can be asked |
+| `project` is given to a conversation that worked for none, with something open | The entry starts with none; the person is told once what is open, and it has it by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the project can be asked |
+| `project` names another one than the conversation has, or none, or `projects.json` is not there or cannot be read | It does not open, and nothing is changed: its log and one alert (`opening_refused`) say why, and `use` from another release is refused with the same reason. Give it its project again there; its unit starts it by itself. Work of another project has its own conversation |
 | The harness no longer has a project's history | It begins again once, by itself; the person and the next answer are told. If the new session does not open either, it is retried as any other, and an alert says so |
 | A project's session does not open | It is retried by itself and with each request; the person is told once, with the way out: `project` with `renew` |
-| A project's session is to begin again | `project` with `renew`, once nothing runs in it: neither a turn, nor a subagent or a command of its list, nor anything else by its adapter's word (`rest`). No word is not rest. Until then it serves, and `project` and `kept` (`change_waits`) say what holds it and, where that is its adapter's word or silence, for how long. The same for one that follows its parent to another harness, and for a change of `project` |
-| Something is open in one and an earlier entry is to take over | It does not (*One pointer*: the way back is refused, with the reason). `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`, while this release runs, and `daimon-release use` once its turn has ended (each start of this one takes it back). Its turn ends, unless its harness has work in the background, which is not cut and holds the crossing, named, until it ends. Whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
+| A project's session is to begin again | `project` with `renew`, once nothing runs in it: neither a turn, nor a subagent or a command of its list, nor anything else by its adapter's word (`rest`). No word is not rest. Until then it serves, and `project` and `kept` (`change_waits`) say what holds it and, where that is its adapter's word or silence, for how long. The same for one that follows its parent to another harness, and for a first `project` |
+| Something is open in one and an earlier entry is to take over | `daimon-release use` sets it aside first; by hand it is `daimon-entry set-aside CONFIG CONVERSATION`, which `rollback-check` names, or `--all`. Its turn ends, unless its harness has work in the background, which is not cut and holds the crossing, named, until it ends. Whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
 
 A project's harness is ended at rest only on its adapter's word (`rest`) that
 it runs nothing: a terminal of Codex or a task of Muse keeps it up, and so does
 an adapter that gives no answer, or a conversation set aside whose harness still
 runs something.
 
-An earlier entry refuses `projects_registry`, `project`, `project_conversations`
-and `project_rest_ms` (`rollback-check` names them), and does not see the projects'
-conversations nor lose them. `daimon-release use` of an earlier release, run from
-this one's scripts (`$R/current/scripts/topic/daimon-release use OLDER`), takes the four out of the configuration of every
-Topic, and of the files that new ones are made from, before `current` moves:
-all, or none where one refuses. They are in `STATE/left-out.json` meanwhile. It
-refuses, with the order to give, while something is open for a project. What is
-opened after that, before the crossing, makes the earlier one refuse that Topic
-(`rollback-check --for 1`), which goes on in this release: this entry, whoever
-starts it, puts the four back before it reads its configuration, and does not
-serve without them. `use` of this one again has them back at each crossing
-(`tests/core_routes/project_rollback.py`, U1 and U2, with the earlier release's
-own programs and scripts). The real harnesses' own subagents, one that a
+An earlier entry never looks at `projects.json`, so its `entry.json` is the same
+for both and nothing is moved. It does not see the projects' conversations nor
+lose them. `daimon-release use` of an earlier release, run from this one's
+scripts (`$R/current/scripts/topic/daimon-release use OLDER`), first asks this
+release to set aside what each Topic has open for projects
+(`daimon-entry set-aside CONFIG --all`): the earlier launcher needs to know
+nothing. A Topic where that cannot be done is said with its reason and stays
+here, and so does one where something is opened before it crosses: the earlier
+release is told so by this one (`rollback-check --for 1`). A switch that is not
+made takes back what was set aside for it (`set-aside CONFIG --back`)
+(`tests/core_routes/project_crossing.py`, with each release's own launcher). The real harnesses' own subagents, one that a
 subagent starts in the background among them, are checked by hand with a
 stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
 Codex by default lets no subagent start another: its adapter sets
@@ -1609,14 +1611,17 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   those; where an adapter gives another reason, it counts as a failure of the release.
 - **One that does not open** in three tries goes back by itself to the last
   that opened, with one alert (`release_refused`), and is not tried again until
-  `current` is set again. The settings of projects (`projects_registry`, `project`, `project_conversations`, `project_rest_ms`) are in `entry.json` only for
-  a release that knows them (its `takes-over` says `state` 2 or more): for another they are taken out, and open work for projects is set aside.
-  Both come back with the next one that knows them (`left-out.json` has the values); where they cannot be put back, that one is not started, and the
-  one before goes on. The one before goes on only after it has read this very `entry.json` and the store, and is asked again at each of its starts:
-  where it refuses them the Topic is stopped. No answer (a timeout, a program that does not run) is no refusal: nothing is written as stopped,
-  `start-topic` ends with 1 after 30 seconds and systemd starts it again, without an end, with the alert of one that keeps ending from the fifth start in
-  an hour. Of a release that is tried, it is one of its three tries. If neither can take the Topic it stays stopped, with
+  `current` is set again. The last that opened goes on at once if it wrote the store last. Otherwise it is asked whether it reads the Topic,
+  and the one that wrote the store what it left; what is open for projects is set aside only when that one says that it holds the way back.
+  If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
+- **An answer is yes, no or not known.** Only a whole one is a yes or a no: a program that does not run, that takes over 60 seconds, or that says
+  what is none is *not known*. That never stops a Topic nor sets work aside: `start-topic` ends with 1 after 30 seconds, and systemd starts it again,
+  without an end. Of a release that is tried it is one of the three tries. After five in a row (7.5 minutes where the first question has no answer; 18 at the very most) there is one alert
+  (`entry_ends`) and one message in the Topic; any answer begins the count again (`silent` in `release.json`). Questions are asked only at a crossing: a release
+  is never asked about what it wrote itself, so an ordinary restart asks none.
+  The 60 seconds: on a made store of 100 MB and 94,000 records, larger than the largest one that is served (90 MB), with four times more work than
+  CPUs on the host, `takes-over` takes 3.5 to 4.8 seconds and `rollback-check` 6.7 to 7.5; the time grows with the store, so one eight times as large still fits.
 - **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
   until an hour passes without that.
 - **A relay that does not come up** later, in the release that already opened, keeps nothing down: the entry serves without
@@ -1630,6 +1635,8 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   the background is below the harness: it holds the crossing until it ends, and is named.
 - **A release changes what an earlier one would read wrong without an error**:
   it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the conversations kept for projects.
+- **A new setting that the release before would refuse does not go in `entry.json`** while one can go back to that release: it has a file of its own
+  beside it, which that release never looks at, as `projects.json`. What a way back needs besides is done by `use`, with the new release, before the switch.
 - **The first crossing** of a Topic whose files name a release:
   `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
   runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs, the same processes for 5 seconds.

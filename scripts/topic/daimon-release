@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """daimon-release use REL        REL serves every Topic from now on: each crosses by itself between two of its turns. The way back is `use` of the
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
-                              also of the stopped ones, starting nothing. When one of all that fails nothing changes. A unit that names
+                              also of the stopped ones, starting nothing. When one of all that fails nothing changes. What a Topic has open that
+                              REL would not see, as it is from before that existed, is set aside by the release that serves it, and
+                              waits for that one. A Topic where that cannot be done is said, and stays on its release. A unit that names
                               `current` itself while its configuration names a release is first made to name that one: started again
                               before its crossing, it runs what it ran
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
@@ -48,6 +50,43 @@ def whole(release):
     return None
 
 
+def prepare(release, topics, aside):
+    """What a Topic has open that the release that serves it knows and the other does not is set aside now, by the first (`aside`: where): the other's
+    start-topic only finds that nothing is left. One where that fails stays where it is, on the release that opened there; with none that did, the
+    switch would leave it stopped, and it is not made for anybody."""
+    def one(topic):
+        at = topic[1]
+        kept = releases.record(at)
+        wrote = kept.get('ran') or kept.get('opened')
+        try:
+            if not wrote or wrote == release or not (said := releases.takes(release, at, wrote, tmp=tmp))[0]:
+                return None
+            if said[1] == wrote:
+                aside.append(topic)
+            return releases.goes_back(release, at, wrote, tmp=tmp)
+        except releases.Silent as e:
+            return str(e)
+
+    with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        stay = [(name, at, why) for (name, at), why in zip(topics, pool.map(one, topics), strict=True) if why]
+    if lost := [f'{name}: {why}' for name, at, why in stay if releases.record(at).get('opened') in (None, release)]:
+        raise ValueError('\n'.join(lost))
+    for name, _, why in stay:
+        print(f'{name} is not ready for {release}, and stays where it is: {why}', flush=True)
+
+
+def back(aside):
+    """What was set aside for a switch that was not made goes on, now or at the next start there."""
+    for name, at in aside:
+        try:
+            done = releases.entry(releases.record(at)['ran'], 'set-aside', at / 'entry.json', '--back')
+            why = done.returncode and done.stderr.strip()[-200:]
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            why = type(e).__name__
+        if why:
+            print(f'{name}: what was set aside there goes on at its next start: {why}', flush=True)
+
+
 def use(release):
     lock = open(releases.RELEASES / 'use.lock', 'a')  # noqa: SIM115 - held until this process ends
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -67,8 +106,9 @@ def use(release):
     told = []  # to end: from here it is looked at once, before the switch, and after it there is nothing to leave half way
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, lambda n, _: told.append(signal.Signals(n).name))
-    link_was = named(link)
+    link_was, aside = named(link), []
     try:
+        prepare(release, all_of_them, aside)
         written(stays)
         new.unlink(missing_ok=True)
         new.symlink_to(release)
@@ -82,6 +122,7 @@ def use(release):
         except OSError as e:
             link_is = e
         if link_is == link_was:
+            back(aside)
             sys.exit(f'{why}. {put_back(was)}')
         if not isinstance(link_is, tuple) or link_is[0] != release:
             sys.exit(f'{why}. It is not known whether {release} serves now: look at {link}. '
@@ -159,7 +200,9 @@ def look(topic):
         with urllib.request.urlopen(f'http://{address}/v1/health', timeout=10) as answer:
             of = json.load(answer).get('release') or {}
     except (OSError, ValueError, KeyError):
-        return {**value, 'state': 'down: it does not answer', 'trying': kept.get('trying')}
+        times = (kept.get('silent') or {}).get('times')
+        why = times and f'which release can take it is not known: no answer, {times} times in a row'
+        return {**value, 'state': 'down: it does not answer', 'why': why, 'trying': kept.get('trying')}
     value['running'] = of.get('running')
     if refused or of.get('did_not_open'):
         refused = refused or of['did_not_open']

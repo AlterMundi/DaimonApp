@@ -52,15 +52,6 @@ const NEW_SETTINGS: [&str; 14] = [
     "opened_by_itself",
 ];
 
-/// The same since number 2 of [`STATE`]: one project for each conversation
-/// (#1784). `scripts/topic/releases.py` has them too.
-const PROJECT_SETTINGS: [&str; 4] = [
-    "projects_registry",
-    "project",
-    "project_conversations",
-    "project_rest_ms",
-];
-
 /// What this release leaves in a conversation that an earlier one reads wrong
 /// without an error. A change that adds to it takes the next number, and its
 /// blocker in [`check`] counts for the ones below that number:
@@ -131,6 +122,7 @@ fn missing(text: &str, release: &Path) -> Vec<String> {
 
 fn takes_over(path: &Path) -> Result<(), String> {
     let config = Config::read(path)?;
+    keeps_project(&config, &crate::project::Settings::beside(path)?)?;
     let settings = std::sync::Arc::new(crate::settings::Settings::open(&config.dir)?);
     let launcher = crate::EntryLauncher::of(&config, &settings)?;
     let release = daimon_core::release::dir().ok_or("this program is of no release")?;
@@ -192,11 +184,6 @@ fn refused_settings(raw: &Value) -> Vec<String> {
         .collect()
 }
 
-fn project_settings(raw: &Value) -> Vec<String> {
-    let there = PROJECT_SETTINGS.iter().filter(|k| raw.get(**k).is_some());
-    there.map(|key| remove(key)).collect()
-}
-
 fn remove(key: &str) -> String {
     format!("remove `{key}` from the configuration")
 }
@@ -244,17 +231,28 @@ pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
 /// neither run nor answer it. It stays in the store, for the release that
 /// knows it.
 fn projects(path: &Path) -> Result<Vec<String>, String> {
-    let (raw, config) = configuration(path)?;
-    let mut said = project_settings(&raw);
-    let open = core_view(&config, &[])?.projects;
-    said.extend(open.into_iter().map(|(id, open)| {
+    let (_, config) = configuration(path)?;
+    let open = core_view(&config, &[])?.projects.into_iter();
+    let said = open.map(|(id, open)| {
         format!(
-            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}. Start this release and let it finish, or, while it runs, set it aside with `daimon-entry set-aside {} '{id}'`, wait for its turn to end, and only then name the earlier release (`daimon-release use`): each start of this one takes it back. Whoever asked is told, all of it stays open, and it goes on when this release is back",
+            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}. `daimon-release use` of that release sets it aside first (`daimon-entry set-aside {} --all`), and each start of this one takes it back: whoever asked is told, all of it stays open, and it goes on when this release is back",
             open.join("; "),
             path.display()
         )
-    }));
-    Ok(said)
+    });
+    Ok(said.collect())
+}
+
+/// Whether these settings are of the project that the conversation has in its
+/// store, which a start would refuse otherwise
+/// ([`daimon_core::Core::set_project`]).
+pub(crate) fn keeps_project(config: &Config, of: &crate::project::Settings) -> Result<(), String> {
+    let has = core_view(config, &[])?.project;
+    daimon_core::project::stays(
+        &config.conversation.id,
+        has.as_deref(),
+        of.project.as_deref(),
+    )
 }
 
 /// What an entry from before the first number reads wrong.
@@ -556,6 +554,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// The project it has, or waits for.
+    project: Option<String>,
     /// What is open in the conversations kept for projects.
     projects: Vec<(String, Vec<String>)>,
 }
@@ -634,6 +634,10 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            project: {
+                let stands = core.project_stands(&home);
+                stands.project.or(stands.wanted)
+            },
             projects: (core.project_work(&home).into_iter())
                 .map(|(id, open)| (id.0, open))
                 .collect(),

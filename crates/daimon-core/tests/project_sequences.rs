@@ -419,7 +419,10 @@ impl World {
             Op::Configures(project) => {
                 let t = self.s.t();
                 let project = named(project);
-                self.s.core.set_project(t, &c("p"), project).unwrap();
+                let stands = self.s.core.project_stands(&c("p"));
+                let has = stands.project.or(stands.wanted);
+                let done = self.s.core.set_project(t, &c("p"), project.clone());
+                assert_eq!(done.is_ok(), has.is_none() || has == project, "{done:?}");
                 self.s.drain();
             }
             Op::GuideMoves => {

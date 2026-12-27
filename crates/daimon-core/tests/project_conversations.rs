@@ -877,38 +877,31 @@ fn a_history_that_is_gone_is_begun_again_once_and_told() {
     assert!(s.obs().originals.iter().all(|o| o.phase == Phase::Answered));
 }
 
-/// The settings give a conversation that works another project: it changes
+/// The settings give a conversation that works its first project: it changes
 /// nothing of what is open, which is named once to its person, and then by
 /// itself with a new session. Meanwhile the project has its own conversation.
 #[test]
-fn a_configured_project_changes_when_nothing_is_open() {
+fn a_first_project_comes_when_nothing_is_open() {
     let (mut s, main) = arbiter(3);
-    let set = |s: &mut Sim, project: Option<&str>| {
-        let t = s.t();
-        let project = project.map(Into::into);
-        s.core.set_project(t, &c("s"), project).unwrap();
-        s.drain();
-    };
-    set(&mut s, Some("alpha"));
-    assert_eq!(s.core.project_of(&c("s")).as_deref(), Some("alpha"));
     s.say("s", "work");
     let (turn, _, guide) = begin(&mut s, &main);
-    assert_eq!(guide.unwrap().id, "alpha");
+    assert!(guide.is_none());
     // Again at each start of the entry: told once.
-    set(&mut s, Some("beta"));
-    set(&mut s, Some("beta"));
+    give(&mut s, Some("beta"));
+    give(&mut s, Some("beta"));
     let told = posts(&s, DeliveryKind::Notice);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("Open: a turn runs"), "{told:?}");
-    assert_eq!(s.core.project_stands(&c("s")).open.len(), 2);
-    // What names beta has beta's own conversation; what names alpha is here.
+    let stands = s.core.project_stands(&c("s"));
+    assert_eq!((stands.project, stands.open.len()), (None, 2));
+    // What names beta has beta's own conversation until then.
     ask(&mut s, 1, Some("beta"), "for beta");
     let beta = up(&mut s, "beta");
     s.serve(&beta, "done for beta");
     s.complete(&main, &turn, "worked");
     let last = s.obs().turns;
     let last = last.iter().find(|t| t.id == turn).unwrap();
-    assert_eq!(last.project.as_ref().unwrap().id, "alpha");
+    assert!(last.project.is_none());
     rests(&mut s, &main, None);
     assert!(s.ended.contains(&main));
     s.exit(&main);
@@ -924,6 +917,52 @@ fn a_configured_project_changes_when_nothing_is_open() {
     assert_eq!((guide.id.as_str(), guide.guide.is_some()), ("beta", true));
 }
 
+/// A project is for good: another, or none, is refused with its reason, and
+/// nothing changes. So it is before the conversation did anything, once it
+/// worked, and while its first project waits for what is open.
+#[test]
+fn a_conversation_keeps_its_project() {
+    #[derive(Debug, PartialEq)]
+    enum When {
+        New,
+        Worked,
+        Waits,
+    }
+    for when in [When::New, When::Worked, When::Waits] {
+        let (mut s, main) = arbiter(3);
+        if when == When::Waits {
+            s.say("s", "work");
+            begin(&mut s, &main);
+        }
+        give(&mut s, Some("alpha"));
+        if when == When::Worked {
+            s.say("s", "work");
+            s.serve(&main, "done");
+        }
+        let stands = |s: &Sim| {
+            let at = s.core.project_stands(&c("s"));
+            let told = s.obs().deliveries.len();
+            (at.project, at.wanted, at.open, told, s.obs().conversations)
+        };
+        let before = format!("{:?}", stands(&s));
+        for given in [None, Some("beta")] {
+            let t = s.t();
+            let given = given.map(String::from);
+            let why = s.core.set_project(t, &c("s"), given).unwrap_err();
+            let why = why.to_string();
+            assert!(why.contains("is for project alpha"), "{when:?}: {why}");
+            s.drain();
+            assert_eq!(format!("{:?}", stands(&s)), before, "{when:?}");
+        }
+        give(&mut s, Some("alpha"));
+        assert_eq!(format!("{:?}", stands(&s)), before, "{when:?}");
+    }
+    // One that never had any has none.
+    let (mut s, _main) = arbiter(3);
+    give(&mut s, None);
+    assert!(s.core.project_stands(&c("s")).project.is_none());
+}
+
 /// The owner's settings give the asked conversation a project.
 fn give(s: &mut Sim, project: Option<&str>) {
     let t = s.t();
@@ -933,13 +972,13 @@ fn give(s: &mut Sim, project: Option<&str>) {
     s.drain();
 }
 
-/// The same with nothing open: the session after it, up, and its seed.
-fn moved(s: &mut Sim, from: &SessionId, project: Option<&str>) -> (SessionId, String) {
-    give(s, project);
+/// The first one, with nothing open: the session after it, up, and its seed.
+fn moved(s: &mut Sim, from: &SessionId, project: &str) -> (SessionId, String) {
+    give(s, Some(project));
     s.advance(10);
     rests(s, from, None);
     s.exit(from);
-    assert_eq!(s.core.project_of(&c("s")).as_deref(), project);
+    assert_eq!(s.core.project_of(&c("s")).as_deref(), Some(project));
     let next = s.obs().conversations[0].session.clone().unwrap();
     assert_ne!(&next, from);
     s.boot(&next);
@@ -961,19 +1000,18 @@ fn given_back(s: &mut Sim, sid: &SessionId) -> String {
     continuity.unwrap_or_default()
 }
 
-/// One conversation, first with no project, then for alpha, then for beta,
-/// and for alpha again: the history of one project is never given to the
-/// other, neither after a compaction nor with an earlier session, and is
-/// there on the way back. What was before any project goes with it always.
+/// A conversation that worked before it had a project: what was said then goes
+/// with it, after a compaction and in its first session, and that session can
+/// be bound again.
 #[test]
-fn each_project_a_conversation_is_given_has_its_own_history() {
+fn what_was_before_its_project_goes_with_a_conversation() {
     let mut able = caps();
     able.compaction = Some(CompactionSupport { at_once: true });
     let mut s = Sim::with(with(3), Store::memory().unwrap(), able);
     let first = s.conversation("s", "x");
     s.say("s", "the words of before");
     s.serve(&first, "said before");
-    let (alpha, seed) = moved(&mut s, &first, Some("alpha"));
+    let (alpha, seed) = moved(&mut s, &first, "alpha");
     assert!(seed.contains(&format!("native-{first}")), "{seed}");
     s.say("s", "the words of alpha");
     s.serve(&alpha, "said for alpha");
@@ -982,62 +1020,15 @@ fn each_project_a_conversation_is_given_has_its_own_history() {
         back.contains("words of before") && back.contains("words of alpha"),
         "{back}"
     );
-
-    let bindable = |s: &Sim, id: &SessionId| {
-        let all = s.core.sessions(&c("s")).unwrap();
-        all.iter().find(|v| &v.session == id).unwrap().bindable
-    };
-    let (beta, seed) = moved(&mut s, &alpha, Some("beta"));
-    assert!(seed.contains(&format!("native-{first}")), "{seed}");
-    assert!(!seed.contains(&format!("native-{alpha}")), "{seed}");
-    s.say("s", "the words of beta");
-    s.serve(&beta, "said for beta");
-    let back = given_back(&mut s, &beta);
-    assert!(
-        back.contains("words of before") && back.contains("words of beta"),
-        "{back}"
-    );
-    assert!(!back.contains("alpha"), "{back}");
-    let refused = s.core.check_bind(&c("s"), &alpha, "back").unwrap_err();
-    let refused = refused.to_string();
-    assert!(refused.contains("worked for project alpha"), "{refused}");
-    assert!(!bindable(&s, &alpha) && bindable(&s, &first));
-
-    let (again, seed) = moved(&mut s, &beta, Some("alpha"));
-    assert!(seed.contains(&format!("native-{alpha}")), "{seed}");
-    s.say("s", "alpha once more");
-    s.serve(&again, "said again");
-    let back = given_back(&mut s, &again);
-    assert!(
-        back.contains("words of alpha") && back.contains("once more"),
-        "{back}"
-    );
-    assert!(!back.contains("beta"), "{back}");
-    assert!(bindable(&s, &alpha) && !bindable(&s, &beta));
-    s.exit(&again);
+    s.exit(&alpha);
     let by = Author::Module {
         name: "operator".into(),
     };
     let t = s.t();
-    let bound = s.core.bind_session(t, &c("s"), &alpha, by, "go on".into());
+    let bound = s.core.bind_session(t, &c("s"), &first, by, "go on".into());
     s.drain();
     s.boot(&bound.unwrap());
-    assert_eq!(s.resumed.last().unwrap().1, Some(format!("native-{alpha}")));
-}
-
-/// With nothing of before to go on from, its first session is told so, and
-/// not where the other project's history is.
-#[test]
-fn the_first_session_of_another_project_is_not_sent_to_the_one_before() {
-    let (mut s, main) = arbiter(3);
-    give(&mut s, Some("alpha"));
-    s.say("s", "for alpha");
-    s.serve(&main, "done");
-    let (_, seed) = moved(&mut s, &main, Some("beta"));
-    assert!(
-        seed.contains("worked for another project") && !seed.contains("native"),
-        "{seed}"
-    );
+    assert_eq!(s.resumed.last().unwrap().1, Some(format!("native-{first}")));
 }
 
 /// A conversation that did nothing itself is not given the project of one it
@@ -1154,16 +1145,13 @@ fn a_held_request_keeps_its_project_and_a_handover_waits_for_it() {
 /// What was found in #1924: the project changed in the middle of a turn, and
 /// a request that left after that was another project's. Now nothing that is
 /// born in the turn, nor what comes back to it, has any but the one its
-/// conversation has.
+/// conversation has: here none, and its first one waits.
 #[test]
 fn a_change_in_the_middle_of_a_turn_reaches_nothing_born_in_it() {
     let (mut s, main) = arbiter(3);
     s.conversation("o", "y");
     let t = s.t();
     s.core.set_reachable(t, &c("s"), vec![c("o")]).unwrap();
-    s.core
-        .set_project(t, &c("s"), Some("alpha".into()))
-        .unwrap();
     s.say("s", "work");
     let (turn, _, _) = begin(&mut s, &main);
     let t = s.t();
@@ -1178,7 +1166,7 @@ fn a_change_in_the_middle_of_a_turn_reaches_nothing_born_in_it() {
     .unwrap();
     let sent = s.obs().consultations.remove(0);
     assert_eq!((sent.to, sent.project), (c("o"), None));
-    assert_eq!(sent.left_at.as_deref(), Some("alpha-0"));
+    assert!(sent.left_at.is_none());
     s.complete(&main, &turn, "asked");
     // The answer comes to the project that asked, before any change.
     let other = SessionId::new("o~1");
@@ -1191,7 +1179,7 @@ fn a_change_in_the_middle_of_a_turn_reaches_nothing_born_in_it() {
     );
     s.complete(&other, &answers, "it is");
     let (turn, _, guide) = begin(&mut s, &main);
-    assert_eq!(guide.unwrap().id, "alpha");
+    assert!(guide.is_none());
     s.complete(&main, &turn, "it is right");
     let open = s.core.project_stands(&c("s")).open;
     rests(&mut s, &main, None);
@@ -1564,28 +1552,19 @@ fn a_request_to_a_project_set_aside_is_told() {
     assert!(reports[0].text.contains("earlier release"), "{reports:?}");
 }
 
-/// A message that ended with no answer, however old, holds no change.
+/// A message that ended with no answer, however old, holds no first project.
 #[test]
-fn an_old_unanswered_message_holds_no_change_of_project() {
-    for from in [None, Some("alpha")] {
-        let (mut s, main) = arbiter(3);
-        let t = s.t();
-        s.core
-            .set_project(t, &c("s"), from.map(Into::into))
-            .unwrap();
-        s.drain();
-        s.say("s", "work");
-        let (turn, _, _) = begin(&mut s, &main);
-        s.stop_early(&main, &turn, None, ("max_tokens", false));
-        s.say("s", "again");
-        s.serve(&main, "done");
-        let t = s.t();
-        s.core.set_project(t, &c("s"), Some("beta".into())).unwrap();
-        s.drain();
-        s.exit(&main);
-        let stands = s.core.project_stands(&c("s"));
-        assert_eq!(stands.project.as_deref(), Some("beta"), "{:?}", stands.open);
-    }
+fn an_old_unanswered_message_holds_no_first_project() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "work");
+    let (turn, _, _) = begin(&mut s, &main);
+    s.stop_early(&main, &turn, None, ("max_tokens", false));
+    s.say("s", "again");
+    s.serve(&main, "done");
+    give(&mut s, Some("beta"));
+    s.exit(&main);
+    let stands = s.core.project_stands(&c("s"));
+    assert_eq!(stands.project.as_deref(), Some("beta"), "{:?}", stands.open);
 }
 
 /// Nor the way back, where its commission was reported done.
@@ -1940,21 +1919,20 @@ fn about(query: &str) -> daimon_core::contract::HistoryAsk {
     }
 }
 
-/// A conversation that is given another project still reads all its record when
-/// it asks for it, and each session and each thing found says which project it
-/// was for. What had no project says none.
+/// A conversation that had none and is given its project still reads all its
+/// record when it asks for it, and each session and each thing found says
+/// whether it was for that project. What had no project says none.
 #[test]
-fn what_was_said_for_another_project_is_read_with_its_name() {
+fn what_was_said_for_a_project_is_read_with_its_name() {
     let mut s = Sim::with(with(3), Store::memory().unwrap(), caps());
     let first = s.conversation("s", "x");
     s.say("s", "the harbour of before");
     s.serve(&first, "said before");
-    let (alpha, _) = moved(&mut s, &first, Some("alpha"));
+    let (alpha, _) = moved(&mut s, &first, "alpha");
     s.say("s", "the harbour in the north");
     let of_alpha = s.serve(&alpha, "said there");
-    let (beta, _) = moved(&mut s, &alpha, Some("beta"));
     s.say("s", "and the harbour now?");
-    let (turn, ..) = begin(&mut s, &beta);
+    let (turn, ..) = begin(&mut s, &alpha);
 
     let line = |said: &str, start: &str| {
         let found = said.lines().find(|l| l.contains(start));
@@ -1963,13 +1941,12 @@ fn what_was_said_for_another_project_is_read_with_its_name() {
             .to_owned()
     };
     let list = daimon_core::contract::HistoryAsk::default();
-    let said = recalled(&mut s, &beta, Some(&turn), list.clone()).unwrap();
+    let said = recalled(&mut s, &alpha, Some(&turn), list.clone()).unwrap();
     let of = |sid: &SessionId| line(&said, &format!("- {sid} ("));
     assert!(of(&alpha).ends_with(", for project alpha."), "{said}");
-    assert!(of(&beta).ends_with(", for project beta."), "{said}");
     assert!(!of(&first).contains("for project"), "{said}");
 
-    let found = recalled(&mut s, &beta, Some(&turn), about("harbour")).unwrap();
+    let found = recalled(&mut s, &alpha, Some(&turn), about("harbour")).unwrap();
     assert!(found.contains("the harbour in the north"), "{found}");
     let head = line(&found, &format!("turn {of_alpha}"));
     assert!(head.contains("for project alpha]"), "{found}");
@@ -1980,7 +1957,7 @@ fn what_was_said_for_another_project_is_read_with_its_name() {
         session: Some(alpha.0.clone()),
         ..list
     };
-    let read = recalled(&mut s, &beta, Some(&turn), whole).unwrap();
+    let read = recalled(&mut s, &alpha, Some(&turn), whole).unwrap();
     assert!(read.contains("said there"), "{read}");
     assert!(read.contains("for project alpha]"), "{read}");
 }

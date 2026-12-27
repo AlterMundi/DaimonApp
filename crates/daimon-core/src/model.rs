@@ -2478,10 +2478,11 @@ pub struct ConversationProject {
     pub revision: Option<String>,
     /// Since when it has this project.
     pub since: Timestamp,
-    /// Its owner's settings say another: it changes, with a new session, once
-    /// nothing is open here. What is open was told.
+    /// The first one, given by its owner's settings to a conversation that
+    /// worked for none: it has it, with a new session, once nothing is open
+    /// here. What is open was told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wanted: Option<WantedProject>,
+    pub wanted: Option<String>,
     /// Set aside so that an earlier release can serve: nothing starts here
     /// and all of it stays, until this release starts again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2493,14 +2494,6 @@ pub struct ConversationProject {
     /// Why it opens a new session once nothing runs in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renew: Option<String>,
-}
-
-/// The project an owner's settings give a conversation that has another.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WantedProject {
-    /// It; absent, none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
 }
 
 /// A conversation (A.3 Conversation; today a topic).

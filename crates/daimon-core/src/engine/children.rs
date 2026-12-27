@@ -12,7 +12,7 @@
 //! They read its Stop, its workspace and whether it is an arbiter from it.
 //! Their work is never done by the parent: where they cannot serve, it waits.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde::Serialize;
@@ -27,7 +27,7 @@ use crate::ids::{ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
 use crate::model::{
     AttemptState, Author, Consultation, Conversation, ConversationProject, GoalStatus,
     InterruptReason, Original, Phase, RefusalReason, Report, ReportState, Session, SessionState,
-    Turn, TurnResult, TurnState, Visibility, WantedProject,
+    Turn, TurnResult, TurnState, Visibility,
 };
 
 /// One project's conversation, as it stands.
@@ -108,11 +108,11 @@ pub struct ProjectStands {
     /// What it works for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// What the settings say, where that is another: it changes once nothing
-    /// of `open` is left.
+    /// The one the settings give it, where it has none yet: it has it once
+    /// nothing of `open` is left.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub wanted: Option<WantedProject>,
-    /// What holds the change.
+    pub wanted: Option<String>,
+    /// What holds that.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub open: Vec<String>,
 }
@@ -378,7 +378,7 @@ impl Core {
 
     /// Whether a conversation is to go on in another session: a project's
     /// own that was asked to, or whose parent is on another harness; any
-    /// other whose project changed in the settings, with nothing open.
+    /// other that the settings give its first project, with nothing open.
     pub(crate) fn changes(&self, conv: &Conversation) -> bool {
         let Some(record) = self.state.projects.get(&conv.id) else {
             return false;
@@ -399,8 +399,8 @@ impl Core {
     /// What holds a change of project, in words.
     fn holds_change(&self, record: &ConversationProject) -> Vec<String> {
         let mut open = self.open_words(&record.conversation);
-        let wanted = record.wanted.as_ref().and_then(|w| w.project.as_deref());
-        open.extend(wanted.map_or_else(Vec::new, |p| self.open_apart(&record.conversation, p)));
+        let wanted = record.wanted.iter();
+        open.extend(wanted.flat_map(|p| self.open_apart(&record.conversation, p)));
         open
     }
 
@@ -415,39 +415,16 @@ impl Core {
         words.map(|w| format!("project {project}: {w}")).collect()
     }
 
-    /// The sessions of a conversation that worked for another project than the
-    /// one it has now, each with that project. What a turn worked for is kept
-    /// with it; a session none of whose turns had a project (all of those
-    /// before a conversation was first given one) is of no other project, and
-    /// goes with the conversation whatever it is given.
-    pub(crate) fn of_other_projects(
-        &self,
-        conversation: &ConversationId,
-    ) -> BTreeMap<&SessionId, &str> {
-        let now = self.project_of(conversation);
-        let turns = self.state.turns.values();
-        turns
-            .filter(|t| &t.conversation == conversation)
-            .filter_map(|t| Some((&t.session, t.project.as_ref()?.id.as_str())))
-            .filter(|(_, project)| now.as_deref() != Some(*project))
-            .collect()
-    }
-
-    /// Where the first session of its project now is told to look for what
-    /// was before: the last one that is not another project's.
+    /// Where the first session of its project is told to look for what was
+    /// before: the last one that worked.
     fn seed_of_project(&self, conversation: &ConversationId) -> Option<String> {
-        let others = self.of_other_projects(conversation);
         let worked = |s: &&Session| self.state.turns.values().any(|t| t.session == s.id);
         let sessions = self.state.sessions.values();
         let last = sessions
-            .filter(|s| &s.conversation == conversation && !others.contains_key(&s.id))
+            .filter(|s| &s.conversation == conversation)
             .filter(worked)
             .max_by_key(|s| s.revision);
-        match last {
-            Some(last) => Some(super::control::archived_seed(last)),
-            None if others.is_empty() => None,
-            None => Some("The earlier sessions of this conversation worked for another project: this one does not continue them.".into()),
-        }
+        last.map(super::control::archived_seed)
     }
 
     /// Changes the session of a conversation that is to ([`Self::changes`]),
@@ -492,7 +469,7 @@ impl Core {
             let Some(wanted) = record.wanted.take() else {
                 return false;
             };
-            self.project_changes(conv, record, wanted.project);
+            self.project_changes(conv, record, wanted);
         }
         // What the session before refused is offered to this one; a quota is
         // the account's.
@@ -500,24 +477,20 @@ impl Core {
         false
     }
 
-    /// The project of an ordinary conversation is another from now on, and so
-    /// is its session: no history has two.
+    /// An ordinary conversation has a project from now on, and with it a
+    /// session of its own.
     fn project_changes(
         &mut self,
         conv: &Conversation,
         mut record: ConversationProject,
-        project: Option<String>,
+        project: String,
     ) {
-        let now = match &project {
-            Some(id) => format!("its project is {id} now"),
-            None => "it has no project now".into(),
-        };
-        (record.project, record.revision, record.since) = (project, None, self.now);
+        let reason = format!("its project is {project} now, as its owner's settings say");
+        (record.project, record.revision, record.since) = (Some(project), None, self.now);
         self.put_project(record);
         let (Some(previous), Some(harness)) = (conv.session.clone(), conv.harness.clone()) else {
             return;
         };
-        let reason = format!("{now}, as its owner's settings say");
         let seed = self.seed_of_project(&conv.id);
         let sid = self.open_session(conv.clone(), harness, seed, None);
         self.notice_home(
@@ -676,14 +649,17 @@ impl Core {
 
     // ---- the project an owner's settings give ----------------------------
 
-    /// The owner's settings give a conversation this project, or none. One
-    /// that did nothing yet has it from now on. In any other it never changes
-    /// under what is open: that is named, once to its person and in
-    /// [`Core::project_stands`], and it changes by itself, with a new
-    /// session, when nothing is.
+    /// The owner's settings give a conversation this project, or none. A
+    /// conversation is for one project or none, and that never changes: the
+    /// one place where it is bound refuses another, and none where there is
+    /// one, with nothing written. One that did nothing yet has its project
+    /// from now on. In any other the first one never comes under what is
+    /// open: that is named, once to its person and in
+    /// [`Core::project_stands`], and it comes by itself, with a new session,
+    /// when nothing is.
     ///
     /// # Errors
-    /// No such conversation, or the store's.
+    /// It has another project; no such conversation; or the store's.
     pub fn set_project(
         &mut self,
         now: Timestamp,
@@ -698,39 +674,29 @@ impl Core {
                     "it is kept for one project, always".into(),
                 ));
             }
-            if record.project == project {
-                if record.wanted.take().is_some() {
-                    core.put_project(record);
-                }
+            let has = record.project.as_deref().or(record.wanted.as_deref());
+            crate::project::stays(conversation.as_str(), has, project.as_deref())
+                .map_err(CoreError::Rejected)?;
+            let Some(project) = project.filter(|_| has.is_none()) else {
                 return Ok(());
-            }
+            };
             let state = &core.state;
             let began = (state.originals.values()).any(|o| &o.conversation == conversation)
                 || (state.turns.values()).any(|t| &t.conversation == conversation);
-            let apart = project.as_deref();
-            let apart = apart.map_or_else(Vec::new, |p| core.open_apart(conversation, p));
-            if !began && apart.is_empty() {
-                (record.project, record.wanted, record.since) = (project, None, core.now);
+            if !began && core.open_apart(conversation, &project).is_empty() {
+                (record.project, record.since) = (Some(project), core.now);
                 core.put_project(record);
                 return Ok(());
             }
-            let wanted = Some(WantedProject { project });
-            if record.wanted == wanted {
-                return Ok(());
-            }
-            record.wanted = wanted;
+            record.wanted = Some(project.clone());
             let open = core.holds_change(&record);
-            core.put_project(record.clone());
+            core.put_project(record);
             if !open.is_empty() {
-                let name = |p: Option<String>| p.map_or("no project".into(), |p| format!("project {p}"));
-                let wanted = record.wanted.and_then(|w| w.project);
                 core.notice_home(
                     conversation,
                     Vec::new(),
                     format!(
-                        "The settings give this conversation {}, and it works for {}. It goes on so until nothing is open here, and then changes by itself, with a new session. Open: {}. Meanwhile, work of another project has its own conversation.",
-                        name(wanted),
-                        name(record.project),
+                        "The settings give this conversation project {project}, and it works for none yet. It goes on so until nothing is open here, and then has it by itself, with a new session. Open: {}. Meanwhile, work of a project has its own conversation.",
                         open.join("; ")
                     ),
                 );
@@ -739,7 +705,7 @@ impl Core {
         })
     }
 
-    /// The project of a conversation, and what holds a change of it.
+    /// The project of a conversation, and what holds its first one.
     #[must_use]
     pub fn project_stands(&self, conversation: &ConversationId) -> ProjectStands {
         let record = self.project_record(conversation);

@@ -274,34 +274,22 @@ pub(crate) struct Config {
     /// record alone are.
     #[serde(default)]
     pub direction: Option<direction::Files>,
-    /// The host's projects (#1914, project.rs): the owner's list
-    /// (`daimon.projects/v1`) every entry of the host reads. None: no work
-    /// is given a project's guide.
-    #[serde(default)]
-    pub projects_registry: Option<PathBuf>,
-    /// The project this conversation works for, of that list (#1784); none:
-    /// it has none. Read when the conversation is made. In one that did
-    /// something already, another name changes it once nothing is open there,
-    /// with a new native session; `/v1/health` names what is open.
-    #[serde(default)]
-    pub project: Option<String>,
-    /// How many turns may run at once here: the conversation's own and those
-    /// it keeps for projects together.
-    #[serde(default)]
-    pub project_conversations: Option<usize>,
-    /// How long the harness of a project's conversation stays up with
-    /// nothing to do.
-    #[serde(default)]
-    pub project_rest_ms: Option<u64>,
+    /// The settings of projects, of their own file ([`project::Settings`]).
+    #[serde(skip)]
+    pub of_projects: project::Settings,
 }
 
 impl Config {
-    /// The configuration in a file, of the release that reads it.
+    /// The configuration in a file, of the release that reads it: without the
+    /// settings of projects, which only an entry that opens needs.
     pub fn read(path: &Path) -> Result<Self, String> {
         std::fs::read(path)
             .map_err(|e| e.to_string())
             .and_then(daimon_core::release::resolved)
-            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+            .and_then(|b| {
+                project::Settings::elsewhere(&b)?;
+                serde_json::from_slice(&b).map_err(|e| e.to_string())
+            })
             .map_err(|e| format!("bad config: {e}"))
     }
 
@@ -312,7 +300,7 @@ impl Config {
 
     /// The host's projects, if the owner lists them.
     pub fn projects(&self) -> Option<Arc<dyn daimon_core::project::Projects>> {
-        let file = self.projects_registry.as_deref()?;
+        let file = self.of_projects.projects_registry.as_deref()?;
         Some(Arc::new(project::Source::new(
             file,
             &self.dir.join("projects"),
@@ -930,15 +918,14 @@ fn main() {
         );
         std::process::exit(2);
     });
-    let config = crossing::settings_back().and_then(|()| Config::read(Path::new(&path)));
-    let config = match config {
+    let config = match Config::read(Path::new(&path)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(config) {
+    if let Err(e) = run(config, Path::new(&path)) {
         eprintln!("daimon-entry failed: {e}");
         std::process::exit(1);
     }
@@ -980,10 +967,9 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .clone()
             .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
         projects: config.projects(),
-        project_conversations: config
-            .project_conversations
+        project_conversations: (config.of_projects.project_conversations)
             .unwrap_or(d.project_conversations),
-        project_rest_ms: config.project_rest_ms.unwrap_or(d.project_rest_ms),
+        project_rest_ms: (config.of_projects.project_rest_ms).unwrap_or(d.project_rest_ms),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -1060,7 +1046,7 @@ fn bind_home(
     // there even before any human has written.
     core.set_home_surface(now, &home, Surface::Telegram)?;
     core.set_arbiter(now, &home, config.arbiter.is_some())?;
-    core.set_project(now, &home, config.project.clone())?;
+    core.set_project(now, &home, config.of_projects.project.clone())?;
     // What an operator set aside for an earlier release goes on with this one.
     core.bring_back(now)?;
     // It asks no other conversation until #1728 gives a route: an earlier
@@ -1124,7 +1110,7 @@ fn writer_lock(
 }
 
 /// Serves until the process ends, or this entry leaves for another release.
-fn run(mut config: Config) -> Result<(), String> {
+fn run(mut config: Config, path: &Path) -> Result<(), String> {
     let crossing = crossing::Crossing::open()?.map(Arc::new);
     if let Some(c) = &crossing {
         c.watch_opening()?;
@@ -1147,12 +1133,6 @@ fn run(mut config: Config) -> Result<(), String> {
     }
     // So does a body orientation or a DMK writer that is not valid.
     body::check(&config)?;
-    if config.project.is_some() && config.projects_registry.is_none() {
-        return Err(
-            "`project` names one of the list in `projects_registry`, which is not configured"
-                .into(),
-        );
-    }
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -1190,6 +1170,17 @@ fn run(mut config: Config) -> Result<(), String> {
             if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
                 let flag = Flag(Mutex::new(store));
                 alerts::startup_refused(&config, a, &flag, &e);
+            }
+            return Err(e);
+        }
+    };
+    // Nor do settings of projects that cannot be read: nobody knows then
+    // which project this conversation is for.
+    config.of_projects = match project::Settings::beside(path) {
+        Ok(of) => of,
+        Err(e) => {
+            if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
+                alerts::opening_refused(&config, a, &Flag(Mutex::new(store)), &e);
             }
             return Err(e);
         }
@@ -1239,7 +1230,14 @@ fn run(mut config: Config) -> Result<(), String> {
     if let Some(text) = text {
         core.set_standing_identity(text);
     }
-    prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
+    let seed = seed_text(&config)?;
+    // It refuses, among others, another project than the one it has.
+    if let Err(e) = prepare(&mut core, &config, seed).map_err(|e| e.to_string()) {
+        if let Some(a) = &config.alerts {
+            alerts::opening_refused(&config, a, &flag, &e);
+        }
+        return Err(e);
+    }
     let harnesses = launcher.harnesses();
     bound_harness_served(&core, &config, &harnesses)?;
     let reports = Arc::new(launcher.reports());
