@@ -1791,7 +1791,8 @@ impl Core {
     }
 
     /// Tries again the sessions that did not open and are due. A stopped
-    /// conversation's retry is held until it is resumed.
+    /// conversation's retry is held until it is resumed, but where its Stop
+    /// waits for a worker and there is none ([`Self::stop_needs_worker`]).
     fn retry_opens(&mut self) {
         let now = self.now;
         let due: Vec<SessionId> = self
@@ -1799,17 +1800,26 @@ impl Core {
             .iter()
             .filter(|(sid, f)| {
                 f.retry_at.is_some_and(|at| at <= now)
-                    && !self
-                        .state
-                        .sessions
-                        .get(*sid)
-                        .is_some_and(|s| self.stopped(&s.conversation))
+                    && !self.state.sessions.get(*sid).is_some_and(|s| {
+                        self.stopped(&s.conversation) && !self.stop_needs_worker(sid)
+                    })
             })
             .map(|(sid, _)| sid.clone())
             .collect();
         for sid in due {
             self.retry_open(&sid);
         }
+    }
+
+    /// Whether something of this session may still run and no worker is there
+    /// to find out what became of it: the last one died, or never came to ask.
+    /// Without another a Stop could never be confirmed, nor taken back. One
+    /// that was told to open waits for the owner itself, and is left to it.
+    fn stop_needs_worker(&self, sid: &SessionId) -> bool {
+        !self.link(sid).open_sent
+            && (self.live_turn(sid).is_some()
+                || self.left.contains(sid)
+                || !self.open_attempts(sid).is_empty())
     }
 
     /// Tries one session that did not open again, keeping its back-off count.
