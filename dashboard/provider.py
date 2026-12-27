@@ -814,6 +814,7 @@ class Provider:
         carried: a later packet took in the original that was never sent
         itself. Gateway decides it in Store::late_context_status, one original
         at a time; this reads the same receipt and packet for a whole page.
+        This copy goes away with that engine.
         """
         named = sorted({value for value in named if isinstance(value, str)})
         if not named:

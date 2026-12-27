@@ -270,6 +270,32 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual([value['stream'], value['streamAfter']], ['gateway/v1/stream', 'gateway/v1/stream?after=42'])
         self.assertEqual([value['streamBefore'], value['newest']], ['gateway/v1/stream?before=42', 'gateway/v1/stream?before=0'])
 
+    def test_carried_is_the_gateways_own_rule(self):
+        # The provider copies Store::late_context_status for a whole page. Its
+        # rule, as written there: a change there must be made here too.
+        rule = (ROOT / 'src/store/late_originals.rs').read_text()
+        rule = rule[rule.index('fn late_context_status'):]
+        self.assertIn('receipt["packet_incorporated"] = json!(phase == "accepted" || accepted == Some(true));', rule)
+        self.assertIn("SELECT phase,json_extract(doc,'$.native_input_accepted') FROM interaction_instructions WHERE id=?1", rule)
+        self.assertIn('[receipt["instruction"].as_str()]', rule)
+        phases = ('queued', 'submitting', 'steering', 'retained_unsent', 'accepted', 'uncertain', 'rejected', 'cancelled')
+        rows, expected = [], {}
+        for phase in phases:
+            for accepted in (None, False, True):
+                packet, late = str(uuid.uuid4()), str(uuid.uuid4())
+                rows += [(packet, phase, json.dumps({'human_id': 100} | ({} if accepted is None else {'native_input_accepted': accepted}))),
+                         (late, 'retained_unsent', json.dumps({'human_id': 100, 'late_context': {'instruction': packet}}))]
+                expected[late] = phase == 'accepted' or accepted is True
+        for receipt in ({'instruction': str(uuid.uuid4())}, {'moved_to': '100:8'}, None):  # No packet, or none it names.
+            late = str(uuid.uuid4())
+            rows.append((late, 'retained_unsent', json.dumps({'human_id': 100, 'late_context': receipt})))
+            expected[late] = False
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
+            db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', rows)
+            told = self.provider.instructions_now(expected, db)
+        self.assertEqual({ident: now['carried'] for ident, now in told.items()}, expected)
+
     def test_stream_events_reads_only_the_owner_stream_in_order(self):
         # A synthetic stream as Gateway's triggers record it (one table, one writer).
         with closing(sqlite3.connect(self.db)) as db, db:
