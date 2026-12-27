@@ -498,7 +498,7 @@ Counts: keep 199, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 1
 
 | id | scenario (Given / When / Then) | owner | class | basis | gate | test scenarios (do not count) | open | production | status | used | set | decision |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| app-sessions-miniapp | Given an owner in Telegram, when they open the sessions Mini App, then they see and pick their conversations: the last 24 hours follow the later activity of either engine, and every topic the stream has a message of opens, read only while it has no destination | DaimonApp | keep | P | ecosystem | `tests/session_workspace_stream_ui.js`<br>`tests/dashboard_gateway_client_io.py` | — |
+| app-sessions-miniapp | Given an owner in Telegram, when they open the sessions Mini App, then they see and pick their conversations: the last 24 hours follow the later activity of either engine, and every topic the stream has a message of opens, read only while it has no destination | DaimonApp | keep | P | ecosystem | — | — |
 | app-conversation-surface | Given a session, when the human types in DaimonApp, then the message reaches the native conversation and the reply streams back | DaimonApp | keep | P | ecosystem | — | — |
 | app-answer-full-text | Given an answer longer than the 4000 characters the stream keeps, when it is read in the web app, then its whole text is there, also with Telegram off. Until then the page says that it is cut | Rewrite | keep | P | ecosystem | — | web: missing for what the new core writes; it needs the full text published beside the stream |
 | app-home-auth | Given a paired human, when they sign in through the Home, then owner access is granted only to their pair | Homes / access | keep | P | ecosystem | — | — |

@@ -355,6 +355,10 @@ the integrating conversation's stream; selecting a topic makes no network read.
   per-topic history; without a destination it is read only. Its last activity,
   for the order and the 24 hours of the list, is the later of the observed
   conversation and the latest message the page shows, by its own time.
+  It is an estimate: the provider takes the latest time among the last 20 shown
+  messages of each session, and some that the page folds or drops when it draws
+  them (a duplicate report, joined requests, a reply with only its Coverage line
+  or only tabs and line breaks) can count.
 - **Compatibility.** The Raw view, and every topic view when `stream.events` is
   unavailable (an older Gateway or dashboard, a refused or invalid page),
   keep the per-topic history reads. The composer's "To <topic>" destination
