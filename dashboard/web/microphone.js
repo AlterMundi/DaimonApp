@@ -34,11 +34,11 @@ window.VoiceInput = (() => {
     // someone else came in, cannot take what is theirs.
     async function change(edit){
       const value=await db();return new Promise((resolve,reject)=>{
-        const tx=value.transaction('capture','readwrite'),store=tx.objectStore('capture'),request=store.get('kept');let items=[];
+        const tx=value.transaction('capture','readwrite'),store=tx.objectStore('capture'),last=store.get('kept-owner'),request=store.get('kept');let items=[];
         const timer=setTimeout(()=>{try{tx.abort();}catch{}reject(Error('Local recording copies timed out'));},3000);
         request.onsuccess=()=>{
           const old=request.result,stored=old?.schema==='telecodex.voice-kept/v1'&&Array.isArray(old.items)?old.items:[];
-          items=edit(stored.filter(v=>keptAlive(v)));
+          items=edit(stored.filter(v=>keptAlive(v)),last.result,store);
           let size=items.reduce((sum,v)=>sum+v.blob.size,0);
           while(items.length>limit||size>room)size-=items.shift().blob.size;
           if(items.length===stored.length&&items.every((v,n)=>v===stored[n]))return;
@@ -50,9 +50,13 @@ window.VoiceInput = (() => {
     const same=(a,b)=>a.id===b.id&&a.audio_sha256===b.audio_sha256&&a.person===b.person;
     return {
       // A person the page verified leaves the store to their own copies.
-      enter:person=>change(items=>items.filter(v=>keptAlive(v,person))),
+      enter:person=>change((items,last,store)=>{
+        if(last?.person!==person)store.put({person,at:Date.now()},'kept-owner');
+        return items.filter(v=>keptAlive(v,person));
+      }),
       refuse:person=>change(items=>items.filter(v=>!keptAlive(v,person))),
-      keep:({written,...item})=>change(items=>[...items.filter(v=>!same(v,item)),item]),
+      // Unless someone else was verified, here or in another page, since it was taken in.
+      keep:({ended,...item})=>change((items,last)=>last&&last.person!==item.person&&last.at>item.kept_at?items:[...items.filter(v=>!same(v,item)),item]),
       release:item=>change(items=>items.filter(v=>!same(v,item))),
       sweep:()=>change(items=>items)
     };
@@ -194,7 +198,7 @@ window.VoiceInput = (() => {
     const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=750,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
     // `visit` numbers each time someone comes in or the page no longer knows who
     // it is: what an earlier one was still doing changes nothing here.
-    const copies=keptStore(),kept=new Map(),saving=new Map();let person,refused,visit=0;
+    const copies=keptStore(),kept=new Map(),saving=new Map();let person,visit=0;
     const written=value=>{const proof=value.voice?.transcription;return proof?.capture_id===value.id&&!!proof.audio_sha256&&proof.audio_sha256===value.voice.audio_sha256;};
     const awaitsWords=value=>!written(value)&&(!!value.voice?.transcription||['preparing','preparation_unconfirmed'].includes(value.phase));
     const copyOf=(id,sha)=>{const item=kept.get(id);return person&&sha&&keptAlive(item,person,sha)?item:undefined;};
@@ -205,26 +209,31 @@ window.VoiceInput = (() => {
     }
     async function releaseCopy(value){
       if(!written(value))return;
-      // Words that arrive while the copy is being saved end it once it is.
-      const late=saving.get(value.id);if(late?.audio_sha256===value.voice.audio_sha256)late.written=true;
+      endSaving(item=>item.id===value.id&&item.audio_sha256===value.voice.audio_sha256);
       const item=kept.get(value.id),owned=visit;
       if(!item||item.audio_sha256!==value.voice.audio_sha256)return;
       try{const items=await copies.release(item);if(owned===visit)holding(items);}catch{}
     }
-    // Apart from the next recording, which does not wait for it. Whose it is, the
-    // receipt of that upload says: the page may still remember someone else.
-    async function keepCopy(value,frozen){
+    // Taken in as its upload is confirmed, before anything else can happen, so
+    // that whatever ends it on the way finds it. The receipt says whose it is; it
+    // does not say who is here now, so by itself it shows the copy to nobody.
+    function admitCopy(value,frozen){
       if(!copies||frozen.dictation||!awaitsWords(value))return;
       if(!Array.isArray(value.entry_binding)||value.entry_binding[0]===undefined)return;
-      const owner=String(value.entry_binding[0]);if(person!==owner)void copiesOf(owner);
-      const item={id:frozen.id,person:owner,kept_at:Date.now(),audio_sha256:frozen.audio_sha256,mime:frozen.mime,blob:frozen.blob};
-      saving.set(item.id,item);
+      const item={id:frozen.id,person:String(value.entry_binding[0]),kept_at:Date.now(),audio_sha256:frozen.audio_sha256,mime:frozen.mime,blob:frozen.blob};
+      saving.set(item.id,item);return item;
+    }
+    // Written apart from the next recording, which does not wait for it.
+    async function keepCopy(item){
+      if(!item)return;
       try{
-        const items=await copies.keep(item);
-        if(item.written||(person?person!==owner:refused===owner)){const left=await copies.release(item);if(person===owner)holding(left);}
-        else if(person===owner)holding(items);
+        if(item.ended)return;
+        let items=await copies.keep(item);
+        if(item.ended)items=await copies.release(item);
+        if(person===item.person)holding(items);
       }catch{}finally{if(saving.get(item.id)===item)saving.delete(item.id);}
     }
+    function endSaving(over){for(const item of saving.values())if(over(item))item.ended=true;}
     async function reread(){const owned=visit,items=await copies.sweep();if(owned===visit)holding(items);}
     // Each copy an earlier visit left is asked for once: its words may have come since.
     async function copiesOf(owner){
@@ -234,7 +243,7 @@ window.VoiceInput = (() => {
         if(kept.size)try{await reread();}catch{}
         return;
       }
-      person=owner;refused=undefined;holding([]);const owned=++visit;
+      person=owner;endSaving(item=>item.person!==owner);holding([]);const owned=++visit;
       try{const items=await copies.enter(owner);if(owned!==visit)return;holding(items);}catch{return;}
       for(const item of [...kept.values()]){
         try{const value=await api(window.GatewayClientV1.receipt(item.id));if(owned!==visit)return;await releaseCopy(value);}
@@ -247,7 +256,7 @@ window.VoiceInput = (() => {
     // This person's own conversation refused them.
     async function refuseCopies(owner){
       if(!copies||!owner)return;
-      refused=owner;if(person===owner)hideCopies();
+      endSaving(item=>item.person===owner);if(person===owner)hideCopies();
       try{await copies.refuse(owner);}catch{}
     }
     async function offerCopy(item){
@@ -470,10 +479,11 @@ window.VoiceInput = (() => {
       clearStatusTimer();onTiming(frozen.id,'retained');
       latestSaved={id:frozen.id,binding:frozen.binding,audio_sha256:frozen.audio_sha256,phase:value.phase,preparedText:frozen.preparedText};
       lastConfirmed=value;
+      const settled=!frozen.avatarInterrupt||interruptionDelivered(value),copy=settled?admitCopy(value,frozen):undefined;
       onInput(value,frozen.focusVersion,observation);onVisualSent(frozen.visual);onFilesSent(frozen.files);pending=undefined;phase='idle';
-      if(!frozen.avatarInterrupt||interruptionDelivered(value)){
+      if(settled){
         try{await recovery?.remove(frozen);if(recovery)recoveryFree=(await recovery.list()).length===0;}catch{recoveryFree=false;}
-        void keepCopy(value,frozen); // Its words are still to come.
+        void keepCopy(copy);
       }
       const receipt=frozen.dictation&&!value.retired&&value.phase!=='retained_unsent'?'Edited message and originals saved.':value.phase==='foreground_captured'?'Voice original saved; its interpretation is pending. No work was started.':value.phase==='foreground'?'Voice original and interpretation saved in the foreground conversation.':value.phase==='answered'?'Recording and automatic transcript saved; answer recorded for the selected question.':value.retired?'This saved recording is no longer eligible to start work.':
         value.phase==='retained_unsent'?'Recording saved; no work was submitted. You can keep writing.':

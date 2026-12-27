@@ -3,11 +3,11 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const until=async fn=>{for(let n=0;n<100;n++){if(fn())return;await new Promise(yes=>setTimeout(yes,5));}throw Error('Expected microphone transition did not occur');};
 const deferred=()=>{let resolve;return {promise:new Promise(yes=>{resolve=yes;}),resolve:value=>resolve(value)};};
 function memoryRecovery(){
- const values=new Map(),writes=[],late={};
+ const values=new Map(),writes=[],late={};let last; // Who was verified last: no recording.
  const db={createObjectStore(){},close(){},transaction(_name,mode){
    const tx={aborted:false,abort(){this.aborted=true;this.onabort?.();},objectStore(){return {
-     get(key){const request={};queueMicrotask(()=>{request.result=values.get(key);request.onsuccess?.();queueMicrotask(async()=>{if(key==='kept')await late.told;if(!tx.aborted)tx.oncomplete?.();});});return request;},
-     put(value,key){assert.equal(mode,'readwrite');values.set(key,value);writes.push(value);},delete(key){assert.equal(mode,'readwrite');values.delete(key);}
+     get(key){const request={};if(key==='kept-owner'){queueMicrotask(()=>{request.result=last;request.onsuccess?.();});return request;}queueMicrotask(()=>{request.result=values.get(key);request.onsuccess?.();queueMicrotask(async()=>{if(key==='kept')await late.told;if(key==='pending'&&mode==='readonly')await late.list;if(!tx.aborted)tx.oncomplete?.();});});return request;},
+     put(value,key){assert.equal(mode,'readwrite');if(key==='kept-owner'){last=value;return;}values.set(key,value);writes.push(value);},delete(key){assert.equal(mode,'readwrite');values.delete(key);}
    };}};return tx;
  }};
  return {values,writes,late,open(){const request={result:db};queueMicrotask(()=>request.onsuccess?.());return request;}};
@@ -370,7 +370,8 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   {
    const early=boot(false,store,false,false,undefined,{person:null});await until(()=>!early.button().disabled);
    early.captureState('preparing');await early.click();early.click();await until(()=>early.received.length===1&&!store.values.has('pending'));
-   const id=early.received[0].id;assert.deepEqual(ids(),[id]);await until(()=>early.ui.keepsCopy(id,early.received[0].voice.audio_sha256));
+   const id=early.received[0].id;await until(()=>ids().length===1);assert.deepEqual(ids(),[id]);
+   assert(!early.ui.keepsCopy(id,sha),'Whose it is does not say who is here');early.ui.copiesOf('100');await until(()=>early.ui.keepsCopy(id,early.received[0].voice.audio_sha256));
    await early.ui.refuseCopies('100');
   }
   // Whose it is comes from its own receipt, never from the person before.
@@ -402,6 +403,27 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
    store.late.told=undefined;told.resolve();await until(()=>!store.values.has('kept'));assert(!slow.ui.keepsCopy(said.id,said.voice.audio_sha256));
    store.values.delete('pending');
   }
+  // Whatever happens between the receipt and the save finds it: its words, a
+  // session that ran out, a refusal, or someone else, here or in another page.
+  for(const event of ['words','expired','refused','another','another page']){
+   store.values.clear();const race=boot(false,store);await until(()=>!race.button().disabled);race.captureState('preparing');
+   const list=deferred();await race.click();store.late.list=list.promise;race.click();await until(()=>race.received.length===1&&!store.values.has('pending'));
+   const taken=race.received[0],audio=taken.voice.audio_sha256;assert.deepEqual(ids(),[]);let there;
+   if(event==='words')race.ui.observe({...taken,phase:'accepted',voice:{...taken.voice,transcription:{capture_id:taken.id,audio_sha256:audio}}});
+   if(event==='expired'){race.ui.reset();race.ui.hideCopies();}
+   if(event==='refused'){race.ui.reset();await race.ui.refuseCopies('100');}
+   if(event==='another'){race.ui.reset();race.ui.copiesOf('101');}
+   if(event==='another page'){
+    there=boot(false,store,false,false,undefined,{person:null,entry:'101'});there.advance(5);there.ui.copiesOf('101');await new Promise(resolve=>setTimeout(resolve,5));
+   }
+   if(event.startsWith('another'))store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('theirs','101')]});
+   store.late.list=undefined;list.resolve();await new Promise(resolve=>setTimeout(resolve,15));
+   assert.deepEqual(ids(),{expired:[taken.id],another:['theirs'],'another page':['theirs']}[event]||[],event);
+   assert(!race.ui.keepsCopy(taken.id,audio),event);await assert.rejects(race.ui.saveCopy(taken.id,audio));
+   if(event==='expired'){race.ui.copiesOf('100');await until(()=>race.ui.keepsCopy(taken.id,audio));}
+   if(there){race.advance(9);race.ui.reset();race.ui.copiesOf('100');await until(()=>!ids().length);}
+  }
+  store.values.clear();
   // A receipt that says the access ended asks for no other. A session that ran
   // out hides the copies; a refusal ends that person's, and only theirs.
   for(const [first,left] of [['signed-out',['one','two']],['refused',[]]]){

@@ -112,7 +112,9 @@ push it off the list. A Gateway without `voice_again:"v1"` gets no request (409)
 A new transcription uses the server's original. The page's own copy is only for
 the person to save, and the card says when there is one. It is one person's, and
 is shown only while the page has verified that person. Whose it is, the receipt
-of its own upload says. It ends when
+of its own upload says. That does not say who is here now: until the page
+reads that person's list, the copy is kept unseen. Beside the copies the browser
+keeps who was verified last and when, with no recording. It ends when
 `voice.transcription` names it by id and digest, when someone else is verified in
 that browser, when that person's own conversation refuses them (403), after 30
 days, or beyond 16 copies or 20 MiB, oldest first. Nothing unknown ends it: not a
