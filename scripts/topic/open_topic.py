@@ -8,6 +8,9 @@
   open_topic.py moves       with `moves` set, the Topics of the old engine: which move at their next message, which do not, and why
   open_topic.py close N     stop one by hand, if it is idle. Its state stays, and the next message opens it again
 
+So that a Topic does not attend: `/stop` in it, which holds until `/resume`. `systemctl stop` does not keep one down that has unfinished work: it is
+as one that fell, and the next tick opens it.
+
 The queue is state that exists already: `daimon-engine-flag STORE waiting` (the conversations of the new core with something in the journal), the
 requests one of them asked another directly, in the same store, and those that the old engine keeps in its own until the Topic takes them. A
 Topic is of the new core from its birth when a daimon creates it, and when the person opens it with the Gateway's `new_topic_door` set.

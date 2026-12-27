@@ -1,7 +1,7 @@
 """The release that serves each Topic. `current`, the link beside the releases, is the only place that names the one to serve; what a Topic has
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
 tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
-(`starts`), and that nothing could start, why, and what was said of it (`silent`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+(`starts`), and that nothing could start and why (`silent`), and what was said of that (`said`). Read by start-topic, daimon-release and the scripts that open a Topic."""
 import http.client
 import json
 import os

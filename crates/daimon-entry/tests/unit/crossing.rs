@@ -79,8 +79,8 @@ fn a_session_that_does_not_stay_open_did_not() {
 }
 
 /// What `start-topic` left of a time when no release could take it: the alert
-/// stays while this one is tried, and the person is told if they may have read
-/// that it did not start.
+/// stays while this one is tried, and what was said until it is seen open,
+/// also by one that had opened before.
 #[test]
 fn one_that_no_release_could_take_is_not_over_until_it_opens() {
     let record = |opened: &str, no: bool, times: u64| -> Record {
@@ -94,13 +94,9 @@ fn one_that_no_release_could_take_is_not_over_until_it_opens() {
     assert_eq!(nobody(&record("old", false, 5), "new", false), why);
     assert_eq!(nobody(&record("old", false, 4), "new", false), None);
     assert_eq!(nobody(&Record::default(), "new", true), None);
-    for (said, is) in [
-        (json!({ "no": true }), true),
-        (json!({ "no": "refused", "not known": "unknown" }), true),
-        (json!({ "no": "refused" }), false),
-        (json!({}), false),
-    ] {
-        let of = told(&json!({ "said": said, "at": 7 }));
-        assert_eq!(of, is.then(|| "7".to_string()), "{said}");
-    }
+    let said = |opened: &str| -> Record {
+        serde_json::from_value(json!({ "opened": opened, "said": { "no": true } })).unwrap()
+    };
+    assert!(watched(&said("old"), "new") && watched(&said("new"), "new"));
+    assert!(watched(&record("old", true, 1), "new") && !watched(&record("new", true, 1), "new"));
 }

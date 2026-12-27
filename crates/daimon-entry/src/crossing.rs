@@ -39,10 +39,6 @@ const OPENINGS: u32 = 3;
 /// (`scripts/topic/start-topic` keeps as many).
 const STARTS: usize = 5;
 const HOUR_S: u64 = 3600;
-/// What the person reads once it opened, where `start-topic` had said that it
-/// could not (its `BACK`), and the name of that in the store.
-const OPENS_AGAIN: &str = "Vuelvo a arrancar: una versión puede tomar esta conversación. Sigo con lo que quedó guardado.\n\nI start again: a version can take this conversation. I go on with what was kept.";
-const BACK: &str = "start again";
 /// How long after `current` was set a conversation that has not crossed is
 /// alerted.
 const LATE_MS: u64 = 24 * 3600 * 1000;
@@ -217,22 +213,12 @@ impl Crossing {
         refused.filter(|r| r.release == name(&to) && r.since == set)
     }
 
-    /// Its release opened. Where the person read that the conversation did not
-    /// start, it is told, once, before that is taken away.
-    fn opened(&self, handle: &HostHandle, conversation: &ConversationId) -> Result<(), String> {
+    /// Its release opened: whatever could not start before is over.
+    fn opened(&self) -> Result<(), String> {
         let mut record = read(&self.record)?;
         let own = name(&self.own);
-        if let Some(is) = record.rest.remove("silent").as_ref().and_then(told) {
-            let home = crate::ingress::home_of(conversation);
-            crate::call(handle, move |core, now| {
-                if core.told_state(BACK)?.as_ref() == Some(&is) {
-                    return Ok(());
-                }
-                core.notify_state(now, home, OPENS_AGAIN.into(), (BACK, &is))
-            })
-            .ok_or("the core did not answer")?
-            .map_err(|e: daimon_core::CoreError| e.to_string())?;
-        }
+        record.rest.remove("silent");
+        record.rest.remove("said");
         record.refused = record.refused.filter(|r| r.release != own);
         record.rest.remove("trying");
         record.opened = Some(own);
@@ -240,26 +226,30 @@ impl Crossing {
     }
 
     /// This entry serves now: whether its release opened is seen here from
-    /// now on ([`Trial`]). One that did not ends this process.
+    /// now on ([`Trial`]). One that did not ends this process, unless it had
+    /// opened before and only what was said is to be taken away.
     pub(crate) fn watch_serving(self: &Arc<Self>, handle: &HostHandle, conversation: &str) {
         self.serves.store(true, Ordering::Relaxed);
         let (this, handle) = (self.clone(), handle.clone());
         let id = ConversationId::new(conversation);
         std::thread::spawn(move || {
             let mut trial = Trial::new(Instant::now());
-            while this.is_tried().unwrap_or(true) {
+            while read(&this.record).map_or(true, |r| watched(&r, &name(&this.own))) {
                 std::thread::sleep(Duration::from_millis(500));
-                let of = id.clone();
-                let ask = move |core: &mut Core, now: Timestamp| (core.stands(&of), now);
+                let id = id.clone();
+                let ask = move |core: &mut Core, now: Timestamp| (core.stands(&id), now);
                 let Some((stands, now)) = crate::call(&handle, ask) else {
                     return; // It ends.
                 };
                 match trial.sees(stands, now, Instant::now()) {
                     Seen::Tried => {}
                     Seen::Opened => {
-                        if let Err(e) = this.opened(&handle, &id) {
+                        if let Err(e) = this.opened() {
                             eprintln!("daimon-entry: that it opened is not written yet: {e}");
                         }
+                    }
+                    Seen::DidNot(_) if !this.is_tried().unwrap_or(true) => {
+                        trial = Trial::new(Instant::now());
                     }
                     Seen::DidNot(why) => {
                         eprintln!("daimon-entry: {why}");
@@ -345,11 +335,10 @@ impl Crossing {
     }
 }
 
-/// Which silence of `start-topic` the person was told of, or may have been.
-fn told(silent: &Value) -> Option<String> {
-    let mut said = silent["said"].as_object()?.values();
-    said.any(|how| *how == json!(true) || *how == json!("unknown"))
-        .then(|| silent["at"].to_string())
+/// Whether it is still to be seen that this release opened: for the first time,
+/// or since the person was told that the conversation did not start.
+fn watched(record: &Record, own: &str) -> bool {
+    record.opened.as_deref() != Some(own) || record.rest.contains_key("said")
 }
 
 /// Why no release could take the conversation (`no`), or why that was not known

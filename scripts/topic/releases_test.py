@@ -296,8 +296,7 @@ class Answers(unittest.TestCase):
                 self.assertEqual(self.started(2), ['core-old'] * 2)
                 kept = releases.record(self.at)
                 self.assertEqual((kept['refused']['release'], kept['ran'], 'silent' in kept), ('core-new', 'core-old', False))
-                self.assertIn('start again', releases.json.loads(self.posts.call_args.args[0].data)['text'])
-                self.assertEqual(self.posts.call_count, 2)
+                self.assertEqual(self.posts.call_count, 1)
 
     def test_what_is_open_keeps_the_topic_where_it_opened_and_a_silence_of_that_does_not_stop_it(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
@@ -359,9 +358,15 @@ class Answers(unittest.TestCase):
         self.assertNotIn('refused', releases.record(self.at))
         self.instead.clear()
         self.assertEqual(self.started(2), ['core-new'] * 2)
-        self.assertEqual(len(self.texts()), 2)
-        self.assertIn('start again', self.texts()[-1])
         self.assertNotIn('silent', releases.record(self.at))
+        # That it starts is not that it opened: only its entry, which sees that, has it said again.
+        for texts in (1, 2):
+            releases.keep(self.at, {**releases.record(self.at), 'ran': 'core-old'})
+            self.instead = {asked: self.says('no adapter of a')}
+            self.assertEqual((self.started(2), len(self.texts())), ([1] * 2, texts))
+            self.instead.clear()
+            self.assertEqual(self.started(), ['core-new'])
+            releases.keep(self.at, {k: v for k, v in releases.record(self.at).items() if k != 'said'})
 
     def test_with_nobody_who_serves_the_new_release_has_its_tries_again_after_the_longest_pause(self):
         """What the reviewer did: it does not open in its tries, the one before cannot take what it wrote, and it is the new one that is repaired."""
@@ -373,12 +378,12 @@ class Answers(unittest.TestCase):
                 self.assertEqual(self.started(3 + pauses), ['core-new'] * 3 + [1] * pauses)
                 self.assertEqual(self.started(4), ['core-new'] * 3 + [1])
                 self.assertEqual(self.started(), ['core-new'])
-                self.assertEqual(len(self.texts()), 1, 'one that is only tried does not attend yet')
+                self.assertEqual(len(self.texts()), 1)
                 self.assertTrue(releases.record(self.at)['silent']['told'])
                 # The one before, repaired first, goes on after those tries, as ever.
                 self.instead.clear()
                 self.assertEqual(self.started(4), ['core-new'] * 2 + ['core-old'] * 2)
-                self.assertEqual((len(self.texts()), releases.record(self.at)['refused']['release']), (2, 'core-new'))
+                self.assertEqual((len(self.texts()), releases.record(self.at)['refused']['release']), (1, 'core-new'))
 
     def test_a_file_that_is_cut_and_put_back_opens_by_itself(self):
         """What the reviewer did: the list of servers is cut, which nobody can judge, and then it is whole."""

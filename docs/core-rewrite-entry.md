@@ -1507,9 +1507,11 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   the first question has no answer; 18 at the very most) it is told too (`entry_ends`, which says how to choose another release), and from then on the pause doubles up to
   the same ten minutes. `use` ends the pause. After a pause of ten minutes `current` has its three tries again, as it may be the one that was repaired. The alert stays open until the Topic
   opens, with the first reason; the last one is in `status` and in the log. The person reads one message in the Topic that no release can
-  take it, or that it is not known, each once until it opens, and one once it has opened. None has the reason. A message is noted before it is sent: only one that surely was not sent (it made no connection, Telegram's limit, or the
+  take it, or that it is not known, each once until its entry sees that it opened (`said` in `release.json`), also when that is the release of before; one from before this does not take that away, and
+  a second failure of the same kind is not said there again, only alerted. Neither message has the reason, and none says that it is back: it answers what was kept. A message is noted before it is sent: only one that surely was not sent (it made no connection, Telegram's limit, or the
   relay's own `relay: not_sent`) is sent again, and one that may have arrived is never said to have been told, neither there nor in `status` (`silent` in `release.json`).
-  What a person stopped or closed is not asked: its unit does not run, and nothing here starts it, nor a Topic that a launcher from before this left stopped
+  A stop is what is written: the person's Stop, which holds every turn also after a start, `close`, and `moves.stay` for a Topic of the old engine. A unit stopped by hand is
+  as one that fell: the opener starts it again if it has unfinished work. Nothing here starts one that is closed, nor a Topic that a launcher from before this left stopped
   (`stopped` in `refused`, which nothing writes any more): `status` names that one as down, with its reason. One whose `entry.json` cannot be read has nowhere to say it:
   the alert of what opens the Topics (`topic-opener`) names it. Questions are asked only at a crossing: a release
   is never asked about what it wrote itself, so an ordinary restart asks none.

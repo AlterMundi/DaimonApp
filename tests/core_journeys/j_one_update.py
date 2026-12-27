@@ -58,8 +58,9 @@ U29. as U28, and the one before proves that it cannot take the Topic: one alert
     says why, and one message that it does not attend; it is asked again, and with the file that it lacks
     there again it opens by itself, in the same incident. A list of servers that is cut is not known,
     and opens too once it is whole.
-U30. one that a person closed, or stopped while it was asked again, stays
-    down, although every release would take it.
+U30. with the same old work, one whose unit was stopped by hand and one that
+    fell are opened again, and do it. One with a `/stop` starts, and runs no
+    turn until `/resume`; it cannot be closed. One that is closed stays down.
 U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
@@ -76,7 +77,7 @@ import urllib.request
 
 import j_rewrite_entry as rw
 from j_rewrite_entry import report, wait
-from j_topic_open import ask, crossed, host, person_opens, posts, run_cases
+from j_topic_open import ask, crossed, host, owed, person_opens, posts, run_cases
 
 FILES = ('entry.json', 'mcp-servers.json')
 OPENED_NOT = '[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && exit 1'
@@ -374,8 +375,8 @@ def u9():
         x.j.admit('And now [fixture:reply=here again]', topic=61)
         wait('it answers', lambda: posts(x, 61, 'here again'), 30)
         wait('its alert ends', lambda: alerts(h, 'did not open')[-1] == (2, 'resolved'), 30)
-        after = {'told': len(posts(x, 61, 'I cannot attend')), 'back': len(posts(x, 61, 'I start again')), 'alerts': len(alerts(h, 'did not open')), 'silent': 'silent' in record(h, 't61')}
-        assert after == {'told': 1, 'back': 1, 'alerts': 2, 'silent': False}, after
+        after = {'told': len(posts(x, 61, 'I cannot attend')), 'alerts': len(alerts(h, 'did not open')), 'silent': bool({'silent', 'said'} & {*record(h, 't61')})}
+        assert after == {'told': 1, 'alerts': 2, 'silent': False}, after
         report('U9 with nobody who can take it, it is alerted and asked again, and the release that is repaired opens', {'why': told['t61']['why'], **after})
 
 
@@ -695,9 +696,9 @@ def u28():
             held.execute('ROLLBACK')
         wait('it goes on in the one before', lambda: (h.health('t61') or {}).get('release', {}).get('did_not_open'), 120)
         wait('it answers', lambda: posts(x, 61, 'once it is free'), 40)
-        time.sleep(3)
-        after = {'answers': len(posts(x, 61, 'once it is free')), 'told': len(posts(x, 61, 'I cannot start')), 'back': len(posts(x, 61, 'I start again')), 'ran': record(h, 't61')['ran'], 'silent': 'silent' in record(h, 't61')}
-        assert after == {'answers': 1, 'told': 1, 'back': 1, 'ran': 'core-one', 'silent': False}, after
+        wait('what was said is over once it is seen open', lambda: 'said' not in record(h, 't61'), 60)
+        after = {'answers': len(posts(x, 61, 'once it is free')), 'told': len(posts(x, 61, 'I cannot start')), 'ran': record(h, 't61')['ran'], 'silent': 'silent' in record(h, 't61')}
+        assert after == {'answers': 1, 'told': 1, 'ran': 'core-one', 'silent': False}, after
         report('U28 a busy store is not known: the Topic is told once, is not left stopped, and opens when it is free', {**seen_, **after})
 
 
@@ -737,27 +738,39 @@ def u29():
         wait('it opens by itself again', lambda: 'silent' not in record(h, 't61') and h.health('t61'), 60)
         x.j.admit('And after [fixture:reply=whole again]', topic=61)
         wait('it answers again', lambda: posts(x, 61, 'whole again'), 40)
-        after = {'answers': len(posts(x, 61, 'with its adapter')), 'told': len(posts(x, 61, 'I cannot attend')), 'back': len(posts(x, 61, 'I start again'))}
-        assert after == {'answers': 1, 'told': 1, 'back': 1}, after
+        after = {'answers': len(posts(x, 61, 'with its adapter')), 'told': len(posts(x, 61, 'I cannot attend'))}
+        assert after == {'answers': 1, 'told': 1}, after
         report('U29 a proved no is said once and asked again, and the Topic opens by itself', {'why': told['t61']['why'], **after, 'cut': cut['why']})
 
 
 def u30():
     with host() as (x, h):
-        quick(h)
-        topics(x, h, 60, 61, 62)
-        assert h.do('close', 't61').returncode == 0, h.said[-1]
-        h.instead('core-two', OPENED_NOT.replace('t61', 't62') + '\n[[ "$1" = rollback-check && $2 = *daimon-t62/* && ! -e "$HOME/repaired" ]] && '
-                              '{ echo \'{"ok": false, "blockers": ["a store of later"], "notes": []}\'; exit 1; }')
-        h.used('core-two')
-        nobody(h, 't62', 120)
-        h.systemctl('stop', 'daimon-t62')  # a person, while it is asked again
-        (h.home / 'repaired').touch()
-        wait('the other opened there', lambda: record(h, 't60').get('opened') == 'core-two' and h.health('t60'), 90)
-        time.sleep(8)  # some ticks, and more than the pause of start-topic
-        counts = {n: h.running(n) for n in ('t60', 't61', 't62')}
-        assert counts == {'t60': True, 't61': False, 't62': False}, counts
-        report('U30 what a person closed or stopped stays down', counts)
+        topics(x, h, 60, 61, 62, 63)
+        assert h.do('close', 't63').returncode == 0, h.said[-1]
+        # Each has one message that its harness was not given yet: it is queued.
+        ran = {n: pid(h, n) for n in ('t60', 't61', 't62')}
+        for n in (60, 61, 62):
+            x.j.admit(f'Old work [fixture:slow_prepare=12000,reply=old {n}]', topic=n)
+            wait('it is queued', lambda: owed(h.state / f'daimon-t{n}/core/core.sqlite')['not_taken'], 30)
+            if n == 61:
+                x.j.admit('/stop', topic=61)
+                time.sleep(3)
+                closes = h.do('close', 't61').returncode
+            if n == 62:  # it falls, with what would start it again
+                for unit in ('t62.main', 't62'):
+                    os.killpg(pid(h, unit), signal.SIGKILL)
+            else:
+                h.systemctl('stop', f'daimon-t{n}')
+        wait('all three are opened', lambda: all(h.health(n) and pid(h, n) != ran[n] for n in ran), 120)
+        for n in (60, 62):
+            wait('it does its old work', lambda: posts(x, n, f'old {n}'), 60)
+        time.sleep(15)  # longer than it takes to be given
+        stopped = [len(posts(x, 61, 'old 61')), owed(h.state / 'daimon-t61/core/core.sqlite')['not_taken']]
+        x.j.admit('/resume', topic=61)
+        wait('it does it then', lambda: posts(x, 61, 'old 61'), 60)
+        counts = {'stopped': stopped, 'closes': closes, 'closed_runs': h.running('t63'), 'answers': [len(posts(x, n, f'old {n}')) for n in (60, 61, 62)]}
+        assert counts == {'stopped': [0, 1], 'closes': 3, 'closed_runs': False, 'answers': [1, 1, 1]}, counts
+        report('U30 what is down with old work is opened again, and only a Stop holds its turns', counts)
 
 
 CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U20': u20, 'U22': u22, 'U23': u23, 'U27': u27, 'U28': u28, 'U29': u29, 'U30': u30}

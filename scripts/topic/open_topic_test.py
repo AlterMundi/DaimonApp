@@ -381,6 +381,8 @@ class Case(unittest.TestCase):
             at = self.at(name)
             self.core(at, *docs)
             (at / 'opening.json').write_text(json.dumps({**NEW(f'100:{name[1:]}', 'x'), 'state': state, 'opened': [5], 'tries': int(state == 'opening')}))
+        # Its unit was stopped by hand while no release could take it, or it fell: neither is written anywhere, and it is the same.
+        (self.at('t61') / 'release.json').write_text(json.dumps({'opened': 'core-old', 'silent': {'no': True, 'told': True}}))
         units = {'daimon-t61-relay', 'daimon-t65-relay', 'daimon-t65'}
         self.assertEqual(self.tick(self.host(), units=units), ['t61', 't63', 't66'])
         self.assertEqual(owed(self.at('t61') / 'core/core.sqlite'), {'not_taken': 1, 'turns': 0, 'unpublished': 0, 'creating': 0})

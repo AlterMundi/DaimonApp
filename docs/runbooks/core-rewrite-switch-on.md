@@ -344,7 +344,9 @@ That is all: each Topic crosses by itself between two of its turns, and the way 
 ask that Topic to end it. One that did not open goes on in the release it had, with its
 alert: mend it with another release, or `use` the same one again to try once more. One that
 no release can take is asked again by itself every ten minutes: repair what `status` names, or
-`use` a release that takes its state. Rules:
+`use` a release that takes its state. So that a Topic does not attend, `/stop` in it, or
+`open_topic.py close tN` when it is idle (its next message opens it again): `systemctl --user stop`
+does not keep it down, as the opener starts one that has unfinished work. Rules:
 [One pointer](../core-rewrite-entry.md#one-pointer).
 
 ## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
