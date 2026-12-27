@@ -149,6 +149,7 @@ impl Store {
         native: &str,
         physical: &str,
         local_turn: i64,
+        journal_deadline: Option<i64>,
         return_id: &str,
         batch_revision: &str,
         task_id: &str,
@@ -195,9 +196,20 @@ impl Store {
         } else {
             physical
         };
+        // A batch the new core holds has no execution of this engine: its
+        // physical turn is the flag journal. The caller has read there that the
+        // conversation took it and has not settled it (`journal_deadline`), which
+        // stands for the running execution; every other check still applies.
+        let journaled = journal_deadline.is_some();
+        let in_journal = r.phase == bridge::JOURNALED
+            && r.reported_revision.is_none()
+            && r.native_turn.as_deref() == Some(physical);
         anyhow::ensure!(
-            (in_delivery
-                || r.native_turn.as_deref() == Some(physical) && r.phase.starts_with("accepted"))
+            (journaled && in_journal
+                || !journaled && in_delivery
+                || !journaled
+                    && r.native_turn.as_deref() == Some(physical)
+                    && r.phase.starts_with("accepted"))
                 && r.envelope["revision"] == batch_revision,
             "Private projection requires its current accepted return"
         );
@@ -226,25 +238,34 @@ impl Store {
             review::task_current(&tx, &p, offer)?,
             "Projection purpose retired"
         );
-        let local = r.local.context("Missing heartbeat execution")?;
-        let running: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3 AND status='running')", params![local,p.session,human], |row| row.get(0))?;
-        anyhow::ensure!(running, "Projection local execution already ended");
-        let execution = executions::load(&tx, local)?.context("Missing heartbeat owner")?;
-        let deadline = execution["inference_allowance"]["deadline_unix_ms"]
-            .as_i64()
-            .context("Missing execution deadline")?;
-        anyhow::ensure!(
-            execution["phase"] == "owned"
-                && execution["local"] == local
-                && execution["native"] == native
-                && execution["generation"] == r.attention_generation.unwrap()
-                && execution["activation"] == serde_json::to_value(activation)?
-                && execution["owner"].is_null()
-                && execution["physical"] == physical
-                && execution["source"] == return_id
-                && deadline > Utc::now().timestamp_millis(),
-            "Projection execution no longer active"
-        );
+        let deadline = if let Some(deadline) = journal_deadline {
+            anyhow::ensure!(
+                deadline > Utc::now().timestamp_millis(),
+                "Projection allocation expired"
+            );
+            deadline
+        } else {
+            let local = r.local.context("Missing heartbeat execution")?;
+            let running: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3 AND status='running')", params![local,p.session,human], |row| row.get(0))?;
+            anyhow::ensure!(running, "Projection local execution already ended");
+            let execution = executions::load(&tx, local)?.context("Missing heartbeat owner")?;
+            let deadline = execution["inference_allowance"]["deadline_unix_ms"]
+                .as_i64()
+                .context("Missing execution deadline")?;
+            anyhow::ensure!(
+                execution["phase"] == "owned"
+                    && execution["local"] == local
+                    && execution["native"] == native
+                    && execution["generation"] == r.attention_generation.unwrap()
+                    && execution["activation"] == serde_json::to_value(activation)?
+                    && execution["owner"].is_null()
+                    && execution["physical"] == physical
+                    && execution["source"] == return_id
+                    && deadline > Utc::now().timestamp_millis(),
+                "Projection execution no longer active"
+            );
+            deadline
+        };
         let storage = key(purpose, human, p.session);
         let previous = load(&tx, &storage)?;
         if !previous["current"].is_null() {

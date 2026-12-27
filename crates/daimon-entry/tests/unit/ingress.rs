@@ -2018,6 +2018,7 @@ fn known(config: &Config, settings: Settings) -> Arc<Known> {
     Arc::new(Known {
         reports: Arc::new(reports),
         settings: Arc::new(settings),
+        identity: None,
     })
 }
 

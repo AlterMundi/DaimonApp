@@ -25,10 +25,10 @@ G. the general's Gateway duties: the Gateway's `--new-core-mcp` server (what
    the kit's `gateway_controller` custody starts for the conversation) serves
    the catalog and the heartbeat's control to the new-core general through the
    owner socket, and refuses any other conversation.
-S. a Stop drops a held batch: a slow heartbeat batch is running in the new
-   core when the human stops the conversation; the batch is not reviewed and
-   its source is not fenced (`attention_interrupted`); after the resume the
-   next check offers it again, it is answered and then reviewed.
+S. a Stop cuts a batch at work: a slow heartbeat batch is running in the new
+   core when the human stops the conversation; it may have worked, so it ends
+   without a review and the checks after the resume do not offer the same
+   report again; one that changed is offered, answered and reviewed.
 T. Tribu: the paired human's @ request admitted by the Tribu listener is
    journaled once (`tribu:SOURCE`), answered by the new conversation in its
    topic, with no old-engine turn.
@@ -299,7 +299,7 @@ def heartbeat(x):
         'contract_id': str(uuid.uuid4()), 'max_provider_attempts': 12, 'provider_attempts_per_execution': 3,
         'max_request_bytes': 1024 * 1024, 'execution_seconds': 60, 'expires_at_unix_ms': expiry}))
     configured = j.read('heartbeat', 'configure-producer', generation, json.dumps({
-        'interval_seconds': 30, 'max_checks': 4, 'expires_at_unix_ms': expiry, 'matrix_replies': False,
+        'interval_seconds': 30, 'max_checks': 12, 'expires_at_unix_ms': expiry, 'matrix_replies': False,
         'workflows': False, 'session_progress': False,
         'reports': [{'id': 'incidents', 'path': str(path), 'pointers': ['/offers']}]}))['result']
     j.read('heartbeat', 'resume-lane', 'reports', str(configured['lanes']['reports']['generation']))
@@ -446,34 +446,40 @@ def return_phases(x):
 def stopped_batch(x):
     """Runs after H: the producer is configured over incidents.json."""
     j = x.j
-    answer = f'HB-STOPPED-{time.time_ns()}'
+    cut, answer = (f'HB-{what}-{time.time_ns()}' for what in ('STOPPED', 'NEW'))
     path = x.root / 'incidents.json'
-    path.write_text(json.dumps({'clock': 2, 'offers': [
-        {'incident_id': 'i-2', 'producer_id': 'journey', 'processing_state': 'open', 'severity': 'high',
-         'note': f'memory pressure [fixture:slow=12000,reply={answer}]'}]}))
+    offers = [{'incident_id': 'i-2', 'producer_id': 'journey', 'processing_state': 'open', 'severity': 'high',
+               'note': f'memory pressure [fixture:slow=12000,reply={cut}]'}]
+    path.write_text(json.dumps({'clock': 2, 'offers': offers}))
     before = len(x.journal('heartbeat'))
     wait('the slow batch is journaled', lambda: len(x.journal('heartbeat')) > before, 120)
     wait('the slow batch runs in the new core', lambda: x.originals(
         lambda o: o['author'].get('kind') == 'module' and 'memory pressure' in o.get('text', '') and o['phase'] != 'queued'), 60)
     j.admit('/stop', topic=1)
-    wait('the dropped batch is settled unreviewed', lambda: 'attention_interrupted' in return_phases(x), 60)
-    # Not answered: nothing posted for the dropped batch. (Pending may already
-    # be true again: the next check can reserve the offered-again batch.)
-    dropped = {'posted': len(x.posts(answer))}
+    wait('the cut batch ends without a review', lambda: 'accepted_terminal_unreviewed' in return_phases(x), 60)
     j.admit('/resume', topic=1)
-    wait('the source is offered again', lambda: len(x.journal('heartbeat')) > before + 1, 150)
-    wait('the offered-again batch is answered in the topic', lambda: x.posts(answer), 90)
+
+    def checks():
+        return j.read('heartbeat', 'status')['result']['producer']['checks']
+    seen = checks()
+    wait('two more checks', lambda: checks() >= seen + 2, 150)
+    same = len(x.journal('heartbeat')) - before
+    offers = [{'incident_id': 'i-3', 'producer_id': 'journey', 'processing_state': 'open', 'severity': 'high',
+               'note': f'the network is down [fixture:reply={answer}]'}]
+    path.write_text(json.dumps({'clock': 3, 'offers': offers}))
+    wait('what is new is offered', lambda: len(x.journal('heartbeat')) > before + 1, 150)
+    wait('it is answered in the topic', lambda: x.posts(answer), 90)
     wait('then reviewed', lambda: return_phases(x).count('accepted_terminal_reviewed') >= 2
          and j.read('heartbeat', 'status')['result']['producer']['pending'] is False, 60)
     items = x.journal('heartbeat')
-    counts = {**dropped, 'journal_items': len(items) - before,
-              'distinct_keys': len({e['dedup'] for e in items}) == len(items),
-              'interrupted': return_phases(x).count('attention_interrupted'),
+    counts = {'cut_posted': len(x.posts(cut)), 'journal_items_unchanged': same, 'journal_items': len(items) - before,
+              'new_offered': 'the network is down' in items[-1]['payload']['text'],
+              'unreviewed': return_phases(x).count('accepted_terminal_unreviewed'),
               'topic_echoes': len(x.posts(answer)),
               'old_native_turns': x.native_starts() - x.old_starts}
-    assert counts == {'posted': 0, 'journal_items': 2, 'distinct_keys': True,
-                      'interrupted': 1, 'topic_echoes': 1, 'old_native_turns': 0}, counts
-    report('S a batch a Stop dropped is not reviewed, offered again and answered', counts)
+    assert counts == {'cut_posted': 0, 'journal_items_unchanged': 1, 'journal_items': 2, 'new_offered': True,
+                      'unreviewed': 1, 'topic_echoes': 1, 'old_native_turns': 0}, counts
+    report('S a batch a Stop cut ends without a review and is not offered again until its report changes', counts)
 
 
 def tribe(x):

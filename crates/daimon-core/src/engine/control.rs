@@ -472,7 +472,9 @@ impl Core {
             "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
         );
         match reply {
-            Some(address) => self.notice(Some(conversation), address, Vec::new(), text),
+            Some(address) => {
+                self.notice(Some(conversation), address, Vec::new(), text);
+            }
             None => {
                 self.notice_home(conversation, Vec::new(), text);
             }
@@ -868,12 +870,21 @@ impl Core {
             core.still_stopping(&conv)?;
             if let Some(stop) = conv.stop.take() {
                 core.found.remove(conversation);
-                let ended = conv.session.as_ref();
-                if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
+                let session = conv.session.clone();
+                let restarted = session
+                    .as_ref()
+                    .is_some_and(|sid| core.ended_by_stop.remove(sid));
+                if restarted {
                     core.restart_worker(conversation);
                 }
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
+                if !restarted
+                    && let Some(sid) = session.as_ref()
+                    && core.failures.get(sid).is_some_and(|f| f.retry_at.is_some())
+                {
+                    core.retry_open(sid);
+                }
                 core.emit(EventKind::StopChanged {
                     conversation: conversation.clone(),
                     stopped: false,
@@ -2177,18 +2188,20 @@ impl Core {
                     // The session never resets the brake's counters: while
                     // they are spent the brake still binds, and the human
                     // is told.
-                    if self.loop_braked(&conv) {
-                        self.notice_home(
-                            &conv.id,
-                            Vec::new(),
-                            "The loop brake still holds this goal: it goes on after the next message, request or result (or /goal resume).".into(),
-                        );
+                    if let Some(held) = self.still_held(&conv.id) {
+                        self.notice_home(&conv.id, Vec::new(), held);
                     }
                 }
                 // The turn works for the current goal from now on.
                 self.continuation_follows(live.as_ref(), &conv.id);
                 match self.state.goals.get(&conv.id) {
-                    Some(g) if g.status == GoalStatus::Active => ok(Some(goal_view(Some(g))), None),
+                    // The session reads what the human does.
+                    Some(g) if g.status == GoalStatus::Active => ControllerReply::Ok {
+                        goal: Some(goal_view(Some(g))),
+                        consultation: None,
+                        topic: None,
+                        note: self.still_held(&conv.id),
+                    },
                     _ => refused(ControllerRefusal::NoGoal),
                 }
             }
@@ -2990,6 +3003,27 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             core.notice(None, address, Vec::new(), text);
+            core.meta_writes
+                .push((format!("told:{topic}"), state.to_string()));
+            Ok(())
+        })
+    }
+
+    /// The same, without a notification of the surface.
+    pub fn notify_quietly(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+        (topic, state): (&str, &str),
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            for id in core.notice(None, address, Vec::new(), text) {
+                if let Some(mut d) = core.state.deliveries.get(&id).cloned() {
+                    d.quiet = true;
+                    core.put_delivery(d);
+                }
+            }
             core.meta_writes
                 .push((format!("told:{topic}"), state.to_string()));
             Ok(())

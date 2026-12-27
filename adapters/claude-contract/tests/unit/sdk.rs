@@ -15,12 +15,28 @@ fn cut(why: &str) -> Cut {
     }
 }
 
-fn file(name: &str) -> std::path::PathBuf {
+/// A file whose folder goes with the test, also when it fails.
+struct Kept(std::path::PathBuf);
+
+impl std::ops::Deref for Kept {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &std::path::PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+fn file(name: &str) -> Kept {
     let dir = std::env::temp_dir().join(format!("seat-cut-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("seat-cut.json");
     let _ = std::fs::remove_file(&file);
-    file
+    Kept(file)
 }
 
 #[test]
@@ -52,7 +68,7 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
     keep_cut(&f, &cut("quota"), "c1", &tasks[..1], false).unwrap();
     keep_cut(&f, &cut("quota"), "c2", &tasks[1..], true).unwrap();
     let kept: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&*f).unwrap()).unwrap();
     assert_eq!(kept["tasks"].as_array().unwrap().len(), 2, "{kept}");
     let text = notification(&kept);
     assert!(
@@ -142,6 +158,30 @@ fn background_tasks_are_reported_and_a_notification_ends_its_task() {
     assert_eq!(background(&none), vec![Vec::<String>::new()]);
 }
 
+/// The frame of a command that ran in the turn itself and was cut with it, as
+/// 2.1.354 sends it. Taken for a wake, the next report of the background would
+/// have two turns it could be of, and be kept.
+#[test]
+fn the_end_of_a_command_of_the_turn_wakes_nobody() {
+    let mut sdk = Sdk::default();
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{ "task_id": "b1", "task_type": "local_bash", "description": "Tick" }],
+    }));
+    for status in ["stopped", "completed"] {
+        let ended = sdk.background_frame(&json!({
+            "type": "system", "subtype": "task_notification", "task_id": "f1", "tool_use_id": "toolu_f",
+            "status": status, "summary": "Wait 20 seconds", "output_file": "", "duration_ms": 6811,
+        }));
+        assert!(ended.is_empty() && !sdk.woken, "{ended:?}");
+    }
+    let woke = sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_b",
+        "status": "completed", "output_file": "/tmp/b1.output",
+    }));
+    assert!(matches!(woke.first(), Some(Native::Woken(Some(t))) if t == "toolu_b"));
+}
+
 /// Claude's process dies while the adapter lives: its background tasks
 /// died with it, and the core is told before the process is gone.
 #[test]
@@ -177,7 +217,7 @@ fn a_move_keeps_the_background_list_the_core_was_told() {
     let f = file("list");
     keep_cut(&f, &cut("quota"), "c1", &sdk.background, false).unwrap();
     let kept: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&*f).unwrap()).unwrap();
     let text = notification(&kept);
     assert!(
         text.contains("<tool-use-id>toolu_1</tool-use-id>"),

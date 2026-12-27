@@ -1,6 +1,8 @@
 //! With the old engine switched off, whoever opens its topics on the new core
 //! is also the one that says why one does not open. When that one stops, the
 //! Gateway says it: once in each topic where a person waits, and one alert.
+//! Whoever commissioned something to one reads it as the state of its request
+//! (`session_requests::answer_new_engine`).
 use super::*;
 
 /// How long nobody has to look, seen from here, before it is told: after a
@@ -27,7 +29,7 @@ pub(super) async fn run(
     }
     shared.store.unopened_observe(Some(since), alerts, now)?;
     // What came later was answered with the truth when it came.
-    for held in held.iter().filter(|held| held.at < since) {
+    for held in held.iter().filter(|held| held.person && held.at < since) {
         let id = held.conversation.as_str();
         let Some(key) = super::telegram_ingress::conversation_key(id) else {
             continue;

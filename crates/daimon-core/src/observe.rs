@@ -11,9 +11,9 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
-    Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, Restoration,
-    RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnResult, TurnState,
+    Attempt, AttemptState, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState,
+    EarlyStop, Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts,
+    Restoration, RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -74,6 +74,9 @@ pub struct ConversationView {
     /// Paused by the loop brake, with its reason, until a human message or
     /// a new external result (#1636).
     pub loop_paused: Option<LoopPause>,
+    /// What lets it, or its goal, go on while something of these holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifted_by: Option<String>,
     /// Held for its failed automatic turns, until a person writes or a turn
     /// completes (#1833).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,19 +404,36 @@ impl Core {
             .collect()
     }
 
+    /// Whether a worker has a session open now, of any conversation here.
+    #[must_use]
+    pub fn serves(&self) -> bool {
+        self.links.values().any(|l| l.opened)
+    }
+
     /// The originals whose surface dedup key starts with `prefix` and that no
     /// automatic step changes any more (terminal, or covered by a result that
-    /// had nothing for them): their conversation, dedup key and phase. For an
-    /// entry that tells a producer what became of the work it handed over
-    /// (#1785).
-    pub fn settled_by_dedup(&self, prefix: &str) -> Vec<(ConversationId, String, Phase)> {
+    /// had nothing for them): their conversation, dedup key, phase, and whether
+    /// it may have reached a harness: false only when every attempt is proven
+    /// not sent. For an entry that tells a producer what became of the work it
+    /// handed over (#1785).
+    pub fn settled_by_dedup(&self, prefix: &str) -> Vec<(ConversationId, String, Phase, bool)> {
         self.state
             .originals
             .values()
             .filter(|o| o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. }))
             .filter_map(|o| {
                 let dedup = o.dedup.as_ref().filter(|d| d.starts_with(prefix))?;
-                Some((o.conversation.clone(), dedup.clone(), o.phase.clone()))
+                let reached = o.receipts.incorporation.is_some()
+                    || o.attempts.iter().any(|id| {
+                        let attempt = self.state.attempts.get(id);
+                        attempt.is_none_or(|a| a.state != AttemptState::NotSent)
+                    });
+                Some((
+                    o.conversation.clone(),
+                    dedup.clone(),
+                    o.phase.clone(),
+                    reached,
+                ))
             })
             .collect()
     }
@@ -706,6 +726,7 @@ impl Core {
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
                     loop_paused: c.automatic.paused.clone(),
+                    lifted_by: self.lifted_by(c).map(String::from),
                     failures_held: c.automatic.failing.clone(),
                     failures_retry_at: c.automatic.failures.retry_at,
                     failures_trial: (c.automatic.failing.as_ref()).map(|_| self.trial_told(c)),

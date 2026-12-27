@@ -13,6 +13,7 @@ use daimon_core::model::{Goal, GoalStatus};
 use daimon_core::segment::shortened;
 use serde_json::Value;
 
+use crate::binding::Stands;
 use crate::settings::Chosen;
 use crate::{Config, Reports};
 
@@ -73,13 +74,9 @@ pub(crate) fn text(
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
     lines.push(context(reports.of(harness, CONTEXT).as_ref()));
     lines.extend(offered(reports.of(harness, HARNESS).as_ref()));
-    lines.extend(crate::binding::read(reports).map(|b| match b.unverified {
-        None => "Matrix body: verified".into(),
-        Some(why) => format!(
-            "Matrix body: not verified, so no memory is written and the tribe's messages are neither read nor sent. Reason: {}",
-            shortened(&why, SHOWN / 2, "… [cut]")
-        ),
-    }));
+    lines.extend(matrix_body(reports));
+
+    lines.extend(servers_missing(reports));
 
     let turn = seen.turns.iter().find(|t| {
         t.conversation == id && matches!(t.state.as_str(), "preparing" | "running" | "recovering")
@@ -147,6 +144,39 @@ pub(crate) fn text(
         lines.push(format!("Session: {session} (revision {})", c.revision));
     }
     lines.join("\n")
+}
+
+/// Whether the Matrix body is verified, and why not; nothing where there is no
+/// body.
+fn matrix_body(reports: &Reports) -> Option<String> {
+    let why = match crate::binding::stands(reports) {
+        Stands::Verified => None,
+        Stands::Lost(_, why) => Some(why),
+        Stands::Without => return None,
+        Stands::Unknown => crate::binding::read(reports)?.unverified,
+    };
+    Some(why.map_or("Matrix body: verified".into(), |why| {
+        format!(
+            "Matrix body: not verified, so no memory is written and the tribe's messages are neither read nor sent. Reason: {}",
+            shortened(&why, SHOWN / 2, "… [cut]")
+        )
+    }))
+}
+
+/// The MCP servers that the harness says it has not connected, the core's own
+/// too. The model reads the same with every message.
+fn servers_missing(reports: &Reports) -> Option<String> {
+    let report = reports.latest("mcp-servers.json")?;
+    let of = |key: &str| report[key].as_array().into_iter().flatten();
+    let names: Vec<&str> = of("servers")
+        .chain(of("core"))
+        .filter(|s| s["connected"] == false)
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    (!names.is_empty()).then(|| {
+        let names = shortened(&names.join(", "), SHOWN / 2, "… [cut]");
+        format!("MCP servers not connected: {names}")
+    })
 }
 
 /// A conversation held for its failed turns: since when, what it tries by

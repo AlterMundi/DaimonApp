@@ -258,6 +258,10 @@ impl Backend for Claude {
     fn harness(&self) -> &'static str {
         "claude"
     }
+    /// The login it finds may be of an account of the pool all the same.
+    fn may_share_an_account(&self) -> bool {
+        true
+    }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         capabilities(profile)
     }

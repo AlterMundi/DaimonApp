@@ -72,6 +72,10 @@ S20. the topic's session belongs to someone else: /v1/health says whom, and
 S21. what the stream shows is never taken as input, by either engine: not
      when the app reads it, nor when the entry or the Gateway starts on it.
 
+S22. what a turn says while it runs is in the app while it runs, after the
+     message it works on, which still waits; an answer with the same words, a
+     message of its own in Telegram, is not there twice, nor after a restart.
+
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>
 (daimon-engine-flag is taken from beside daimon-entry)
 """
@@ -239,6 +243,26 @@ def answered():
         assert 'Hola desde el core' in view[1][1] and view[0][2] == 'history', view
         items = g.thread()
         assert [(i['role'], i.get('receipt')) for i in items] == [('user', 'done'), ('assistant', None)], items
+
+
+def as_it_happens():
+    words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
+    with Gateway() as g, rig(g, adapter=words) as x:
+        x.say('Build it [fixture:texts=I look first.+It is built.,every=4000,linger=6000]')
+
+        def said(events):
+            return [e['text'] for e in events if e['kind'] == 'reply']
+        events = g.until('the first text in the app', lambda m: said(m))
+        assert said(events) == ['I look first.'], events
+        assert 'completed' not in str(kinds(events)) and ('status', 'core_turns', 'running') in kinds(events), kinds(events)
+        items = g.thread()
+        assert [i['role'] for i in items] == ['user', 'assistant'] and items[0]['pending'], items
+        events = g.until('the turn completed', lambda m: 'completed' in str(kinds(m)) and 'answered' in str(kinds(m)))
+        x.restart()
+        time.sleep(3)
+        assert g.mine() == events and said(events) == ['I look first.', 'It is built.'], kinds(g.mine())
+        items = g.thread()
+        assert [(i['role'], i.get('receipt')) for i in items] == [('user', 'done'), ('assistant', None), ('assistant', None)], items
 
 
 def stopped():
@@ -797,4 +821,5 @@ if __name__ == '__main__':
          ('S18 answered while the start was not written, then a restart: it reaches the app', point_across_a_restart),
          ("S19 another topic's start in a copied directory: refused and told, nothing of before", another_topics),
          ("S20 a session of another owner: nothing written, said in health, its owner kept", another_owner),
-         ('S21 what the app shows is never taken as input, by either engine', never_input)])
+         ('S21 what the app shows is never taken as input, by either engine', never_input),
+         ('S22 what a turn says is in the app while it runs, and once', as_it_happens)])

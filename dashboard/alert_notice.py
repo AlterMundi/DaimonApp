@@ -13,16 +13,18 @@ import re
 LEXICON_PATH = Path(__file__).with_name('alert_lexicon.json')
 LANGUAGE_KEYS = {'subjects', 'open', 'headline', 'resolved', 'consequences', 'human_next',
                  'daimon_next', 'work_preserved', 'work_unconfirmed',
-                 'card_title', 'card_pointer', 'card_pointer_other'}
+                 'card_title', 'card_pointer', 'card_pointer_other', 'channel_consequence', 'channel_next'}
 
 
 class Notices:
-    def __init__(self, data, language=None):
+    def __init__(self, data, language=None, channel=()):
         self.default = data['default_language']
         self.languages = data['languages']
         policy = data['policy']
         self.human_codes = frozenset(policy['human_action_codes'])
         self.human_severities = frozenset(policy['daimon_owned_human_severities'])
+        # What the daimon hears of incidents by: the lexicon's, and those the owner's settings add.
+        self.channels = [re.compile(pattern) for pattern in (*policy.get('daimon_channel', ()), *channel)]
         self.subjects = [(re.compile(row['match']), row['key']) for row in data['subjects']]
         keys = {key for _, key in self.subjects} | {'default'}
         for name, words in self.languages.items():
@@ -47,11 +49,19 @@ class Notices:
     def owner(self, projection):
         return 'human' if projection.get('problem_code') in self.human_codes else 'daimon'
 
+    def channel(self, projection):
+        """An incident of what brings incidents to the daimon: it cannot be left to the daimon."""
+        return (self.owner(projection) == 'daimon'
+                and any(pattern.search(projection.get('incident_id', '')) for pattern in self.channels))
+
     def notify_human(self, projection):
-        """Human-actionable incidents, or daimon-owned ones severe enough to affect the human."""
-        return self.owner(projection) == 'human' or projection['severity'] in self.human_severities
+        """Human-actionable incidents, daimon-owned ones severe enough to affect the human, or the daimon's channel."""
+        return (self.owner(projection) == 'human' or projection['severity'] in self.human_severities
+                or self.channel(projection))
 
     def subject(self, projection):
+        if self.channel(projection):
+            return 'attention'
         text = ' '.join(str(projection.get(key, '')) for key in ('producer_id', 'phase', 'resource_ref', 'problem_code'))
         return next((key for pattern, key in self.subjects if pattern.search(text)), 'default')
 
@@ -71,10 +81,17 @@ class Notices:
             return '\n'.join((words['open'].format(**names),
                               words['card_pointer' if card == 'own' else 'card_pointer_other']))
         code = projection['problem_code']
-        consequence = words['consequences'].get(code, words['consequences']['default'])
-        following = (words['human_next'].get(code, words['human_next']['default'])
-                     if self.owner(projection) == 'human' else words['daimon_next'])
+        consequence = (words['channel_consequence'] if self.channel(projection)
+                       else words['consequences'].get(code, words['consequences']['default']))
+        following = self.following(projection)
         return '\n'.join((words['open'].format(**names), f'{consequence} {preserved}', following))
+
+    def following(self, projection):
+        """Who does what next."""
+        words = self.languages[self.language]
+        if self.owner(projection) == 'human':
+            return words['human_next'].get(projection['problem_code'], words['human_next']['default'])
+        return words['channel_next' if self.channel(projection) else 'daimon_next']
 
     def card(self, projection):
         """Plain title and description of a human-actionable incident's Questbook card."""
@@ -91,11 +108,8 @@ class Notices:
         words = self.languages[self.language]
         subject = words['subjects'][self.subject(projection)]
         names = {'subject': subject, 'Subject': subject[:1].upper() + subject[1:]}
-        code = projection.get('problem_code')
-        following = (words['human_next'].get(code, words['human_next']['default'])
-                     if self.owner(projection) == 'human' else words['daimon_next'])
-        return f"{words['headline'].format(**names)} {following}"
+        return f"{words['headline'].format(**names)} {self.following(projection)}"
 
 
-def load(language=None):
-    return Notices(json.loads(LEXICON_PATH.read_text(encoding='utf-8')), language)
+def load(language=None, channel=()):
+    return Notices(json.loads(LEXICON_PATH.read_text(encoding='utf-8')), language, channel)

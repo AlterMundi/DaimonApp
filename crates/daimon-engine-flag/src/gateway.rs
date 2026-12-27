@@ -175,8 +175,10 @@ pub enum JournalOutcome {
     /// (`SabioAstra` r4 #1797-5).
     Unreviewed,
     /// Its turn was interrupted (a human Stop or a hold) before any result
-    /// covered it: the work was dropped, and its producer offers it again.
+    /// covered it: the work was dropped. It may have done something before.
     Dropped,
+    /// It ended without any turn having it: proven that nothing of it ran.
+    NotRun,
 }
 
 impl JournalOutcome {
@@ -187,6 +189,7 @@ impl JournalOutcome {
             Self::Reviewed => "reviewed",
             Self::Unreviewed => "unreviewed",
             Self::Dropped => "dropped",
+            Self::NotRun => "not_run",
         }
     }
 
@@ -195,6 +198,7 @@ impl JournalOutcome {
             "reviewed" => Some(Self::Reviewed),
             "unreviewed" => Some(Self::Unreviewed),
             "dropped" => Some(Self::Dropped),
+            "not_run" => Some(Self::NotRun),
             _ => None,
         }
     }

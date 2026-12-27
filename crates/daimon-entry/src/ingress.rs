@@ -124,6 +124,8 @@ pub(crate) struct Known {
     pub reports: Arc<Reports>,
     /// What the person chose.
     pub settings: Arc<Settings>,
+    /// The owner's standing identity.
+    pub identity: Option<Arc<crate::identity::Identity>>,
 }
 
 /// The answer to a command this entry does not offer.
@@ -615,6 +617,10 @@ fn apply(
                 core.apply_once(now, &key, |core, now| {
                     let mut text =
                         status::text(core, now, &config, &known.reports, &known.settings.get());
+                    if let Some(why) = known.identity.as_ref().and_then(|i| i.invalid()) {
+                        let line = "Standing identity: its file is not valid, so the last valid one is served. Reason:";
+                        text = format!("{text}\n{line} {why}");
+                    }
                     if let Some(waits) = own.then(|| pending::count(core, &conv)).flatten() {
                         // Under its title: the app shows how a long one begins.
                         text = text.replacen("\n\n", &format!("\n\n{waits}\n"), 1);

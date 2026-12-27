@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 from routes import ROUTES, adapter_args, program
 
@@ -578,6 +579,7 @@ def main():
             except Exception as ex:  # noqa: BLE001
                 failed += 1
                 print('FAIL', route, name + ':', repr(ex)[:600], flush=True)
+                print(traceback.format_exc(), end='', flush=True)
             finally:
                 for f in ('claude.pid', 'tool.pid'):
                     try:

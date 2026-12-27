@@ -115,6 +115,7 @@ def paused_by_the_operator():
         wait('it goes on by itself', lambda: ask('m1')['state'] == 'restored', 40)
         assert ask('m1')['ended_at'] >= first['until'], ask('m1')
         wait('the goal at work again', lambda: len(continuations(x)) > before, 20)
+        wait('it is told', lambda: x.texts("The operator's pause is over"), 20)
         [told] = x.texts('The operator paused')
         assert 'the disk is changed' in told and len(x.texts("The operator's pause is over")) == 1, told
 

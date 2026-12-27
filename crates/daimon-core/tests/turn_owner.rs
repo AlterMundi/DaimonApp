@@ -286,3 +286,187 @@ fn an_uncertain_message_is_unsettled_until_the_session_changes() {
         .unwrap();
     assert!(unsettled(&s, &human()).is_empty());
 }
+
+/// A stopped conversation holds its failed-open retry: nothing starts or ends
+/// while it is stopped, the confirmed Stop stays confirmed, no wake churn
+/// happens when `retry_at` passes, and `/resume` tries at once while keeping
+/// the back-off count.
+#[test]
+fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
+    for exited in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        s.say("c1", "Hello");
+        s.serve(&sid, "Hi");
+        s.exit(&sid);
+        up(&mut s, &sid);
+        s.event(
+            &sid,
+            AdapterEvent::OpenFailed {
+                reason: "journal: damaged".into(),
+                ended: true,
+                account: false,
+            },
+        );
+        if exited {
+            s.exit(&sid);
+        }
+        stop(&mut s);
+        assert!(s.core.stopped(&c("c1")));
+        assert!(s.core.stop_confirmed(&c("c1")));
+        assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+
+        s.started.clear();
+        s.ended.clear();
+        let wake = s.core.wake().seen();
+        let commits = s.core.stats().store.commits;
+
+        // Clock moves well past `retry_at` (500 ms backoff) across several ticks.
+        s.advance(600);
+        s.advance(600);
+        s.advance(600);
+        assert!(
+            s.started.is_empty(),
+            "exited={exited}: started while stopped: {:?}",
+            s.started
+        );
+        assert!(
+            s.ended.is_empty(),
+            "exited={exited}: ended while stopped: {:?}",
+            s.ended
+        );
+        assert!(
+            s.core.stop_confirmed(&c("c1")),
+            "exited={exited}: confirmed Stop was unconfirmed"
+        );
+        assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+        assert_eq!(
+            s.core.wake().seen(),
+            wake,
+            "exited={exited}: held retry bumped wake"
+        );
+        assert_eq!(
+            s.core.stats().store.commits,
+            commits,
+            "exited={exited}: held retry committed"
+        );
+
+        // Resume tries at once, keeping the back-off count (1 -> 2 on another failure).
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        s.drain();
+        if exited {
+            assert!(
+                s.started.iter().any(|(id, _)| id == &sid),
+                "kept retry starts worker at once on resume"
+            );
+            assert!(s.ended.is_empty());
+            s.started.clear();
+        } else {
+            assert_eq!(
+                s.ended,
+                vec![sid.clone()],
+                "kept retry ends failed worker at once on resume"
+            );
+            s.ended.clear();
+            s.exit(&sid);
+            assert!(s.started.iter().any(|(id, _)| id == &sid));
+            s.started.clear();
+        }
+
+        up(&mut s, &sid);
+        s.event(
+            &sid,
+            AdapterEvent::OpenFailed {
+                reason: "still closed".into(),
+                ended: false,
+                account: false,
+            },
+        );
+        assert_eq!(
+            s.obs().conversations[0].failed_opens,
+            2,
+            "back-off count was kept across the stop"
+        );
+        // Second failure waits 2 * 500 ms = 1000 ms, not 500 ms.
+        s.advance(600);
+        assert!(s.ended.is_empty(), "doubled back-off holds at 600 ms");
+        s.advance(500);
+        assert_eq!(s.ended, vec![sid.clone()]);
+        s.ended.clear();
+        s.exit(&sid);
+
+        s.boot(&sid);
+        assert!(s.obs().conversations[0].serving);
+        let fresh = s.say("c1", "Back");
+        s.serve(&sid, "back");
+        assert_eq!(s.outcome_of(&fresh), "settled");
+    }
+}
+
+/// A stop that is still being confirmed holds the failed-open retry too: the
+/// waiting worker is neither ended nor replaced when `retry_at` falls due, and
+/// once it confirms the stop, `/resume` tries at once.
+#[test]
+fn a_stopping_conversation_holds_its_failed_open_retry_until_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid, turn, original) = restarted(&dir, 0);
+    up(&mut s, &sid);
+    stop(&mut s);
+    assert!(asked(&mut s, &sid));
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+    s.event(
+        &sid,
+        AdapterEvent::OpenFailed {
+            reason: "a process may still write it".into(),
+            ended: false,
+            account: false,
+        },
+    );
+    assert!(s.core.stopped(&c("c1")) && !s.core.stop_confirmed(&c("c1")));
+
+    s.started.clear();
+    s.ended.clear();
+    let wake = s.core.wake().seen();
+    let commits = s.core.stats().store.commits;
+
+    // Clock passes `retry_at` while the stop is still being confirmed.
+    s.advance(600);
+    s.advance(600);
+    assert!(
+        s.started.is_empty(),
+        "started while stopping: {:?}",
+        s.started
+    );
+    assert!(s.ended.is_empty(), "ended while stopping: {:?}", s.ended);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+    assert_eq!(s.core.wake().seen(), wake);
+    assert_eq!(s.core.stats().store.commits, commits);
+
+    // The waiting worker reports the lost turn ended: stop is now confirmed.
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::WorkerEnded),
+    );
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+    assert!(s.core.stop_confirmed(&c("c1")));
+    assert_eq!(s.outcome_of(&original), "interrupted");
+
+    // Still held after confirmation.
+    s.advance(600);
+    assert!(s.started.is_empty());
+    assert!(s.ended.is_empty());
+    assert!(s.core.stop_confirmed(&c("c1")));
+
+    // Resume runs the kept retry at once and opens.
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    assert_eq!(s.ended, vec![sid.clone()]);
+    s.ended.clear();
+    s.exit(&sid);
+    assert!(s.started.iter().any(|(id, _)| id == &sid));
+    s.boot(&sid);
+    assert!(s.obs().conversations[0].serving);
+}

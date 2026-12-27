@@ -574,7 +574,10 @@ pub(super) async fn engine_flag_pass(app: &App) {
                                 &item.dedup,
                                 text,
                             ) {
-                                Ok(_) => true,
+                                Ok(_) => {
+                                    super::new_core::heartbeat_taken_back(app, &item.payload);
+                                    true
+                                }
                                 Err(error) => {
                                     tracing::error!(
                                         seq = item.seq,
@@ -687,7 +690,9 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         v
     };
     if stop {
-        return flag.stop_first(key, EntryPoint::Telegram, &dedup, payload);
+        return flag.stop_or_keep(key, EntryPoint::Telegram, &dedup, payload, || {
+            at_rest(app, key)
+        });
     }
     let kind = if rollout_holdable(update) {
         IngressKind::Human
@@ -764,10 +769,21 @@ fn moves(app: &App, key: SessionKey, update: &Update) -> Result<bool> {
         .moves_by_message(key, || shared.store.topic_at_rest(key, cfg.human_id))
 }
 
+/// Whether nothing of a topic of the paired human runs in this engine.
+pub(super) fn at_rest(app: &App, key: SessionKey) -> Result<bool> {
+    let shared = &app.shared;
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(false);
+    };
+    shared.store.topic_at_rest(key, cfg.human_id)
+}
+
 /// With this engine switched off: begins the move of each topic where the
-/// paired human wrote, when whoever moves them gave it leave and nothing of it
-/// runs here. What they wrote waits in the journal, and stays there if the move
-/// fails.
+/// paired human wrote, or that a conversation of the new core commissioned
+/// something to, when whoever moves them gave it leave and nothing of it runs
+/// here. What they wrote waits in the journal, and a commission in this store:
+/// they stay there if the move fails. A commission opens none that the person
+/// stopped.
 fn open_asleep(app: &App) -> Result<()> {
     let shared = &app.shared;
     let Some(cfg) = shared.config.interaction.as_ref() else {
@@ -778,16 +794,33 @@ fn open_asleep(app: &App) -> Result<()> {
         let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id && k.thread_id > 0) else {
             continue;
         };
+        if !held.person && (held.stopped || !commissioned(shared, &held.asked)?) {
+            continue;
+        }
         let at_rest = || shared.store.topic_at_rest(key, cfg.human_id);
         if shared.engine_flag.moves_by_message(key, at_rest)? {
             tracing::info!(
                 chat = key.chat_id,
                 thread = key.thread_id,
-                "This topic slept, and opens on the new core by what the person wrote"
+                by_the_person = held.person,
+                "This topic slept, and opens on the new core by what the person wrote, or by a commission"
             );
         }
     }
     Ok(())
+}
+
+/// Whether one of these still waits here to be handed over: not one that this
+/// engine had started before it was switched off, or that a Stop ended.
+fn commissioned(shared: &AppShared, asked: &[daimon_engine_flag::Asked]) -> Result<bool> {
+    for one in asked {
+        let standing =
+            (shared.store).new_engine_standing(&one.id, shared.engine_flag.old_engine_off())?;
+        if standing.is_some_and(|s| s.state == crate::store::NewEngineState::Queued) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A topic born on the new engine has no session here, and DaimonApp and the

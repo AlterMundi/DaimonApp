@@ -1,6 +1,7 @@
 """move_topic.py without a host: the enrolment in the memory, the goals, which ones get leave, and when one that moved is well.
 The move itself is tests/core_journeys/j_topic_moves.py."""
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -83,6 +84,93 @@ class Kit(unittest.TestCase):
             self.enrol(key='100:1')
 
 
+class Learns(Kit):
+    """Every Topic of the new core, however it was opened."""
+
+    def setUp(self):
+        super().setUp()
+        self.there, self.asked, self.code = {}, [], 0
+        for thread, harness in ((60, 'codex'), (61, 'claude'), (62, 'claude'), (63, 'reference'), (64, 'claude'), (65, 'claude')):
+            at = self.at / f'daimon-t{thread}'
+            (at / 'core').mkdir(parents=True)
+            self.store(at)
+            (at / 'entry.json').write_text(json.dumps({'being': 'b' if thread != 65 else 'other', 'conversation': {'id': f'100:{thread}', 'harness': harness}}))
+            self.there[f'100:{thread}'] = at
+        (self.at / 'daimon-t61/core/core.sqlite').unlink()  # it never opened
+        case = self
+
+        class Asked:
+            entry, troubles = {'being': 'B'}, []
+            entries = staticmethod(lambda: case.there)
+            flagged = staticmethod(lambda what: [[{'id': k}, {'engine': 'old' if k == '100:64' else 'new'}] for k in case.there])
+        self.moves = Moves.__new__(Moves)
+        self.moves.host, self.moves.memory = Asked, self.m
+        self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: (case.asked.append(a), done(case.code, err='no'))[1])})
+        self.moves.conf = {'transcripts': {'codex': ['/t'], 'claude': ['/c']}, 'not_harvested': {'100:63': 'no model answers there'}}
+
+    def store(self, at, sql='CREATE TABLE docs(kind, id, body)'):
+        with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
+            db.execute(sql)
+
+    def learns(self):
+        self.moves.host.troubles = []
+        with contextlib.redirect_stdout(None):
+            self.moves.learns()
+        profile, sueno = (json.loads(p.read_text()) for p in (self.profile, self.sueno))
+        return [e['conversation'] for e in profile['inventory'][0]['entries']], [pathlib.Path(e).parent.name for e in sueno['watch']['entries']]
+
+    def test_every_one_is_enrolled_once_and_the_ones_left_out_are_watched(self):
+        want = ['100:1', '100:60', '100:62'], ['', 'daimon-t60', 'daimon-t62', 'daimon-t63']
+        self.assertEqual(self.learns(), want)
+        self.assertEqual((self.moves.host.troubles, len(self.asked)), ([], 2))
+        self.assertEqual(self.learns(), want)
+        self.assertEqual(len(self.asked), 2, 'with nothing new the kit is not asked')
+
+    def test_one_that_is_left_out_later_is_not_asked_any_more(self):
+        self.learns()
+        self.moves.conf['not_harvested']['100:62'] = 'its person said so'
+        self.assertEqual(self.learns(), (['100:1', '100:60'], ['', 'daimon-t60', 'daimon-t62', 'daimon-t63']))
+
+    def test_one_that_cannot_be_enrolled_is_told_and_holds_no_other(self):
+        del self.moves.conf['transcripts']['codex']
+        self.moves.conf['not_harvested'] = {'100:63': ' '}
+        self.assertEqual(self.learns()[0], ['100:1', '100:62'])
+        self.assertEqual([t.split(' ')[0] for t in self.moves.host.troubles], ['t60', 't63'])
+        self.assertIn('does not say why', self.moves.host.troubles[1])
+
+    def test_one_whose_store_is_still_empty_waits_until_a_sleep_can_read_it(self):
+        core = self.at / 'daimon-t60/core/core.sqlite'
+        core.unlink()
+        core.touch()
+        self.assertEqual(self.learns(), (['100:1', '100:62'], ['', 'daimon-t62', 'daimon-t63']))
+        self.assertEqual(self.moves.host.troubles, [])
+        self.store(self.at / 'daimon-t60')
+        self.assertEqual(self.learns()[0], ['100:1', '100:62', '100:60'])
+
+    def test_one_whose_store_is_broken_is_told_and_does_not_hold_the_sleeps(self):
+        (self.at / 'daimon-t60/core/core.sqlite').write_text('this is no database, and it is long enough to be seen as a file of another kind ' * 20)
+        self.assertEqual(self.learns()[1], ['', 'daimon-t62', 'daimon-t63'])
+        self.assertEqual([t.split(' ')[0] for t in self.moves.host.troubles], ['t60'])
+
+    def test_one_that_its_person_deleted_is_not_enrolled(self):
+        (self.at / 'daimon-t60/opening.json').write_text('{"state": "gone"}')
+        (self.at / 'daimon-t62/opening.json').write_text('{"state": "open"}')
+        self.assertEqual(self.learns()[0], ['100:1', '100:62'])
+
+    def test_the_kit_knows_from_its_own_file_which_ones_are_not_to_be_read(self):
+        self.learns()
+        self.assertEqual(json.loads(self.sueno.read_text())['not_harvested'], {'100:63': 'no model answers there'})
+        self.moves.conf['not_harvested'] = {}
+        self.learns()
+        self.assertEqual(json.loads(self.sueno.read_text())['not_harvested'], {})
+
+    def test_a_kit_that_does_not_take_it_leaves_both_files_as_they_were(self):
+        self.code, self.moves.conf['not_harvested'] = 1, {}
+        self.learns()
+        self.assertTrue(self.same())
+        self.assertEqual(len(self.moves.host.troubles), 3)
+
+
 class Host:
     """What Moves asks of open_topic.py's Host."""
     release = 'core-one'
@@ -91,7 +179,7 @@ class Host:
         self.at, self.conf, self.troubles, self.given, self.stops = at, conf, [], None, []
         self.classes, self.gateway_on, self.no_room = [], True, None
         self.off = True
-        self.flag, self.entry, self.journal, self.woken, self.posted = ['flag', 'store'], {}, [], [], []
+        self.flag, self.entry, self.journal, self.woken, self.posted, self.told = ['flag', str(at / 'flag')], {}, [], [], [], []
 
     def wake(self, dedup, text, to=None):
         self.woken.append((dedup, text))
@@ -108,12 +196,15 @@ class Host:
             return {'gateway': self.gateway_on}
         if what == 'held':
             return {'off': self.off, 'held': []}
+        if what == 'tell-asked':
+            self.told.append(args)
+            return 1
         if what == 'may-move':
             self.given = list(args[1:])
         if what == 'class-stop':
             self.stops.append(args)
         return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [{'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}, *self.journal],
-                'moves': [{'id': 'hv', 'state': 'at_rest'}]}.get(what)
+                'moves': [{'id': 'hv', 'state': 'at_rest'}], 'obligations': getattr(self, 'obligations', [])}.get(what)
 
     def full(self):
         return self.no_room
@@ -312,6 +403,35 @@ class Which(unittest.TestCase):
             self.moves.ends(r, 't60', at, 9)
         self.assertEqual((did[1:], unit.exists(), (at / 'core').exists()), ([('--halt', 't60', 9), 'disable', 'daemon-reload'], False, False))
 
+    def test_what_a_topic_took_while_it_moved_counts_for_who_looks_at_it_after(self):
+        """The whole way: the move, whose time the store has in milliseconds, and then open_topic.py on what it wrote."""
+        self.verdict(KEY)
+        at, clock, state, flagged = self.at / 'daimon-t60', [1700000005.0], ['begun'], self.host.flagged
+        self.host.flagged = lambda what, *a: [{'id': 'hv', 'conversation': KEY, 'at': 1700000000000, 'state': state[0], 'reason': None}] if what == 'moves' else flagged(what, *a)
+        self.host.keep = open_topic.Host.keep
+
+        def move(r, *_):
+            self.moves.step(r, 'entry', sueno=['/s', 'w'])
+            (at / 'core').mkdir()
+            with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
+                db.execute('CREATE TABLE docs(kind, id, body)')
+                db.executemany("INSERT INTO docs VALUES('original', ?, ?)", [
+                    ('o1', json.dumps({'dedup': 'tg:5', 'phase': {'phase': 'accepted'}, 'receipts': {'incorporation': 1700000006000}})), ('o2', json.dumps({'phase': {'phase': 'queued'}}))])
+            clock[0] += 300
+            self.moves.step(r, 'deployed', up=True)
+            state[0] = 'released'
+        self.moves.move, self.moves.after = move, lambda *_: None
+        looks = open_topic.Host.__new__(open_topic.Host)
+        looks.tell, looks.sends = mock.Mock(), mock.Mock()
+        with mock.patch.object(time, 'time', lambda: clock[0]), mock.patch.object(Memory, 'facts', lambda *_: {}), mock.patch.object(Memory, 'good', return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.moves.tick())
+            record = json.loads((at / 'opening.json').read_text())
+            looks.look(at, record, None)
+            clock[0] += open_topic.TAKES + 1
+            looks.look(at, record, None)
+        self.assertEqual((record['opened'], record['since'], looks.tell.called), ([1700000005], 1700000005, False))
+
     def test_none_gets_leave_while_one_that_moved_is_not_known_to_be_well(self):
         self.verdict('100:60')
         self.verdict('100:61', **{'class': 'class:b'})
@@ -483,6 +603,101 @@ class Which(unittest.TestCase):
             ago(10, tries=1, **before)
             self.assertTrue(self.moves.again('100:60'), before)
 
+    def asked(self, **last):
+        """Another conversation commissioned something to these, and the person wrote nothing there."""
+        self.moves.off = True
+        now = int(time.time() * 1000)
+        self.moves.held.update({f'100:{t[1:]}': {'since': n, 'seq': n, 'at': n, 'dedup': f'instruction:i{n}', 'person': False, 'stopped': False,
+                                                 'asked': [{'id': f'o{n}', 'name': 'Integradora', 'requester': '100:9', 'at': now}]} for t, n in last.items()})
+
+    def test_a_commission_opens_one_after_the_ones_where_the_person_waits(self):
+        self.asked(t60=1)
+        waits = {'100:61': {'since': 5, 'seq': 5, 'at': 5, 'dedup': 'tg:5', 'person': True, 'asked': []}}
+        self.moves.held.update(waits)
+        self.moves.leave()
+        self.assertEqual((self.measured, self.host.given), (['100:61'], ['100:61']), 'the person, though they wrote later')
+        # One that has leave for a commission does not hold back the measure of one where the person waits.
+        self.measured.clear()
+        (self.moves.work / '61/verdict.json').unlink()
+        self.verdict('100:60')
+        self.moves.leave()
+        self.assertEqual(self.measured, ['100:61'])
+        # And one that was measured before goes before one of a commission that never was.
+        self.verdict('100:61', moves=False, why='x', at=1)
+        (self.moves.work / '60/verdict.json').unlink()
+        self.measured.clear()
+        self.moves.leave()
+        self.assertEqual(self.measured, ['100:61'])
+
+    def test_whoever_asked_reads_why_it_does_not_open_and_the_person_nothing(self):
+        self.moves.measure = lambda key, _: self.verdict(key, moves=False, why='its acceptance report did not pass: ...', seq=self.moves.held[key]['seq'], person=False)
+        self.asked(t60=5, t61=6, t62=7)
+        self.moves.held['100:61']['stopped'] = True
+        for _ in range(4):
+            self.moves.leave()
+        self.assertEqual(self.host.posted, [], 'nobody wrote there')
+        self.assertEqual(sorted((key, name, how) for key, name, how, _ in self.host.told), [('100:60', 'lacks', 'blocked'), ('100:61', 'stopped', 'blocked'), ('100:62', 'by_hand', 'blocked')])
+        self.assertEqual([part in text for (_, _, _, text), part in zip(sorted(self.host.told), ('does not have ready yet', 'only their /resume', 'moved by hand'))], [True] * 3)
+        self.assertEqual(len(self.host.woken), 2, 'a Stop has nothing to repair')
+        self.assertNotIn('the person wrote in', ''.join(text for _, text in self.host.woken))
+        # Another commission is told too, and measured again; the same one is not.
+        self.asked(t60=9)
+        for _ in range(3):
+            self.moves.leave()
+        self.assertEqual(len(self.host.told), 4)
+
+    def test_one_that_was_stopped_is_never_measured_nor_given_leave_for_a_commission(self):
+        self.asked(t60=5)
+        self.moves.held['100:60']['stopped'] = True
+        self.verdict('100:60')
+        self.verdict('100:61')
+        self.moves.leave()
+        self.assertEqual((self.host.given, self.measured), (['100:61'], []))
+
+    def test_what_may_end_by_itself_does_not_block_a_commission_at_once(self):
+        self.asked(t60=5)
+        self.moves.shut({'100:60': ('room', 'no memory')})
+        self.moves.held['100:60']['asked'][0]['at'] -= 1000 * (move_topic.LOOKS + 1)
+        for _ in range(2):
+            self.moves.shut({'100:60': ('room', 'no memory')})
+        self.assertEqual([(name, how) for _, name, how, _ in self.host.told], [('room:waits', 'waits'), ('room', 'blocked')])
+
+    def test_a_commission_whose_move_failed_is_tried_as_often_as_a_message(self):
+        self.verdict('100:60')
+        self.asked(t60=5)
+        ago = lambda seconds, **more: self.record(60, state='aborted', scenario=None, slept=True, seq=5, person=False, asked=self.moves.held['100:60']['asked'], ended=time.time() - seconds, why='x', **more)  # noqa: E731
+        for seconds, tries, now in ((10, 1, False), (301, 1, True), (301, 2, False), (1801, 2, True), (80000, 3, False)):
+            r = ago(seconds, tries=tries)
+            self.assertEqual(self.moves.again('100:60'), now, (seconds, tries))
+            for _ in range(2):
+                self.moves.after(r, {'id': 'hv'})
+        self.assertEqual([(name, how) for _, name, how, _ in self.host.told][-1], ('hv', 'blocked'))
+        self.assertEqual({(name, how) for _, name, how, _ in self.host.told}, {('hv:waits', 'waits'), ('hv', 'blocked')})
+        self.assertEqual(self.host.posted, [])
+        self.asked(t60=6)
+        self.assertTrue(self.moves.again('100:60'), 'another commission')
+        self.asked(t60=5)
+        self.moves.held['100:60'].update(person=True, seq=2)
+        self.assertTrue(self.moves.again('100:60'), 'a message, though it is counted apart')
+
+    def test_one_that_a_commission_opened_says_so_and_is_well_with_the_first_word_on_it(self):
+        with contextlib.closing(sqlite3.connect(self.at / 'flag')) as db, db:
+            db.executescript("CREATE TABLE obligations(id, state); CREATE TABLE obligation_events(obligation, kind); INSERT INTO obligations VALUES('o5', 'open')")
+        self.asked(t60=5)
+        more = {'person': False, 'asked': self.moves.held['100:60']['asked'], 'dedup': 'instruction:i5'}
+        self.assertEqual(self.proved(1, **more), 'runs', 'an answer to something else')
+        self.assertEqual(self.proved(0, ended=1, **more), 'failed')
+        self.host.stops.clear()
+        with contextlib.closing(sqlite3.connect(self.at / 'flag')) as db, db:
+            db.execute("UPDATE obligations SET state = 'withdrawn'")
+        self.assertEqual((self.proved(0, turn='finished', **more), self.host.stops), ('untested', []), 'withdrawn meanwhile: no failure of its class')
+        self.host.obligations = [{'emitted_by': 'new', 'obligation': {'executor': '100:60'}}]
+        self.assertEqual(self.proved(0, **more), 'passed')
+        for _ in range(2):
+            self.moves.after(json.loads((self.at / 'daimon-t60/move.json').read_text()), {'at': 1000})
+        self.assertEqual(self.host.posted, ['This Topic was asleep; a commission of #Integradora opened it.'])
+        self.assertIn('a commission of #Integradora', self.moves.seed({**more, 'goals': []}, 'codex', None))
+
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'
         root.mkdir(parents=True, exist_ok=True)
@@ -514,9 +729,9 @@ class Which(unittest.TestCase):
 
     stop = None
 
-    phase = None
+    phase, result, alone = None, 'completed', True
 
-    def proved(self, answers, state='open', turn='finished', **more):
+    def proved(self, answers, state='open', turn='finished', delivery='published', **more):
         r = self.record(60, **more)
         at = self.at / 'daimon-t60'
         (at / 'opening.json').write_text(json.dumps({'state': state}))
@@ -525,13 +740,26 @@ class Which(unittest.TestCase):
             db.execute('DROP TABLE IF EXISTS docs')
             db.execute('CREATE TABLE docs(kind, id, body)')
             db.execute("INSERT INTO docs VALUES('original', 'o1', ?)", (json.dumps({'dedup': 'tg:5', 'phase': self.phase}),))
-            db.execute("INSERT INTO docs VALUES('turn', 't1', ?)", (json.dumps({'state': {'state': turn}}),))
+            for t in ('t0', 't1'):
+                db.execute("INSERT INTO docs VALUES('turn', ?, ?)", (t, json.dumps({'state': {'state': turn, **({'result': {'result': self.result}} if turn == 'finished' else {})}})))
             db.execute("INSERT INTO docs VALUES('conversation', '100:60', ?)", (json.dumps({'stop': self.stop}),))
             for n in range(answers):
-                for part in (0, 1):  # an answer in two parts is one
-                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': 'published'}})))
+                for part, state in enumerate(('published', delivery)):  # an answer in two parts is one
+                    if delivery == 'uncertain' and self.alone and not part:
+                        continue
+                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': state}})))
         self.moves.prove(r, {'at': 1000})
         return json.loads((at / 'move.json').read_text())['scenario']
+
+    def part(self, state, part='d01'):
+        """How a part of the answer, the second one, stands now."""
+        with contextlib.closing(sqlite3.connect(self.at / 'daimon-t60/core/core.sqlite')) as db, db:
+            db.execute("UPDATE docs SET body = json_set(body, '$.state', json(?)) WHERE id = ?", (json.dumps(state), part))
+
+    def again(self, **more):
+        r = self.record(60, **more)
+        self.moves.prove(r, {'at': 1000})
+        return r['scenario']
 
     def test_one_that_moved_is_well_with_one_answer_and_else_its_class_stops(self):
         self.assertEqual(self.proved(1), 'passed')
@@ -541,6 +769,55 @@ class Which(unittest.TestCase):
         self.assertEqual(self.proved(0, ended=1), 'failed')
         self.assertEqual(self.proved(2), 'failed')
         self.assertEqual(self.proved(0, state='failed'), 'failed')
+        self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
+
+    def test_an_answer_whose_delivery_is_not_confirmed_holds_no_class_and_is_not_passed(self):
+        for self.alone in (True, False):  # the whole answer, or a part of it
+            self.assertEqual(self.proved(1, delivery='uncertain', ended=1), 'unconfirmed')
+        self.moves.host.troubles = []
+        r = json.loads((self.at / 'daimon-t60/move.json').read_text()) | {'ended': time.time(), 'goals': [], 'tries': 1}
+        self.moves.after(r, {'at': 1000})
+        self.assertEqual((self.host.stops, self.host.troubles, r['scenario'], r.get('woke')), ([], [], 'unconfirmed', None))
+        said = io.StringIO()
+        self.moves.keep(r | {'steps': [], 'memory': None})
+        with contextlib.redirect_stdout(said):
+            self.moves.list()
+        self.assertIn('answered, delivery not confirmed', said.getvalue())
+        # Somebody saw that it arrived, or had it sent again: it passed.
+        for state in ({'state': 'resolved', 'action': 'settled'}, {'state': 'published'}):
+            with contextlib.closing(sqlite3.connect(self.at / 'daimon-t60/core/core.sqlite')) as db, db:
+                db.execute("UPDATE docs SET body = json_set(body, '$.state', json(?)) WHERE kind = 'delivery'", (json.dumps(state),))
+            self.moves.after(r, {'at': 1000})
+            self.assertEqual(r['scenario'], 'passed')
+            r['scenario'] = 'unconfirmed'
+        # A part that is sent again, or that nobody will send, is not confirmed: neither at first nor when it is looked at again.
+        self.alone = False
+        for state in ('pending', 'sending', 'dismissed'):
+            self.assertEqual(self.proved(1, delivery='uncertain', ended=1), 'unconfirmed')
+            self.part({'state': 'resolved', 'action': 'dismissed'} if state == 'dismissed' else {'state': state})
+            self.moves.after(r, {'at': 1000})
+            self.assertEqual(r['scenario'], 'unconfirmed', state)
+            soon, late = (self.again(ended=e) for e in (time.time(), 1))
+            self.assertEqual((soon, late), ('unconfirmed' if state == 'dismissed' else 'runs', 'unconfirmed'), state)
+            self.part({'state': 'published'})
+            self.moves.after(r, {'at': 1000})
+            self.assertEqual(r['scenario'], 'passed', state)
+            r['scenario'] = 'unconfirmed'
+        # The same with no part known to have arrived: it is one answer, not none, also while every part is sent again.
+        for state in ('pending', 'sending', 'dismissed'):
+            self.proved(1, delivery='uncertain', ended=1)
+            self.part({'state': 'resolved', 'action': 'dismissed'} if state == 'dismissed' else {'state': state}, 'd00')
+            self.assertEqual(self.again(ended=1), 'unconfirmed', state)
+            self.part({'state': 'pending'})
+            soon, late = (self.again(ended=e) for e in (time.time(), 1))
+            self.assertEqual((soon, late), ('runs', 'unconfirmed'), state)
+        self.assertEqual(self.host.stops, [])
+        # No answer, two, or one of a turn that did not complete: as before.
+        self.alone = True
+        self.assertEqual(self.proved(2, delivery='uncertain', ended=1), 'failed')
+        self.result = 'interrupted'
+        self.assertEqual(self.proved(1, delivery='uncertain', ended=1), 'failed')
+        self.assertEqual(self.proved(0, ended=1), 'failed')
         self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
 
     def test_who_repairs_reads_that_the_class_is_stopped_only_when_it_is(self):

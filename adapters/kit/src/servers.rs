@@ -368,6 +368,11 @@ impl Servers {
         )
     }
 
+    /// The same, as the report says it.
+    pub(crate) fn body_said(&self, harness: &str) -> Option<Value> {
+        self.body(harness).map(|body| said(&body))
+    }
+
     /// The first server of the list whose name has `part` and that gives the
     /// tool `tool` (all its tools, or that one).
     pub fn giving(&self, part: &str, tool: &str) -> Option<String> {

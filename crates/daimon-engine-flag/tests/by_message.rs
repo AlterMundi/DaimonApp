@@ -1,7 +1,10 @@
 //! A conversation that moves at its next message: who may, who takes the
 //! message, and that one move holds the others.
 
-use daimon_engine_flag::{Admission, ConversationKey, Engine, EntryPoint, FlagStore, IngressKind};
+use daimon_engine_flag::{
+    Admission, ConversationKey, Engine, EntryPoint, EventKind, FlagStore, IngressKind, OVER_MATRIX,
+    Obligation,
+};
 use serde_json::json;
 
 fn say(s: &mut FlagStore, key: &ConversationKey, dedup: &str, at: u64) -> Admission {
@@ -181,4 +184,113 @@ fn what_a_person_said_to_one_that_sleeps_waits_and_moves_it() {
     s.old_engine_off(false).unwrap();
     s.may_move(std::slice::from_ref(&a), 900).unwrap();
     assert!(s.begin_by_message(&a, 300, 100).unwrap().is_none());
+}
+
+/// A commission of a conversation that is on the new core opens one that
+/// sleeps as a message of the person does, after the ones where a person
+/// waits. Nothing else that a machine or another being sends does; nor one that
+/// was answered or withdrawn, or while the person's Stop stands.
+#[test]
+fn a_commission_of_the_new_core_opens_one_that_sleeps() {
+    let mut s = FlagStore::memory().unwrap();
+    let [a, b, asker, stays] = [7, 8, 9, 10].map(|t| ConversationKey::topic(100, t));
+    s.assign(&asker, Engine::New, 1).unwrap();
+    s.register_conversation(&asker, "Integradora", 1).unwrap();
+    s.old_engine_off(true).unwrap();
+    let ask =
+        |s: &mut FlagStore, id: &str, from: &ConversationKey, to: &ConversationKey, author, at| {
+            let o = Obligation {
+                id: id.into(),
+                requester: from.clone(),
+                executor: to.clone(),
+                instruction: format!("i-{id}"),
+                author,
+                state: "open".into(),
+                epoch: String::new(),
+            };
+            s.register_obligation(&o, at).unwrap();
+        };
+    let numbered = |c: &str| json!({"kind": "session_request", "consultation": c});
+    // One that the old engine asked, before its asker moved: it has no number.
+    let old = json!({"kind": "session_request"});
+    ask(&mut s, "before", &asker, &a, old, 2);
+    // One of a conversation that sleeps too, and one of another body or being.
+    ask(&mut s, "asleep", &stays, &a, numbered("c-0"), 2);
+    let away = ConversationKey::new(format!("{OVER_MATRIX}other"));
+    ask(&mut s, "away", &away, &a, numbered("c-0"), 2);
+    // One that whoever does it is on the new core already, or did itself.
+    ask(&mut s, "itself", &asker, &asker, numbered("c-0"), 2);
+    let beat = json!({"text": "beat"});
+    s.journal_for_owner(
+        &a,
+        EntryPoint::Heartbeat,
+        IngressKind::Return,
+        "b",
+        &beat,
+        3,
+    )
+    .unwrap();
+    assert!(s.held(1).unwrap().is_empty(), "none of it opens a topic");
+
+    ask(&mut s, "one", &asker, &a, numbered("c-1"), 4);
+    ask(&mut s, "two", &asker, &a, numbered("c-2"), 6);
+    let said = json!({"text": "words", "author": 1});
+    s.journal_for_owner(&b, EntryPoint::Web, IngressKind::Human, "w", &said, 9)
+        .unwrap();
+    let held = s.held(1).unwrap();
+    let who: Vec<_> = held.iter().map(|h| (&h.conversation, h.person)).collect();
+    assert_eq!(who, [(&b, true), (&a, false)], "the person goes first");
+    let of = &held[1];
+    let all: Vec<_> = of.asked.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!((all, of.items), (vec!["one", "two"], 2), "one opening");
+    assert_eq!(of.asked[0].name.as_deref(), Some("Integradora"));
+    assert_eq!((of.since, of.before, of.at, of.seq), (4, Some(4), 6, 6));
+    assert!(!json!(held).to_string().contains("words"));
+
+    // Whoever asked is told once for each name. Blocked, it still waits.
+    assert_eq!(s.tell_asked(&a, "goal", true, "why", 10).unwrap(), 2);
+    assert_eq!(s.tell_asked(&a, "goal", true, "why", 11).unwrap(), 0);
+    let told = s.pending_events(Engine::New).unwrap();
+    assert_eq!(told[0].event_id, "one:opener:goal");
+    assert_eq!(told[0].body["report"]["state"], "blocked");
+    assert_eq!(s.held(1).unwrap()[1].asked.len(), 2);
+
+    // Answered or withdrawn before it opens: it opens nothing.
+    s.withdraw(&asker, Some("one"), 12).unwrap();
+    assert_eq!(s.held(1).unwrap()[1].asked.len(), 1);
+    let none = "no answer";
+    s.emit_notice(
+        "two",
+        "two:x",
+        EventKind::FinalUnconfirmed,
+        none,
+        Engine::Old,
+        13,
+    )
+    .unwrap();
+    assert_eq!(s.held(1).unwrap().len(), 1);
+
+    // The person's Stop stands until they take it back.
+    ask(&mut s, "three", &asker, &a, numbered("c-3"), 14);
+    let order = |c: &str| json!({"message": {"from": {"id": 1}, "text": c}, "x_control": {"command": c, "args": ""}});
+    let put = |s: &mut FlagStore, c: &str, at| {
+        s.journal_for_owner(
+            &a,
+            EntryPoint::Telegram,
+            IngressKind::Control,
+            c,
+            &order(c),
+            at,
+        )
+        .unwrap();
+    };
+    put(&mut s, "/stop", 15);
+    let held = s.held(1).unwrap().pop().unwrap();
+    assert_eq!((held.person, held.stopped), (false, true));
+    put(&mut s, "/resume", 16);
+    let held = s.held(1).unwrap().pop().unwrap();
+    assert_eq!(
+        (held.person, held.stopped, held.asked.len()),
+        (true, false, 1)
+    );
 }

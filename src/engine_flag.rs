@@ -559,8 +559,8 @@ impl EngineFlag {
         Ok(begun.is_some())
     }
 
-    /// What this person said to conversations of this engine, switched off,
-    /// that nobody has taken yet.
+    /// What this person said, or other conversations commissioned, to
+    /// conversations of this engine, switched off, that nobody has taken yet.
     pub(crate) fn held(&self, human: i64) -> Result<Vec<daimon_engine_flag::Held>> {
         if !self.off {
             return Ok(Vec::new());
@@ -666,6 +666,27 @@ impl EngineFlag {
                 Route::Journaled
             }
         })
+    }
+
+    /// The same, where nothing of it may be running (`at_rest`): with this
+    /// engine switched off the Stop is then kept in the journal, though
+    /// nothing waits there. It has nothing to stop here, and holds the
+    /// conversation closed to what others commission until its person takes
+    /// it back.
+    pub(crate) fn stop_or_keep(
+        &self,
+        k: SessionKey,
+        entry: EntryPoint,
+        dedup: &str,
+        payload: impl Fn() -> Value,
+        at_rest: impl FnOnce() -> Result<bool>,
+    ) -> Result<Route> {
+        let route = self.stop_first(k, entry, dedup, &payload)?;
+        if route == Route::Journaled || !self.asleep(k)? || !at_rest()? {
+            return Ok(route);
+        }
+        let _confirm = self.confirm_on_drop(route);
+        self.admit(k, entry, IngressKind::Control, dedup, payload)
     }
 
     /// The conversation's ownership when the flag applies to it: whether
@@ -898,6 +919,19 @@ impl EngineFlag {
         text: &str,
     ) -> Result<()> {
         self.with(|s| s.emit_notice(obligation, event_id, kind, text, Engine::Old, now()))?;
+        Ok(())
+    }
+
+    /// The word of the opening of a conversation that sleeps, for whoever
+    /// commissioned something to it.
+    pub(crate) fn tell_asked(
+        &self,
+        executor: &daimon_engine_flag::ConversationKey,
+        name: &str,
+        blocked: bool,
+        text: &str,
+    ) -> Result<()> {
+        self.with(|s| s.tell_asked(executor, name, blocked, text, now()))?;
         Ok(())
     }
 
@@ -1253,6 +1287,42 @@ mod tests {
             };
             assert!(!f.refuses_cross_engine(ours).unwrap());
         }
+    }
+
+    /// Kept, so that no commission opens it; what may still run is stopped here.
+    #[test]
+    fn a_stop_to_one_that_sleeps_is_kept_where_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("flag.sqlite");
+        let open = |off| {
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: store.clone(),
+                topics: vec!["*".into()],
+                cross_engine: true,
+                doors: Default::default(),
+                old_engine_off: off,
+                new_topic_door: None,
+            }))
+            .unwrap()
+        };
+        let stop = |f: &EngineFlag, dedup: &str, at_rest| {
+            let payload = || serde_json::json!({"x_control": {"command": "/stop", "args": ""}});
+            f.stop_or_keep(K, EntryPoint::Telegram, dedup, payload, || Ok(at_rest))
+                .unwrap()
+        };
+        let on = open(false);
+        let here = stop(&on, "tg:1", true);
+        assert!(matches!(here, Route::Here(Some(_))), "this engine serves");
+        drop(on.confirm_on_drop(here));
+        drop(on);
+        let f = open(true);
+        let running = stop(&f, "tg:2", false);
+        assert!(matches!(running, Route::Here(Some(_))));
+        drop(f.confirm_on_drop(running));
+        assert_eq!(stop(&f, "tg:3", true), Route::Journaled);
+        assert_eq!(stop(&f, "tg:3", true), Route::Journaled, "the same again");
+        let kept = FlagStore::open(&store).unwrap().journal(&key(K)).unwrap();
+        assert_eq!(kept.len(), 1);
     }
 
     /// #1694: a door opens requests to its conversation alone, and only while

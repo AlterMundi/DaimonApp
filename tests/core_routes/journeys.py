@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
@@ -1268,6 +1269,7 @@ def main():
             failed.append(name)
             results[name] = f'fail: {ex}'[:2000]
             print(f'FAIL {name}: {str(ex)[:3000]}', flush=True)
+            print(traceback.format_exc(), end='', flush=True)
     out = pathlib.Path(TARGET) / 'm3-journeys.json'
     out.write_text(json.dumps(results, indent=1))
     if failed:

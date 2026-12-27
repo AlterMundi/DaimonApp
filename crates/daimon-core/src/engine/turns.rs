@@ -892,7 +892,7 @@ impl Core {
                     self.notice_home(
                         &turn.conversation,
                         exposed.clone(),
-                        "The quota ran out after the work started. The work so far is kept for reconciliation; nothing is sent again automatically.".into(),
+                        "Se acabó el cupo de la cuenta mientras trabajaba en esto. Lo hecho hasta acá queda y no lo repito por mi cuenta. Escribime y sigo desde ahí, en cuanto haya una cuenta con cupo.\n\nThe account's quota ran out while I was working on this. What was done so far stands, and I do not repeat it by myself. Write to me and I go on from there, as soon as an account has quota.".into(),
                     );
                 }
                 for oid in &not_sent {
@@ -1527,6 +1527,7 @@ impl Core {
             late: None,
             said: None,
             progress: None,
+            quiet: false,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
@@ -1789,20 +1790,37 @@ impl Core {
         );
     }
 
-    /// Tries again the sessions that did not open and are due.
+    /// Tries again the sessions that did not open and are due. A stopped
+    /// conversation's retry is held until it is resumed.
     fn retry_opens(&mut self) {
         let now = self.now;
         let due: Vec<SessionId> = self
             .failures
-            .iter_mut()
-            .filter_map(|(sid, f)| f.retry_at.take_if(|at| *at <= now).map(|_| sid.clone()))
+            .iter()
+            .filter(|(sid, f)| {
+                f.retry_at.is_some_and(|at| at <= now)
+                    && !self
+                        .state
+                        .sessions
+                        .get(*sid)
+                        .is_some_and(|s| self.stopped(&s.conversation))
+            })
+            .map(|(sid, _)| sid.clone())
             .collect();
         for sid in due {
-            if self.links.contains_key(&sid) {
-                self.end_worker(&sid);
-            } else {
-                self.start_worker(&sid);
-            }
+            self.retry_open(&sid);
+        }
+    }
+
+    /// Tries one session that did not open again, keeping its back-off count.
+    pub(crate) fn retry_open(&mut self, sid: &SessionId) {
+        if let Some(f) = self.failures.get_mut(sid) {
+            f.retry_at = None;
+        }
+        if self.links.contains_key(sid) {
+            self.end_worker(sid);
+        } else {
+            self.start_worker(sid);
         }
     }
 

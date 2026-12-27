@@ -319,12 +319,17 @@ const MAY_MOVE: &str = "may_move:";
 /// ([`FlagStore::mover_looks`]): longer than one move and one measure.
 const MOVER_MS: u64 = 20 * 60 * 1_000;
 
-/// The words of a person that wait for an engine that is switched off
-/// ([`FlagStore::held`]).
+/// What waits for an engine that is switched off, in one conversation: the
+/// words of a person, or else what others commissioned ([`FlagStore::held`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Held {
     /// The conversation.
     pub conversation: ConversationKey,
+    /// The person wrote there. Without it nobody did, and what follows is of
+    /// the commissions in `asked`.
+    pub person: bool,
+    /// What other conversations commissioned to it, the oldest first.
+    pub asked: Vec<crate::Asked>,
     /// How many messages of theirs wait.
     pub items: u64,
     /// The first of them.
@@ -334,7 +339,8 @@ pub struct Held {
     /// They stopped the conversation before it and did not say `/resume`
     /// since: it is not answered until they do.
     pub stopped: bool,
-    /// The last of them: its position, when it came and its id.
+    /// The last of them: its position (of a commission, when it came), when it
+    /// came and its id.
     pub seq: u64,
     /// When the last one came.
     pub at: u64,
@@ -1726,9 +1732,12 @@ impl FlagStore {
             .map(|at| at.saturating_add(MOVER_MS)))
     }
 
-    /// What this person said to conversations of the old engine that it has not
-    /// taken, the oldest first: one line for each conversation. What they said
-    /// before a Stop of theirs counts no more.
+    /// What waits for conversations of the old engine that it has not taken:
+    /// one line for each conversation. First those where this person wrote, the
+    /// oldest first; what they said before a Stop of theirs counts no more.
+    /// Then those that other conversations of the new engine commissioned
+    /// something to ([`FlagStore::asked`]): never a heartbeat, a notice, a
+    /// result, or what another being asks, which are no commissions of theirs.
     pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
         let waiting = entries(
             &self.conn,
@@ -1756,6 +1765,8 @@ impl FlagStore {
                 let last = out.get(key);
                 let held = Held {
                     conversation: e.conversation.clone(),
+                    person: true,
+                    asked: Vec::new(),
                     items: last.map_or(0, |h| h.items) + 1,
                     since: last.map_or(e.at, |h| h.since),
                     before: last.map(|h| h.at),
@@ -1767,8 +1778,33 @@ impl FlagStore {
                 out.insert(held.conversation.as_str().to_owned(), held);
             }
         }
+        for one in self.asked(None)? {
+            if owner_in(&self.conn, &one.executor)?.engine != Engine::Old {
+                continue;
+            }
+            let key = one.executor.as_str();
+            let held = out.entry(key.to_owned()).or_insert_with(|| Held {
+                conversation: one.executor.clone(),
+                person: false,
+                asked: Vec::new(),
+                items: 0,
+                since: one.at,
+                before: None,
+                stopped: stopped.contains(key),
+                seq: one.at,
+                at: one.at,
+                dedup: format!("instruction:{}", one.instruction),
+            });
+            if !held.person {
+                held.items += 1;
+                held.before = held.asked.last().map(|before| before.at);
+                (held.seq, held.at) = (one.at, one.at);
+                held.dedup = format!("instruction:{}", one.instruction);
+            }
+            held.asked.push(one);
+        }
         let mut out: Vec<_> = out.into_values().collect();
-        out.sort_by_key(|h| h.since);
+        out.sort_by_key(|h| (!h.person, h.since));
         Ok(out)
     }
 

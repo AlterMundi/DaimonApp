@@ -11,22 +11,29 @@ F3. the answer to an upload is lost after Telegram took it, and the entry
     restarts: one document at the receiver, one notice, never sent again.
 F4. a rate limit holds a file: it is sent once the limit lifts.
 F5. a file over the limit is not sent; the person is told.
+F8. the relay makes no connection to Telegram: nothing was written, so the
+    answer is not uncertain, and it arrives once when Telegram can be reached.
 F6. the relay lets an upload only into its topic, and only as a whole form.
 
 usage: j_files.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
+import contextlib
 import json
 import os
 import pathlib
 import secrets
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 
+import own_processes
 from acceptance import gated
 from harness import WAIT_SCALE, FakeBot, binaries, child, run
 
@@ -93,6 +100,10 @@ class Rig:
         for p in self.procs:
             p.kill()
             p.wait(10)
+        # A worker of the entry outlives it for a moment, and still writes.
+        end = time.time() + 10
+        while own_processes.end(self.root, sig=signal.SIGKILL) and time.time() < end:
+            time.sleep(0.05)
         self.bot.close()
         self.tmp.cleanup()
 
@@ -246,6 +257,7 @@ def lost_answer():
         x.bot.drop_when = lambda body: 'file' in body
         x.say('Make it [fixture:file=lost.glb]')
         wait('the notice', lambda: x.texts('cannot confirm that lost.glb arrived'))
+        assert any(e.get('failed') and e['written'] for e in map(json.loads, x.relay_log.read_text().splitlines())), x.relay_log.read_text()
         x.restart()
         x.say('And now?')
         wait('the next answer', lambda: x.texts('And now?'))
@@ -269,6 +281,45 @@ def too_large():
         [told] = wait('the notice', lambda: x.texts('Not sent. big.glb'))
         assert 'over the limit of 50.0 MB' in told and told.rstrip('.]').endswith('/entry/workspace/big.glb'), told
         assert not x.writes('big.glb')
+
+
+class Unreached(Rig):
+    """The relay's Bot API is at a port where nobody listens yet."""
+
+    def relay_args(self):
+        with socket.create_server(('127.0.0.1', 0)) as at:
+            self.port = at.getsockname()[1]
+        return ['--api', f'http://127.0.0.1:{self.port}']
+
+
+def not_sent():
+    with Unreached() as x:
+        def failed():
+            return [e for line in x.relay_log.read_text().splitlines() if (e := json.loads(line)).get('failed') and e['method'] == 'sendMessage']
+        x.say('Which word? [fixture:reply=the word is tamarind]')
+        wait('it is tried again', lambda: len(failed()) >= 2)
+        assert {(e['failed'], e['written']) for e in failed()} == {('ConnectionRefusedError', False)}, failed()
+        assert not [d for d in x.observe()['deliveries'] if d['state']['state'] == 'uncertain'], x.observe()['deliveries']
+        there = socket.create_server(('127.0.0.1', x.port))
+        bot = int(x.bot.api.split(':')[2].split('/')[0])
+
+        def serve():
+            def copy(a, b):
+                with contextlib.suppress(OSError):
+                    while piece := a.recv(65536):
+                        b.sendall(piece)
+                    b.shutdown(socket.SHUT_WR)
+            with contextlib.suppress(OSError):
+                while True:
+                    a, b = there.accept()[0], socket.create_connection(('127.0.0.1', bot))
+                    for pair in ((a, b), (b, a)):
+                        threading.Thread(target=copy, args=pair, daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        wait('the answer', lambda: x.texts('the word is tamarind'))
+        time.sleep(3)
+        assert len(x.texts('the word is tamarind')) == 1, x.texts('the word is tamarind')
+        assert not x.texts('cannot confirm'), x.texts('cannot confirm')
+        there.close()
 
 
 def relay_filter():
@@ -305,4 +356,5 @@ if __name__ == '__main__':
          ('F3 an upload whose answer is lost is told and never sent again', lost_answer),
          ('F4 a rate limit holds a file', rate_limited),
          ('F5 a file over the limit is told, not sent', too_large),
+         ('F8 what the relay could not begin to send goes again, once', not_sent),
          ('F6 the relay lets an upload only into its topic', relay_filter)])

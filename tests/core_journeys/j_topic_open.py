@@ -983,7 +983,8 @@ def o12():
             with contextlib.suppress(OSError):  # it may leave the moment it ends
                 return at_work()
         while still():
-            assert ran() == before and h.running('t60'), h.release_of('t60')
+            held = ran() == before and h.running('t60')
+            assert held or not still(), 'replaced with its turn at work'  # the turn may end during the look
             looks += 1
             time.sleep(0.5)
         wait('its answer', lambda: posts(x, 60, 'the long work is done'), 10)

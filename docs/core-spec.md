@@ -736,7 +736,15 @@ backstops as they are. Codex is not woken by such work and says nothing: there
 the pause stays, with its notice; so it does where a woken session writes no text. The rest are backstops:
 `human_goal_limit` (500) continuations of a goal a human set, who leaves it
 working on purpose, and `automatic_limit` (50) continuations of goals the
-session set itself, or rounds of consultations. At any of them the
+session set itself, or rounds of consultations. `automatic_limits` gives
+another value by harness, and a conversation has that of the harness it is on;
+an entry computes them from the account (core-rewrite-entry.md). Who lifts a
+pause depends on what caused it, and the notice, the answer of `goal_resume`
+and the alert say it in the same words: always a person (a message, or their
+decision on the goal); for a spent chain of consultations also a module's
+event, but no returned answer; for the other bounds also a new answer; for the
+idle and quick streaks also background work of its own that ends; for turns
+that were cut only a person. The session's `goal_resume` lifts none. At any of them the
 conversation pauses: the reason is stored on it (`automatic.paused`) and on its active goal
 (`braked`), and told once at its home; continuations are refused `braked`, a
 return waits in the queue (served or steered only once the pause is lifted),
@@ -853,7 +861,9 @@ outlives a restart").
 A session that does not open (`open_failed`, a worker that ends before it opens,
 an adapter that does not start) is tried again with a new worker after
 `retry_backoff_ms`, doubled each time up to `retry_backoff_max_ms`, and at once
-when a human writes. From the second failure in a row its human is told why and
+when a human writes. While the conversation is stopped, that retry waits
+(nothing is started or ended for it), and is tried at once on `/resume`,
+keeping its back-off count. From the second failure in a row its human is told why and
 what they can do, once until it opens, and then that it is open again
 (`Conversation.told_closed`, stored: a renewed session, or the next start of the
 entry, may be what ends it).

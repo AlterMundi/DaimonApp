@@ -457,5 +457,21 @@ if(require.main===module)(async()=>{
     Date.now=clock;
     assert.deepEqual(asked.map(ids=>ids.length),[128,128,128]);assert.equal(new Set(asked.flat()).size,300);
   }
+  {
+    // The new core tells what a turn says while it runs: it follows the message
+    // the turn works on, which still waits, and one sent since waits last.
+    const j=journal(),core=(kind,source,k,text,doc)=>j.add('b',kind,'core_'+source,k,text,doc);
+    const view=()=>IntegratorStream.thread(j.events).map(item=>[item.text,Boolean(item.pending)]);
+    core('original','originals','o-1','Build it',{role:'human',input_id:'o-1'});
+    core('status','turns','t-1:running',null,{local_turn:'t-1',status:'running'});
+    core('status','originals','o-1:accepted',null,{input_id:'o-1',phase:'accepted',local_turn:'t-1'});
+    core('original','originals','o-2','And then?',{role:'human',input_id:'o-2'});
+    core('status','originals','o-2:queued',null,{input_id:'o-2',phase:'queued',local_turn:null});
+    core('reply','deliveries','d-1','I look first',{kind:'progress',local_turn:'t-1'});
+    assert.deepEqual(view(),[['Build it',true],['I look first',false],['And then?',true]]);
+    core('reply','deliveries','d-2','It is built',{kind:'answer',local_turn:'t-1'});
+    core('status','originals','o-1:answered',null,{input_id:'o-1',phase:'answered',local_turn:'t-1',published:true});
+    assert.deepEqual(view(),[['Build it',false],['I look first',false],['It is built',false],['And then?',true]]);
+  }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});

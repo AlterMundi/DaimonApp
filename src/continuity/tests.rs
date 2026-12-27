@@ -584,6 +584,9 @@ fn bot_state_is_selected_by_the_writer_identifier() {
         "private_projection_adapter:100:{}",
         session(general)
     ));
+    for kept in ["", "_input", "_adapter"] {
+        put(format!("alerts_repair{kept}:100:{}", session(general)));
+    }
     // Turn 7 belongs to the general: a topic numbered 7 must not take it.
     put("goal_turn:7".into());
     put("goal_turn:99999".into());

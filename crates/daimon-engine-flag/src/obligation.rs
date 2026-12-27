@@ -24,6 +24,10 @@ use crate::{ConversationKey, Engine, EventKind, FlagError, FlagStore};
 /// conversation; the Gateway, which wrote the request, takes its events.
 pub const OVER_MATRIX: &str = "matrix:";
 
+/// What names, in the id of an event, the word of whoever opens the
+/// conversations that sleep ([`FlagStore::tell_asked`]).
+pub const OPENER: &str = ":opener:";
+
 /// A cross-session request: the requester asked, the executor runs it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Obligation {
@@ -61,6 +65,24 @@ pub struct Request {
     /// Why the old engine refused it.
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// A commission that waits for its executor's first word
+/// ([`FlagStore::asked`]). Never what it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Asked {
+    /// Its obligation.
+    pub id: String,
+    /// The conversation that asked.
+    pub requester: ConversationKey,
+    /// Its name, when it has one.
+    pub name: Option<String>,
+    /// The conversation it asked.
+    pub executor: ConversationKey,
+    /// The executor's instruction for it.
+    pub instruction: String,
+    /// When it was taken.
+    pub at: u64,
 }
 
 /// One event of an obligation (the versioned envelope both engines read).
@@ -164,6 +186,19 @@ const REVOKED: &str = "SELECT CASE WHEN r.state IN ('refused', 'closed') THEN 'r
      FROM obligations o LEFT JOIN requests r ON r.requester = o.requester
         AND r.consultation = json_extract(o.author, '$.consultation')
      WHERE o.id = ?1";
+
+// A commission has the number its asker's core gave it (`consultation`), and its
+// asker is a conversation of the new engine in this store. One that was asked
+// before its asker moved has none; what comes over Matrix has no owner here.
+const ASKED: &str = "SELECT o.id, o.requester, c.name, o.executor, o.instruction, o.created_at
+     FROM obligations o JOIN owners w ON w.conversation = o.requester AND w.engine = 'new'
+     LEFT JOIN conversations c ON c.id = o.requester
+     WHERE o.state = 'open' AND (?1 IS NULL OR o.executor = ?1) AND o.executor <> o.requester
+       AND json_extract(o.author, '$.kind') = 'session_request'
+       AND json_extract(o.author, '$.consultation') IS NOT NULL
+       AND NOT EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation = o.id
+             AND (e.kind <> 'progress' OR e.emitted_by = 'new'))
+     ORDER BY o.created_at, o.rowid";
 
 fn obligations_sql(condition: &str) -> String {
     format!(
@@ -496,6 +531,73 @@ impl FlagStore {
         }
         tx.commit()?;
         Ok(due)
+    }
+
+    /// The commissions of conversations of the new engine that wait for the
+    /// first word of whoever has to do them, or of this one, the oldest first.
+    /// One that was answered, refused, closed or withdrawn, or that a Stop of
+    /// its asker is withdrawing, waits no more.
+    pub fn asked(&self, executor: Option<&ConversationKey>) -> Result<Vec<Asked>, FlagError> {
+        let mut q = self.conn.prepare(ASKED)?;
+        let rows = q
+            .query_map(params![executor.map(ConversationKey::as_str)], |r| {
+                Ok(Asked {
+                    id: r.get(0)?,
+                    requester: ConversationKey::new(r.get::<_, String>(1)?),
+                    name: r.get(2)?,
+                    executor: ConversationKey::new(r.get::<_, String>(3)?),
+                    instruction: r.get(4)?,
+                    at: crate::store::u(r.get(5)?),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for one in rows {
+            if self.revoked(&one.id)?.is_none() && !crate::intent::closes(&self.conn, &one.id)? {
+                out.push(one);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Tells whoever commissioned something to this conversation, and waits
+    /// for its first word, how its opening stands: once for each `name` and
+    /// commission. `blocked`: it does not open, and the commission is blocked
+    /// with that; it stays, and is done if the conversation opens later.
+    /// Otherwise it goes on waiting. Returns how many were told now.
+    pub fn tell_asked(
+        &mut self,
+        executor: &ConversationKey,
+        name: &str,
+        blocked: bool,
+        text: &str,
+        now: u64,
+    ) -> Result<usize, FlagError> {
+        let body = if blocked {
+            serde_json::json!({"text": text, "parts": [], "report": {"state": "blocked"}})
+        } else {
+            serde_json::json!({"text": text, "parts": [], "notice": true})
+        };
+        let waiting = self.asked(Some(executor))?;
+        let tx = self.tx()?;
+        let mut told = 0;
+        for one in waiting {
+            let event = format!("{}{OPENER}{name}", one.id);
+            let due: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM obligations WHERE id = ?1 AND state = 'open')
+                    AND NOT EXISTS(SELECT 1 FROM obligation_events
+                        WHERE event_id = ?2 OR (obligation = ?1 AND kind != 'progress'))",
+                params![one.id, event],
+                |r| r.get(0),
+            )?;
+            if due {
+                let progress = EventKind::Progress;
+                insert_event(&tx, &one.id, &event, progress, &body, Engine::Old, now)?;
+                told += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(told)
     }
 
     /// Events not yet delivered whose requester `engine` owns now, with no

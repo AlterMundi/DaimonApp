@@ -2037,6 +2037,7 @@ def app_files(x):
     for n, v in enumerate(visual):
         mark = f'selected-view-{n + 1}.png: x={30 + n}, y={n} of its {40 + n} by 30 pixels'
         assert (mark in o['text']) == (v['point'] is not None), (n, o['text'])
+    wait('the model read the points', lambda: x.harness_read('selected-view-8.png: x=37'), 60)
     assert x.harness_read('selected-view-8.png: x=37') == 1, 'the model did not read the points'
     wait('the answer in the app', lambda: app.conversation('I looked at them'), 60)
     time.sleep(2)

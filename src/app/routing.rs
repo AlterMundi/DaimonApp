@@ -2810,9 +2810,9 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             return Ok(());
         }
     }
-    // What a conversation asks of a topic that sleeps does not wake it: it
-    // stays queued here, whoever asked is told (`answer_new_engine`), and it is
-    // handed to the topic once the person opened it.
+    // What a conversation asks of a topic that sleeps stays queued here, whoever
+    // asked is told (`answer_new_engine`), and it is handed to the topic once it
+    // opened. A commission of the new core opens it (`open_asleep`).
     if asleep && request.is_some() {
         return Ok(());
     }

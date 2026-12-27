@@ -450,6 +450,10 @@ fn a_quota_notice_about_a_private_return_goes_where_the_question_was_asked() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0].kind, DeliveryKind::Notice);
     assert_eq!(told[0].audience, only);
+    // What the person can do next, in either language.
+    for said in ["Escribime y sigo desde ahí", "Write to me and I go on"] {
+        assert!(told[0].text.contains(said), "{}", told[0].text);
+    }
     assert_eq!(
         told[0].destination,
         ReturnAddress {

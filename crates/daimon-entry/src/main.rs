@@ -425,7 +425,8 @@ pub(crate) struct Tunables {
     /// that a task ended, before the core does.
     wait_background_grace_ms: Option<u64>,
     /// The loop brake's bounds (#1636): turns nobody outside asked for, and
-    /// continuations of a person's goal.
+    /// continuations of a person's goal. The first, when absent, is computed
+    /// from the account of the harness it is on ([`paid`]).
     automatic_limit: Option<u32>,
     /// How long after each failed turn a conversation held for its failed
     /// turns tries one thing that waits; the last one is repeated.
@@ -556,10 +557,45 @@ impl EntryLauncher {
         harness: &str,
         chosen: &settings::Choice,
     ) -> Result<Option<String>, String> {
+        let told = self.checked(harness, chosen)?;
+        Ok(told["model"].as_str().map(str::to_string))
+    }
+
+    /// The automatic limit of each harness, by the account its adapter says it
+    /// has. None when one is written in the configuration: that one is for all.
+    fn limits(&self, config: &Config) -> Limits {
+        if config.core.automatic_limit.is_some() {
+            return Limits::new();
+        }
+        (self.adapters.keys())
+            .map(|harness| {
+                let told = self.checked(harness, &settings::Choice::default());
+                let pool = told.unwrap_or_default();
+                (harness.clone(), paid(pool["account_pool"].as_str()))
+            })
+            .collect()
+    }
+
+    /// What the adapter says of a choice (`--check-config`), or why it is none.
+    fn checked(
+        &self,
+        harness: &str,
+        chosen: &settings::Choice,
+    ) -> Result<serde_json::Value, String> {
+        self.asked(harness, chosen, "--check-config")
+    }
+
+    /// What the adapter answers to a question that starts nothing.
+    fn asked(
+        &self,
+        harness: &str,
+        chosen: &settings::Choice,
+        question: &str,
+    ) -> Result<serde_json::Value, String> {
         let mut child = self
             .adapter_command(&HarnessName::new(harness), chosen)
             .ok_or_else(|| format!("there is no adapter for {harness}"))?
-            .arg("--check-config")
+            .arg(question)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -585,8 +621,7 @@ impl EntryLauncher {
                 use std::io::Read as _;
                 let _ = out.by_ref().take(4096).read_to_string(&mut told);
             }
-            let told: Option<serde_json::Value> = serde_json::from_str(&told).ok();
-            return Ok(told.and_then(|t| t["model"].as_str().map(str::to_string)));
+            return Ok(serde_json::from_str(&told).unwrap_or_default());
         }
         let mut why = String::new();
         if let Some(mut err) = child.stderr.take() {
@@ -627,7 +662,16 @@ impl EntryLauncher {
             adapters: self.adapters.iter().filter_map(of).collect(),
             state: self.state_dir.clone(),
             running: self.running.clone(),
+            body: Mutex::default(),
         }
+    }
+
+    /// What the adapter says of the Matrix body its harness signs as, with no
+    /// harness running (`--check-body`): None where it has none.
+    fn body(&self, harness: &str) -> Result<Option<binding::Body>, String> {
+        let told = self.asked(harness, &settings::Choice::default(), "--check-body")?;
+        let body = told.get("body").ok_or("it does not say")?;
+        Ok(binding::of(&told).filter(|_| !body.is_null()))
     }
 }
 
@@ -648,6 +692,8 @@ pub(crate) struct Reports {
     /// The default state directory.
     state: PathBuf,
     running: Running,
+    /// How the Matrix body stands (binding.rs).
+    pub body: Mutex<binding::Known>,
 }
 
 impl Reports {
@@ -681,6 +727,11 @@ impl Reports {
         (running == harness)
             .then(|| Self::read(&adapter.state.join(file), harness, since))
             .flatten()
+    }
+
+    /// When the adapter started last was started.
+    pub fn started(&self) -> Option<SystemTime> {
+        Some(self.running()?.1)
     }
 
     /// What the adapter started last reported in `file`, since it was started.
@@ -961,6 +1012,46 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     }
 }
 
+/// The automatic turns of a conversation whose account is of no shared pool.
+const OUTSIDE_THE_POOL: u32 = 500;
+
+/// The automatic limit of each harness this entry has an adapter for, and why.
+pub(crate) type Limits = BTreeMap<String, (u32, &'static str)>;
+
+/// What an adapter said of the account its harness runs on (`account_pool` of
+/// its `--check-config`): one that is or may be of the pool that others share
+/// has the lower limit.
+fn paid(pool: Option<&str>) -> (u32, &'static str) {
+    let shared = CoreConfig::default().automatic_limit;
+    match pool {
+        Some("yes") => (shared, "its account is of the pool"),
+        Some("no") => (OUTSIDE_THE_POOL, "its account is not of the pool"),
+        Some(_) => (
+            shared,
+            "no pool is configured for its harness, and its account cannot be told from one of the pool",
+        ),
+        None => (shared, "its adapter did not say which account it has"),
+    }
+}
+
+/// The automatic limit in force for a conversation on this harness, and where
+/// it comes from.
+fn automatic_limit_health(config: &Config, limits: &Limits, harness: &str) -> serde_json::Value {
+    let (value, from, why) = match (config.core.automatic_limit, limits.get(harness)) {
+        (Some(value), _) => (
+            value,
+            "written in entry.json",
+            "core.automatic_limit has a value, which wins over the computed one",
+        ),
+        (None, Some((value, why))) => (*value, "computed", *why),
+        (None, None) => {
+            let (value, why) = paid(None);
+            (value, "computed", why)
+        }
+    };
+    json!({ "value": value, "harness": harness, "from": from, "why": why })
+}
+
 /// The paired human, where they alone read what the conversation shows: its
 /// home is their private chat (whose number is the person's own), and what it
 /// publishes, if anything, is for them.
@@ -1093,6 +1184,7 @@ fn run(mut config: Config) -> Result<(), String> {
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher::of(&config, &settings)?;
     launcher.check()?;
+    let limits = launcher.limits(&config);
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
     }
@@ -1160,6 +1252,9 @@ fn run(mut config: Config) -> Result<(), String> {
 
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut serving = core_config(&config);
+    serving.automatic_limits = (limits.iter())
+        .map(|(harness, (limit, _))| (harness.clone(), *limit))
+        .collect();
     serving.successor = crossing
         .clone()
         .map(|c| c as Arc<dyn daimon_core::Successor>);
@@ -1216,6 +1311,7 @@ fn run(mut config: Config) -> Result<(), String> {
         let known = Arc::new(ingress::Known {
             reports: reports.clone(),
             settings: settings.clone(),
+            identity: standing.clone(),
         });
         std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &known));
     }
@@ -1274,7 +1370,10 @@ fn run(mut config: Config) -> Result<(), String> {
     }
     {
         let (handle, config, reports) = (handle.clone(), config.clone(), reports.clone());
-        std::thread::spawn(move || binding::watch(&handle, &config, &reports));
+        let asked = EntryLauncher::of(&config, &settings)?;
+        std::thread::spawn(move || {
+            binding::watch(&handle, &config, &reports, |harness| asked.body(harness));
+        });
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
@@ -1338,6 +1437,7 @@ fn run(mut config: Config) -> Result<(), String> {
                             &reports,
                             standing.as_deref(),
                             &config,
+                            &limits,
                             app,
                             crossing.as_deref(),
                             req,
@@ -1381,6 +1481,13 @@ fn health(
         health["role"] = role.health();
     }
     reports.add(&mut health);
+    match binding::stands(reports) {
+        binding::Stands::Unknown | binding::Stands::Without => {}
+        binding::Stands::Verified => health["matrix_body"] = json!({ "state": "verified" }),
+        binding::Stands::Lost(since, why) => {
+            health["matrix_body"] = json!({ "state": "unverified", "since": since, "reason": why });
+        }
+    }
     health
 }
 
@@ -1391,6 +1498,7 @@ fn status(
     reports: &Reports,
     standing: Option<&identity::Identity>,
     config: &Config,
+    limits: &Limits,
     app: Option<&stream_point::Switch>,
     crossing: Option<&crossing::Crossing>,
     req: &http::Request,
@@ -1425,6 +1533,18 @@ fn status(
                 }),
                 None => json!({ "safe": false, "error": "the core did not answer" }),
             };
+            let home = ConversationId::new(&config.conversation.id);
+            // The loop brake's automatic limit (#1886), of the harness it is on now.
+            let on = home.clone();
+            let harness = call(handle, move |core, _| {
+                let mut all = core.observe().conversations.into_iter();
+                all.find(|c| c.id == on).and_then(|c| c.harness)
+            });
+            h["automatic_limit"] = automatic_limit_health(
+                config,
+                limits,
+                &(harness.flatten()).unwrap_or_else(|| config.conversation.harness.clone()),
+            );
             // What each compaction lost and was given back (#1914).
             h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())
@@ -1643,6 +1763,61 @@ mod tests {
         assert_eq!(
             health(),
             json!({"mcp_servers": unknown, "plugins": unknown})
+        );
+    }
+
+    /// The automatic limit is of the account of each harness (#1886), as its
+    /// adapter tells it. A written one is for all, and the health tells the two
+    /// apart.
+    #[test]
+    fn the_automatic_limit_is_computed_from_the_account_unless_written() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut c = config();
+        c.adapters.clear();
+        for (name, said) in [
+            ("h", r#"{"account_pool":"yes"}"#),
+            ("outside", r#"{"account_pool":"no"}"#),
+            ("unsure", r#"{"account_pool":"may_be"}"#),
+            ("silent", r#"{"model":null}"#),
+        ] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let program = dir.path().join(name);
+            std::fs::write(&program, format!("#!/bin/sh\necho '{said}'\n"))
+                .and_then(|()| {
+                    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            let adapter: AdapterFile =
+                serde_json::from_value(json!({"program": program, "profile": "p"}))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            if name == "h" {
+                c.adapter = adapter;
+            } else {
+                c.adapters.insert(name.into(), adapter);
+            }
+        }
+        let launcher = EntryLauncher::of(&c, &Arc::default()).unwrap_or_else(|e| panic!("{e}"));
+        let limits = launcher.limits(&c);
+        for (harness, value, why) in [
+            ("h", 50, "is of the pool"),
+            ("outside", 500, "is not of the pool"),
+            ("unsure", 50, "cannot be told"),
+            ("silent", 50, "did not say"),
+        ] {
+            let health = automatic_limit_health(&c, &limits, harness);
+            assert_eq!(
+                (limits[harness].0, &health["value"]),
+                (value, &json!(value))
+            );
+            assert_eq!(health["from"], "computed");
+            assert!(health["why"].as_str().is_some_and(|w| w.contains(why)));
+        }
+        c.core.automatic_limit = Some(7);
+        assert!(launcher.limits(&c).is_empty() && core_config(&c).automatic_limit == 7);
+        let health = automatic_limit_health(&c, &Limits::new(), "outside");
+        assert_eq!(
+            (&health["value"], &health["from"]),
+            (&json!(7), &json!("written in entry.json"))
         );
     }
 

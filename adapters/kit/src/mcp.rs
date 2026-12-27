@@ -30,7 +30,7 @@ fn tools(record: bool) -> Value {
           "inputSchema": obj(json!({ "objective": { "type": "string" }, "conversation": other, "if_revision": revision }), &["objective"]) },
         { "name": "goal_pause", "description": "Pause this conversation's goal: no continuation runs until goal_resume (yours or the human's /goal resume). The human sees the change.", "annotations": writes,
           "inputSchema": obj(json!({ "conversation": other, "if_revision": revision }), &[]) },
-        { "name": "goal_resume", "description": "Resume this conversation's goal: a paused goal (whoever paused it), a waiting one or one the loop brake stopped goes on, and the core continues it once the conversation may run. The human sees the change. A Stop of the whole conversation is the human's: only their /resume lifts it.", "annotations": writes,
+        { "name": "goal_resume", "description": "Resume this conversation's goal: a paused goal (whoever paused it), or a waiting one, goes on, and the core continues it once the conversation may run. While the loop brake holds the conversation it stays held, and the answer says why and what lifts it. The human sees the change. A Stop of the whole conversation is the human's: only their /resume lifts it.", "annotations": writes,
           "inputSchema": obj(json!({ "conversation": other, "if_revision": revision }), &[]) },
         { "name": "goal_clear", "description": "Mark this conversation's goal complete, whatever its state. The human sees the change.", "annotations": writes,
           "inputSchema": obj(json!({ "conversation": other, "if_revision": revision }), &[]) },

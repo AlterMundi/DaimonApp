@@ -99,6 +99,14 @@ fn the_status_says_what_runs_and_what_waits() {
     let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
     let line = "Harness version: 3, not the qualified one (2)";
     assert!(has(&told, line), "{told}");
+    write(
+        "mcp-servers.json",
+        json!({"harness": "h", "body": {"state": "unverified", "reason": "no socket"},
+               "servers": [{"name": "notes", "connected": false}, {"name": "drive", "connected": true}]}),
+    );
+    let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
+    assert!(has(&told, "MCP servers not connected: notes"), "{told}");
+    assert!(told.contains("Matrix body: not verified") && told.contains("no socket"));
     let told = text(&core, Timestamp(2_000), &c, &started(&c, "other"), &chosen);
     assert!(has(&told, "Model: family:one"), "another's report: {told}");
 

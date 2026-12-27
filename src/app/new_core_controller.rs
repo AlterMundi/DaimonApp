@@ -90,11 +90,11 @@ pub(super) const OPERATIONS: &[(&str, &str)] = &[
     ),
     (
         "private_projection",
-        "The configured private projection: status and inspect only (a run needs an execution of the old engine).",
+        "The configured private projection, for the Reports task of a Heartbeat batch you hold: status, inspect ({invocation}), run ({return_id, batch_revision, task_revision, snapshot_sha256, reconciliation_sha256}, as the batch says), once per batch, before you answer it.",
     ),
     (
         "alerts_repair",
-        "The configured alerts repair: status and inspect only (a run needs an execution of the old engine).",
+        "The configured alerts repair, for the Reports task of a Heartbeat batch you hold: status, inspect ({invocation}), run ({return_id, batch_revision, task_revision, snapshot_sha256, reconciliation_sha256}, as the batch says), once per batch, before you answer it.",
     ),
     (
         "goal_inspect",
@@ -256,7 +256,7 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
         local_turn: 0,
         harness: crate::execution::Harness::Codex,
         native_session: native.clone(),
-        native_turn: "flag-journal".into(),
+        native_turn: super::new_core::JOURNAL_TURN.into(),
         tool: "interaction_controller".into(),
         namespace: None,
         arguments: Value::Null,
@@ -265,13 +265,6 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
     match operation {
         "heartbeat_control" => {
             super::heartbeat::execute(app, human, key, serde_json::from_value(arguments)?).await
-        }
-        "private_projection" | "alerts_repair" => {
-            anyhow::ensure!(
-                matches!(arguments["action"].as_str(), Some("status" | "inspect")),
-                "{operation}: only status and inspect are served for the new core; a run needs an execution of the old engine"
-            );
-            super::workflows::tool(app, key, human, &bound, operation, arguments, &closed).await
         }
         "matrix_response" => {
             let physical = format!("new-core:{}", Uuid::now_v7());

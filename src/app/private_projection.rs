@@ -33,6 +33,39 @@ pub(super) fn heartbeat_hints(config: &crate::interaction::InteractionConfig) ->
     hints
 }
 
+/// What a batch journaled for the new core says of the owner actions of the
+/// tasks it offers, and nothing when it offers none of them: that conversation
+/// reaches them through its `interaction_controller` tool.
+pub(super) fn journaled_hints(
+    config: &crate::interaction::InteractionConfig,
+    batch: &Value,
+) -> String {
+    let mut hints = String::new();
+    for (operation, owner) in [
+        ("private_projection", config.private_projection.as_ref()),
+        ("alerts_repair", config.alerts_repair.as_ref()),
+    ] {
+        let Some(owner) = owner else { continue };
+        let key = format!("review-task:{}", owner.task_id);
+        let Some(offer) = batch["offers"]
+            .as_array()
+            .and_then(|offers| offers.iter().find(|o| o["key"] == key))
+        else {
+            continue;
+        };
+        hints.push_str(&format!(
+            "\n\nTask {}: once its reconciliation is complete in {}, run its configured host action before you answer this batch, with your interaction_controller tool, once: operation {operation}, arguments {}. The reconciliation names this return_id. The action selects its own command; an outcome that is not confirmed is inspected, never run again.",
+            owner.task_id,
+            owner.reconciliation.display(),
+            json!({"action":"run","return_id":batch["return_id"],"batch_revision":batch["revision"],
+                "task_revision":offer["revision"],
+                "snapshot_sha256":format!("sha256 of {}", owner.snapshot.display()),
+                "reconciliation_sha256":format!("sha256 of {}", owner.reconciliation.display())})
+        ));
+    }
+    hints
+}
+
 /// A bounded packet keeps the full hints when they fit; otherwise it names
 /// only the configured tasks and input files, whose rules the controller's
 /// private_projection and alerts_repair capabilities describe.
@@ -436,6 +469,15 @@ pub(super) async fn tool(
             "Owner adapter configuration exceeds recovery bound"
         );
         let descriptor = digest(adapter_json.as_bytes());
+        // A batch the new core holds: what stands for its running execution is
+        // the flag journal, where the conversation took it and has not settled
+        // it yet. The action then has its own configured time, as before.
+        let journal_deadline = if request.native_turn == super::new_core::JOURNAL_TURN {
+            super::new_core::batch_held(app, key, &return_id, &batch_revision)?;
+            Some(Utc::now().timestamp_millis() + (config.timeout_seconds as i64 + 5) * 1000)
+        } else {
+            None
+        };
         let claim = app.shared.store.private_projection_claim(
             purpose,
             human,
@@ -443,6 +485,7 @@ pub(super) async fn tool(
             &request.native_session,
             &request.native_turn,
             request.local_turn,
+            journal_deadline,
             &return_id,
             &batch_revision,
             &config.task_id,

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 from claude_checks import BOTH, Worker, goal, steer, texts, turn, until  # noqa: E402
@@ -99,7 +100,10 @@ class Pool:
     def limit(self, slot, seconds, **more):
         """The provider refuses this seat for so long; nobody knows yet."""
         resets = int(time.time()) + seconds
-        (self.seat(slot) / 'limit.json').write_text(json.dumps({'resetsAt': resets, 'rateLimitType': 'five_hour', **more}))
+        path = self.seat(slot) / 'limit.json'
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'resetsAt': resets, 'rateLimitType': 'five_hour', **more}))
+        tmp.replace(path)
         return resets
 
     def old_engine(self, operation, request=None):
@@ -1443,6 +1447,7 @@ def main():
             except Exception as ex:  # noqa: BLE001
                 failed += 1
                 print('FAIL', route, name + ':', repr(ex)[:900], flush=True)
+                print(traceback.format_exc(), end='', flush=True)
             finally:
                 p.done()
     sys.exit(1 if failed else 0)

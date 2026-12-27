@@ -110,7 +110,7 @@
   // bound to) comes only from instructions, as the provider says it. What comes later in the topic
   // decides the place of an original with an instruction, never its status.
   function thread(events, instructions = new Map()) {
-    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set(), handoffTurns = new Set();
+    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), saidTurns = new Set(), results = new Set(), handoffTurns = new Set();
     let lastReply = 0, lastAck;
     const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
     for (const event of events) {
@@ -192,6 +192,8 @@
       // answer completes its turn's originals.
       const answers = event.source !== "core_deliveries" || d.kind === "answer" || d.kind === "file";
       if (turn && event.source !== "topic_publications" && answers) { item.turn = turn; replyTurns.add(turn); }
+      // What a turn of the new core says while it runs answers nothing yet.
+      if (turn && event.source === "core_deliveries" && d.kind === "progress") saidTurns.add(turn);
       if (d.console === true) item.console = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;
@@ -270,7 +272,8 @@
       let at = item.seq;
       if (item.role === "assistant" && item.turn !== undefined)
         for (const original of byTurn.get(item.turn) || []) if (!original.pending) at = Math.max(at, original.seq + 0.5);
-      order.set(item, item.pending ? Number.MAX_SAFE_INTEGER : at);
+      // One whose turn already says something waits in its place: what is said follows it.
+      order.set(item, item.pending && !saidTurns.has(item.turn) ? Number.MAX_SAFE_INTEGER : at);
     }
     return items.sort((a, b) => order.get(a) - order.get(b) || a.seq - b.seq);
   }

@@ -44,6 +44,12 @@
 //!   carries its turn only when it answers (an answer, a file of it), and
 //!   nothing that can change after it is written: the originals it covers
 //!   can grow (a steer acknowledged late), so they are not part of it.
+//! - **As it happens.** What a turn says while it runs is written once
+//!   Telegram has it, as a `progress` reply that answers nothing: it keeps its
+//!   key and stays as it was written when it proves to be a part of the answer,
+//!   and an answer with the same words, sent as a message of its own, is not
+//!   written again. After the turn none is written any more. A step of the goal
+//!   is told to run from its start, though it said nothing yet.
 //! - **From where it was switched on.** The table keeps one sequence and the
 //!   app shows it in that order, so a history written late would be its
 //!   newest rows, before every other topic's recent ones. What was settled
@@ -102,6 +108,19 @@ pub(crate) struct Row {
     pub text: Option<String>,
     /// What the app reads beside the text.
     pub doc: Value,
+    /// Keys of this source and kind that decide whether it is written.
+    pub only: Only,
+}
+
+/// When a row is written, by what the app already has.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Only {
+    #[default]
+    Always,
+    /// Not if one of these is there: the same words, shown while the turn ran.
+    Without(Vec<String>),
+    /// Only if this one is there: the end of a turn that was told to run.
+    With(String),
 }
 
 impl Row {
@@ -221,6 +240,7 @@ pub(crate) fn rows(
             doc: json!({"channel": format!("telegram:{home}"), "role": "human", "input_id": o.id.0,
                 "update_id": update, "conversation": home, "engine": "new",
                 "voice": matches!(o.kind, daimon_core::model::InputKind::VoiceTranscript)}),
+            only: Only::Always,
         });
         seen_turns.extend(o.attempts.iter().map(|a| a.turn.clone()));
         // Every attempt keeps its own rows: a retry in a later turn is a new
@@ -235,6 +255,7 @@ pub(crate) fn rows(
                 at: t.0,
                 text: None,
                 doc: json!({"input_id": o.id.0, "native_accepted": true, "local_turn": turn}),
+                only: Only::Always,
             });
         }
         let name = phase(&o.outcome);
@@ -264,6 +285,7 @@ pub(crate) fn rows(
             } else {
                 json!({"input_id": o.id.0, "phase": name, "local_turn": turn})
             },
+            only: Only::Always,
         });
     }
     let mut answered = std::collections::HashMap::new();
@@ -278,10 +300,16 @@ pub(crate) fn rows(
             _ => false,
         } && visible_to(&d.audience, human)
             && made_here(&d.id.0, space);
+        let running = |t: &daimon_core::ids::TurnId| {
+            obs.turns
+                .iter()
+                .any(|x| x.id == *t && x.finished_at.is_none())
+        };
         let (kind, answers) = match d.kind {
             DeliveryKind::Answer => ("answer", true),
             DeliveryKind::File => ("file", true),
             DeliveryKind::Notice => ("notice", false),
+            DeliveryKind::Progress if d.turn.as_ref().is_some_and(running) => ("progress", false),
             DeliveryKind::Progress => continue,
         };
         // Only what Telegram acknowledged, or the human settled as seen: a
@@ -305,7 +333,16 @@ pub(crate) fn rows(
         }
         // Only an answer completes its turn in the app: a notice (a quota
         // refusal, a stop) says something about the turn and answers nothing.
-        let turn = d.turn.as_ref().filter(|_| answers).map(|t| t.0.clone());
+        // What it says while it runs names its turn, and answers nothing yet.
+        let turn = (d.turn.as_ref())
+            .filter(|_| answers || kind == "progress")
+            .map(|t| t.0.clone());
+        // The same words of this turn, that were there while it ran.
+        let before = (obs.deliveries.iter())
+            .filter(|x| kind == "answer" && x.kind == DeliveryKind::Progress)
+            .filter(|x| x.turn == d.turn && x.text == d.text && x.id != d.id)
+            .map(|x| x.id.0.clone())
+            .collect::<Vec<_>>();
         // Nothing that changes after it is written: the originals a reply
         // covers can grow (a steer acknowledged late), so coverage is the
         // originals' own answered status, not part of the reply.
@@ -315,12 +352,31 @@ pub(crate) fn rows(
             key: d.id.0.clone(),
             at,
             text: Some(bounded(&d.text)),
-            doc: json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
-                "part": d.part, "parts": d.parts, "conversation": home, "engine": "new"}),
+            doc: if kind == "progress" {
+                // Its place in the answer is not known yet.
+                json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
+                    "conversation": home, "engine": "new"})
+            } else {
+                json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
+                    "part": d.part, "parts": d.parts, "conversation": home, "engine": "new"})
+            },
+            only: if before.is_empty() {
+                Only::Always
+            } else {
+                Only::Without(before)
+            },
         });
     }
     for t in &obs.turns {
-        if t.conversation.0 != home || !made_here(&t.id.0, space) || !seen_turns.contains(&t.id) {
+        if t.conversation.0 != home || !made_here(&t.id.0, space) {
+            continue;
+        }
+        // A step of the goal is this conversation's own, and is told while it
+        // runs though nothing of it was shown yet. The end of any turn that has
+        // nothing to show is told only if it was told to run.
+        let shown = seen_turns.contains(&t.id);
+        let status = turn_status(&t.state, t.result.as_ref());
+        if !shown && !t.continuation && status == "running" {
             continue;
         }
         let started = t
@@ -329,11 +385,16 @@ pub(crate) fn rows(
             .filter_map(|o| received.get(o))
             .max()
             .copied()
-            .unwrap_or(now.0);
-        let status = turn_status(&t.state, t.result.as_ref());
-        let mut statuses = vec![("running", started)];
+            .unwrap_or(t.started_at.0.min(now.0));
+        let mut statuses = Vec::new();
+        if shown || status == "running" {
+            statuses.push(("running", started));
+        }
         if status != "running" {
-            let ended = answered.get(&t.id).copied().unwrap_or(started).max(started);
+            let ended = (answered.get(&t.id).copied())
+                .or(t.finished_at.filter(|_| !shown).map(|at| at.0))
+                .unwrap_or(started)
+                .max(started);
             statuses.push((status, ended));
         }
         for (status, at) in statuses {
@@ -345,6 +406,11 @@ pub(crate) fn rows(
                 text: None,
                 doc: json!({"local_turn": t.id.0, "status": status,
                     "continuation": t.continuation, "conversation": home, "engine": "new"}),
+                only: if shown || status == "running" {
+                    Only::Always
+                } else {
+                    Only::With(format!("{}:running", t.id.0))
+                },
             });
         }
     }
@@ -492,6 +558,7 @@ impl Writer {
             return Ok(Some(Written::default()));
         }
         let (human, chat, thread) = (self.human, self.chat, self.thread);
+        let scope = self.scope.clone();
         let failed = |e: rusqlite::Error| e.to_string();
         let conn = self.conn()?;
         let tx = conn.transaction().map_err(failed)?;
@@ -546,6 +613,26 @@ impl Writer {
                 )
                 .map_err(failed)?;
             for (r, key) in &fresh {
+                let mut has = |local: &String| {
+                    there
+                        .exists(params![r.source, format!("{scope}{local}"), r.kind])
+                        .map_err(failed)
+                };
+                let write = match &r.only {
+                    Only::Always => true,
+                    Only::With(key) => has(key)?,
+                    Only::Without(keys) => {
+                        let mut none = true;
+                        for key in keys {
+                            none &= !has(key)?;
+                        }
+                        none
+                    }
+                };
+                if !write {
+                    known.push(r.id());
+                    continue;
+                }
                 let doc = r.doc.to_string();
                 let n = insert
                     .execute(params![
@@ -571,7 +658,11 @@ impl Writer {
                     })
                     .optional()
                     .map_err(failed)?;
-                if held == Some((human, Some(session), r.text.clone(), Some(doc))) {
+                let same = held.is_some_and(|(whose, at, text, was)| {
+                    (whose, at, &text) == (human, Some(session), &r.text)
+                        && was.is_some_and(|was| was == doc || said(&was, &r.doc))
+                });
+                if same {
                     done.replayed += 1;
                     known.push(r.id());
                 } else {
@@ -592,6 +683,17 @@ impl Writer {
         }
         Ok(Some(done))
     }
+}
+
+/// Whether the row that is there is this answer as it was written while its
+/// turn ran.
+fn said(was: &str, answer: &Value) -> bool {
+    serde_json::from_str::<Value>(was).is_ok_and(|was| {
+        was["kind"] == "progress"
+            && answer["kind"] == "answer"
+            && was["delivery"] == answer["delivery"]
+            && was["local_turn"] == answer["local_turn"]
+    })
 }
 
 fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {

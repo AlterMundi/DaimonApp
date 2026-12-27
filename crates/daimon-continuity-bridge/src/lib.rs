@@ -1801,6 +1801,7 @@ fn carry_more(
                 late: None,
                 said: None,
                 progress: None,
+                quiet: false,
             };
             put(docs, "delivery", &d.id.0.clone(), &d)?;
         }
@@ -1847,6 +1848,7 @@ fn carry_more(
                 late: None,
                 said: None,
                 progress: None,
+                quiet: false,
             };
             put(docs, "delivery", &x.id.0.clone(), &x)?;
         }
