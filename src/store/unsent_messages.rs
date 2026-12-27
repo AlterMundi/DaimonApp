@@ -25,18 +25,50 @@ pub(super) fn cutoff_on(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The original `o` of a message that waits to be taken, or whose notice is not
-/// written or not sent yet: it is still needed to know where to tell it.
-pub(super) const ORIGIN_OWED: &str = "EXISTS(SELECT 1 FROM conversation_inputs c
-    WHERE c.id=o.input_id
-      AND c.phase IN ('retained','queued','sending','claude_rejected','retained_unsent')
-      AND NOT EXISTS(SELECT 1 FROM topic_publications p
-        WHERE p.kind='turn_failure_notice' AND p.source='original:'||c.id
-          AND p.session_id=c.session_id AND p.phase NOT IN ('ready','publishing')))";
+/// The phases of an input that is on its way, or that may have been taken: they
+/// can still end as not taken.
+macro_rules! undecided {
+    () => {
+        "'retained','queued','sending','steering','uncertain','claude_unconfirmed'"
+    };
+}
+
+/// The publication `p` is the notice of a message that is not known, now, to be
+/// taken or not: it is not sent yet, and not retired either.
+pub(super) const NOTICE_WAITS: &str = concat!(
+    "(p.kind='turn_failure_notice' AND p.source LIKE 'original:%'
+      AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=substr(p.source,10)
+        AND c.phase IN (",
+    undecided!(),
+    ")))"
+);
+
+/// The person is owed a notice of the message `c` while no turn is known to
+/// have taken it, until it is told or they stop it, which is theirs to know
+/// about. A notice written and not sent keeps the debt; without one, what ended
+/// before the cutoff is history.
+pub(super) const DEBT: &str = concat!(
+    "(c.phase IN ('claude_rejected','retained_unsent',",
+    undecided!(),
+    ")
+      AND json_type(c.doc,'$.portable')='object'
+      AND json_extract(c.doc,'$.paired_actor')=1
+      AND json_type(c.doc,'$.tribu_source') IS NOT 'object'
+      AND json_type(c.doc,'$.private_matrix') IS NOT 'object'
+      AND (json_extract(c.doc,'$.foreground_dialogue') IS NULL
+        OR json_type(c.doc,'$.foreground_delegation') IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM bot_state b
+        WHERE b.key IN ('person_stopped_turn:'||c.local_turn,'stopped_turn:'||c.local_turn))
+      AND COALESCE((SELECT p.phase IN ('ready','publishing') FROM topic_publications p
+          WHERE p.kind='turn_failure_notice' AND p.source='original:'||c.id
+            AND p.session_id=c.session_id),
+        julianday(COALESCE((SELECT t.completed_at FROM turns t WHERE t.id=c.local_turn),c.created_at))
+          >=julianday((SELECT value FROM bot_state
+            WHERE key='unsent_message_notice:activated_at'))))"
+);
 
 /// Write the notice of every message not taken since the cutoff that has none.
 pub(super) fn tell_on(tx: &Connection, human: i64, voice: &NoticeVoice) -> Result<Vec<SessionKey>> {
-    // A message that a Stop of the person ended is theirs to know about.
     type Found = (String, i64, Option<i64>, Option<String>, bool);
     let found: Vec<Found> = {
         let mut query = tx.prepare(&format!(
@@ -48,24 +80,15 @@ pub(super) fn tell_on(tx: &Connection, human: i64, voice: &NoticeVoice) -> Resul
              LEFT JOIN turns t ON t.id=c.local_turn
              LEFT JOIN turn_failure_reasons r ON r.turn_id=t.id
              WHERE c.human_id=?1 AND c.phase IN {NOT_TAKEN}
-               AND julianday(COALESCE(t.completed_at,c.created_at))
-                   >=julianday((SELECT value FROM bot_state WHERE key=?2))
+               AND {DEBT}
                AND (t.id IS NULL OR (t.session_id=c.session_id AND t.from_user_id=c.human_id))
-               AND json_type(c.doc,'$.portable')='object'
-               AND json_extract(c.doc,'$.paired_actor')=1
-               AND json_type(c.doc,'$.tribu_source') IS NOT 'object'
-               AND json_type(c.doc,'$.private_matrix') IS NOT 'object'
-               AND (json_extract(c.doc,'$.foreground_dialogue') IS NULL
-                 OR json_type(c.doc,'$.foreground_delegation') IS NOT NULL)
-               AND NOT EXISTS(SELECT 1 FROM bot_state b
-                 WHERE b.key IN ('person_stopped_turn:'||t.id,'stopped_turn:'||t.id))
                AND NOT EXISTS(SELECT 1 FROM topic_publications p
                  WHERE p.kind='turn_failure_notice' AND p.source='original:'||c.id
                    AND p.session_id=c.session_id)
              ORDER BY c.rowid"
         ))?;
         query
-            .query_map(params![human, CUTOFF_KEY], |r| {
+            .query_map([human], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<rusqlite::Result<_>>()?

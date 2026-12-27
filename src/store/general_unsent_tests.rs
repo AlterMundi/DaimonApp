@@ -839,3 +839,289 @@ fn the_app_reads_what_became_of_its_own_message() {
         ("claude_rejected".into(), true)
     );
 }
+
+/// What can happen to a message that was refused and to its notice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// Gateway takes the refused message up again: it is queued.
+    Again,
+    /// Its worker could not be reached, so no turn began.
+    NotScheduled,
+    /// Its turn began and wrote nothing.
+    Refused,
+    /// A turn took it and answered.
+    Taken,
+    /// The transport takes the notice, if there is one to send.
+    Claim,
+    /// It sends what it took.
+    Send,
+    /// It is cut with the send on the way.
+    Cut,
+    Restart,
+    Prune,
+}
+
+/// Where the message is, and whether the transport holds its notice.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    Refused { again: bool },
+    Waiting,
+    Taken,
+}
+
+fn after(at: At, held: bool, step: Step) -> Option<(At, bool)> {
+    let dropped = |at| match at {
+        At::Taken => At::Taken,
+        _ => At::Refused { again: false },
+    };
+    Some(match (step, at) {
+        (Step::Again, At::Refused { again: true }) => (At::Waiting, held),
+        (Step::NotScheduled | Step::Refused, At::Waiting) => (At::Refused { again: false }, held),
+        (Step::Taken, At::Waiting) => (At::Taken, held),
+        (Step::Claim, _) if !held => (at, true),
+        (Step::Send, _) if held => (at, false),
+        (Step::Cut, _) if held => (dropped(at), false),
+        (Step::Restart, _) => (dropped(at), false),
+        (Step::Prune, _) => (at, held),
+        _ => return None,
+    })
+}
+
+fn sequences(length: usize) -> Vec<Vec<Step>> {
+    let mut open = vec![(Vec::new(), At::Refused { again: true }, false)];
+    for _ in 0..length {
+        open = open
+            .into_iter()
+            .flat_map(|(steps, at, held): (Vec<Step>, At, bool)| {
+                [
+                    Step::Again,
+                    Step::NotScheduled,
+                    Step::Refused,
+                    Step::Taken,
+                    Step::Claim,
+                    Step::Send,
+                    Step::Cut,
+                    Step::Restart,
+                    Step::Prune,
+                ]
+                .into_iter()
+                .filter(|step| steps.last() != Some(step))
+                .filter_map(|step| {
+                    let (at, held) = after(at, held, step)?;
+                    Some(([steps.as_slice(), &[step]].concat(), at, held))
+                })
+                .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    open.into_iter().map(|(steps, ..)| steps).collect()
+}
+
+/// One message of the person, and the notices of it that went out.
+struct Told {
+    general: General,
+    id: String,
+    projected: bool,
+    held: Option<i64>,
+    sent: usize,
+}
+
+impl Told {
+    /// Refused for its quota, and its notice written.
+    fn new(telegram: bool, projected: bool) -> Self {
+        let general = General::new();
+        let input = general.queued(telegram);
+        let id = input.id.clone();
+        let told = Self {
+            general,
+            id,
+            projected,
+            held: None,
+            sent: 0,
+        };
+        told.turn(
+            &json!({"phase":"subscription_limited","sessionId":told.general.native,
+            "workObserved":false,"terminalObserved":true,"limit":{"window":"five_hour",
+                "resets_at":4_000_000_000_i64}}),
+        );
+        guard_shown(&told.general, projected);
+        told
+    }
+
+    fn input(&self) -> ConversationInput {
+        self.general
+            .store
+            .conversation_input_read(100, self.general.key, &self.id)
+            .unwrap()
+    }
+
+    fn turn(&self, outcome: &Value) {
+        let General {
+            store,
+            key,
+            body,
+            native,
+            ..
+        } = &self.general;
+        store
+            .conversation_input_claim_queue_start(100, &self.id)
+            .unwrap();
+        let input = self.input();
+        let local = store
+            .begin_portable_turn(&input, &request(*key, "Work"))
+            .unwrap();
+        if outcome["phase"] != "not_submitted" {
+            assert!(
+                store
+                    .expose_portable_turn(&input, local, body, &prepared(native), None)
+                    .unwrap()
+            );
+        }
+        store.finish_portable_turn(&input, local, outcome).unwrap();
+    }
+
+    /// As `drain` does with what it claims.
+    fn claim(&mut self) {
+        let store = &self.general.store;
+        while let Some(claimed) = store
+            .topic_publication_claim(self.general.key, 100)
+            .unwrap()
+        {
+            if !claimed.direct && !self.projected {
+                store.topic_publication_not_selected(claimed.id).unwrap();
+                continue;
+            }
+            store
+                .topic_publication_parts(claimed.id, &[claimed.body])
+                .unwrap();
+            self.held = Some(claimed.id);
+            return;
+        }
+    }
+
+    fn send(&mut self) {
+        let Some(id) = self.held.take() else { return };
+        let store = &self.general.store;
+        if store.topic_publication_reserve(id, 0).unwrap() {
+            assert_ne!(self.input().phase, "claude_replied");
+            store
+                .topic_publication_receipt(id, 0, Some(id), false)
+                .unwrap();
+            self.sent += 1;
+        }
+        store.topic_publication_finish(id).unwrap();
+    }
+
+    fn step(mut self, step: Step) -> Self {
+        let store = &self.general.store;
+        match step {
+            Step::Again => {
+                let limit = self.input().subscription_limit.unwrap();
+                let resets = limit.resets_at.unwrap();
+                let input = store
+                    .requeue_general_claude_quota(&self.id, 100, resets, resets)
+                    .unwrap()
+                    .unwrap();
+                assert!(store.queue_portable_turn(&input).unwrap());
+            }
+            Step::NotScheduled => store.conversation_input_finish(100, &self.id).unwrap(),
+            Step::Refused => self.turn(
+                &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            ),
+            Step::Taken => self.turn(&json!({"phase":"completed","text":"Done"})),
+            Step::Claim => self.claim(),
+            Step::Send => self.send(),
+            Step::Prune => {
+                reactions_expire(&self.general);
+            }
+            Step::Cut | Step::Restart => {
+                if step == Step::Cut
+                    && let Some(id) = self.held
+                    && store.topic_publication_reserve(id, 0).unwrap()
+                {
+                    // It may have arrived: it counts as told.
+                    self.sent += 1;
+                }
+                self.held = None;
+                self.general = self.general.restarted();
+            }
+        }
+        guard_shown(&self.general, self.projected);
+        self
+    }
+
+    /// Whatever is left to happen: the notices of a message that nobody took
+    /// go out, and nothing holds the lane.
+    fn settle(mut self, case: &str) {
+        self.send();
+        for _ in 0..2 {
+            guard_shown(&self.general, self.projected);
+            self.claim();
+            self.send();
+        }
+        let phase = self.input().phase;
+        match phase.as_str() {
+            // Told while it was refused, a turn may still have taken it later.
+            "claude_replied" => assert!(self.sent <= 1, "{case}: {}", self.sent),
+            "queued" => {
+                assert!(self.sent <= 1, "{case}: {}", self.sent);
+                return self.step(Step::NotScheduled).settle(case);
+            }
+            _ => assert_eq!(self.sent, 1, "{case}: {phase}"),
+        }
+        let left: i64 = self
+            .general
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM topic_publications WHERE phase IN ('ready','publishing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "{case}");
+    }
+}
+
+/// A message that no turn took is told exactly once, whatever happens between
+/// its refusal and the send, and one that a turn took is never told after that.
+#[test]
+fn every_order_ends_with_one_notice_or_a_turn_that_took_it() {
+    for (telegram, projected, length) in [(true, false, 4), (false, true, 3), (true, true, 3)] {
+        let all = sequences(length);
+        let at = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while let Some(steps) =
+                        all.get(at.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let case = format!("telegram {telegram} projected {projected} {steps:?}");
+                        steps
+                            .iter()
+                            .fold(Told::new(telegram, projected), |told, step| {
+                                told.step(*step)
+                            })
+                            .settle(&case);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// While a message is on its way again its notice is passed over, not retired:
+/// the ones behind it go out, and it goes out if the message is dropped again.
+#[test]
+fn a_notice_waits_without_holding_the_ones_behind_it() {
+    let told = Told::new(true, false);
+    refuse_human(&told.general);
+    assert_eq!(guard(&told.general), 1);
+    let mut told = told.step(Step::Again);
+    assert_eq!(publish(&told.general).len(), 1);
+    told = told.step(Step::NotScheduled).step(Step::Prune);
+    assert_eq!(publish(&told.general).len(), 1);
+    assert_eq!(publish(&told.general), Vec::<String>::new());
+}

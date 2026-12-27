@@ -61,8 +61,8 @@ general nothing sends it again, so the guard writes a notice for each message
 (`src/store/unsent_messages.rs`), quoted, that says so and asks for it again; one
 refused for the usage limit says only what holds whether or not Gateway takes it
 up again, and asks to look for an answer before writing it again. It is written
-once per message, never again after a restart, and retired if the message was
-taken before it was sent. A message written in Telegram is told there, and that
+once per message, never again after a restart, waits unsent while the message is
+on its way again, and is retired if a turn takes the message first. A message written in Telegram is told there, and that
 origin is kept while the notice is owed; one written in the app is quoted in
 Telegram only where the general is shown there (`telegram_entry_projection`).
 In the app the message's own card says the same, with or without Telegram. The

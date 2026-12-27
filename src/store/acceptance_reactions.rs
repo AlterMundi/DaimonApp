@@ -10,7 +10,7 @@
 //! Muse or another ACP worker, and the native acceptance (or accepted steer)
 //! of a Telegram original of a Claude-served general. Each message is
 //! reacted to at most once.
-use super::unsent_messages::ORIGIN_OWED;
+use super::unsent_messages::DEBT;
 use super::*;
 
 /// Stages older than this are not shown: a late reaction would misreport
@@ -46,7 +46,8 @@ impl Store {
         conn.execute(
             &format!(
                 "DELETE FROM general_telegram_originals AS o
-                 WHERE o.created_at<?1 AND NOT {ORIGIN_OWED}"
+                 WHERE o.created_at<?1 AND NOT EXISTS(
+                   SELECT 1 FROM conversation_inputs c WHERE c.id=o.input_id AND {DEBT})"
             ),
             [&stale],
         )?;
