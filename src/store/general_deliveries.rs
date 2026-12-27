@@ -179,7 +179,9 @@ pub(in crate::store) fn general_continuation_on(
     let prior: Option<Prior> = conn
         .query_row(
             "SELECT t.status,t.native_thread_id,t.execution_native_scope,t.execution_body,
-               EXISTS(SELECT 1 FROM general_deliveries s WHERE s.local_turn=t.id AND s.phase='settled') FROM turns t
+               EXISTS(SELECT 1 FROM general_deliveries s WHERE s.local_turn=t.id AND s.phase='settled')
+                 OR EXISTS(SELECT 1 FROM bot_state guard WHERE guard.key='claude_loop_guard_stop:'||t.id
+                   AND guard.value=json_quote(t.native_thread_id)) FROM turns t
              JOIN turns current ON current.id=?1 AND current.session_id=t.session_id
              WHERE t.session_id=?2 AND t.id<current.id AND t.id>?4 AND t.from_user_id=?3
                AND t.execution_harness='claude'
@@ -194,6 +196,8 @@ pub(in crate::store) fn general_continuation_on(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
+    // `settled`: the owner settled the delivery, or a console loop-guard stop
+    // left the session at a confirmed interrupt boundary.
     let Some((status, Some(session_id), Some(scope), Some(identity), settled)) = prior else {
         return Ok(None);
     };
@@ -728,6 +732,9 @@ impl Store {
             params![status, visible, now_string(), local, self.instance_id])? == 1, "Delivery result owner changed");
         if reply.is_none() {
             super::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+            if record.phase == "sending" {
+                super::retain_claude_loop_guard_stop_on(&tx, local, outcome)?;
+            }
         }
         tx.execute(
             "UPDATE general_deliveries SET phase=?2,updated_at=?3 WHERE id=?1",
@@ -1295,6 +1302,195 @@ mod tests {
                 .session_id,
             native
         );
+    }
+
+    /// Incident 2026-12-20 (session 28, turn 18135): a heartbeat the console
+    /// loop guard stopped has no root instruction and fails, yet its native
+    /// session is at a confirmed interrupt boundary. The next turn resumes it
+    /// instead of being fenced with topic_native_session_unavailable.
+    #[test]
+    fn a_loop_guard_stop_of_a_rootless_heartbeat_keeps_the_general_session() {
+        let (_file, store, key) = setup();
+        let body = json!({"beingRef":"fixture","embodimentId":"claude","incarnationId":"one"});
+        let mut attempt = 0;
+        let mut heartbeat = |outcome: &dyn Fn(&str) -> Value| {
+            attempt += 1;
+            let (record, _) = store
+                .general_delivery_capture(
+                    100,
+                    key,
+                    "heartbeat_attention",
+                    &format!("heartbeat:{attempt}"),
+                    1,
+                    Harness::Claude,
+                    "Packet",
+                )
+                .unwrap();
+            assert!(store.general_delivery_queue(&record.id).unwrap());
+            let local = store
+                .general_delivery_begin(&record.id, &request(key, "Packet"))
+                .unwrap();
+            let native = store
+                .general_delivery_resume(&record.id, local, &body)
+                .unwrap()
+                .map_or_else(|| Uuid::new_v4().to_string(), |resume| resume.session_id);
+            assert!(
+                store
+                    .general_delivery_expose(&record.id, local, &body, &prepared(&native))
+                    .unwrap()
+            );
+            let phase = store
+                .general_delivery_finish(&record.id, local, &outcome(&native))
+                .unwrap();
+            (local, native, phase)
+        };
+        let (_, native, phase) =
+            heartbeat(&|native| json!({"phase":"completed","sessionId":native,"text":"Seen."}));
+        assert_eq!(phase, "delivered");
+        // The guard's own stop: an interrupt Gateway did not send, with its
+        // receipt, the cancelled list and the same session.
+        let (stopped, same, phase) = heartbeat(&|native| {
+            json!({"phase":"interrupted","sessionId":native,"cancelled":[],
+                "reason":"console_loop_guard_stopped"})
+        });
+        assert_eq!(
+            (same.as_str(), phase.as_str()),
+            (native.as_str(), "uncertain")
+        );
+        let (status, root): (String, String) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT t.status,b.value FROM turns t JOIN bot_state b ON b.key='execution_root:'||t.id
+                 WHERE t.id=?1",
+                [stopped],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), root.as_str()), ("failed", "null"));
+
+        let (next, _) = store
+            .general_delivery_capture(
+                100,
+                key,
+                "heartbeat_attention",
+                "heartbeat:next",
+                1,
+                Harness::Claude,
+                "Packet",
+            )
+            .unwrap();
+        assert!(store.general_delivery_queue(&next.id).unwrap());
+        let later = store
+            .general_delivery_begin(&next.id, &request(key, "Packet"))
+            .unwrap();
+        assert_eq!(
+            store.topic_native_predecessor(later).unwrap().as_deref(),
+            Some(native.as_str())
+        );
+        assert_eq!(
+            store
+                .general_delivery_resume(&next.id, later, &body)
+                .unwrap()
+                .unwrap()
+                .session_id,
+            native
+        );
+        // A routed turn of the entry resumes it as well.
+        let routed = store
+            .routed_claude_continuations(later, &body, false)
+            .unwrap();
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].session_id, native);
+        store
+            .general_delivery_finish(&next.id, later, &json!({"phase":"not_submitted"}))
+            .unwrap();
+
+        // Any other unconfirmed interruption, or a stop that names another
+        // session, still fences the session.
+        for outcome in [
+            json!({"phase":"interrupted","cancelled":[],"reason":"console_exited"}),
+            json!({"phase":"interrupted","reason":"console_loop_guard_stopped"}),
+            json!({"phase":"interrupted","cancelled":[],"reason":"console_loop_guard_stopped",
+                "sessionId":Uuid::new_v4().to_string()}),
+        ] {
+            let (fresh, _) = store
+                .general_delivery_capture(
+                    100,
+                    key,
+                    "heartbeat_attention",
+                    &format!("heartbeat:{}", Uuid::new_v4()),
+                    1,
+                    Harness::Claude,
+                    "Packet",
+                )
+                .unwrap();
+            assert!(store.general_delivery_queue(&fresh.id).unwrap());
+            let local = store
+                .general_delivery_begin(&fresh.id, &request(key, "Packet"))
+                .unwrap();
+            assert!(
+                store
+                    .general_delivery_resume(&fresh.id, local, &body)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                store
+                    .general_delivery_expose(&fresh.id, local, &body, &prepared(&native))
+                    .unwrap()
+            );
+            let mut outcome = outcome;
+            if outcome.get("sessionId").is_none() {
+                outcome["sessionId"] = json!(native);
+            }
+            store
+                .general_delivery_finish(&fresh.id, local, &outcome)
+                .unwrap();
+            let (probe, _) = store
+                .general_delivery_capture(
+                    100,
+                    key,
+                    "heartbeat_attention",
+                    &format!("heartbeat:{}", Uuid::new_v4()),
+                    1,
+                    Harness::Claude,
+                    "Packet",
+                )
+                .unwrap();
+            assert!(store.general_delivery_queue(&probe.id).unwrap());
+            let after = store
+                .general_delivery_begin(&probe.id, &request(key, "Packet"))
+                .unwrap();
+            assert!(
+                store
+                    .general_delivery_resume(&probe.id, after, &body)
+                    .unwrap()
+                    .is_none(),
+                "{outcome}"
+            );
+            assert!(
+                store
+                    .routed_claude_continuations(after, &body, false)
+                    .unwrap()
+                    .is_empty(),
+                "{outcome}"
+            );
+            store
+                .general_delivery_finish(&probe.id, after, &json!({"phase":"not_submitted"}))
+                .unwrap();
+            // Settle the fenced session again so the next case starts clean.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO bot_state(key,value) VALUES('claude_loop_guard_stop:'||?1,json_quote(?2))",
+                    params![local, native],
+                )
+                .unwrap();
+        }
     }
 
     #[test]

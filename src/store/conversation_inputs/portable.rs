@@ -90,6 +90,8 @@ struct PreviousExecution {
     native_session: Option<String>,
     scope: Option<String>,
     body: Option<String>,
+    /// A console loop-guard stop left this session at a confirmed interrupt.
+    loop_guard_stop: bool,
 }
 
 impl Selection {
@@ -1000,7 +1002,9 @@ impl Store {
         let target = input.portable.as_ref().context("Portable target missing")?;
         let cutoff = crate::store::claude_renewal_cutoff_on(&conn, local)?;
         let prior: Option<PreviousExecution>=conn.query_row(
-            "SELECT p.rowid,t.status,t.native_thread_id,t.execution_native_scope,t.execution_body FROM turns t
+            "SELECT p.rowid,t.status,t.native_thread_id,t.execution_native_scope,t.execution_body,
+               EXISTS(SELECT 1 FROM bot_state guard WHERE guard.key='claude_loop_guard_stop:'||t.id
+                 AND guard.value=json_quote(t.native_thread_id)) FROM turns t
              JOIN conversation_inputs p ON p.local_turn=t.id
              JOIN turns current ON current.id=?1 AND current.session_id=t.session_id
              WHERE t.id<current.id AND t.id>?4 AND t.from_user_id=?2 AND t.execution_harness=?3
@@ -1010,7 +1014,7 @@ impl Store {
                         AND json_extract(p.doc,'$.native_submission_proven_unsent') IS 1)
              ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name(),cutoff],
             |r| Ok(PreviousExecution{input_row:r.get(0)?,status:r.get(1)?,native_session:r.get(2)?,
-                scope:r.get(3)?,body:r.get(4)?})).optional()?;
+                scope:r.get(3)?,body:r.get(4)?,loop_guard_stop:r.get(5)?})).optional()?;
         // A quota continuation resumes the exact native session its refused
         // attempt exposed, at the quota boundary, like other Claude topics.
         let refused: Option<(String, String, String)> = conn
@@ -1070,10 +1074,11 @@ impl Store {
             native_session: Some(session_id),
             scope: Some(scope),
             body: Some(identity),
+            loop_guard_stop,
             ..
         }) = prior
         {
-            return Ok((status == "completed"
+            return Ok(((status == "completed" || loop_guard_stop)
                 && valid_claude_scope(&scope)
                 && serde_json::from_str::<Value>(&identity)? == *body)
                 .then_some(ClaudeContinuation {
@@ -1199,6 +1204,9 @@ impl Store {
             params![status,visible,now_string(),local,self.instance_id])?==1,"Portable result owner changed");
         if reply.is_none() {
             crate::store::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+            if current.phase == "sending" {
+                crate::store::retain_claude_loop_guard_stop_on(&tx, local, outcome)?;
+            }
         }
         if resume_unavailable && current.phase == "queued" {
             tx.execute(
