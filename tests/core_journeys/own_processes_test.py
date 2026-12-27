@@ -42,7 +42,7 @@ class OwnProcesses(unittest.TestCase):
     def test_one_program_alone(self):
         agent, worker = self.run_one('/x/agy', self.root / 's'), self.run_one('agy', 'other', self.root / 's')
         self.assertEqual(own_processes.find(self.root / 's', pair='agy'), [agent.pid])
-        self.assertEqual(own_processes.find(self.root, name='daimon-[a-z]*-adapter'), [])
+        self.assertEqual(own_processes.find(self.root, name='daimon-[a-z-]*-adapter'), [])
         self.assertEqual(sorted(own_processes.find(self.root, name=r'python\S*')), sorted([agent.pid, worker.pid]))
 
 
