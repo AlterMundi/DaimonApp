@@ -248,11 +248,11 @@ async fn what_names_topics_goes_only_to_the_private_chat() {
     }
     // In the private chat it is answered in the topic where it was written; an
     // earlier one, read after it from another, does not move what follows.
-    take(&app, &message(9, "/stop all", json!({}))).await;
-    said(
-        &app,
-        &message(8, "/stop all", json!({"message_thread_id": 5})),
-    );
+    let sent = crate::engine_flag::now() / 1000;
+    let last = json!({"date": sent});
+    take(&app, &message(9, "/stop all", last)).await;
+    let earlier = json!({"date": sent, "message_thread_id": 5});
+    said(&app, &message(8, "/stop all", earlier));
     watch(&app).await;
     let heard = heard();
     assert_eq!(heard.len(), 2);

@@ -106,10 +106,13 @@ struct World {
     resumed: At,
     /// The entry read the row since it changed.
     looked: bool,
-    /// From when to when this Topic stood paused.
-    stood: Vec<(u64, u64)>,
-    waits_since: u64,
-    waited: bool,
+    /// The time that went by for what the Topic waits for, whatever the clock
+    /// said: not while a pause held it, which is until then by the clock.
+    waited: u64,
+    held_until: u64,
+    counted_at: u64,
+    /// It came, with the clock set back by so much until then.
+    came: Option<u64>,
     said: BTreeMap<OriginalId, At>,
     turn: Option<TurnId>,
     late: Vec<(AttemptId, OriginalId, TurnId)>,
@@ -157,7 +160,7 @@ impl World {
             op,
         };
         s.event(&sid, call);
-        let waits_since = s.now;
+        let counted_at = s.now;
         s.complete(&sid, &turn, "I wait");
         let flag = FlagStore::open(&dir.path().join("flag")).unwrap();
         let mut world = Self {
@@ -176,9 +179,10 @@ impl World {
             pause: None,
             resumed: (0, 0),
             looked: true,
-            stood: Vec::new(),
-            waits_since,
-            waited: false,
+            waited: 0,
+            held_until: 0,
+            counted_at,
+            came: None,
             said: BTreeMap::new(),
             turn: None,
             late: Vec::new(),
@@ -228,7 +232,9 @@ impl World {
             Look => self.look(),
             Time(ms) => self.time(ms),
             Back(ms) => {
+                self.goes_by();
                 self.s.now -= ms;
+                self.counted_at = self.s.now;
                 self.behind += ms;
             }
             Take => self.take(false),
@@ -298,11 +304,9 @@ impl World {
         assert_eq!(came, right, "{wrote:?} of {at:?}");
         self.last = self.last.max(at);
         if matches!(came, PauseCame::Stands | PauseCame::Ended) {
-            if let Some((_, end)) = self.stood.last_mut() {
-                *end = now.min(*end);
-            }
+            self.goes_by();
+            self.held_until = until.unwrap_or(0);
             self.pause = until.map(|until| (at, until));
-            self.stood.extend(until.map(|until| (now, until)));
             self.looked = false;
         }
     }
@@ -325,8 +329,8 @@ impl World {
                     .with(|s| s.answer_pause(&row.id, &key, said, now.0));
                 said.unwrap().unwrap();
                 if state == PauseState::Lifted {
-                    let (_, end) = self.stood.last_mut().unwrap();
-                    *end = now.0.min(*end);
+                    self.goes_by();
+                    self.held_until = 0;
                 }
             }
         }
@@ -529,32 +533,33 @@ impl World {
             let told = p.told || !waits.any(|o| self.given.contains_key(&o.id));
             assert!(told, "held, and not told");
         }
-        let (over, waited) = self.waited();
-        assert!(self.waited || !over || waited >= WAIT, "after {waited} ms");
-        self.waited = over;
+        self.goes_by();
+        if self.came.is_none() && self.over() {
+            assert!(self.waited >= WAIT, "after {} ms", self.waited);
+            self.came = Some(self.behind);
+        }
     }
 
-    /// Whether what it waits for came, and how long it waited but for the
-    /// pauses.
-    fn waited(&self) -> (bool, u64) {
-        let (from, now) = (self.waits_since, self.s.now);
-        let stood = self.stood.iter();
-        let stood = stood.map(|(a, b)| now.min(*b).saturating_sub(from.max(*a)));
-        let over = self.s.obs().consultations[0].state != ConsultationState::Open;
-        let waited = now.saturating_sub(from);
-        (over, waited.saturating_sub(stood.sum()))
+    fn over(&self) -> bool {
+        self.s.obs().consultations[0].state != ConsultationState::Open
+    }
+
+    fn goes_by(&mut self) {
+        let now = self.s.now;
+        let from = std::mem::replace(&mut self.counted_at, now);
+        self.waited += now - from - now.min(self.held_until).saturating_sub(from);
     }
 
     /// A tick sees each time that came by then, where nothing held the Topic
     /// when it began. It is judged at the tick: after it a Stop may end, and
-    /// the clock goes on.
+    /// the clock goes on. It may be as late as the clock was set back.
     fn time(&mut self, ms: u64) {
         let conv = sim::c(TOPIC);
         let held = self.s.core.paused(&conv) || self.s.core.stopped(&conv);
         self.s.advance(ms);
-        let (over, waited) = self.waited();
-        let due = self.looked && !held && waited >= WAIT;
-        assert!(over || !due, "not after {waited} ms");
+        self.goes_by();
+        let due = self.looked && !held && self.waited >= WAIT + self.behind;
+        assert!(self.over() || !due, "not after {} ms", self.waited);
     }
 
     /// All is read and done, and nothing is lost.
@@ -587,12 +592,14 @@ impl World {
     }
 }
 
-fn play(acts: &[Act]) {
+/// By how much the clock had been set back when what it waits for came.
+fn play(acts: &[Act]) -> Option<u64> {
     let mut world = World::new();
     for act in acts {
         world.do_it(*act);
     }
     world.settle();
+    world.came
 }
 
 /// The same sequence for the same seed; the clock may be set back, or not.
@@ -698,7 +705,7 @@ fn whatever_happens_the_persons_last_word_holds() {
         &[&and_new, &ends_first],
     ];
     for acts in found {
-        play(&acts.concat());
+        assert!(play(&acts.concat()).is_some(), "it never came");
     }
     let set = |name| std::env::var(name).ok()?.parse().ok();
     let more = set("PAUSE_SEQUENCES").unwrap_or(20);
@@ -709,9 +716,21 @@ fn whatever_happens_the_persons_last_word_holds() {
     ];
     let once = once.map(|n| 1_798_372_000_000 + n);
     let steady = (1..=40).chain(once).map(|seed| (seed, false));
-    let set_back = (1..=40).chain(any..any + more).map(|seed| (seed, true));
-    let fails =
-        |(seed, back): &_| std::panic::catch_unwind(|| play(&sequence(*seed, *back))).is_err();
-    let failed: Vec<(u64, bool)> = steady.chain(set_back).filter(fails).collect();
+    let once = [369_127, 369_167, 369_335, 370_690, 371_675];
+    let once = once.map(|n| 1_798_379_000_000 + n);
+    let set_back = (1..=40).chain(once).map(|seed| (seed, true));
+    // One in four, so that most are held to the millisecond.
+    let any = (any..any + more).map(|seed| (seed, seed % 4 == 0));
+    let (mut failed, mut came, mut exact) = (Vec::new(), 0, 0);
+    for (seed, back) in steady.chain(set_back).chain(any) {
+        let by = std::panic::catch_unwind(|| play(&sequence(seed, back)));
+        let Ok(by) = by else {
+            failed.push((seed, back));
+            continue;
+        };
+        came += u32::from(by.is_some());
+        exact += u32::from(by == Some(0));
+    }
+    println!("its time came in {came}, {exact} of them with no margin");
     assert!(failed.is_empty(), "seeds {failed:?}");
 }
