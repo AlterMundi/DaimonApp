@@ -187,13 +187,13 @@ window.VoiceInput = (() => {
     const remaining=document.querySelector('#conversation-voice-remaining');
     const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=750,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
     const copies=keptStore(),kept=new Map();let person;
-    const written=value=>value.voice?.transcription?.capture_id===value.id;
-    const awaitsWords=value=>!written(value)&&['preparing','preparation_unconfirmed'].includes(value.phase);
+    const written=value=>{const proof=value.voice?.transcription;return proof?.capture_id===value.id&&!!proof.audio_sha256&&proof.audio_sha256===value.voice.audio_sha256;};
+    const awaitsWords=value=>!written(value)&&(!!value.voice?.transcription||['preparing','preparation_unconfirmed'].includes(value.phase));
     function holding(items){kept.clear();for(const item of items)kept.set(item.id,item);}
     async function releaseCopy(value){
       const item=kept.get(value.id);
       if(!item||!written(value)||item.audio_sha256!==value.voice.audio_sha256)return;
-      try{holding(await copies.release(item));onKept(value.id);}catch{}
+      try{const items=await copies.release(item);if(item.person===person){holding(items);onKept(value.id);}}catch{}
     }
     // Each copy an earlier visit left is asked for once: its words may have come since.
     async function copiesOf(owner){
@@ -783,7 +783,7 @@ window.VoiceInput = (() => {
     window.addEventListener('online',()=>scheduleStatus(true));
     window.addEventListener('nativecapturebackground',()=>{clearStatusTimer();deactivate();});
     window.addEventListener('pagehide',()=>{clearStatusTimer();deactivate();});telegram?.onEvent?.('deactivated',()=>{clearStatusTimer();deactivate();});
-    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,copiesOf,forgetCopies,keepsCopy:id=>kept.has(id),saveCopy:async id=>{const item=kept.get(id);if(!item)throw Error('This recording is no longer on this device.');return offerCopy(item);},submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
+    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,copiesOf,forgetCopies,keepsCopy:(id,sha)=>!!sha&&kept.get(id)?.audio_sha256===sha,saveCopy:async(id,sha)=>{const item=kept.get(id);if(!item||item.audio_sha256!==sha)throw Error('This recording is no longer on this device.');return offerCopy(item);},submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
   }
   return {mount,recoveryStore};
 })();

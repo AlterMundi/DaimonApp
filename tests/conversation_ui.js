@@ -134,6 +134,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     if (url.pathname.endsWith("/voice-again") && body) {
       const id=url.pathname.split("/").at(-2);recoveryPosts.push({id,...body});
       if(options.loseRecovery){options.loseRecovery=false;throw new TypeError("Lost recovery acknowledgment");}
+      if(options.holdAgain){const answer={...originals.get(id),...options.voiceAgain};await options.holdAgain;return answer;}
       if(options.voiceAgain)originals.set(id,{...originals.get(id),...options.voiceAgain});
       return originals.get(id);
     }
@@ -2192,7 +2193,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   const deniedRetry=findButton(readonlyRecovery.nodes.get('#conversation-inputs'),'Try again with #Alpha');assert(deniedRetry.hidden);await deniedRetry.handlers.click();assert.equal(readonlyRecovery.recoveryPosts.length,0);readonlyRecovery.ui.stop();
 
   // A recording without words: why, in plain words, and one press asks again.
-  const wordless=(again,phase="preparation_unconfirmed")=>({id:"clip",phase,binding:"fixture",sequence:1,voice:{audio_sha256:"c".repeat(64)},...(again?{voice_again:again}:{})});
+  const wordless=(again,phase="preparation_unconfirmed")=>({id:"clip",phase,native_binding_current:true,sequence:1,voice:{audio_sha256:"c".repeat(64)},...(again?{voice_again:again}:{})});
   const failedOnce={offered:true,why_not:null,asked:2,failure:{class:"network",exit_status:1}};
   const clipOf=fixture=>{const list=fixture.nodes.get("#conversation-inputs");return {card:list.children[0],again:findButton(list,"Transcribe again"),copy:findButton(list,"Save a copy"),status:()=>list.children[0].children[1].textContent};};
   {
@@ -2217,6 +2218,45 @@ function boot(readOnly=false,standalone=false,options={}) {
     const page=boot();page.originals.set("clip",wordless(again));await page.ui.refresh();
     const clip=clipOf(page);assert.match(clip.status(),said);assert.equal(clip.again.hidden,true);
     await clip.again.handlers.click();assert.equal(page.recoveryPosts.length,0);page.ui.stop();
+  }
+  // The entry of a clip is the page's, or the one its receipt names; never another's.
+  for(const [shape,shown] of [[{native_binding_current:false},false],[{native_binding_current:undefined},false],
+      [{native_binding_current:undefined,entry_binding:["100",{chat_id:1,thread_id:null},1,"n"]},true],
+      [{native_binding_current:undefined,entry_binding:["100",{chat_id:1,thread_id:null},1,"other"]},false]]){
+    const page=boot(false,false,{inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]});
+    page.originals.set("clip",{...wordless(failedOnce),...shape});await page.ui.refresh();
+    assert.equal(clipOf(page).again.hidden,!shown);page.ui.stop();
+  }
+  // Said also for a recording meant for Claude Code: nobody received it yet.
+  {
+    const page=boot();page.originals.set("clip",{...wordless(failedOnce),target:"claude"});await page.ui.refresh();
+    const clip=clipOf(page);assert.match(clip.status(),/service could not be reached/);assert.equal(clip.again.hidden,false);
+    page.originals.set("clip",{...wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"),target:"claude"});await page.ui.refresh();
+    assert.equal(clip.status(),"Confirming transcript…");page.ui.stop();
+  }
+  // Attempts keep their order, whichever read arrives last.
+  {
+    let answer;const options={holdAgain:new Promise(resolve=>{answer=resolve;}),voiceAgain:{phase:"preparing",voice_again:{...failedOnce,offered:false,why_not:"preparing",asked:3}}};
+    const page=boot(false,false,options);page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();const clip=clipOf(page);
+    const press=clip.again.handlers.click();await page.ui.refresh();answer();await press;
+    assert.equal(clip.status(),"Confirming transcript…","A read that began later saw the earlier failure");assert.equal(clip.again.hidden,true);
+    await page.ui.refresh();assert.equal(clip.status(),"Confirming transcript…");assert.equal(clip.again.hidden,true);
+    page.originals.set("clip",wordless({...failedOnce,asked:3,failure:{class:"quota",exit_status:1}}));await page.ui.refresh();
+    assert.match(clip.status(),/usage limit/);assert.equal(clip.again.hidden,false);
+    page.originals.set("clip",wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"));await page.ui.refresh();
+    assert.match(clip.status(),/usage limit/,"A settled failure is past the preparation of its own attempt");page.ui.stop();
+  }
+  // Newer messages push it off the page: it is still followed until it settles.
+  {
+    const page=boot(),preparing=wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing");
+    page.originals.set("clip",preparing);await page.ui.refresh();
+    for(let n=2;n<14;n++)page.originals.set("later-"+n,{id:"later-"+n,text:"Later "+n,phase:"accepted",sequence:n});
+    await page.ui.refresh();const list=page.nodes.get("#conversation-inputs"),card=list.children.find(box=>box.dataset.inputId==="clip");
+    assert.equal(card.children[1].textContent,"Confirming transcript…");
+    page.originals.set("clip",wordless({...failedOnce,asked:3}));await page.ui.refresh();
+    assert.match(card.children[1].textContent,/could not be reached/);const read=page.statusReads.length;
+    await page.ui.refresh();assert.equal(page.statusReads.length,read,"A settled one is not read again");
+    assert.equal(page.recoveryPosts.length,0,"Following it asks for nothing");page.ui.stop();
   }
   // The kept copies follow the person: named by the entry, gone with the access.
   {

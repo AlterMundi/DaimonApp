@@ -1125,11 +1125,14 @@ window.Conversation = (() => {
       closed_by_move:"Saved · closed without being processed",
     })[phase]??"";
     const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? portableDeliveryText(writtenOf(value.id)?.portable_phase) ?? retainedText(value.phase) : value.retired ? "Saved from an earlier conversation binding."
+      // A recording without words was delivered to nobody yet, whoever it is for.
+      : value.voice&&value.voice_again&&value.phase==="preparation_unconfirmed" ? voiceAgainText(value.voice_again,microphone?.keepsCopy?.(value.id,value.voice.audio_sha256)===true)
+      : value.voice&&value.target==="claude"&&value.phase==="preparing" ? "Confirming transcript…"
       // Gateway may take it up again after the limit or not: say what holds in both.
       : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit,value.target==="claude"&&["claude_rejected","retained_unsent"].includes(value.phase))
       : (limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) ? routeText(value.routing)
       : value.target==="claude" ? ({retained:"Saved for Claude Code.",sending:"Sending to Claude Code…",matrix_received:"Received by Claude Code. Waiting for a confirmed reply.",matrix_replied:"",claude_preparing:"Preparing Claude Code…",claude_running:"Waiting for Claude Code…",claude_replied:"",retained_unsent:"Claude Code did not receive this message. Your message is saved, but it is not sent by itself. Send it again.",uncertain:"Delivery to Claude Code is unconfirmed.",claude_rejected:"Claude Code could not start. Your message is saved, but it is not sent by itself. Send it again.",claude_unconfirmed:"Claude Code’s reply could not be confirmed. Your message is saved."})[value.phase]??"Check this message’s status before sending again."
-      : value.routing ? routeText(value.routing) : ({foreground:"Saved in the voice conversation; no work requested automatically.",foreground_captured:"Voice original saved; waiting for its interpretation.",awaiting_target:"Choose the session for this saved message.",preparing:"Confirming transcript…", preparation_unconfirmed:value.voice_again?voiceAgainText(value.voice_again,microphone?.keepsCopy?.(value.id)===true):"Recording saved; transcription unconfirmed. No work was submitted automatically.", retained:"Saved · in queue", queued:"Saved · in queue",
+      : value.routing ? routeText(value.routing) : ({foreground:"Saved in the voice conversation; no work requested automatically.",foreground_captured:"Voice original saved; waiting for its interpretation.",awaiting_target:"Choose the session for this saved message.",preparing:"Confirming transcript…", preparation_unconfirmed:"Recording saved; transcription unconfirmed. No work was submitted automatically.", retained:"Saved · in queue", queued:"Saved · in queue",
           sending:"Sending to your conversation…", steering:"Sending to your conversation…",
           accepted:"Sent to your conversation. Work may continue.", matrix_requested:"Saved for the selected daimon; awaiting its authorized execution and reply.",
           reselection:"This attempt did not submit the message. Select the image again, then send.", not_submitted:`Not sent. ${value.refusal||"The Gateway refused this message."}`, answered:"Answer recorded for the selected question. Work may continue.",
@@ -1296,11 +1299,21 @@ window.Conversation = (() => {
       card.retry.disabled=!!card.retryBusy || !!card.retryNeedsCheck;
       if(card.retryNeedsCheck)card.check.hidden=false;
     }
+    // Where a recording stands among its attempts, whenever it was read: an
+    // attempt that failed is past its preparation, and its words are past every
+    // attempt. Undefined where Gateway does not count them.
+    function voiceStep(value) {
+      if(!value.voice||!value.phase)return;
+      if(value.voice.transcription)return Infinity;
+      if(!["preparing","preparation_unconfirmed"].includes(value.phase))return;
+      const asked=value.voice_again?.asked;
+      return Number.isInteger(asked)?asked*2+(value.phase==="preparation_unconfirmed"?1:0):undefined;
+    }
     function renderVoiceAgain(card) {
       const value=card.value,waiting=!!value.voice&&value.phase==="preparation_unconfirmed";
-      card.voiceAgain.hidden=readOnly||value.read_only===true||!waiting||value.voice_again?.offered!==true||!value.binding;
+      card.voiceAgain.hidden=readOnly||value.read_only===true||!waiting||value.voice_again?.offered!==true||!card.voiceEntry||card.voiceEntry!==binding;
       card.voiceAgain.disabled=!!card.voiceAgainBusy;
-      card.voiceCopy.hidden=readOnly||!waiting||microphone?.keepsCopy?.(value.id)!==true;
+      card.voiceCopy.hidden=readOnly||!waiting||microphone?.keepsCopy?.(value.id,value.voice.audio_sha256)!==true;
     }
     const composerCheck=$("#conversation-send-check");
     function syncComposerRecovery(){
@@ -1522,23 +1535,30 @@ window.Conversation = (() => {
           card.voiceAgainBusy=true;renderVoiceAgain(card);status.textContent="Asking for a new transcription…";
           try {
             // `asked` is the one on this card. Repeating the request cannot transcribe twice.
-            const result=await api(`interaction/inputs/${card.value.id}/voice-again`,{binding:card.value.binding,audio_sha256:card.value.voice.audio_sha256,asked:again.asked});
+            const result=await api(`interaction/inputs/${card.value.id}/voice-again`,{binding:card.voiceEntry,audio_sha256:card.value.voice.audio_sha256,asked:again.asked});
             observeInstructions(result,observation);
             if (owned === inputGeneration) {inputCard(result, observation);status.textContent=phaseText(card.value);}
           } catch(e) {
             if (owned !== inputGeneration) return;
-            status.textContent = phaseText(card.value) + (card.value.phase==="preparation_unconfirmed"?" The request was not confirmed. You can press again: it is not transcribed twice.":"");
+            status.textContent = phaseText(card.value) + (card.value.phase==="preparation_unconfirmed"&&card.value.voice_again?.offered===true?" The request was not confirmed. You can press again: it is not transcribed twice.":"");
             if (e.status === 401 || e.status === 403) failed(e);
           } finally {card.voiceAgainBusy=false;renderVoiceAgain(card);}
         });
         voiceCopy.addEventListener("click", async () => {
           voiceCopy.disabled=true;
-          try {if(await microphone.saveCopy(card.value.id))status.textContent=phaseText(card.value)+" A copy was offered on this device.";}
+          try {if(await microphone.saveCopy(card.value.id,card.value.voice?.audio_sha256))status.textContent=phaseText(card.value)+" A copy was offered on this device.";}
           catch(e) {status.textContent=phaseText(card.value)+" "+(e.message||"Could not save a copy.");}
           finally {voiceCopy.disabled=false;}
         });
       }
-      if (observed < card.observed) {
+      // Gateway names the entry on the page, or as the tuple of a direct receipt.
+      if(value.voice&&card.value.voice?.audio_sha256===value.voice.audio_sha256)card.voiceEntry=draftReceipt(value,scopedBinding).binding??card.voiceEntry;
+      const step=voiceStep(value),known=voiceStep(card.value);
+      if (observed < card.observed || step < known) {
+        if(step>known){
+          card.value.phase=value.phase;card.value.voice_again=value.voice_again;card.value.voice=value.voice;
+          for(const key of ["text","preview"])if(typeof value[key]==="string"&&value[key])card.value[key]=value[key];
+        }
         // A request that started earlier can nevertheless observe a later commit.
         if (["accepted","answered","matrix_requested","retained_unsent"].includes(value.phase) &&
             (!["answered","matrix_requested"].includes(card.value.phase) || value.phase===card.value.phase)) {
@@ -2519,6 +2539,20 @@ window.Conversation = (() => {
       return value;
     }
     let refreshAgain = false, questionRefreshPending = false, inputRefresh;
+    // Newer messages push a recording off the page read above: one still being
+    // transcribed is read by its id until it settles, a few at a time.
+    async function readPreparing(seen,owned) {
+      const waiting=[...inputs.values()].filter(card=>card.value.voice&&card.value.phase==="preparing"&&card.value.origin_kind!=="telegram"&&!card.value.retired&&!seen.has(card.value.id))
+        .sort((a,b)=>(a.voiceRead||0)-(b.voiceRead||0)).slice(0,4);
+      for(const card of waiting){
+        const observation=card.voiceRead=++inputObservation;
+        try{
+          const result=observeInstructions(await api(gatewayClient().receipt(card.value.id)),observation);
+          if(owned!==inputGeneration)return;
+          inputCard(result,observation);
+        }catch(error){if(owned!==inputGeneration||[401,403].includes(error.status))throw error;}
+      }
+    }
     function refreshSavedInputs() {
       if(!binding)return;
       if(inputRefresh)return inputRefresh;
@@ -2532,7 +2566,10 @@ window.Conversation = (() => {
               const result=await inputPage(inputNewest,"after");
               more=!!result?.more;
             }
-            if(owned===inputGeneration)await inputPage(0,"before",false);
+            if(owned===inputGeneration){
+              const latest=await inputPage(0,"before",false),seen=new Set((latest?.items||[]).map(value=>value.id));
+              await readPreparing(seen,owned);
+            }
           }
         }catch(error){
           if(owned===inputGeneration && [401,403].includes(error.status))failed(error);

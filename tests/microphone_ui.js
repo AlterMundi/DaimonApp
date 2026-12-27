@@ -313,29 +313,31 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   await page.click();page.click();await until(()=>store.values.has('kept')&&!store.values.has('pending'));
   const saved=page.received[0],copy=store.values.get('kept').items[0];
   assert.equal(copy.id,saved.id);assert.equal(copy.audio_sha256,saved.voice.audio_sha256);assert.equal(copy.blob,page.uploads[0].body);
-  assert(page.ui.keepsCopy(saved.id));assert.deepEqual(told,[saved.id]);assert(!page.ui.ownsSend(),'A kept copy never holds up the next recording');
+  assert(page.ui.keepsCopy(saved.id,saved.voice.audio_sha256));assert(!page.ui.keepsCopy(saved.id,'f'.repeat(64)));await assert.rejects(page.ui.saveCopy(saved.id,'f'.repeat(64)),/no longer on this device/);assert.deepEqual(told,[saved.id]);assert(!page.ui.ownsSend(),'A kept copy never holds up the next recording');
   page.ui.observe({...saved,phase:'preparing'});page.ui.observe({...saved,phase:'accepted'});
-  page.ui.observe({...saved,phase:'accepted',voice:{audio_sha256:'f'.repeat(64),transcription:{capture_id:saved.id}}});
+  page.ui.observe({...saved,phase:'accepted',voice:{audio_sha256:'f'.repeat(64),transcription:{capture_id:saved.id,audio_sha256:'f'.repeat(64)}}});
+  for(const proof of [{capture_id:saved.id},{capture_id:saved.id,audio_sha256:'e'.repeat(64)},{capture_id:'another',audio_sha256:saved.voice.audio_sha256}])
+   page.ui.observe({...saved,phase:'accepted',voice:{...saved.voice,transcription:proof}});
   await new Promise(resolve=>setTimeout(resolve,5));
   assert(store.values.has('kept'),'Only the words of this same audio release its copy');
-  page.ui.observe({...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id}}});
-  await until(()=>!store.values.has('kept'));assert(!page.ui.keepsCopy(saved.id));
+  page.ui.observe({...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id,audio_sha256:saved.voice.audio_sha256}}});
+  await until(()=>!store.values.has('kept'));assert(!page.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
   // Another visit asks once for each copy: without words, or without an answer, it stays.
-  for(const answer of [undefined,{...saved},{...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id}}}]){
+  for(const answer of [undefined,{...saved},{...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id,audio_sha256:saved.voice.audio_sha256}}}]){
    store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[copy]});const visit=boot(false,store);
    if(answer)visit.originals.set(saved.id,answer);
    await until(()=>visit.statusReads.length===1);await new Promise(resolve=>setTimeout(resolve,5));
-   assert.equal(store.values.has('kept'),!answer?.voice.transcription);assert.equal(visit.ui.keepsCopy(saved.id),!answer?.voice.transcription);
+   assert.equal(store.values.has('kept'),!answer?.voice.transcription);assert.equal(visit.ui.keepsCopy(saved.id,saved.voice.audio_sha256),!answer?.voice.transcription);
    visit.ui.copiesOf('100');assert.equal(visit.statusReads.length,1);assert.equal(visit.uploads.length,0);
   }
   // Nobody else finds it, it ends by itself, and it goes with the person's access.
   const put=extra=>store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[{...copy,...extra}]});
   for(const extra of [{person:'101'},{person:undefined},{kept_at:-31*24*3600*1000}]){
-   put(extra);const other=boot(false,store);await until(()=>!store.values.has('kept'));assert(!other.ui.keepsCopy(saved.id));assert.equal(other.statusReads.length,0);
+   put(extra);const other=boot(false,store);await until(()=>!store.values.has('kept'));assert(!other.ui.keepsCopy(saved.id,saved.voice.audio_sha256));assert.equal(other.statusReads.length,0);
   }
-  put({});const leaving=boot(false,store);await until(()=>leaving.ui.keepsCopy(saved.id));
+  put({});const leaving=boot(false,store);await until(()=>leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
   leaving.ui.reset();await new Promise(resolve=>setTimeout(resolve,5));assert(store.values.has('kept'),'A changed conversation is still the same person');
-  await leaving.ui.forgetCopies();assert(!store.values.has('kept'));assert(!leaving.ui.keepsCopy(saved.id));
+  await leaving.ui.forgetCopies();assert(!store.values.has('kept'));assert(!leaving.ui.keepsCopy(saved.id,saved.voice.audio_sha256));
   // Bounded: the oldest copies leave first.
   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:Array.from({length:16},(_,n)=>({...copy,id:'old-'+n}))});
   const full=boot(false,store);await until(()=>!full.button().disabled);await full.click();full.click();
