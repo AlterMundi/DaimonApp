@@ -92,6 +92,11 @@
   // An original Gateway handed to the new core, settled here as cancelled.
   const tookByNewCore = (event) => event.source === "interaction_instructions" && event.kind === "status" &&
     event.doc?.phase === "cancelled" && event.doc.new_core === true;
+  // One that came back waits here again: its cancelled status is not the last.
+  const phaseNow = (doc) => doc.phase === "cancelled" && typeof doc.current_phase === "string" ? doc.current_phase : doc.phase;
+  // What can still change without a new event.
+  const unsettled = (event) => tookByNewCore(event) || event.source === "interaction_instructions" && event.kind === "status" &&
+    event.doc?.phase === "cancelled" && WAITING.has(event.doc.current_phase);
 
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
@@ -133,7 +138,7 @@
           // sent. What answers it is told by the new core, not from here.
           if (typeof d.phase === "string") {
             original.crossed = tookByNewCore(event);
-            original.phase = original.crossed ? undefined : d.phase;
+            original.phase = original.crossed ? undefined : phaseNow(d);
           }
           const turn = key(d.local_turn);
           if (turn && original.turn !== turn) {
@@ -243,7 +248,7 @@
       // received by the Gateway, natively accepted (the model is preparing its
       // reply), then done once answered, failed when its turn ended without an
       // answer, or held while retained unsent for capacity or a usage limit.
-      const answered = turn !== undefined ? replyTurns.has(turn) : lastReply > original.seq;
+      const answered = turn !== undefined ? replyTurns.has(turn) : !waiting && lastReply > original.seq;
       if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
         const status = turn !== undefined ? turnStatus.get(turn) : undefined;
         original.receipt = original.crossed ? "received"
@@ -276,8 +281,9 @@
     let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
     let loading, following, backfilling;
     // Events of originals the new core took. A conversation can come back and
-    // its original be withdrawn: the same phase is recorded once, so follow()
-    // brings nothing new and what these say is read again now and then.
+    // its original wait here again, cross again or be withdrawn: the same
+    // phase is recorded once, so follow() brings nothing new and what these
+    // say is read again now and then, until it is settled.
     const crossed = new Map();
     let checkedAt = 0, checkBelow = Infinity;
     function index(topic) {
@@ -303,7 +309,7 @@
         for (let i = items.length - 1; i >= 0; i--) {
           const event = items[i];
           if (first && event.seq >= first) continue;
-          if (tookByNewCore(event)) crossed.set(event.seq, event);
+          if (unsettled(event)) crossed.set(event.seq, event);
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.head.push(event); entry.dirty = true; changed.add(event.topic); }
           total++;
         }
@@ -311,7 +317,7 @@
       } else {
         for (const event of items) {
           if (event.seq <= last) continue;
-          if (tookByNewCore(event)) crossed.set(event.seq, event);
+          if (unsettled(event)) crossed.set(event.seq, event);
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.tail.push(event); entry.dirty = true; changed.add(event.topic); }
           total++;
           last = event.seq;
@@ -389,9 +395,10 @@
       const changed = new Set();
       for (const now of page.items) {
         const event = crossed.get(now.seq);
-        if (!event || tookByNewCore(now)) continue;
+        if (!event) continue;
+        if (!unsettled(now)) crossed.delete(now.seq);
+        if (tookByNewCore(event) === tookByNewCore(now) && event.doc.current_phase === now.doc?.current_phase) continue;
         event.doc = now.doc;
-        crossed.delete(now.seq);
         if (typeof event.topic === "string") { index(event.topic).version++; changed.add(event.topic); }
       }
       if (changed.size) for (const listener of listeners) listener(changed);

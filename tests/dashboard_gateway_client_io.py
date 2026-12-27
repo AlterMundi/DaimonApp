@@ -307,7 +307,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                 [(name + ':cancelled', json.dumps({'instruction': name, 'phase': 'cancelled'}))
                  for name in ('i-crossed', 'i-withdrawn', 'i-back')])
         settled = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
-        self.assertEqual([item['doc'].get('new_core') for item in settled['items']], [True, None, None])
+        self.assertEqual([(item['doc'].get('new_core'), item['doc'].get('current_phase')) for item in settled['items']],
+                         [(True, None), (None, None), (None, 'queued')])
         routes = [{'phase': 'cancelled', 'instruction': name} for name in ('i-crossed', 'i-withdrawn')]
         routes += [{'phase': 'accepted', 'instruction': 'i-crossed'}, None]
         self.provider.mark_crossed(routes)

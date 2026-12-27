@@ -802,28 +802,28 @@ class Provider:
         return ident
 
     @staticmethod
-    def crossed(db, instructions):
-        """Of these cancelled instructions, those the new core took.
+    def settled_now(db, instructions):
+        """Where instructions told as cancelled stand now: {id: (phase, new core has it)}.
 
         Gateway settles an original it hands to the new core as cancelled and
         keeps the receipt in `new_core_journal`: it was sent, not withdrawn.
+        If the conversation comes back, it is queued here again.
         """
         named = sorted({value for value in instructions if isinstance(value, str)})
         if not named:
-            return set()
-        return {row[0] for row in db.execute(f'''SELECT id FROM interaction_instructions
-            WHERE id IN ({','.join('?' * len(named))}) AND phase='cancelled'
-              AND json_type(doc,'$.new_core_journal')='object'
-            ''', named)}
+            return {}
+        return {row[0]: (row[1], bool(row[2])) for row in db.execute(f'''SELECT id,phase,
+            phase='cancelled' AND json_type(doc,'$.new_core_journal') IS 'object'
+            FROM interaction_instructions WHERE id IN ({','.join('?' * len(named))})''', named)}
 
     def mark_crossed(self, routes, phase='phase'):
         """Tell an original's route to a conversation of the new core from a withdrawn one."""
         routes = [route for route in routes if isinstance(route, dict) and route.get(phase) == 'cancelled']
         if routes:
             with closing(readonly(self.receiver['db_path'])) as db:
-                crossed = self.crossed(db, [route.get('instruction') for route in routes])
+                now = self.settled_now(db, [route.get('instruction') for route in routes])
             for route in routes:
-                if route.get('instruction') in crossed:
+                if now.get(route.get('instruction'), (None, False))[1]:
                     route['new_core'] = True
 
     def conversation_inputs(self, before=0, direction='before'):
@@ -985,10 +985,15 @@ class Provider:
                 settled = [docs[row['seq']] for row in rows[:limit] if docs[row['seq']]
                            and row['source'] == 'interaction_instructions'
                            and docs[row['seq']].get('phase') == 'cancelled']
-                crossed = self.crossed(db, [doc.get('instruction') for doc in settled])
+                # The same phase is recorded once, so what came back and is
+                # queued again adds no event: this one says where it stands.
+                now = self.settled_now(db, [doc.get('instruction') for doc in settled])
                 for doc in settled:
-                    if doc.get('instruction') in crossed:
+                    phase, new_core = now.get(doc.get('instruction'), ('cancelled', False))
+                    if new_core:
                         doc['new_core'] = True
+                    elif phase != 'cancelled':
+                        doc['current_phase'] = phase
             except sqlite3.OperationalError:
                 raise ProviderUnavailable('Integrator stream unavailable') from None
         items = []
