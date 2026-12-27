@@ -275,10 +275,11 @@ if(require.main===module)(async()=>{
     const view=boot({streamPages:server(c.events),onEntry:items=>told.push(items)});
     await view.control.refresh('binding');await settle();
     assert.deepEqual(seen(),[['user','Question in Telegram','telegram:4','received']]);
-    core('entry','reply','core_deliveries','d-1','Answer in Telegram',{delivery:'d-1',kind:'answer',local_turn:'t-1'});
+    core('entry','reply','core_deliveries','d-1','Answer in Telegram',{conversation:'1:1',delivery:'d-1',kind:'answer',local_turn:'t-1'});
     core('entry','status','core_originals','o-1:answered:t-1',null,{input_id:'o-1',phase:'answered',local_turn:'t-1',published:true});
     await view.control.refresh('binding');await settle();
     assert.deepEqual(seen(),[['user','Question in Telegram','telegram:4','done'],['assistant','Answer in Telegram',undefined,undefined]]);
+    assert.equal(told.at(-1).at(-1).native_item,'newcore:1:1:d-1','As Gateway names it when it presents it');
     const before=told.length;core('b','reply','core_deliveries','d-10','More of another topic',{delivery:'d-10',kind:'answer',local_turn:'t-10'});
     await view.control.refresh('binding');await settle();assert.equal(told.length,before,'Another topic tells it nothing');
     for(let n=0;n<250;n++)core('entry','reply','core_deliveries',`m-${n}`,`Said ${n}`,{delivery:`m-${n}`,kind:'answer',local_turn:`u-${n}`});

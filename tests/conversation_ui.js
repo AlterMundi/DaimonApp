@@ -1717,6 +1717,15 @@ function boot(readOnly=false,standalone=false,options={}) {
     options.workspace.hooks.onEntry([{...older,receipt:'failed'},...many]);
     assert.equal(shown('input:telegram:49').dataset.receipt,'failed');
     assert.deepEqual([drawn().filter(row=>row[0].startsWith('stream:')).length,!!shown('stream:109'),!!shown('stream:110')],[60,false,true]);
+    const note=()=>lane.children.find(box=>box.textContent==='Older Telegram messages are not shown here.');
+    assert.equal(lane.children[lane.children.indexOf(note())+1],shown('stream:110'),'What is not drawn is told where it would be');
+    options.workspace.hooks.onEntry(many.slice(0,60));assert.equal(note(),undefined);
+    // One that arrives both ways is shown once, whichever comes first.
+    const known=lane.children.findLast(box=>/^native:/.test(box.dataset.sourceId)).dataset.sourceId,reply=()=>lane.children.filter(box=>box.dataset.sourceId===known),both={id:'stream:300',role:'assistant',text:'Both ways',timestamp:at(6),native_item:'newcore:1:1:d-1'};
+    assert.equal(reply().length,1);options.workspace.hooks.onEntry([both]);assert(shown('stream:300'));
+    general.overrideSource(Number(known.slice(7)),{native_item:'newcore:1:1:d-1'});await general.ui.refresh();
+    assert.equal(shown('stream:300'),undefined);assert.equal(reply().length,1);
+    options.workspace.hooks.onEntry([both,answer]);assert.equal(shown('stream:300'),undefined);assert(shown('stream:3'));
     options.workspace.hooks.onEntry([]);assert.deepEqual(drawn().map(row=>row[0]),['input:telegram:49','input:telegram:50']);
     general.ui.stop();
   }

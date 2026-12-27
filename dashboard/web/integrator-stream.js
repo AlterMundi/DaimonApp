@@ -194,6 +194,8 @@
       if (turn && event.source !== "topic_publications" && answers) { item.turn = turn; replyTurns.add(turn); }
       // What a turn of the new core says while it runs answers nothing yet.
       if (turn && event.source === "core_deliveries" && d.kind === "progress") saidTurns.add(turn);
+      // The item under which Gateway presents this same delivery, if it does.
+      if (event.source === "core_deliveries" && d.conversation && d.delivery) item.native_item = `newcore:${d.conversation}:${d.delivery}`;
       if (d.console === true) item.console = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;

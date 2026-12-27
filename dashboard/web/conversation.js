@@ -524,22 +524,22 @@ window.Conversation = (() => {
       if(nearEnd)timeline.scrollTop=timeline.scrollHeight;
     }
     // What the new core has of this conversation: what was said in Telegram, on
-    // both sides. Its answers to what was written here arrive as replies, so
-    // none is shown twice. A person's message that has its own card stays
+    // both sides. Its answers to what was written here arrive as replies; one
+    // that arrives both ways is shown as the reply. A person's message that has its own card stays
     // there, and only takes how far it went: that is looked for further back
     // than what is drawn here.
     const WRITTEN_SHOWN=60;
-    let written=[];const writtenBoxes=new Map();
+    let written=[];const writtenBoxes=new Map(),writtenStart=node("p","Older Telegram messages are not shown here.","note");
     const writtenOf=id=>written.find(item=>item.role==="user"&&item.input_id===id);
     function showWritten(items){
       written=items;
       if(!timeline)return;
-      const keep=new Set();
+      const keep=new Set(),from=items.length-WRITTEN_SHOWN,replies=new Set([...cards.values()].map(card=>card.source.native_item));
       items.forEach((item,at)=>{
         const card=item.role==="user"&&inputs.get(item.input_id);
         let box=card?.box;
         if(card)card.status.textContent=phaseText(card.value);
-        else if(at<items.length-WRITTEN_SHOWN)return;
+        else if(at<from||item.native_item&&replies.has(item.native_item))return;
         else {
           keep.add(item.id);box=writtenBoxes.get(item.id);
           if(!box){
@@ -556,6 +556,7 @@ window.Conversation = (() => {
         if(item.receipt)box.dataset.receipt=item.receipt;else delete box.dataset.receipt;
       });
       for(const [id,box] of writtenBoxes)if(!keep.has(id)){box.remove();writtenBoxes.delete(id);}
+      if(from>0)placeInTimeline(writtenStart,"stream",items[from].timestamp);else writtenStart.remove();
     }
     const cards = new Map(),progressCards=new Map(),settledProgress=new Map(),replyAnchors=new Map();
     // Device-local audio attention, scoped to this conversation binding. No
@@ -2423,6 +2424,7 @@ window.Conversation = (() => {
         const card=cards.get(source.id);
         if(card)card.listen.disabled=canSpeakLive && liveSpeech?.needsReconcile(source)===true;
       }
+      showWritten(written);
       if(direction==="after")for(const source of sources)if(!["matrix_inbox","matrix_response","matrix_visibility"].includes(source.kind))companion?.reply(source);
       for(const source of [...sources].sort((a,b)=>(Date.parse(a.observed_at)||0)-(Date.parse(b.observed_at)||0))){
         if(active?.source.kind==="integrator_live" && active.source.native_turn===source.native_turn && active.source.native_item===source.native_item)rememberPosition();
