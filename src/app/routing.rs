@@ -2535,8 +2535,9 @@ async fn cross_moved(app: &App) -> Result<()> {
             store.engine_flag_reconcile_requests(&[], std::slice::from_ref(&id))?;
             continue;
         }
-        let events = flag.events_of(target)?;
-        let mut said = events.iter().filter(|e| e.obligation.id == id);
+        // By its key: the whole ledger, read here for each request in each
+        // pass, took the loop from 250 ms to seconds, and a processor.
+        let said = flag.said_of(&id)?;
         let caller = m.call.caller;
         let own = caller == target;
         if m.started || own {
@@ -2546,17 +2547,16 @@ async fn cross_moved(app: &App) -> Result<()> {
             );
             // Of its own, a notice with that id (a release before this one)
             // told only what had started.
-            let told = |id: &str| events.iter().any(|e| e.event_id == id);
             let whole = format!("moved:own:{}:{}", target.chat_id, target.thread_id);
-            let done = said.any(|e| e.kind != EventKind::Progress)
-                || (m.started && told(&one))
-                || (own && told(&whole));
+            let done = said.iter().any(|(_, kind, _)| *kind != EventKind::Progress)
+                || (m.started && flag.holds_event(&one)?)
+                || (own && flag.holds_event(&whole)?);
             if !done {
                 cut.entry(if own { whole } else { one })
                     .or_default()
                     .push(m);
             }
-        } else if said.any(|e| e.emitted_by == Engine::New) {
+        } else if said.iter().any(|(_, _, by)| *by == Engine::New) {
             // The new core gave its word on it: the next one goes.
         } else if flag.door_took(&m.instruction.id, CROSSED_HOLDS) {
             busy.insert(target);
