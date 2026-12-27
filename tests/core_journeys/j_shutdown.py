@@ -213,7 +213,7 @@ def drill():
         reads = {n: read(x, n, start) for n in [*general, 'OFF-NEW-1']}
         counts = {'old_read': reads, 'in_order': in_order, 'alpha_on_old': sum(read(x, a, start) for a in alpha),
                   'alpha_on_new': [x.new_read(a) for a in alpha]}
-        assert set(reads.values()) == {1} and in_order, counts
+        assert set(reads.values()) == {1} and in_order, (counts, natives(x)[start:])
         assert counts['alpha_on_old'] == 0 and counts['alpha_on_new'] == [1, 1, 1], counts
         report('B on again: what waited runs once, in order', counts)
     finally:

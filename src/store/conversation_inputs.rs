@@ -1808,8 +1808,9 @@ impl Store {
             local_turn: None,
             retired: false,
         };
+        // One that waited in the journal has its place already.
         tx.execute(
-            "INSERT INTO original_ingress_order(channel,event_id) VALUES('conversation',?1)",
+            "INSERT OR IGNORE INTO original_ingress_order(channel,event_id) VALUES('conversation',?1)",
             [&input.id],
         )?;
         if let Some((reply, publication)) = input.reply.as_ref().and_then(|reply| {

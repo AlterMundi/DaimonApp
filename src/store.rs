@@ -76,6 +76,7 @@ mod maintenance_writer_hold;
 pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow, utc_minute};
 pub(crate) use routed_portable::QuotaContinuation;
 mod original_delivery;
+mod original_order;
 pub use goal_controls::{GoalAction, GoalPlan};
 pub use goal_delegations::GoalDelegationUpdate;
 pub(crate) use live_context::{
@@ -83,6 +84,7 @@ pub(crate) use live_context::{
     rejection as live_context_rejection,
 };
 pub use live_tasks::LiveTaskActor;
+pub(crate) use original_order::{OriginalId, OriginalState};
 mod matrix;
 mod merging;
 mod new_core;
@@ -3030,6 +3032,8 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS incoming_updates_by_turn ON incoming_updates(turn_id);
+            CREATE INDEX IF NOT EXISTS incoming_updates_waiting ON incoming_updates(status)
+                WHERE status IN ('received','processing','steering','queued');
 
             CREATE TABLE IF NOT EXISTS question_answers(
                 update_id INTEGER PRIMARY KEY,

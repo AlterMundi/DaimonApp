@@ -143,7 +143,7 @@ use crate::{
         AttachmentKind, LocalAttachment, SessionKey, TelegramMessageRef, TurnRequest, UserRole,
     },
     render::{render_markdown_to_html, split_text},
-    store::{INSTANCE_LOCK_LOST_ERROR, SessionDefaults, Store},
+    store::{INSTANCE_LOCK_LOST_ERROR, OriginalId, OriginalState, SessionDefaults, Store},
     telegram::{
         ChatAction, EditMessageText, InlineKeyboardButton, InlineKeyboardMarkup, Message,
         SendMessage, SendMessageDraft, TelegramClient, TelegramError, is_foreign_bot_command,
@@ -354,6 +354,17 @@ struct QueuedTurn {
     admission_epoch: String,
 }
 
+impl QueuedTurn {
+    /// The person's original this turn runs, from the app or from Telegram.
+    fn original(&self) -> Option<OriginalId> {
+        match (&self.conversation_input, self.update_id) {
+            (Some(id), _) => Some(OriginalId::App(id.clone())),
+            (None, Some(update)) => Some(OriginalId::Telegram(update)),
+            (None, None) => None,
+        }
+    }
+}
+
 tokio::task_local! {
     static HUMAN_UPDATE_ID: i64;
 }
@@ -402,6 +413,96 @@ fn human_first<T>(
     match pending.iter().position(|turn| !internal(turn)) {
         Some(index) if index > 0 && human(&pending[index]) => pending.remove(index),
         _ => pending.pop_front(),
+    }
+}
+
+/// Puts the originals that have a place among the received ones in that order,
+/// in the positions they hold together; everything else stays where it is.
+fn in_received_order<T>(
+    pending: &mut std::collections::VecDeque<T>,
+    place: impl Fn(&T) -> Option<i64>,
+) {
+    if pending.len() < 2 {
+        return;
+    }
+    let mut places: Vec<_> = pending.iter().map(place).collect();
+    let positions: Vec<_> = (0..places.len()).filter(|i| places[*i].is_some()).collect();
+    for (n, &to) in positions.iter().enumerate() {
+        let from = positions[n..]
+            .iter()
+            .copied()
+            .min_by_key(|i| places[*i])
+            .unwrap_or(to);
+        // One rotation, so that the rest keep their order.
+        for pair in positions[n..].windows(2).rev() {
+            if pair[1] <= from {
+                pending.swap(pair[0], pair[1]);
+                places.swap(pair[0], pair[1]);
+            }
+        }
+    }
+}
+
+/// The next turn of a worker, from everything that arrived until this boundary.
+/// None when its queue is closed and empty.
+async fn next_turn(
+    shared: &AppShared,
+    key: SessionKey,
+    rx: &mut mpsc::UnboundedReceiver<QueuedTurn>,
+    pending: &mut std::collections::VecDeque<QueuedTurn>,
+    missing: &mut std::collections::HashSet<i64>,
+) -> Option<QueuedTurn> {
+    let place = |turn: &QueuedTurn| {
+        let id = turn.original()?;
+        shared.store.original_place(&id).ok().flatten()
+    };
+    let mut until = None;
+    loop {
+        // See every arrival at this boundary: a human original that came in
+        // behind internal returns is served first.
+        while let Ok(next) = rx.try_recv() {
+            pending.push_back(next);
+        }
+        in_received_order(pending, place);
+        // A goal round of a Claude-served general yields to the integrator
+        // duties waiting behind it and never jumps ahead of internal returns.
+        let goal_round = |turn: &QueuedTurn| general::goal_round(shared, turn);
+        let Some(turn) = duty_before_goal_round(pending, general::duty, goal_round).or_else(|| {
+            human_first(pending, internal_return, |turn| {
+                human_original(&shared.store, turn) && !goal_round(turn)
+            })
+        }) else {
+            pending.push_back(rx.recv().await?);
+            continue;
+        };
+        let Some(place) = place(&turn) else {
+            return Some(turn);
+        };
+        // An earlier original of the same person may be on its way here:
+        // refused by the turn that just ended, or received and not dispatched
+        // yet. One wait for all of them, within the limit of a steer's receipt;
+        // one that did not come by then is never waited for again.
+        if turn.update_id.is_some() {
+            conversation_inputs::ingress_settled(shared, key).await;
+        }
+        let human = turn.request.from_user_id;
+        let mut earlier = conversation_inputs::on_their_way(shared, key, human, place, pending);
+        earlier.retain(|earlier| !missing.contains(earlier));
+        if earlier.is_empty() {
+            return Some(turn);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= *until.get_or_insert(now + conversation_inputs::ORDER_WAIT) {
+            tracing::warn!(
+                ?key,
+                count = earlier.len(),
+                "Earlier originals did not reach the queue; the next one goes on"
+            );
+            missing.extend(earlier);
+            return Some(turn);
+        }
+        pending.push_front(turn);
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -3812,13 +3913,11 @@ impl App {
         text: &str,
         attachments: &[LocalAttachment],
     ) -> Result<bool> {
-        let active = {
-            let workers = self.workers.lock().await;
-            let Some(worker) = workers.get(&session_key) else {
-                return Ok(false);
-            };
-            worker.steer.lock().expect("steer mutex poisoned").clone()
+        let Some(worker) = self.workers.lock().await.get(&session_key).cloned() else {
+            return Ok(false);
         };
+        conversation_inputs::ingress_settled(&self.shared, session_key).await;
+        let active = worker.steer.lock().expect("steer mutex poisoned").clone();
         let Some(active) = active else {
             return Ok(false);
         };
@@ -3852,58 +3951,82 @@ impl App {
                 turns::attachment_lines(attachments).join("\n")
             ));
         }
-        if let Some(id) = update_id {
-            self.shared.store.begin_update_steer(id, active.turn_id)?;
-        }
+        let place = match update_id {
+            Some(id) => self
+                .shared
+                .store
+                .original_place(&OriginalId::Telegram(id))?,
+            None => None,
+        };
         let (response_tx, response_rx) = oneshot::channel();
-        active
-            .attachments
-            .files
-            .lock()
-            .expect("attachment mutex poisoned")
-            .extend_from_slice(attachments);
-        if active
-            .sender
-            .send(CodexSteerRequest {
-                tool_output: None,
-                observation: None,
-                images: attachments
-                    .iter()
-                    .filter(|a| a.kind == AttachmentKind::Image)
-                    .map(|a| a.path.clone())
-                    .collect(),
-                admission_check: Some({
-                    let shared = self.shared.clone();
-                    let local = active.turn_id;
-                    let attributed_root = active.attributed_root;
-                    crate::codex::SteerInputAdmission::Sync(Arc::new(move || {
-                        anyhow::ensure!(
-                            shared.store.human_steer_allowed(
-                                local,
-                                session_key,
-                                from_user_id,
-                                attributed_root
-                            )?,
-                            "Human steering admission changed"
-                        );
-                        shared
-                            .store
-                            .voice_validate(update_id, session_key, from_user_id)
-                    }))
-                }),
-                client_message_id: update_id
-                    .map(|id| format!("telegram:{}:{from_user_id}:{id}", session_key.chat_id)),
-                text: contextual_text,
-                goal: None,
-                response: response_tx,
-            })
-            .is_err()
         {
-            active.attachments.release(attachments);
-            if let Some(id) = update_id {
-                self.shared.store.reject_update_steer(id)?;
+            // Whether it may join, and its place in the turn's channel, are
+            // one decision under the lock the app's originals take too.
+            let slot = worker.steer.lock().expect("steer mutex poisoned");
+            if slot.as_ref().is_none_or(|v| v.turn_id != active.turn_id)
+                || !conversation_inputs::offer_in_order(
+                    self,
+                    &worker,
+                    &active,
+                    session_key,
+                    from_user_id,
+                    place.unwrap_or(0),
+                )
+            {
+                return Ok(false);
             }
-            return Ok(false);
+            if let Some(id) = update_id {
+                self.shared.store.begin_update_steer(id, active.turn_id)?;
+            }
+            active
+                .attachments
+                .files
+                .lock()
+                .expect("attachment mutex poisoned")
+                .extend_from_slice(attachments);
+            if active
+                .sender
+                .send(CodexSteerRequest {
+                    tool_output: None,
+                    observation: None,
+                    images: attachments
+                        .iter()
+                        .filter(|a| a.kind == AttachmentKind::Image)
+                        .map(|a| a.path.clone())
+                        .collect(),
+                    admission_check: Some({
+                        let shared = self.shared.clone();
+                        let local = active.turn_id;
+                        let attributed_root = active.attributed_root;
+                        crate::codex::SteerInputAdmission::Sync(Arc::new(move || {
+                            anyhow::ensure!(
+                                shared.store.human_steer_allowed(
+                                    local,
+                                    session_key,
+                                    from_user_id,
+                                    attributed_root
+                                )?,
+                                "Human steering admission changed"
+                            );
+                            shared
+                                .store
+                                .voice_validate(update_id, session_key, from_user_id)
+                        }))
+                    }),
+                    client_message_id: update_id
+                        .map(|id| format!("telegram:{}:{from_user_id}:{id}", session_key.chat_id)),
+                    text: contextual_text,
+                    goal: None,
+                    response: response_tx,
+                })
+                .is_err()
+            {
+                active.attachments.release(attachments);
+                if let Some(id) = update_id {
+                    self.shared.store.reject_update_steer(id)?;
+                }
+                return Ok(false);
+            }
         }
 
         // An unconfirmed acknowledgement must not block later topic controls.
@@ -3925,6 +4048,7 @@ impl App {
                 ) {
                     tracing::warn!("failed to audit accepted turn steer: {error:#}");
                 }
+                conversation_inputs::offer_waiting(self, session_key, from_user_id).await;
                 Ok(true)
             }
             Ok(Ok(Err(
@@ -4014,28 +4138,10 @@ impl App {
                 }
             }
             let mut pending = std::collections::VecDeque::new();
-            loop {
-                // See every arrival at this boundary: a human original that
-                // came in behind internal returns is served first.
-                while let Ok(next) = rx.try_recv() {
-                    pending.push_back(next);
-                }
-                // A goal round of a Claude-served general yields to the
-                // integrator duties waiting behind it and never jumps ahead
-                // of internal returns.
-                let goal_round = |turn: &QueuedTurn| general::goal_round(&shared, turn);
-                let turn = match duty_before_goal_round(&mut pending, general::duty, goal_round)
-                    .or_else(|| {
-                        human_first(&mut pending, internal_return, |turn| {
-                            human_original(&shared.store, turn) && !goal_round(turn)
-                        })
-                    }) {
-                    Some(turn) => turn,
-                    None => match rx.recv().await {
-                        Some(turn) => turn,
-                        None => break,
-                    },
-                };
+            let mut missing = std::collections::HashSet::new();
+            while let Some(turn) =
+                next_turn(&shared, key, &mut rx, &mut pending, &mut missing).await
+            {
                 let Some(workers) = workers.upgrade() else {
                     break;
                 };

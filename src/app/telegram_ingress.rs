@@ -1331,6 +1331,10 @@ pub(super) fn answer_flag_obligations(app: &App) {
 /// Runs an update this engine accepted (after its owner was resolved).
 async fn run_update_here(app: &App, update: Update) {
     let id = update.update_id;
+    let from = update.message.as_ref().and_then(|message| {
+        let key = SessionKey::new(message.chat.id, message.message_thread_id);
+        Some((key, message.from.as_ref()?.id))
+    });
     let result = HUMAN_UPDATE_ID
         .scope(id, Box::pin(app.process_update(update)))
         .await;
@@ -1339,6 +1343,10 @@ async fn run_update_here(app: &App, update: Update) {
     }
     if let Err(error) = result {
         tracing::error!("Telegram update processing failed: {error:#}");
+    }
+    // It may have held back what the person wrote in the app after it.
+    if let Some((key, human)) = from {
+        super::conversation_inputs::offer_waiting(app, key, human).await;
     }
 }
 

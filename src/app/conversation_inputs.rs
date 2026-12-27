@@ -1277,6 +1277,11 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         } else {
             Vec::new()
         };
+        if capturing && !retained {
+            // It may wait in the journal, and Telegram's have their place at
+            // reception.
+            app.shared.store.reserve_app_place(&request.id)?;
+        }
         app.shared.engine_flag.admit(
             cfg.entry(),
             crate::engine_flag::EntryPoint::Web,
@@ -2192,6 +2197,11 @@ pub(super) async fn resume_portable(app: &App, input: &ConversationInput) -> Res
 }
 
 const STEER_BATCH: usize = 8;
+/// How long a steer waits for its native receipt before it counts as uncertain.
+const STEER_RECEIPT: Duration = Duration::from_secs(10);
+/// How long the queue waits for earlier originals that are on their way to it.
+/// Every steer of a turn was offered before the turn ended.
+pub(super) const ORDER_WAIT: Duration = STEER_RECEIPT.saturating_add(Duration::from_secs(1));
 
 async fn submit(app: App, input: ConversationInput) -> Result<()> {
     let worker = app.worker_for(input.entry).await?;
@@ -2202,7 +2212,12 @@ async fn submit(app: App, input: ConversationInput) -> Result<()> {
     if !active.human_steer_allowed(&app.shared.store, input.entry, input.human)? {
         return defer_and_enqueue(&app, &input, &worker, None, "private_turn");
     }
-    if offer_older_inputs(&app, &worker, active, input.entry, input.human)? {
+    let place = app
+        .shared
+        .store
+        .original_place(&OriginalId::App(input.id.clone()))?
+        .unwrap_or(0);
+    if !offer_in_order(&app, &worker, active, input.entry, input.human, place) {
         return defer_and_enqueue(&app, &input, &worker, None, "older_inputs_waiting");
     }
     steer(&app, input, &worker, active)
@@ -2214,64 +2229,138 @@ pub(super) async fn reconsider_at_native_start(
     human: i64,
     turn: i64,
 ) {
-    if !app
-        .shared
-        .config
-        .interaction
-        .as_ref()
-        .is_some_and(|config| config.entry() == entry && config.human_id == human)
-    {
+    offer_to(app, entry, human, Some(turn)).await;
+}
+
+async fn offer_to(app: &App, entry: SessionKey, human: i64, turn: Option<i64>) {
+    let Some(config) = &app.shared.config.interaction else {
+        return;
+    };
+    if config.entry() != entry || config.human_id != human {
         return;
     }
     let worker = app.workers.lock().await.get(&entry).cloned();
     if let Some(worker) = worker {
         let slot = worker.steer.lock().expect("steer mutex poisoned");
-        if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn)
-            && let Err(error) = offer_older_inputs(app, &worker, active, entry, human)
+        if let Some(active) = slot
+            .as_ref()
+            .filter(|v| turn.is_none_or(|turn| v.turn_id == turn))
         {
-            tracing::warn!(%error, "Could not reconsider queued Conversation inputs");
+            offer_in_order(app, &worker, active, entry, human, i64::MAX);
         }
     }
 }
 
-fn offer_older_inputs(
+/// An app original gets its place and joins a turn or the queue under one lock:
+/// after this, those with an earlier place than a Telegram one did.
+pub(super) async fn ingress_settled(shared: &AppShared, entry: SessionKey) {
+    if shared
+        .config
+        .interaction
+        .as_ref()
+        .is_some_and(|config| config.entry() == entry)
+    {
+        let ingress = shared.conversation_ingress.lock();
+        let _ = tokio::time::timeout(STEER_RECEIPT, ingress).await;
+    }
+}
+
+/// Offers to the running turn the originals that came before `place`, in their
+/// order, up to the first that cannot join it now. True when none is left: only
+/// then may the one at `place` join. A person's originals so reach the turn in
+/// the order they were received, from the app or from Telegram.
+pub(super) fn offer_in_order(
     app: &App,
     worker: &SessionWorkerHandle,
     active: &ActiveTurnSteerHandle,
     entry: SessionKey,
     human: i64,
+    place: i64,
+) -> bool {
+    try_offer_in_order(app, worker, active, entry, human, place).unwrap_or_else(|error| {
+        // What waits stays in the queue, and so does what came after it.
+        tracing::warn!(%error, "Could not offer the waiting originals to the turn");
+        false
+    })
+}
+
+fn try_offer_in_order(
+    app: &App,
+    worker: &SessionWorkerHandle,
+    active: &ActiveTurnSteerHandle,
+    entry: SessionKey,
+    human: i64,
+    place: i64,
 ) -> Result<bool> {
     if !active.human_steer_allowed(&app.shared.store, entry, human)? {
         return Ok(false);
     }
-    let ready = active
+    let waiting = app.shared.store.originals_waiting(entry, human, place)?;
+    // A new arrival may join an initial native packet, but it must not
+    // bypass older saved inputs waiting for the actual native start.
+    let started = active
         .physical_turn
         .lock()
         .expect("native correlation mutex poisoned")
         .is_some();
-    let limit = if ready { STEER_BATCH } else { 1 };
-    let candidates = app.shared.store.conversation_input_steer_candidates(
-        entry,
-        human,
-        active.turn_id,
-        limit,
-    )?;
-    if !ready {
-        // A new arrival may join an initial native packet, but it must not
-        // bypass older saved inputs waiting for the actual native start.
-        return Ok(!candidates.is_empty());
-    }
-    let mut offered = 0;
-    for input in candidates {
-        if steer(app, input, worker, active).is_ok() {
-            offered += 1;
-        } else {
-            // The ordinary queue still owns this original. A binding or fence
-            // may have changed since it was selected for reconsideration.
-            tracing::warn!("A queued Conversation input could not be steered");
+    let mut candidates = None;
+    for (_, id, state) in waiting {
+        match (state, id) {
+            // In this turn's own ordered channel already.
+            (OriginalState::Offered(turn), _) if turn == active.turn_id => {}
+            (OriginalState::Queued, OriginalId::App(id)) if started => {
+                let candidates = match &mut candidates {
+                    Some(candidates) => candidates,
+                    none => none.insert(app.shared.store.conversation_input_steer_candidates(
+                        entry,
+                        human,
+                        active.turn_id,
+                        STEER_BATCH,
+                    )?),
+                };
+                let Some(input) = candidates.iter().position(|input| input.id == id) else {
+                    return Ok(false);
+                };
+                // On an error the ordinary queue still owns this original. A
+                // binding or fence may have changed since it was selected.
+                steer(app, candidates.remove(input), worker, active)?;
+            }
+            _ => return Ok(false),
         }
     }
-    Ok(offered == STEER_BATCH)
+    Ok(true)
+}
+
+/// Offers what waits to the turn that runs now, if any.
+pub(super) async fn offer_waiting(app: &App, entry: SessionKey, human: i64) {
+    offer_to(app, entry, human, None).await;
+}
+
+/// The originals of `human` before `place` that will reach the queue but are not
+/// in it: being dispatched, or offered to a turn that ended.
+pub(super) fn on_their_way(
+    shared: &AppShared,
+    entry: SessionKey,
+    human: i64,
+    place: i64,
+    pending: &std::collections::VecDeque<QueuedTurn>,
+) -> Vec<i64> {
+    match shared.store.originals_waiting(entry, human, place) {
+        Ok(waiting) => waiting
+            .into_iter()
+            .filter(|(_, id, state)| {
+                *state != OriginalState::Queued
+                    || !pending
+                        .iter()
+                        .any(|turn| turn.original().as_ref() == Some(id))
+            })
+            .map(|(place, ..)| place)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the earlier originals of the queue");
+            vec![]
+        }
+    }
 }
 
 fn defer_and_enqueue(
@@ -2358,7 +2447,7 @@ fn steer(
     let worker = worker.clone();
     tokio::spawn(async move {
         let result: Result<()> = async {
-            match tokio::time::timeout(Duration::from_secs(10), receive).await {
+            match tokio::time::timeout(STEER_RECEIPT, receive).await {
                 Ok(Ok(Ok(_))) => {
                     app.shared.store.conversation_input_event(
                         human,
@@ -2367,7 +2456,7 @@ fn steer(
                     )?;
                     let slot = worker.steer.lock().expect("steer mutex poisoned");
                     if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn) {
-                        offer_older_inputs(&app, &worker, active, entry, human)?;
+                        offer_in_order(&app, &worker, active, entry, human, i64::MAX);
                     }
                 }
                 Ok(Ok(Err(
@@ -2878,6 +2967,10 @@ async fn voice_submit(
         fresh && !recover,
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/original_order.rs"]
+mod original_order;
 
 #[cfg(test)]
 mod tests {
