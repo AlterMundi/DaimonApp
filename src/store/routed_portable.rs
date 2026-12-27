@@ -90,16 +90,6 @@ pub(super) fn claude_rejected_before_work(turn: &str) -> String {
     )
 }
 
-/// The worker's own word that it wrote nothing of a committed original: it
-/// ended before the write, or its draft never reached Enter.
-fn proven_unsubmitted(outcome: &Value) -> bool {
-    outcome["phase"] == "not_submitted"
-        && matches!(
-            outcome["reason"].as_str(),
-            Some("gateway_submission_not_recorded" | "console_draft_not_submitted")
-        )
-}
-
 /// A committed original that its Claude worker never wrote is as unsent as one
 /// refused before the commit: it is retained for the ordinary redelivery,
 /// instead of staying `rejected`, which nothing reads again (#1921). Its turn
@@ -5531,7 +5521,7 @@ impl Store {
             if phase == Phase::Rejected {
                 super::model_activation::refund_on(&tx, local)?;
             }
-            if phase == Phase::Rejected && limit.is_none() && proven_unsubmitted(outcome) {
+            if phase == Phase::Rejected && limit.is_none() && super::proven_unsubmitted(outcome) {
                 retain_unsubmitted_claude_on(&tx, &input.id, local)?;
             }
             if phase == Phase::Uncertain
@@ -5677,7 +5667,7 @@ impl Store {
                 failure["cause"].as_str(),
                 failure["detail"].as_str().unwrap_or_default(),
             )?;
-        } else if proven_unsubmitted(outcome) {
+        } else if super::proven_unsubmitted(outcome) {
             // The worker ended before it wrote the original: the human is told
             // so, and what follows from the phase it is in now.
             super::original_delivery::record_failure_on(

@@ -226,6 +226,23 @@ repeated admission is the same delivery; a restart leaves it known unsent
 (requeued at most three times) or uncertain (never resent). The echo pair is
 `Tribu · public request` and the reply. A Codex general keeps its route.
 
+### A delivery its worker never wrote
+
+A worker can end after Gateway committed a delivery and before it wrote
+anything (`gateway_submission_not_recorded`), or with a console draft that
+never reached Enter (`console_draft_not_submitted`). It proves that with
+`not_submitted`, so the delivery is `retained_unsent`, not `uncertain`: it is
+queued again within its own bound, and its turn takes the marker of an
+original that was never released (`claude_console_unreleased:<turn>`). Every
+path that looks for the session to resume passes over that turn, so the next
+message of the person continues the session of the turn before it. If another
+input entered the same turn, or the worker names another session, nothing is
+proven and the delivery is uncertain.
+
+A release from before this left such a delivery `uncertain`, with the reason
+recorded. The Gateway settles it when it starts, with that reason as the
+evidence and `replayed: false`: a notice is not sent so long after.
+
 ### Settling an uncertain delivery
 
 An `uncertain` delivery (a restart while the worker held the input) blocks
@@ -233,7 +250,8 @@ the general's native session: the next delivery is refused before
 submission (`topic_native_session_unavailable`). The owner settles it on the
 owner socket with the evidence observed:
 
-    general settle-uncertain DELIVERY_ID EVIDENCE
+    daimon-gateway --control PROFILE general deliveries
+    daimon-gateway --control PROFILE general settle-uncertain DELIVERY_ID EVIDENCE
 
 The delivery becomes `settled` with `{evidence, settled_at, native_session,
 replayed: false}`; its input is never resent and later turns continue the same

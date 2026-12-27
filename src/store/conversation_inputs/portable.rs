@@ -1172,22 +1172,20 @@ impl Store {
             limit.is_some() && crate::interaction::SubscriptionLimit::refused_before_work(outcome);
         let resume_unavailable = outcome["phase"] == "not_submitted"
             && outcome["reason"] == "claude_resume_session_missing";
-        let draft_proven_unsent = target.harness == Harness::Claude
+        let proven_unsent = target.harness == Harness::Claude
             && current.phase == "sending"
-            && outcome["phase"] == "not_submitted"
-            && outcome["reason"] == "console_draft_not_submitted"
             && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM turns t JOIN conversation_inputs p ON p.local_turn=t.id
-                  WHERE t.id=?1 AND t.native_thread_id=?2 AND p.id=?3
+                "SELECT EXISTS(SELECT 1 FROM conversation_inputs p WHERE p.id=?1
                     AND json_extract(p.doc,'$.native_input_accepted') IS NOT 1
                     AND NOT EXISTS(SELECT 1 FROM native_input_receipts r
                       JOIN general_telegram_originals o ON o.update_id=r.update_id WHERE o.input_id=p.id))",
-                params![local, outcome["sessionId"].as_str(), input.id],
+                [&input.id],
                 |row| row.get::<_, bool>(0),
-            )?;
+            )?
+            && crate::store::retain_unsubmitted_general_turn_on(&tx, local, outcome)?;
         let (status, phase) = match (current.phase.as_str(), reply) {
             ("sending", Some(_)) => ("completed", "claude_replied"),
-            ("sending", None) if refused || draft_proven_unsent => ("failed", "claude_rejected"),
+            ("sending", None) if refused || proven_unsent => ("failed", "claude_rejected"),
             ("sending", None) => ("failed", "claude_unconfirmed"),
             ("queued", None) => ("failed", "claude_rejected"),
             _ => bail!("Portable turn is already settled or unexposed"),
@@ -1218,7 +1216,7 @@ impl Store {
             "UPDATE conversation_inputs SET phase=?1 WHERE id=?2",
             params![phase, input.id],
         )?;
-        if draft_proven_unsent {
+        if proven_unsent {
             tx.execute(
                 "UPDATE conversation_inputs SET doc=json_set(doc,'$.native_submission_proven_unsent',json('true'))
                  WHERE id=?1",
