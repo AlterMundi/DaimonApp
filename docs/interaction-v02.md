@@ -344,10 +344,10 @@ words, the answer and each item of `input list` carry:
 
 | `phase` | `voice.transcription` | `voice_again` | What the client does |
 |---|---|---|---|
-| `preparing` | absent | `offered: false`, `why_not: "preparing"` | Wait; keep the local copy |
-| `preparation_unconfirmed` | absent | `offered: true` | Offer "Transcribe again"; keep the local copy |
-| `preparation_unconfirmed` | absent | `offered: false` and a reason | Say the reason; keep the local copy, or let the person save it |
-| any other | present | absent | There is a transcript: the local copy may go; `phase` tells the delivery |
+| `preparing` | absent | `offered: false`, `why_not: "preparing"` | Wait |
+| `preparation_unconfirmed` | absent | `offered: true` | Offer "Transcribe again" |
+| `preparation_unconfirmed` | absent | `offered: false` and a reason | Say the reason |
+| any other | present | absent | There is a transcript; `phase` tells the delivery |
 
 `why_not`: `silence` (the clip carries no sound, and the same bytes would give
 the same), `original_missing` (the Gateway has no sound of it),
