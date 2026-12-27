@@ -119,6 +119,7 @@ fn a_stop_reaches_a_worker_that_already_waits() {
             reason,
             ended: false,
             account: false,
+            waits: true,
         },
     );
     assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
@@ -144,6 +145,7 @@ fn a_worker_opens_the_session_it_could_not_open_before() {
             reason,
             ended,
             account: false,
+            waits: true,
         },
     );
     let waits = s.say("c1", "Waits");
@@ -188,6 +190,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
                     reason,
                     ended,
                     account: false,
+                    waits: false,
                 },
             );
         };
@@ -315,6 +318,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
                 reason: "journal: damaged".into(),
                 ended: true,
                 account: false,
+                waits: false,
             },
         );
         if exited {
@@ -390,6 +394,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
                 reason: "still closed".into(),
                 ended: false,
                 account: false,
+                waits: false,
             },
         );
         assert_eq!(
@@ -430,6 +435,7 @@ fn a_stopping_conversation_holds_its_failed_open_retry_until_resumed() {
             reason: "a process may still write it".into(),
             ended: false,
             account: false,
+            waits: true,
         },
     );
     assert!(s.core.stopped(&c("c1")) && !s.core.stop_confirmed(&c("c1")));
@@ -480,16 +486,18 @@ fn a_stopping_conversation_holds_its_failed_open_retry_until_resumed() {
     assert!(s.obs().conversations[0].serving);
 }
 
+/// A worker that waits for the owner, or has the session to itself (`ended`).
 fn fails(s: &mut Sim, sid: &SessionId, ended: bool) {
     up(s, sid);
     let reason = "a process may still write it".into();
-    let account = false;
+    let (account, waits) = (false, !ended);
     s.event(
         sid,
         AdapterEvent::OpenFailed {
             reason,
             ended,
             account,
+            waits,
         },
     );
 }
@@ -719,4 +727,77 @@ fn a_worker_that_fails_its_probe_does_not_hold_a_stop() {
     assert!(s.take_open(&sid));
     opened(&mut s, &sid, &turn, None);
     assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+}
+
+/// A worker that gave up the open, in the words of an adapter that does not
+/// say whether it waits.
+fn gives_up(s: &mut Sim, sid: &SessionId) {
+    let frame = r#"{"event":"open_failed","reason":"lock: Is a directory (os error 21)"}"#;
+    s.event(sid, serde_json::from_str(frame).unwrap());
+}
+
+/// Nothing shows that a worker which did not open waits for the owner: whether
+/// it ends or stays there, another one is asked for, at a bounded pace, and only
+/// what that one says confirms the Stop.
+#[test]
+fn a_worker_that_gave_up_the_open_does_not_hold_a_stop() {
+    for (early, stays) in [(true, true), (false, true), (true, false), (false, false)] {
+        let at = format!("early={early} stays={stays}");
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, sid, turn, original) = restarted(&dir, 0);
+        starts(&mut s);
+        up(&mut s, &sid);
+        if early {
+            stop(&mut s);
+            assert!(asked(&mut s, &sid));
+        }
+        gives_up(&mut s, &sid);
+        if !early {
+            stop(&mut s);
+        }
+        let mut waited = Vec::new();
+        for _ in 0..5 {
+            if !stays {
+                s.exit(&sid);
+            }
+            assert_eq!((starts(&mut s), s.ended.len()), (0, 0), "{at}: no pause");
+            let mut ms = 0;
+            while s.ended.is_empty() && s.started.is_empty() {
+                assert!(ms < 3_600_000, "{at}: nobody finds out");
+                s.advance(250);
+                ms += 250;
+            }
+            waited.push(ms);
+            if stays {
+                s.advance(3_600_000);
+                assert_eq!((starts(&mut s), s.ended.len()), (0, 1), "{at}: beside it");
+                s.ended.clear();
+                s.exit(&sid);
+            }
+            assert_eq!(starts(&mut s), 1, "{at}");
+            assert_eq!(stop_state(&s).as_deref(), Some("stopping"), "{at}");
+            let t = s.t();
+            assert!(
+                s.core.resume(t, &c("c1")).is_err(),
+                "{at}: it may still run"
+            );
+            up(&mut s, &sid);
+            assert!(asked(&mut s, &sid), "{at}: the stop is passed on");
+            gives_up(&mut s, &sid);
+        }
+        assert!(
+            waited.is_sorted() && waited[4] > waited[0],
+            "{at}: {waited:?}"
+        );
+        s.exit(&sid);
+        s.advance(3_600_000);
+        assert_eq!(starts(&mut s), 1, "{at}");
+        up(&mut s, &sid);
+        opened(&mut s, &sid, &turn, None);
+        assert_eq!(stop_state(&s).as_deref(), Some("stopped"), "{at}");
+        assert_eq!(s.outcome_of(&original), "interrupted", "{at}");
+        let waits = s.say("c1", "Then this");
+        assert!(no_work(&mut s, &sid), "{at}: it is stopped");
+        goes_on(&mut s, &sid, &waits);
+    }
 }

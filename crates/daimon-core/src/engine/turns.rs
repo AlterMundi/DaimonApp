@@ -158,10 +158,13 @@ impl Core {
                 reason,
                 ended,
                 account,
+                waits,
             } => {
+                let link = self.links.entry(sid.clone()).or_default();
+                link.gave_up = !waits;
                 if ended {
+                    link.alone = true;
                     self.left.remove(sid);
-                    self.links.entry(sid.clone()).or_default().alone = true;
                 }
                 self.did_not_open(sid, &reason);
                 if let Some(f) = self.failures.get_mut(sid) {
@@ -1812,14 +1815,16 @@ impl Core {
     }
 
     /// Whether something of this session may still run and no worker is there
-    /// to find out what became of it: the last one died, or never came to ask.
-    /// Without another a Stop could never be confirmed, nor taken back. One
-    /// that was told to open waits for the owner itself, and is left to it.
+    /// to find out what became of it: the last one died, never came to ask, or
+    /// did not open and does not say that it waits. Without another a Stop
+    /// could never be confirmed, nor taken back. One that opens, or says that
+    /// it waits for the owner, is left to it.
     fn stop_needs_worker(&self, sid: &SessionId) -> bool {
-        !self.link(sid).open_sent
+        let link = self.link(sid);
+        (!link.open_sent || link.gave_up)
             && (self.live_turn(sid).is_some()
                 || self.left.contains(sid)
-                || !self.open_attempts(sid).is_empty())
+                || (!link.alone && !self.open_attempts(sid).is_empty()))
     }
 
     /// Tries one session that did not open again, keeping its back-off count.

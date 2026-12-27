@@ -827,7 +827,11 @@ the conversation. A change of harness is refused the same way. *That nothing run
 is one fact, that the session opens is another*: a worker that has the session to
 itself, and ended what the last one ran, says so also when it cannot open it
 (`open_failed` with `ended`, 1.10). Then the stop is confirmed, and the
-conversation can be resumed or given another harness.
+conversation can be resumed or given another harness. One that says it without
+`ended` waits for whoever may still write the session, says so (`waits`, 1.29) and
+opens after it, or else it ends. One that says neither and stays, as an earlier
+adapter may, is replaced also under a stop: the next one, at the usual pace,
+finds out what became of the turn.
 *An accepted original always has an owner* (#1667, #1665). A turn that its
 worker does not get ready in `prepare_deadline_ms` (3 minutes) is proven unsent:
 the worker is ended and the originals are `retained_unsent`, with the usual
@@ -995,7 +999,7 @@ provider.
 and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
 adapter now would cut or lose something, answered with `rests` and what runs, in
 words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest;
-1.28 the `history` controller call and `reading` in `background`. 1.18 to 1.20 are of no release.
+1.28 the `history` controller call and `reading` in `background`, 1.29 `waits` in `open_failed`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 
