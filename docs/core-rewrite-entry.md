@@ -827,17 +827,27 @@ Nothing deletes a history. `/status` says which projects work or wait.
 | `project` changed in the settings with something open | The entry starts with the project it has; the person is told once what is open, and it changes by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the other project can be asked |
 | The harness no longer has a project's history | It begins again once, by itself; the person and the next answer are told. If the new session does not open either, it is retried as any other, and an alert says so |
 | A project's session does not open | It is retried by itself and with each request; the person is told once, with the way out: `project` with `renew` |
-| A project's session is to begin again | `project` with `renew`, once nothing runs in it |
-| Something is open in one and an earlier entry is to take over | It does not (*One pointer*: the way back is refused, with the reason). `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`, while this release runs, and `daimon-release use` once its turn has ended (each start of this one takes it back). Its turn ends, whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
+| A project's session is to begin again | `project` with `renew`, once nothing runs in it: neither a turn, nor a subagent or a command of its list, nor anything else by its adapter's word (`rest`). No word is not rest. Until then it serves, and `project` and `kept` (`change_waits`) say what holds it. The same for one that follows its parent to another harness, and for a change of `project` |
+| Something is open in one and an earlier entry is to take over | It does not (*One pointer*: the way back is refused, with the reason). `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`, while this release runs, and `daimon-release use` once its turn has ended (each start of this one takes it back). Its turn ends, unless its harness has work in the background, which is not cut and holds the crossing, named, until it ends. Whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
 
 A project's harness is ended at rest only on its adapter's word (`rest`) that
-it runs nothing: a terminal of Codex or a task of Muse keeps it up. It is ended
-all the same after five questions in a row with no answer, and where the
-conversation is set aside.
+it runs nothing: a terminal of Codex or a task of Muse keeps it up, and so does
+an adapter that gives no answer, or a conversation set aside whose harness still
+runs something.
 
-An earlier entry refuses `project`, `project_conversations` and
-`project_rest_ms` (`rollback-check` names them), and does not see the projects'
-conversations nor lose them. The real harnesses' own subagents, one that a
+An earlier entry refuses `projects_registry`, `project`, `project_conversations`
+and `project_rest_ms` (`rollback-check` names them), and does not see the projects'
+conversations nor lose them. `daimon-release use` of an earlier release, run from
+this one's scripts (`$R/current/scripts/topic/daimon-release use OLDER`), takes the four out of the configuration of every
+Topic, and of the files that new ones are made from, before `current` moves:
+all, or none where one refuses. They are in `STATE/left-out.json` meanwhile. It
+refuses, with the order to give, while something is open for a project. What is
+opened after that, before the crossing, makes the earlier one refuse that Topic
+(`rollback-check --for 1`), which goes on in this release: this entry, whoever
+starts it, puts the four back before it reads its configuration, and does not
+serve without them. `use` of this one again has them back at each crossing
+(`tests/core_routes/project_rollback.py`, U1 and U2, with the earlier release's
+own programs and scripts). The real harnesses' own subagents, one that a
 subagent starts in the background among them, are checked by hand with a
 stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
 Codex by default lets no subagent start another: its adapter sets
@@ -1601,7 +1611,8 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   that opened, with one alert (`release_refused`), and is not tried again until
   `current` is set again. The settings of projects (`projects_registry`, `project`, `project_conversations`, `project_rest_ms`) are in `entry.json` only for
   a release that knows them (its `takes-over` says `state` 2 or more): for another they are taken out, and open work for projects is set aside.
-  Both come back with the next one that knows them (`left_out` in `release.json` has the values). If neither can take the Topic it stays stopped, with
+  Both come back with the next one that knows them (`left-out.json` has the values); where they cannot be put back, that one is not started, and the
+  one before goes on. If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
 - **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
   until an hour passes without that.

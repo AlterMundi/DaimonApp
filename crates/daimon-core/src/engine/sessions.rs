@@ -102,6 +102,17 @@ impl Core {
                 target.harness, current.harness
             ));
         }
+        // Its history would be this project's from then on.
+        let others = self.of_other_projects(conversation);
+        let native = |id: &SessionId| sessions.get(id).and_then(|s| s.native_session.as_ref());
+        let of = |(id, _): &(&&SessionId, &&str)| native(id) == target.native_session.as_ref();
+        if let Some((_, other)) = others.iter().find(of) {
+            let now = self.project_of(conversation);
+            let now = now.map_or("no project now".into(), |p| format!("project {p} now"));
+            return refused(format!(
+                "{to} worked for project {other} and the conversation has {now}; give it that project again first, in its settings"
+            ));
+        }
         // A harness may keep a session by the directory it worked in.
         match &target.workspace {
             Some(w) if *w != conv.workspace => refused(format!(

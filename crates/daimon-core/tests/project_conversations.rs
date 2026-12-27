@@ -726,6 +726,8 @@ fn a_projects_session_changes_when_it_is_at_rest() {
     ask(&mut s, 2, Some("alpha"), "two");
     assert_eq!(view(&s, "alpha").session.as_ref(), Some(&alpha));
     s.complete(&alpha, &turn, "ALIGNED");
+    assert!(!s.ended.contains(&alpha), "nobody asked what it runs");
+    rests(&mut s, &alpha, None);
     assert!(s.ended.contains(&alpha) && waits(&s, &alpha));
     s.exit(&alpha);
     let second = up(&mut s, "alpha");
@@ -907,6 +909,7 @@ fn a_configured_project_changes_when_nothing_is_open() {
     let last = s.obs().turns;
     let last = last.iter().find(|t| t.id == turn).unwrap();
     assert_eq!(last.project.as_ref().unwrap().id, "alpha");
+    rests(&mut s, &main, None);
     assert!(s.ended.contains(&main));
     s.exit(&main);
     let stands = s.core.project_stands(&c("s"));
@@ -919,6 +922,152 @@ fn a_configured_project_changes_when_nothing_is_open() {
     let (_, _, guide) = begin(&mut s, &second);
     let guide = guide.unwrap();
     assert_eq!((guide.id.as_str(), guide.guide.is_some()), ("beta", true));
+}
+
+/// The owner's settings give the asked conversation a project.
+fn give(s: &mut Sim, project: Option<&str>) {
+    let t = s.t();
+    s.core
+        .set_project(t, &c("s"), project.map(Into::into))
+        .unwrap();
+    s.drain();
+}
+
+/// The same with nothing open: the session after it, up, and its seed.
+fn moved(s: &mut Sim, from: &SessionId, project: Option<&str>) -> (SessionId, String) {
+    give(s, project);
+    s.advance(10);
+    rests(s, from, None);
+    s.exit(from);
+    assert_eq!(s.core.project_of(&c("s")).as_deref(), project);
+    let next = s.obs().conversations[0].session.clone().unwrap();
+    assert_ne!(&next, from);
+    s.boot(&next);
+    let seed = s.seeds.iter().rev().find(|(of, _)| of == &next);
+    (next.clone(), seed.unwrap().1.clone().unwrap_or_default())
+}
+
+/// What a session is given back when its harness compacted.
+fn given_back(s: &mut Sim, sid: &SessionId) -> String {
+    s.event(sid, AdapterEvent::Compacted { turn: None });
+    let request = RequestId::new("back");
+    let asked = request.clone();
+    s.event(sid, AdapterEvent::RestoreRequest { request: asked });
+    let given = s.take_request(sid, |r| matches!(r, Request::Restore { .. }));
+    let Some(Request::Restore { continuity, .. }) = given else {
+        panic!("{given:?}");
+    };
+    s.event(sid, AdapterEvent::Restored { request, bytes: 9 });
+    continuity.unwrap_or_default()
+}
+
+/// One conversation, first with no project, then for alpha, then for beta,
+/// and for alpha again: the history of one project is never given to the
+/// other, neither after a compaction nor with an earlier session, and is
+/// there on the way back. What was before any project goes with it always.
+#[test]
+fn each_project_a_conversation_is_given_has_its_own_history() {
+    let mut able = caps();
+    able.compaction = Some(CompactionSupport { at_once: true });
+    let mut s = Sim::with(with(3), Store::memory().unwrap(), able);
+    let first = s.conversation("s", "x");
+    s.say("s", "the words of before");
+    s.serve(&first, "said before");
+    let (alpha, seed) = moved(&mut s, &first, Some("alpha"));
+    assert!(seed.contains(&format!("native-{first}")), "{seed}");
+    s.say("s", "the words of alpha");
+    s.serve(&alpha, "said for alpha");
+    let back = given_back(&mut s, &alpha);
+    assert!(
+        back.contains("words of before") && back.contains("words of alpha"),
+        "{back}"
+    );
+
+    let bindable = |s: &Sim, id: &SessionId| {
+        let all = s.core.sessions(&c("s")).unwrap();
+        all.iter().find(|v| &v.session == id).unwrap().bindable
+    };
+    let (beta, seed) = moved(&mut s, &alpha, Some("beta"));
+    assert!(seed.contains(&format!("native-{first}")), "{seed}");
+    assert!(!seed.contains(&format!("native-{alpha}")), "{seed}");
+    s.say("s", "the words of beta");
+    s.serve(&beta, "said for beta");
+    let back = given_back(&mut s, &beta);
+    assert!(
+        back.contains("words of before") && back.contains("words of beta"),
+        "{back}"
+    );
+    assert!(!back.contains("alpha"), "{back}");
+    let refused = s.core.check_bind(&c("s"), &alpha, "back").unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("worked for project alpha"), "{refused}");
+    assert!(!bindable(&s, &alpha) && bindable(&s, &first));
+
+    let (again, seed) = moved(&mut s, &beta, Some("alpha"));
+    assert!(seed.contains(&format!("native-{alpha}")), "{seed}");
+    s.say("s", "alpha once more");
+    s.serve(&again, "said again");
+    let back = given_back(&mut s, &again);
+    assert!(
+        back.contains("words of alpha") && back.contains("once more"),
+        "{back}"
+    );
+    assert!(!back.contains("beta"), "{back}");
+    assert!(bindable(&s, &alpha) && !bindable(&s, &beta));
+    s.exit(&again);
+    let by = Author::Module {
+        name: "operator".into(),
+    };
+    let t = s.t();
+    let bound = s.core.bind_session(t, &c("s"), &alpha, by, "go on".into());
+    s.drain();
+    s.boot(&bound.unwrap());
+    assert_eq!(s.resumed.last().unwrap().1, Some(format!("native-{alpha}")));
+}
+
+/// With nothing of before to go on from, its first session is told so, and
+/// not where the other project's history is.
+#[test]
+fn the_first_session_of_another_project_is_not_sent_to_the_one_before() {
+    let (mut s, main) = arbiter(3);
+    give(&mut s, Some("alpha"));
+    s.say("s", "for alpha");
+    s.serve(&main, "done");
+    let (_, seed) = moved(&mut s, &main, Some("beta"));
+    assert!(
+        seed.contains("worked for another project") && !seed.contains("native"),
+        "{seed}"
+    );
+}
+
+/// A conversation that did nothing itself is not given the project of one it
+/// keeps, which works: that one goes on, and is asked what is next.
+#[test]
+fn a_conversation_that_did_nothing_waits_for_the_one_it_keeps() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    give(&mut s, Some("alpha"));
+    assert_eq!(s.core.project_of(&c("s")), None);
+    let open = s.core.project_stands(&c("s")).open;
+    assert!(
+        open.iter().all(|o| o.starts_with("project alpha: ")) && !open.is_empty(),
+        "{open:?}"
+    );
+    ask(&mut s, 2, Some("alpha"), "two");
+    assert!(waits(&s, &main), "two histories of alpha");
+    // The second request went into the turn that runs, or comes after it.
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "done");
+    assert_eq!(s.core.project_of(&c("s")), None);
+    let (turn, _, _) = begin(&mut s, &alpha);
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "and two");
+    s.advance(10);
+    rests(&mut s, &main, None);
+    s.exit(&main);
+    assert_eq!(s.core.project_of(&c("s")).as_deref(), Some("alpha"));
 }
 
 /// The way back to an earlier release: only the project's conversation is set
@@ -1045,6 +1194,7 @@ fn a_change_in_the_middle_of_a_turn_reaches_nothing_born_in_it() {
     assert_eq!(guide.unwrap().id, "alpha");
     s.complete(&main, &turn, "it is right");
     let open = s.core.project_stands(&c("s")).open;
+    rests(&mut s, &main, None);
     assert!(s.ended.contains(&main), "nothing is open: {open:?}");
 }
 
@@ -2075,7 +2225,7 @@ fn a_turn_that_does_not_end_is_waited_for_once() {
     s.say("s", "are you there?");
     let said = told(&s);
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("10 minutes at most"), "{said:?}");
+    assert!(said[0].contains("waits 10 minutes at most"), "{said:?}");
     assert!(
         said[0].contains("project beta: the turn that runs now") && !said[0].contains('\n'),
         "{said:?}"
@@ -2185,6 +2335,44 @@ fn work_in_the_background_holds_no_message() {
     s.serve(&parent, "here");
 }
 
+/// Not in a day either: whoever writes is served each time, and what runs in
+/// the project's conversation is not ended, holds the crossing and is named.
+#[test]
+fn work_in_the_background_for_more_than_a_day_leaves_nobody_waiting() {
+    let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
+    let runs = |tasks: Vec<String>| AdapterEvent::Background {
+        reading: Vec::new(),
+        tasks,
+        ids: Vec::new(),
+        ended: Vec::new(),
+        told: Vec::new(),
+    };
+    s.event(&child, runs(vec!["a long training".into()]));
+    s.complete(&child, &theirs, "it runs");
+    s.complete(&parent, &own, "said");
+    for n in 0..30 * 4 {
+        s.say("s", &format!("and now {n}?"));
+        assert!(!waits(&s, &parent), "message {n} waits");
+        s.serve(&parent, "here");
+        s.advance(15 * MINUTE);
+        // What it is reminded of is served there too.
+        while !waits(&s, &child) {
+            s.serve(&child, "it still runs");
+        }
+        assert!(!s.core.leaves() && s.ended.is_empty(), "it was cut");
+        let named = s.core.crossing_waits().unwrap_or_default();
+        assert!(named.contains("a long training"), "{named}");
+    }
+    assert!(told(&s).is_empty());
+    s.event(&child, runs(Vec::new()));
+    s.advance(11 * MINUTE);
+    while !waits(&s, &child) {
+        s.serve(&child, "it ended well");
+    }
+    all_rest(&mut s, &[&parent, &child]);
+    assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
+}
+
 /// Nobody waits for a goal: its next step lets the others end from the first
 /// moment, and goes on where they do not.
 #[test]
@@ -2229,10 +2417,9 @@ fn a_harness_that_runs_something_is_not_ended_at_rest() {
     assert!(s.ended.contains(&child));
 }
 
-/// An adapter that never answers serves nothing either: its harness is ended
-/// after some questions. An answer in between is none of those.
+/// No answer is not rest: what its harness runs would be lost unknown.
 #[test]
-fn a_harness_whose_adapter_never_answers_is_ended() {
+fn a_harness_whose_adapter_never_answers_is_not_ended() {
     let (mut s, _) = arbiter(3);
     let rest = s.core.config().project_rest_ms;
     ask(&mut s, 1, Some("beta"), "one");
@@ -2240,22 +2427,141 @@ fn a_harness_whose_adapter_never_answers_is_ended() {
     s.serve(&child, "done");
     s.advance(10);
     s.advance(rest);
-    for _ in 0..3 {
-        s.advance(MINUTE);
-    }
-    rests(&mut s, &child, Some("a terminal"));
-    for _ in 0..5 {
+    for _ in 0..30 {
         s.advance(MINUTE);
         assert!(!s.ended.contains(&child));
     }
-    s.advance(MINUTE);
-    assert!(s.ended.contains(&child), "it stays for ever");
+    rests(&mut s, &child, None);
+    s.advance(10);
+    assert!(s.ended.contains(&child));
 }
 
-/// One set aside for an earlier release is ended after its time, whatever its
-/// harness runs and whatever waits there, and is not started again.
+/// A subagent in the background, by the list of its adapter.
+fn works(tasks: &[&str]) -> AdapterEvent {
+    AdapterEvent::Background {
+        reading: Vec::new(),
+        tasks: tasks.iter().map(|t| (*t).into()).collect(),
+        ids: Vec::new(),
+        ended: Vec::new(),
+        told: Vec::new(),
+    }
+}
+
+/// Another session for a project cuts nothing that its harness still runs: a subagent of its list, something only
+/// its adapter's word tells, or what no word came of. It goes on meanwhile,
+/// and says what it waits for.
 #[test]
-fn one_set_aside_holds_no_crossing_for_ever() {
+fn a_new_session_of_a_project_waits_for_what_its_harness_runs() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    s.event(&alpha, works(&["subagent 7"]));
+    s.complete(&alpha, &turn, "it works on it");
+    let op = ControllerOp::Project {
+        renew: Some("alpha".into()),
+    };
+    words(call(&mut s, &main, None, op)).unwrap();
+    s.advance(26 * 60 * MINUTE);
+    assert!(!s.ended.contains(&alpha), "its subagent was cut");
+    let said = index(&mut s, &main);
+    assert!(
+        said.contains("new session waits") && said.contains("subagent 7"),
+        "{said}"
+    );
+    // It serves meanwhile.
+    ask(&mut s, 2, Some("alpha"), "two");
+    s.serve(&alpha, "two done");
+    // Its list is empty: what it says of the rest counts.
+    s.sent.retain(|(_, r)| !matches!(r, Request::Rest));
+    s.event(&alpha, works(&[]));
+    for _ in 0..11 {
+        s.advance(MINUTE);
+        while !waits(&s, &alpha) {
+            s.serve(&alpha, "what it brought is read");
+        }
+    }
+    rests(&mut s, &alpha, Some("a terminal"));
+    assert!(!s.ended.contains(&alpha), "its terminal was cut");
+    let said = index(&mut s, &main);
+    assert!(said.contains("a terminal"), "{said}");
+    ask(&mut s, 3, Some("alpha"), "three");
+    s.serve(&alpha, "three done");
+    // No answer: it goes on, and what is asked waits only as long as one may take.
+    s.sent.retain(|(_, r)| !matches!(r, Request::Rest));
+    s.advance(MINUTE);
+    ask(&mut s, 4, Some("alpha"), "four");
+    s.advance(21_000);
+    s.serve(&alpha, "four done");
+    assert!(!s.ended.contains(&alpha), "it was ended on no word");
+    s.sent.retain(|(_, r)| !matches!(r, Request::Rest));
+    // What it is reminded of is served, and it is asked again between two.
+    for _ in 0..5 {
+        s.advance(MINUTE);
+        while !waits(&s, &alpha) {
+            s.serve(&alpha, "still at it");
+        }
+    }
+    rests(&mut s, &alpha, None);
+    assert!(s.ended.contains(&alpha));
+    s.exit(&alpha);
+    assert_ne!(view(&s, "alpha").session.unwrap(), alpha);
+}
+
+/// The same where its parent goes to another harness: the project follows it
+/// once its own runs nothing.
+#[test]
+fn a_project_follows_its_parents_harness_once_its_own_runs_nothing() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    s.event(&alpha, works(&["subagent 7"]));
+    s.complete(&alpha, &turn, "it works on it");
+    s.exit(&main);
+    let t = s.t();
+    let z = HarnessName::new("z");
+    s.core
+        .select_harness(t, &c("s"), z, Some(human()), None)
+        .unwrap();
+    s.drain();
+    for _ in 0..30 {
+        s.advance(MINUTE);
+        while !waits(&s, &alpha) {
+            s.serve(&alpha, "it still runs");
+        }
+    }
+    assert!(!s.ended.contains(&alpha), "its subagent was cut");
+    let waits = view(&s, "alpha").change_waits.unwrap();
+    assert!(waits.contains("subagent 7"), "{waits}");
+}
+
+/// The order that sets one aside does not cut a turn with a subagent at work:
+/// it ends by itself, and says so.
+#[test]
+fn what_is_set_aside_with_work_in_the_background_is_not_cut() {
+    let (mut s, _) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    begin(&mut s, &alpha);
+    s.event(&alpha, works(&["subagent 7"]));
+    let t = s.t();
+    let said = s.core.set_aside(t, &c("s#alpha")).unwrap();
+    s.drain();
+    assert!(
+        said.contains("not cut") && said.contains("subagent 7"),
+        "{said}"
+    );
+    s.advance(MINUTE);
+    let cut = |r: &Request| matches!(r, Request::Interrupt { .. });
+    assert!(!s.sent.iter().any(|(_, r)| cut(r)), "its turn was cut");
+}
+
+/// One set aside for an earlier release is ended once its harness runs nothing,
+/// whatever waits there, and is not started again. Until then it holds the
+/// crossing, and is named.
+#[test]
+fn one_set_aside_is_ended_at_rest_and_holds_no_crossing_after_it() {
     let (mut s, _, [(parent, own), (child, theirs)]) = overlapping();
     let rest = s.core.config().project_rest_ms;
     ask(&mut s, 2, Some("beta"), "another");
@@ -2277,7 +2583,15 @@ fn one_set_aside_holds_no_crossing_for_ever() {
     s.advance(10);
     assert!(s.ended.is_empty());
     s.advance(rest);
-    assert!(s.ended.contains(&child), "its terminal holds the way back");
+    assert!(!s.ended.contains(&child), "its terminal was cut");
+    let named = s.core.crossing_waits().unwrap_or_default();
+    assert!(named.contains("a terminal"), "{named}");
+    s.event(&child, works(&[]));
+    s.advance(10);
+    s.advance(rest);
+    all_rest(&mut s, &[&child]);
+    s.advance(10);
+    assert!(s.ended.contains(&child), "it holds the way back");
     let started = s.started.len();
     s.exit(&child);
     s.advance(MINUTE);

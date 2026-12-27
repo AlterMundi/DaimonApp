@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """daimon-release use REL        REL serves every Topic from now on: each crosses by itself between two of its turns. The way back is `use` of the
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
-                              also of the stopped ones, starting nothing. When one of all that fails nothing changes
+                              also of the stopped ones, starting nothing. When one of all that fails nothing changes.
+                              For one from before the conversations of projects, whose scripts do not know them, this takes their settings out of
+                              every configuration first (releases.py, `left`), and refuses while something is open for a project, with the order
+                              that sets it aside. `use` of one that knows them has both back
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 
 What serves is named by one link, `current`; there is no list, request nor other release for one Topic."""
 import concurrent.futures
+import contextlib
 import datetime
 import fcntl
 import json
@@ -44,6 +48,42 @@ def whole(release):
     return None
 
 
+def left_open(release, topic, tmp):
+    """What this Topic keeps open for projects, which `release` would not see: whoever served last names it, and the order that sets it aside."""
+    at = topic[1]
+    kept = releases.record(at)
+    if not (wrote := kept.get('ran') or kept.get('opened')):
+        return None
+    why = releases.not_taken(release, at, wrote=wrote, tmp=tmp)
+    return why and f'{why}. Where its entry is stopped: `daimon-entry set-aside {at / "entry.json"} --all-stopped`'
+
+
+def concerned():
+    """Whoever has settings of projects, in its configuration or out of it: the files that new Topics are made from too."""
+    return [p.parent for p in sorted(releases.STATE.glob('daimon-*/entry.json')) if releases.concerns(p.parent)]
+
+
+@contextlib.contextmanager
+def settings_out(knows):
+    """The settings that `release` refuses are out of every configuration, those that new Topics are made from too, before its start-topic reads one:
+    all, or none. Out of one whose Topic starts again meanwhile, that start puts them back, and `release` then leaves it where it was."""
+    if knows:
+        yield
+        return
+    out = concerned()
+    try:
+        for at in out:
+            releases.leave_out(at)
+        yield
+    except BaseException:
+        for at in out:
+            try:
+                releases.put_back(at)
+            except (OSError, ValueError) as e:
+                print(f'{at.name}: its settings of projects are in {releases.LEFT}, and its next start puts them back: {e}', file=sys.stderr)
+        raise
+
+
 def use(release):
     lock = open(releases.RELEASES / 'use.lock', 'a')  # noqa: SIM115 - held until this process ends
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -53,14 +93,28 @@ def use(release):
     with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         said = pool.map(lambda t: releases.not_taken(release, t[1], tmp=tmp), all_of_them)
         wrong = [f'{name}: {why}' for (name, _), why in zip(all_of_them, said, strict=True) if why]
+        some = [at for _, at in all_of_them] or concerned()
+        known = releases.state(release, some[0]) if some and not wrong else releases.KNOWS
+        if known is None:
+            sys.exit(f'{release} does not say whether it knows the projects. Nothing changed')
+        if known < releases.KNOWS:
+            said = pool.map(lambda t: left_open(release, t, tmp), all_of_them)
+            wrong = [f'{name}: {why}' for (name, _), why in zip(all_of_them, said, strict=True) if why]
     if wrong:
         sys.exit('\n'.join(wrong) + '\nNothing changed')
     link = releases.RELEASES / 'current'
     before = link.resolve().name if link.exists() else None
     new = releases.RELEASES / 'current.new'
-    new.unlink(missing_ok=True)
-    new.symlink_to(release)
-    new.replace(link)
+    try:
+        with settings_out(known >= releases.KNOWS):
+            new.unlink(missing_ok=True)
+            new.symlink_to(release)
+            new.replace(link)
+    except (OSError, ValueError) as e:
+        sys.exit(f'{type(e).__name__}: {e}. Nothing changed')
+    if known >= releases.KNOWS:  # a Topic has its own back when it crosses; these are never started
+        for at in {*concerned()} - {at for _, at in all_of_them}:
+            releases.put_back(at)
     with open(releases.RELEASES / 'deploy-log.txt', 'a') as log:
         log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: {before} -> {release}\n')
     print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')

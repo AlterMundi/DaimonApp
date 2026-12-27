@@ -930,7 +930,8 @@ fn main() {
         );
         std::process::exit(2);
     });
-    let config = match Config::read(Path::new(&path)) {
+    let config = crossing::settings_back().and_then(|()| Config::read(Path::new(&path)));
+    let config = match config {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");

@@ -15,6 +15,7 @@
 //! [`Restoration`]: at once, where the harness waits for it before its model
 //! goes on (1.24), and else with the next prompt.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::contract::{ProjectContext, Request};
@@ -124,6 +125,7 @@ impl Core {
         head: &str,
         direction: &str,
     ) -> Option<String> {
+        let others = self.of_other_projects(conv);
         let mut humans: Vec<&Original> = self
             .state
             .originals
@@ -138,6 +140,7 @@ impl Core {
                 )
             })
             .filter(|o| o.again.is_none())
+            .filter(|o| others.is_empty() || !self.said_for_another(o, &others))
             .filter(|o| {
                 !matches!(
                     o.phase,
@@ -215,6 +218,20 @@ impl Core {
             }
             return Some(cut_bytes(&text, most));
         }
+    }
+
+    /// Whether a message was for the work of another project than its
+    /// conversation has now (`others`: [`Self::of_other_projects`]): by the
+    /// session that had it, or, where none did, by when it came.
+    fn said_for_another(&self, o: &Original, others: &BTreeMap<&SessionId, &str>) -> bool {
+        let turn = |a| self.state.turns.get(&self.state.attempts.get(a)?.turn);
+        if let Some(turn) = o.attempts.iter().rev().find_map(turn) {
+            return others.contains_key(&turn.session);
+        }
+        let at = o.receipts.reception;
+        let turns = self.state.turns.values();
+        let mut before = turns.filter(|t| others.contains_key(&t.session) && t.started_at <= at);
+        at < self.project_record(&o.conversation).since && before.next().is_some()
     }
 
     /// The human's messages grouped by the answer that covered them, oldest
