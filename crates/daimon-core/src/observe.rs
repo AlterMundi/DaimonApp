@@ -818,8 +818,8 @@ impl Core {
     }
 
     /// Compact live status of one conversation for health/status readers:
-    /// goal, execution, running tools, stop/error flags and latest exchange,
-    /// without cloning or serializing the conversation's full history.
+    /// goal, execution, running tools, human wait, stop/error flags and latest
+    /// exchange, without scanning or serializing the conversation's history.
     #[must_use]
     pub fn topic_status(&self, id: &ConversationId) -> Option<TopicStatus> {
         let c = self.state.conversations.get(id)?;
@@ -830,15 +830,19 @@ impl Core {
             .and_then(|sid| self.failures.get(sid))
             .map_or(0, |f| f.count);
         let live_turn = self.live_turns().find(|t| &t.conversation == id);
-        let queued = self
-            .state
-            .originals
-            .values()
-            .filter(|o| {
-                &o.conversation == id
-                    && matches!(o.phase, Phase::Queued | Phase::RetainedUnsent { .. })
-            })
-            .count();
+        let queued = self.state.idx.queued.get(id).map_or(0, BTreeSet::len)
+            + self
+                .state
+                .idx
+                .retained
+                .iter()
+                .filter(|oid| {
+                    self.state
+                        .originals
+                        .get(*oid)
+                        .is_some_and(|o| &o.conversation == id)
+                })
+                .count();
         let execution = if live_turn.is_some() {
             "working"
         } else if queued > 0 {
@@ -861,24 +865,8 @@ impl Core {
             Some(t) => self.tools.get(&t.id).map(|&n| n > 0),
             None => Some(false),
         };
-        let human_at = self
-            .state
-            .originals
-            .values()
-            .filter(|o| &o.conversation == id && matches!(o.author, Author::Human { .. }))
-            .map(|o| o.receipts.reception);
-        let reply_at = self
-            .state
-            .deliveries
-            .values()
-            .filter(|d| {
-                d.destination.conversation == id.0
-                    && matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
-            })
-            .filter_map(|d| match &d.state {
-                DeliveryState::Published { at, .. } => Some(*at),
-                _ => None,
-            });
+        let waiting_for_human = !self.blocked_commissions(id).is_empty();
+        let last_conversation_at = self.state.idx.last_exchange.get(id).copied();
         Some(TopicStatus {
             conversation: id.clone(),
             harness,
@@ -888,9 +876,10 @@ impl Core {
             goal_state,
             goal_revision,
             tools_running,
+            waiting_for_human,
             stopped: c.stop.is_some(),
             error: c.automatic.failing.is_some() || failed_opens > 0,
-            last_conversation_at: human_at.chain(reply_at).max(),
+            last_conversation_at,
         })
     }
 }
@@ -918,11 +907,13 @@ pub struct TopicStatus {
     /// Whether tools are running on the live turn (`None` when unreported).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools_running: Option<bool>,
+    /// Whether an open item waits for the person (`/pending`).
+    pub waiting_for_human: bool,
     /// Stopped by the human.
     pub stopped: bool,
     /// Held for repeated failures or failed session opens.
     pub error: bool,
-    /// Latest human original reception or published answer/file timestamp.
+    /// Latest human original reception or published/settled visible answer/file timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_conversation_at: Option<Timestamp>,
 }

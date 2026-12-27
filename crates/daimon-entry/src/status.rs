@@ -325,6 +325,9 @@ pub(crate) fn topic_snapshot(
             let Some(used) = w["used_percent"].as_f64().filter(|u| u.is_finite()) else {
                 continue;
             };
+            let Some(seen) = w["seen_at"].as_u64() else {
+                continue;
+            };
             let prefix = match w["minutes"].as_u64() {
                 Some(10_080) => "weekly",
                 Some(300) => "session",
@@ -333,6 +336,7 @@ pub(crate) fn topic_snapshot(
             let left = (100.0 - used).clamp(0.0, 100.0).floor();
             usage_map.insert(format!("{prefix}_available_percent"), serde_json::json!(left));
             usage_map.insert(format!("{prefix}_resets_at"), serde_json::json!(resets));
+            usage_map.insert(format!("{prefix}_seen_at"), serde_json::json!(seen));
         }
     }
     let mut out = serde_json::json!({
@@ -341,6 +345,7 @@ pub(crate) fn topic_snapshot(
         "execution": ts.execution,
         "queued": ts.queued,
         "goal_state": ts.goal_state,
+        "waiting_for_human": ts.waiting_for_human,
         "stopped": ts.stopped,
         "error": ts.error,
     });

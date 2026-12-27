@@ -1628,7 +1628,10 @@ class CoreTopicStateIO(unittest.TestCase):
                 self_h.send_header('Content-Type', 'application/json')
                 self_h.send_header('Content-Length', str(len(body)))
                 self_h.end_headers()
-                self_h.wfile.write(body)
+                try:
+                    self_h.wfile.write(body)
+                except OSError:
+                    pass
             def log_message(self_h, *args):
                 pass
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -1767,6 +1770,115 @@ class CoreTopicStateIO(unittest.TestCase):
         self.assertEqual(items['100:10']['waiting_count'], 0)
         # 100:7 is owned by the new core -> never sleeping, never counts old store's stale queued row.
         self.assertFalse(items['100:7']['sleeping'])
+
+    def test_ownership_never_cached_across_move_and_store_failure_is_unknown(self):
+        # Prime the cache while 100:7 is new (healthy) and 100:10 is old (fresh/working/active).
+        hits7 = self.serve_core('active', '100:7', {
+            '/v1/health': {
+                'ok': True,
+                'topic': {
+                    'conversation': '100:7', 'harness': 'claude', 'execution': 'working',
+                    'work_started_at': int((self.now - 30) * 1000), 'queued': 0,
+                    'goal_state': 'active', 'goal_revision': 4, 'tools_running': False,
+                    'waiting_for_human': False, 'stopped': False, 'error': False,
+                },
+            },
+        })
+        first = activity.read_core_states(self.flag_path, core_state_root=self.state_root,
+                                          timeout=0.4, cache_ttl=30)
+        v1 = {r['key']: r for r in activity.topic_activity_inventory(
+            self.database, self.snapshot, now=self.now, core_states=first)['items']}
+        self.assertEqual((v1['100:10']['engine'], v1['100:10']['fresh'], v1['100:10']['execution']),
+                         ('old', True, 'working'))
+        self.assertEqual(len(hits7), 1)
+        # Move 100:10 to the new core while the observation cache is still warm.
+        with sqlite3.connect(self.flag_path) as flag:
+            flag.execute("INSERT OR REPLACE INTO owners(conversation, engine) VALUES('100:10', 'new')")
+            flag.commit()
+        after_move = activity.read_core_states(self.flag_path, core_state_root=self.state_root,
+                                               timeout=0.4, cache_ttl=30)
+        v2 = {r['key']: r for r in activity.topic_activity_inventory(
+            self.database, self.snapshot, now=self.now, core_states=after_move)['items']}
+        # 100:10 must reflect the new owner immediately (never cached old/fresh/working/active).
+        self.assertEqual((v2['100:10']['engine'], v2['100:10']['fresh'],
+                          v2['100:10']['execution'], v2['100:10']['goal_state']),
+                         ('new', False, 'unknown', 'unknown'))
+        # 100:7 kept the same owner and reused its cached observation.
+        self.assertEqual(len(hits7), 1)
+        self.assertEqual((v2['100:7']['engine'], v2['100:7']['fresh'], v2['100:7']['execution']),
+                         ('new', True, 'working'))
+        # Configured flag store fails (SQLite OperationalError) -> ownership unknown for all topics.
+        orig_readonly = activity.readonly
+        def failing_flag(path):
+            if pathlib.Path(path) == self.flag_path:
+                raise sqlite3.OperationalError('database is locked')
+            return orig_readonly(path)
+        with unittest.mock.patch.object(activity, 'readonly', side_effect=failing_flag):
+            failed = activity.read_core_states(self.flag_path, core_state_root=self.state_root,
+                                               timeout=0.4, cache_ttl=30)
+        self.assertTrue(failed.get('ownership_unknown'))
+        v3 = {r['key']: r for r in activity.topic_activity_inventory(
+            self.database, self.snapshot, now=self.now, core_states=failed)['items']}
+        for key in ('100:7', '100:10'):
+            self.assertEqual((v3[key]['engine'], v3[key]['fresh'],
+                              v3[key]['execution'], v3[key]['goal_state']),
+                             ('unknown', False, 'unknown', 'unknown'))
+            self.assertIsNone(v3[key]['waiting_for_human'])
+            self.assertIsNone(v3[key]['runtime'])
+            self.assertIsNone(v3[key]['last_observed_conversation_at'])
+
+    def test_truncated_and_oversized_entry_isolated_beside_healthy_peer(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.serve_core('healthy', '100:7', {
+            '/v1/health': {
+                'ok': True,
+                'topic': {
+                    'conversation': '100:7', 'harness': 'claude', 'execution': 'working',
+                    'work_started_at': int((self.now - 20) * 1000), 'queued': 0,
+                    'goal_state': 'active', 'goal_revision': 7, 'tools_running': True,
+                    'waiting_for_human': False, 'stopped': False, 'error': False,
+                },
+            },
+        })
+        class TruncatedHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def do_GET(self_h):
+                self_h.send_response(200)
+                self_h.send_header('Content-Type', 'application/json')
+                self_h.send_header('Transfer-Encoding', 'chunked')
+                self_h.end_headers()
+                # Advertise a 512-byte chunk (0x200) and close mid-chunk -> real http.client.IncompleteRead.
+                self_h.wfile.write(b'200\r\n{"ok": true, "top')
+                self_h.wfile.flush()
+                self_h.close_connection = True
+            def log_message(self_h, *args):
+                pass
+        trunc_srv = ThreadingHTTPServer(('127.0.0.1', 0), TruncatedHandler)
+        threading.Thread(target=trunc_srv.serve_forever, daemon=True).start()
+        self.servers.append(trunc_srv)
+        trunc_dir = self.state_root / 'daimon-truncated'
+        trunc_dir.mkdir(parents=True, exist_ok=True)
+        (trunc_dir / 'entry.json').write_text(json.dumps({
+            'conversation': {'id': '100:8', 'name': 'truncated', 'harness': 'claude'},
+            'status': f'127.0.0.1:{trunc_srv.server_address[1]}',
+            'flag_store': str(self.flag_path),
+        }))
+        # Oversized body on 100:9.
+        self.serve_core('huge', '100:9', {
+            '/v1/health': {'ok': True, 'pad': 'x' * (activity.CORE_HEALTH_MAX_BYTES + 1024)},
+        })
+        core_states = activity.read_core_states(self.flag_path, core_state_root=self.state_root,
+                                                timeout=0.5, cache_ttl=0)
+        view = activity.topic_activity_inventory(self.database, self.snapshot, now=self.now,
+                                                 core_states=core_states)
+        items = {r['key']: r for r in view['items']}
+        self.assertEqual((items['100:7']['engine'], items['100:7']['fresh'], items['100:7']['execution']),
+                         ('new', True, 'working'))
+        for key in ('100:8', '100:9'):
+            self.assertIn(key, core_states['new_owners'])
+            self.assertEqual((items[key]['engine'], items[key]['fresh'],
+                              items[key]['execution'], items[key]['goal_state']),
+                             ('new', False, 'unknown', 'unknown'))
 
 
 if __name__ == '__main__':

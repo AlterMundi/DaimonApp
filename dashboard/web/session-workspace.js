@@ -256,6 +256,7 @@
         else states.push(say('◌ Asleep','◌ Dormido'));
       }else{
         if(row.execution==='working' || row.execution==='running')states.push(say('⚙ Working','⚙ Trabajando'));
+        else if(row.stopped===true)states.push(say('⏸ Stopped','⏸ Detenido'));
         else if(row.execution==='queued')states.push(say('○ Waiting to start','○ Esperando para empezar'));
         else if(row.execution==='idle')states.push(say('○ Idle','○ Sin actividad'));
       }

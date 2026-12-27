@@ -8,6 +8,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import html
+import http.client
 import importlib.util
 import json
 import math
@@ -1434,20 +1435,63 @@ def _loopback_status(address):
     return s if match and int(match[1]) <= 65535 else None
 
 
-def core_ownership(flag_store=None, *, core_state_root=None, old_engine_off=None):
-    """Read core-owned topics, sleeping flag and loopback entry addresses from engine_flag.store."""
-    empty = {'flag_store': None, 'new_owners': set(), 'entries': {}, 'old_engine_off': False, 'journal_waiting': {}}
-    if not flag_store or not (flag_path := pathlib.Path(flag_store)).is_file():
-        return empty
-    flag_stat = os.stat(flag_path)
+def _core_entries(flag_id, wanted, core_state_root=None):
+    entries = {}
+    state_root = pathlib.Path(core_state_root) if core_state_root is not None else pathlib.Path.home() / '.local/state'
+    if not wanted or not state_root.is_dir():
+        return entries
+    for entry_file in sorted(state_root.glob('daimon-*/entry.json'))[:256]:
+        try:
+            if entry_file.is_symlink() or not entry_file.is_file() or entry_file.stat().st_size > CORE_HEALTH_MAX_BYTES:
+                continue
+            data = json.loads(entry_file.read_text())
+            cid = data.get('conversation', {}).get('id') if isinstance(data, dict) and isinstance(data.get('conversation'), dict) else None
+            address = _loopback_status(data.get('status')) if cid in wanted else None
+            ref = data.get('flag_store') if address else None
+            if ref and (os.stat(ref).st_dev, os.stat(ref).st_ino) == flag_id:
+                entries[cid] = address
+        except (OSError, ValueError, TypeError):
+            continue
+    return entries
+
+
+def core_ownership(flag_store=None, *, core_state_root=None, old_engine_off=None, resolve_entries=True):
+    """Read core-owned topics, sleeping flag and loopback entry addresses from engine_flag.store.
+
+    Three distinct outcomes: unconfigured legacy installation (flag_store absent),
+    readable configured store (ownership_unknown=False), or unreadable configured
+    store (ownership_unknown=True).
+    """
+    if not flag_store:
+        return {'flag_store': None, 'ownership_unknown': False, 'new_owners': set(),
+                'owner_revisions': {}, 'entries': {}, 'old_engine_off': False, 'journal_waiting': {}}
+    flag_path = pathlib.Path(flag_store)
+    unknown = {'flag_store': str(flag_path), 'ownership_unknown': True, 'new_owners': set(),
+               'owner_revisions': {}, 'entries': {}, 'old_engine_off': False, 'journal_waiting': {}}
+    try:
+        flag_stat = os.stat(flag_path)
+    except OSError:
+        return unknown
+    if not stat.S_ISREG(flag_stat.st_mode):
+        return unknown
     flag_id = (flag_stat.st_dev, flag_stat.st_ino)
-    new_owners, journal_waiting = set(), {}
+    new_owners, owner_revisions, journal_waiting = set(), {}, {}
     engine_off = bool(old_engine_off) if old_engine_off is not None else False
     try:
         flag_db = readonly(flag_path)
         try:
-            if has_table(flag_db, 'owners'):
-                new_owners = {r[0] for r in flag_db.execute("SELECT conversation FROM owners WHERE engine='new'") if isinstance(r[0], str)}
+            if not has_table(flag_db, 'owners'):
+                return unknown
+            cols = {c['name'] for c in flag_db.execute('PRAGMA table_info(owners)')}
+            if 'revision' in cols:
+                for r in flag_db.execute("SELECT conversation, revision FROM owners WHERE engine='new'"):
+                    if isinstance(r[0], str):
+                        new_owners.add(r[0])
+                        owner_revisions[r[0]] = r[1]
+            else:
+                for r in flag_db.execute("SELECT conversation FROM owners WHERE engine='new'"):
+                    if isinstance(r[0], str):
+                        new_owners.add(r[0])
             if old_engine_off is None and has_table(flag_db, 'meta'):
                 row = flag_db.execute("SELECT value FROM meta WHERE key='old_engine_off'").fetchone()
                 engine_off = row is not None and str(row[0]).strip().lower() == 'true'
@@ -1457,23 +1501,10 @@ def core_ownership(flag_store=None, *, core_state_root=None, old_engine_off=None
         finally:
             flag_db.close()
     except sqlite3.Error:
-        pass
-    entries = {}
-    state_root = pathlib.Path(core_state_root) if core_state_root is not None else pathlib.Path.home() / '.local/state'
-    if new_owners and state_root.is_dir():
-        for entry_file in sorted(state_root.glob('daimon-*/entry.json'))[:256]:
-            try:
-                if entry_file.is_symlink() or not entry_file.is_file() or entry_file.stat().st_size > CORE_HEALTH_MAX_BYTES:
-                    continue
-                data = json.loads(entry_file.read_text())
-                cid = data.get('conversation', {}).get('id') if isinstance(data, dict) and isinstance(data.get('conversation'), dict) else None
-                address = _loopback_status(data.get('status')) if cid in new_owners else None
-                ref = data.get('flag_store') if address else None
-                if ref and (os.stat(ref).st_dev, os.stat(ref).st_ino) == flag_id:
-                    entries[cid] = address
-            except (OSError, ValueError, TypeError):
-                continue
-    return {'flag_store': str(flag_path), 'new_owners': new_owners, 'entries': entries,
+        return unknown
+    entries = _core_entries(flag_id, new_owners, core_state_root) if resolve_entries else {}
+    return {'flag_store': str(flag_path), 'flag_id': flag_id, 'ownership_unknown': False,
+            'new_owners': new_owners, 'owner_revisions': owner_revisions, 'entries': entries,
             'old_engine_off': engine_off, 'journal_waiting': journal_waiting}
 
 
@@ -1500,50 +1531,81 @@ def fetch_core_state(key, address, *, timeout=CORE_PROBE_TIMEOUT, now=None):
         usage = topic.get('usage')
         if isinstance(usage, dict):
             for p in ('weekly', 'session'):
-                avail, reset = usage.get(f'{p}_available_percent'), usage.get(f'{p}_resets_at')
+                avail, reset, seen = usage.get(f'{p}_available_percent'), usage.get(f'{p}_resets_at'), usage.get(f'{p}_seen_at')
                 if type(avail) in (int, float) and math.isfinite(avail) and 0 <= avail <= 100:
                     runtime[f'{p}_available_percent'] = float(avail)
                     if type(reset) in (int, float) and math.isfinite(reset) and reset > now:
                         runtime[f'{p}_resets_at'] = float(reset)
+                    if type(seen) in (int, float) and math.isfinite(seen) and seen > 0:
+                        runtime[f'{p}_seen_at'] = float(seen)
         rev, queued = topic.get('goal_revision'), topic.get('queued')
         return {'engine': 'new', 'fresh': True, 'observed_at': now, 'execution': execution, 'goal_state': goal,
                 'goal_revision': rev if type(rev) is int and rev >= 0 else None,
                 'tools_running': topic['tools_running'] if type(topic.get('tools_running')) is bool else None,
                 'waiting_for_human': topic['waiting_for_human'] if type(topic.get('waiting_for_human')) is bool else None,
                 'error': topic['error'] if type(topic.get('error')) is bool else None,
-                'stopped': topic.get('stopped') is True, 'queued': queued if type(queued) is int and queued >= 0 else 0,
+                'stopped': topic['stopped'] if type(topic.get('stopped')) is bool else None,
+                'queued': queued if type(queued) is int and queued >= 0 else 0,
                 'work_started_at': _ms_seconds(topic.get('work_started_at')) if execution == 'working' else None,
                 'last_conversation_at': _ms_seconds(topic.get('last_conversation_at')), 'runtime': runtime or None}
-    except (OSError, ValueError, urllib.error.URLError, TimeoutError):
+    except (OSError, ValueError, urllib.error.URLError, TimeoutError, http.client.HTTPException):
         return None
 
 
 def read_core_states(flag_store=None, *, core_state_root=None, old_engine_off=None,
                      timeout=CORE_PROBE_TIMEOUT, cache_ttl=CORE_CACHE_TTL, now=None):
-    """Single parallel, bounded, short-cached reader of core-owned topics and sleeping state."""
+    """Read current ownership each time; cache only observations, keyed by owner."""
     if not flag_store:
-        return {'flag_store': None, 'new_owners': set(), 'entries': {}, 'old_engine_off': False,
-                'journal_waiting': {}, 'states': {}, 'observed_at': time.time() if now is None else now}
-    cache_key = (str(flag_store), str(core_state_root) if core_state_root is not None else None, old_engine_off)
+        return {'flag_store': None, 'ownership_unknown': False, 'new_owners': set(), 'entries': {},
+                'old_engine_off': False, 'journal_waiting': {}, 'states': {}, 'observed_at': time.time() if now is None else now}
+    owned = core_ownership(flag_store, core_state_root=core_state_root,
+                           old_engine_off=old_engine_off, resolve_entries=False)
+    observed_at = time.time() if now is None else now
+    if owned['ownership_unknown']:
+        return {'flag_store': owned['flag_store'], 'ownership_unknown': True, 'new_owners': set(),
+                'entries': {}, 'old_engine_off': False, 'journal_waiting': {}, 'states': {}, 'observed_at': observed_at}
+    state_root_key = str(core_state_root) if core_state_root is not None else None
+    flag_id = owned['flag_id']
+    revisions = owned['owner_revisions']
     monotonic_now = time.monotonic()
+    states, entries, missing = {}, {}, set()
     if cache_ttl and cache_ttl > 0:
         with _CORE_CACHE_LOCK:
-            cached = _CORE_CACHE.get(cache_key)
-            if cached is not None and monotonic_now - cached[0] < cache_ttl:
-                return cached[1]
-    owned = core_ownership(flag_store, core_state_root=core_state_root, old_engine_off=old_engine_off)
-    states = {}
-    if owned['entries']:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(owned['entries']))) as pool:
-            futures = {pool.submit(fetch_core_state, k, addr, timeout=timeout, now=now): k for k, addr in owned['entries'].items()}
-            for future in concurrent.futures.as_completed(futures):
-                if isinstance(value := future.result(), dict):
-                    states[futures[future]] = value
-    result = {**owned, 'states': states, 'observed_at': time.time() if now is None else now}
-    if cache_ttl and cache_ttl > 0:
-        with _CORE_CACHE_LOCK:
-            _CORE_CACHE[cache_key] = (monotonic_now, result)
-    return result
+            for cid in owned['new_owners']:
+                cached = _CORE_CACHE.get((flag_id, state_root_key, cid, 'new', revisions.get(cid)))
+                if cached is not None and monotonic_now - cached[0] < cache_ttl:
+                    addr, value = cached[1]
+                    if addr:
+                        entries[cid] = addr
+                    if isinstance(value, dict):
+                        states[cid] = value
+                else:
+                    missing.add(cid)
+    else:
+        missing = set(owned['new_owners'])
+    if missing:
+        found = _core_entries(flag_id, missing, core_state_root)
+        entries.update(found)
+        if found:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(found))) as pool:
+                futures = {pool.submit(fetch_core_state, k, addr, timeout=timeout, now=now): k for k, addr in found.items()}
+                for future in concurrent.futures.as_completed(futures):
+                    cid = futures[future]
+                    try:
+                        value = future.result()
+                    except (OSError, ValueError, urllib.error.URLError, TimeoutError, http.client.HTTPException):
+                        value = None
+                    if isinstance(value, dict):
+                        states[cid] = value
+        if cache_ttl and cache_ttl > 0:
+            with _CORE_CACHE_LOCK:
+                for cid in missing:
+                    if cid in states:
+                        _CORE_CACHE[(flag_id, state_root_key, cid, 'new', revisions.get(cid))] = (
+                            monotonic_now, (found.get(cid), states[cid]))
+    return {'flag_store': owned['flag_store'], 'ownership_unknown': False, 'new_owners': owned['new_owners'],
+            'entries': entries, 'old_engine_off': owned['old_engine_off'],
+            'journal_waiting': owned['journal_waiting'], 'states': states, 'observed_at': observed_at}
 
 
 def core_status_line(state, now, *, labels=BACKGROUND_LABELS):
@@ -1591,10 +1653,11 @@ def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_state
     now = time.time() if now is None else now
     observations = snapshot.get('observations', {})
     connected = snapshot.get('connected') is True
-    new_owners = set((core_states or {}).get('new_owners') or ())
-    states = (core_states or {}).get('states') or {}
-    old_engine_off = bool((core_states or {}).get('old_engine_off'))
-    journal_waiting = (core_states or {}).get('journal_waiting') or {}
+    ownership_unknown = bool((core_states or {}).get('ownership_unknown'))
+    new_owners = set() if ownership_unknown else set((core_states or {}).get('new_owners') or ())
+    states = {} if ownership_unknown else ((core_states or {}).get('states') or {})
+    old_engine_off = False if ownership_unknown else bool((core_states or {}).get('old_engine_off'))
+    journal_waiting = {} if ownership_unknown else ((core_states or {}).get('journal_waiting') or {})
     counts = dict.fromkeys(('active_goal', 'working_without_active_goal', 'passive',
                             'unknown', 'passive_recent', 'passive_recency_unknown'), 0)
     rows = database.execute('''SELECT s.id,s.chat_id,s.thread_id,s.creator_user_id,
@@ -1607,7 +1670,9 @@ def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_state
     items = []
     for row in rows[:512]:
         key = f"{row['chat_id']}:{row['thread_id']}"
-        is_core = key in new_owners
+        owner = 'unknown' if ownership_unknown else ('new' if key in new_owners else 'old')
+        is_core = owner == 'new'
+        is_old = owner == 'old'
         if is_core:
             observed = states.get(key) or {}
             fresh = observed.get('fresh') is True
@@ -1617,7 +1682,7 @@ def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_state
             last = observed.get('last_conversation_at') if fresh else None
             if not (isinstance(last, (int, float)) and math.isfinite(last) and last <= now):
                 last = None
-        else:
+        elif is_old:
             observed = observations.get(key, {})
             at = observed.get('observed_at')
             age = now - at if isinstance(at, (int, float)) and math.isfinite(at) else None
@@ -1625,6 +1690,8 @@ def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_state
                        observed.get('human') == row['creator_user_id'] and
                        row['codex_thread_id'] is not None and not row['force_fresh_thread'])
             fresh = connected and matched and age is not None and 0 <= age <= 20
+        else:
+            observed, at, age, matched, fresh, last = {}, None, None, False, False, None
         execution = observed.get('execution', 'unknown') if fresh else 'unknown'
         goal = observed.get('goal_state', 'unknown') if fresh else 'unknown'
         if execution not in (('working', 'idle', 'queued') if is_core else ('working', 'idle')):
@@ -1641,7 +1708,7 @@ def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_state
         else:
             category, marker = 'passive', ''
         counts[category] += 1
-        if not is_core:
+        if is_old:
             # A bounded native tail can prove recent conversation, never its absence.
             candidates = [timestamp(row['bridge_conversation_at'])]
             if matched:
@@ -1653,7 +1720,7 @@ def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_state
         if category == 'passive':
             counts['passive_recent' if recent else 'passive_recency_unknown'] += 1
         catalog = json.loads(row['catalog']) if row['catalog'] else None
-        sleeping = False if is_core else old_engine_off
+        sleeping = old_engine_off if is_old else False
         items.append({'session': row['id'], 'key': key, 'native': row['codex_thread_id'],
                       'human': row['creator_user_id'], 'telegram': catalog,
                       'title_summary': row['session_title'], 'category': category,
@@ -1662,18 +1729,19 @@ def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_state
                       'waiting_for_human': observed.get('waiting_for_human') if fresh and type(observed.get('waiting_for_human')) is bool else None,
                       'tools_running': observed.get('tools_running') if fresh and type(observed.get('tools_running')) is bool else None,
                       'error': observed.get('error') if fresh and type(observed.get('error')) is bool else None,
+                      'stopped': observed.get('stopped') if is_core and fresh and type(observed.get('stopped')) is bool else None,
                       'fresh': fresh, 'observed_at': at if matched else None,
                       'work_started_at': observed.get('work_started_at') if fresh and execution == 'working'
                           and type(observed.get('work_started_at')) in (int,float)
                           and math.isfinite(observed['work_started_at']) and 0 <= observed['work_started_at'] <= now else None,
                       'last_observed_conversation_at': last, 'recent_conversation': recent,
                       # A resident Claude console's work; its native session is not a Codex binding.
-                      'background': observed['background'] if not is_core and connected and isinstance(observed.get('background'), dict)
+                      'background': observed['background'] if is_old and connected and isinstance(observed.get('background'), dict)
                           and observed.get('human') == row['creator_user_id'] and age is not None and 0 <= age <= 20
                           else None,
-                      'engine': 'new' if is_core else 'old', 'runtime': observed.get('runtime') if is_core and fresh else None,
+                      'engine': owner, 'runtime': observed.get('runtime') if is_core and fresh else None,
                       'sleeping': sleeping,
-                      'waiting_count': (observed.get('queued') if fresh else None) if is_core else (_old_engine_waiting_count(database, row['id'], key, journal_waiting) if sleeping else None)})
+                      'waiting_count': (observed.get('queued') if fresh else None) if is_core else (_old_engine_waiting_count(database, row['id'], key, journal_waiting) if is_old and sleeping else None)})
     return {'schema': 'telecodex.topic-activity/v1', 'observed_at': now,
             'connected': connected, 'activity_days': days, 'counts': counts,
             'items': items, 'truncated': len(rows) > 512,
@@ -1879,8 +1947,9 @@ def run(args):
                 ef = config.get('engine_flag') or {}
                 core_states = read_core_states(ef.get('store'), old_engine_off=ef.get('old_engine_off'))
                 core_owners = core_states['new_owners']
+                ownership_unknown = core_states.get('ownership_unknown') is True
                 consoles = console_sessions(console_root) if background_reader else []
-                topics = activity_topics(bridge, portable_supported, consoles)
+                topics = [] if ownership_unknown else activity_topics(bridge, portable_supported, consoles)
                 known = set()
                 for topic in topics:
                     tid = topic['codex_thread_id']
@@ -2082,7 +2151,7 @@ def run(args):
                 if args.probe:
                     print(json.dumps({'connected': True, 'topics': observations, 'weekly_available': weekly.available}))
                     return
-            except (OSError, ValueError, sqlite3.Error, queue.Empty, TimeoutError):
+            except (OSError, ValueError, sqlite3.Error, queue.Empty, TimeoutError, http.client.HTTPException):
                 if native:
                     native.close()
                 native = None

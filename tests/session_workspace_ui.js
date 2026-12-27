@@ -526,6 +526,7 @@ if(require.main===module)(async()=>{
   {
     const statesView=boot({sessionRows:row=>[
       {...row('p','Paused topic',7),fresh:true,execution:'idle',goal_state:'paused',goal_revision:5},
+      {...row('st','Stopped core',10),fresh:true,execution:'idle',goal_state:'paused',stopped:true,human_action_pending:null,result_available:null,latest_reply:null},
       {...row('sw','Sleeping waiting',8),fresh:false,execution:'queued',goal_state:'unknown',sleeping:true,waiting_count:2},
       {...row('si','Sleeping quiet',9),fresh:false,execution:'unknown',goal_state:'unknown',sleeping:true,waiting_count:0},
       {...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null},
@@ -533,6 +534,10 @@ if(require.main===module)(async()=>{
     await statesView.control.refresh('binding');
     const stateOf=(v,title)=>v.rows().find(r=>r.children[0].textContent===title).children[1].textContent;
     assert(stateOf(statesView,'Paused topic').includes('Goal paused'),stateOf(statesView,'Paused topic'));
+    assert(stateOf(statesView,'Stopped core').includes('Stopped'),stateOf(statesView,'Stopped core'));
+    assert(!stateOf(statesView,'Stopped core').includes('Needs you'),stateOf(statesView,'Stopped core'));
+    assert(!stateOf(statesView,'Stopped core').includes('Result available'),stateOf(statesView,'Stopped core'));
+    assert.equal(statesView.rows().find(r=>r.children[0].textContent==='Stopped core').children[2].children[0].disabled,true);
     assert(stateOf(statesView,'Sleeping waiting').includes('Asleep')&&stateOf(statesView,'Sleeping waiting').includes('waiting to open'),
       stateOf(statesView,'Sleeping waiting'));
     assert(!stateOf(statesView,'Sleeping waiting').includes('Waiting to start'),stateOf(statesView,'Sleeping waiting'));
@@ -540,11 +545,13 @@ if(require.main===module)(async()=>{
     // Spanish copy for the same states.
     const esView=boot({lang:'es-AR',sessionRows:row=>[
       {...row('p','Tema pausado',7),fresh:true,execution:'idle',goal_state:'paused',goal_revision:5},
+      {...row('st','Tema detenido',10),fresh:true,execution:'idle',goal_state:'absent',stopped:true},
       {...row('sw','Tema dormido',8),fresh:false,execution:'queued',goal_state:'unknown',sleeping:true,waiting_count:1},
       {...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null},
     ]});
     await esView.control.refresh('binding');
     assert(stateOf(esView,'Tema pausado').includes('Objetivo pausado'),stateOf(esView,'Tema pausado'));
+    assert(stateOf(esView,'Tema detenido').includes('Detenido'),stateOf(esView,'Tema detenido'));
     assert(stateOf(esView,'Tema dormido').includes('Dormido')&&stateOf(esView,'Tema dormido').includes('abrir'),
       stateOf(esView,'Tema dormido'));
     // Once history has loaded, a failed state or follow-up history read keeps
