@@ -832,7 +832,7 @@ pub fn reserve_telegram_download(database: &Path) -> Result<DownloadReservation>
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut bytes = 0u64;
-    let mut count = 0usize;
+    let mut clips = Vec::new();
     for entry in std::fs::read_dir(&directory)? {
         let entry = entry?;
         let info = match std::fs::symlink_metadata(entry.path()) {
@@ -847,11 +847,28 @@ pub fn reserve_telegram_download(database: &Path) -> Result<DownloadReservation>
             .checked_add(info.len())
             .context("Voice storage size overflow")?;
         if entry.file_name() != "admission.lock" {
-            count += 1;
+            clips.push((info.modified()?, info.len(), entry.path()));
         }
-        if count >= 128 || bytes > 256 * 1024 * 1024 - MAX_BYTES as u64 {
+    }
+    // What an earlier download left is never read again, and Telegram keeps the
+    // original: the oldest make room. One of the last hour may still be in use.
+    clips.sort();
+    let mut count = clips.len();
+    let mut old = clips.iter().filter(|(modified, ..)| {
+        modified
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_secs(3600))
+    });
+    while count >= 128 || bytes > 256 * 1024 * 1024 - MAX_BYTES as u64 {
+        let Some((_, size, path)) = old.next() else {
             bail!("Voice download storage full; text remains available");
+        };
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
         }
+        count -= 1;
+        bytes -= size;
     }
     std::fs::File::open(&directory)?.sync_all()?;
     std::fs::File::open(directory.parent().context("Voice storage parent missing")?)?.sync_all()?;
@@ -901,6 +918,28 @@ mod capacity_tests {
                 .unwrap(),
             root.path().canonicalize().unwrap()
         );
+    }
+    #[test]
+    fn old_downloads_make_room_for_a_new_one() {
+        for (count, bytes, kept) in [(128u64, 1, 127), (13, 20 * 1024 * 1024, 11)] {
+            let root = tempfile::tempdir().unwrap();
+            let db = root.path().join("state.sqlite");
+            let directory = reserve_telegram_download(&db).unwrap().directory.clone();
+            for index in 0..count {
+                let path = directory.join(index.to_string());
+                let file = std::fs::File::create(&path).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                file.set_len(bytes).unwrap();
+                // The highest number is the oldest; number 0 is of now.
+                let age = Duration::from_secs(index * 7200);
+                file.set_modified(std::time::SystemTime::now() - age)
+                    .unwrap();
+            }
+            drop(reserve_telegram_download(&db).unwrap());
+            for index in 0..count {
+                assert_eq!(directory.join(index.to_string()).exists(), index < kept);
+            }
+        }
     }
     #[test]
     fn tiny_pending_files_and_links_are_preserved_and_refuse_admission() {

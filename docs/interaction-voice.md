@@ -148,15 +148,20 @@ Unresolved browser/companion uploads share a 256 MiB / 128-file receiving limit.
 filesystem lock serializes admission across web processes, counting protected and
 interrupted files before retaining a new original. Exact retained retries need no
 additional copy even when full. Capacity never expires or removes uncertain input;
-new audio is refused while text remains available. Committed transcript cleanup
-releases bytes through the existing path.
+new audio is refused while text remains available. A clip whose words are stored
+leaves when they are committed. One that was left then goes when its status is read
+or the entry is listed; when the store is busy, a later read does it. One
+[held for an archive](scoped-original-audio.md) also needs its matching receipt. A
+clip without words stays until it is transcribed again.
 
 Telegram integrating-entry recordings use a separate private receiving directory
 with the same 256 MiB / 128-file limit. Admission reserves the maximum 20 MiB
 download while holding a filesystem lock only through media publication, releasing
 it before STT. Completed transcript commit removes that exact file. Failed or
-uncertain clips remain counted, including interrupted temporary files; new voice
-is refused before download when capacity is unavailable. General conversation
+uncertain clips remain counted, including interrupted temporary files. Nothing
+reads them again and Telegram keeps the original, so the oldest of more than an
+hour make room for a new one; new voice is refused before download only when
+newer ones fill the store. General conversation
 attachments and historical inbox recordings are outside this directory.
 
 The optional `interaction_asr.py --retention-receipt` flag adds

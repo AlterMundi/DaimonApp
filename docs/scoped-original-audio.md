@@ -32,9 +32,13 @@ store. Selected media normally enters the archive handoff before native
 submission. A compatible writer advertising `voice_original_hold:v1` may instead
 persist an owner-selected `voice.preserve_original=true` with that exact capture
 when handoff capacity is unavailable. Native ASR completion/restart then cannot
-unlink it; a transcript alone is insufficient. Status/list cleanup requires a
-verified matching archive receipt before retiring a held source, even if the
-capture selection is later removed or changed. An unavailable archive therefore
+unlink it; a transcript alone is insufficient. Cleanup requires a verified
+matching archive receipt before retiring a held source, even if the capture
+selection is later removed or changed. It happens when the original's status is
+read and, for every held source with its transcript, before a list of the entry.
+If the consumer already took the receipt away, the source is handed over again:
+nothing here tells what a consumer took, and it can recognise the bytes by their
+SHA256. An unavailable archive therefore
 need not terminate otherwise admitted incoming voice or the Avatar.
 
 This reuses the existing256MiB/128-capture receiver store and256MiB/4096-entry
