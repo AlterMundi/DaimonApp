@@ -856,7 +856,6 @@ class Moves:
             h.flagged('exported', id, said['sha256'])
             if ends - time.time() < 60:
                 raise Stays('its export took too long')
-            r.setdefault('began', int(time.time()))  # its harness may take what waits while the start still waits for it to stay open
             self.step(r, 'entry')
             h.flagged('positioned', id)
             # The held entry imports, verifies, flips and releases by itself (crates/daimon-entry/src/handover.rs); this one only starts it.
@@ -912,8 +911,10 @@ class Moves:
         else:
             # From here it is a Topic of the new core like any other: open_topic.py starts it again if it is down, and says so if it cannot.
             if not (at / 'opening.json').exists():
+                # In seconds, unlike `began`. Its harness may take what waits while the start still waits for it to stay open: it opens from before its start on.
+                starts = next((t for what, t in reversed(r['steps']) if what == 'entry'), int(time.time()))
                 h.keep(at, {**self.t.new_record(key, r['name']), 'moved': r['id'], 'release': h.release, 'state': 'open' if r.get('up') else 'opening',
-                            'opened': [r['began']] if r.get('up') else [], 'since': r.get('began') or int(time.time())})
+                            'opened': [starts] if r.get('up') else [], 'since': starts})
             facts = Memory(*r['sueno']).facts(key, at / 'entry.json')
             if not Memory.good(facts):
                 h.troubles.append(f'{name} moved and its enrolment in the memory is not whole any more')
@@ -1029,7 +1030,7 @@ class Moves:
 
     def answers(self, r, m):
         """(what came since it moved, how many answers of the new core the message that moved it has, and '' when every part of
-        them is known to have arrived, `comes` while one waits or is on its way, `unsure` otherwise). One of a turn that completed counts though its delivery is lost."""
+        them is known to have arrived, `comes` while one waits or is on its way, `unsure` otherwise). One of a turn that completed counts however its parts travel; one of a turn that did not, only once a part arrived."""
         core = self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite'
         came = [e for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at']]
         first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human')
@@ -1040,14 +1041,15 @@ class Moves:
                                  " FROM docs d WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') IN ('answer', 'file') AND EXISTS(SELECT 1 FROM json_each(d.body, '$.covers') c"
                                  " WHERE c.value IN (SELECT id FROM docs WHERE kind = 'original' AND json_extract(body, '$.dedup') = ?))", first)  # not a join: over a long history it takes minutes, and every tick waits
         arrived = lambda state, action: state == 'published' or state == 'resolved' and action == 'settled'  # noqa: E731
-        turns = {turn for turn, state, action, completed in parts if arrived(state, action) or state == 'uncertain' and completed}
+        turns = {turn for turn, state, action, completed in parts if completed or arrived(state, action)}
         left = {state for turn, state, action, _ in parts if turn in turns and not arrived(state, action)}
         return came, len(turns), 'comes' if left & {'pending', 'sending'} else 'unsure' if left else ''
 
     def answered(self, r, m):
         """One that failed, and was repaired since."""
         try:
-            return self.answers(r, m)[1] > 0
+            _, answers, left = self.answers(r, m)
+            return answers > 0 and left != 'comes'
         except (StopIteration, sqlite3.Error):
             return False
 

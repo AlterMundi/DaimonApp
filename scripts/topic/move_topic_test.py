@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import move_topic
 import open_topic
@@ -381,6 +382,35 @@ class Which(unittest.TestCase):
         self.assertEqual(len(self.host.troubles), 2)
         self.assertEqual(json.loads((self.at / 'daimon-t60/move.json').read_text())['state'], 'aborted')
 
+    def test_what_a_topic_took_while_it_moved_counts_for_who_looks_at_it_after(self):
+        """The whole way: the move, whose time the store has in milliseconds, and then open_topic.py on what it wrote."""
+        self.verdict(KEY)
+        at, clock, state, flagged = self.at / 'daimon-t60', [1700000005.0], ['begun'], self.host.flagged
+        self.host.flagged = lambda what, *a: [{'id': 'hv', 'conversation': KEY, 'at': 1700000000000, 'state': state[0], 'reason': None}] if what == 'moves' else flagged(what, *a)
+        self.host.keep = open_topic.Host.keep
+
+        def move(r, *_):
+            self.moves.step(r, 'entry', sueno=['/s', 'w'])
+            (at / 'core').mkdir()
+            with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
+                db.execute('CREATE TABLE docs(kind, id, body)')
+                db.executemany("INSERT INTO docs VALUES('original', ?, ?)", [
+                    ('o1', json.dumps({'dedup': 'tg:5', 'phase': {'phase': 'accepted'}, 'receipts': {'incorporation': 1700000006000}})), ('o2', json.dumps({'phase': {'phase': 'queued'}}))])
+            clock[0] += 300
+            self.moves.step(r, 'deployed', up=True)
+            state[0] = 'released'
+        self.moves.move, self.moves.after = move, lambda *_: None
+        looks = open_topic.Host.__new__(open_topic.Host)
+        looks.tell, looks.sends = mock.Mock(), mock.Mock()
+        with mock.patch.object(time, 'time', lambda: clock[0]), mock.patch.object(Memory, 'facts', lambda *_: {}), mock.patch.object(Memory, 'good', return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.moves.tick())
+            record = json.loads((at / 'opening.json').read_text())
+            looks.look(at, record, None)
+            clock[0] += open_topic.TAKES + 1
+            looks.look(at, record, None)
+        self.assertEqual((record['opened'], record['since'], looks.tell.called), ([1700000005], 1700000005, False))
+
     def test_none_gets_leave_while_one_that_moved_is_not_known_to_be_well(self):
         self.verdict('100:60')
         self.verdict('100:61', **{'class': 'class:b'})
@@ -597,10 +627,10 @@ class Which(unittest.TestCase):
         self.moves.prove(r, {'at': 1000})
         return json.loads((at / 'move.json').read_text())['scenario']
 
-    def part(self, state):
-        """How the second part of the answer stands now."""
+    def part(self, state, part='d01'):
+        """How a part of the answer, the second one, stands now."""
         with contextlib.closing(sqlite3.connect(self.at / 'daimon-t60/core/core.sqlite')) as db, db:
-            db.execute("UPDATE docs SET body = json_set(body, '$.state', json(?)) WHERE id = 'd01'", (json.dumps(state),))
+            db.execute("UPDATE docs SET body = json_set(body, '$.state', json(?)) WHERE id = ?", (json.dumps(state), part))
 
     def again(self, **more):
         r = self.record(60, **more)
@@ -649,6 +679,15 @@ class Which(unittest.TestCase):
             self.moves.after(r, {'at': 1000})
             self.assertEqual(r['scenario'], 'passed', state)
             r['scenario'] = 'unconfirmed'
+        # The same with no part known to have arrived: it is one answer, not none, also while every part is sent again.
+        for state in ('pending', 'sending', 'dismissed'):
+            self.proved(1, delivery='uncertain', ended=1)
+            self.part({'state': 'resolved', 'action': 'dismissed'} if state == 'dismissed' else {'state': state}, 'd00')
+            self.assertEqual(self.again(ended=1), 'unconfirmed', state)
+            self.part({'state': 'pending'})
+            soon, late = (self.again(ended=e) for e in (time.time(), 1))
+            self.assertEqual((soon, late), ('runs', 'unconfirmed'), state)
+        self.assertEqual(self.host.stops, [])
         # No answer, two, or one of a turn that did not complete: as before.
         self.alone = True
         self.assertEqual(self.proved(2, delivery='uncertain', ended=1), 'failed')
