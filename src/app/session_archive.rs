@@ -44,7 +44,10 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     let (mut chat, mut request_id) = (None, None);
     let mut dismiss = None;
     let (mut reason, mut threads): (Vec<&str>, Vec<i64>) = (vec![], vec![]);
-    let (mut in_reason, mut separated) = (false, false);
+    // The command arrives as one line of words, so what the owner quoted in the
+    // reason cannot be told from an option. The one that ends an attempt counts
+    // only before the reason; after it, it is what the owner wrote.
+    let (mut in_reason, mut separated, mut reason_seen) = (false, false, false);
     let mut index = 0;
     while index < rest.len() {
         match rest[index] {
@@ -60,9 +63,10 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
             }
             "--reason" => {
                 in_reason = true;
+                reason_seen = true;
                 index += 1;
             }
-            "--dismiss-unknown-attempt" => {
+            "--dismiss-unknown-attempt" if !reason_seen => {
                 anyhow::ensure!(dismiss.is_none(), "{OWNER_USAGE}");
                 dismiss = Some(uuid::Uuid::parse_str(
                     rest.get(index + 1).context(OWNER_USAGE)?,
@@ -494,6 +498,124 @@ mod tests {
         let session = app.shared.store.get_session(key).unwrap().unwrap();
         assert_eq!(session.codex_thread_id.as_deref(), Some("retained-native"));
         assert_eq!(calls.lock().unwrap().as_slice(), &["sendMessage"]);
+    }
+
+    /// The command as its owner types it: the words of the reason stay words.
+    #[tokio::test]
+    async fn the_reason_of_an_archive_never_dismisses_an_attempt() {
+        let (app, db, _telegram) = app_without_telegram();
+        let store = &app.shared.store;
+        let session = store
+            .ensure_session(
+                SessionKey::new(100, Some(7)),
+                100,
+                &super::super::tests::sample_defaults(),
+            )
+            .unwrap()
+            .id;
+        let instruction = uuid::Uuid::new_v4().to_string();
+        let native = uuid::Uuid::new_v4().to_string();
+        let side = rusqlite::Connection::open(db.path()).unwrap();
+        side.execute(
+            "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,execution_harness,native_thread_id)
+             VALUES(?1,100,'retained','failed','test','claude',?2)",
+            rusqlite::params![session, native],
+        )
+        .unwrap();
+        let turn = side.last_insert_rowid();
+        side.execute(
+            "INSERT INTO turn_failure_reasons(turn_id,reason) VALUES(?1,'console_draft_unconfirmed')",
+            [turn],
+        )
+        .unwrap();
+        side.execute(
+            "INSERT INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at)
+             VALUES('original',100,198,'telegram:fixture','event',100,7,13,'{}','test')",
+            [],
+        )
+        .unwrap();
+        side.execute(
+            "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+             VALUES(?1,'original',?2,1,'uncertain',?3,'fixture')",
+            rusqlite::params![
+                instruction,
+                session,
+                json!({"phase":"uncertain","local_turn":turn,"native_thread":native}).to_string()
+            ],
+        )
+        .unwrap();
+        side.execute(
+            "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+            rusqlite::params![format!("execution_root:{turn}"), instruction],
+        )
+        .unwrap();
+        let phase = || -> String {
+            side.query_row(
+                "SELECT phase FROM interaction_instructions WHERE id=?1",
+                [&instruction],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let run = |tail: &[&str]| {
+            let args: Vec<String> = [
+                "telecodex",
+                "--control",
+                "gateway.toml",
+                "topics",
+                "archive",
+                "--chat",
+                "100",
+                "--request-id",
+            ]
+            .iter()
+            .chain(tail)
+            .map(|word| word.to_string())
+            .collect();
+            let command = crate::owner_control_command(&args).unwrap();
+            let app = app.clone();
+            async move { stopping::command(&app, 100, &command, None).await }
+        };
+        let quoted = format!("NO usar --dismiss-unknown-attempt {instruction}");
+
+        let refused = run(&["said-no", "--reason", &quoted, "--", "7"])
+            .await
+            .unwrap();
+        assert_eq!(refused["receipts"][0]["detail"], "unsettled_work");
+        assert_eq!(phase(), "uncertain");
+        // Another option in between does not make it one either.
+        assert!(
+            run(&[
+                "said-no-2",
+                "--reason",
+                "NO",
+                "--chat",
+                "100",
+                "--dismiss-unknown-attempt",
+                &instruction,
+                "--",
+                "7",
+            ])
+            .await
+            .is_err()
+        );
+        assert_eq!(phase(), "uncertain");
+
+        let archived = run(&[
+            "said-yes",
+            "--dismiss-unknown-attempt",
+            &instruction,
+            "--reason",
+            &quoted,
+            "--",
+            "7",
+        ])
+        .await
+        .unwrap();
+        let receipt = &archived["receipts"][0];
+        assert_eq!(receipt["outcome"], "archived");
+        assert_eq!(receipt["dismissal"]["reason"], quoted);
+        assert_eq!(phase(), "cancelled");
     }
 
     #[tokio::test]

@@ -3668,6 +3668,9 @@ daimon-gateway --control PROFILE topics archive --chat CHAT --request-id ID \
   --dismiss-unknown-attempt INSTRUCTION_UUID --reason OWNER_DECISION -- THREAD
 ```
 
+The option counts only before `--reason`. After it, the same words are part of
+the reason and dismiss nothing.
+
 The exact retained Telegram instruction must belong to the owner and topic,
 match the last failed turn with an unconfirmed Claude draft, and have no
 recorded native acceptance or in-progress rollout claim. Other unsettled work
