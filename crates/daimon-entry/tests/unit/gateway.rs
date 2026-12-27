@@ -306,7 +306,7 @@ fn a_file_is_handed_as_a_file() {
     assert_eq!((f.name.as_str(), f.sha256.len(), f.bytes), ("r.pdf", 64, 3));
 }
 
-/// #1785: a batch whose turn was interrupted (a Stop) is offered again;
+/// #1785: only a batch that no turn had is offered again after a Stop, and
 /// only an answered one is reviewed. Unanswered, uncertain and
 /// reconciliation keep their uncertainty (`SabioAstra` r4 #1797-5).
 #[test]

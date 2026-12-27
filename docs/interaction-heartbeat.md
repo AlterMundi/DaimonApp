@@ -825,8 +825,8 @@ The receipts show the last eight. The outcome of the new core is looked for apar
 them, for up to 32 ended batches (`awaiting_outcome`); one more gives up the oldest, whose
 originals stay fenced (`outcomes_given_up`). Only `not_run` releases originals: the entry
 says it when every attempt to give the batch to a harness is proven not sent. `dropped`
-says that a Stop interrupted its turn, maybe after some work, so the originals of an ended
-batch stay fenced. An original that a later batch took is not released either.
+says that a Stop interrupted its turn, maybe after some work, so its originals stay fenced
+and unreviewed. Both are the same whether the outcome comes before a resume or after it. An original that a later batch took is not released either.
 `sources_offered_again` is true only if one was released (`sources_released` says how many).
 
 ### The places of the cursor

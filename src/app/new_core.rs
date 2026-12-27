@@ -115,8 +115,8 @@ pub(super) async fn journal_heartbeat(app: &App, selected: ReturnDispatch) -> Re
 }
 
 /// Settles the journaled batches by what became of them in the new core:
-/// reviewed once answered, offered again once a Stop dropped them, held
-/// otherwise. First, a batch a crashed Gateway journaled without marking it
+/// reviewed once answered, offered again only once it is proven that no turn
+/// had them, unreviewed where they may have had effects, held until then. First, a batch a crashed Gateway journaled without marking it
 /// is recognized by its key in the flag, so it is never offered again under
 /// another id (store::heartbeat::bridge).
 pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Result<()> {
@@ -135,16 +135,18 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
             Some(daimon_engine_flag::JournalOutcome::Reviewed) => {
                 store.heartbeat_journal_reported(&id, &revision)?;
             }
-            Some(daimon_engine_flag::JournalOutcome::Unreviewed) => {
+            // One that was interrupted may have worked, whichever comes first,
+            // its outcome or a resume.
+            Some(
+                daimon_engine_flag::JournalOutcome::Unreviewed
+                | daimon_engine_flag::JournalOutcome::Dropped,
+            ) => {
                 tracing::warn!(batch = %id, "Heartbeat batch settled by the new core without a review; kept unreviewed, its sources not offered again");
                 store.heartbeat_journal_unreviewed(&id, &revision)?;
             }
-            Some(
-                daimon_engine_flag::JournalOutcome::Dropped
-                | daimon_engine_flag::JournalOutcome::NotRun,
-            ) => {
-                tracing::info!(batch = %id, "Heartbeat batch dropped by a Stop of the new core; its sources are offered again");
-                store.heartbeat_journal_dropped(&id, &revision)?;
+            Some(daimon_engine_flag::JournalOutcome::NotRun) => {
+                tracing::info!(batch = %id, "Heartbeat batch that no turn of the new core had; its sources are offered again");
+                store.heartbeat_journal_not_run(&id, &revision)?;
             }
             // Held: queued, running, or waiting for a resume.
             None => {}

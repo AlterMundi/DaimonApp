@@ -1321,54 +1321,61 @@ async fn failing_new_core_answers_never_block_later_ones() {
     assert_eq!(driver.gateway_pending(100).unwrap().len(), 20);
 }
 
-/// #1785: a Stop of the new core dropped the batch it held: the batch is not
-/// reviewed, its source is not fenced, and the next check offers it again.
+/// #1785: a Stop of the new core ended the batch it held. One that no turn had
+/// is offered again at the next check. One that was interrupted may have worked,
+/// so it stays unreviewed and its source is not offered again: an explicit
+/// resume of its lane first or after says the same
+/// (`an_outcome_after_a_resume_ended_the_batch_is_recorded_once`).
 #[tokio::test]
-async fn a_heartbeat_batch_a_stop_dropped_is_offered_again() {
-    let (app, _db, _dir, mut driver) = flagged_app();
-    let _receiver = worker(&app, A, true).await.unwrap();
-    let (_report, selected) = heartbeat_batch(&app, A);
-    driver.assign(&key(A), Engine::New, now()).unwrap();
-    workflows::deliver(&app, selected.clone()).await.unwrap();
-    let taken = driver
-        .claim_conversation(Engine::New, &key(A), now(), 10)
-        .unwrap();
-    driver.ack(Engine::New, taken[0].seq).unwrap();
-    driver
-        .record_outcome(
-            &key(A),
-            &taken[0].dedup,
-            daimon_engine_flag::JournalOutcome::Dropped,
-            now(),
-        )
-        .unwrap();
-    new_core::settle_heartbeat(&app, 100, A).unwrap();
-    let store = &app.shared.store;
-    assert!(
-        store
-            .heartbeat_journaled_returns(100, A)
-            .unwrap()
-            .is_empty()
-    );
-    let status = store
-        .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
-        .unwrap();
-    assert_eq!(status["producer"]["pending"], false, "{status}");
-    assert_eq!(
-        status["producer"]["cursor_entries"], 0,
-        "nothing fenced: {status}"
-    );
-    store.heartbeat_test_due(100, A).unwrap();
-    let again = store.heartbeat_produce(100, A).unwrap().unwrap();
-    assert_ne!(again.id, selected.id);
-    workflows::deliver(&app, again.clone()).await.unwrap();
-    let journal = driver.journal(&key(A)).unwrap();
-    assert_eq!(
-        journal.len(),
-        2,
-        "offered again under its own key: {journal:?}"
-    );
-    assert!(journal[1].payload["text"].as_str().unwrap().contains("Eko"));
+async fn a_heartbeat_batch_a_stop_ended_is_offered_again_only_if_it_never_ran() {
+    use daimon_engine_flag::JournalOutcome;
+    for outcome in [JournalOutcome::NotRun, JournalOutcome::Dropped] {
+        let unrun = outcome == JournalOutcome::NotRun;
+        let (app, _db, _dir, mut driver) = flagged_app();
+        let _receiver = worker(&app, A, true).await.unwrap();
+        let (_report, selected) = heartbeat_batch(&app, A);
+        driver.assign(&key(A), Engine::New, now()).unwrap();
+        workflows::deliver(&app, selected.clone()).await.unwrap();
+        let taken = driver
+            .claim_conversation(Engine::New, &key(A), now(), 10)
+            .unwrap();
+        driver.ack(Engine::New, taken[0].seq).unwrap();
+        driver
+            .record_outcome(&key(A), &taken[0].dedup, outcome, now())
+            .unwrap();
+        for _ in 0..2 {
+            new_core::settle_heartbeat(&app, 100, A).unwrap();
+        }
+        let store = &app.shared.store;
+        assert!(
+            store
+                .heartbeat_journaled_returns(100, A)
+                .unwrap()
+                .is_empty()
+        );
+        let control = |command| store.heartbeat_control(100, A, command).unwrap();
+        let status = control(crate::store::HeartbeatCommand::Status);
+        assert_eq!(status["producer"]["pending"], false, "{status}");
+        assert_eq!(
+            status["producer"]["cursor_entries"],
+            i32::from(!unrun),
+            "fenced only where it may have worked: {status}"
+        );
+        // Nor does a resume of its lane that comes later offer it.
+        control(crate::store::HeartbeatCommand::ResumeLane {
+            lane: crate::store::HeartbeatLane::Reports,
+            generation: status["lanes"]["reports"]["generation"].as_u64().unwrap(),
+        });
+        store.heartbeat_test_due(100, A).unwrap();
+        let again = store.heartbeat_produce(100, A).unwrap();
+        assert_eq!(again.is_some(), unrun, "{}", outcome.as_str());
+        let Some(again) = again else { continue };
+        assert_ne!(again.id, selected.id);
+        workflows::deliver(&app, again).await.unwrap();
+        let journal = driver.journal(&key(A)).unwrap();
+        assert_eq!(journal.len(), 2, "under its own key: {journal:?}");
+        assert!(journal[1].payload["text"].as_str().unwrap().contains("Eko"));
+    }
 }
 
 /// SabioAstra r4 #1797-5: the new core settled the batch without an answer:

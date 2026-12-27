@@ -230,10 +230,10 @@ impl Store {
         Ok(())
     }
 
-    /// A Stop of the new core interrupted the batch before any result covered
-    /// it: settled without review and without fencing its sources, so the
+    /// A Stop of the new core ended the batch, and it is proven that no turn
+    /// had it: settled without review and without fencing its sources, so the
     /// next check offers them again (idempotent).
-    pub(crate) fn heartbeat_journal_dropped(&self, id: &str, revision: &str) -> Result<()> {
+    pub(crate) fn heartbeat_journal_not_run(&self, id: &str, revision: &str) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
@@ -252,7 +252,7 @@ impl Store {
     }
 
     /// The new core may have worked on the batch but nothing proves a review
-    /// (uncertain, reconciliation, unanswered), or this engine took the
+    /// (interrupted, uncertain, reconciliation, unanswered), or this engine took the
     /// journal item back as a return of its own (then it may be unmarked yet):
     /// its sources are fenced in the cursor so nothing that may have had
     /// effects is offered again, the batch is settled unreviewed, and no
@@ -535,19 +535,19 @@ mod tests {
         assert!(next.to_string().contains("r2"));
     }
 
-    /// #1785: a batch a Stop dropped is settled unreviewed and its sources
+    /// #1785: a batch that never ran is settled unreviewed and its sources
     /// come again at the next check; nothing of it is fenced.
     #[test]
-    fn a_dropped_batch_is_offered_again() {
+    fn a_batch_that_never_ran_is_offered_again() {
         let (_file, s, entry, _report) = setup();
         let selected = s.heartbeat_produce(100, entry).unwrap().unwrap();
         let batch = s.heartbeat_bridge_batch(&selected.id).unwrap().unwrap();
         let revision = batch["revision"].as_str().unwrap().to_owned();
         s.heartbeat_journaled(&selected.id, selected.attempts)
             .unwrap();
-        s.heartbeat_journal_dropped(&selected.id, &revision)
+        s.heartbeat_journal_not_run(&selected.id, &revision)
             .unwrap();
-        s.heartbeat_journal_dropped(&selected.id, &revision)
+        s.heartbeat_journal_not_run(&selected.id, &revision)
             .unwrap();
         // Not reviewed: a later review of the same batch is refused.
         assert!(
