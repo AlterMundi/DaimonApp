@@ -433,7 +433,10 @@ class Host:
         said = record['said'].setdefault(cause, {'posts': 0, 'next': 0, 'end': None})
         if not said['end'] and time.time() >= said['next']:
             es, en = (t.format(**(why or {})) for t in SAYS[cause])
-            end, wait = self.post(record['conversation'], f'{es}\n\n{en}')
+            def leaves():  # until its answer is known it may have arrived, also for whoever finds this record
+                said['end'] = 'unknown'
+                self.keep(at, record)
+            end, wait = self.post(record['conversation'], f'{es}\n\n{en}', leaves)
             said['end'] = end
             if wait is None and not end:
                 said['posts'], wait = said['posts'] + 1, AGAIN
@@ -444,8 +447,8 @@ class Host:
             record['alert'] = ended(record['alert'], 'The Topic does not exist any more.')
         else:
             code, how, action = ALARMS[cause]
-            told = {'said': 'the person was told in the Topic', 'refused': 'the person was NOT told: Telegram refuses it there'}.get(
-                said['end'], 'the person was not told yet')
+            told = {'said': 'the person was told in the Topic', 'refused': 'the person was NOT told: Telegram refuses it there',
+                    'unknown': 'it is not known whether the person was told: that is not sent again'}.get(said['end'], 'the person was not told yet')
             record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
                                      f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
                                      action, 'topic_opening')
@@ -461,7 +464,7 @@ class Host:
             woke = f'{at.name}:{record["since"]}:{cause}'
             if record.get('moved') and cause != 'full' and record.get('woke') != woke:
                 moves = move_topic.Moves(self, sys.modules[__name__])
-                if moves.conf and self.wake(woke, moves.wakes(moves.last(record['conversation']), f'It {how}: {record["why"]}. The person was told that the message is kept.')):
+                if moves.conf and self.wake(woke, moves.wakes(moves.last(record['conversation']), f'It {how}: {record["why"]}. That the message is kept: {told}.')):
                     record['woke'] = woke
         self.sends(at, record)
 
@@ -485,9 +488,10 @@ class Host:
     def keep(at, record):
         private(at / 'opening.json', json.dumps(record, indent=1) + '\n')
 
-    def post(self, key, text):
-        """(how it ended, seconds until it may be tried again). It ends 'said' or 'gone' (no such Topic any more). With neither it was not
-        said: seconds when it is only not now, None when Telegram refused it. One whose answer was lost counts as said: never sent twice."""
+    def post(self, key, text, leaves=lambda: None):
+        """(how it ended, seconds until it may be tried again). It ends 'said', 'gone' (no such Topic any more) or 'unknown': it may have
+        arrived, so it is never sent again, nor counted as said. With none it was not said: seconds when it is only not now, None when Telegram refused it.
+        `leaves` is called right before it is sent."""
         arg = lambda name, other=None: (m := re.search(rf'--{name} (\S+)', self.relay)) and m[1] or other  # noqa: E731
         token = pathlib.Path(arg('token-file').replace('%h', str(HOME))).read_text().strip()
         bot, (chat, thread) = self.entry.get('telegram_bot', 'telegram'), map(int, key.split(':'))
@@ -497,6 +501,7 @@ class Host:
         ask = urllib.request.Request(f'{arg("api", "https://api.telegram.org")}/bot{token}/sendMessage', method='POST',
                                      data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
                                      headers={'Content-Type': 'application/json'})
+        leaves()
         sent, code, body = releases.send(ask)
         if code == 429:
             try:
@@ -506,7 +511,7 @@ class Host:
             self.flagged('bot-limited', bot, seconds)
             return None, seconds
         if sent is not False:
-            return 'said', None
+            return 'said' if sent else 'unknown', None
         return (None, 60) if code is None else ('gone' if code == 400 and b'thread not found' in body else None, None)
 
     # ---- one Topic -----------------------------------------------------

@@ -47,5 +47,113 @@ fn what_a_release_lacks_is_named() {
     std::fs::create_dir(dir.path().join("bin")).unwrap();
     std::fs::write(dir.path().join("bin/a"), "").unwrap();
     let text = r#"{"program": "{release}/bin/a", "args": ["--x={release}/bin/b", "P={release}/bin/a:{release}/c d"], "dir": "{release}"}"#;
-    assert_eq!(missing(text, dir.path()), ["bin/b", "c"]);
+    assert_eq!(missing(text, dir.path()).unwrap(), ["bin/b", "c"]);
+    // One that cannot be looked for is not one that is missing.
+    let long = format!("{{release}}/{}", "x".repeat(300));
+    assert!(missing(&long, dir.path()).is_err());
+}
+
+/// Only what was read and is not of this release is a no.
+#[test]
+fn only_what_was_looked_at_is_incompatible() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("entry.json");
+    let config = |more: &str| {
+        let body = format!(
+            r#"{{"dir": {:?}, "human": "1", "conversation": {{"id": "1:2", "name": "T", "harness": "x"}},
+                "flag_store": "/f", "telegram": "http://127.0.0.1:9", "status": "127.0.0.1:0", "ready_file": "/r",
+                "being": "b", "embodiment": "e",
+                "adapter": {{"program": "/none", "profile": "p"}}{more}}}"#,
+            dir.path()
+        );
+        std::fs::write(&at, body).unwrap();
+        takes_over(&at).unwrap_err()
+    };
+    let proved = |e: &Unfit| matches!(e, Unfit::Proved(_));
+
+    let later = config(r#", "of_a_later_release": 1"#);
+    assert!(
+        proved(&later) && later.why().contains("of_a_later_release"),
+        "{later:?}"
+    );
+    std::fs::write(dir.path().join("settings.json"), r#""a later form""#).unwrap();
+    let chosen = config("");
+    assert!(proved(&chosen), "{chosen:?}");
+    std::fs::write(dir.path().join("settings.json"), r#"{"cut"#).unwrap();
+    let cut = config("");
+    assert!(
+        matches!(&cut, Unfit::Unseen(w) if w.contains("settings")),
+        "{cut:?}"
+    );
+    std::fs::remove_file(&at).unwrap();
+    assert!(matches!(takes_over(&at), Err(Unfit::Unseen(_))));
+
+    assert_eq!(
+        answer(&Ok(())),
+        json!({"ok": true, "state": STATE, "error": null})
+    );
+    let unseen = answer(&Err(cut));
+    assert_eq!(
+        (&unseen["ok"], &unseen["incompatible"]),
+        (&json!(false), &json!(false))
+    );
+    let said = answer(&Err(later));
+    assert_eq!(
+        (&said["ok"], &said["incompatible"]),
+        (&json!(false), &json!(true))
+    );
+}
+
+/// A store that another process holds, or that is cut, was not looked at; one
+/// whose documents this release does not know was.
+#[test]
+fn a_store_that_is_busy_is_not_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("core.sqlite");
+    drop(Store::open(&live).unwrap());
+    let look = |live: &Path| -> Result<(), Unfit> {
+        snapshot(live, CORE, false, |copy| {
+            Core::open(
+                Store::open(copy)?,
+                daimon_core::CoreConfig::default(),
+                Timestamp(1),
+            )?;
+            Ok(())
+        })
+    };
+    assert_eq!(look(&live), Ok(()));
+    let other = Connection::open(&live).unwrap();
+    other
+        .execute_batch(
+            "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;",
+        )
+        .unwrap();
+    let busy = look(&live);
+    assert!(
+        matches!(&busy, Err(Unfit::Unseen(w)) if w.contains("locked")),
+        "{busy:?}"
+    );
+    other.execute_batch("ROLLBACK").unwrap();
+    drop(other);
+    assert_eq!(look(&live), Ok(()), "once it is free it answers");
+
+    let writes = Connection::open(&live).unwrap();
+    writes
+        .execute(
+            "INSERT INTO docs(kind, id, body) VALUES('turn', 't', '{\"of\": \"later\"}')",
+            [],
+        )
+        .unwrap();
+    drop(writes);
+    assert!(
+        matches!(look(&live), Err(Unfit::Proved(_))),
+        "{:?}",
+        look(&live)
+    );
+    std::fs::write(
+        &live,
+        b"not a store at all, and longer than a header of one",
+    )
+    .unwrap();
+    assert!(matches!(look(&live), Err(Unfit::Unseen(_))));
 }

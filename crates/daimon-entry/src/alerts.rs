@@ -548,7 +548,7 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         ),
         Kind::EntryEnds => (
             format!("The entry of the new-core topic {name} keeps ending and is started again each time: {reason}. What runs when it ends is cut."),
-            "Look at the log of its unit, daimon-NAME. The way back for all is `daimon-release use` of the release before. This ends once it has not happened so often for an hour.".into(),
+            "Look at the log of its unit, daimon-NAME. The way out for all is `daimon-release use` of another release, as the one before. This ends once it has not happened so often for an hour.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal: {}.", reason.lines().next().unwrap_or_default()),

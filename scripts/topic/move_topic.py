@@ -1103,6 +1103,8 @@ class Moves:
             end, wait = self.host.post(r['conversation'], texts[said['n']])
             if end:
                 said['n'] += 1
+                if end == 'unknown':  # it may have arrived: not sent again, and no text says that it was read
+                    said['unknown'] = said.get('unknown', 0) + 1
             else:
                 said['refused'] += wait is None
                 said['next'] = int(time.time() + (wait or self.t.AGAIN))

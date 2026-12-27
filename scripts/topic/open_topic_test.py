@@ -210,7 +210,8 @@ class Case(unittest.TestCase):
         limit = lambda: self.refused(429, b'{"parameters": {"retry_after": 700}}')  # noqa: E731
         # One day of ticks, one each minute.
         for what, answer, posts, end, words in (
-                ('taken', None, 1, 'said', 'the person was told'), ('lost', lambda: lost, 1, 'said', 'the person was told'), ('gone', gone, 1, 'gone', None),
+                ('taken', None, 1, 'said', 'the person was told'), ('lost', lambda: lost, 1, 'unknown', 'not known whether the person was told'),
+                ('502', lambda: self.refused(502, b'{}'), 1, 'unknown', 'not known whether the person was told'), ('gone', gone, 1, 'gone', None),
                 ('closed', closed, open_topic.POSTS, 'refused', 'was NOT told'), ('limited', limit, 24 * 3600 // 720, None, 'not told yet'), ('no net', lambda: off, 1440, None, 'not told yet')):
             host, at, record, clock, flagged = self.host(), self.at(), NEW('100:60', 'Garden'), [1000000.0], []
             record['state'] = 'failed'
@@ -229,6 +230,26 @@ class Case(unittest.TestCase):
                 self.assertEqual({c.args[1]['incident_id'] for c in publish.call_args_list}, {record['alert']['value']['incident_id']})
             else:
                 self.assertEqual((publish.call_count, record['alert'], record['state']), (0, None, 'gone'))
+
+    def test_one_that_ends_while_it_says_it_does_not_say_it_twice(self):
+        host, at, record = self.host(), self.at(), NEW('100:60', 'Garden')
+        with mock.patch.object(host, 'flagged', return_value=None), mock.patch.object(open_topic.urllib.request, 'urlopen', side_effect=KeyboardInterrupt) as sent:
+            with self.assertRaises(KeyboardInterrupt):
+                host.tell(at, record, 'failed')
+            found = json.loads((at / 'opening.json').read_text())
+            host.tell(at, found, 'failed')
+        self.assertEqual((sent.call_count, found['said']['failed']['end']), (1, 'unknown'))
+
+    def test_who_repairs_reads_whether_the_person_was_told(self):
+        host, at = self.host(), self.at()
+        for end, words in (('said', 'the person was told'), ('unknown', 'not known whether the person was told')):
+            record = {**NEW('100:60', 'Garden'), 'moved': True, 'state': 'failed', 'why': 'x'}
+            moves = mock.Mock()
+            moves.wakes = lambda _, how: how
+            with mock.patch.object(host, 'post', return_value=(end, None)), mock.patch.object(open_topic.move_topic, 'Moves', return_value=moves), \
+                    mock.patch.object(host, 'flagged'), mock.patch.object(host, 'wake', return_value=True) as woke:
+                host.tell(at, record, 'failed')
+            self.assertIn(words, woke.call_args.args[1])
 
     def test_nothing_is_said_past_the_budget_of_the_bot(self):
         host, record = self.host(), NEW('100:60', 'Garden')

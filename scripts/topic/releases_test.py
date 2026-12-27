@@ -226,13 +226,16 @@ class Answers(unittest.TestCase):
             return lambda: mock.Mock(returncode=code, stdout=text, stderr='')
         none = [self.times_out, cannot_run, *(said(c, t) for c in (0, 1) for t in ('', 'Killed', '{}', '[]', 'null', '"x"', '{"ok": null}', '{"ok": 1}', '{"ok": "yes"}')),
                 said(0, '{"ok": false, "state": 1, "error": "x"}'), said(1, '{"ok": true, "state": 1}'), said(1, '{"ok": false, "state": 1}'), said(0, '{"ok": true}'),
-                said(0, '{"ok": true, "state": "2"}'), said(-9, '{"ok": true, "state": 1}')]
+                said(0, '{"ok": true, "state": "2"}'), said(-9, '{"ok": true, "state": 1}'),
+                # It could not look, or is of before a release said which of the two it is.
+                *(said(1, '{"ok": false, "state": 1, "error": "database is locked"%s}' % f) for f in ('', ', "incompatible": false', ', "incompatible": null', ', "incompatible": "true"')),
+                said(1, '{"ok": false, "state": 1, "error": null, "incompatible": true}'), said(1, '{"ok": false, "error": "x", "incompatible": true}')]
         for n, instead in enumerate(none):
             self.instead = {('core-old', 'takes-over'): instead}
             with self.subTest(n=n), self.assertRaises(releases.Silent):
                 releases.takes('core-old', self.at)
             self.assertIn('does not answer', releases.not_taken('core-old', self.at))
-        self.instead = {('core-old', 'takes-over'): said(1, '{"ok": false, "state": 1, "error": "bad config"}')}
+        self.instead = {('core-old', 'takes-over'): said(1, '{"ok": false, "state": 1, "error": "bad config", "incompatible": true}')}
         self.assertEqual(releases.takes('core-old', self.at), ('core-old does not read this Topic: bad config', 'core-old'))
         self.instead.clear()
         self.assertEqual(releases.takes('core-old', self.at, 'core-new'), (None, None))
@@ -260,7 +263,9 @@ class Answers(unittest.TestCase):
                 self.assertEqual((self.count('keeps-ending'), self.posts.call_count), (0, 0))
                 self.assertEqual(self.started(3), [1] * 3)
                 self.assertEqual((self.count('not-opened'), self.posts.call_count), (0, 1))
-                self.assertIn('5 times in a row', next(a[2] for a in self.asked if a[1] == 'keeps-ending'))
+                told = next(a[2] for a in self.asked if a[1] == 'keeps-ending')
+                for words in ('5 times in a row', 'The person was told', 'daimon-release use'):
+                    self.assertIn(words, told)
                 self.assertIn('cannot start', releases.json.loads(self.posts.call_args.args[0].data)['text'])
                 self.assertNotIn('refused', releases.record(self.at))
                 start.time.sleep.assert_called_with(start.PAUSE)
@@ -286,6 +291,53 @@ class Answers(unittest.TestCase):
         self.points('core-old', 400)
         self.assertEqual(self.started(), ['core-old'])
 
+    def test_the_last_reader_that_could_not_look_leaves_the_topic_open_to_its_answer(self):
+        # As the releases that are installed say it, and as this one does.
+        for field in ({}, {'incompatible': False}):
+            with self.subTest(field=field):
+                releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
+                busy = releases.json.dumps({'ok': False, 'state': 1, 'error': 'database is locked', **field})
+                self.instead = {('core-old', 'takes-over'): lambda busy=busy: mock.Mock(returncode=1, stdout=busy, stderr='')}
+                self.asked.clear()
+                self.assertEqual(self.started(8), [1] * 8)
+                kept = releases.record(self.at)
+                self.assertEqual(('refused' in kept, kept['silent']['times'], self.count('not-opened')), (False, 8, 0))
+                self.assertIn('database is locked', kept['silent']['why'])
+                self.instead.clear()
+                self.assertEqual(self.started(2), ['core-old'] * 2)
+                self.assertNotIn('silent', releases.record(self.at))
+
+    def test_a_certain_no_stops_it_and_says_so(self):
+        no = '{"ok": false, "state": 1, "error": "the conversation is on muse, which is not configured", "incompatible": true}'
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 100, 'tries': 3}})
+        self.instead = {('core-old', 'takes-over'): lambda: mock.Mock(returncode=1, stdout=no, stderr='')}
+        self.assertEqual(self.started(2), [0, 0])
+        kept = releases.record(self.at)['refused']
+        self.assertTrue(kept['stopped'] and 'on muse' in kept['why'], kept)
+        self.assertEqual((self.count('not-opened'), self.count('takes-over')), (1, 1))
+
+    def test_the_pause_grows_to_its_longest_and_ends_with_use_and_with_an_answer(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
+        self.instead = {('core-new', 'takes-over'): self.times_out}
+
+        def pauses(times):
+            found = []
+            for _ in range(times):
+                start.time.sleep.reset_mock()
+                self.started()
+                found.append(sum(c.args[0] for c in start.time.sleep.call_args_list))
+            return found
+        self.assertEqual(pauses(11), [30] * 5 + [60, 120, 240, 480, 600, 600])
+        start.time.sleep.reset_mock()
+        start.time.sleep.side_effect = lambda _: self.points('core-new', 300)
+        self.assertEqual(pauses(1), [30])
+        start.time.sleep.side_effect = None
+        self.instead.clear()
+        self.assertEqual(self.started(), ['core-new'])
+        releases.keep(self.at, {**releases.record(self.at), 'ran': 'core-old'})
+        self.instead = {('core-new', 'takes-over'): self.times_out}
+        self.assertEqual(pauses(2), [30, 30])
+
     def test_silences_are_counted_in_a_row(self):
         # The way back by `use` to the one that opened: nobody else is to take it.
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
@@ -302,15 +354,21 @@ class Answers(unittest.TestCase):
             return lambda *_, **__: (_ for _ in ()).throw(urllib.error.HTTPError('x', code, '', {}, io.BytesIO(body)))
         self.instead = {('core-new', 'takes-over'): self.times_out}
         off = urllib.error.URLError
-        for n, (answer, posts) in enumerate(((None, 1), (off(ConnectionRefusedError()), 4), (off(socket.gaierror()), 4), (says(429), 4), (says(502, b'{"ok": false, "relay": "not_sent"}'), 4),
-                              (says(502), 1), (says(500), 1), (http.client.RemoteDisconnected('x'), 1), (http.client.BadStatusLine('x'), 1), (ConnectionResetError(), 1),
-                              (TimeoutError(), 1), (off(TimeoutError()), 1), (says(403), 1), (says(400), 1))):
+        for n, (answer, posts, told) in enumerate((
+                (None, 1, True), *((a, 4, False) for a in (off(ConnectionRefusedError()), off(socket.gaierror()), says(429), says(502, b'{"ok": false, "relay": "not_sent"}'))),
+                *((a, 1, 'unknown') for a in (says(502), says(500), http.client.RemoteDisconnected('x'), http.client.BadStatusLine('x'), ConnectionResetError(), TimeoutError(),
+                                              off(TimeoutError()))), (says(403), 1, 'refused'), (says(400), 1, 'refused'))):
             with self.subTest(n=n):
                 releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
                 self.posts.reset_mock()
                 self.posts.side_effect = answer
                 self.started(8)
-                self.assertEqual(self.posts.call_count, posts)
+                self.assertEqual((self.posts.call_count, releases.record(self.at)['silent']['told']), (posts, told))
+                self.assertIn(releases.TOLD[told], [a[2] for a in self.asked if a[1] == 'keeps-ending'][-1])
+                with mock.patch.object(serves, 'ctl', lambda *_: 'activating'):
+                    why = serves.look(('t60', self.at))['why']
+                self.assertIn(releases.TOLD[told], why)
+                self.assertEqual('The person was told' in why, told is True)
 
     def test_what_ends_it_while_it_is_told_does_not_make_it_told_twice(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
@@ -320,7 +378,7 @@ class Answers(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.started()
         self.started(3)
-        self.assertEqual(self.posts.call_count, 1)
+        self.assertEqual((self.posts.call_count, releases.record(self.at)['silent']['told']), (1, 'unknown'))
 
     def test_a_silent_new_release_has_its_tries(self):
         releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})

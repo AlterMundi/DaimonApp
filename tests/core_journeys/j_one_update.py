@@ -69,6 +69,11 @@ U26. a unit that cannot be stopped: no file is put back under it, and run again
 U27. a Topic whose units name `current` and whose files name a release, started
     again between `use` and its crossing, runs the release of its files. A `use`
     that is refused, or that cannot tell systemd, leaves those units as they were.
+U28. a release that does not open, and the store is busy when the one before is
+    asked: it is not known, nothing stops it for good, there is one alert and
+    one message, and it opens in the one before once the store is free.
+U29. as U28, and the one before proves that it cannot take the Topic: it is
+    stopped, and one alert says why.
 U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
@@ -850,7 +855,55 @@ def u19():
         report('U19 one that the first crossing leaves stopped is counted, and crosses when it can', {'why': told['t61']['why']})
 
 
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23, 'U24': u24, 'U25': u25, 'U26': u26, 'U27': u27}
+def u28():
+    with host() as (x, h):
+        topics(x, h, 61)
+        h.instead('core-two', OPENED_NOT)
+        h.used('core-two')
+        wait('it is tried', lambda: (record(h, 't61').get('trying') or {}).get('tries'), 60)
+        x.j.admit('And now [fixture:reply=once it is free]', topic=61)
+        # No entry of it lives from here on: whoever asks finds its store held.
+        with contextlib.closing(rw.sqlite3.connect(h.state / 'daimon-t61/core/core.sqlite', timeout=30, isolation_level=None)) as held:
+            held.execute('PRAGMA locking_mode=EXCLUSIVE')
+            held.execute('BEGIN EXCLUSIVE')
+            wait('it is not known, five times in a row', lambda: (record(h, 't61').get('silent') or {}).get('times', 0) >= 5, 420)
+            wait('one alert', lambda: alerts(h, 'times in a row'), 60)
+            kept = record(h, 't61')
+            told, counts = status(h)
+            [post] = posts(x, 61, 'I cannot start')
+            [alert] = {v['summary'] for v in map(json.loads, h.alerts.read_text().splitlines()) if 'times in a row' in v['summary']}
+            assert 'The person was told' in alert and 'daimon-release use' in alert, alert
+            seen_ = {'stopped': counts['stopped'], 'refused': 'refused' in kept, 'why': 'locked' in kept['silent']['why'], 'told': kept['silent']['told'],
+                     'says': 'The person was told' in told['t61']['why'], 'alerts': alerts(h, 'times in a row'), 'answers': len(posts(x, 61, 'once it is free'))}
+            assert seen_ == {'stopped': 0, 'refused': False, 'why': True, 'told': True, 'says': True, 'alerts': [(1, 'open')], 'answers': 0}, (seen_, told, post)
+            held.execute('ROLLBACK')
+        wait('it goes on in the one before', lambda: (h.health('t61') or {}).get('release', {}).get('did_not_open'), 120)
+        wait('it answers', lambda: posts(x, 61, 'once it is free'), 40)
+        time.sleep(3)
+        after = {'answers': len(posts(x, 61, 'once it is free')), 'told': len(posts(x, 61, 'I cannot start')), 'ran': record(h, 't61')['ran'], 'silent': 'silent' in record(h, 't61')}
+        assert after == {'answers': 1, 'told': 1, 'ran': 'core-one', 'silent': False}, after
+        report('U28 a busy store is not known: the Topic is told once, is not left stopped, and opens when it is free', {**seen_, **after})
+
+
+def u29():
+    with host() as (x, h):
+        topics(x, h, 61)
+        h.instead('core-two', OPENED_NOT)
+        adapter = h.releases / 'core-one/bin/daimon-reference-adapter'
+        h.used('core-two')
+        wait('it is tried', lambda: (record(h, 't61').get('trying') or {}).get('tries'), 60)
+        adapter.rename(adapter.with_name('away'))
+        wait('it is stopped', lambda: record(h, 't61').get('refused') and not h.running('t61'), 90)
+        wait('one alert', lambda: alerts(h, 'did not open'), 30)
+        time.sleep(5)
+        told, counts = status(h)
+        kept = record(h, 't61')
+        assert kept['refused']['stopped'] and 'silent' not in kept and counts['stopped'] == 1 and not h.running('t61'), (kept, counts)
+        assert 'which it does not have' in told['t61']['why'] and alerts(h, 'did not open') == [(1, 'open')], (told, alerts(h, 'did not open'))
+        report('U29 a proved no stops the Topic, and says so', {'why': told['t61']['why']})
+
+
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23, 'U24': u24, 'U25': u25, 'U26': u26, 'U27': u27, 'U28': u28, 'U29': u29}
 
 if __name__ == '__main__':
     run_cases(CASES, 4)
