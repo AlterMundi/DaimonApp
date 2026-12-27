@@ -287,11 +287,18 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                      '{"local_turn":5}'),
                     (100, 99, 'status', 'turns', '9:completed', '2026-12-07T10:00:05.000Z', None, 'not json')]
             db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
-            named = {name: str(uuid.uuid4()) for name in ('crossed', 'withdrawn', 'back', 'held', 'foreign')}
+            named = {name: str(uuid.uuid4()) for name in ('crossed', 'withdrawn', 'back', 'held', 'foreign',
+                                                          'carried', 'taken', 'left', 'packet', 'given', 'kept')}
             db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', [
                 (named['crossed'], 'cancelled', '{"human_id":100,"new_core_journal":{"journal":"j"}}'),
                 (named['withdrawn'], 'cancelled', '{"human_id":100}'), (named['back'], 'queued', '{"human_id":100}'),
-                (named['held'], 'accepted', '{"human_id":100,"local_turn":22}'), (named['foreign'], 'queued', '{"human_id":101}')])
+                (named['held'], 'accepted', '{"human_id":100,"local_turn":22}'), (named['foreign'], 'queued', '{"human_id":101}'),
+                # Never sent themselves: their packets were accepted, natively taken in, and not.
+                *((named[name], 'retained_unsent', json.dumps({'human_id': 100, 'late_context': {'instruction': named[packet]}}))
+                  for name, packet in (('carried', 'packet'), ('taken', 'given'), ('left', 'kept'))),
+                (named['packet'], 'accepted', '{"human_id":100}'),
+                (named['given'], 'uncertain', '{"human_id":100,"native_input_accepted":true}'),
+                (named['kept'], 'retained_unsent', '{"human_id":100}')])
             db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) '
                            'VALUES(?,?,?,?,?,?,?,?)', rows)
         topics = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
@@ -311,15 +318,18 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                  for name, phase in (('crossed', 'cancelled'), ('withdrawn', 'cancelled'), ('back', 'cancelled'),
                                      ('withdrawn', 'retained_unsent'), ('held', 'retained_unsent'))])
         # The history stays as recorded; the instruction says where it stands.
-        stands = {named['crossed']: {'phase': 'cancelled', 'new_core': True, 'local_turn': None},
-                  named['withdrawn']: {'phase': 'cancelled', 'new_core': False, 'local_turn': None},
-                  named['back']: {'phase': 'queued', 'new_core': False, 'local_turn': None},
-                  named['held']: {'phase': 'accepted', 'new_core': False, 'local_turn': 22}}
+        stands = {named['crossed']: {'phase': 'cancelled', 'new_core': True, 'local_turn': None, 'carried': False},
+                  named['withdrawn']: {'phase': 'cancelled', 'new_core': False, 'local_turn': None, 'carried': False},
+                  named['back']: {'phase': 'queued', 'new_core': False, 'local_turn': None, 'carried': False},
+                  named['held']: {'phase': 'accepted', 'new_core': False, 'local_turn': 22, 'carried': False}}
         told = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
         self.assertEqual(told['instructions'], stands)
         self.assertEqual([set(item['doc']) for item in told['items']], [{'instruction', 'phase'}] * 5)
         asked = '/api/gateway/v1/stream?instructions='
-        alone = valid('streamInstructions', self.client.get(asked + ','.join(named.values()), headers=self.owner).json())
+        late = self.provider.instructions_now(named[name] for name in ('carried', 'taken', 'left', 'held'))
+        self.assertEqual({name: late[named[name]]['carried'] for name in ('carried', 'taken', 'left', 'held')},
+                         {'carried': True, 'taken': True, 'left': False, 'held': False})
+        alone = valid('streamInstructions', self.client.get(asked + ','.join([*stands, named['foreign']]), headers=self.owner).json())
         self.assertEqual(alone, {'schema': 'daimon.gateway-stream/v1', 'instructions': stands})
         self.assertEqual(self.client.get(asked + named['back']).status_code, 401)
         for refused in ('', 'x', named['back'] + ',', ','.join([named['back']] * 129), named['back'] + '&after=1',

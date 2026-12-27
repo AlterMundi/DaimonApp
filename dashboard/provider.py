@@ -804,13 +804,16 @@ class Provider:
     INSTRUCTION_READ = 128  # An address of that many identities stays under 5 KiB.
 
     def instructions_now(self, named, db=None):
-        """Where these instructions of the paired owner stand: {id: {phase, new_core, local_turn}}.
+        """Where these instructions of the paired owner stand: {id: {phase, new_core, local_turn, carried}}.
 
         The instruction is the only source of an original's current status:
         the stream records each phase once, so its last one may be past, and
         Gateway can clear or change the turn it is bound to.
         new_core: Gateway handed the original to the new core. It settles it
         as cancelled and keeps the receipt in `new_core_journal`; it was sent.
+        carried: a later packet took in the original that was never sent
+        itself. Gateway decides it in Store::late_context_status, one original
+        at a time; this reads the same receipt and packet for a whole page.
         """
         named = sorted({value for value in named if isinstance(value, str)})
         if not named:
@@ -818,9 +821,13 @@ class Provider:
         if db is None:
             with closing(readonly(self.receiver['db_path'])) as db:
                 return self.instructions_now(named, db)
-        return {row[0]: {'phase': row[1], 'new_core': bool(row[2]), 'local_turn': row[3]} for row in db.execute(f'''SELECT id,phase,
-            json_type(doc,'$.new_core_journal') IS 'object',json_extract(doc,'$.local_turn') FROM interaction_instructions
-            WHERE id IN ({','.join('?' * len(named))}) AND json_extract(doc,'$.human_id')=?''', (*named, self.human))}
+        return {row[0]: {'phase': row[1], 'new_core': bool(row[2]), 'local_turn': row[3], 'carried': bool(row[4])}
+                for row in db.execute(f'''SELECT i.id,i.phase,json_type(i.doc,'$.new_core_journal') IS 'object',
+            json_extract(i.doc,'$.local_turn'),EXISTS(SELECT 1 FROM interaction_instructions p
+                WHERE p.id=json_extract(i.doc,'$.late_context.instruction')
+                  AND (p.phase='accepted' OR json_extract(p.doc,'$.native_input_accepted')=1))
+            FROM interaction_instructions i WHERE i.id IN ({','.join('?' * len(named))})
+              AND json_extract(i.doc,'$.human_id')=?''', (*named, self.human))}
 
     def routed_now(self, routes):
         return self.instructions_now(route.get('instruction') for route in routes if isinstance(route, dict))

@@ -402,12 +402,17 @@
               "integer",
               "null"
             ]
+          },
+          "carried": {
+            "description": "It was never sent itself, and a later packet that was taken in carried it. It does not say that it was answered.",
+            "type": "boolean"
           }
         },
         "required": [
           "phase",
           "new_core",
-          "local_turn"
+          "local_turn",
+          "carried"
         ],
         "additionalProperties": false
       }

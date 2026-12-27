@@ -91,7 +91,7 @@
 
   // Whether a status can still change. It can without a new event: the stream
   // records each phase once.
-  const unsettled = (now) => now.new_core || now.phase === "uncertain" || WAITING.has(now.phase);
+  const unsettled = (now) => now.new_core || !now.carried && (now.phase === "uncertain" || WAITING.has(now.phase));
 
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
@@ -101,7 +101,9 @@
   //
   // The events are the history: what was natively accepted, how turns ended and
   // the replies. Where an instruction stands now (phase, new core, the turn it
-  // is bound to) comes only from instructions, as the provider reads it.
+  // is bound to, whether a later packet carried it) comes only from
+  // instructions, as the provider reads it. What comes later in the topic
+  // decides the place of an original with an instruction, never its status.
   function thread(events, instructions = new Map()) {
     const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set(), handoffTurns = new Set();
     let lastReply = 0, lastAck;
@@ -200,10 +202,14 @@
       const now = instructions.get(original.instruction);
       // The new core has it: it was sent, and what answers it is told there.
       if (now) original.phase = now.new_core ? undefined : now.phase;
-      // Only an original without an instruction keeps the turn of its history.
-      if (original.instruction) original.turn = key(now?.local_turn);
-      // An acceptance in a turn it is no longer bound to is past.
-      if (original.instruction && original.accepted_turn !== original.turn) original.native_accepted = false;
+      // Only an original without an instruction keeps the turn and the phase of
+      // its history, and is told as answered by a later reply: nothing else says it.
+      if (original.instruction) {
+        original.turn = key(now?.local_turn);
+        original.input_phase = undefined;
+        // An acceptance in a turn it is no longer bound to is past.
+        if (original.accepted_turn !== original.turn) original.native_accepted = false;
+      }
       if (original.turn !== undefined && !byTurn.has(original.turn)) byTurn.set(original.turn, []);
       byTurn.get(original.turn)?.push(original);
       const phase = original.phase, turn = original.turn;
@@ -228,21 +234,20 @@
         continue;
       }
       let waiting = WAITING.has(phase) || (running && (phase === "accepted" || phase === "uncertain"));
-      // Gateway can carry an unsent original into a later turn as late
-      // context: a later reply means it no longer waits.
-      if (phase === "retained_unsent" && lastReply > original.seq) waiting = false;
-      if (waiting && turn !== undefined && replyTurns.has(turn)) waiting = false;
-      original.pending = waiting;
+      if (now?.carried || turn !== undefined && replyTurns.has(turn)) waiting = false;
+      // What still waits comes last, except an unsent original the
+      // conversation left behind: it keeps its place and its label.
+      original.pending = waiting && !(phase === "retained_unsent" && lastReply > original.seq);
       if (phase && (waiting || SETTLED_LABELS.has(phase))) original.portable_phase = phase;
       if (phase === "uncertain" && !waiting) original.unconfirmed = true;
       // The visible lifecycle of a human original, as its Telegram reactions:
       // received by the Gateway, natively accepted (the model is preparing its
       // reply), then done once answered, failed when its turn ended without an
       // answer, or held while retained unsent for capacity or a usage limit.
-      const answered = turn !== undefined ? replyTurns.has(turn) : !waiting && lastReply > original.seq;
+      const answered = turn !== undefined ? replyTurns.has(turn) : !original.instruction && !waiting && lastReply > original.seq;
       if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
         const status = turn !== undefined ? turnStatus.get(turn) : undefined;
-        original.receipt = now?.new_core ? "received"
+        original.receipt = now?.new_core || now?.carried ? "received"
           : answered ? "done"
           : HELD_PHASES.has(phase) || HELD_PHASES.has(original.input_phase) ? "held"
           : FAILED_TURNS.has(status) ? "failed"
@@ -285,7 +290,7 @@
         if (topic === undefined) continue;
         open.delete(id);
         if (unsettled(now)) open.add(id);
-        if (known?.phase === now.phase && known.new_core === now.new_core && known.local_turn === now.local_turn) continue;
+        if (known?.phase === now.phase && known.new_core === now.new_core && known.local_turn === now.local_turn && known.carried === now.carried) continue;
         index(topic).version++;
         changed.add(topic);
       }

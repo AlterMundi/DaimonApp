@@ -293,11 +293,13 @@ sequence (`before=0`: the newest events), still oldest first, with `before`
 (the page's first sequence) and `earlier` (older events exist); `after` and
 `more` keep their meaning, so a client follows from that page's `after`.
 `before` and a non-zero `after` together are refused. `instructions` tells where
-the instructions a page names stand now, as `{ID: {phase, new_core, local_turn}}`:
+the instructions a page names stand now, as `{ID: {phase, new_core, local_turn, carried}}`:
 the events are the history and record each phase once, so their last phase may
 be past. `new_core` means that the new core took the original; it was sent,
 although this engine settles it as `cancelled`. `local_turn` is the turn it is
-bound to now, or null. `?instructions=ID,ID` (at most
+bound to now, or null. `carried` means that it was never sent itself and that
+a later packet that was taken in carried it (`Store::late_context_status`); it
+does not say that it was answered. `?instructions=ID,ID` (at most
 128) returns only that, for instructions already read. `topic` is the owner's
 topic identity when the event's session is one of the owner's bindings. It has
 the permission of `original.list` and reads the journal read-only. The owner
@@ -326,7 +328,10 @@ the integrating conversation's stream; selecting a topic makes no network read.
   from there too; a turn's status decides whether an accepted original still
   waits), and only originals that still wait last. An original whose ended
   turn left delivery uncertain keeps its place and label; an unsent original
-  followed by a later reply was carried as late context and waits for nothing.
+  that a later packet carried shows as received and waits for nothing; one that
+  was not carried stays held, and keeps its place once later replies follow it.
+  Nothing that comes later in the topic changes the status of an original with
+  an instruction.
   Authored originals (goal rounds, session returns), other topics and the
   integrating conversation's own items are hidden. A trailing Coverage
   declaration is metadata, as in the per-topic reader. At most 60 messages

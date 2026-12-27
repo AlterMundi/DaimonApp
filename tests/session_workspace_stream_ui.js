@@ -29,7 +29,7 @@ function journal(){
 
 // Where each instruction stands: as last recorded, unless told otherwise.
 const standing=(events,told={})=>Object.fromEntries(events.filter(event=>event.source==='interaction_instructions'&&event.doc.phase)
-  .map(event=>[event.doc.instruction,{phase:event.doc.phase,new_core:false,local_turn:event.doc.local_turn,...told[event.doc.instruction]}]));
+  .map(event=>[event.doc.instruction,{phase:event.doc.phase,new_core:false,local_turn:event.doc.local_turn,carried:false,...told[event.doc.instruction]}]));
 const topicThread=(events,told)=>IntegratorStream.thread(events,new Map(Object.entries(standing(events,told))));
 
 // stream.events over HTTP: after (oldest first, more) and the additive
@@ -118,7 +118,7 @@ if(require.main===module)(async()=>{
   const thread=rendered(view);
   assert.deepEqual(thread[4],['user','Old question in a failed turn','unconfirmed','delivery:uncertain']);
   assert.deepEqual(thread.at(-1),['user','Waiting question','pending','delivery:queued']);
-  assert.deepEqual(thread[6],['user','Are you there?','history',null],'An original carried into a later turn waits for nothing');
+  assert.deepEqual(thread[6],['user','Are you there?','history','delivery:retained_unsent'],'An unsent original stays held where it was written');
   assert.equal(thread[8][1],'Second answer','The Coverage declaration is metadata');
   assert.equal(view.byLabel('Selected session messages').children.filter(box=>box.dataset.sessionAnswer).length,4);
   // Another topic is the same filter; the composer follows the selection.
@@ -353,6 +353,51 @@ if(require.main===module)(async()=>{
     }
     await step({...rest,three:queued,four:[false,'rejected',undefined],five:received},'Each as it stands');
     Date.now=clock;
+    // Status and receipt of an original with an instruction depend only on its
+    // map entry and on its own turn: whatever else the history gains, they stay.
+    {
+      const j=journal(),told={};let now=clock();Date.now=()=>now;
+      const entries=[];
+      for(const phase of ['queued','submitting','steering','retained_unsent','accepted','uncertain','rejected','cancelled'])
+        for(const extra of [{},{new_core:true},{carried:true}])for(const local_turn of [null,'ended','failed','running'])entries.push({phase,...extra,local_turn});
+      const turns={ended:501,failed:502,running:503};
+      for(const [name,turn] of Object.entries(turns)){j.turn('b',turn,'running');if(name!=='running')j.turn('b',turn,name==='ended'?'completed':'failed');}
+      entries.forEach((entry,n)=>{
+        j.original('b','e'+n,'e'+n,{channel:'conversation'});j.instruction('b','e'+n,'queued');j.instruction('b','e'+n,'submitting',400);
+        told['i-e'+n]={...entry,local_turn:turns[entry.local_turn]??null};
+      });
+      const page=IntegratorStream.create({api:async route=>JSON.parse(JSON.stringify(server(j.events,[],told)(route)))});
+      const all=thread=>Object.fromEntries(thread.filter(item=>/^e\d/.test(item.text)).map(item=>[item.text,[item.portable_phase,item.receipt,item.unconfirmed]]));
+      await page.initial();await page.backfill();
+      const before=all(page.thread('b'));
+      assert.equal(Object.keys(before).length,entries.length);
+      const later=[
+        ()=>j.reply('b',400,'Answer of the turn they left'),()=>j.turn('b',400,'failed'),
+        ()=>j.reply('b',600,'Answer of another turn'),
+        ()=>j.console('b',601,'Console answer',9001),
+        ()=>j.add('b','reply','audit_log','n1','#Game: saved and retried.',{kind:'original_notice',notice:true,local_turn:null}),
+        ()=>j.add('b','reply','core_deliveries','100/100:7/d-9','Core answer',{delivery:'d-9',engine:'new',kind:'answer',local_turn:'t-1'}),
+        ()=>{j.original('b','other','Another message',{channel:'conversation'});j.instruction('b','other','accepted',602);j.reply('b',602,'Its answer');},
+        ()=>j.instruction('b','e0','retained_unsent',400),
+      ];
+      for(const add of later){
+        add();now+=30000;await page.follow();
+        assert.deepEqual(all(page.thread('b')),before,'Open page: '+add);
+        assert.deepEqual(all(topicThread(j.events,told)),before,'Fresh page: '+add);
+      }
+      const at=(phase,extra,turn)=>before['e'+entries.findIndex(e=>e.phase===phase&&e.local_turn===turn&&!!e.carried===!!extra.carried&&!!e.new_core===!!extra.new_core)];
+      assert.deepEqual(at('retained_unsent',{},null),['retained_unsent','held',undefined],'Not carried: held');
+      assert.deepEqual(at('retained_unsent',{carried:true},null),[undefined,'received',undefined],'Carried: received, not answered');
+      assert.deepEqual(at('retained_unsent',{carried:true},'failed'),[undefined,'received',undefined]);
+      // Its place may change, and its map entry changes what it says.
+      const held='e'+entries.findIndex(e=>e.phase==='retained_unsent'&&!e.carried&&!e.new_core&&e.local_turn===null);
+      assert.equal(page.thread('b').find(item=>item.text===held).pending,false,'Held where it was written');
+      told['i-'+held]={phase:'retained_unsent',local_turn:null,carried:true};
+      now+=30000;await page.follow();
+      assert.deepEqual(all(page.thread('b')),{...before,[held]:[undefined,'received',undefined]},'Only the one whose entry changed');
+      assert.deepEqual(all(topicThread(j.events,told)),all(page.thread('b')));
+      Date.now=clock;
+    }
     // Many waiting: one bounded read at a time, the longest unread first.
     const many=journal(),asked=[];
     for(let n=0;n<300;n++){many.original('b','m'+n,'m'+n);many.instruction('b','m'+n,'queued');}
