@@ -337,6 +337,19 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             told = self.provider.instructions_now(expected, db)
         self.assertEqual(told, expected)
 
+    def test_an_original_names_its_route_and_every_retry(self):
+        named = {name: str(uuid.uuid4()) for name in ('route', 'one', 'two')}
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT,session_id INTEGER)')
+            db.executemany('INSERT INTO interaction_instructions(id,phase,doc) VALUES(?,?,?)', [
+                (named['route'], 'accepted', '{"human_id":100}'), (named['one'], 'retained_unsent', '{"human_id":100}'),
+                (named['two'], 'retained_unsent', json.dumps({'human_id': 100, 'late_context': {'instruction': named['route']}}))])
+        told = self.provider.input_instructions(
+            {'routing': None, 'recoveries': [{'instruction': named['one']}, {'instruction': named['two']}]},
+            {'routing': {'instruction': named['route']}}, {'recoveries': None})
+        self.assertEqual({ident: now['status'] for ident, now in told.items()},
+                         {named['route']: 'accepted', named['one']: 'retained_unsent', named['two']: 'carried'})
+
     def test_a_telegram_message_names_the_instruction_of_its_own_topic(self):
         own, routed, other = (str(uuid.uuid4()) for _ in range(3))
         with closing(sqlite3.connect(self.db)) as db, db:

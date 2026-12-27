@@ -848,11 +848,15 @@ class Provider:
     def routed_now(self, routes):
         return self.instructions_now(route.get('instruction') for route in routes if isinstance(route, dict))
 
+    def input_instructions(self, *values):
+        """Every instruction an original names: its route and each one it could be tried again with."""
+        return self.routed_now(route for value in values for route in (value.get('routing'), *(value.get('recoveries') or [])))
+
     def input_now(self, value):
         """The receipt of a written original. A failed read here says nothing about the writing."""
         value = self.decorate_input(value)
         try:
-            value['instructions'] = self.routed_now([value.get('routing')])
+            value['instructions'] = self.input_instructions(value)
         except (sqlite3.Error, OSError):
             pass
         return value
@@ -866,12 +870,12 @@ class Provider:
         for item in page['items']:
             self.decorate_input(item,page.get('routing_choices'),page['entry_binding'],page['binding'])
             self.retire_voice_capture(item, page["entry_binding"])
-        page['instructions'] = self.routed_now(item.get('routing') for item in page['items'])
+        page['instructions'] = self.input_instructions(*page['items'])
         return page
 
     def conversation_input_status(self, ident):
         value = self.decorate_input(self.presentation(f'input status {self.input_id(ident)}'))
-        value['instructions'] = self.routed_now([value.get('routing')])
+        value['instructions'] = self.input_instructions(value)
         self.retire_voice_capture(value)
         return value
 

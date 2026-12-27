@@ -900,7 +900,7 @@ window.Conversation = (() => {
       }
       // Whatever read said it, every message it is about says it now.
       if(changed.size)for(const card of inputs.values())
-        if(changed.has(card.value.routing?.instruction??card.value.instruction))showStatus(card);
+        if([card.value,card.value.routing,...(card.value.recoveries||[])].some(named=>changed.has(named?.instruction)))showStatus(card);
       return value;
     }
     function showStatus(card) {
@@ -912,8 +912,9 @@ window.Conversation = (() => {
     }
     // The one status of an original, for every place that shows it.
     const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);
-    // The new core or a later packet has it: no earlier trouble of its own delivery stands.
-    const sentOn=route=>["taken","carried"].includes(statusOf(route));
+    // A usage limit or a declined tool explains why it was not delivered: it is
+    // told only while that is where the original stands.
+    const undelivered=route=>[undefined,"retained_unsent","uncertain","rejected"].includes(statusOf(route));
     const compose = $("#conversation-compose"), draft = $("#conversation-message"), send = $("#conversation-send");
     const runtimeSummary=$("#conversation-runtime");
     function syncRuntimeSummary(){
@@ -1044,8 +1045,8 @@ window.Conversation = (() => {
     const savedWaiting=value=>value.routing ? statusOf(value.routing)==="queued" : ["retained","queued"].includes(value.phase);
     const contextUnavailable=route=>statusOf(route)==="retained_unsent" && route.context_unavailable;
     const goalControlUnavailable=route=>statusOf(route)==="retained_unsent" && route.goal_control_unavailable;
-    const limitOf=value=>!sentOn(value.routing)&&(value.subscription_limit||value.routing?.subscription_limit)||undefined;
-    const toolDeclined=route=>!sentOn(route)&&route?.native_tool_declined;
+    const limitOf=value=>undelivered(value.routing)&&(value.subscription_limit||value.routing?.subscription_limit)||undefined;
+    const toolDeclined=route=>undelivered(route)&&route?.native_tool_declined;
     const nativeToolDeclinedText="A tool request was declined and the session ended without a reply. Your message is saved.";
     function inputNotice(value){
       if(savedWaiting(value))return composerNotice('',false);
@@ -1059,7 +1060,7 @@ window.Conversation = (() => {
     // A Telegram message says its delivery on itself, beside the phase of its input.
     const telegramText=value=>{
       const route={instruction:value.instruction,phase:value.portable_phase};
-      return sentOn(route) ? portableDeliveryText(statusOf(route)) : portableDeliveryText(statusOf(route),value.native_tool_declined,value.subscription_limit);
+      return undelivered(route) ? portableDeliveryText(statusOf(route),value.native_tool_declined,value.subscription_limit) : portableDeliveryText(statusOf(route));
     };
     const portableDeliveryText = (phase,toolDeclined,limit) => limit ? subscriptionLimitText(limit) : toolDeclined ? nativeToolDeclinedText : ({
       queued:"Saved · waiting for the session",
@@ -1097,7 +1098,7 @@ window.Conversation = (() => {
       if(toolDeclined(route))return `#${route.label}: ${nativeToolDeclinedText}`;
       if(goalControlUnavailable(route))return `#${route.label}: This Claude session could not apply the goal control. Use /goal to check its status.`;
       if(contextUnavailable(route))return `#${route.label}: Your message is saved. Claude Code could not recover the earlier context it needs.`;
-      if(route.subscription_limit&&!sentOn(route))return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
+      if(route.subscription_limit&&undelivered(route))return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
       if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[statusOf(route)]||"control outcome retained.");
       return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",received:"sent to this session. Work may continue.",taken:"sent to this session. Work may continue.",carried:"received as context; not sent as a separate request.",unknown:"its status is not known here.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[statusOf(route)]||"route retained; inspect its current state.");
     }
@@ -1222,8 +1223,10 @@ window.Conversation = (() => {
     }
     function savedRecovery(card) {
       if(card.value.retired)return null;
+      // Gateway tries again only what it holds unsent, each instruction for itself.
+      const route=card.value.routing;
       return (card.value.recoveries||[]).find(r=>r.instruction &&
-        !(card.value.routing?.instruction===r.instruction && ["accepted","received","taken","carried"].includes(statusOf(card.value.routing))));
+        [undefined,"retained_unsent"].includes(statusOf(route?.instruction===r.instruction?route:r)));
     }
     function renderRetry(card) {
       const recovery=savedRecovery(card);
@@ -1505,7 +1508,6 @@ window.Conversation = (() => {
       if(typeof value.preview==="string" && value.preview!==card.value.preview){
         card.originalText=undefined;card.originalOffset=undefined;card.autoRevision=undefined;
       }
-      if(card.value.portable_phase==="accepted")value={...value,portable_phase:"accepted"};
       card.value = {...card.value, ...value};
       messageTime(card.time,card.value.received_at);
       if(card.fileList)card.fileList.remove();

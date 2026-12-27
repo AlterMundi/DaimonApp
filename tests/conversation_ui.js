@@ -96,7 +96,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       const id=decodeURIComponent(url.pathname.split('/').at(-2)),original=originals.get(id)||telegramOriginals.get(id);
       requests.push({trace:id,body});
       return {schema:'telecodex.conversation-trace/v1',id,text:original.longTrace?original.text.slice(0,2):original.text,text_next_offset:original.longTrace?2:null,phase:original.phase,read_only:true,
-        ...(original.stands?{instructions:{[original.routing.instruction]:original.stands}}:{}),
+        ...(original.stands?{instructions:{[original.routing.instruction]:original.stands}}:original.instructions?{instructions:original.instructions}:{}),
         routes:[{label:'Alpha',instruction:original.stands?original.routing.instruction:'retained-instruction',requests:['parent-request'],relation:{kind:'amends'},transport_phase:original.stands?original.routing.phase:'accepted',forwarded_original:'Exact correction <script>literal</script>',target_available:true,results:[]}],
         evidence:'Receiver-retained original; native acceptance is not incorporation.'};
     }
@@ -2348,7 +2348,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       "a word of a later provider":["its status is not known here.","Saved · its status is not known here"],
     };
     assert.deepEqual(Object.keys(said).slice(0,-1).sort(),[...STATUSES].sort());
-    const waiting=["queued","submitting","steering"],settled=["accepted","received","taken","carried"];
+    const waiting=["queued","submitting","steering"],undelivered=["retained_unsent","uncertain","rejected"];
     const phases=STATUSES.slice(3),limit={window:null,resets_at:null},limited=/reached its usage limit/;
     for(const [word,[route,telegram]] of Object.entries(said))for(const phase of phases){
       const why=`${word} against ${phase}`,shown={},ui=boot(false,true,{companion:shown}),panel=boot(),stands={status:word,local_turn:null};
@@ -2371,14 +2371,15 @@ function boot(readOnly=false,standalone=false,options={}) {
       path.open=true;await path.children[3].handlers.click();
       assert.equal(path.children[2].children[1].children[1].textContent,text,"Routing path: "+why);
       const retry=inside(saved,n=>n.textContent==="Try again with #Alpha");
-      assert.equal(!!retry,!settled.includes(word),"Recovery: "+why);
+      assert.equal(!!retry,word==="retained_unsent","Recovery: "+why);
       assert.equal(shown.routing,waiting.includes(word),"Activity: "+why);
-      // Its own earlier trouble is told, unless it was sent some other way.
-      const sent=["taken","carried"].includes(word);
-      ui.originals.set("placed",{...original,routing:{...original.routing,subscription_limit:limit}});
-      ui.telegramOriginals.set("telegram:7",{...written,subscription_limit:limit});await ui.ui.refresh();
-      for(const [now,plain] of [[status.textContent,text],[bubble.textContent,telegram]])
-        if(sent)assert.equal(now,plain,"Limit: "+why);else assert.match(now,limited,"Limit: "+why);
+      // Why it was not delivered is told only while it stands undelivered.
+      for(const [notice,reason] of [[{native_tool_declined:false,subscription_limit:limit},limited],[{subscription_limit:null,native_tool_declined:true},/session ended without a reply/]]){
+        ui.originals.set("placed",{...original,routing:{...original.routing,...notice}});
+        ui.telegramOriginals.set("telegram:7",{...written,...notice});await ui.ui.refresh();
+        for(const [now,plain] of [[status.textContent,text],[bubble.textContent,telegram]])
+          if(undelivered.includes(word))assert.match(now,reason,"Notice: "+why);else assert.equal(now,plain,"Notice: "+why);
+      }
       ui.ui.stop();panel.ui.stop();
     }
     // A recording's confirmation is a read like any other.
@@ -2399,6 +2400,24 @@ function boot(readOnly=false,standalone=false,options={}) {
       const path=deep(card,n=>n.className==="routing-trace");path.open=true;await path.children[3].handlers.click();
       assert.match(card.children[1].textContent,/received as context/);
       assert.equal(again.hidden,true,"Nothing is left to try again");read.ui.stop();
+    }
+    // A message without a direct route: each place it could be tried again
+    // with stands for itself.
+    {
+      const sent=boot(),recoveries=[{instruction:"i-one",label:"Alpha"},{instruction:"i-two",label:"Beta"}];
+      const say=async(one,two)=>{sent.originals.set("sent",{id:"sent",text:"Sent",binding:"fixture",sequence:1,phase:"accepted",recoveries,
+        instructions:{"i-one":{status:one},"i-two":{status:two}}});await check.handlers.click();};
+      sent.originals.set("sent",{id:"sent",text:"Sent",binding:"fixture",sequence:1,phase:"accepted",recoveries});await sent.ui.refresh();
+      const card=sent.nodes.get("#conversation-inputs").children[0],deep=(from,test)=>{for(const n of from.children||[]){if(test(n))return n;const found=deep(n,test);if(found)return found;}};
+      const again=deep(card,n=>n.textContent==="Try again with #Alpha"),check=deep(card,n=>/^Check/.test(n.textContent)&&n.handlers?.click);
+      await say("retained_unsent","retained_unsent");assert.equal(again.textContent,"Try again with #Alpha");
+      await say("carried","retained_unsent");assert.equal(again.hidden,false);assert.equal(again.textContent,"Try again with #Beta","The other one still waits");
+      const path=deep(card,n=>n.className==="routing-trace");path.open=true;
+      sent.originals.set("sent",{...sent.originals.get("sent"),instructions:{"i-two":{status:"carried"}}});await path.children[3].handlers.click();
+      assert.equal(again.hidden,true,"The routing path alone says it");
+      await say("carried","taken");assert.equal(again.hidden,true);
+      await again.handlers.click();assert.equal(sent.recoveryPosts.length,0,"Nothing is sent again");
+      sent.ui.stop();
     }
     // A read that started earlier and ends later does not undo a newer one.
     const late=boot(),routing={target:{thread_id:7},label:"Alpha",instruction:"i-late",phase:"queued"};
@@ -2426,8 +2445,7 @@ function boot(readOnly=false,standalone=false,options={}) {
         "const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);",
         "const route={instruction:value.instruction,phase:value.portable_phase};",
         /^if\(value\.routing && \(!card\.value\.routing \|\| \(value\.routing\.phase==="accepted" && /,
-        /^else if\(card\.value\.routing\.phase==="accepted"\)value=/,
-        'if(card.value.portable_phase==="accepted")value={...value,portable_phase:"accepted"};'],
+        /^else if\(card\.value\.routing\.phase==="accepted"\)value=/],
     };
     const found=[];
     for(const file of fs.readdirSync("dashboard/web").filter(name=>name.endsWith(".js")))
