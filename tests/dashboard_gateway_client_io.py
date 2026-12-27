@@ -337,6 +337,21 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             told = self.provider.instructions_now(expected, db)
         self.assertEqual(told, expected)
 
+    def test_a_session_was_last_active_when_the_stream_last_took_a_message(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.row_factory = sqlite3.Row
+            self.assertEqual(self.provider.stream_activity(db, [2]), {}, 'A Gateway without the stream')
+            db.execute("""CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY,human_id INTEGER,session_id INTEGER,
+                kind TEXT,source TEXT,at TEXT)""")
+            db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,at) VALUES(?,?,?,?,?)', [
+                (100, 2, 'original', 'interaction_sources', '2026-12-07T10:00:00.000Z'),
+                (100, 2, 'reply', 'core_deliveries', '2026-12-07T11:00:00.000Z'),
+                (100, 2, 'status', 'core_turns', '2026-12-07T12:00:00.000Z'),
+                (100, 3, 'status', 'core_turns', '2026-12-07T12:00:00.000Z'),
+                (101, 1, 'original', 'core_originals', '2026-12-07T12:00:00.000Z')])
+            told = self.provider.stream_activity(db, [1, 2, 3])
+        self.assertEqual(told, {2: 1796641200.0}, 'A status is not activity, nor is what another person wrote')
+
     def test_an_original_names_its_route_and_every_retry(self):
         named = {name: str(uuid.uuid4()) for name in ('route', 'one', 'two')}
         with closing(sqlite3.connect(self.db)) as db, db:

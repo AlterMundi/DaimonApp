@@ -419,6 +419,7 @@ class Provider:
             owned=[v for v in inventory['items'] if v['human']==self.human and v['session'] not in archived]
             if inventory['truncated']:
                 raise ProviderUnavailable('Session inventory exceeds qualified bound')
+            told=self.stream_activity(db,[v['session'] for v in owned])
             quota=observed_codex_weekly(db,directory)
             def runtime_view(runtime):
                 if not isinstance(runtime,dict):
@@ -467,11 +468,12 @@ class Provider:
                          'error':None,'marker':'⚙' if execution=='working' else ''}
                 items.append({'id':ident,'topic_ref':self.logical_topic_ref(self.human,row['session'],chat,topic),
                     'runtime':runtime,'audio_key':row['key'],'title':row['title_summary'] or 'Untitled session',
-                    'last_activity_at':row['last_observed_conversation_at'],'observed_at':row['observed_at'],
+                    'last_activity_at':max((at for at in (row['last_observed_conversation_at'],told.get(row['session'])) if at),default=None),'observed_at':row['observed_at'],
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
                     'human_action_pending':bool(requests and requests['pending']) or row['waiting_for_human'] is True,
                     'results_review':'unknown','result_available':available,'destination':destinations.get(row['key']),
-                    'view_available':portable_view,
+                    # The stream has its conversation: it can be read without a destination.
+                    'view_available':portable_view or row['session'] in told,
                     'result_revision':result_revision(latest_result[0]) if latest_result else None,
                     'latest_reply':entry_latest if chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id'] else latest_replies.get(row['key']),
                     'background':background_work(row.get('background')),
@@ -971,6 +973,19 @@ class Provider:
 
     STREAM = 'daimon.gateway-stream/v1'
     STREAM_PAGE = 256
+
+    def stream_activity(self, db, sessions):
+        """When the stream last took a message or a reply of each session, whichever engine wrote it."""
+        told = {}
+        try:
+            for session in sessions:
+                row = db.execute("""SELECT at FROM integrator_stream WHERE human_id=? AND session_id=?
+                    AND kind IN ('original','reply') ORDER BY seq DESC LIMIT 1""", (self.human, session)).fetchone()
+                if row:
+                    told[session] = timestamp(row[0])
+        except sqlite3.OperationalError:  # A Gateway without the stream: only its own activity is known.
+            return {}
+        return told
 
     def integrator_stream(self, after=0, limit=STREAM_PAGE, before=None):
         """stream.events: the paired owner's integrator stream after a sequence.

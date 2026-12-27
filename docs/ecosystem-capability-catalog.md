@@ -498,7 +498,7 @@ Counts: keep 198, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 1
 
 | id | scenario (Given / When / Then) | owner | class | basis | gate | test scenarios (do not count) | open | production | status | used | set | decision |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| app-sessions-miniapp | Given an owner in Telegram, when they open the sessions Mini App, then they see and pick their conversations | DaimonApp | keep | P | ecosystem | — | — |
+| app-sessions-miniapp | Given an owner in Telegram, when they open the sessions Mini App, then they see and pick their conversations: the last 24 hours follow the later activity of either engine, and every topic the stream has a message of opens, read only while it has no destination | DaimonApp | keep | P | ecosystem | `tests/session_workspace_stream_ui.js`<br>`tests/dashboard_gateway_client_io.py` | — |
 | app-conversation-surface | Given a session, when the human types in DaimonApp, then the message reaches the native conversation and the reply streams back | DaimonApp | keep | P | ecosystem | — | — |
 | app-home-auth | Given a paired human, when they sign in through the Home, then owner access is granted only to their pair | Homes / access | keep | P | ecosystem | — | — |
 | app-files | Given a conversation, when files are attached or produced, then they are listed and downloadable | DaimonApp | keep | P | ecosystem | — | — |

@@ -13,8 +13,11 @@
 })(typeof window !== "undefined" ? window : globalThis, ({ status: standing }) => {
   const SCHEMA = "daimon.gateway-stream/v1";
   const PAGE = 256;
-  // The stream keeps at most 4000 characters of an event's text.
+  // The stream keeps at most 4000 characters of an event's text. The history
+  // the page can read has the rest, but not of what the new core wrote.
   const TEXT_BOUND = 4000;
+  const rest = ({ source, text }) => (text || "").length < TEXT_BOUND ? { more: false }
+    : source.startsWith("core_") ? { more: false, cut: true } : { more: true };
   // How often instructions that can still change are read again, and how many.
   const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
@@ -116,7 +119,7 @@
       const text = typeof event.text === "string" ? event.text : "";
       if (!text.trim()) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "user", text, timestamp: event.at, more: text.length >= TEXT_BOUND };
+        role: "user", text, timestamp: event.at, ...rest(event) };
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
       if (event.source === "core_originals") item.core = true;
@@ -182,7 +185,7 @@
       const text = visibleAnswer(event.text);
       if (!text.trim()) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "assistant", text, timestamp: event.at, more: (event.text || "").length >= TEXT_BOUND };
+        role: "assistant", text, timestamp: event.at, ...rest(event) };
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.

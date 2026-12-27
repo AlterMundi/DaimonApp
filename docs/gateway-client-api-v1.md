@@ -347,7 +347,14 @@ the integrating conversation's stream; selecting a topic makes no network read.
 - **Exact events on demand.** Listen, Continue reading (an event keeps 4000
   characters) and the reply to the latest request question resolve the
   message in the per-topic history (`interaction/sessions/{id}`) only when
-  pressed, and then use its existing part reads and Listen source.
+  pressed, and then use its existing part reads and Listen source. That
+  history does not have what the new core wrote: a message of it that fills the
+  4000 characters says that it is cut, and offers no Continue reading.
+- **What opens.** A topic opens when it has a destination or when the stream has
+  a message or a reply of it, also one born in the new core, which has no
+  per-topic history; without a destination it is read only. Its last activity,
+  for the order and the 24 hours of the list, is the later of the observed
+  conversation and the stream's last message or reply; a status is not activity.
 - **Compatibility.** The Raw view, and every topic view when `stream.events` is
   unavailable (an older Gateway or dashboard, a refused or invalid page),
   keep the per-topic history reads. The composer's "To <topic>" destination

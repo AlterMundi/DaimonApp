@@ -233,6 +233,32 @@ if(require.main===module)(async()=>{
   assert.deepEqual(Object.fromEntries(log(marked).children.filter(box=>box.dataset.role==='user')
     .map(box=>[box.children[1].textContent,box.dataset.receipt])),{'Portable question':'working','Codex question':'received'});
 
+  // A topic born in the new core: no destination and no per-topic history. It
+  // opens from the stream, read only, and a cut answer says where the rest is.
+  {
+    const c=journal(),topicId='8'.repeat(24);
+    const core=(kind,key,text,doc)=>c.add(topicId,kind,kind==='original'?'core_originals':'core_deliveries',key,text,doc);
+    core('original','o-1','Question in the lab',{channel:'telegram:9',role:'human',input_id:'o-1'});
+    core('reply','d-1','x'.repeat(3999),{delivery:'d-1',engine:'new',kind:'answer',local_turn:'t-1'});
+    core('reply','d-2','y'.repeat(4000),{delivery:'d-2',engine:'new',kind:'answer',local_turn:'t-1'});
+    c.reply(topicId,9,'z'.repeat(4000));
+    const born=boot({portableDeliveryText:label,streamPages:server(c.events)});
+    const row=(view_available)=>born.getSessions().filter(value=>value.id!==topicId).concat({...born.getSessions()[0],id:topicId,title:'Lab',
+      destination:null,latest_reply:null,view_available,execution:'unknown'});
+    born.setSessions(row(false));await born.control.refresh('binding');await settle();
+    born.byText('Lab').click();await settle();
+    assert.equal(born.timeline.hidden,false,'Nothing in the stream: it stays as it was');
+    born.setSessions(row(true));await born.control.refresh('binding');await settle();
+    born.byText('Lab').click();await settle();
+    assert.equal(born.timeline.hidden,true);
+    assert(!born.reads.some(route=>route.startsWith('interaction/sessions/'+topicId)),'Nothing else is read');
+    assert.throws(()=>born.control.capture(),'It has no destination: read only');
+    const shown=log(born).children.map(box=>[box.children[1].textContent.slice(0,1),
+      box.children.some(child=>child.textContent==='This answer is cut here. The whole text is in Telegram.'),
+      box.children.some(child=>child.textContent==='Continue reading')]);
+    assert.deepEqual(shown,[['Q',false,false],['x',false,false],['y',true,false],['z',false,true]]);
+  }
+
   // 3. Switch latency with the live history size: about 50,000 events, 5,000
   // of them in the selected topic, read through the stream pages.
   const big=journal();
