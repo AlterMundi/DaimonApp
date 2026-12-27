@@ -507,6 +507,12 @@ needed (Nicolás, 2026-12-19). The entry never takes a request as the human's:
 it gives #Rewrite's turn no human authority, and its turn consults all the
 same.
 
+The Gateway also asks one question here, before it transcribes a clip again for
+the person ([Transcribe again](interaction-v02.md#transcribe-again)):
+`{"takes_work": "CHAT:THREAD"}` is answered with `{"takes_work": true}`, or `false`
+while a Stop holds that conversation, an earlier journal item waits or a handover
+is pending, or with `{"refused": REASON}`. It changes nothing. An entry of an earlier release refuses it, and then nothing is called.
+
 It waits as any other input: for a Stop, for the loop brake (it does not lift
 a pause, and counts as one step of a consultation chain), and behind the
 human's messages.
