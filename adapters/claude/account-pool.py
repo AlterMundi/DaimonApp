@@ -601,6 +601,10 @@ def export_session(source_root, target_root, workspace, native, *, unpinned_targ
     proved the session is not pinned to the target (`unpinned_target`) and no
     writer could still be active on it: nobody holds it open and nothing
     wrote it for WRITER_QUIET_SECONDS. Otherwise it is refused.
+
+    A file of the session's directory (a subagent's transcript) that holds
+    anything the source does not is set aside too, whatever its transcript
+    was: `remove_copies` may have taken that one and left this.
     """
     now = int(time.time()) if now is None else now
     _, source, source_dir = transcript_paths(source_root, workspace, native)
@@ -627,6 +631,8 @@ def export_session(source_root, target_root, workspace, native, *, unpinned_targ
             if path.is_dir():
                 destination.mkdir(parents=True, exist_ok=True, mode=0o700)
             elif path.is_file():
+                if destination.is_file() and digest(destination) != digest(path, destination.stat().st_size):
+                    set_aside(destination, now)
                 copy_private(path, destination)
     return digest(target)
 
