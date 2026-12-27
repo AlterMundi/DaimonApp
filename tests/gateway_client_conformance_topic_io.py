@@ -48,10 +48,7 @@ class ConsoleTurnTopicHistory(originals.GatewayClientOriginals):
         target = {'harness': 'claude', 'revision': binding}
         with closing(sqlite3.connect(self.db)) as db, db:
             db.executescript('''
-                ALTER TABLE turns ADD COLUMN execution_harness TEXT;
-                ALTER TABLE turns ADD COLUMN execution_generation TEXT;
                 ALTER TABLE turns ADD COLUMN assistant_text TEXT;
-                CREATE TABLE conversation_entry_generations(session_id INTEGER, generation TEXT);
                 CREATE TABLE interaction_instructions(sequence INTEGER, input_id INTEGER, doc TEXT,
                     session_id INTEGER, phase TEXT, id TEXT);
                 CREATE TABLE interaction_sources(id INTEGER, human_id INTEGER, doc TEXT, channel TEXT,
@@ -149,10 +146,7 @@ class ChronologicalTopicThread(originals.GatewayClientOriginals):
         target = {'harness': 'claude', 'revision': binding}
         with closing(sqlite3.connect(self.db)) as db, db:
             db.executescript('''
-                ALTER TABLE turns ADD COLUMN execution_harness TEXT;
-                ALTER TABLE turns ADD COLUMN execution_generation TEXT;
                 ALTER TABLE turns ADD COLUMN assistant_text TEXT;
-                CREATE TABLE conversation_entry_generations(session_id INTEGER, generation TEXT);
                 CREATE TABLE interaction_instructions(sequence INTEGER, input_id INTEGER, doc TEXT,
                     session_id INTEGER, phase TEXT, id TEXT);
                 CREATE TABLE interaction_sources(id INTEGER, human_id INTEGER, doc TEXT, channel TEXT,

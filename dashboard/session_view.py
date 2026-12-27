@@ -439,8 +439,12 @@ def read_portable(db, session, human, harness, *, technical=False, revision=None
     # selected answer remains readable before it exposes the scoped request view.
     has_request_view = db.execute("""SELECT 1 FROM sqlite_schema
         WHERE type='view' AND name='visible_portable_report_requests'""").fetchone()
-    handoff_view = ('visible_portable_report_requests' if has_request_view else
-                    '(SELECT id,source,session_id,human_id,local_turn,body FROM topic_publications WHERE 0)')
+    # Read this conversation's visible requests once. Joined as a view, SQLite
+    # evaluates every report in the store again for each history query below.
+    visible = [int(row[0]) for row in db.execute('''SELECT id FROM visible_portable_report_requests
+        WHERE session_id=? AND human_id=?''', (session, human))] if has_request_view else []
+    handoff_view = f'''(SELECT id,source,session_id,human_id,local_turn,body FROM topic_publications
+        WHERE id IN ({','.join(map(str, visible))}))'''
     source = f"""{accepted} JOIN interaction_results r ON {final}
         LEFT JOIN topic_publications p ON p.kind='portable_report' AND p.source=r.id
           AND p.session_id=i.session_id AND p.human_id=s.human_id AND p.local_turn=t.id
