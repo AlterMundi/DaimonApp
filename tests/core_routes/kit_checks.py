@@ -301,13 +301,16 @@ K106 Claude's wake-ups (ScheduleWakeup) end with its process: the next prompt
 K107 A task ends and the harness's own run reads of it for longer than the core
     waits: the adapter says that it is being read, and that it was only once
     that run completed; one that is cut is not told as read.
-K108 A worker that cannot open and has not the session to itself says why and
-    ends, with its harness, whatever failed: only one that waits for the owner
-    stays without that. One that has it to itself stays, and answers a stop.
+K108 A worker that cannot open and has neither the session to itself nor its lock
+    says why and ends, with its harness, whatever failed: only one that waits
+    for the owner stays without them. One that has the session to itself stays,
+    and answers a stop; one that has the lock of a new session stays, and
+    refuses what it is given.
 K109 Through the production entry, a Stop while the next worker cannot open: it is
     tried again at the core's pace and nothing is called stopped while nobody
     knows; once it can open, the Stop is confirmed and /resume goes on. Where
-    that worker has the session to itself the Stop is confirmed at once.
+    that worker has the session to itself, or nothing ran before in it, the Stop
+    is confirmed at once.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -4894,16 +4897,16 @@ for line in p.stdout:
 
 
 def k108_new():
-    def opens(route, extra=(), before_open=lambda w: None):
+    def opens(route, extra=(), before_open=lambda w: None, stays=False, folder_name='state', env=None):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k108-'))
-        state, ws = root / 'state', root / 'ws'
+        state, ws = root / folder_name, root / 'ws'
         ws.mkdir()
         if extra == 'first':
             native = root / 'native'
             native.write_text(FIRST.format(fixture=FIXTURE, state=str(state)))
             native.chmod(0o755)
             extra = ('--native', str(native))
-        w = Worker(route, str(state), 'h', extra)
+        w = Worker(route, str(state), 'h', extra, env=env)
         try:
             assert w.wait('descriptor', 20)
             before_open(w)
@@ -4911,6 +4914,14 @@ def k108_new():
             seen = []
             got = w.wait('open_failed', 20, seen)
             assert got and not got['ended'] and not got['waits'], f'{route}: {seen}'
+            if stays:
+                for request in turn('t1', 'Not taken'):
+                    w.send(request)
+                out = w.wait('outcome', 5, seen)
+                assert out and out['result']['result'] == 'refused_before_work', f'{route}: {seen}'
+                time.sleep(1)
+                assert w.p.poll() is None, f'{route}: it ended with the lock its own'
+                return got['reason']
             tree = below(w.p.pid)
             assert w.p.wait(10) == 0 and not left(tree), f'{route}: {left(tree)}'
             return got['reason']
@@ -4926,8 +4937,12 @@ def k108_new():
         resource.prlimit(w.p.pid, resource.RLIMIT_NOFILE, (most, most))
     assert opens('codex', before_open=no_more_files).startswith('bridge: '), 'its own name'
     assert opens('codex', 'first').startswith('lock: '), 'the lock of the thread it got'
-    for route in ('codex', 'claude-agent-sdk'):
-        opens(route, ('--native', '/nowhere/harness'))
+    # Claude's id, and so its lock, is known before the harness starts.
+    for route in ('codex', 'acp-antigravity', 'claude-sdk', 'claude-agent-sdk'):
+        opens(route, ('--native', '/nowhere/harness'), stays=route.startswith('claude'))
+        # The socket of a long state directory goes to the temporary one.
+        why = opens(route, folder_name='s' * 100, env={'TMPDIR': '/nowhere'}, stays=route.startswith('claude'))
+        assert why.startswith('bridge: '), f'{route}: {why}'
 
 
 def k109(route):
@@ -4937,11 +4952,16 @@ def k109(route):
     from j_files import Rig, wait
 
     def counted(root):
-        """The adapter, that writes down each start."""
+        """The adapter, that writes down each start. Its harness says its
+        version, and starts nothing else while `refused` is there."""
+        args, native = adapter_args(route), root / 'native.sh'
+        real = args[args.index('--native') + 1]
+        native.write_text(f'#!/bin/sh\nfor a; do case "$a" in version|--version) exec {real} "$@";; esac; done\n[ -e {root}/refused ] && exit 1\nexec {real} "$@"\n')
+        native.chmod(0o700)
         path = root / 'adapter.sh'
         path.write_text(f'#!/bin/sh\ncase "$*" in *--check-*) ;; *) date +%s.%N >> {root}/starts;; esac\nexec {pathlib.Path(program(TARGET, route)).resolve()} "$@"\n')
         path.chmod(0o700)
-        return {'program': str(path), 'profile': ROUTES[route][1], 'args': adapter_args(route)}
+        return {'program': str(path), 'profile': ROUTES[route][1], 'args': [*args, '--native', str(native)]}
 
     # K108 has every failure; here one of each kind.
     for what, early in (('its lock cannot be opened', True), ('its lock cannot be opened', False), ('its socket cannot be bound', False)):
@@ -4995,6 +5015,31 @@ def k109(route):
             x.say('After')
             wait(f'{at}: the next answer', lambda: x.texts('After'), 40)
             assert sum(t['state'] == 'running' for t in x.observe()['turns']) == 0, at
+
+    def refused_first(root):
+        (root / 'refused').touch()
+        return counted(root)
+    at = f'{route}, a new session that its harness refuses'
+    with Rig(adapter=refused_first, core={'retry_backoff_ms': 1000}) as x:
+        def starts():
+            return [float(t) for t in (x.root / 'starts').read_text().split()]
+        x.say('Before')
+        wait(f'{at}: tried again', lambda: len(starts()) >= 3, 30)
+        gaps = [b - a for a, b in zip(starts(), starts()[1:], strict=False)]
+        # The first may be short: what a person writes tries at once.
+        assert all(gap > 0.9 for gap in gaps[1:]), f'{at}: {gaps}'
+        command(x, '/stop')
+        wait(f'{at}: stopped', lambda: topic(x)['stop_state'] == 'stopped', 20)
+        time.sleep(1)
+        before = len(starts())
+        time.sleep(6)
+        assert len(starts()) == before and topic(x)['stop_state'] == 'stopped', f'{at}: started while stopped'
+        (x.root / 'refused').unlink()
+        command(x, '/resume')
+        wait(f'{at}: resumed', lambda: not topic(x)['stopped'])
+        x.say('After')
+        wait(f'{at}: both are answered', lambda: x.texts('Before') and x.texts('After'), 40)
+        assert len(starts()) == before + 1, f'{at}: {starts()}'
 
 
 def main():

@@ -2123,12 +2123,13 @@ impl<B: Backend> Driver<B> {
     }
 
     /// The session does not open here. A worker that has it to itself stays:
-    /// it answers a stop of what ran before (`settle_unopened`). Any other
-    /// waits for nobody and ends, as when its core leaves: the core starts the
-    /// next one, at its pace.
+    /// it answers a stop of what ran before (`settle_unopened`). So does one
+    /// that holds its lock, a new session's: it refuses what it is given. Any
+    /// other waits for nobody and ends, as when its core leaves: the core
+    /// starts the next one, at its pace.
     fn open_failed(&mut self, reason: String) {
         self.tell_unopened(reason, false);
-        if !self.alone {
+        if !self.alone && self.lock.is_none() {
             self.on_closed();
         }
     }
