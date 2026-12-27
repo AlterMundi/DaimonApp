@@ -3,7 +3,7 @@
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
                               also of the stopped ones, starting nothing. When one of all that fails nothing changes. What a Topic has open that
                               REL would not see, as it is from before that existed, is set aside by the release that serves it, and
-                              waits for that one. A Topic where that cannot be done is said, and stays on its release. A unit that names
+                              waits for that one. A Topic where that cannot be done is said, and holds back no other. A unit that names
                               `current` itself while its configuration names a release is first made to name that one: started again
                               before its crossing, it runs what it ran
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
@@ -52,8 +52,8 @@ def whole(release):
 
 def prepare(release, topics, aside):
     """What a Topic has open that the release that serves it knows and the other does not is set aside now, by the first (`aside`: where): the other's
-    start-topic only finds that nothing is left. One where that fails stays where it is, on the release that opened there; with none that did, the
-    switch would leave it stopped, and it is not made for anybody."""
+    start-topic only finds that nothing is left. One where that fails is said, and holds back no other: it stays on the release that opened there;
+    where that one was only being tried, it serves nobody, and its start-topic leaves it stopped, with its alert."""
     def one(topic):
         at = topic[1]
         kept = releases.record(at)
@@ -69,10 +69,9 @@ def prepare(release, topics, aside):
 
     with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         stay = [(name, at, why) for (name, at), why in zip(topics, pool.map(one, topics), strict=True) if why]
-    if lost := [f'{name}: {why}' for name, at, why in stay if releases.record(at).get('opened') in (None, release)]:
-        raise ValueError('\n'.join(lost))
-    for name, _, why in stay:
-        print(f'{name} is not ready for {release}, and stays where it is: {why}', flush=True)
+    for name, at, why in stay:
+        what = 'is stopped until that is over' if releases.record(at).get('opened') in (None, release) else 'stays where it is'
+        print(f'{name} is not ready for {release}, and {what}: {why}', flush=True)
 
 
 def back(aside):

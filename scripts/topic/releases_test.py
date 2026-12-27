@@ -320,12 +320,12 @@ class Answers(unittest.TestCase):
             said = self.use('core-old')
             self.assertRegex(said, f'(?s)t60 is not ready for core-old, and stays where it is.*{why}.*core-old serves now')
 
-    def test_one_that_the_switch_would_leave_stopped_holds_it(self):
+    def test_one_that_the_switch_leaves_stopped_is_said_and_holds_back_no_other(self):
         releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new'})
         self.instead, self.open = {('core-new', 'set-aside'): lambda: mock.Mock(returncode=1, stdout='', stderr='refused')}, True
         said = self.use('core-old')
-        self.assertRegex(said, '(?s)t60: core-new left what core-old cannot take.*Nothing changed')
-        self.assertEqual((self.root / 'current').readlink().name, 'core-new')
+        self.assertRegex(said, '(?s)t60 is not ready for core-old, and is stopped until that is over: core-new left what core-old cannot take.*core-old serves now')
+        self.assertEqual((self.root / 'current').readlink().name, 'core-old')
 
     def test_what_was_set_aside_for_a_switch_that_failed_goes_on(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
