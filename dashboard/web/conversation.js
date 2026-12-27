@@ -887,6 +887,9 @@ window.Conversation = (() => {
     }
 
     const inputs = new Map();
+    // Where each instruction stands, as last read; the new core has what it took.
+    const instructions = new Map();
+    const observeInstructions=value=>{for(const [id,now] of Object.entries(value?.instructions||{}))instructions.set(id,now);return value;};
     const compose = $("#conversation-compose"), draft = $("#conversation-message"), send = $("#conversation-send");
     const runtimeSummary=$("#conversation-runtime");
     function syncRuntimeSummary(){
@@ -947,7 +950,7 @@ window.Conversation = (() => {
       busy:()=>posting||captureBusy||!!transcriptPreview,
       async check(id,text){
         const owned=inputGeneration,selected=inputBinding;
-        const result=await api(gatewayClient().receipt(id));
+        const result=observeInstructions(await api(gatewayClient().receipt(id)));
         if(owned!==inputGeneration||!selected||selected!==inputBinding||result.id!==id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==selected)return;
@@ -1061,8 +1064,8 @@ window.Conversation = (() => {
       if(contextUnavailable(route))return `#${route.label}: Your message is saved. Claude Code could not recover the earlier context it needs.`;
       if(route.subscription_limit)return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
       if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[route.phase]||"control outcome retained.");
-      if(route.phase==="cancelled"&&route.new_core===true)return `#${route.label}: sent to this session. Work may continue.`;
-      return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[route.phase]||"route retained; inspect its current state.");
+      const now=instructions.get(route.instruction),phase=now?.new_core?"accepted":now?.phase||route.phase;
+      return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[phase]||"route retained; inspect its current state.");
     }
     const commandPanel=$("#conversation-commands"), commandList=$("#conversation-commands-list");
     let commandRead=0;
@@ -1227,7 +1230,7 @@ window.Conversation = (() => {
       codexVoiceSession?.resetHistory?.();
       publicLiveSession?.resetHistory?.();
       foregroundCards.clear();
-      inputGeneration++; inputs.clear(); inputNewest = 0; inputBinding = inputEntryBinding = undefined;
+      inputGeneration++; inputs.clear(); instructions.clear(); inputNewest = 0; inputBinding = inputEntryBinding = undefined;
       latestComposerId = undefined;syncComposerRecovery(); composerNotice("",false);clearFocus();routingChoices=[];
       telegramNewest=0;telegramLoaded=false;
       $("#conversation-inputs").replaceChildren();
@@ -1240,7 +1243,7 @@ window.Conversation = (() => {
       card.traceBusy=true;card.traceRefresh.disabled=true;
       card.traceState.textContent="Reading saved routing evidence…";
       try {
-        const value=await api(gatewayClient().trace(card.value.id));
+        const value=observeInstructions(await api(gatewayClient().trace(card.value.id)));
         if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
         if(value.id!==card.value.id || value.schema!=="telecodex.conversation-trace/v1")throw new Error("Wrong routing observation");
         const original=node("section");
@@ -1381,7 +1384,7 @@ window.Conversation = (() => {
           const owned = inputGeneration, observation = ++inputObservation;
           check.disabled = true;
           try {
-            const result = await api(gatewayClient().receipt(value.id));
+            const result = observeInstructions(await api(gatewayClient().receipt(value.id)));
             if (owned !== inputGeneration || inputs.get(value.id) !== card) return;
             inputCard(result, observation);
             if(savedWaiting(card.value))status.textContent="Still in queue · waiting for a turn";
@@ -1520,6 +1523,7 @@ window.Conversation = (() => {
       if (inputBinding && inputBinding !== result.binding) {resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();}
       inputBinding = result.binding;
       inputEntryBinding = Array.isArray(result.entry_binding)&&result.entry_binding.length===4?result.entry_binding:undefined;
+      observeInstructions(result);
       setCsrf(result.csrf);routingChoices=result.routing_choices||[];
       if(draftState && result.conversation_draft)draftState.bind(result.conversation_draft.owner,binding,hostedTopic);
       for (const value of result.items) inputCard(value, observation,value.native_binding_current===true?inputBinding:undefined);

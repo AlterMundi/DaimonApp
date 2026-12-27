@@ -14,8 +14,8 @@
   const PAGE = 256;
   // The stream keeps at most 4000 characters of an event's text.
   const TEXT_BOUND = 4000;
-  // How often what the new core took is checked again while the page is open.
-  const CHECK_MS = 30000;
+  // How often instructions that can still change are read again, and how many.
+  const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
   const WAITING = new Set(["queued", "submitting", "steering", "retained_unsent"]);
   // Phases that stay labelled after the original stopped waiting.
@@ -89,21 +89,20 @@
     return undefined;
   }
 
-  // An original Gateway handed to the new core, settled here as cancelled.
-  const tookByNewCore = (event) => event.source === "interaction_instructions" && event.kind === "status" &&
-    event.doc?.phase === "cancelled" && event.doc.new_core === true;
-  // One that came back waits here again: its cancelled status is not the last.
-  const phaseNow = (doc) => doc.phase === "cancelled" && typeof doc.current_phase === "string" ? doc.current_phase : doc.phase;
-  // What can still change without a new event.
-  const unsettled = (event) => tookByNewCore(event) || event.source === "interaction_instructions" && event.kind === "status" &&
-    event.doc?.phase === "cancelled" && WAITING.has(event.doc.current_phase);
+  // Whether a status can still change. It can without a new event: the stream
+  // records each phase once.
+  const unsettled = (now) => now.new_core || WAITING.has(now.phase);
 
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
   // reply of its turn, statuses as the original's delivery phase, and only
   // originals that still wait last. Authored originals (goal rounds, session
   // returns) and statuses are not messages.
-  function thread(events) {
+  //
+  // The events are the history: they give turns, acceptance and receipts.
+  // Where an instruction stands now comes only from instructions (id -> {phase,
+  // new_core}), as the provider reads it.
+  function thread(events, instructions = new Map()) {
     const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set(), handoffTurns = new Set();
     let lastReply = 0, lastAck;
     const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
@@ -134,12 +133,8 @@
           if (!original) continue;
           if (d.native_accepted === true) { original.native_accepted = true; continue; }
           if (event.source === "core_originals" && d.published === true) original.published = true;
-          // The new core took it: this engine settles it as cancelled, but it was
-          // sent. What answers it is told by the new core, not from here.
-          if (typeof d.phase === "string") {
-            original.crossed = tookByNewCore(event);
-            original.phase = original.crossed ? undefined : phaseNow(d);
-          }
+          if (event.source === "interaction_instructions") original.instruction = key(d.instruction);
+          else if (typeof d.phase === "string") original.phase = d.phase;
           const turn = key(d.local_turn);
           if (turn && original.turn !== turn) {
             original.turn = turn;
@@ -210,11 +205,15 @@
         if (typeof d.item === "string" && d.item) item.result_item = d.item;
       }
       if (d.result !== undefined && d.result !== null) results.add(key(d.result));
-      lastReply = Math.max(lastReply, event.seq);
+      // Only this engine can carry an unsent original into a later turn.
+      if (event.source !== "core_deliveries") lastReply = Math.max(lastReply, event.seq);
       items.push(item);
     }
     if (lastAck) lastAck.latest_acknowledgement = true;
     for (const original of originals.values()) {
+      const now = instructions.get(original.instruction);
+      // The new core has it: it was sent, and what answers it is told there.
+      if (now) original.phase = now.new_core ? undefined : now.phase;
       const phase = original.phase, turn = original.turn;
       const running = turn !== undefined && turnStatus.get(turn) === "running";
       if (original.core) {
@@ -251,7 +250,7 @@
       const answered = turn !== undefined ? replyTurns.has(turn) : !waiting && lastReply > original.seq;
       if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
         const status = turn !== undefined ? turnStatus.get(turn) : undefined;
-        original.receipt = original.crossed ? "received"
+        original.receipt = now?.new_core ? "received"
           : answered ? "done"
           : HELD_PHASES.has(phase) || HELD_PHASES.has(original.input_phase) ? "held"
           : FAILED_TURNS.has(status) ? "failed"
@@ -276,16 +275,30 @@
   // caller's api(); initial() reads the newest window and then earlier pages
   // up to a bound (the stream is delivered once), follow() reads what was
   // recorded since the last read.
-  function create({ api, initialEvents = 4096, maxEvents = 131072, maxFollowPages = 16 } = {}) {
+  function create({ api, initialEvents = 4096, maxEvents = 131072, maxFollowPages = 16,
+    visible = () => typeof document === "undefined" || !document.hidden } = {}) {
     const topics = new Map(), listeners = new Set();
     let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
     let loading, following, backfilling;
-    // Events of originals the new core took. A conversation can come back and
-    // its original wait here again, cross again or be withdrawn: the same
-    // phase is recorded once, so follow() brings nothing new and what these
-    // say is read again now and then, until it is settled.
-    const crossed = new Map();
-    let checkedAt = 0, checkBelow = Infinity;
+    // One status per instruction, replaced by each read that names it, and the
+    // topic that shows it. The unsettled ones are read again now and then, the
+    // longest unread first.
+    const instructions = new Map(), shownIn = new Map(), open = new Set();
+    let checkedAt = 0;
+    function observe(named, changed) {
+      for (const [id, now] of Object.entries(named || {})) {
+        const known = instructions.get(id);
+        instructions.set(id, now);
+        const topic = shownIn.get(id);
+        if (topic === undefined) continue;
+        open.delete(id);
+        if (unsettled(now)) open.add(id);
+        if (known?.phase === now.phase && known.new_core === now.new_core) continue;
+        index(topic).version++;
+        changed.add(topic);
+      }
+      return changed;
+    }
     function index(topic) {
       let entry = topics.get(topic);
       if (!entry) { entry = { head: [], tail: [], flat: [], dirty: false, version: 0, thread: undefined, threadVersion: -1 }; topics.set(topic, entry); }
@@ -303,13 +316,15 @@
       return page;
     }
     // Earlier pages extend each topic's head, later pages its tail.
-    function ingest(items, direction) {
+    function ingest({ items, instructions: named }, direction) {
       const changed = new Set();
+      for (const event of items)
+        if (event.source === "interaction_instructions" && typeof event.topic === "string" && event.doc?.instruction)
+          shownIn.set(event.doc.instruction, event.topic);
       if (direction === "before") {
         for (let i = items.length - 1; i >= 0; i--) {
           const event = items[i];
           if (first && event.seq >= first) continue;
-          if (unsettled(event)) crossed.set(event.seq, event);
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.head.push(event); entry.dirty = true; changed.add(event.topic); }
           total++;
         }
@@ -317,7 +332,6 @@
       } else {
         for (const event of items) {
           if (event.seq <= last) continue;
-          if (unsettled(event)) crossed.set(event.seq, event);
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.tail.push(event); entry.dirty = true; changed.add(event.topic); }
           total++;
           last = event.seq;
@@ -325,6 +339,7 @@
         }
       }
       for (const topic of changed) index(topic).version++;
+      observe(named, changed);
       if (changed.size) for (const listener of listeners) listener(changed);
       return changed;
     }
@@ -337,7 +352,7 @@
       const page = await read("before", first || 0, owned);
       if (!Object.hasOwn(page, "earlier")) throw unavailable("Integrator stream cannot read earlier events", 501);
       earlier = page.earlier === true && page.items.length > 0;
-      ingest(page.items, "before");
+      ingest(page, "before");
       return page;
     }
     // The newest window, then earlier pages until the bound; only the first
@@ -350,6 +365,7 @@
         try {
           await earlierPage(owned);
           state = "ready";
+          checkedAt = Date.now();
           for (const listener of listeners) listener(new Set());
         } catch (error) {
           if (owned === generation) {
@@ -385,22 +401,16 @@
       const owned = generation;
       try { return (await earlierPage(owned)).items.length > 0; } catch { return false; }
     }
-    // One page at a time, newest first and then around again.
-    async function checkCrossed(owned) {
-      if (!crossed.size || Date.now() - checkedAt < CHECK_MS) return;
-      checkedAt = Date.now();
-      const all = [...crossed.keys()], below = all.filter((seq) => seq < checkBelow);
-      const page = await read("before", Math.max(...(below.length ? below : all)) + 1, owned);
-      checkBelow = page.items[0]?.seq ?? Infinity;
+    async function check(owned) {
       const changed = new Set();
-      for (const now of page.items) {
-        const event = crossed.get(now.seq);
-        if (!event) continue;
-        if (!unsettled(now)) crossed.delete(now.seq);
-        if (tookByNewCore(event) === tookByNewCore(now) && event.doc.current_phase === now.doc?.current_phase) continue;
-        event.doc = now.doc;
-        if (typeof event.topic === "string") { index(event.topic).version++; changed.add(event.topic); }
-      }
+      if (!open.size || !visible() || Date.now() - checkedAt < CHECK_MS) return changed;
+      checkedAt = Date.now();
+      const asked = [...open].slice(0, CHECKED);
+      const page = await api("gateway/v1/stream?instructions=" + asked.join(","));
+      if (owned !== generation || page?.schema !== SCHEMA) return changed;
+      // What is no longer told stands as it was last read.
+      for (const id of asked) open.delete(id);
+      observe(page.instructions, changed);
       if (changed.size) for (const listener of listeners) listener(changed);
       return changed;
     }
@@ -415,11 +425,11 @@
             flight.again = false;
             for (let n = 0; n < maxFollowPages; n++) {
               const page = await read("after", last, owned);
-              for (const topic of ingest(page.items, "after")) changed.add(topic);
+              for (const topic of ingest(page, "after")) changed.add(topic);
               if (!page.more) break;
             }
           } while (flight.again && owned === generation);
-          for (const topic of await checkCrossed(owned) || []) changed.add(topic);
+          for (const topic of await check(owned)) changed.add(topic);
         } catch { /* The next follow reads again from the same cursor. */ }
         finally { if (following === flight) following = undefined; }
         return changed;
@@ -439,15 +449,16 @@
     function topicThread(topic) {
       const entry = topics.get(topic);
       if (!entry) return [];
-      if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic)); entry.threadVersion = entry.version; }
+      if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic), instructions); entry.threadVersion = entry.version; }
       return entry.thread;
     }
     function reset() {
       generation++;
       topics.clear();
-      crossed.clear();
+      instructions.clear();
+      shownIn.clear();
+      open.clear();
       checkedAt = 0;
-      checkBelow = Infinity;
       first = last = total = 0;
       earlier = false;
       state = "idle";

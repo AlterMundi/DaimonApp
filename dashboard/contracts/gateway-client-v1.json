@@ -384,6 +384,43 @@
       ],
       "additionalProperties": false
     },
+    "instructions": {
+      "description": "Where instructions stand now, by identity. An event's phase is history: each phase is recorded once, so the last one may be past. new_core: the original was handed to the new core; it was sent, although its phase here is cancelled.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "phase": {
+            "type": "string"
+          },
+          "new_core": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "phase",
+          "new_core"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "streamInstructions": {
+      "description": "Result of stream.events with instructions=ID,ID: only where those instructions of the paired owner stand now, at most 128. One it does not have is absent.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-stream/v1"
+        },
+        "instructions": {
+          "$ref": "#/$defs/instructions"
+        }
+      },
+      "required": [
+        "schema",
+        "instructions"
+      ],
+      "additionalProperties": false
+    },
     "streamPage": {
       "description": "Result of stream.events: one page of the paired owner's integrator stream, oldest first. Gateway records every original, reply and status of every topic at ingest time; SQLite triggers on the source tables are its only writer. Resume with after; a read with before (0: the newest) returns the latest events before that sequence, still oldest first, with before and earlier. topic is the owner's topic identity when the event's session is one of the owner's bindings. An event is an observation of a recorded row, not proof of delivery or completion.",
       "type": "object",
@@ -460,6 +497,9 @@
             ],
             "additionalProperties": false
           }
+        },
+        "instructions": {
+          "$ref": "#/$defs/instructions"
         },
         "after": {
           "type": "integer",

@@ -27,24 +27,35 @@ function journal(){
   };
 }
 
+// Where each instruction stands: as last recorded, unless told otherwise.
+const standing=(events,told={})=>Object.fromEntries(events.filter(event=>event.source==='interaction_instructions'&&event.doc.phase)
+  .map(event=>[event.doc.instruction,{phase:event.doc.phase,new_core:false,...told[event.doc.instruction]}]));
+const topicThread=(events,told)=>IntegratorStream.thread(events,new Map(Object.entries(standing(events,told))));
+
 // stream.events over HTTP: after (oldest first, more) and the additive
 // before (latest page before a sequence, 0: newest; before and earlier).
-function server(events,reads=[]){
+function server(events,reads=[],told){
   return route=>{
     reads.push(route);
     const query=new URL(route,'https://fixture.invalid').searchParams;
-    const page=256;
+    const page=256,named=ids=>{
+      if(!ids.size)return {};
+      const all=standing(events.filter(event=>ids.has(event.doc?.instruction)),told);
+      return Object.fromEntries(Object.entries(all).filter(([id])=>ids.has(id)));
+    };
+    const instructions=items=>named(new Set(items.map(event=>event.doc?.instruction).filter(Boolean)));
+    if(query.has('instructions'))return {schema:'daimon.gateway-stream/v1',instructions:named(new Set(query.get('instructions').split(',')))};
     if(query.has('before')){
       const before=Number(query.get('before'));
       const older=events.filter(event=>before===0||event.seq<before);
       const items=older.slice(-page);
       const newest=items.at(-1)?.seq??Math.max(before-1,0);
-      return {schema:'daimon.gateway-stream/v1',items,after:newest,more:events.some(event=>event.seq>newest),
+      return {schema:'daimon.gateway-stream/v1',items,instructions:instructions(items),after:newest,more:events.some(event=>event.seq>newest),
         before:items[0]?.seq??before,earlier:older.length>items.length};
     }
     const after=Number(query.get('after')||0),newer=events.filter(event=>event.seq>after);
     const items=newer.slice(0,page);
-    return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??after,more:newer.length>items.length};
+    return {schema:'daimon.gateway-stream/v1',items,instructions:instructions(items),after:items.at(-1)?.seq??after,more:newer.length>items.length};
   };
 }
 
@@ -168,7 +179,7 @@ if(require.main===module)(async()=>{
   // The lifecycle of a human original: received by the Gateway, natively
   // accepted by any harness (model working), then done once answered.
   const r=journal();
-  const receipts=()=>Object.fromEntries(IntegratorStream.thread(r.events).filter(item=>item.role==='user').map(item=>[item.text,item.receipt]));
+  const receipts=()=>Object.fromEntries(topicThread(r.events).filter(item=>item.role==='user').map(item=>[item.text,item.receipt]));
   r.original('b','rc-1','Portable question',{update:41});r.instruction('b','rc-1','submitting',21);
   assert.deepEqual(receipts(),{'Portable question':'received'});
   r.add('b','status','interaction_instructions','i-rc-1:native_accepted',null,
@@ -206,7 +217,7 @@ if(require.main===module)(async()=>{
   r.add('entry','status','conversation_inputs','gq-1:sending',null,{input_id:'gq-1',phase:'sending',local_turn:31});
   r.turn('entry',31,'failed');
   r.add('entry','status','conversation_inputs','gq-1:claude_rejected',null,{input_id:'gq-1',phase:'claude_rejected',local_turn:31});
-  const general=()=>IntegratorStream.thread(r.events.filter(event=>event.topic==='entry')).find(item=>item.text==='General question').receipt;
+  const general=()=>topicThread(r.events.filter(event=>event.topic==='entry')).find(item=>item.text==='General question').receipt;
   assert.equal(general(),'failed');
   r.add('entry','status','conversation_inputs','gq-1:retained',null,{input_id:'gq-1',phase:'retained',local_turn:null});
   assert.equal(general(),'held');
@@ -247,7 +258,7 @@ if(require.main===module)(async()=>{
   }
   assert.equal(live.reads.length,readsBefore,'No network read on selection');
   const filter=[];
-  for(let n=0;n<5;n++){const start=performance.now();IntegratorStream.thread(big.events.filter(event=>event.topic==='b'));filter.push(performance.now()-start);}
+  for(let n=0;n<5;n++){const start=performance.now();topicThread(big.events.filter(event=>event.topic==='b'));filter.push(performance.now()-start);}
   assert.equal(rendered(live).at(-1)[1].split('\n')[0],`Answer ${Math.floor((total/4-1)/10)*10}`);
   assert.equal(log(live).children.length,60,'A bounded window of the latest messages is in the DOM');
   console.log(JSON.stringify({events:total,selected_topic_events:inTopic,switch_ms:switches.map(ms=>+ms.toFixed(2)),
@@ -261,61 +272,75 @@ if(require.main===module)(async()=>{
     j.add('b','status','topic_publications','901',text,{publication:901,kind:'portable_handoff_input',source:'req',local_turn:77,console:false});
     j.add('b','status','topic_publications','902',text,{publication:902,kind:'portable_report_request',source:'res',local_turn:77,console:false});
     j.add('a','status','topic_publications','903','→ Request to #Impresión 3D · queued\n\nSlice the v4 siren.',{publication:903,kind:'handoff_request',source:'req',local_turn:76,console:false});
-    const received=IntegratorStream.thread(j.events.filter(event=>event.topic==='b'));
+    const received=topicThread(j.events.filter(event=>event.topic==='b'));
     assert.deepEqual(received.map(item=>[item.role,item.handoff,item.text]),
       [['assistant',true,'Request from #Harmonic Flow: Slice the v4 siren.']]);
-    const sent=IntegratorStream.thread(j.events.filter(event=>event.topic==='a'));
+    const sent=topicThread(j.events.filter(event=>event.topic==='a'));
     assert.deepEqual(sent.map(item=>item.text),['→ Request to #Impresión 3D · queued\n\nSlice the v4 siren.']);
     const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
     Object.defineProperty(globalThis,'navigator',{value:{language:'es-AR'},configurable:true});
     try{assert.equal(IntegratorStream.encargo('portable_handoff_input',text),'Encargo de #Harmonic Flow: Slice the v4 siren.');}
     finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
   }
-  // An original the new core took is settled as cancelled here: it was sent.
-  // No notice nor reply of the topic says that this one was answered.
+  // The stream records each phase of an instruction once, so its history can
+  // end in a past one. The instruction says where it stands: a fresh page and
+  // an open one follow it, and agree at every step.
   {
-    const j=journal();
-    for(const name of ['one','two']){
-      j.original('b',name,'To the new core, '+name,{channel:'conversation'});
-      j.instruction('b',name,'queued');
-      j.instruction('b',name,'cancelled');
-    }
-    const settled=j.events.filter(event=>event.doc.phase==='cancelled');
-    const shown=events=>IntegratorStream.thread(events).filter(item=>item.role==='user').map(item=>[item.pending,item.portable_phase,item.receipt]);
-    assert.deepEqual(shown(j.events),[[false,'cancelled',undefined],[false,'cancelled',undefined]],'Withdrawn');
-    for(const event of settled)event.doc.new_core=true;
-    const sent=[[false,undefined,'received'],[false,undefined,'received']];
-    assert.deepEqual(shown(j.events),sent,'Sent, not withdrawn');
+    const j=journal(),told={},reads=[],clock=Date.now;let now=clock(),visible=true;Date.now=()=>now;
+    const status=thread=>Object.fromEntries(thread.filter(item=>item.role==='user').map(item=>[item.text,[item.pending,item.portable_phase,item.receipt]]));
+    const open=IntegratorStream.create({api:async route=>JSON.parse(JSON.stringify(server(j.events,reads,told)(route))),visible:()=>visible});
+    const received=[false,undefined,'received'],queued=[true,'queued','received'],held=[true,'retained_unsent','held'],
+      withdrawn=[false,'cancelled',undefined];
+    let drawn=0;open.subscribe(changed=>{if(changed.has('b'))drawn++;});
+    const step=async(expected,why)=>{
+      now+=30000;await open.follow();
+      const page=status(open.thread('b'));
+      assert.deepEqual(status(topicThread(j.events,told)),page,'A fresh page says the same: '+why);
+      assert.deepEqual(page,expected,why);
+    };
+    const taken={phase:'cancelled',new_core:true};
+    for(const name of ['one','two']){j.original('b',name,name,{channel:'conversation'});j.instruction('b',name,'queued');}
+    await open.initial();
+    for(const name of ['one','two']){j.instruction('b',name,'cancelled');told['i-'+name]=taken;}
+    await step({one:received,two:received},'Sent to the new core, not withdrawn');
     j.add('b','reply','core_deliveries','100/100:7/d-1','Quota notice',{delivery:'d-1',engine:'new',kind:'notice',local_turn:null});
     j.add('b','reply','core_deliveries','100/100:7/d-2','An answer to something else',{delivery:'d-2',engine:'new',kind:'answer',local_turn:'t-9'});
-    assert.deepEqual(shown(j.events),sent,'A notice or another answer completes neither');
-    // The conversation comes back: one waits here again, crosses again, comes
-    // back again and is withdrawn. Its phases are already recorded, so no event
-    // tells it. The open page reads it again, and a fresh one says the same.
-    const reads=[],clock=Date.now;let now=clock();Date.now=()=>now;
-    try{
-      const copy=route=>JSON.parse(JSON.stringify(server(j.events,reads)(route)));
-      const stream=IntegratorStream.create({api:async route=>copy(route)});
-      await stream.initial();await stream.follow();
-      const open=()=>stream.thread('b').filter(item=>item.role==='user').map(item=>[item.pending,item.portable_phase,item.receipt]);
-      assert.deepEqual(open(),sent);
-      const both=()=>{const page=open();assert.deepEqual(shown(j.events),page,'A fresh page says the same');return page;};
-      let told=0;stream.subscribe(changed=>{if(changed.has('b'))told++;});
-      const doc=settled[0].doc,received=[false,undefined,'received'],queued=[true,'queued','received'];
-      delete doc.new_core;doc.current_phase='queued';
-      const before=reads.length;await stream.follow();
-      assert.equal(reads.length,before+1,'Not read again at every follow');
-      const check=async()=>{now+=30000;return [...await stream.follow()];};
-      assert.deepEqual(await check(),['b']);assert.equal(told,1);
-      assert.deepEqual(both(),[received,queued],'Came back: it waits, and is not cancelled');
-      assert.deepEqual(await check(),[],'Still waiting: nothing to draw');
-      delete doc.current_phase;doc.new_core=true;await check();
-      assert.deepEqual(both(),sent,'Crossed again');
-      delete doc.new_core;doc.current_phase='queued';await check();
-      delete doc.current_phase;await check();
-      assert.deepEqual(both(),[[false,'cancelled',undefined],received],'Withdrawn');
-      assert.equal(told,4);
-    }finally{Date.now=clock;}
+    await step({one:received,two:received},'A notice or another answer completes neither');
+    told['i-one']={phase:'queued'};
+    await step({one:queued,two:received},'Came back: it waits');
+    drawn=0;await step({one:queued,two:received},'Still waiting');assert.equal(drawn,0,'Nothing new to draw');
+    j.instruction('b','one','retained_unsent');told['i-one']={phase:'retained_unsent'};
+    await step({one:held,two:received},'Held during a rollout');
+    j.add('b','reply','core_deliveries','100/100:7/d-3','Another notice',{delivery:'d-3',engine:'new',kind:'notice',local_turn:null});
+    await step({one:held,two:received},'A notice while held answers nothing');
+    told['i-one']=taken;
+    await step({one:received,two:received},'Crossed again from held');
+    told['i-one']={phase:'retained_unsent'};
+    await step({one:held,two:received},'Came back and held again');
+    told['i-one']={phase:'cancelled'};
+    await step({one:withdrawn,two:received},'Withdrawn from held');
+    // Only what can still change is asked again, alone, while the page is seen.
+    reads.length=0;now+=30000;visible=false;await open.follow();
+    assert.deepEqual(reads,['gateway/v1/stream?after='+open.last]);
+    visible=true;await open.follow();await open.follow();
+    assert.deepEqual(reads.filter(route=>route.includes('instructions')),['gateway/v1/stream?instructions=i-two']);
+    told['i-two']={phase:'accepted'};now+=30000;await open.follow();
+    reads.length=0;now+=30000;await open.follow();
+    assert(!reads.some(route=>route.includes('instructions')),'Everything is settled');
+    // The live differences: past phases that the history still ends in.
+    for(const [name,last,phase] of [['three','retained_unsent','queued'],['four','submitting','rejected'],['five','retained_unsent','accepted']]){
+      j.original('b',name,name,{channel:'conversation'});j.instruction('b',name,last);told['i-'+name]={phase};
+    }
+    await step({one:withdrawn,two:received,three:queued,four:[false,'rejected',undefined],five:received},'Each as it stands');
+    Date.now=clock;
+    // Many waiting: one bounded read at a time, the longest unread first.
+    const many=journal(),asked=[];
+    for(let n=0;n<300;n++){many.original('b','m'+n,'m'+n);many.instruction('b','m'+n,'queued');}
+    const wide=IntegratorStream.create({api:async route=>{if(route.includes('instructions'))asked.push(route.split('=')[1].split(','));return server(many.events)(route);}});
+    await wide.initial();await wide.backfill();now=clock();Date.now=()=>now;
+    for(let n=0;n<3;n++){now+=30000;await wide.follow();}
+    Date.now=clock;
+    assert.deepEqual(asked.map(ids=>ids.length),[128,128,128]);assert.equal(new Set(asked.flat()).size,300);
   }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});

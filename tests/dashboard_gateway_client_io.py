@@ -286,9 +286,12 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                     (100, 2, 'reply', 'interaction_native_messages', 'n:t:f', '2026-12-07T10:00:04.000Z', 'Topic reply',
                      '{"local_turn":5}'),
                     (100, 99, 'status', 'turns', '9:completed', '2026-12-07T10:00:05.000Z', None, 'not json')]
-            db.executescript('''CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT);
-                INSERT INTO interaction_instructions VALUES('i-crossed','cancelled','{"new_core_journal":{"journal":"j"}}'),
-                    ('i-withdrawn','cancelled','{}'),('i-back','queued','{}');''')
+            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
+            named = {name: str(uuid.uuid4()) for name in ('crossed', 'withdrawn', 'back', 'held', 'foreign')}
+            db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', [
+                (named['crossed'], 'cancelled', '{"human_id":100,"new_core_journal":{"journal":"j"}}'),
+                (named['withdrawn'], 'cancelled', '{"human_id":100}'), (named['back'], 'queued', '{"human_id":100}'),
+                (named['held'], 'accepted', '{"human_id":100}'), (named['foreign'], 'queued', '{"human_id":101}')])
             db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) '
                            'VALUES(?,?,?,?,?,?,?,?)', rows)
         topics = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
@@ -304,24 +307,40 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         with closing(sqlite3.connect(self.db)) as db, db:
             db.executemany('''INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,doc)
                 VALUES(100,2,'status','interaction_instructions',?,'2026-12-07T10:00:06.000Z',?)''',
-                [(name + ':cancelled', json.dumps({'instruction': name, 'phase': 'cancelled'}))
-                 for name in ('i-crossed', 'i-withdrawn', 'i-back')])
-        settled = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
-        self.assertEqual([(item['doc'].get('new_core'), item['doc'].get('current_phase')) for item in settled['items']],
-                         [(True, None), (None, None), (None, 'queued')])
-        routes = [{'phase': 'cancelled', 'instruction': name} for name in ('i-crossed', 'i-withdrawn')]
-        routes += [{'phase': 'accepted', 'instruction': 'i-crossed'}, None]
-        self.provider.mark_crossed(routes)
-        self.assertEqual([route and route.get('new_core') for route in routes], [True, None, None, None])
-        trace = {'routes': [{'transport_phase': 'cancelled', 'instruction': name} for name in ('i-crossed', 'i-withdrawn')]}
-        with patch.object(self.provider, 'presentation', return_value=trace):
-            shown = self.provider.conversation_input_trace('00000000-0000-4000-8000-000000000001')
-        self.assertEqual([route.get('new_core') for route in shown['routes']], [True, None])
+                [(named[name] + ':' + phase, json.dumps({'instruction': named[name], 'phase': phase}))
+                 for name, phase in (('crossed', 'cancelled'), ('withdrawn', 'cancelled'), ('back', 'cancelled'),
+                                     ('withdrawn', 'retained_unsent'), ('held', 'retained_unsent'))])
+        # The history stays as recorded; the instruction says where it stands.
+        stands = {named['crossed']: {'phase': 'cancelled', 'new_core': True},
+                  named['withdrawn']: {'phase': 'cancelled', 'new_core': False},
+                  named['back']: {'phase': 'queued', 'new_core': False},
+                  named['held']: {'phase': 'accepted', 'new_core': False}}
+        told = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
+        self.assertEqual(told['instructions'], stands)
+        self.assertEqual([set(item['doc']) for item in told['items']], [{'instruction', 'phase'}] * 5)
+        asked = '/api/gateway/v1/stream?instructions='
+        alone = valid('streamInstructions', self.client.get(asked + ','.join(named.values()), headers=self.owner).json())
+        self.assertEqual(alone, {'schema': 'daimon.gateway-stream/v1', 'instructions': stands})
+        self.assertEqual(self.client.get(asked + named['back']).status_code, 401)
+        for refused in ('', 'x', named['back'] + ',', ','.join([named['back']] * 129), named['back'] + '&after=1',
+                        named['back'] + '&before=0'):
+            self.assertEqual(self.client.get(asked + refused, headers=self.owner).status_code, 400, refused[:60])
+        # The input page, one input and its trace tell it with the same words.
+        route = {'instruction': named['crossed'], 'phase': 'cancelled'}
+        ident = '00000000-0000-4000-8000-000000000001'
+        page = {'items': [{'routing': route}, {}], 'entry_binding': None, 'binding': None}
+        only = {named['crossed']: stands[named['crossed']]}
+        for answer, read in ((page, self.provider.conversation_inputs),
+                             ({'routing': route}, lambda: self.provider.conversation_input_status(ident)),
+                             ({'routes': [route]}, lambda: self.provider.conversation_input_trace(ident))):
+            with patch.object(self.provider, 'presentation', return_value=answer), \
+                    patch.object(self.provider, 'retire_voice_capture'):
+                self.assertEqual(read()['instructions'], only)
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('DELETE FROM integrator_stream WHERE seq>6')
         after = self.client.get('/api/gateway/v1/stream?after=3', headers=self.owner).json()
         self.assertEqual([i['seq'] for i in after['items']], [4, 5, 6])
-        self.assertEqual(self.local.stream(6), {'schema': 'daimon.gateway-stream/v1', 'items': [], 'after': 6, 'more': False})
+        self.assertEqual(self.local.stream(6), {'schema': 'daimon.gateway-stream/v1', 'items': [], 'instructions': {}, 'after': 6, 'more': False})
         with patch.object(self.provider, 'STREAM_PAGE', 2):
             first = self.provider.integrator_stream(0, 2)
         self.assertEqual(([i['seq'] for i in first['items']], first['after'], first['more']), ([1, 3], 3, True))

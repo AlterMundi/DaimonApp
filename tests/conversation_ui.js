@@ -147,7 +147,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
       const selected=rows.slice(0,8);
-      const snapshot={binding:"fixture",csrf:"synthetic",routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
+      const snapshot={binding:"fixture",csrf:"synthetic",instructions:Object.fromEntries(selected.filter(v=>v.stands).map(v=>[v.routing.instruction,v.stands])),routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
       if (heldInputs && (!heldInputs.direction || heldInputs.direction===direction)) {const held=heldInputs;heldInputs=undefined;held.started();await held.promise;}
       return snapshot;
     }
@@ -2315,6 +2315,15 @@ function boot(readOnly=false,standalone=false,options={}) {
   heldQueued.release();await queuedPost;
   assert.match(earlyCard.children[1].textContent,/#Alpha: saved; waiting for this session/);
   assert.equal(earlyBox.hidden,true,"An older-started queued route response still proves immutable destination selection");
+  // Where the instruction stands decides what is said, not the route's phase.
+  const routedEarly=earlierPost.originals.get("early-route");
+  for(const [phase,stands,said] of [["cancelled",{phase:"cancelled",new_core:true},/sent to this session/],
+    ["cancelled",{phase:"queued",new_core:false},/saved; waiting for this session/],["retained_unsent",{phase:"cancelled",new_core:false},/not sent; withdrawn/]]){
+    earlierPost.originals.set("early-route",{...routedEarly,stands,routing:{...routedEarly.routing,phase}});
+    await earlierPost.ui.refresh();
+    assert.match(earlyCard.children[1].textContent,said);
+  }
+  earlierPost.originals.set("early-route",routedEarly);
   assert.equal(earlyCard.children[2].children[2].hidden,false,"The retained route also carries its reply source");
   const monitor=boot();monitor.originals.set('monitor-original',{id:'monitor-original',text:'Correct Alpha',sequence:1,phase:'accepted'});
   await monitor.ui.refresh();

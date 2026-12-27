@@ -292,7 +292,12 @@ and `more`. Additively, `?before=SEQ` (`LocalClient.stream(before=SEQ)`,
 sequence (`before=0`: the newest events), still oldest first, with `before`
 (the page's first sequence) and `earlier` (older events exist); `after` and
 `more` keep their meaning, so a client follows from that page's `after`.
-`before` and a non-zero `after` together are refused. `topic` is the owner's
+`before` and a non-zero `after` together are refused. `instructions` tells where
+the instructions a page names stand now, as `{ID: {phase, new_core}}`:
+the events are the history and record each phase once, so their last phase may
+be past. `new_core` means that the new core took the original; it was sent,
+although this engine settles it as `cancelled`. `?instructions=ID,ID` (at most
+128) returns only that, for instructions already read. `topic` is the owner's
 topic identity when the event's session is one of the owner's bindings. It has
 the permission of `original.list` and reads the journal read-only. The owner
 socket also serves `input stream SEQ` (forward only).
@@ -314,8 +319,9 @@ the integrating conversation's stream; selecting a topic makes no network read.
   human and peer originals and replies in capture order (`seq`), a turn's reply
   after the originals of that turn (a steer recorded after the reply still
   precedes it), statuses not as bubbles but as the original's existing
-  delivery label (an instruction's phase, linked through `input_id` and
-  `local_turn`; a turn's status decides whether an accepted original still
+  delivery label (where its instruction stands, taken only from
+  `instructions` and read again every 30 seconds, while the page is seen, for
+  those that still wait or that the new core has; a turn's status decides whether an accepted original still
   waits), and only originals that still wait last. An original whose ended
   turn left delivery uncertain keeps its place and label; an unsent original
   followed by a later reply was carried as late context and waits for nothing.

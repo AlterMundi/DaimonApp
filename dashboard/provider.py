@@ -801,30 +801,28 @@ class Provider:
             raise ValueError('Invalid conversation input identity')
         return ident
 
-    @staticmethod
-    def settled_now(db, instructions):
-        """Where instructions told as cancelled stand now: {id: (phase, new core has it)}.
+    INSTRUCTION_READ = 128  # An address of that many identities stays under 5 KiB.
 
-        Gateway settles an original it hands to the new core as cancelled and
-        keeps the receipt in `new_core_journal`: it was sent, not withdrawn.
-        If the conversation comes back, it is queued here again.
+    def instructions_now(self, named, db=None):
+        """Where these instructions of the paired owner stand: {id: {phase, new_core}}.
+
+        The instruction is the only source of an original's current status:
+        the stream records each phase once, so its last one may be past.
+        new_core: Gateway handed the original to the new core. It settles it
+        as cancelled and keeps the receipt in `new_core_journal`; it was sent.
         """
-        named = sorted({value for value in instructions if isinstance(value, str)})
+        named = sorted({value for value in named if isinstance(value, str)})
         if not named:
             return {}
-        return {row[0]: (row[1], bool(row[2])) for row in db.execute(f'''SELECT id,phase,
-            phase='cancelled' AND json_type(doc,'$.new_core_journal') IS 'object'
-            FROM interaction_instructions WHERE id IN ({','.join('?' * len(named))})''', named)}
-
-    def mark_crossed(self, routes, phase='phase'):
-        """Tell an original's route to a conversation of the new core from a withdrawn one."""
-        routes = [route for route in routes if isinstance(route, dict) and route.get(phase) == 'cancelled']
-        if routes:
+        if db is None:
             with closing(readonly(self.receiver['db_path'])) as db:
-                now = self.settled_now(db, [route.get('instruction') for route in routes])
-            for route in routes:
-                if now.get(route.get('instruction'), (None, False))[1]:
-                    route['new_core'] = True
+                return self.instructions_now(named, db)
+        return {row[0]: {'phase': row[1], 'new_core': bool(row[2])} for row in db.execute(f'''SELECT id,phase,
+            json_type(doc,'$.new_core_journal') IS 'object' FROM interaction_instructions
+            WHERE id IN ({','.join('?' * len(named))}) AND json_extract(doc,'$.human_id')=?''', (*named, self.human))}
+
+    def routed_now(self, routes):
+        return self.instructions_now(route.get('instruction') for route in routes if isinstance(route, dict))
 
     def conversation_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63 - 1:
@@ -835,13 +833,13 @@ class Provider:
         for item in page['items']:
             self.decorate_input(item,page.get('routing_choices'),page['entry_binding'],page['binding'])
             self.retire_voice_capture(item, page["entry_binding"])
-        self.mark_crossed([item.get('routing') for item in page['items']])
+        page['instructions'] = self.routed_now(item.get('routing') for item in page['items'])
         return page
 
     def conversation_input_status(self, ident):
         value = self.decorate_input(self.presentation(f'input status {self.input_id(ident)}'))
+        value['instructions'] = self.routed_now([value.get('routing')])
         self.retire_voice_capture(value)
-        self.mark_crossed([value.get('routing')])
         return value
 
     def retire_voice_capture(self, value, entry_binding=None):
@@ -910,7 +908,7 @@ class Provider:
 
     def conversation_input_trace(self, ident):
         value = self.presentation(f'input trace {self.trace_id(ident)}')
-        self.mark_crossed(value.get('routes') or [], 'transport_phase')
+        value['instructions'] = self.routed_now(value.get('routes') or [])
         return value
 
     def conversation_input_trace_results(self, ident, instruction, before):
@@ -950,6 +948,9 @@ class Provider:
         sequence (before=0: the newest events), still oldest first; its
         before is the page's first sequence and earlier tells whether older
         events exist. after and more keep their meaning for following.
+
+        instructions tells where the instructions the page names stand now;
+        the events are the history and stay as recorded.
         """
         if type(after) is not int or not 0 <= after <= 2**63 - 1:
             raise ValueError('Invalid stream cursor')
@@ -982,18 +983,7 @@ class Provider:
                     except ValueError:
                         doc = None
                     docs[row['seq']] = doc if isinstance(doc, dict) else None
-                settled = [docs[row['seq']] for row in rows[:limit] if docs[row['seq']]
-                           and row['source'] == 'interaction_instructions'
-                           and docs[row['seq']].get('phase') == 'cancelled']
-                # The same phase is recorded once, so what came back and is
-                # queued again adds no event: this one says where it stands.
-                now = self.settled_now(db, [doc.get('instruction') for doc in settled])
-                for doc in settled:
-                    phase, new_core = now.get(doc.get('instruction'), ('cancelled', False))
-                    if new_core:
-                        doc['new_core'] = True
-                    elif phase != 'cancelled':
-                        doc['current_phase'] = phase
+                now = self.instructions_now([doc.get('instruction') for doc in docs.values() if doc], db)
             except sqlite3.OperationalError:
                 raise ProviderUnavailable('Integrator stream unavailable') from None
         items = []
@@ -1003,10 +993,20 @@ class Provider:
                           'key': row['source_key'], 'at': row['at'], 'text': row['text'],
                           'doc': docs[row['seq']]})
         if before is not None:
-            return {'schema': self.STREAM, 'items': items, 'after': newest, 'more': later,
+            return {'schema': self.STREAM, 'items': items, 'instructions': now, 'after': newest, 'more': later,
                     'before': items[0]['seq'] if items else before, 'earlier': earlier}
-        return {'schema': self.STREAM, 'items': items, 'after': items[-1]['seq'] if items else after,
-                'more': len(rows) > limit}
+        return {'schema': self.STREAM, 'items': items, 'instructions': now,
+                'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
+
+    def stream_instructions(self, named):
+        """stream.events for instructions already read: only where they stand now."""
+        if not named or len(named) > self.INSTRUCTION_READ:
+            raise ValueError('Invalid instruction selection')
+        for ident in named:
+            self.input_id(ident)
+        if not self.authorized(self.human):
+            raise ProviderUnavailable('Integrator stream is not available for this account')
+        return {'schema': self.STREAM, 'instructions': self.instructions_now(named)}
 
     def conversation_telegram_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63-1 or direction not in ('before','after'):
