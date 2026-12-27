@@ -1,20 +1,26 @@
 """The release that serves each Topic. `current`, the link beside the releases, is the only place that names the one to serve; what a Topic has
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
-tried, one that did not open and is not tried again until `current` is set again, and when the last starts were (`starts`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+tried, one that did not open and is not tried again until `current` is set again, when the last starts were (`starts`), and how many in a row had no answer
+(`silent`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+import http.client
 import json
 import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 HOME = pathlib.Path.home()
 STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
+ANSWERS = 60  # seconds for an answer (docs/core-rewrite-entry.md, One pointer, has the measure)
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
@@ -107,22 +113,65 @@ def entry(release, *args, tmp=None, seconds=300):
     return subprocess.run([str(RELEASES / release / 'bin/daimon-entry'), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
 
 
-def not_taken(release, at, wrote=None, tmp=None):
-    """Why `release` cannot serve this Topic as it is, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
-    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped."""
+class Silent(Exception):
+    """Not known: a release gave no answer in time, could not run, or said what is none. It is no refusal, and is asked again."""
+
+
+def says(release, what, at, *args, tmp=None):
+    """(why not, or None; the number that it says of itself): one question to a release about a Topic, whose answer is whole or none. Of what a release
+    left there only a list of what it is says no: that it could not look is not known."""
     try:
-        done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
+        done = entry(release, what, at / 'entry.json', *args, tmp=tmp, seconds=ANSWERS)
         said = json.loads(done.stdout)
-        if done.returncode or not said['ok']:
-            return f'{release} does not read this Topic: {said["error"]}'
-        if wrote and wrote != release:
-            done = entry(wrote, 'rollback-check', at / 'entry.json', '--for', said['state'], tmp=tmp)
-            said = json.loads(done.stdout)
-            if done.returncode or not said['ok']:
-                return f'{wrote} left what {release} cannot take: ' + (said.get('error') or '; '.join(said['blockers']))
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
-        return f'whether {release} takes this Topic cannot be known: {type(e).__name__}'
-    return None
+        problem = said.get('error') or 'what it says is no answer'
+        if what == 'takes-over':
+            left, known = [said['error']] if said.get('error') else [], type(said['state']) is int
+        else:
+            left, known = said.get('blockers'), not said.get('error')
+        if known and type(left) is list and all(type(w) is str and w.strip() for w in left) and said['ok'] is (done.returncode == 0) is (not left):
+            return '; '.join(left) or None, said.get('state')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+        problem = type(e).__name__
+    raise Silent(f'{release} does not answer whether this Topic can go to another release ({what}: {problem})')
+
+
+def takes(release, at, wrote=None, tmp=None):
+    """(why `release` cannot serve this Topic as it is, or None; which of the two says so). It reads the Topic itself, and starts nothing. `wrote`,
+    the release that served it until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry
+    stopped, or where only what stays there counts. `Silent` where one of them does not say."""
+    why, state = says(release, 'takes-over', at, tmp=tmp)
+    if why:
+        return f'{release} does not read this Topic: {why}', release
+    if wrote and wrote != release and (why := says(wrote, 'rollback-check', at, '--for', state, tmp=tmp)[0]):
+        return f'{wrote} left what {release} cannot take: {why}', wrote
+    return None, None
+
+
+def not_taken(release, at, tmp=None):
+    """Why it is not known that `release` can serve this Topic, for whoever changes nothing then."""
+    try:
+        return takes(release, at, tmp=tmp)[0]
+    except Silent as e:
+        return str(e)
+
+
+def send(ask):
+    """(whether it was sent, the code of the answer, its text) of one message for a Topic. `None` for the first where the answer was lost or is of one
+    that cannot know: it may have arrived, and nobody sends it again. Only what surely was not sent, or was refused, is `False`."""
+    try:
+        with urllib.request.urlopen(ask, timeout=20):
+            return True, 200, b''
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+        except (OSError, http.client.HTTPException):
+            body = b''
+        # The relay of an entry says so where it knows (telegram_relay.py).
+        return (None if e.code >= 500 and b'"not_sent"' not in body else False), e.code, body
+    except urllib.error.URLError as e:
+        return (False if isinstance(e.reason, (ConnectionRefusedError, socket.gaierror)) else None), None, b''
+    except (OSError, http.client.HTTPException):
+        return None, None, b''
 
 
 def lists(value):
