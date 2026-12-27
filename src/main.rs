@@ -211,7 +211,7 @@ async fn run() -> Result<()> {
     if first == Some("--control") {
         if owner_control_command(&args).is_none() {
             anyhow::bail!(
-                "Usage: {} --control CONFIG stop all|status ID|resume ID; attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN; coordination graph [JSON]; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; creation empty JSON|status-original UPDATE|status ID|reconcile ID EVENT_UPDATE|resume ID; workflow status ID|result ID STEP REVISION OFFSET|recover ID REVISION; input submit|retry JSON|recover-retained-telegram INSTRUCTION|status UUID|list CURSOR; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|notices NATIVE_THREAD [AFTER]; heartbeat status|pause|resume GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]; observer observe #Topic [--retry]|summary #Topic|sources #Topic; quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS",
+                "Usage: {} --control CONFIG stop all|status ID|resume ID; attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN; coordination graph [JSON]; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; creation empty JSON|status-original UPDATE|status ID|reconcile ID EVENT_UPDATE|resume ID; workflow status ID|result ID STEP REVISION OFFSET|recover ID REVISION; input submit|retry JSON|recover-retained-telegram INSTRUCTION|status UUID|list CURSOR; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|notices NATIVE_THREAD [AFTER]; heartbeat status|pause|resume GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]; observer observe #Topic [--retry]|summary #Topic|sources #Topic; general deliveries|settle-uncertain DELIVERY_ID EVIDENCE; quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS",
                 executable.unwrap_or("daimon-gateway")
             );
         }
@@ -310,9 +310,8 @@ fn owner_control_command(args: &[String]) -> Option<String> {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
         | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota"
-        | "coordination" | "hold" | "rollout" | "arbiter" | "new-core" | "maintenance" => {
-            Some(args[3..].join(" "))
-        }
+        | "coordination" | "hold" | "rollout" | "arbiter" | "new-core" | "maintenance"
+        | "general" => Some(args[3..].join(" ")),
         _ => None,
     }
 }
@@ -346,6 +345,20 @@ mod control_cli_tests {
             Some("status id")
         );
         assert!(owner_control_command(&args(&["unknown", "id"])).is_none());
+        assert_eq!(
+            owner_control_command(&args(&[
+                "general",
+                "settle-uncertain",
+                "id",
+                "the evidence"
+            ]))
+            .as_deref(),
+            Some("general settle-uncertain id the evidence")
+        );
+        assert_eq!(
+            owner_control_command(&args(&["general", "deliveries"])).as_deref(),
+            Some("general deliveries")
+        );
         assert_eq!(
             owner_control_command(&args(&["rollout", "cancel", "operation-id"])).as_deref(),
             Some("rollout cancel operation-id")

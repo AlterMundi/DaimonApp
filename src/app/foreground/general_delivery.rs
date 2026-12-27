@@ -183,6 +183,7 @@ pub(in crate::app) async fn run_general_delivery(
     stop.bind(store, local);
     *slot.lock().expect("cancel mutex poisoned") = Some(stop);
     let physical = format!("claude-delivery:{local}");
+    let exposed = std::sync::atomic::AtomicBool::new(false);
     // Later human originals and returns may enter this running turn.
     let mut steering = WorkerSteering::general(
         app,
@@ -285,11 +286,12 @@ pub(in crate::app) async fn run_general_delivery(
                 if let Some(seed) = &continuity {
                     store.continuity_seed_carried(seed, local, &record.input_id)?;
                 }
-                let exposed = store.general_delivery_expose(&id, local, &body, &prepared)?;
-                if exposed {
+                let taken = store.general_delivery_expose(&id, local, &body, &prepared)?;
+                if taken {
+                    exposed.store(true, std::sync::atomic::Ordering::Relaxed);
                     store.heartbeat_native_started(local, &physical)?;
                 }
-                Ok(exposed)
+                Ok(taken)
             },
         )
         .await
@@ -314,7 +316,11 @@ pub(in crate::app) async fn run_general_delivery(
     };
     if let Some(selected) = &selected {
         if receipt == "retained_unsent" {
-            store.heartbeat_native_not_submitted(local)?;
+            if exposed.load(std::sync::atomic::Ordering::Relaxed) {
+                store.heartbeat_native_unwritten(local, &physical)?;
+            } else {
+                store.heartbeat_native_not_submitted(local)?;
+            }
         } else {
             let status = if receipt == "accepted" {
                 "completed"

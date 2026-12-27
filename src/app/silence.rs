@@ -336,8 +336,8 @@ fn status_text(
         ),
         _ => (
             "rejected",
-            "recibido; la sesión no lo aceptó. Queda guardado para reintentarlo.",
-            "received; the session did not accept it. It stays saved for a retry.",
+            "recibido, pero la sesión no lo aceptó. Queda guardado; si no ves respuesta, mandalo de nuevo.",
+            "received, but the session did not accept it. It is saved; if you see no answer, send it again.",
         ),
     };
     (
