@@ -468,6 +468,8 @@ class Provider:
                          'error':None,'marker':'⚙' if execution=='working' else ''}
                 items.append({'id':ident,'topic_ref':self.logical_topic_ref(self.human,row['session'],chat,topic),
                     'runtime':runtime,'audio_key':row['key'],'title':row['title_summary'] or 'Untitled session',
+                    # Two sources until no topic of this being runs on the old engine:
+                    # then the observed one goes away and the stream's stays.
                     'last_activity_at':max((at for at in (row['last_observed_conversation_at'],told.get(row['session'])) if at),default=None),'observed_at':row['observed_at'],
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
                     'human_action_pending':bool(requests and requests['pending']) or row['waiting_for_human'] is True,

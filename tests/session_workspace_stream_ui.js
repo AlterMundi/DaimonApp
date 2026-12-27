@@ -253,10 +253,13 @@ if(require.main===module)(async()=>{
     assert.equal(born.timeline.hidden,true);
     assert(!born.reads.some(route=>route.startsWith('interaction/sessions/'+topicId)),'Nothing else is read');
     assert.throws(()=>born.control.capture(),'It has no destination: read only');
+    const told=()=>born.all().find(node=>node.textContent==='You can read this conversation here, but you cannot write to it from here yet.').hidden;
+    assert.equal(told(),false,'And the page says so');
     const shown=log(born).children.map(box=>[box.children[1].textContent.slice(0,1),
       box.children.some(child=>child.textContent==='This answer is cut here. The whole text is in Telegram.'),
       box.children.some(child=>child.textContent==='Continue reading')]);
     assert.deepEqual(shown,[['Q',false,false],['x',false,false],['y',true,false],['z',false,true]]);
+    born.byText('Earlier work').click();await settle();assert.equal(told(),true,'One with a destination is written to');
   }
 
   // 3. Switch latency with the live history size: about 50,000 events, 5,000
