@@ -53,8 +53,17 @@ Later failures count on the same circuit; a restart keeps it open. The topic
 notice ("Esta sesión falló varias veces seguidas…") and the one Alerts
 incident of the storm come from the topic turn-failure guard
 (`src/store/turn_failure_guard.rs`), which reads the same settled turns, so a
-storm is never reported twice. That notice is the status of the originals
-whose turns failed in the episode; they get no second line. A later original
+storm is never reported twice. That notice stands for no message of the person:
+each one that a turn did not take gets one line of its own, also when the
+episode was told before it. For an original of a topic that is this supervisor's
+line (known unsent, Gateway delivers it again by itself). In a Claude-served
+general nothing sends it again, so the guard writes a notice for each message
+(`src/store/unsent_messages.rs`), quoted, that says so and asks for it again; one
+refused for the usage limit says that it waits, where the quota continuation is
+on for every topic. It is written once per message, never again after a restart,
+and retired if the message was taken before it was sent. It is not written for a
+message that a Stop of the person ended or one that may have reached the session.
+Automatic inputs have only the episode's notice. An original in an open circuit
 says "los últimos intentos en esta sesión fallaron" only while the circuit's
 last failure is under ten minutes old; an isolated or older failure is never
 announced as a run of failures.

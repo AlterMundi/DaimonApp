@@ -3,8 +3,10 @@
 //! goal-recovery outbox and adapter) and one visible notice for the paired
 //! human in that topic, the general conversation included. A later completed
 //! turn resolves the incident, with one short all-clear in the topic when the
-//! notice was sent. The guard only observes settled turns: it starts, retries
-//! or replays no work.
+//! notice was sent. Each message of the person that no turn took is told by its
+//! own notice besides (`unsent_messages`, and the silence supervisor for a
+//! topic's originals): the episode's notice stands for none of them. The guard
+//! only observes settled turns: it starts, retries or replays no work.
 use super::*;
 use crate::config::GoalRecoveryAlerts;
 use serde_json::{Value, json};
@@ -80,6 +82,9 @@ pub(crate) struct NoticeVoice {
     /// The general conversation: its notice does not suggest a fresh session,
     /// which would drop the daimon's main thread of work.
     pub(crate) general: Option<SessionKey>,
+    /// A message of the general that Claude refused for its usage limit goes on
+    /// by itself once after the reset.
+    pub(crate) general_quota_resumes: bool,
 }
 
 /// The one notice of a failure episode: what happened and what the human can
@@ -128,11 +133,9 @@ fn parse(at: &str) -> Option<i64> {
 
 impl Store {
     pub(super) fn init_turn_failure_guard(&self) -> Result<()> {
-        self.conn
-            .lock()
-            .expect("store mutex poisoned")
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS turn_failure_reasons(
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS turn_failure_reasons(
                    turn_id INTEGER PRIMARY KEY,reason TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS turn_failure_incidents(
                    incident TEXT PRIMARY KEY,session_id INTEGER NOT NULL,human_id INTEGER NOT NULL,
@@ -149,7 +152,8 @@ impl Store {
                      WHERE b.key IN ('person_stopped_turn:'||t.id,'stopped_turn:'||t.id));
                  CREATE INDEX IF NOT EXISTS turn_failure_incidents_open
                    ON turn_failure_incidents(session_id) WHERE resolved_at IS NULL;",
-            )?;
+        )?;
+        super::unsent_messages::cutoff_on(&conn)?;
         Ok(())
     }
 
@@ -310,15 +314,11 @@ impl Store {
                 ],
             )?;
             if notice > 0 {
-                // The episode notice is the status of the originals whose
-                // turns failed in it: they get no second line of their own.
-                tx.execute(
-                    "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
-                     SELECT i.id,?2,'turn_failure_notice',?3 FROM interaction_instructions i
-                     WHERE json_extract(i.doc,'$.target_session')=?1
-                       AND json_extract(i.doc,'$.local_turn') BETWEEN ?4 AND ?5",
-                    params![session, human, now, first, last],
-                )?;
+                noticed.push(key);
+            }
+        }
+        for key in super::unsent_messages::tell_on(&tx, human, now, voice)? {
+            if !noticed.contains(&key) {
                 noticed.push(key);
             }
         }
@@ -332,7 +332,7 @@ impl Store {
     }
 }
 
-fn session_key(conn: &Connection, session: i64) -> Result<SessionKey> {
+pub(super) fn session_key(conn: &Connection, session: i64) -> Result<SessionKey> {
     let (chat, thread): (i64, i64) = conn.query_row(
         "SELECT chat_id,thread_id FROM sessions WHERE id=?1",
         [session],
@@ -394,6 +394,7 @@ mod tests {
         NoticeVoice {
             spanish: true,
             general: None,
+            general_quota_resumes: false,
         }
     }
 
@@ -771,6 +772,7 @@ mod tests {
                 let voice = NoticeVoice {
                     spanish,
                     general: general.then_some(key),
+                    general_quota_resumes: false,
                 };
                 let now = Utc::now().timestamp();
                 let observe = || {

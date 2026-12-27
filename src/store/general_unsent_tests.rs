@@ -388,3 +388,194 @@ fn a_recorded_unsent_notice_is_settled_when_the_store_opens() {
         assert!(!general.store.general_delivery_queue(&id).unwrap());
     }
 }
+
+fn guard(general: &General, resumes: bool) -> usize {
+    general
+        .store
+        .turn_failure_guard_prepare(
+            100,
+            None,
+            Utc::now().timestamp(),
+            &crate::store::NoticeVoice {
+                spanish: true,
+                general: Some(general.key),
+                general_quota_resumes: resumes,
+            },
+        )
+        .unwrap()
+        .len()
+}
+
+/// Every notice still to send, sent and finished as the journal does.
+fn publish(general: &General) -> Vec<String> {
+    std::iter::from_fn(|| {
+        let claimed = general
+            .store
+            .topic_publication_claim(general.key, 100)
+            .unwrap()?;
+        assert_eq!(claimed.kind, "turn_failure_notice");
+        assert!(claimed.direct);
+        general
+            .store
+            .topic_publication_parts(claimed.id, std::slice::from_ref(&claimed.body))
+            .unwrap();
+        assert!(
+            general
+                .store
+                .topic_publication_reserve(claimed.id, 0)
+                .unwrap()
+        );
+        general
+            .store
+            .topic_publication_receipt(claimed.id, 0, Some(claimed.id), false)
+            .unwrap();
+        general.store.topic_publication_finish(claimed.id).unwrap();
+        Some(claimed.body)
+    })
+    .collect()
+}
+
+fn refuse_human(general: &General) {
+    let (input, local) = general.human();
+    general
+        .store
+        .finish_portable_turn(
+            &input,
+            local,
+            &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+        )
+        .unwrap();
+}
+
+fn refuse_automatic(general: &General, source: &str) {
+    let id = general.capture(source);
+    assert!(general.store.general_delivery_queue(&id).unwrap());
+    let local = general
+        .store
+        .general_delivery_begin(&id, &request(general.key, "Notice"))
+        .unwrap();
+    general
+        .store
+        .general_delivery_finish(
+            &id,
+            local,
+            &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+        )
+        .unwrap();
+}
+
+/// 2026-12-24: the episode was told, and the message that the person wrote
+/// after that was refused without a word.
+#[test]
+fn each_message_refused_in_an_episode_is_told_once() {
+    let mut general = General::new();
+    for source in ["one", "two", "three"] {
+        refuse_automatic(&general, source);
+    }
+    assert_eq!(guard(&general, false), 1);
+    let episode = publish(&general);
+    assert_eq!(episode.len(), 1, "{episode:?}");
+
+    for _ in 0..2 {
+        refuse_human(&general);
+        assert_eq!(guard(&general, false), 1);
+        let told = publish(&general);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("no tomó este mensaje"), "{told:?}");
+        assert!(
+            told[0].contains("la sesión no estaba disponible"),
+            "{told:?}"
+        );
+        assert!(told[0].contains("Hace falta que lo mandes de nuevo"));
+        assert!(told[0].ends_with("«Work»"), "{told:?}");
+    }
+
+    // Another round, a restart and another automatic input tell nothing more.
+    assert_eq!(guard(&general, false), 0);
+    general = general.restarted();
+    assert_eq!(guard(&general, false), 0);
+    refuse_automatic(&general, "four");
+    assert_eq!(guard(&general, false), 0);
+    assert_eq!(publish(&general), Vec::<String>::new());
+}
+
+/// A message still queued when the Gateway stopped never got its turn.
+#[test]
+fn a_message_that_a_restart_dropped_is_told_once() {
+    let general = General::new();
+    general.human_completes();
+    general.human();
+    let general = general.restarted();
+    assert_eq!(guard(&general, false), 1);
+    assert_eq!(publish(&general).len(), 1);
+    let general = general.restarted();
+    assert_eq!(guard(&general, false), 0);
+}
+
+#[test]
+fn a_message_the_person_stopped_or_that_may_have_arrived_is_not_called_refused() {
+    let general = General::new();
+    let (input, local) = general.human();
+    general.store.mark_person_stopped(local).unwrap();
+    general
+        .store
+        .finish_portable_turn(&input, local, &Value::Null)
+        .unwrap();
+    let (input, local) = general.human();
+    assert!(
+        general
+            .store
+            .expose_portable_turn(
+                &input,
+                local,
+                &general.body,
+                &prepared(&general.native),
+                None
+            )
+            .unwrap()
+    );
+    general
+        .store
+        .finish_portable_turn(&input, local, &Value::Null)
+        .unwrap();
+    assert_eq!(guard(&general, false), 0);
+}
+
+/// Refused for the usage limit: it waits only where something takes it up
+/// again; elsewhere the person has to send it again.
+#[test]
+fn a_message_that_waits_for_quota_says_so() {
+    for (resumes, says) in [
+        (true, "se retoma solo cuando haya cupo"),
+        (false, "Hace falta que lo mandes de nuevo"),
+    ] {
+        let general = General::new();
+        let (input, local) = general.human();
+        assert!(
+            general
+                .store
+                .expose_portable_turn(
+                    &input,
+                    local,
+                    &general.body,
+                    &prepared(&general.native),
+                    None
+                )
+                .unwrap()
+        );
+        general
+            .store
+            .finish_portable_turn(
+                &input,
+                local,
+                &json!({"phase":"subscription_limited","sessionId":general.native,
+                    "workObserved":false,"terminalObserved":true,"limit":{"window":"five_hour",
+                        "resets_at":Utc::now().timestamp()+3600}}),
+            )
+            .unwrap();
+        assert_eq!(guard(&general, resumes), 1);
+        let told = publish(&general);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(says), "{told:?}");
+    }
+}

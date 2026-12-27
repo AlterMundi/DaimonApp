@@ -397,6 +397,7 @@ mod topics;
 mod tribu;
 mod turn_failure_guard;
 mod unopened;
+mod unsent_messages;
 pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub(crate) use new_topic_harness::NewTopicPolicy;

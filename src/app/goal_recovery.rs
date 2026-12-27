@@ -167,6 +167,9 @@ pub(super) fn tell_failing_topics(
             crate::config::HumanRequestLanguage::Es
         ),
         general: shared.config.interaction.as_ref().map(|cfg| cfg.entry()),
+        general_quota_resumes: shared.config.interaction.as_ref().is_some_and(|cfg| {
+            cfg.claude_quota_resume_enabled() && cfg.claude_quota_resume_topics.all
+        }),
     };
     let now = Utc::now().timestamp();
     match shared

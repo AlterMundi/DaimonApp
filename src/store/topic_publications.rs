@@ -457,11 +457,15 @@ const REPETITION_NOTICE_SCOPE: &str = r#"(p.kind='repetition_notice' AND t.sessi
     AND EXISTS(SELECT 1 FROM topic_repetition_trips r
       WHERE p.source='repetition:'||r.id AND r.chat_id=s.chat_id AND r.thread_id=s.thread_id))"#;
 
-/// The failure guard's notice while its episode is open, and its all-clear when
+/// The failure guard's notice while its episode is open, the one of a person's
+/// message while no turn took it (`unsent_messages`), and its all-clear when
 /// that notice was sent and the session's latest finished turn completed. It is
 /// read in the transaction that claims, and again in the one that sends.
 const TURN_FAILURE_SCOPE: &str = r#"(p.kind='turn_failure_notice' AND t.session_id=s.id
-    AND ((t.status='failed' AND EXISTS(SELECT 1 FROM turn_failure_incidents f
+    AND (EXISTS(SELECT 1 FROM conversation_inputs c WHERE p.source='original:'||c.id
+        AND c.session_id=s.id AND c.human_id=p.human_id
+        AND c.phase IN ('claude_rejected','retained_unsent'))
+      OR (t.status='failed' AND EXISTS(SELECT 1 FROM turn_failure_incidents f
         WHERE f.incident=p.source AND f.session_id=s.id AND f.human_id=p.human_id
           AND f.resolved_at IS NULL))
       OR (t.status='completed' AND EXISTS(SELECT 1 FROM turn_failure_incidents f
