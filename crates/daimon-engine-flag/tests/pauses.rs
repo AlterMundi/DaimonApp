@@ -4,73 +4,40 @@
 use std::fs::File;
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, FlagStore, Pause, PauseAsk, PauseCame, PauseOrder, PauseState,
-    writer_lock,
+    ConversationKey, Engine, FlagStore, Pause, PauseAsk, PauseCame, PauseState, writer_lock,
 };
-
-fn pause(id: &str, at: u64, until: u64) -> Pause {
-    Pause {
-        id: id.into(),
-        person: "100".into(),
-        at,
-        until,
-        ended: None,
-        since: at,
-    }
-}
 
 /// The person's message `number`, sent at `sent` and read at `now`.
 fn order(s: &mut FlagStore, number: u64, sent: u64, until: Option<u64>, now: u64) -> PauseCame {
-    decide(s, number, sent, until, now).0
+    let asks = until.map_or(PauseAsk::End, |until| PauseAsk::Stand("100".into(), until));
+    s.decide_pause((sent, number), &asks, now).unwrap()
 }
 
-fn decide(
-    s: &mut FlagStore,
-    number: u64,
-    sent: u64,
-    until: Option<u64>,
-    now: u64,
-) -> (PauseCame, bool) {
-    let id = format!("tg:{number}");
-    let asks = until.map_or(PauseAsk::End, |until| {
-        PauseAsk::Stand(Pause {
-            since: now,
-            ..pause(&id, sent, until)
-        })
-    });
-    let order = PauseOrder {
-        id,
-        sent,
-        number,
-        asks,
-    };
-    s.decide_pause(&order, now).unwrap()
+fn last(s: &FlagStore) -> Pause {
+    s.pause().unwrap().unwrap()
 }
 
 #[test]
 fn an_order_counts_once_and_ends_by_its_date_or_the_person() {
     let mut s = FlagStore::memory().unwrap();
     assert_eq!(s.pause().unwrap(), None);
-    let first = pause("tg:2", 10, 100);
-    let ordered = PauseCame::Ordered(first.clone());
-    assert_eq!(
-        decide(&mut s, 2, 10, Some(100), 10),
-        (ordered.clone(), true)
-    );
-    assert_eq!(decide(&mut s, 2, 10, Some(500), 50), (ordered, false));
-    assert_eq!(s.pause().unwrap(), Some(first.clone()));
+    assert_eq!(order(&mut s, 2, 10, Some(100), 10), PauseCame::Stands);
+    let first = last(&s);
+    assert_eq!((first.id.as_str(), first.until), ("tg:2", 100));
+    assert_eq!(order(&mut s, 2, 10, Some(500), 50), PauseCame::Before);
+    assert_eq!(last(&s), first);
     assert!(first.holds(99) && !first.holds(100));
     // Over by its date, there is nothing left to end.
     assert_eq!(order(&mut s, 3, 100, None, 100), PauseCame::Nothing);
     order(&mut s, 4, 110, Some(200), 110);
-    let ended = order(&mut s, 5, 120, None, 120);
-    assert!(matches!(&ended, PauseCame::Ended(p) if p.id == "tg:4" && p.ended == Some(120)));
+    assert_eq!(order(&mut s, 5, 120, None, 120), PauseCame::Ended);
+    assert_eq!(last(&s).ended, Some(120));
     // The same messages, read again after that, neither begin nor end one.
-    let again = order(&mut s, 4, 110, Some(200), 130);
-    assert!(matches!(again, PauseCame::Ordered(p) if !p.holds(130)));
+    assert_eq!(order(&mut s, 4, 110, Some(200), 130), PauseCame::Before);
+    assert!(!last(&s).holds(130));
     order(&mut s, 6, 140, Some(300), 140);
-    assert_eq!(decide(&mut s, 5, 120, None, 150), (ended, false));
-    assert!(s.pause().unwrap().unwrap().holds(150));
+    assert_eq!(order(&mut s, 5, 120, None, 150), PauseCame::Before);
+    assert!(last(&s).holds(150));
 }
 
 /// Each topic hands its messages over by itself, so the person's come in
@@ -85,10 +52,7 @@ fn an_earlier_message_that_comes_later_changes_nothing() {
     order(&mut s, 3, 30_000, Some(930_000), 30_100);
     drop(s);
     let mut s = FlagStore::open(&path).unwrap();
-    assert_eq!(
-        decide(&mut s, 2, 20_000, None, 40_000),
-        (PauseCame::Overtaken, true)
-    );
+    assert_eq!(order(&mut s, 2, 20_000, None, 40_000), PauseCame::Before);
     assert!(s.pause().unwrap().unwrap().holds(40_000));
     // An end that found nothing to end is kept too: an order from before it
     // does not begin.
@@ -97,12 +61,12 @@ fn an_earlier_message_that_comes_later_changes_nothing() {
     // Of the same second, the number says which was first.
     assert_eq!(
         order(&mut s, 4, 20_000, Some(920_000), 20_200),
-        PauseCame::Overtaken
+        PauseCame::Before
     );
     assert_eq!(s.pause().unwrap(), None);
     // Telegram may number anew after a week with nothing: the date is first.
     let anew = order(&mut s, 1, 800_000_000, Some(800_900_000), 800_000_100);
-    assert!(matches!(anew, PauseCame::Ordered(_)));
+    assert_eq!(anew, PauseCame::Stands);
 }
 
 /// The time that a conversation stood paused is of the rows, whoever looked.
@@ -115,17 +79,6 @@ fn the_time_that_it_stood_is_known_to_who_was_not_looking() {
     order(&mut s, 2, 15_000, None, 15_500);
     order(&mut s, 3, 20_000, Some(920_000), 21_000);
     order(&mut s, 4, 30_000, Some(930_000), 31_000);
-    let spans = s.pauses_after(0).unwrap();
-    let spans: Vec<_> = spans.iter().map(|p| (p.n, p.pause.since, p.end)).collect();
-    assert_eq!(
-        spans,
-        [
-            (1, 12_000, 15_500),
-            (2, 21_000, 31_000),
-            (3, 31_000, 930_000)
-        ]
-    );
-    assert_eq!(s.pauses_after(2).unwrap().len(), 1);
     let stood = |s: &FlagStore, from, to| s.paused_ms(&key, from, to).unwrap();
     assert_eq!(stood(&s, 0, 20_000), 3_500);
     assert_eq!(stood(&s, 14_000, 41_000), 1_500 + 20_000);
@@ -179,9 +132,11 @@ fn an_entry_answers_for_its_own_and_one_that_is_gone_is_known_by_its_lock() {
 
 #[test]
 fn a_clock_set_back_and_a_state_of_another_release() {
-    let order = pause("tg:1", 10_000_000, 10_900_000);
-    assert!(order.holds(9_999_000), "it was corrected by a second");
-    assert!(!order.holds(5_000_000));
+    let mut s = FlagStore::memory().unwrap();
+    order(&mut s, 1, 10_000_000, Some(10_900_000), 10_000_000);
+    let row = last(&s);
+    assert!(row.holds(9_999_000), "it was corrected by a second");
+    assert!(!row.holds(5_000_000));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
     let mut s = FlagStore::open(&path).unwrap();

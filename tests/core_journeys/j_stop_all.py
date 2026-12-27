@@ -229,7 +229,7 @@ def taken_out(x, ten, eleven):
     order(x)
     wait('all is paused', lambda: len(said(x, f'stopped on {HOST}')) == 3, 30)
     eleven.say('/stop')
-    wait('that one is stopped', lambda: state(x)[eleven.key] == 'lifted', 20)
+    wait('that one is stopped', lambda: eleven.observe()['conversations'][0]['stopped'], 20)
     ten.say('/resume')
     wait('that one goes on', lambda: ten.posts('done again'), 60)
     x.j.admit('/resume all', topic=7, message_fields={'date': sent()['date'] - 60})
@@ -249,7 +249,7 @@ def taken_out(x, ten, eleven):
 def foreign(x, ten):
     now = int(time.time() * 1000)
     with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
-        db.execute("INSERT INTO pauses(id, person, at, until) VALUES('by-hand', '100', ?, ?)", (now, now + 600_000))
+        db.execute("INSERT INTO pauses(id, person, at, number, until, since) VALUES('by-hand', '100', ?, 0, ?, ?)", (now, now + 600_000, now))
     [text] = wait('the person is told', lambda: said(x, 'did not come through me'), 30)
     wait('it holds all the same', lambda: state(x).get(ten.key) == 'stopped', 20)
     down(ten.proc)

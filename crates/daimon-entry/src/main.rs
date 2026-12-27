@@ -1248,7 +1248,8 @@ fn run(mut config: Config) -> Result<(), String> {
     } else {
         None
     };
-    pause::before_serving(&mut core, &config, &flag);
+    let conv = ConversationId::new(&config.conversation.id);
+    pause::before_serving(&mut core, Timestamp::now(), &conv, &flag);
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);

@@ -59,9 +59,7 @@ pub use obligation::{
     EffectAdmission, OVER_MATRIX, Obligation, ObligationEvent, Request, TakenConsultation,
     request_content,
 };
-pub use pauses::{
-    Pause, PauseAnswer, PauseAsk, PauseCame, PauseOrder, PauseSpan, PauseState, writer_lock,
-};
+pub use pauses::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState, writer_lock};
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four
 // inputs from its records), `declared_disposition` the rule applied to a

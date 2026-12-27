@@ -1,4 +1,17 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use daimon_core::contract::{AdapterEvent, ControllerOp, Request, SteerAck, WaitCondition};
+use daimon_core::engine::people_time;
+use daimon_core::ids::{AttemptId, OriginalId, RequestId, SessionId, TurnId};
+use daimon_core::model::{
+    AuthorEvidence, ConsultationState, InterruptCause, Phase, RefusalReason, ReturnAddress,
+    Surface, TurnResult,
+};
+use daimon_engine_flag::{FlagStore, PauseAsk, PauseCame};
+
 use super::*;
+use crate::ingress::{control, resume_and_tell_goal};
+use crate::ledger::sim::{self, Sim};
 
 #[test]
 fn a_clock_set_back_in_the_middle_gives_it_no_more_time() {
@@ -7,6 +20,7 @@ fn a_clock_set_back_in_the_middle_gives_it_no_more_time() {
         id: "tg:1".into(),
         person: "100".into(),
         at,
+        number: 1,
         until: at + length,
         ended: None,
         since: at,
@@ -23,4 +37,633 @@ fn a_clock_set_back_in_the_middle_gives_it_no_more_time() {
         ..row
     };
     assert!(seen.holds(&other, at + 360_001, after(length + 1)));
+}
+
+/// What happens, in any order.
+#[derive(Debug, Clone, Copy)]
+enum Act {
+    /// The person writes in this Topic: a message, a Stop or a Resume.
+    Say,
+    Stop,
+    Resume,
+    /// Or to the Gateway: a pause of so many seconds, or its end.
+    StopAll(u64),
+    ResumeAll,
+    /// The entry takes what they wrote here next.
+    Local,
+    /// The Gateway takes one that it has not read, in any order; or one again.
+    Global(usize),
+    Replay(usize),
+    /// The entry reads the row.
+    Look,
+    Time(u64),
+    /// The harness takes the turn that it is given, or refuses it.
+    Take,
+    Refuse,
+    /// It takes a message into its turn, or does not, or says so only later.
+    Steer(u8),
+    Late,
+    /// Its turn ends, cut where it was asked to; it says that nothing runs.
+    End,
+    Rest,
+    /// The entry starts again.
+    Restart,
+}
+use Act::{
+    End, Global, Late, Local, Look, Refuse, Replay, Rest, Restart, Resume, ResumeAll, Say, Steer,
+    Stop, StopAll, Take, Time,
+};
+
+/// When the person wrote it: the second, and the number of the update.
+type At = (u64, u64);
+
+const TOPIC: &str = "100:8";
+/// The Topic waits for this time from the start on.
+const WAIT: u64 = 60_000;
+
+/// A host with one Topic, and what somebody who sees all of it knows.
+struct World {
+    dir: tempfile::TempDir,
+    s: Sim,
+    sid: SessionId,
+    flag: Arc<Flag>,
+    number: u64,
+    here: VecDeque<(At, Act)>,
+    everywhere: Vec<(At, Act)>,
+    read: Vec<(At, Act)>,
+    /// The person's last word on everything, and the pause that it left.
+    last: At,
+    pause: Option<(At, u64)>,
+    /// Their last Resume here.
+    resumed: At,
+    /// The entry read the row since it changed.
+    looked: bool,
+    /// From when to when this Topic stood paused.
+    stood: Vec<(u64, u64)>,
+    waits_since: u64,
+    said: BTreeMap<OriginalId, At>,
+    turn: Option<TurnId>,
+    late: Vec<(AttemptId, OriginalId, TurnId)>,
+    /// The turns that took each thing in, what a Stop vetoed, and the turns
+    /// that were being prepared then.
+    given: BTreeMap<OriginalId, BTreeSet<TurnId>>,
+    vetoed: BTreeSet<OriginalId>,
+    before_stop: BTreeSet<TurnId>,
+    told: usize,
+}
+
+fn core_config() -> daimon_core::CoreConfig {
+    daimon_core::CoreConfig {
+        turn_deadline_ms: 100_000_000,
+        prepare_deadline_ms: 100_000_000,
+        ..sim::config()
+    }
+}
+
+fn caps() -> daimon_core::contract::Capabilities {
+    daimon_core::contract::Capabilities {
+        halt: true,
+        ..sim::caps()
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = daimon_core::Store::open(&dir.path().join("core")).unwrap();
+        let mut s = Sim::with(core_config(), store, caps());
+        s.now = 1_000_000;
+        let sid = s.conversation(TOPIC, "alpha");
+        s.say(TOPIC, "wait a minute");
+        let (turn, _) = s.start(&sid);
+        let op = ControllerOp::GoalWait {
+            reason: "it bakes".into(),
+            on: WaitCondition::Time { after_ms: WAIT },
+            deadline_ms: None,
+            every_ms: None,
+        };
+        let call = AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op,
+        };
+        s.event(&sid, call);
+        let waits_since = s.now;
+        s.complete(&sid, &turn, "I wait");
+        let flag = FlagStore::open(&dir.path().join("flag")).unwrap();
+        let mut world = Self {
+            dir,
+            s,
+            sid,
+            flag: Arc::new(Flag(std::sync::Mutex::new(flag))),
+            number: 10,
+            here: VecDeque::new(),
+            everywhere: Vec::new(),
+            read: Vec::new(),
+            last: (0, 0),
+            pause: None,
+            resumed: (0, 0),
+            looked: true,
+            stood: Vec::new(),
+            waits_since,
+            said: BTreeMap::new(),
+            turn: None,
+            late: Vec::new(),
+            given: BTreeMap::new(),
+            vetoed: BTreeSet::new(),
+            before_stop: BTreeSet::new(),
+            told: 0,
+        };
+        world.serve();
+        world
+    }
+
+    fn serve(&mut self) {
+        let now = self.s.t();
+        before_serving(&mut self.s.core, now, &sim::c(TOPIC), &self.flag);
+        self.s.drain();
+        self.looked = true;
+    }
+
+    /// The pause of everything that stands by the person's last word.
+    fn stands(&self) -> Option<(At, u64)> {
+        self.pause.filter(|(_, until)| self.s.now < *until)
+    }
+
+    fn do_it(&mut self, act: Act) {
+        match act {
+            Say | Stop | Resume => {
+                let at = self.writes();
+                self.here.push_back((at, act));
+            }
+            StopAll(_) | ResumeAll => {
+                let at = self.writes();
+                self.everywhere.push((at, act));
+            }
+            Local => {
+                if let Some((at, wrote)) = self.here.pop_front() {
+                    self.local(at, wrote);
+                }
+            }
+            Global(n) if !self.everywhere.is_empty() => {
+                let one = self.everywhere.remove(n % self.everywhere.len());
+                self.decide(one);
+                self.read.push(one);
+            }
+            Replay(n) if !self.read.is_empty() => self.decide(self.read[n % self.read.len()]),
+            Global(_) | Replay(_) => {}
+            Look => self.look(),
+            Time(ms) => self.time(ms),
+            Take => self.take(false),
+            Refuse => self.take(true),
+            Steer(how) => self.steer(how),
+            Late => {
+                if let Some((attempt, o, turn)) = self.late.pop() {
+                    self.given.entry(o).or_default().insert(turn);
+                    self.steered(attempt, SteerAck::Incorporated);
+                }
+            }
+            End => self.end(),
+            Rest => {
+                if let Some(order) = self.s.halts.get(&self.sid).copied() {
+                    let (runs, background) = (None, Vec::new());
+                    let rests = AdapterEvent::Halted {
+                        order,
+                        runs,
+                        background,
+                    };
+                    self.s.event(&self.sid, rests);
+                }
+            }
+            Restart => {
+                let now = self.s.now;
+                drop(std::mem::replace(&mut self.s, Sim::new()));
+                let core = self.dir.path().join("core");
+                self.s = Sim::reopen(&core, core_config(), caps(), now);
+                self.turn = None;
+                self.serve();
+            }
+        }
+        self.workers();
+        self.holds(act);
+    }
+
+    fn writes(&mut self) -> At {
+        self.number += 1;
+        (self.s.t().0 / 1_000, self.number)
+    }
+
+    /// The Gateway reads it, and announces what it did.
+    fn decide(&mut self, (at, wrote): (At, Act)) {
+        let now = self.s.t().0;
+        let until = match wrote {
+            StopAll(seconds) => Some((at.0 + seconds) * 1_000),
+            _ => None,
+        };
+        let asks = match until {
+            Some(until) if until > now => PauseAsk::Stand("100".into(), until),
+            Some(_) => PauseAsk::Refused,
+            None => PauseAsk::End,
+        };
+        let place = (at.0 * 1_000, at.1);
+        let came = self.flag.with(|s| s.decide_pause(place, &asks, now));
+        let came = came.unwrap().unwrap();
+        let had = self.stands();
+        let right = match &asks {
+            _ if at <= self.last => PauseCame::Before,
+            PauseAsk::Stand(..) => PauseCame::Stands,
+            PauseAsk::End if had.is_some() => PauseCame::Ended,
+            _ => PauseCame::Nothing,
+        };
+        assert_eq!(came, right, "{wrote:?} of {at:?}");
+        self.last = self.last.max(at);
+        if matches!(came, PauseCame::Stands | PauseCame::Ended) {
+            if let Some((_, end)) = self.stood.last_mut() {
+                *end = now.min(*end);
+            }
+            self.pause = until.map(|until| (at, until));
+            self.stood.extend(until.map(|until| (now, until)));
+            self.looked = false;
+        }
+    }
+
+    fn look(&mut self) {
+        let now = self.s.t();
+        if let Some(row) = newest(&self.flag) {
+            let (holds, conv) = (row.holds(now.0), sim::c(TOPIC));
+            let state = apply(&mut self.s.core, now, &conv, (&row, holds)).unwrap();
+            self.s.drain();
+            if let Some((state, detail)) = state.filter(|_| holds) {
+                let said = (state, detail.as_str());
+                let key = ConversationKey::new(TOPIC);
+                let said = self
+                    .flag
+                    .with(|s| s.answer_pause(&row.id, &key, said, now.0));
+                said.unwrap().unwrap();
+                if state == PauseState::Lifted {
+                    let (_, end) = self.stood.last_mut().unwrap();
+                    *end = now.0.min(*end);
+                }
+            }
+        }
+        self.looked = true;
+    }
+
+    /// What the person wrote in the Topic.
+    fn local(&mut self, at: At, wrote: Act) {
+        let sent = Timestamp(at.0 * 1_000);
+        let conv = sim::c(TOPIC);
+        if matches!(wrote, Say) {
+            let o = self.s.say_update(TOPIC, "a word", sent, at.1);
+            self.said.insert(o, at);
+            return;
+        }
+        let now = self.s.t();
+        let (core, human) = (&mut self.s.core, sim::human());
+        if matches!(wrote, Stop) {
+            control(core, now, &conv, "stop", &human, AuthorEvidence::Carried).unwrap();
+            self.vetoed.extend(self.given.keys().cloned());
+            self.vetoed
+                .extend(self.late.iter().map(|(_, o, _)| o.clone()));
+            let prepares = self.s.sent.iter().filter_map(|(_, r)| match r {
+                Request::Prepare { turn, .. } => Some(turn.clone()),
+                _ => None,
+            });
+            self.before_stop.extend(prepares);
+            self.s.drain();
+            return;
+        }
+        let reply = ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: TOPIC.into(),
+            message: None,
+        };
+        let asked = Order::telegram(sent, at.1);
+        resume_and_tell_goal(core, now, &conv, &human, reply, Some(asked)).unwrap();
+        let (stopped, paused) = (core.stopped(&conv), core.paused(&conv));
+        if !stopped || core.resume_kept(&conv) {
+            self.resumed = self.resumed.max(at);
+        }
+        self.s.drain();
+        let told = self.s.obs().deliveries.pop().unwrap().text;
+        let right = match () {
+            () if stopped => told.starts_with("Not resumed"),
+            () if paused => told.contains("you paused everything after you wrote this"),
+            () => told.starts_with("Resumed") || told.starts_with("Nothing to resume"),
+        };
+        assert!(right, "stopped {stopped}, paused {paused}: {told}");
+    }
+
+    /// The turn that waits is taken, as far as the core still wants it.
+    fn take(&mut self, refuse: bool) {
+        if self.turn.is_some() {
+            return;
+        }
+        let Some((turn, inputs)) = self.s.take_prepare(&self.sid) else {
+            return;
+        };
+        let vetoed = inputs.iter().any(|i| self.vetoed.contains(&i.original));
+        assert!(
+            !vetoed || self.before_stop.contains(&turn),
+            "prepared after the veto: {inputs:?}"
+        );
+        self.s
+            .event(&self.sid, AdapterEvent::Prepared { turn: turn.clone() });
+        let commit = |r: &Request| matches!(r, Request::Commit { turn: t } if *t == turn);
+        if self.s.take_request(&self.sid, commit).is_none() {
+            return;
+        }
+        assert!(!vetoed && !self.s.core.stopped(&sim::c(TOPIC)), "a veto");
+        for i in &inputs {
+            self.may_work(&i.original, i.text.contains("paused everything"));
+        }
+        if refuse {
+            let refused = TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Busy,
+                reset: None,
+            };
+            return self.s.outcome(&self.sid, &turn, refused);
+        }
+        for i in inputs {
+            let (turn, attempt) = (turn.clone(), i.attempt);
+            let taken = self.given.entry(i.original).or_default();
+            taken.insert(turn.clone());
+            self.s
+                .event(&self.sid, AdapterEvent::Accepted { turn, attempt });
+        }
+        self.turn = Some(turn);
+    }
+
+    /// Nothing but what the person wrote after the order in a pause, and
+    /// nothing twice but what was cut, which says so.
+    fn may_work(&self, o: &OriginalId, again: bool) {
+        assert!(!self.vetoed.contains(o), "after a veto");
+        if let Some(p) = self.s.core.pause_of(&sim::c(TOPIC)) {
+            let at = self.said.get(o).expect("a word of the person");
+            let sent = Order::telegram(Timestamp(at.0 * 1_000), at.1);
+            assert!(!again && sent > p.order, "in the pause: {at:?}");
+        }
+        let turns = self.s.obs().turns;
+        let before = self.given.get(o).into_iter().flatten();
+        let mut before = before.map(|id| turns.iter().find(|t| t.id == *id).unwrap());
+        let cut = |r: &Option<TurnResult>| matches!(r, Some(TurnResult::Interrupted { .. }));
+        assert!(before.all(|t| cut(&t.result)), "it was not cut");
+        assert_eq!(again, self.given.contains_key(o), "a continuation says so");
+    }
+
+    fn steer(&mut self, how: u8) {
+        let steer = |r: &Request| matches!(r, Request::Steer { .. });
+        let Some(Request::Steer { turn, input }) = self.s.take_request(&self.sid, steer) else {
+            return;
+        };
+        let (attempt, o) = (input.attempt, input.original);
+        match how {
+            0 => {
+                self.given.entry(o).or_default().insert(turn);
+                self.steered(attempt, SteerAck::Incorporated);
+            }
+            1 => self.steered(attempt, SteerAck::Declined),
+            _ => self.late.push((attempt, o, turn)),
+        }
+    }
+
+    fn steered(&mut self, attempt: AttemptId, ack: SteerAck) {
+        let unread = false;
+        let steered = AdapterEvent::Steered {
+            attempt,
+            ack,
+            unread,
+        };
+        self.s.event(&self.sid, steered);
+    }
+
+    fn end(&mut self) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        let asked = |r: &Request| matches!(r, Request::Interrupt { turn: t } if *t == turn);
+        if self.s.take_request(&self.sid, asked).is_some() {
+            let cut = TurnResult::interrupted(InterruptCause::Requested);
+            self.s.outcome(&self.sid, &turn, cut);
+        } else {
+            self.s.complete(&self.sid, &turn, "done");
+        }
+    }
+
+    /// The host ends and starts the workers that the core asks for.
+    fn workers(&mut self) {
+        if std::mem::take(&mut self.s.ended).is_empty() {
+            // One asked for at the start, or after a Stop.
+        } else {
+            self.s.sent.clear();
+            self.turn = None;
+            self.s.exit(&self.sid);
+        }
+        if !std::mem::take(&mut self.s.started).is_empty() {
+            self.s.boot(&self.sid);
+        }
+    }
+
+    /// What has to hold after anything that happens.
+    fn holds(&mut self, act: Act) {
+        let (core, conv) = (&self.s.core, sim::c(TOPIC));
+        let row = self.flag.with(|s| s.pause()).unwrap().unwrap();
+        let row = row.filter(|r| r.holds(self.s.now));
+        let row = row.map(|r| ((r.at / 1_000, r.number), r.until));
+        assert_eq!(row, self.stands(), "the person's last word on everything");
+        let paused = self.stands().filter(|(order, _)| self.resumed < *order);
+        // A date that came is seen at the next tick.
+        if self.looked && matches!(act, Look | Time(_) | Local | Restart) {
+            let has = core.pause_of(&conv).map(|p| p.until.0);
+            assert_eq!(has, paused.map(|(_, until)| until), "here");
+        }
+        let obs = self.s.obs();
+        let new = &obs.deliveries[self.told.min(obs.deliveries.len())..];
+        for d in new.iter().filter(|d| d.text.starts_with("What was here")) {
+            let until = core.pause_of(&conv).expect("a pause").until;
+            assert!(d.text.contains(&people_time(until)), "{}", d.text);
+        }
+        self.told = obs.deliveries.len();
+        if let Some(p) = core.pause_of(&conv).filter(|p| p.told) {
+            let told = obs.deliveries.iter().rev();
+            let mut told = told.filter(|d| d.text.starts_with("Paused with the rest"));
+            let told = &told.next().expect("it was told").text;
+            assert!(told.contains(&people_time(p.until)), "{told}");
+        }
+        let (over, waited) = self.waited();
+        assert!(!over || waited >= WAIT, "after {waited} ms");
+    }
+
+    /// Whether what it waits for came, and how long it waited but for the
+    /// pauses.
+    fn waited(&self) -> (bool, u64) {
+        let (from, now) = (self.waits_since, self.s.now);
+        let stood = self.stood.iter();
+        let stood = stood.map(|(a, b)| now.min(*b).saturating_sub(from.max(*a)));
+        let over = self.s.obs().consultations[0].state != ConsultationState::Open;
+        (over, now - from - stood.sum::<u64>())
+    }
+
+    /// A tick sees each time that came by then, where nothing held the Topic
+    /// when it began. It is judged at the tick: after it a Stop may end, and
+    /// the clock goes on.
+    fn time(&mut self, ms: u64) {
+        let conv = sim::c(TOPIC);
+        let held = self.s.core.paused(&conv) || self.s.core.stopped(&conv);
+        self.s.advance(ms);
+        let (over, waited) = self.waited();
+        let due = self.looked && !held && waited >= WAIT;
+        assert!(over || !due, "not after {waited} ms");
+    }
+
+    /// All is read and done, and nothing is lost.
+    fn settle(&mut self) {
+        while !self.everywhere.is_empty() {
+            self.do_it(Global(0));
+        }
+        for _ in 0..60 {
+            let conv = sim::c(TOPIC);
+            let stopped = self.s.core.stopped(&conv) && !self.s.core.resume_kept(&conv);
+            if self.here.is_empty() && stopped {
+                self.do_it(Resume);
+            }
+            for act in [Local, Look, Late, Take, Steer(0), End, Rest, Time(5_000)] {
+                self.do_it(act);
+            }
+        }
+        for o in self.s.obs().originals {
+            let right = match o.phase {
+                Phase::Answered => true,
+                Phase::Interrupted | Phase::Uncertain { .. } => {
+                    self.given.contains_key(&o.id)
+                        || self.late.iter().any(|(_, l, _)| *l == o.id)
+                        || !o.attempts.is_empty()
+                }
+                _ => false,
+            };
+            assert!(right, "{o:?}");
+        }
+    }
+}
+
+fn play(acts: &[Act]) {
+    let mut world = World::new();
+    for act in acts {
+        world.do_it(*act);
+    }
+    world.settle();
+}
+
+/// The same sequence for the same seed.
+#[allow(clippy::cast_possible_truncation)] // All under 40.
+fn sequence(seed: u64) -> Vec<Act> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut pick = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 16) % n
+    };
+    let one = |_| match pick(40) {
+        0..4 => Say,
+        4 | 5 => Stop,
+        6..9 => Resume,
+        9 | 10 => StopAll(1 + pick(40)),
+        11 => ResumeAll,
+        12..18 => Local,
+        18..21 => Global(pick(8) as usize),
+        21 => Replay(pick(8) as usize),
+        22..25 => Look,
+        25..28 => Time(10 + pick(2_000)),
+        28 => Time(pick(30_000)),
+        29..32 => Take,
+        32 => Refuse,
+        33 | 34 => Steer(pick(3) as u8),
+        35 => Late,
+        36 | 37 => End,
+        38 => Rest,
+        _ => Restart,
+    };
+    (0..80).map(one).collect()
+}
+
+/// Whatever happens, in whatever order: no work after a veto, one continuation
+/// at most of what a pause cut, the person's last word holds, and what they
+/// were told is what holds, also after a restart.
+#[test]
+fn whatever_happens_the_persons_last_word_holds() {
+    // Cut by a pause, given again at its end, and stopped before it is taken,
+    // or after it was refused.
+    let cut = [Say, Local, Take, StopAll(20), Global(0), Look, End, Rest];
+    let stopped = [Stop, Local, Take, Rest, Resume, Local, Rest, Time(1_000)];
+    let taken = [Time(20_000), Look, Rest];
+    let refused = [Time(20_000), Look, Refuse];
+    // A Resume that waits for the Stop to be seen through, and an order of the
+    // same second, before it or after it.
+    let kept = [Take, End, Stop, Local, Rest, Restart];
+    let resume_first = [Resume, StopAll(30), Local, Global(0), Look, Restart, Rest];
+    let order_first = [StopAll(30), Resume, Global(0), Look, Local, Restart, Rest];
+    // One that was read long ago, once another took its place and ended.
+    let again = [
+        StopAll(40),
+        Global(0),
+        Look,
+        Time(2_000),
+        StopAll(40),
+        Global(0),
+    ];
+    let ended = [
+        Time(1_000),
+        ResumeAll,
+        Global(0),
+        Replay(0),
+        Look,
+        Replay(1),
+    ];
+    // Replaced just before its date, with nobody serving, and seen after it.
+    let replaced = [
+        StopAll(10),
+        Global(0),
+        Look,
+        Time(9_800),
+        StopAll(30),
+        Global(0),
+    ];
+    let seen_late = [Time(900), Restart, Look, Time(31_000), Look];
+    // A Resume that waits for the Stop comes into its own in the tick in which
+    // the time of a wait came.
+    let waited = [Time(22_060), Time(24_216), Stop, Local, Restart];
+    let late_resume = [Resume, Local, Time(14_457)];
+    // Asked twice while it waits: the second is answered too, and counts.
+    let paused = [Say, Stop, Local, Local, StopAll(32), Global(0), Take, Look];
+    let asked = [Restart, Resume, StopAll(29), Global(0), Local, Look];
+    let asked_again = [Resume, Local, Look];
+    let found: [&[&[Act]]; 8] = [
+        &[&cut, &taken, &stopped],
+        &[&cut, &refused, &stopped],
+        &[&kept, &resume_first],
+        &[&kept, &order_first],
+        &[&again, &ended],
+        &[&replaced, &seen_late],
+        &[&waited, &late_resume],
+        &[&paused, &asked, &asked_again],
+    ];
+    for acts in found {
+        play(&acts.concat());
+    }
+    let set = |name| std::env::var(name).ok()?.parse().ok();
+    let more = set("PAUSE_SEQUENCES").unwrap_or(20);
+    let any = set("PAUSE_FROM").unwrap_or(Timestamp::now().0);
+    // These failed once.
+    let once = [
+        251_850, 252_095, 252_535, 252_960, 253_719, 254_081, 254_388, 2_227_234,
+    ];
+    let once = once.map(|n| 1_798_372_000_000 + n);
+    let fails = |seed: &u64| std::panic::catch_unwind(|| play(&sequence(*seed))).is_err();
+    let failed: Vec<u64> = (1..=40)
+        .chain(once)
+        .chain(any..any + more)
+        .filter(fails)
+        .collect();
+    assert!(failed.is_empty(), "seeds {failed:?}");
 }

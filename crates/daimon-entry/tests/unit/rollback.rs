@@ -1,4 +1,5 @@
-use daimon_engine_flag::{PauseAsk, PauseOrder};
+use daimon_core::ids::ConversationId;
+use daimon_engine_flag::PauseAsk;
 use serde_json::json;
 
 use super::*;
@@ -79,40 +80,30 @@ fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
     });
     std::fs::write(&path, config.to_string()).unwrap();
     let now = Timestamp::now().0;
-    let row = Pause {
-        id: "tg:1".into(),
-        person: "1".into(),
-        at: now,
-        until: now + 600_000,
-        ended: None,
-        since: now,
-    };
-    let order = |number, asks| PauseOrder {
-        id: format!("tg:{number}"),
-        sent: now,
-        number,
-        asks,
-    };
     let mut flag = FlagStore::open(&store).unwrap();
     assert_eq!(paused(&path, 2), Ok(None));
-    flag.decide_pause(&order(1, PauseAsk::Stand(row.clone())), now)
-        .unwrap();
-    assert_eq!(paused(&path, 2), Ok(Some(Timestamp(row.until))));
-    // The second order counts, and not the first that the core still has.
-    let kept = |order: &str, lifted| PauseRecord {
-        order: order.into(),
-        at: Timestamp(now),
-        until: Timestamp(now + 60_000),
-        since: Timestamp(now),
-        freed: Vec::new(),
-        lifted,
-    };
-    let held = |core| holds_until(Some(row.clone()), Some(core));
-    assert_eq!(held(kept("tg:0", false)), Some(Timestamp(row.until)));
-    assert_eq!(held(kept("tg:0", true)), Some(Timestamp(row.until)));
-    // The person took this conversation out of it.
-    assert_eq!(held(kept("tg:1", true)), None);
-    flag.decide_pause(&order(2, PauseAsk::End), now + 1)
+    let stand = PauseAsk::Stand("100".into(), now + 600_000);
+    flag.decide_pause((now, 1), &stand, now).unwrap();
+    // The person took this conversation out of the one before, not of this.
+    let conv = ConversationId::new("100:8");
+    let until = Ok(Some(Timestamp(now + 600_000)));
+    for (resumed, held) in [(0, until.clone()), (2, Ok(None))] {
+        let mut config: Config = serde_json::from_value(config.clone()).unwrap();
+        config.dir = dir.path().join("entry");
+        std::fs::create_dir_all(&config.dir).unwrap();
+        let store = Store::open(&config.dir.join("core.sqlite")).unwrap();
+        let mut core = Core::open(store, crate::core_config(&config), Timestamp(now)).unwrap();
+        crate::prepare(&mut core, &config, None).unwrap();
+        let asked = Order::telegram(Timestamp(now), resumed);
+        let by = crate::human(&config);
+        core.resume_or_tell(Timestamp(now), &conv, by, Some(asked))
+            .unwrap();
+        drop(core);
+        assert_eq!(paused(&path, 2), held);
+    }
+    flag.decide_pause((now, 3), &stand, now + 1).unwrap();
+    assert_eq!(paused(&path, 2), until);
+    flag.decide_pause((now, 4), &PauseAsk::End, now + 1)
         .unwrap();
     assert_eq!(paused(&path, 2), Ok(None));
 }

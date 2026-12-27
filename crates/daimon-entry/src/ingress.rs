@@ -15,7 +15,7 @@ use std::time::Duration;
 use daimon_core::CoreError;
 use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConversationId, HumanId};
+use daimon_core::ids::{ConversationId, HumanId, Order};
 use daimon_core::model::{
     Audience, Author, AuthorEvidence, InputKind, ON_ANOTHERS_WORDS, PEER_MESSAGES, ReturnAddress,
     Surface, WakeClass,
@@ -47,11 +47,11 @@ pub(crate) enum Item {
     Control(String),
     /// The paired human's Resume of the conversation (the author verified at
     /// ingress), applied once and answered at `reply`, where it was asked.
-    /// `asked`: when they wrote it, by the surface's date, or when it was taken.
+    /// `asked`: when they wrote it, or when it was taken.
     Resume {
         author: Author,
         reply: ReturnAddress,
-        asked: Option<daimon_core::ids::Timestamp>,
+        asked: Option<Order>,
     },
     /// The paired human's `/renew [REASON]` (the author verified at
     /// ingress), answered once at `reply`, where the command came from.
@@ -676,7 +676,7 @@ fn apply(
             asked,
         } => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
-                resume_and_tell_goal(core, now, &conv, &author, reply, asked.unwrap_or(now))
+                resume_and_tell_goal(core, now, &conv, &author, reply, asked)
             })
             .map(|_| ())
         }),
@@ -1377,7 +1377,7 @@ pub(crate) fn resume_and_tell_goal(
     conv: &ConversationId,
     author: &Author,
     reply: ReturnAddress,
-    asked: daimon_core::ids::Timestamp,
+    asked: Option<Order>,
 ) -> Result<(), CoreError> {
     use daimon_core::model::GoalStatus;
     let paused_before = core
@@ -1409,9 +1409,8 @@ pub(crate) fn resume_and_tell_goal(
         return core.notify(now, reply, text).map(|_id| ());
     }
     let goal = core.goal(conv).map(|g| (g.status, g.revision));
-    let still = core.pause_of(conv).filter(|p| !p.lifted);
-    let still = still.map(|p| daimon_core::engine::people_time(p.until));
-    if let Some(until) = still {
+    if let Some(pause) = core.pause_of(conv) {
+        let until = daimon_core::engine::people_time(pause.until);
         // Ordered after this was written, though it was read before.
         let stop = if was_stopped {
             "Its Stop is over, but you paused everything after you wrote this"
@@ -1474,7 +1473,7 @@ fn dated(mut item: Item, at: u64) -> Item {
         envelope.taken_at = Some(daimon_core::ids::Timestamp(at));
     }
     if let Item::Resume { asked, .. } = &mut item {
-        asked.get_or_insert(daimon_core::ids::Timestamp(at));
+        asked.get_or_insert(Order::core(daimon_core::ids::Timestamp(at), 0));
     }
     item
 }
@@ -1957,8 +1956,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         let mut item = command(config, &name, args, sender, reply)
             .unwrap_or_else(|| unavailable(&asked(&name, args)));
         if let Item::Resume { asked, .. } = &mut item {
-            let sent = m["date"].as_u64();
-            *asked = sent.map(|s| daimon_core::ids::Timestamp(s * 1_000));
+            *asked = daimon_core::model::SurfaceEnvelope::telegram(u).order;
         }
         return item;
     }

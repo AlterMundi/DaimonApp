@@ -6,9 +6,10 @@
 //! item writes one.
 //!
 //! The person's messages of several topics may be taken in another order than
-//! they wrote them. Each one is decided once ([`FlagStore::decide_pause`]), by
-//! when it was written, and what was decided is kept, also that it changed
-//! nothing: an earlier one that comes later neither ends nor begins a pause.
+//! they wrote them. Each one is decided once ([`FlagStore::decide_pause`]) and
+//! kept, also where it changed nothing: one that was read before, or that comes
+//! after a later one, neither ends nor begins a pause. Their order is the date
+//! of Telegram and its number, compared whole (`Order` in the core).
 //!
 //! Beside it, what each entry says of it. An entry that says nothing is known
 //! by its writer's lock ([`FlagStore::served`]), never taken for stopped.
@@ -24,9 +25,10 @@ use crate::{ConversationKey, Engine, FlagError, FlagStore};
 /// The tables, created with the store.
 pub(crate) const PAUSES: &str = "CREATE TABLE IF NOT EXISTS pauses(
     n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, person TEXT NOT NULL,
-    at INTEGER NOT NULL, until INTEGER NOT NULL, ended INTEGER, since INTEGER);
-CREATE TABLE IF NOT EXISTS pause_orders(id TEXT PRIMARY KEY, sent INTEGER NOT NULL,
-    number INTEGER NOT NULL, came TEXT NOT NULL, pause TEXT, at INTEGER NOT NULL);
+    at INTEGER NOT NULL, number INTEGER NOT NULL, until INTEGER NOT NULL,
+    ended INTEGER, since INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pause_orders(sent INTEGER NOT NULL, number INTEGER NOT NULL,
+    PRIMARY KEY(sent, number));
 CREATE TABLE IF NOT EXISTS pause_receipts(pause TEXT NOT NULL, conversation TEXT NOT NULL,
     state TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL,
     PRIMARY KEY(pause, conversation))";
@@ -43,6 +45,8 @@ pub struct Pause {
     pub person: String,
     /// When the person sent it, by the surface's date (milliseconds).
     pub at: u64,
+    /// The number of that message there, which orders those of one second.
+    pub number: u64,
     /// When it is over by itself.
     pub until: u64,
     /// When the person ended it before.
@@ -55,58 +59,32 @@ impl Pause {
     /// Whether it still holds: not once the clock was set back to before it.
     #[must_use]
     pub fn holds(&self, now: u64) -> bool {
-        self.ended.is_none() && now < self.until && now.saturating_add(CLOCK_SLIPS_MS) >= self.at
+        self.ended.is_none() && now < self.until && now.saturating_add(CLOCK_SLIPS_MS) >= self.since
     }
 }
 
-/// The person's message that orders a pause of everything, or ends it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PauseOrder {
-    /// The message (`tg:UPDATE`): read again, it is the same one.
-    pub id: String,
-    /// When the person sent it, as the surface dates it (milliseconds).
-    pub sent: u64,
-    /// Its number there, which orders those of one second.
-    pub number: u64,
-    /// What it asks for.
-    pub asks: PauseAsk,
-}
-
-/// What a [`PauseOrder`] asks for.
+/// What a message of the person asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PauseAsk {
-    /// This pause.
-    Stand(Pause),
+    /// A pause until then, for this person.
+    Stand(String, u64),
     /// The end of the one that stands.
     End,
     /// A pause that is not given, as one whose time was over when it was read.
     Refused,
 }
 
-/// What came of a [`PauseOrder`], as it is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a message of the person changed, the first time that it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseCame {
-    /// It ordered this one.
-    Ordered(Pause),
-    /// It ended this one.
-    Ended(Pause),
-    /// It was to end one and none stood, or what it asked for was not given.
+    /// Its pause stands.
+    Stands,
+    /// It ended the one that stood.
+    Ended,
+    /// None stood, or what it asked for was not given.
     Nothing,
-    /// The person wrote a later one, which was taken before it: it changed
-    /// nothing.
-    Overtaken,
-}
-
-/// A pause, and until when it stands or stood: its date, the person's word or
-/// the pause that took its place.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PauseSpan {
-    /// Its place among them.
-    pub n: u64,
-    /// The row.
-    pub pause: Pause,
-    /// Its end.
-    pub end: u64,
+    /// It was read before, or the person wrote a later one that was.
+    Before,
 }
 
 /// How a conversation stands in a pause, as its entry says.
@@ -144,16 +122,17 @@ pub struct PauseAnswer {
 /// The name of a conversation, and the state and detail its entry wrote.
 type Said = (Option<String>, Option<String>, Option<String>);
 
-const COLUMNS: &str = "id, person, at, until, ended, COALESCE(since, at)";
+const COLUMNS: &str = "id, person, at, number, until, ended, since";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Pause> {
     Ok(Pause {
         id: r.get(0)?,
         person: r.get(1)?,
         at: u(r.get(2)?),
-        until: u(r.get(3)?),
-        ended: r.get::<_, Option<i64>>(4)?.map(u),
-        since: u(r.get(5)?),
+        number: u(r.get(3)?),
+        until: u(r.get(4)?),
+        ended: r.get::<_, Option<i64>>(5)?.map(u),
+        since: u(r.get(6)?),
     })
 }
 
@@ -162,67 +141,46 @@ fn newest(conn: &Connection) -> Result<Option<Pause>, FlagError> {
     Ok(conn.query_row(&sql, [], row).optional()?)
 }
 
-/// What was decided of this message before.
-fn decided(conn: &Connection, id: &str) -> Result<Option<PauseCame>, FlagError> {
-    let sql = "SELECT came, pause FROM pause_orders WHERE id = ?1";
-    let kept: Option<(String, Option<String>)> = conn
-        .query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let Some((came, pause)) = kept else {
-        return Ok(None);
-    };
-    let sql = format!("SELECT {COLUMNS} FROM pauses WHERE id = ?1");
-    let pause = conn.query_row(&sql, [pause], row).optional()?;
-    Ok(Some(match (came.as_str(), pause) {
-        ("ordered", Some(p)) => PauseCame::Ordered(p),
-        ("ended", Some(p)) => PauseCame::Ended(p),
-        ("nothing", _) => PauseCame::Nothing,
-        _ => PauseCame::Overtaken,
-    }))
-}
-
 impl FlagStore {
-    /// Decides the person's message, once: read again it changes nothing and
-    /// says what came of it then (the row as it is now), and whether this is
-    /// the first time.
+    /// Decides the person's message of `sent`, the surface's date, and `number`,
+    /// once. What holds after it is what [`FlagStore::pause`] says.
     pub fn decide_pause(
         &mut self,
-        o: &PauseOrder,
+        (sent, number): (u64, u64),
+        asks: &PauseAsk,
         now: u64,
-    ) -> Result<(PauseCame, bool), FlagError> {
+    ) -> Result<PauseCame, FlagError> {
         let tx = self.tx()?;
-        if let Some(came) = decided(&tx, &o.id)? {
-            return Ok((came, false));
+        let place = params![i(sent), i(number)];
+        let read = "SELECT EXISTS(SELECT 1 FROM pause_orders WHERE (sent, number) >= (?1, ?2))";
+        if tx.query_row(read, place, |r| r.get(0))? {
+            return Ok(PauseCame::Before);
         }
-        let place = params![i(o.sent), i(o.number)];
-        let later = "SELECT EXISTS(SELECT 1 FROM pause_orders WHERE (sent, number) > (?1, ?2))";
-        let overtaken: bool = tx.query_row(later, place, |r| r.get(0))?;
-        let (came, pause) = match &o.asks {
-            _ if overtaken => ("overtaken", None),
-            PauseAsk::Stand(p) => {
+        let came = match asks {
+            PauseAsk::Stand(person, until) => {
                 tx.execute(
-                    "INSERT INTO pauses(id, person, at, until, since) VALUES(?1, ?2, ?3, ?4, ?5)",
-                    params![p.id, p.person, i(p.at), i(p.until), i(p.since)],
+                    "INSERT INTO pauses(id, person, at, number, until, since)
+                     VALUES('tg:' || ?2, ?3, ?1, ?2, ?4, ?5)",
+                    params![i(sent), i(number), person, i(*until), i(now)],
                 )?;
-                ("ordered", Some(p.id.clone()))
+                PauseCame::Stands
             }
-            PauseAsk::Refused => ("nothing", None),
             PauseAsk::End => match newest(&tx)?.filter(|p| p.holds(now)) {
                 Some(p) => {
                     let end = "UPDATE pauses SET ended = ?2 WHERE id = ?1";
                     tx.execute(end, params![p.id, i(now)])?;
-                    ("ended", Some(p.id))
+                    PauseCame::Ended
                 }
-                None => ("nothing", None),
+                None => PauseCame::Nothing,
             },
+            PauseAsk::Refused => PauseCame::Nothing,
         };
         tx.execute(
-            "INSERT INTO pause_orders(id, sent, number, came, pause, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            params![o.id, i(o.sent), i(o.number), came, pause, i(now)],
+            "INSERT INTO pause_orders(sent, number) VALUES(?1, ?2)",
+            place,
         )?;
-        let came = decided(&tx, &o.id)?;
         tx.commit()?;
-        Ok((came.unwrap_or(PauseCame::Overtaken), true))
+        Ok(came)
     }
 
     /// The newest pause, which is the one that counts, also when it is over.
@@ -230,41 +188,25 @@ impl FlagStore {
         newest(&self.conn)
     }
 
-    /// The pauses after the `n`th, the oldest first, with the time each stood:
-    /// also those that nobody saw while they did.
-    pub fn pauses_after(&self, n: u64) -> Result<Vec<PauseSpan>, FlagError> {
-        let sql = format!("SELECT {COLUMNS}, n FROM pauses WHERE n > ?1 ORDER BY n");
-        let mut all = self.conn.prepare_cached(&sql)?;
-        let all = all.query_map([i(n)], |r| Ok((row(r)?, u(r.get(6)?))))?;
-        let mut spans: Vec<PauseSpan> = Vec::new();
-        for read in all {
-            let (pause, n) = read?;
-            if let Some(before) = spans.last_mut() {
-                before.end = before.end.min(pause.since.max(before.pause.since));
-            }
-            let end = pause.ended.map_or(pause.until, |at| at.min(pause.until));
-            spans.push(PauseSpan { n, pause, end });
-        }
-        Ok(spans)
-    }
-
     /// How long a conversation stood paused between two moments, in
-    /// milliseconds: by the rows, and by what its entry said when the person
-    /// took it out. It needs no entry that serves it, nor anybody who looked
+    /// milliseconds: by the rows, each until its date, the person's word or the
+    /// one that took its place, and by what its entry said when the person took
+    /// it out. It needs no entry that serves it, nor anybody who looked
     /// meanwhile.
     pub fn paused_ms(&self, key: &ConversationKey, from: u64, to: u64) -> Result<u64, FlagError> {
-        let mut lifted = self.conn.prepare_cached(
-            "SELECT at FROM pause_receipts WHERE pause = ?1 AND conversation = ?2 AND state = 'lifted'",
+        let mut spans = self.conn.prepare_cached(
+            "SELECT since, MIN(until, COALESCE(ended, until), COALESCE(LEAD(since) OVER (ORDER BY n), until),
+                    COALESCE((SELECT at FROM pause_receipts WHERE pause = pauses.id
+                              AND conversation = ?1 AND state = 'lifted'), until))
+             FROM pauses",
         )?;
-        let mut stood = 0;
-        for span in self.pauses_after(0)? {
-            let out: Option<i64> = lifted
-                .query_row(params![span.pause.id, key.as_str()], |r| r.get(0))
-                .optional()?;
-            let end = span.end.min(out.map_or(to, u)).min(to);
-            stood += end.saturating_sub(span.pause.since.max(from));
-        }
-        Ok(stood)
+        let spans = spans.query_map([key.as_str()], |r| Ok((u(r.get(0)?), u(r.get(1)?))))?;
+        spans
+            .map(|span| {
+                let (since, end) = span?;
+                Ok(end.min(to).saturating_sub(since.max(from)))
+            })
+            .sum()
     }
 
     /// An entry says how its conversation stands. Said again, it is as before

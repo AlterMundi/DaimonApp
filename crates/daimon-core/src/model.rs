@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, Listened,
-    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
+    Order, OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 
 /// Where an original came from and where its answer goes.
@@ -222,7 +222,7 @@ pub struct Attachment {
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
 /// what it would lose. The core reads only `author`, `forwarded`, `quoted`,
-/// `client`, `taken_at` and `sent_at`.
+/// `client`, `taken_at` and `order`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -260,10 +260,10 @@ pub struct SurfaceEnvelope {
     /// running). Absent: not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_at: Option<Timestamp>,
-    /// When its author sent it, as the surface dates it (Telegram: to the
-    /// second). Absent: the surface does not say.
+    /// When its author sent it, as the surface dates and numbers it. Absent:
+    /// the surface does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_at: Option<Timestamp>,
+    pub order: Option<Order>,
 }
 
 /// The client a person wrote from and its class of device, in the client's
@@ -387,7 +387,8 @@ impl SurfaceEnvelope {
             quoted: None,
             client: None,
             taken_at: None,
-            sent_at: m["date"].as_u64().map(|s| Timestamp(s * 1_000)),
+            order: (m["date"].as_u64().zip(update["update_id"].as_u64()))
+                .map(|(s, update)| Order::telegram(Timestamp(s * 1_000), update)),
         }
     }
 }
@@ -720,6 +721,12 @@ impl Original {
         taken.map_or(received, |at| at.min(received))
     }
 
+    /// Its place among what the person wrote and ordered.
+    pub fn order(&self) -> Order {
+        let said = self.envelope.as_ref().and_then(|e| e.order);
+        said.unwrap_or_else(|| Order::made(self.written_at(), self.id.as_str()))
+    }
+
     /// Who wrote it and when, where its author only forwarded it.
     pub fn forwarded(&self) -> Option<&str> {
         self.envelope.as_ref()?.forwarded.as_deref()
@@ -955,7 +962,7 @@ pub struct Turn {
     /// place while nobody knew how the step ended: a notice names this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_goal: Option<String>,
-    /// The pause of everything cut it: what it carried is given again.
+    /// The pause of everything asked it to end ([`Turn::cut_by_pause`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_pause: bool,
 }
@@ -1012,6 +1019,12 @@ impl TurnClock {
 }
 
 impl Turn {
+    /// The pause of everything ends it, and no Stop since: what it carried is
+    /// given again.
+    pub fn cut_by_pause(&self) -> bool {
+        self.for_pause && matches!(self.interrupt_requested, Some((_, InterruptReason::Hold)))
+    }
+
     /// True while the turn may still produce an outcome.
     pub fn is_live(&self) -> bool {
         matches!(
@@ -1695,6 +1708,9 @@ pub struct Commission {
     /// outside the core belongs to that date and to no later moment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<Timestamp>,
+    /// Since when its next check is counted. Absent: since it was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted_from: Option<Timestamp>,
     /// The next check, on an original (a consultation's is its `deadline`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_at: Option<Timestamp>,
@@ -2441,10 +2457,6 @@ pub struct StopRecord {
     /// that one confirms, and withdrawn by another Stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Author>,
-    /// When they asked for that: a pause of everything they ordered later is
-    /// not ended by it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_asked: Option<Timestamp>,
     /// The goal revision this Stop paused (it was active when the Stop came):
     /// the conversation's Resume resumes that goal too, unless it changed
     /// since. A goal paused apart from the Stop stays paused.
@@ -2456,21 +2468,18 @@ pub struct StopRecord {
 /// it. It ends by its date, whoever is there to see it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PauseRecord {
-    /// The order: its key at the door.
-    pub order: String,
-    /// When the person ordered it: what they wrote later is answered.
-    pub at: Timestamp,
+    /// The person's order: what they wrote after it is answered.
+    pub order: Order,
+    /// When it began to stand on this host.
+    pub since: Timestamp,
     /// Its end.
     pub until: Timestamp,
-    /// Since when the clocks of this conversation stand still.
-    pub since: Timestamp,
     /// The conversations whose harness was let go, to answer the person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub freed: Vec<ConversationId>,
-    /// The person took this conversation out of it, by a Resume or a Stop
-    /// here. The others are still paused, and no check is counted on them.
+    /// The person was told here that what was being done goes on at its end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub lifted: bool,
+    pub told: bool,
 }
 
 /// The identity the conversation is served as (a being in one embodiment).
@@ -2558,11 +2567,14 @@ pub struct Conversation {
     /// it, and that of those it keeps for projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause: Option<PauseRecord>,
-    /// When its person last resumed it, by the surface's date: a pause of
-    /// everything that they ordered before that, and that comes later, does
-    /// not hold it.
+    /// The person's last Resume here: a pause of everything that they ordered
+    /// before it does not hold this conversation, whichever came first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resumed_at: Option<Timestamp>,
+    pub resumed: Option<Order>,
+    /// The person's last Stop here, also once it is over: no work that began
+    /// before it is given again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<Order>,
     /// Conversations it may consult (from signed membership, never a static
     /// list; F7). Updated by the membership module.
     pub reachable: Vec<ConversationId>,

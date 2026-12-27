@@ -7,7 +7,7 @@
 //! nobody here.
 use super::*;
 use crate::telegram::Update;
-use daimon_engine_flag::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseOrder, PauseState};
+use daimon_engine_flag::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState};
 use serde::{Deserialize, Serialize};
 
 /// How long everything waits, from the date of the message.
@@ -70,15 +70,9 @@ pub(super) fn in_app_text(shared: &AppShared) -> &'static str {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Kept {
-    /// The rows this Gateway wrote, the last ones.
-    own: Vec<String>,
-    /// When the last was written: its answers are waited for from then.
-    #[serde(default)]
-    wrote: u64,
-    /// The topic of their private chat where the last was asked, if it was
-    /// there.
-    #[serde(default)]
-    thread: Option<i64>,
+    /// The rows this Gateway wrote, the last ones, each with the topic of the
+    /// person's private chat where it was asked, if it was there.
+    own: Vec<(String, Option<i64>)>,
     /// The last one whose outcome was told, or that was not of this Gateway
     /// and was told as such.
     told: Option<String>,
@@ -291,33 +285,25 @@ fn as_it_is(shared: &AppShared, now: u64) -> Result<String> {
     })
 }
 
-/// The order as it is decided and kept: Telegram dates each message to the
+/// Decides it by the order they wrote it in: Telegram dates each message to the
 /// second and numbers them.
-fn decided(
-    shared: &AppShared,
-    update: &Update,
-    asks: PauseAsk,
-    now: u64,
-) -> Result<(PauseCame, bool)> {
+fn decided(shared: &AppShared, update: &Update, asks: &PauseAsk, now: u64) -> Result<PauseCame> {
     let sent = update.message.as_ref().and_then(|m| m.date);
     let sent = sent.and_then(|at| u64::try_from(at).ok());
-    let order = PauseOrder {
-        id: format!("tg:{}", update.update_id),
-        sent: sent.map_or(now, |at| at.saturating_mul(1000)),
-        number: u64::try_from(update.update_id).unwrap_or_default(),
-        asks,
-    };
-    shared.engine_flag.decide_pause(&order, now)
+    let sent = sent.map_or(now, |at| at.saturating_mul(1000));
+    let number = u64::try_from(update.update_id).unwrap_or_default();
+    shared.engine_flag.decide_pause((sent, number), asks, now)
 }
 
-/// What the person wrote is older than what was taken from them already.
-fn overtaken(shared: &AppShared, now: u64) -> Result<String> {
+/// It counted already, or what was taken from the person already is later:
+/// nothing is announced but how things stand.
+fn before(shared: &AppShared, now: u64) -> Result<String> {
     Ok(format!(
         "{} {}",
         say(
             shared,
-            "Ese mensaje me llegó después de otro que escribiste más tarde, y vale el último: no cambió nada.",
-            "That message reached me after another that you wrote later, and the last one counts: it changed nothing.",
+            "Ese mensaje ya había contado, o escribiste otro después y vale el último: no cambió nada.",
+            "That message had counted already, or you wrote another after it and the last one counts: it changed nothing.",
         ),
         as_it_is(shared, now)?
     ))
@@ -327,9 +313,8 @@ fn end(shared: &AppShared, update: &Update, now: u64) -> Result<String> {
     if !shared.engine_flag.enabled() {
         return as_it_is(shared, now);
     }
-    let (came, first) = decided(shared, update, PauseAsk::End, now)?;
-    Ok(match came {
-        PauseCame::Ended(_) if first => {
+    Ok(match decided(shared, update, &PauseAsk::End, now)? {
+        PauseCame::Ended => {
             tracing::info!("The person ended the pause of everything");
             let host = host();
             say(
@@ -342,27 +327,13 @@ fn end(shared: &AppShared, update: &Update, now: u64) -> Result<String> {
                 ),
             )
         }
-        PauseCame::Overtaken => overtaken(shared, now)?,
-        PauseCame::Nothing if first => say(
+        PauseCame::Nothing => say(
             shared,
             "No hay ninguna pausa de todo. No cambié nada. Para que siga un Topic parado, mandá /resume ahí.",
             "Everything is not paused. Nothing was changed. To resume one stopped Topic, send /resume there.",
         ),
-        _ => counted(shared, now)?,
+        _ => before(shared, now)?,
     })
-}
-
-/// The same message, read again.
-fn counted(shared: &AppShared, now: u64) -> Result<String> {
-    Ok(format!(
-        "{} {}",
-        say(
-            shared,
-            "Ese mensaje ya lo había contado: no cambió nada más.",
-            "That message had counted already: it changed nothing more.",
-        ),
-        as_it_is(shared, now)?
-    ))
 }
 
 fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
@@ -370,7 +341,7 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
     let flag = &shared.engine_flag;
     if !flag.global_stop() {
         if flag.enabled() {
-            decided(shared, update, PauseAsk::Refused, now)?;
+            decided(shared, update, &PauseAsk::Refused, now)?;
         }
         return Ok(say(
             shared,
@@ -389,41 +360,25 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
     } else {
         // This Gateway's word that the row is its own goes first.
         let mut kept = kept(shared)?;
-        if !kept.own.contains(&id) {
-            kept.own.push(id.clone());
+        if !kept.own.iter().any(|(own, _)| *own == id) {
+            let thread = asked_in_private(human, message).flatten();
+            kept.own.push((id.clone(), thread));
             let over = kept.own.len().saturating_sub(8);
             kept.own.drain(..over);
-            kept.thread = asked_in_private(human, message).flatten();
-            kept.wrote = now;
             keep(shared, &kept)?;
         }
-        PauseAsk::Stand(Pause {
-            id: id.clone(),
-            person: human.to_string(),
-            // What the person wrote after it is answered, also what an entry
-            // took before this row was written.
-            at,
-            until,
-            ended: None,
-            since: now,
-        })
+        PauseAsk::Stand(human.to_string(), until)
     };
-    let (came, first) = decided(shared, update, asks, now)?;
-    let row = match came {
-        PauseCame::Ordered(row) if row.holds(now) => row,
-        PauseCame::Overtaken => return overtaken(shared, now),
-        PauseCame::Nothing if first => {
+    match decided(shared, update, &asks, now)? {
+        PauseCame::Stands => tracing::info!(id, "The person paused everything on this host"),
+        PauseCame::Nothing => {
             return Ok(say(
                 shared,
                 "Ese /stop all me llegó tarde: ya pasó su tiempo. No paré nada. Si todavía lo querés, mandalo de nuevo.",
                 "That /stop all reached me late: its time is over. Nothing was stopped. If you still want it, send it again.",
             ));
         }
-        _ => return counted(shared, now),
-    };
-    let until = row.until;
-    if first {
-        tracing::info!(id, "The person paused everything on this host");
+        _ => return before(shared, now),
     }
     // It stands from here on: whatever fails now, the answer says so.
     let (spanish, english) = match flag.pause_answers(&id) {
@@ -564,12 +519,13 @@ async fn watched(app: &App) -> Result<()> {
     if kept.told.as_ref() == Some(&p.id) {
         return Ok(());
     }
-    let Some(to) = private(shared, kept.thread) else {
+    let own = kept.own.iter().find(|(id, _)| *id == p.id);
+    let Some(to) = private(shared, own.and_then(|(_, thread)| *thread)) else {
         return Ok(());
     };
-    let (to, text) = if kept.own.contains(&p.id) {
+    let text = if own.is_some() {
         let all = flag.pause_answers(&p.id)?;
-        let late = now >= kept.wrote + ANSWERS_MS;
+        let late = now >= p.since + ANSWERS_MS;
         let settled = |a: &PauseAnswer| {
             !a.served
                 || a.said
@@ -579,14 +535,14 @@ async fn watched(app: &App) -> Result<()> {
         if !late && !all.iter().all(settled) {
             return Ok(());
         }
-        (to, told(shared, &all, late))
+        told(shared, &all, late)
     } else {
         tracing::error!(
             id = p.id,
             "A pause of everything that this Gateway did not write"
         );
         let (host, until) = (host(), hour(p.until));
-        let text = say(
+        say(
             shared,
             &format!(
                 "Atención: todos los Topics de {host} están en pausa hasta las {until}, y esa orden no pasó por mí. Algo la escribió en este host. Para terminarla: /resume all"
@@ -594,8 +550,7 @@ async fn watched(app: &App) -> Result<()> {
             &format!(
                 "Attention: all the Topics of {host} are paused until {until}, and that order did not come through me. Something wrote it on this host. To end it: /resume all"
             ),
-        );
-        (private(shared, None).unwrap_or(to), text)
+        )
     };
     // Once: a lost receipt is not sent again.
     kept.told = Some(p.id);

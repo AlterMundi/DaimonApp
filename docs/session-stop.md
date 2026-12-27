@@ -32,12 +32,15 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   in private.
 - **What was written last counts:** each topic hands over its own messages, and one
   that is being made holds them, so an earlier message may be read after a later one.
-  Each order and each end is decided once, by Telegram's date and number, in one
-  transaction of the flag store, and kept (`pause_orders`), also when it changed
-  nothing: an earlier one that comes later neither begins nor ends a pause. The answer
-  says what was really done. A `/resume` in one topic counts the same way: it does not
-  take the topic out of a pause ordered after it, also where it waited for a Stop to
-  be seen through, and one written after the order does, also where it was read first.
+  What the person wrote has one order everywhere: Telegram's date and then the number
+  of the update, compared whole, also inside one second. The message, the pause and
+  the `/resume` in a topic each keep theirs (`Order` in `crates/daimon-core/src/ids.rs`).
+  What did not come by Telegram has the core's date and number, and counts as earlier
+  than a message of the same second. Each `/stop all` and `/resume all` is decided once
+  in one transaction of the flag store, and kept (`pause_orders`), also when it changed
+  nothing: an earlier one that comes later, or the same again, neither begins nor ends
+  a pause, and is answered with how things stand now. A `/resume` in one topic takes it
+  out of the pauses ordered before it, and of no later one.
 - **How:** the Gateway (`src/app/stop_all.rs`) writes one row, who and until when,
   in the flag store that the entries share. Each entry
   (`crates/daimon-entry/src/pause.rs`) reads it ten times a second, and before
@@ -48,10 +51,11 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   the goal's steps. Requests, returns, the heartbeat and alerts for a model wait in
   order. A command left in the background goes on and is named.
 - **What does not:** what the person writes after the order is answered, in that
-  conversation alone. After is by the date Telegram gives each message, however late
-  the order or the message is read. A step of the goal that had taken that message in
-  is cut, and the message is given again at once. A harness that was let go to answer
-  is not held again: what it left in the background may wake it before the end, and a
+  conversation alone, in a turn of its own, however late the order or the message is
+  read. The answer ends with one line: what was there before is paused, and until when.
+  A step of the goal that had taken that message in is cut, and then the message waits
+  with the step for the end: nobody can say how much of it was done. A harness that was
+  let go to answer is not held again: what it left in the background may wake it, and a
   subagent that already ran beside such an answer goes on. The answer to the order
   names both; `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
   other beings, services and the Gateway are not touched; the answer names the host
@@ -59,22 +63,23 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
 - **No clock runs against anybody:** no commission is checked or goes to `blocked`,
   no wait expires, no goal is reported as failing for that time. Every date is later
   by as long as it stood still: a wait for "in 90 seconds" has what was left of them.
-  How long that was is read from the rows, not from who was looking: an entry that was
-  down for a part of a pause or for all of it, or found it ended early, counts what it
-  really stood, once. `FlagStore::paused_ms` says it of any conversation, for who does
-  not serve it.
+  Nobody adds up that time: whoever looks at a date asks the store how long the
+  conversation stood paused since the wait began (`FlagStore::paused_ms`), so an entry
+  that was down, a pause ended early or one replaced late cannot count it twice. While
+  the store cannot be read, no date comes.
 - **The end:** its date, also where nothing was running to see it. A clock that is
-  set back does not lengthen it. A turn that was cut
-  with an observed end is given again, once, saying that it was cut, and in a turn of
-  its own: never into one that is answering something else. The same goes for a message
-  that the harness says only later it had taken in. A `/stop` there before that ends it,
-  and so does a quota that ran out after the work began. One whose
-  end is not known, as when its entry died before or after the order, stays
-  uncertain, is told and is not given again. Requests between
+  set back does not lengthen it. A turn that was cut with an observed end is given
+  again, once, saying that it was cut, and in a turn of its own: never into one that is
+  answering something else. One whose end is not known, as when its entry died before or
+  after the order, stays uncertain, is told and is not given again. Requests between
   conversations stay open and go on.
-- **A chain that ran away** goes on after the pause. The remedy is `/stop` in that topic
-  during it: that is the ordinary Stop, which outlasts the pause, and no `/resume`
-  gives again what the pause had cut there.
+- **`/stop` in a topic during it is a fence:** what the pause had cut there and began
+  before that Stop is never given again, whether it was waiting, being prepared or
+  refused by the harness, and no `/resume` brings it back. What had not begun waits for
+  the `/resume`, as after any Stop. One gate decides what may be given to the harness
+  (`Core::gate`), each time that it is to be.
+- **A chain that ran away** goes on after the pause. The remedy is that `/stop` in its
+  topic, which outlasts the pause.
 - `/resume all` ends it early for all, and `/resume` for one topic. Topics that
   were stopped apart stay stopped.
 

@@ -140,7 +140,7 @@ fn a_tree_is_stopped_only_when_all_of_it_ended() {
             assert!(why.contains("worker process "), "{case}: {why}");
             let entry = x
                 .core()
-                .resume_or_tell(Timestamp::now(), &c1, human(), Timestamp::now());
+                .resume_or_tell(Timestamp::now(), &c1, human(), None);
             entry.expect("told");
             x.apply();
             x.wait("told", Duration::from_secs(10), |o| {

@@ -157,10 +157,10 @@ fn a_late_order_or_one_that_is_switched_off_stops_nothing_and_says_so() {
         ((old + 60) * 1000, (old + 60) * 1000 + WINDOW_MS)
     );
     // Its answers are waited for from now.
-    assert!(kept(&on.shared).unwrap().wrote > left.at + ANSWERS_MS);
+    assert!(left.since > left.at + ANSWERS_MS);
     said(&on, &message(3, "/stop all", json!({"date": old * 2})));
     let ahead = flag.pause().unwrap().unwrap();
-    assert!(ahead.id == "tg:3" && ahead.until - ahead.at <= WINDOW_MS);
+    assert!(ahead.id == "tg:3" && ahead.until - ahead.since <= WINDOW_MS);
     let (off, _db, _dir, flag) = app(false);
     let text = said(&off, &message(4, "/stop all", json!({})));
     assert!(
@@ -246,8 +246,13 @@ async fn what_names_topics_goes_only_to_the_private_chat() {
         let named = private.iter().any(|m| m.2.contains("#Garden"));
         assert_eq!(named, n < 2, "{text}: {private:?}");
     }
-    // In the private chat it is answered in the topic where it was written.
+    // In the private chat it is answered in the topic where it was written; an
+    // earlier one, read after it from another, does not move what follows.
     take(&app, &message(9, "/stop all", json!({}))).await;
+    said(
+        &app,
+        &message(8, "/stop all", json!({"message_thread_id": 5})),
+    );
     watch(&app).await;
     let heard = heard();
     assert_eq!(heard.len(), 2);
@@ -280,10 +285,13 @@ fn what_the_person_wrote_last_counts_whatever_comes_first() {
         "{late}"
     );
     assert!(!flag.pause().unwrap().unwrap().holds(now()));
-    // Read again, it says what is so and not that it stops anything.
-    let again = said(&app, &message(3, "/stop all", sent(20)));
-    assert!(!again.contains("I am stopping"), "{again}");
-    assert!(again.contains("not paused"), "{again}");
+    // Read again, they say what is so and not that they stop anything: the
+    // last one, and one whose pause another replaced.
+    for (n, ago) in [(3, 20), (1, 60)] {
+        let again = said(&app, &message(n, "/stop all", sent(ago)));
+        assert!(!again.contains("I am stopping"), "{again}");
+        assert!(again.contains("not paused"), "{again}");
+    }
 }
 
 /// The outcome is told once; a row that this Gateway did not write is told
@@ -298,24 +306,12 @@ async fn a_row_from_elsewhere_is_told_to_the_person() {
     watch(&app).await;
     assert_eq!(told(&app).as_deref(), Some("tg:1"));
     let at = crate::engine_flag::now();
-    let id = "by-hand".to_string();
-    let foreign = PauseOrder {
-        id: id.clone(),
-        sent: at + 1_000,
-        number: 1,
-        asks: PauseAsk::Stand(Pause {
-            id,
-            person: "100".into(),
-            at,
-            until: at + 60_000,
-            ended: None,
-            since: at,
-        }),
-    };
-    flag.decide_pause(&foreign, at).unwrap();
+    let foreign = PauseAsk::Stand("100".into(), at + 60_000);
+    flag.decide_pause((at + 1_000, 9), &foreign, at).unwrap();
     watch(&app).await;
-    assert_eq!(told(&app).as_deref(), Some("by-hand"));
-    assert!(!kept(&app.shared).unwrap().own.contains(&foreign.id));
+    assert_eq!(told(&app).as_deref(), Some("tg:9"));
+    let own = kept(&app.shared).unwrap().own;
+    assert!(own.iter().all(|(id, _)| id == "tg:1"));
 }
 
 /// Once the row is written, no answer says that nothing was changed.

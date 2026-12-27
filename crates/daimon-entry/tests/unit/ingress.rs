@@ -1198,7 +1198,7 @@ fn goal_commands_are_answered_once_with_what_they_did() {
                 apply_goal(core, now, &c, &conv, op, author, reply)
             }),
             Item::Resume { author, reply, .. } => core.apply_once(now, key, |core, now| {
-                resume_and_tell_goal(core, now, &conv, &author, reply, now)
+                resume_and_tell_goal(core, now, &conv, &author, reply, None)
             }),
             Item::Control(op) => core.apply_once(now, key, |core, now| {
                 control(
@@ -1261,7 +1261,12 @@ fn a_resume_from_before_a_pause_does_not_end_it() {
         .unwrap_or_else(|e| panic!("{e}"));
     crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
     let conv = ConversationId::new(&c.conversation.id);
-    core.pause_everything(at, &conv, "tg:9", at, at.plus(900_000))
+    let row = daimon_core::engine::PauseRow {
+        order: Order::telegram(at, 9),
+        since: at,
+        until: at.plus(900_000),
+    };
+    core.set_pause(at, &conv, Some(row))
         .unwrap_or_else(|e| panic!("{e}"));
     let mut resume = |sent: Option<u64>| {
         let mut u = update("/resume");
@@ -1279,19 +1284,13 @@ fn a_resume_from_before_a_pause_does_not_end_it() {
         else {
             panic!("not a Resume");
         };
-        resume_and_tell_goal(
-            &mut core,
-            read,
-            &conv,
-            &author,
-            reply,
-            asked.unwrap_or(read),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
+        resume_and_tell_goal(&mut core, read, &conv, &author, reply, asked)
+            .unwrap_or_else(|e| panic!("{e}"));
         let told = core.observe().deliveries.last().map(|d| d.text.clone());
         (core.paused(&conv), told.unwrap_or_default())
     };
-    let (paused, told) = resume(Some(1_990));
+    // Of the same second: update 7 is from before 9.
+    let (paused, told) = resume(Some(2_000));
     assert!(paused, "{told}");
     assert!(
         told.starts_with("Nothing was changed: you paused everything after you wrote this"),

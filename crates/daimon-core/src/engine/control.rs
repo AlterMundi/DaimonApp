@@ -15,7 +15,7 @@ use crate::contract::{
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, Order,
     OriginalId, RequestId, SessionId, Timestamp, TurnId,
 };
 use crate::model::{
@@ -146,7 +146,8 @@ impl Core {
                 arbiter: new.arbiter,
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
-                resumed_at: None,
+                resumed: None,
+                fence: None,
                 kept_texts: Vec::new(),
                 untold_cuts: Vec::new(),
                 home_surface: None,
@@ -742,6 +743,8 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
+            conv.fence = Some(Order::core(now, core.state.counter));
+            core.put_conversation(conv.clone());
             let family = core.family(conversation);
             // A chain begun here loses its human authority now, in the stop's
             // own write: a result that arrives later (also after resume)
@@ -765,7 +768,6 @@ impl Core {
                     confirmed_at: None,
                     said: false,
                     resume: None,
-                    resume_asked: None,
                     paused_goal: None,
                 });
                 core.put_conversation(conv.clone());
@@ -800,8 +802,6 @@ impl Core {
             for id in &family {
                 core.stop_work(id);
             }
-            // It waits for its Resume now, not for the end of the pause.
-            core.lift_pause(conversation);
             // "Stopped" is said only once the stop is confirmed (pump).
             if core.family_runs(conversation) {
                 core.say_stopped_again(conversation);
@@ -823,7 +823,6 @@ impl Core {
         // A check out for its goal's wait is part of what may still run.
         self.cancel_checks(id);
         self.forget_cut(id);
-        self.drop_paused(id);
         let session = self.state.conversations.get(id).cloned();
         if let Some(t) = self.live_turn_of(id) {
             self.request_interrupt(&t, InterruptReason::Human);
@@ -858,7 +857,7 @@ impl Core {
             .map(|s| s.by.clone());
         match by {
             Some(by) => {
-                self.resume_from(now, conversation, by, Some(AuthorEvidence::Presumed), now)
+                self.resume_from(now, conversation, by, Some(AuthorEvidence::Presumed), None)
             }
             None => self.run(now, |core| {
                 let conv = core.conversation(conversation)?;
@@ -878,23 +877,22 @@ impl Core {
         conversation: &ConversationId,
         by: Author,
     ) -> Result<(), CoreError> {
-        self.resume_from(now, conversation, by, None, now)
+        self.resume_from(now, conversation, by, None, None)
     }
 
-    /// `asked`: when they asked for it, which is before now where it waited.
+    /// `asked`: when they asked for it; none: now.
     pub(crate) fn resume_from(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
         evidence: Option<AuthorEvidence>,
-        asked: Timestamp,
+        asked: Option<Order>,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
+            core.still_stopping(&core.conversation(conversation)?)?;
+            core.resumed(conversation, asked);
             let mut conv = core.conversation(conversation)?;
-            core.still_stopping(&conv)?;
-            core.resumed_out(conversation, asked);
-            conv = core.conversation(conversation)?;
             if let Some(stop) = conv.stop.take() {
                 core.found.remove(conversation);
                 core.workers_again(conversation);
@@ -923,23 +921,28 @@ impl Core {
     /// work, is not refused but done once that one confirms. If work is seen
     /// before that, it stands, and whoever asks again is told so.
     ///
-    /// `asked`: when they wrote it, by the surface's date, or when it was
-    /// taken. It ends the Stop, and takes the conversation out of a pause of
-    /// everything ordered before that, not of one ordered after it.
+    /// `asked`: when they wrote it; none: now. It ends the Stop, and takes the
+    /// conversation out of a pause of everything ordered before that, not of
+    /// one ordered after it.
     pub fn resume_or_tell(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
-        asked: Timestamp,
+        asked: Option<Order>,
     ) -> Result<(), CoreError> {
         let again = by.clone();
         self.run(now, |core| match core.resume_from(now, conversation, by, None, asked) {
-            Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again, asked) => {
-                Ok(())
-            }
             Err(CoreError::StillStopping(id, why)) => {
+                // One that waits already is told so, and this one counts too.
                 let kept = core.resume_kept(&id);
+                let later = core.resumes_later(&id, &again);
+                if kept || later {
+                    core.resumed(&id, asked);
+                }
+                if later && !kept {
+                    return Ok(());
+                }
                 let text = if kept {
                     format!("Not resumed yet: {why}. You already asked: I resume it once it has stopped.")
                 } else {
@@ -1602,7 +1605,7 @@ impl Core {
             TurnState::Finished { result, .. } => match result {
                 TurnResult::Uncertain => Some(true),
                 // A step of the goal: a message is given again, and says it.
-                TurnResult::Interrupted { .. } if t.for_pause => Some(t.originals.is_empty()),
+                TurnResult::Interrupted { .. } if t.cut_by_pause() => Some(t.originals.is_empty()),
                 TurnResult::RefusedBeforeWork { .. } => None,
                 _ if self.routine_only(t) => None,
                 _ => Some(false),

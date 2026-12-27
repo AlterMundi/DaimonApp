@@ -649,10 +649,6 @@ impl Core {
                 TurnResult::Completed { parts, files } => {
                     self.answer_late(&turn.id, &oid, parts, files);
                 }
-                // It was told that nobody knows what came of it: it is not
-                // given again after that.
-                TurnResult::Interrupted { .. }
-                    if turn.for_pause && matches!(o.phase, Phase::Uncertain { .. }) => {}
                 TurnResult::Interrupted { cause, .. } if asked_to_stop(&turn) => {
                     self.after_cut(&turn, cause, &oid);
                     if matches!(cause, InterruptCause::QuotaAfterWork { .. })
@@ -939,15 +935,21 @@ impl Core {
     }
 
     /// What becomes of a message that a cut turn had taken in, whether that is
-    /// known at its end or later: given again after a pause, once, unless a
-    /// Stop came meanwhile (`drop_paused`); else it is over.
+    /// known at its end or later: given again after a pause, once, unless the
+    /// person was told before that nobody knows what came of it; else it is over.
     fn after_cut(&mut self, turn: &Turn, cause: &InterruptCause, oid: &OriginalId) {
         let phase = match cause {
             InterruptCause::QuotaAfterWork { .. } => Phase::Reconciliation {
                 cause: cause.clone(),
             },
             // Nobody is told that it ended, for it did not.
-            _ if turn.for_pause => return self.force_phase(oid, Phase::Queued),
+            _ if turn.cut_by_pause() => {
+                let told = |o: &Original| matches!(o.phase, Phase::Uncertain { .. });
+                if !self.state.originals.get(oid).is_some_and(told) {
+                    self.force_phase(oid, Phase::Queued);
+                }
+                return;
+            }
             _ => Phase::Interrupted,
         };
         self.force_phase(oid, phase);
@@ -962,7 +964,7 @@ impl Core {
         );
     }
 
-    pub(crate) fn has_open(&self, turn: &TurnId) -> bool {
+    fn has_open(&self, turn: &TurnId) -> bool {
         let mut of_it = self.attempts_of(turn).into_iter();
         of_it.any(|a| a.state == AttemptState::ExposedUnconfirmed)
     }
@@ -1742,7 +1744,7 @@ impl Core {
                 }
                 // It died by itself: the pause that had asked it to end did not
                 // see how it did.
-                _ if t.for_pause && link.ending.is_none() => {
+                _ if t.cut_by_pause() && link.ending.is_none() => {
                     self.finish(&t.id, TurnResult::Uncertain);
                 }
                 _ => self.finish(&t.id, cut(&t)),
@@ -2045,7 +2047,7 @@ fn cut(turn: &Turn) -> TurnResult {
     match turn.interrupt_requested {
         // What the pause cuts is given again, so its end has to be seen: here
         // the entry or its worker died first, before the order or after it.
-        _ if turn.for_pause && turn.state == TurnState::Recovering => TurnResult::Uncertain,
+        _ if turn.cut_by_pause() && turn.state == TurnState::Recovering => TurnResult::Uncertain,
         Some((_, InterruptReason::Human)) => TurnResult::interrupted(InterruptCause::WorkerEnded),
         Some((_, InterruptReason::Hold)) => TurnResult::interrupted(InterruptCause::Hold),
         _ => TurnResult::Uncertain,

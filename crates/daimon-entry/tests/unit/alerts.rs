@@ -2,7 +2,7 @@ use super::*;
 use daimon_core::ids::{ConversationId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{Author, Brake, Goal, RefusalReason, ResultPart, Spend};
 use daimon_core::observe::{ConversationView, TurnView};
-use daimon_engine_flag::{Pause, PauseAsk, PauseOrder, PauseState};
+use daimon_engine_flag::{PauseAsk, PauseState};
 
 const KEY: &str = "100:8";
 const S1: &str = "100:8~1";
@@ -1174,24 +1174,8 @@ fn a_pause_of_everything_does_not_count_towards_the_alert_of_a_goal() {
         (2, 5 * MIN, None),
         (3, 6 * MIN, Some(21 * MIN)),
     ] {
-        let id = format!("tg:{n}");
-        let asks = asks.map_or(PauseAsk::End, |until| {
-            PauseAsk::Stand(Pause {
-                id: id.clone(),
-                person: "100".into(),
-                at: since,
-                until,
-                ended: None,
-                since,
-            })
-        });
-        let order = PauseOrder {
-            id,
-            sent: since,
-            number: n,
-            asks,
-        };
-        flag.decide_pause(&order, since).unwrap();
+        let asks = asks.map_or(PauseAsk::End, |until| PauseAsk::Stand("100".into(), until));
+        flag.decide_pause((since, n), &asks, since).unwrap();
     }
     assert_eq!(after(&state, &flag, 9 * MIN), (10 + 3 + 3) * MIN);
     // The person took this one out: from there its time counts.

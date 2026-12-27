@@ -4,12 +4,13 @@
 use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
+use super::pause::Gate;
 use super::project::Work;
 use super::{Core, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{AttemptId, ConversationId, Order, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Evidence,
     EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState, Original,
@@ -291,6 +292,7 @@ impl Core {
             self.take_back(&id);
             self.confirm_stop(&id);
             self.settle_cuts(&id);
+            self.end_vetoed(&id);
             self.free_for_person(&id);
             // A crossing gives nothing new, a new session included.
             if self.crosses(&id) {
@@ -374,8 +376,8 @@ impl Core {
         }
         let again = stop.said;
         let resume = stop.resume.take_if(|_| rests);
-        // One kept with no date is of before any pause.
-        let asked = stop.resume_asked.unwrap_or(Timestamp(0));
+        // One that an earlier release kept is of before any pause.
+        let asked = conv.resumed.or(Some(Order::core(Timestamp(0), 0)));
         stop.said |= !rests;
         stop.confirmed_at = rests.then_some(self.now);
         let (by, evidence) = (Some(stop.by.clone()), stop.evidence);
@@ -392,7 +394,7 @@ impl Core {
         if !again || self.found.contains_key(id) {
             let mut text = self.stopped_text(id);
             if resume.is_some() {
-                let more = match self.pause_after(id, asked) {
+                let more = match self.pause_of(id).map(|p| p.until) {
                     None => " I resume it now, as you asked.".into(),
                     Some(until) => format!(
                         " Its Stop is over, as you asked. You paused everything after that: it goes on with the rest at {}, or with /resume.",
@@ -581,7 +583,7 @@ impl Core {
     /// A return, or a request of another engine's conversation, kept in the
     /// queue by the loop brake (#1636, #1694).
     pub(crate) fn waits_for_input(&self, o: &Original) -> bool {
-        self.waits_on_pause(o)
+        matches!(self.gate(o), Gate::Waits | Gate::Over)
             || waits_on_brake(o)
                 && self
                     .state
@@ -792,11 +794,10 @@ impl Core {
             if o.again.is_some() {
                 input.text.push_str(AGAIN);
             }
-            if self.taken_back(&o) {
-                input.text.push_str(TAKEN_BACK);
-            }
-            if self.paused_before(&o) {
+            if self.gate(&o) == Gate::Again {
                 input.text.push_str(PAUSED_BEFORE);
+            } else if self.taken_back(&o) {
+                input.text.push_str(TAKEN_BACK);
             }
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
@@ -960,7 +961,7 @@ impl Core {
                     && o.again.is_none()
                     // What a pause cut is given again in a turn of its own,
                     // which says so: here it would be read as a new order.
-                    && !self.paused_before(o)
+                    && self.gate(o) != Gate::Again
                     && !self.waits_for_input(o)
                     && !self.waits_on_failures(o)
                     && o.audience == turn_audience

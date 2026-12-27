@@ -294,7 +294,7 @@ fn a_resume_waits_for_the_new_worker() {
         s.boot(&sid);
         let before = told(&s);
         let t = s.t();
-        s.core.resume_or_tell(t, &c("c1"), human(), t).unwrap();
+        s.core.resume_or_tell(t, &c("c1"), human(), None).unwrap();
         s.drain();
         s.say("c1", "Go on");
         assert!(s.take_prepare(&sid).is_none() && told(&s) == before);
@@ -331,7 +331,7 @@ fn a_kept_resume_stands_when_work_is_found() {
         s.say("c1", "Go on");
         let ask = |s: &mut Sim| {
             let t = s.t();
-            s.core.resume_or_tell(t, &c("c1"), human(), t).unwrap();
+            s.core.resume_or_tell(t, &c("c1"), human(), None).unwrap();
             s.drain();
         };
         ask(&mut s);
@@ -394,7 +394,7 @@ fn a_refused_resume_is_told_when_it_stopped() {
     halted(&mut s, &sid, None, &[]);
     halted(&mut s, &sid, Some("a late wake"), &[]);
     let t = s.t();
-    s.core.resume_or_tell(t, &c("c1"), human(), t).unwrap();
+    s.core.resume_or_tell(t, &c("c1"), human(), None).unwrap();
     s.drain();
     assert!(
         s.obs()

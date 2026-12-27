@@ -9,9 +9,9 @@ use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Capabilities, ContractVersion, Descriptor, IdentityCheck,
     InterruptSupport, NativeGoal, RecoveredTurn, Request, TurnInput,
 };
-use daimon_core::engine::{Incoming, NewConversation};
+use daimon_core::engine::{Incoming, NewConversation, PauseRow};
 use daimon_core::ids::{
-    ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp, TurnId,
+    ConversationId, HarnessName, HumanId, Order, OriginalId, SessionId, Timestamp, TurnId,
 };
 use daimon_core::model::{
     Audience, Author, EarlyStop, Embodiment, InputKind, ResultPart, ReturnAddress, Surface,
@@ -46,6 +46,8 @@ pub struct Sim {
     pub looks: Vec<(u64, String, Vec<String>)>,
     /// Leaves them so (else the configured source answers at once).
     pub hold_looks: bool,
+    /// How long each conversation stood paused, as the store of its host says.
+    pub paused: std::sync::Arc<std::sync::Mutex<Vec<(ConversationId, u64, u64)>>>,
 }
 
 pub fn caps() -> Capabilities {
@@ -110,6 +112,7 @@ impl Sim {
             unwatched: Vec::new(),
             looks: Vec::new(),
             hold_looks: false,
+            paused: std::sync::Arc::default(),
         };
         sim.drain();
         sim
@@ -136,6 +139,7 @@ impl Sim {
             unwatched: Vec::new(),
             looks: Vec::new(),
             hold_looks: false,
+            paused: std::sync::Arc::default(),
         };
         sim.drain();
         sim
@@ -365,10 +369,48 @@ impl Sim {
         )
     }
 
+    /// The pause of everything of this order stands here, from now.
+    pub fn pause(&mut self, conv: &str, order: Order, until: Timestamp) {
+        let since = self.t();
+        self.out_of_pause(conv);
+        self.paused
+            .lock()
+            .unwrap()
+            .push((c(conv), since.0, until.0));
+        let all = self.paused.clone();
+        self.core.ask_paused(Box::new(move |id, from, to| {
+            let all = all.lock().unwrap();
+            let here = all.iter().filter(|(c, ..)| c == id);
+            let stood = here.map(|(_, a, b)| to.0.min(*b).saturating_sub(from.0.max(*a)));
+            Some(stood.sum())
+        }));
+        let row = PauseRow {
+            order,
+            since,
+            until,
+        };
+        self.core.set_pause(since, &c(conv), Some(row)).unwrap();
+        self.drain();
+    }
+
+    /// Its clocks run again from now.
+    pub fn out_of_pause(&mut self, conv: &str) {
+        for (id, _, until) in self.paused.lock().unwrap().iter_mut() {
+            if *id == c(conv) {
+                *until = self.now.min(*until);
+            }
+        }
+    }
+
     /// The person's message, as Telegram dates it; it is received now.
     pub fn say_sent(&mut self, conv: &str, text: &str, at: Timestamp) -> OriginalId {
         self.seq += 1;
-        let update = serde_json::json!({"message": {"date": at.0 / 1_000}});
+        self.say_update(conv, text, at, self.seq.into())
+    }
+
+    /// The same, of this update.
+    pub fn say_update(&mut self, conv: &str, text: &str, at: Timestamp, n: u64) -> OriginalId {
+        let update = serde_json::json!({"update_id": n, "message": {"date": at.0 / 1_000}});
         let t = self.t();
         let received = self.core.receive(
             t,
@@ -382,10 +424,10 @@ impl Sim {
                 return_address: ReturnAddress {
                     surface: Surface::Telegram,
                     conversation: conv.into(),
-                    message: Some(format!("m{}", self.seq)),
+                    message: Some(format!("m{n}")),
                 },
                 audience: Audience::Everyone,
-                dedup: Some(format!("u{}", self.seq)),
+                dedup: Some(format!("tg:{n}")),
                 envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(&update)),
                 wake: daimon_core::model::WakeClass::Evidence,
             },

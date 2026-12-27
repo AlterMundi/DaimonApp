@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use daimon_engine_flag::{
     Admission, ClosedCommand, CommandAdmission, ConversationKey, EffectAdmission, Engine,
     EventKind, FlagStore, GatewayDelivery, JournalEntry, Obligation, ObligationEvent, Pause,
-    PauseAnswer, PauseCame, PauseOrder,
+    PauseAnswer, PauseAsk, PauseCame,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -648,9 +648,14 @@ impl EngineFlag {
 
     /// Decides the person's order of a pause of everything, or of its end
     /// (`app::stop_all`, its only caller), once and in the order they wrote
-    /// them: what came of it, and whether this is the first time.
-    pub(crate) fn decide_pause(&self, order: &PauseOrder, now: u64) -> Result<(PauseCame, bool)> {
-        self.with(|s| s.decide_pause(order, now))?
+    /// them: what it changed.
+    pub(crate) fn decide_pause(
+        &self,
+        order: (u64, u64),
+        asks: &PauseAsk,
+        now: u64,
+    ) -> Result<PauseCame> {
+        self.with(|s| s.decide_pause(order, asks, now))?
             .context("No store of the pause is configured")
     }
 

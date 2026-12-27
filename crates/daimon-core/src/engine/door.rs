@@ -134,6 +134,13 @@ impl Core {
         if let Some(stopped) = stopped.filter(|s| n > 0 && !s.deadline) {
             self.system_notice(turn, to, stopped.notice(true));
         }
+        if stage == Stage::Final
+            && n > 0
+            && destination.surface != Surface::Internal
+            && let Some(line) = turn.and_then(|t| self.paused_line(t))
+        {
+            self.system_notice(turn, to, line);
+        }
         if n > 0 {
             self.warn(by, turn, stage, to, None);
         }

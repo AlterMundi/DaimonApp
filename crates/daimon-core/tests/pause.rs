@@ -10,8 +10,8 @@ use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, ControllerReply, Request,
     SteerAck, TurnInput, WaitCondition,
 };
-use daimon_core::engine::{PauseRow, Paused};
-use daimon_core::ids::{OriginalId, RequestId, SessionId, Timestamp, TurnId};
+use daimon_core::engine::Paused;
+use daimon_core::ids::{Order, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Author, CommissionState, ConsultScope, GoalStatus, InterruptCause, Phase, TurnResult,
     Visibility,
@@ -34,20 +34,26 @@ fn sim(caps: Capabilities, all: &[&str]) -> (Sim, Vec<SessionId>) {
 
 /// The order, given now, in each of these; its end.
 fn pause(s: &mut Sim, all: &[&str]) -> Timestamp {
-    order(s, all, "tg:1", WINDOW)
+    order(s, all, WINDOW)
 }
 
-fn order(s: &mut Sim, all: &[&str], key: &str, ms: u64) -> Timestamp {
+fn order(s: &mut Sim, all: &[&str], ms: u64) -> Timestamp {
     let at = s.t();
     let until = at.plus(ms);
     for id in all {
-        let now = s.t();
-        s.core
-            .pause_everything(now, &c(id), key, at, until)
-            .unwrap();
+        s.pause(id, core(at), until);
     }
-    s.drain();
     until
+}
+
+/// After all that the core dated until then.
+fn core(at: Timestamp) -> Order {
+    Order::core(at, u64::MAX)
+}
+
+/// Of the date that Telegram gives, the last of that second.
+fn telegram(at: Timestamp) -> Order {
+    Order::telegram(at, u64::MAX)
 }
 
 /// The time comes, with nobody doing anything.
@@ -244,6 +250,12 @@ fn the_person_is_answered_and_the_rest_waits() {
     // Its harness asks nothing for the goal, and nothing is steered in.
     s.complete(sid, &turn, "building");
     assert_eq!(phase(&s, &written), Phase::Answered);
+    let told = s.obs().deliveries.pop().unwrap().text;
+    let time = daimon_core::engine::people_time(end);
+    assert_eq!(
+        told,
+        format!("What was here before is paused until {time}.")
+    );
     let revision = s.obs().goals[0].revision;
     assert!(step(&mut s, sid).is_none());
     s.advance(WINDOW / 2);
@@ -287,13 +299,9 @@ fn what_was_written_before_the_order_waits_and_a_person_not_paired_does_too() {
     let (turn, _) = s.start(sid);
     s.sent.clear();
     let at = Timestamp(s.now + 1_000);
-    let now = s.t();
     // The door took the order after this was written.
     let before = s.say("c1", "two");
-    s.core
-        .pause_everything(now, &c("c1"), "tg:1", at, at.plus(WINDOW))
-        .unwrap();
-    s.drain();
+    s.pause("c1", core(at), at.plus(WINDOW));
     let done = TurnResult::Interrupted {
         cause: InterruptCause::Requested,
         parts: Vec::new(),
@@ -352,6 +360,7 @@ fn no_clock_runs_against_anybody() {
     // The person takes the asker out: what it asked is of one still paused.
     let t = s.t();
     s.core.resume_as(t, &c("c1"), human()).unwrap();
+    s.out_of_pause("c1");
     s.drain();
     for _ in 0..14 {
         s.advance(60_000);
@@ -365,9 +374,7 @@ fn no_clock_runs_against_anybody() {
     }
     assert_eq!(woken, 1);
     until(&mut s, end);
-    let after = s.obs();
-    let stood = after.consultations[0].deadline.0 - deadline.0;
-    assert!((WINDOW - 200..=WINDOW).contains(&stood), "{stood}");
+    assert!(deadline < Timestamp(s.now));
     assert_eq!(done(&s), (0, false));
     // The request is given again and has its one answer.
     let (turn, inputs) = s.start(executor);
@@ -395,18 +402,20 @@ fn a_wait_does_not_expire_for_the_pause() {
     };
     call(&mut s, sid, &step, wait);
     s.complete(sid, &step, "I wait");
-    let deadline = |s: &Sim| {
-        let g = &s.obs().goals[0];
-        g.waiting.as_ref().and_then(|w| w.deadline)
-    };
-    let before = deadline(&s).unwrap();
+    let waits = |s: &Sim| s.obs().goals[0].waiting.is_some();
     let end = pause(&mut s, &["c1"]);
     s.advance(WINDOW / 2);
-    assert_eq!(deadline(&s), Some(before), "it waits still");
+    assert!(waits(&s));
     until(&mut s, end);
-    let after = deadline(&s).expect("it waits still");
-    assert!((WINDOW - 100..=WINDOW).contains(&(after.0 - before.0)));
-    assert!(s.take_prepare(sid).is_none());
+    s.advance(115_000);
+    assert!(waits(&s) && s.take_prepare(sid).is_none());
+    // Nor while it cannot be known how long it stood still.
+    let known = s.core.ask_paused(Box::new(|_, _, _| None));
+    s.advance(10_000);
+    assert!(waits(&s));
+    s.core.ask_paused(known.unwrap());
+    s.advance(10);
+    assert!(!waits(&s));
 }
 
 #[test]
@@ -418,7 +427,11 @@ fn a_stop_and_a_resume_take_one_out_and_an_order_counts_once() {
         s.say(id, "work");
         s.start(sid);
     }
-    let end = pause(&mut s, &["c1", "c2", "c3"]);
+    let at = s.t();
+    let end = at.plus(WINDOW);
+    for id in ["c1", "c2", "c3"] {
+        s.pause(id, core(at), end);
+    }
     for (i, id) in ["c1", "c2"].iter().enumerate() {
         let turn = s
             .obs()
@@ -437,11 +450,7 @@ fn a_stop_and_a_resume_take_one_out_and_an_order_counts_once() {
     assert_eq!(state(&s, "c1"), Some(Paused::Lifted));
     let (turn, _) = s.start(&ids[0]);
     // The same order again does not cut it.
-    let at = s.t();
-    s.core
-        .pause_everything(at, &c("c1"), "tg:1", at, end)
-        .unwrap();
-    s.drain();
+    s.pause("c1", core(at), end);
     s.complete(&ids[0], &turn, "done");
     until(&mut s, end);
     assert!(s.core.stopped(&c("c2")) && s.core.stopped(&c("c3")));
@@ -454,10 +463,8 @@ fn a_stop_and_a_resume_take_one_out_and_an_order_counts_once() {
     s.say("c2", "and this?");
     s.serve(&ids[1], "done");
     // One that is over is no order.
-    let t = s.t();
-    s.core
-        .pause_everything(t, &c("c1"), "tg:0", Timestamp(1), t)
-        .unwrap();
+    let over = s.t();
+    s.pause("c1", core(over), over);
     assert!(state(&s, "c1").is_none());
 }
 
@@ -489,12 +496,12 @@ fn it_ends_early_and_by_its_date_while_nobody_served() {
     s.serve(&sid, "done");
     assert_eq!(phase(&s, &asked), Phase::Answered);
     // Ended early.
-    order(&mut s, &["c1"], "tg:2", WINDOW);
+    order(&mut s, &["c1"], WINDOW);
     rests(&mut s, &sid, None, &[]);
     let waits = s.module("c1", "an event");
     s.advance(1_000);
     let t = s.t();
-    s.core.end_pause(t, &c("c1")).unwrap();
+    s.core.set_pause(t, &c("c1"), None).unwrap();
     s.drain();
     s.serve(&sid, "seen");
     assert!(phase(&s, &waits).is_terminal());
@@ -589,13 +596,8 @@ fn an_order_read_late_holds_only_what_was_sent_before_it() {
     let (built, _) = s.start(&ids[1]);
     let waits = s.say_sent("c2", "are you there?", after);
     for id in ["c1", "c2", "c3"] {
-        let now = s.t();
-        let until = at.plus(WINDOW);
-        s.core
-            .pause_everything(now, &c(id), "tg:1", at, until)
-            .unwrap();
+        s.pause(id, telegram(at), at.plus(WINDOW));
     }
-    s.drain();
     let asked = |r: &Request| matches!(r, Request::Interrupt { .. });
     assert!(s.take_request(&ids[0], asked).is_none(), "it was cut");
     s.complete(&ids[0], &turn, "yes");
@@ -617,9 +619,9 @@ fn an_order_read_late_holds_only_what_was_sent_before_it() {
 }
 
 /// A step of the goal took in what the person wrote after the order, before
-/// the order was read: the step is cut, and the person answered in the pause.
+/// the order was read: nothing that was cut goes on before the end, nor that.
 #[test]
-fn a_step_that_took_in_a_later_message_is_cut_and_the_message_answered() {
+fn a_step_that_took_in_a_later_message_waits_whole_for_the_end() {
     let (mut s, ids) = sim(halts(), &["c1"]);
     let sid = &ids[0];
     s.advance(400_000);
@@ -639,23 +641,19 @@ fn a_step_that_took_in_a_later_message_is_cut_and_the_message_answered() {
             unread: false,
         },
     );
-    let (now, end) = (s.t(), at.plus(WINDOW));
-    s.core
-        .pause_everything(now, &c("c1"), "tg:1", at, end)
-        .unwrap();
-    s.drain();
+    let end = at.plus(WINDOW);
+    s.pause("c1", telegram(at), end);
     cut(&mut s, sid, &turn);
     rests(&mut s, sid, None, &[]);
+    s.advance(60_000);
+    assert!(s.take_prepare(sid).is_none());
+    assert!(step(&mut s, sid).is_none(), "a step in the pause");
+    until(&mut s, end);
     let (answer, inputs) = s.start(sid);
     assert_eq!(inputs.len(), 1);
     assert!(text(&inputs).contains("are you there?"));
     s.complete(sid, &answer, "here");
     assert_eq!(phase(&s, &asked), Phase::Answered);
-    // Once, and the goal waits for the end.
-    s.advance(60_000);
-    assert!(s.take_prepare(sid).is_none());
-    assert!(step(&mut s, sid).is_none(), "a step in the pause");
-    until(&mut s, end);
     assert!(step(&mut s, sid).is_some(), "the goal goes on");
     assert_eq!(phase(&s, &asked), Phase::Answered);
 }
@@ -675,11 +673,7 @@ fn what_runs_beside_an_answer_is_named() {
     s.event(&ids[0], background);
     s.say_sent("c1", "and this?", at.plus(5_000));
     s.start(&ids[0]);
-    let now = s.t();
-    s.core
-        .pause_everything(now, &c("c1"), "tg:1", at, at.plus(WINDOW))
-        .unwrap();
-    s.drain();
+    s.pause("c1", telegram(at), at.plus(WINDOW));
     let background = vec!["review the docs".to_string()];
     assert_eq!(state(&s, "c1"), Some(Paused::Answering { background }));
 }
@@ -734,16 +728,12 @@ fn no_check_is_spent_with_a_resume_between_two_orders() {
     let (turn, _) = s.start(&ids[0]);
     consult(&mut s, &ids[0], &turn, "c2");
     s.complete(&ids[0], &turn, "asked");
-    let deadline = |s: &Sim| s.obs().consultations[0].deadline.0;
-    let before = deadline(&s);
     pause(&mut s, &["c1", "c2"]);
     let t = s.t();
     s.core.resume_as(t, &c("c1"), human()).unwrap();
     s.advance(600_000);
-    let end = order(&mut s, &["c1", "c2"], "tg:2", WINDOW);
+    let end = order(&mut s, &["c1", "c2"], WINDOW);
     until(&mut s, end);
-    let stood = deadline(&s) - before;
-    assert!(stood >= 600_000 + WINDOW - 500, "{stood}");
     let spent = s.obs().consultations[0].commission.clone();
     assert_eq!(spent.map_or(0, |m| m.checks), 0);
 }
@@ -760,24 +750,11 @@ fn one_whose_harness_the_pause_ended_stands_alone() {
     assert_eq!(s.core.stands(&c("c1")), daimon_core::engine::Stands::Alone);
 }
 
-fn stand(s: &mut Sim, id: &str, all: &[(&str, u64, u64)]) {
-    let rows: Vec<PauseRow> = all
-        .iter()
-        .map(|(order, since, end)| PauseRow {
-            order: (*order).into(),
-            at: Timestamp(*since),
-            since: Timestamp(*since),
-            end: Timestamp(*end),
-        })
-        .collect();
+fn resumed(s: &mut Sim, id: &str, asked: Order) {
     let now = s.t();
-    s.core.take_pauses(now, &c(id), &rows).unwrap();
-    s.drain();
-}
-
-fn resumed(s: &mut Sim, id: &str, asked: Timestamp) {
-    let now = s.t();
-    s.core.resume_or_tell(now, &c(id), human(), asked).unwrap();
+    s.core
+        .resume_or_tell(now, &c(id), human(), Some(asked))
+        .unwrap();
     s.drain();
 }
 
@@ -807,7 +784,7 @@ fn what_was_cut_is_given_in_its_own_turn_not_into_an_answer() {
     let sid = &ids[0];
     let cut_one = s.say("c1", "build it");
     let (turn, _) = s.start(sid);
-    let end = order(&mut s, &["c1"], "tg:1", 5_000);
+    let end = order(&mut s, &["c1"], 5_000);
     cut(&mut s, sid, &turn);
     rests(&mut s, sid, None, &[]);
     s.advance(1_000);
@@ -876,7 +853,7 @@ fn a_late_receipt_leads_to_one_continuation_or_none() {
         until(&mut s, end);
         if then == Then::Stopped {
             let t = s.t();
-            resumed(&mut s, "c1", t);
+            resumed(&mut s, "c1", core(t));
         }
         let mut given = 0;
         for _ in 0..4 {
@@ -946,170 +923,4 @@ fn a_time_that_is_waited_for_keeps_what_was_left_of_it() {
         s.advance(15_000);
         assert!(!waits(&s), "it never came: {on:?}");
     }
-}
-
-/// The entry was down for a part of the pause or for all of it: what counts is
-/// how long that stood, once.
-#[test]
-fn the_time_that_a_pause_stood_counts_also_with_nobody_serving() {
-    let min = 60_000;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("s");
-    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
-    let sid = s.conversation("c1", "alpha");
-    s.say("c1", "hello");
-    s.serve(&sid, "hello");
-    goal(&mut s, "c1");
-    let turn = step(&mut s, &sid).unwrap();
-    let wait = ControllerOp::GoalWait {
-        reason: "the build".into(),
-        on: WaitCondition::File {
-            path: "/w/done".into(),
-        },
-        deadline_ms: Some(60 * min),
-        every_ms: None,
-    };
-    call(&mut s, &sid, &turn, wait);
-    s.complete(&sid, &turn, "I wait");
-    let deadline = |s: &Sim| {
-        let g = &s.obs().goals[0];
-        g.waiting.as_ref().and_then(|w| w.deadline).unwrap().0
-    };
-    let (first, begin) = (deadline(&s), s.now);
-    let at = |m: u64| begin + m * min;
-    // Placed here; it ended early, two minutes later, with nobody here.
-    stand(&mut s, "c1", &[("tg:1", at(0), at(15))]);
-    assert!(s.core.paused(&c("c1")));
-    drop(s);
-    let mut s = Sim::reopen(&path, config(), caps(), at(16));
-    let one = ("tg:1", at(0), at(2));
-    stand(&mut s, "c1", &[one]);
-    assert!(!s.core.paused(&c("c1")));
-    assert_eq!(deadline(&s) - first, 2 * min);
-    drop(s);
-    // A whole one passed, and one was replaced by another that still stands.
-    let mut s = Sim::reopen(&path, config(), caps(), at(30));
-    let all = [
-        one,
-        ("tg:2", at(17), at(18)),
-        ("tg:3", at(20), at(25)),
-        ("tg:4", at(25), at(40)),
-    ];
-    for _ in 0..2 {
-        stand(&mut s, "c1", &all);
-    }
-    assert!(s.core.paused(&c("c1")));
-    assert_eq!(deadline(&s) - first, (2 + 1 + 5) * min);
-    drop(s);
-    // The last one was replaced too, while nobody was here, and that is over.
-    let mut s = Sim::reopen(&path, config(), caps(), at(50));
-    let mut all = all.to_vec();
-    all[3].2 = at(32);
-    all.push(("tg:5", at(32), at(45)));
-    stand(&mut s, "c1", &all);
-    assert!(!s.core.paused(&c("c1")));
-    assert_eq!(deadline(&s) - first, (2 + 1 + 5 + 20) * min);
-    s.boot(&sid);
-    s.advance(min);
-    assert_eq!(deadline(&s) - first, (2 + 1 + 5 + 20) * min);
-}
-
-/// One that stands and is replaced while nobody is here does not end first.
-#[test]
-fn a_pause_that_another_replaced_while_nobody_served_counts_once() {
-    let min = 60_000;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("s");
-    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
-    s.conversation("c1", "alpha");
-    let t = s.t();
-    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
-    s.conversation("c2", "alpha");
-    let sid = s.obs().conversations[0].session.clone().unwrap();
-    s.say("c1", "get a verdict");
-    let (turn, _) = s.start(&sid);
-    consult(&mut s, &sid, &turn, "c2");
-    let deadline = |s: &Sim| s.obs().consultations[0].deadline.0;
-    let (first, begin) = (deadline(&s), s.now);
-    let at = |m: u64| begin + m * min;
-    stand(&mut s, "c1", &[("tg:1", at(0), at(15))]);
-    drop(s);
-    let mut s = Sim::reopen(&path, config(), caps(), at(17));
-    let all = [("tg:1", at(0), at(5)), ("tg:2", at(5), at(20))];
-    stand(&mut s, "c1", &all);
-    assert!(s.core.paused(&c("c1")));
-    let end = at(20) - s.now;
-    s.advance(end);
-    assert_eq!(deadline(&s) - first, 20 * min);
-}
-
-/// A Resume that waits for a Stop to be seen through is of when it was asked:
-/// it does not end a pause ordered after it, also across a restart.
-#[test]
-fn a_resume_that_was_kept_does_not_end_a_later_pause() {
-    for restarts in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s");
-        let mut s = Sim::with(config(), Store::open(&path).unwrap(), halts());
-        let sid = s.conversation("c1", "alpha");
-        s.say("c1", "hello");
-        s.serve(&sid, "hello");
-        let t = s.t();
-        s.core.stop(t, &c("c1"), &human()).unwrap();
-        s.drain();
-        rests(&mut s, &sid, None, &[]);
-        s.exit(&sid);
-        s.boot(&sid);
-        let t = s.t();
-        resumed(&mut s, "c1", t);
-        assert!(s.core.stopped(&c("c1")) && s.core.resume_kept(&c("c1")));
-        s.advance(500);
-        let end = pause(&mut s, &["c1"]);
-        if restarts {
-            let now = s.now;
-            drop(s);
-            s = Sim::reopen(&path, config(), halts(), now + 500);
-            s.boot(&sid);
-        }
-        let waits = s.module("c1", "an event");
-        rests(&mut s, &sid, None, &[]);
-        assert!(!s.core.stopped(&c("c1")), "the Stop is over, as asked");
-        assert!(s.core.paused(&c("c1")), "the later order stands");
-        s.advance(5_000);
-        assert!(s.take_prepare(&sid).is_none());
-        rests(&mut s, &sid, None, &[]);
-        until(&mut s, end);
-        s.serve(&sid, "seen");
-        assert!(phase(&s, &waits).is_terminal());
-    }
-}
-
-/// What the person wrote last counts, in whatever order it is read here.
-#[test]
-fn a_resume_and_an_order_count_by_when_they_were_written() {
-    let (mut s, ids) = sim(halts(), &["c1", "c2"]);
-    s.advance(400_000);
-    let at = Timestamp(s.now / 1_000 * 1_000 - 10_000);
-    let (before, after) = (Timestamp(at.0 - 5_000), at.plus(5_000));
-    let place = |s: &mut Sim, id: &str| {
-        let now = s.t();
-        s.core
-            .pause_everything(now, &c(id), "tg:1", at, at.plus(WINDOW))
-            .unwrap();
-        s.drain();
-    };
-    place(&mut s, "c1");
-    resumed(&mut s, "c1", before);
-    assert!(s.core.paused(&c("c1")), "an earlier Resume ended it");
-    resumed(&mut s, "c1", after);
-    assert_eq!(state(&s, "c1"), Some(Paused::Lifted));
-    // Here the Resume was read first, with nothing to resume yet.
-    s.say("c2", "work");
-    let (turn, _) = s.start(&ids[1]);
-    resumed(&mut s, "c2", after);
-    place(&mut s, "c2");
-    assert_eq!(state(&s, "c2"), Some(Paused::Lifted));
-    let asked = |r: &Request| matches!(r, Request::Interrupt { .. });
-    assert!(s.take_request(&ids[1], asked).is_none(), "it was cut");
-    s.complete(&ids[1], &turn, "done");
 }
