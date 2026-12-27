@@ -421,7 +421,8 @@ def tried_with_a_project(route):
         wait('its answer', lambda: 'after it' in given(judge), 60)
         said = [o['text'] for o in judge.observe()['originals'] if 'the new one does not open' in o['text']]
         times = [sum('Hold the second door' in t for t in kept.texts(r)) for r in records(judge)]
-        assert len(said) == 1 and given(judge).count('Passed on') == 1 and max(times) == 1, (said, times)
+        told = [t for t in given(judge) if 'the new one does not open' in t]
+        assert (len(said), len(told), given(judge, 'progress').count('Passed on'), max(times)) == (1, 1, 1, 1), (said, told, times)
 
 
 def silent(route):
