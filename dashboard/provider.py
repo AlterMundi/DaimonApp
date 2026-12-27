@@ -1090,9 +1090,6 @@ class Provider:
         for item in page['items']:
             if item['sequence'] in named:
                 item['instruction'] = named[item['sequence']]
-            elif item.get('phase') == 'journaled' and item.get('portable_phase') is None:
-                # Gateway handed the message itself to the new core: no instruction.
-                item['status'] = 'taken'
         return page
 
     def conversation_trace_text(self, ident, source, offset):

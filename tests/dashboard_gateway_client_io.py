@@ -389,13 +389,10 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                 (routed, 'in-7', 1, 'accepted', '{"human_id":100}'), (other, 'in-8', 2, 'queued', '{"human_id":101}')])
         page = {'items': [{'id': 'telegram:7', 'sequence': 7, 'portable_phase': 'cancelled'},
                           {'id': 'telegram:8', 'sequence': 8, 'portable_phase': 'queued'},
-                          {'id': 'telegram:9', 'sequence': 9, 'portable_phase': None, 'phase': 'completed'},
-                          {'id': 'telegram:10', 'sequence': 10, 'portable_phase': None, 'phase': 'journaled'},
-                          {'id': 'telegram:11', 'sequence': 11, 'portable_phase': 'queued', 'phase': 'journaled'}]}
+                          {'id': 'telegram:9', 'sequence': 9, 'portable_phase': None}]}
         with patch.object(self.provider, 'presentation', side_effect=lambda command: json.loads(json.dumps(page))):
             told = self.provider.conversation_telegram_inputs()
-        self.assertEqual([item.get('instruction') for item in told['items']], [own, None, None, None, None])
-        self.assertEqual([item.get('status') for item in told['items']], [None, None, None, 'taken', None])
+        self.assertEqual([item.get('instruction') for item in told['items']], [own, None, None])
         self.assertEqual(told['instructions'], {own: {'status': 'taken', 'local_turn': None}})
 
     def test_stream_events_reads_only_the_owner_stream_in_order(self):
