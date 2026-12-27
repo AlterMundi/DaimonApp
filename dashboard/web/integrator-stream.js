@@ -6,18 +6,25 @@
 // caller's api() keeps credentials, CSRF, timeouts and error handling; this
 // module adds no timer, poller or service: the caller asks it to follow.
 (function (root, factory) {
-  const value = factory();
-  if (typeof module === "object" && module.exports) module.exports = value;
+  const node = typeof module === "object" && module.exports;
+  const value = factory(node ? require("./gateway-client.js") : root.GatewayClientV1);
+  if (node) module.exports = value;
   else root.IntegratorStream = value;
-})(typeof window !== "undefined" ? window : globalThis, () => {
+})(typeof window !== "undefined" ? window : globalThis, ({ status: standing }) => {
   const SCHEMA = "daimon.gateway-stream/v1";
   const PAGE = 256;
-  // The stream keeps at most 4000 characters of an event's text.
+  // The stream keeps at most 4000 characters of an event's text. The history
+  // the page can read has the rest, but not of what the new core wrote.
   const TEXT_BOUND = 4000;
+  // Characters, not the UTF-16 units of length: an emoji is one.
+  const full = (text) => typeof text === "string" && text.length >= TEXT_BOUND && Array.from(text).length >= TEXT_BOUND;
+  const rest = ({ source, text }) => (!full(text) ? { more: false } : source.startsWith("core_") ? { more: false, cut: true } : { more: true });
+  // How often instructions that can still change are read again, and how many.
+  const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
-  const WAITING = new Set(["queued", "submitting", "steering", "retained_unsent"]);
+  const WAITING = new Set(["queued", "submitting", "received", "steering", "retained_unsent"]);
   // Phases that stay labelled after the original stopped waiting.
-  const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled"]);
+  const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled", "unknown"]);
   // An original retained unsent until capacity or a usage window allows it.
   const HELD_PHASES = new Set(["retained_unsent", "retained"]);
   // Turn statuses that ended without an answer: a failure, or a Stop the
@@ -87,12 +94,22 @@
     return undefined;
   }
 
+  // Whether a status can still change. It can without a new event: the stream
+  // records each phase once.
+  const SETTLED = new Set(["accepted", "carried", "rejected", "cancelled"]);
+  const unsettled = (now) => !SETTLED.has(now.status);
+
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
   // reply of its turn, statuses as the original's delivery phase, and only
   // originals that still wait last. Authored originals (goal rounds, session
   // returns) and statuses are not messages.
-  function thread(events) {
+  //
+  // The events are the history: what was natively accepted, how turns ended and
+  // the replies. Where an instruction stands now (its status and the turn it is
+  // bound to) comes only from instructions, as the provider says it. What comes later in the topic
+  // decides the place of an original with an instruction, never its status.
+  function thread(events, instructions = new Map()) {
     const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set(), handoffTurns = new Set();
     let lastReply = 0, lastAck;
     const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
@@ -103,7 +120,7 @@
       const text = typeof event.text === "string" ? event.text : "";
       if (!text.trim()) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "user", text, timestamp: event.at, more: text.length >= TEXT_BOUND };
+        role: "user", text, timestamp: event.at, ...rest(event) };
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
       if (event.source === "core_originals") item.core = true;
@@ -121,15 +138,11 @@
         if (event.source === "interaction_instructions" || event.source === "core_originals") {
           const original = originals.get(key(d.input_id));
           if (!original) continue;
-          if (d.native_accepted === true) { original.native_accepted = true; continue; }
+          if (d.native_accepted === true) { original.native_accepted = true; original.accepted_turn = key(d.local_turn); continue; }
           if (event.source === "core_originals" && d.published === true) original.published = true;
-          if (typeof d.phase === "string") original.phase = d.phase;
-          const turn = key(d.local_turn);
-          if (turn && original.turn !== turn) {
-            original.turn = turn;
-            if (!byTurn.has(turn)) byTurn.set(turn, []);
-            byTurn.get(turn).push(original);
-          }
+          if (event.source === "interaction_instructions") original.instruction = key(d.instruction);
+          else if (typeof d.phase === "string") original.phase = d.phase;
+          if (key(d.local_turn)) original.turn = key(d.local_turn);
         } else if (event.source === "native_input_receipts" || event.source === "conversation_inputs") {
           // Native acceptance: the harness has the original and prepares its reply.
           const original = event.source === "native_input_receipts" ? byUpdate.get(key(d.update_id)) : originals.get(key(d.input_id));
@@ -137,21 +150,12 @@
             // The Conversation original's own phase and turn: a refused turn's
             // original may be retained and taken up again by a later turn.
             original.input_phase = d.phase;
-            const turn = key(d.local_turn);
-            if (turn && original.turn !== turn && d.phase !== "steering") {
-              original.turn = turn;
-              if (!byTurn.has(turn)) byTurn.set(turn, []);
-              byTurn.get(turn).push(original);
-            }
+            if (key(d.local_turn) && d.phase !== "steering") original.turn = key(d.local_turn);
           }
           if (original && (d.native_accepted === true || d.phase === "accepted")) {
+            original.accepted_turn = key(d.local_turn);
             original.native_accepted = true;
-            const turn = key(d.local_turn);
-            if (turn && original.turn === undefined) {
-              original.turn = turn;
-              if (!byTurn.has(turn)) byTurn.set(turn, []);
-              byTurn.get(turn).push(original);
-            }
+            original.turn ??= original.accepted_turn;
           }
         } else if (event.source === "turns" || event.source === "core_turns") {
           const turn = key(d.local_turn);
@@ -161,7 +165,7 @@
           if (!text.trim()) continue;
           lastAck = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
             role: "assistant", text, timestamp: event.at, handoff_acknowledgement: true, publication: key(d.publication),
-            more: text.length >= TEXT_BOUND };
+            more: full(text) };
           items.push(lastAck);
         } else if (event.source === "topic_publications" && HANDOFFS.has(d.kind)) {
           const raw = typeof event.text === "string" ? event.text : "";
@@ -172,7 +176,7 @@
           if (d.kind === "portable_handoff_input" && turn) handoffTurns.add(turn);
           items.push({ id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
             role: "assistant", text: encargo(d.kind, raw), timestamp: event.at, handoff: true, handoff_kind: d.kind,
-            publication: key(d.publication), more: raw.length >= TEXT_BOUND });
+            publication: key(d.publication), more: full(raw) });
         }
         continue;
       }
@@ -182,7 +186,7 @@
       const text = visibleAnswer(event.text);
       if (!text.trim()) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "assistant", text, timestamp: event.at, more: (event.text || "").length >= TEXT_BOUND };
+        role: "assistant", text, timestamp: event.at, ...rest(event) };
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.
@@ -194,12 +198,28 @@
         if (typeof d.item === "string" && d.item) item.result_item = d.item;
       }
       if (d.result !== undefined && d.result !== null) results.add(key(d.result));
-      lastReply = Math.max(lastReply, event.seq);
+      // Only this engine can carry an unsent original into a later turn.
+      if (event.source !== "core_deliveries") lastReply = Math.max(lastReply, event.seq);
       items.push(item);
     }
     if (lastAck) lastAck.latest_acknowledgement = true;
     for (const original of originals.values()) {
+      const now = instructions.get(original.instruction);
+      if (original.instruction) original.phase = now && standing(now);
+      // Only an original without an instruction keeps the turn and the phase of
+      // its history, and is told as answered by a later reply: nothing else says it.
+      if (original.instruction) {
+        original.turn = key(now?.local_turn);
+        original.input_phase = undefined;
+        // An acceptance in a turn it is no longer bound to is past.
+        if (original.accepted_turn !== original.turn) original.native_accepted = false;
+      }
+      if (original.turn !== undefined && !byTurn.has(original.turn)) byTurn.set(original.turn, []);
+      byTurn.get(original.turn)?.push(original);
       const phase = original.phase, turn = original.turn;
+      // It was sent, by the new core or in a later packet: what answers it is
+      // not told here.
+      const sent = phase === "taken" || phase === "carried";
       const running = turn !== undefined && turnStatus.get(turn) === "running";
       if (original.core) {
         // Completion is this original's own publication receipt, never a
@@ -216,30 +236,30 @@
             : HELD_PHASES.has(phase) ? "held"
             : FAILED_TURNS.has(status) ? "failed"
             : STOPPED_TURNS.has(status) ? undefined
-            : original.native_accepted || (running && phase === "accepted") ? "working" : "received";
+            : original.native_accepted || phase === "received" || (running && phase === "accepted") ? "working" : "received";
         }
         continue;
       }
       let waiting = WAITING.has(phase) || (running && (phase === "accepted" || phase === "uncertain"));
-      // Gateway can carry an unsent original into a later turn as late
-      // context: a later reply means it no longer waits.
-      if (phase === "retained_unsent" && lastReply > original.seq) waiting = false;
-      if (waiting && turn !== undefined && replyTurns.has(turn)) waiting = false;
-      original.pending = waiting;
+      if (turn !== undefined && replyTurns.has(turn)) waiting = false;
+      // What still waits comes last, except an unsent original the
+      // conversation left behind: it keeps its place and its label.
+      original.pending = waiting && !(phase === "retained_unsent" && lastReply > original.seq);
       if (phase && (waiting || SETTLED_LABELS.has(phase))) original.portable_phase = phase;
       if (phase === "uncertain" && !waiting) original.unconfirmed = true;
       // The visible lifecycle of a human original, as its Telegram reactions:
       // received by the Gateway, natively accepted (the model is preparing its
       // reply), then done once answered, failed when its turn ended without an
       // answer, or held while retained unsent for capacity or a usage limit.
-      const answered = turn !== undefined ? replyTurns.has(turn) : lastReply > original.seq;
+      const answered = turn !== undefined ? replyTurns.has(turn) : !original.instruction && !waiting && lastReply > original.seq;
       if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
         const status = turn !== undefined ? turnStatus.get(turn) : undefined;
-        original.receipt = answered ? "done"
+        original.receipt = sent ? "received"
+          : answered ? "done"
           : HELD_PHASES.has(phase) || HELD_PHASES.has(original.input_phase) ? "held"
           : FAILED_TURNS.has(status) ? "failed"
           : STOPPED_TURNS.has(status) ? undefined
-          : original.native_accepted || (running && phase === "accepted") ? "working" : "received";
+          : original.native_accepted || phase === "received" || (running && phase === "accepted") ? "working" : "received";
       }
     }
     // Capture order, except that a turn's reply follows the originals of that
@@ -259,10 +279,31 @@
   // caller's api(); initial() reads the newest window and then earlier pages
   // up to a bound (the stream is delivered once), follow() reads what was
   // recorded since the last read.
-  function create({ api, initialEvents = 4096, maxEvents = 131072, maxFollowPages = 16 } = {}) {
+  function create({ api, initialEvents = 4096, maxEvents = 131072, maxFollowPages = 16,
+    visible = () => typeof document === "undefined" || !document.hidden } = {}) {
     const topics = new Map(), listeners = new Set();
     let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
     let loading, following, backfilling;
+    // One status per instruction, replaced by each read that names it unless
+    // that read started before the one it has, and the topic that shows it. The unsettled ones are read again now and then, the
+    // longest unread first.
+    const instructions = new Map(), shownIn = new Map(), open = new Set();
+    let checkedAt = 0, reads = 0;
+    function observe(named, changed, at) {
+      for (const [id, told] of Object.entries(named || {})) {
+        const known = instructions.get(id);
+        const now = known?.at > at ? known : { ...told, at };
+        instructions.set(id, now);
+        const topic = shownIn.get(id);
+        if (topic === undefined) continue;
+        open.delete(id);
+        if (unsettled(now)) open.add(id);
+        if (known?.status === now.status && known.local_turn === now.local_turn) continue;
+        index(topic).version++;
+        changed.add(topic);
+      }
+      return changed;
+    }
     function index(topic) {
       let entry = topics.get(topic);
       if (!entry) { entry = { head: [], tail: [], flat: [], dirty: false, version: 0, thread: undefined, threadVersion: -1 }; topics.set(topic, entry); }
@@ -280,8 +321,11 @@
       return page;
     }
     // Earlier pages extend each topic's head, later pages its tail.
-    function ingest(items, direction) {
+    function ingest({ items, instructions: named, at }, direction) {
       const changed = new Set();
+      for (const event of items)
+        if (event.source === "interaction_instructions" && typeof event.topic === "string" && event.doc?.instruction)
+          shownIn.set(event.doc.instruction, event.topic);
       if (direction === "before") {
         for (let i = items.length - 1; i >= 0; i--) {
           const event = items[i];
@@ -300,19 +344,20 @@
         }
       }
       for (const topic of changed) index(topic).version++;
+      observe(named, changed, at);
       if (changed.size) for (const listener of listeners) listener(changed);
       return changed;
     }
     async function read(direction, cursor, owned) {
-      const page = valid(await api(route(direction, cursor)));
+      const at = ++reads, page = valid(await api(route(direction, cursor)));
       if (owned !== generation) throw unavailable("Integrator stream reset");
-      return page;
+      return { ...page, at };
     }
     async function earlierPage(owned) {
       const page = await read("before", first || 0, owned);
       if (!Object.hasOwn(page, "earlier")) throw unavailable("Integrator stream cannot read earlier events", 501);
       earlier = page.earlier === true && page.items.length > 0;
-      ingest(page.items, "before");
+      ingest(page, "before");
       return page;
     }
     // The newest window, then earlier pages until the bound; only the first
@@ -325,6 +370,7 @@
         try {
           await earlierPage(owned);
           state = "ready";
+          checkedAt = Date.now();
           for (const listener of listeners) listener(new Set());
         } catch (error) {
           if (owned === generation) {
@@ -360,6 +406,19 @@
       const owned = generation;
       try { return (await earlierPage(owned)).items.length > 0; } catch { return false; }
     }
+    async function check(owned) {
+      const changed = new Set();
+      if (!open.size || !visible() || Date.now() - checkedAt < CHECK_MS) return changed;
+      checkedAt = Date.now();
+      const asked = [...open].slice(0, CHECKED), at = ++reads;
+      const page = await api("gateway/v1/stream?instructions=" + asked.join(","));
+      if (owned !== generation || page?.schema !== SCHEMA) return changed;
+      // What is no longer told stands as it was last read.
+      for (const id of asked) open.delete(id);
+      observe(page.instructions, changed, at);
+      if (changed.size) for (const listener of listeners) listener(changed);
+      return changed;
+    }
     function follow() {
       if (state !== "ready") return Promise.resolve(new Set());
       if (following) { following.again = true; return following.promise; }
@@ -371,10 +430,11 @@
             flight.again = false;
             for (let n = 0; n < maxFollowPages; n++) {
               const page = await read("after", last, owned);
-              for (const topic of ingest(page.items, "after")) changed.add(topic);
+              for (const topic of ingest(page, "after")) changed.add(topic);
               if (!page.more) break;
             }
           } while (flight.again && owned === generation);
+          for (const topic of await check(owned)) changed.add(topic);
         } catch { /* The next follow reads again from the same cursor. */ }
         finally { if (following === flight) following = undefined; }
         return changed;
@@ -394,12 +454,16 @@
     function topicThread(topic) {
       const entry = topics.get(topic);
       if (!entry) return [];
-      if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic)); entry.threadVersion = entry.version; }
+      if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic), instructions); entry.threadVersion = entry.version; }
       return entry.thread;
     }
     function reset() {
       generation++;
       topics.clear();
+      instructions.clear();
+      shownIn.clear();
+      open.clear();
+      checkedAt = 0;
       first = last = total = 0;
       earlier = false;
       state = "idle";

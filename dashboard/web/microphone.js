@@ -146,7 +146,7 @@ window.VoiceInput = (() => {
     };
   }
 
-  function mount({api, headers, getBinding, beforeOriginal, onOriginalAttempt=()=>{}, onOriginalDiscard=()=>{}, onInput, onTiming=()=>{}, onTranscript=()=>{}, getReply=()=>undefined, getPlayback=()=>undefined, getCaptureQuestions=()=>undefined, canEditDraft=()=>false, getTranscriptionProfile=()=>undefined, canFinalizeOpenAIFile=()=>false, getVisual=()=>undefined, getFiles=()=>undefined, onFilesSent=()=>{}, onVisualSent=()=>{}, pauseAudio, onActivity=()=>{}, onLevel=()=>{}, getLevelSink=()=>undefined, unauthorized, telegram, onLocalDiscard=()=>{}}) {
+  function mount({api, headers, getBinding, beforeOriginal, onOriginalAttempt=()=>{}, onOriginalDiscard=()=>{}, startRead=()=>undefined, onInput, onTiming=()=>{}, onTranscript=()=>{}, getReply=()=>undefined, getPlayback=()=>undefined, getCaptureQuestions=()=>undefined, canEditDraft=()=>false, getTranscriptionProfile=()=>undefined, canFinalizeOpenAIFile=()=>false, getVisual=()=>undefined, getFiles=()=>undefined, onFilesSent=()=>{}, onVisualSent=()=>{}, pauseAudio, onActivity=()=>{}, onLevel=()=>{}, getLevelSink=()=>undefined, unauthorized, telegram, onLocalDiscard=()=>{}}) {
     const box=document.querySelector('#conversation-voice'), button=document.querySelector('#conversation-talk'),send=document.querySelector('#conversation-send');
     const discard=document.querySelector('#conversation-voice-discard'), check=document.querySelector('#conversation-voice-check');
     const state=document.querySelector('#conversation-voice-state'),save=document.querySelector('#conversation-voice-save'),review=document.querySelector('#conversation-recording-review');
@@ -345,7 +345,7 @@ window.VoiceInput = (() => {
     }
     const interruptionDelivered=value=>!value.retired&&['accepted','answered'].includes(value.phase);
     const interruptionNeedsReview=value=>value.retired||['retained_unsent','preparation_unconfirmed','cancelled','rejected'].includes(value.phase);
-    async function confirmed(value,frozen) {
+    async function confirmed(value,frozen,observation) {
       if(pending!==frozen || frozen.binding!==getBinding())return;
       if(value.id!==frozen.id || (frozen.dictation?value.text!==frozen.dictation.text:value.voice?.audio_sha256!==frozen.audio_sha256))throw Error('Voice capture does not match this recording.');
       if(!frozen.dictation&&(frozen.captureStop||null)!==(value.voice?.capture_stop||null))throw Error('Recording stop context does not match this capture.');
@@ -358,14 +358,14 @@ window.VoiceInput = (() => {
         notice('Voice original saved, but its interpretation is not confirmed. Your local copy is kept. Retry resumes interpretation of this same original; Check delivery only reads its status.',true);controls();return;
       }
       if(frozen.avatarInterrupt&&interruptionNeedsReview(value)){
-        lastConfirmed=value;onInput(value,frozen.focusVersion);
+        lastConfirmed=value;onInput(value,frozen.focusVersion,observation);
         pending={...frozen,interruptionNeedsReview:true,submissionRequested:false};
         notice('Recording saved, but no interruption was confirmed. You can save a copy or discard the local copy.',true);controls();return;
       }
       clearStatusTimer();onTiming(frozen.id,'retained');
       latestSaved={id:frozen.id,binding:frozen.binding,audio_sha256:frozen.audio_sha256,phase:value.phase,preparedText:frozen.preparedText};
       lastConfirmed=value;
-      onInput(value,frozen.focusVersion);onVisualSent(frozen.visual);onFilesSent(frozen.files);pending=undefined;phase='idle';
+      onInput(value,frozen.focusVersion,observation);onVisualSent(frozen.visual);onFilesSent(frozen.files);pending=undefined;phase='idle';
       if(!frozen.avatarInterrupt||interruptionDelivered(value)){
         try{await recovery?.remove(frozen);if(recovery)recoveryFree=(await recovery.list()).length===0;}catch{recoveryFree=false;}
       }
@@ -415,8 +415,8 @@ window.VoiceInput = (() => {
       }
       if(pending!==frozen||frozen.binding!==getBinding()||active.signal.aborted)return;
       originalAttempt(frozen);
-      const value=await api(window.GatewayClientV1.submit(),{client:window.GatewayClientV1.client('voice'),binding:frozen.binding,id:frozen.id,text:d.text,files:[...(frozen.files||[]),d.audio,d.transcript],...(frozen.reply?{reply:frozen.reply}:{}),...(frozen.visual?{visual:frozen.visual}:{}),...(frozen.playback?{playback:frozen.playback}:{})});
-      await confirmed(value,frozen);
+      const observation=startRead(),value=await api(window.GatewayClientV1.submit(),{client:window.GatewayClientV1.client('voice'),binding:frozen.binding,id:frozen.id,text:d.text,files:[...(frozen.files||[]),d.audio,d.transcript],...(frozen.reply?{reply:frozen.reply}:{}),...(frozen.visual?{visual:frozen.visual}:{}),...(frozen.playback?{playback:frozen.playback}:{})});
+      await confirmed(value,frozen,observation);
     }
     async function upload(automatic=false) {
       if(!pending || uploading || pending.binding!==getBinding()||pending.interruptionNeedsReview||pending.dictation&&pending.retentionBlocked)return;
@@ -446,7 +446,7 @@ window.VoiceInput = (() => {
         :frozen.transcriptionProfile?'api/interaction/voice/'+frozen.transcriptionProfile:'api/interaction/voice';
         if(frozen.dictation){await uploadDictation(frozen,active);return;}
         originalAttempt(frozen);
-        const response=frozen.foreground_dialogue?await fetch('api/interaction/voice/recover',{
+        const observation=startRead(),response=frozen.foreground_dialogue?await fetch('api/interaction/voice/recover',{
           method:'POST',credentials:'same-origin',signal:active.signal,
           headers:{...headers(),'Content-Type':frozen.mime,'X-Input-Binding':frozen.binding,'X-Input-Id':frozen.id,
             'X-Audio-Sha256':frozen.audio_sha256,'X-Foreground-Dialogue':frozen.foreground_dialogue,
@@ -455,7 +455,7 @@ window.VoiceInput = (() => {
           headers:{...headers(),...(frozen.reply?{'X-Reply-Source':(frozen.reply.context_only?'context:':'')+frozen.reply.source,'X-Reply-Revision':frozen.reply.revision}:{}),...(frozen.visual?{'X-Visual-Reference':JSON.stringify(frozen.visual)}:{}),...(frozen.playback?{'X-Playback-Context':JSON.stringify(frozen.playback)}:{}),...(frozen.captureQuestions!==undefined?{'X-Capture-Questions':JSON.stringify(frozen.captureQuestions)}:{}),...(frozen.captureStop?{'X-Recording-Stop':frozen.captureStop}:{}),...(frozen.files?.length?{'X-File-References':encodeURIComponent(JSON.stringify(frozen.files))}:{}),'Content-Type':frozen.mime,'X-Input-Binding':frozen.binding,'X-Input-Id':frozen.id,'X-Audio-Sha256':frozen.audio_sha256},body:frozen.blob});
         const value=await response.json();
         if(!response.ok){const error=new Error('Recording not confirmed');error.status=response.status;if(response.status===507)error.retentionFull=true;if(value.code==='visual_reselection'&&value.submission_attempted===false)error.visualReselection=true;throw error;}
-        await confirmed(value,frozen);
+        await confirmed(value,frozen,observation);
       } catch(e) {
         if(pending!==frozen)return;
         if(e.retentionFull){
@@ -696,7 +696,7 @@ window.VoiceInput = (() => {
       const frozen=pending,owned=generation;clearStatusTimer();
       if(automatic){const used=statusAttempts.get(frozen.id)||0;if(used>=4)return;statusAttempts.set(frozen.id,used+1);while(statusAttempts.size>2)statusAttempts.delete(statusAttempts.keys().next().value);}
       checking=true;notice('Your recording is kept. Checking whether the message arrived…');controls();
-      try {await confirmed(await api(window.GatewayClientV1.receipt(frozen.id)),frozen);}
+      try {const observation=startRead();await confirmed(await api(window.GatewayClientV1.receipt(frozen.id)),frozen,observation);}
       catch(e){if(pending===frozen){
         if(automatic && !frozen.avatarInterrupt && !frozen.retentionBlocked && e.status===404 && frozen.submissionRequested===true && (frozen.automaticRetries||0)<2
           && available && !document.hidden && window.navigator.onLine!==false && owned===generation){
