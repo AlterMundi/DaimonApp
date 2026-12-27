@@ -1493,10 +1493,20 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back.
 - **The first crossing** of a Topic whose files name a release:
   `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
-  runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs.
+  runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs, the same processes for 5 seconds.
+  - **Until its stop is confirmed nothing is undone**, whatever interrupts it: what serves is looked at, never supposed. Files are put back only
+    with both units down. A new release that has taken work is not stopped to go back: it stays, that is said (exit 3), and a second run ends it.
+  - **`use` closes the interval before it**: a unit that names `current` itself while its `entry.json` names a release is made to name that one
+    before `current` moves, so a restart runs what ran. If `use` refuses, those units are as they were.
+- **A stop from outside** (`deploy-topic.sh --close`, `--halt`), which asks nothing of the entry that an earlier release does not have: after the readings
+  of the gate its unit is frozen (cgroup), its store, its processes and its transcripts are read once more, and it is ended frozen, or thawed and left alone.
+  A turn, a send or a continuation that began before the freeze is seen in the store, which the entry writes first; after it none can begin. The
+  relay is stopped last. A unit of its own does it (`closing-daimon-N`) and thaws it however it ends. The harness rule stands in both readings: for Claude and Codex
+  a final message and 120 s of quiet. Of Antigravity it knows less than that harness says to its adapter in a later crossing: its turn by the
+  adapter's journal, and the rest by its processes and 120 s with nothing written in its store.
 
 Journeys `tests/core_journeys/j_one_update.py` and `tests/core_routes/one_update.py`; each adapter's word,
-`tests/core_routes/rest_checks.py`.
+`tests/core_routes/rest_checks.py`; the stop from outside, on a real systemd, `scripts/topic/quiet_stop_test.py`.
 
 | Harness | What it does not tell |
 |---|---|
@@ -1597,7 +1607,7 @@ The topics that are open go on, and cross and move like any other.
 | When it opens and does not answer | After 10 minutes in which the harness did not take what came, one sentence and one alert. It goes on running |
 | Its alert | One for each topic, which says how it is now and whether the person could be told, and closes when the harness took what came. The sentences count in the bot's shared budget, wait for its limits, and are tried three times at most when Telegram refuses them |
 | When the opener itself breaks | One topic that breaks holds no other. A tick that could not do all of its work raises one alert, which closes with the first that does |
-| Clean-up | One it opened, not used for 14 days, with no active goal and nothing waiting, is stopped (`--close`, only while idle, and started again if something came while it stopped). Its state and units stay, and the next message opens it again |
+| Clean-up | One it opened, not used for 14 days, with no active goal and nothing waiting, is stopped (`--close`, only while idle: what comes at that moment goes on). Its state and units stay, and the next message opens it again |
 | Its release then | The one of `current`, if it can take its state; otherwise the last one that opened there (*One pointer*) |
 
 `open_topic.py status` says what it opened, what runs and what waits, in counts.
