@@ -850,7 +850,8 @@ other release serves projects is what it says of itself (`takes-over`, `state`),
 asked only where there is a project's conversation; until it says, nothing is
 held and nothing crosses. Where the entry ended before that rest, the launcher is told
 by this release that work is open (`rollback-check --for 1`), goes on with this
-one, and its entry waits for the end and crosses then.
+one, and its entry waits for the end and crosses then. An answer that was not
+written for whoever asked is such work too: the entry writes it before it leaves.
 
 `daimon-release close-projects TOPIC "REASON"` closes what is open for projects,
 in one Topic: it stops its entry, asks nothing of it, closes in its store what
@@ -1666,7 +1667,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   (`systemd-run --user`, `tmux`): `KillMode=process` leaves it. A job that a command only put in
   the background is below the harness: it holds the crossing until it ends, and is named.
 - **A release changes what an earlier one would read wrong without an error**:
-  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the conversations kept for projects.
+  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2 is kept for the person's pause of everything (#2032). 3: the conversations kept for projects.
 - **A new setting that the release before would refuse does not go in `entry.json`** while one can go back to that release: it has a file of its own
   beside it, which that release never looks at, as `projects.json`. What a way back needs besides, the new release does when it leaves, at rest.
 - **The first crossing** of a Topic whose files name a release:

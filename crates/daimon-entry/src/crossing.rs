@@ -236,11 +236,10 @@ impl Crossing {
 
     /// A release from before projects was refused here for what is open for
     /// them, and nothing else: this one waits for that, and then crosses.
-    /// `open`: whether something is, by the store as this process found it.
-    pub(crate) fn waits_for_projects(&self, open: bool) -> Result<(), String> {
+    pub(crate) fn waits_for_projects(&self) -> Result<(), String> {
         let waits =
             |r: &Refused| !r.stopped && r.why.contains(crate::rollback::GOES_BACK_BY_ITSELF);
-        if !open || !self.stays().as_ref().is_some_and(waits) {
+        if !self.stays().as_ref().is_some_and(waits) {
             return Ok(());
         }
         let mut record = read(&self.record)?;

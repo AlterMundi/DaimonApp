@@ -1297,8 +1297,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         .map(|c| c as Arc<dyn daimon_core::Successor>);
     let mut core = Core::open(core_store, serving, Timestamp::now()).map_err(|e| e.to_string())?;
     if let Some(c) = &crossing {
-        let home = ConversationId::new(&config.conversation.id);
-        c.waits_for_projects(!core.project_work(&home).is_empty() || !core.left_for_earlier())?;
+        c.waits_for_projects()?;
     }
     if held {
         let ended = handover::incoming(
@@ -1462,7 +1461,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         let home = config.conversation.id.clone();
-        let crossing = crossing.clone();
+        let (crossing, reports) = (crossing.clone(), reports.clone());
         let switching = switch::Switching {
             home: home.clone(),
             harnesses,
@@ -1507,6 +1506,9 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         c.watch_serving(&handle, &config.conversation.id);
     }
     host.run(|| false).map_err(|e| e.to_string())?;
+    if crossing.is_some_and(|c| daimon_core::Successor::serves_projects(&*c) == Some(false)) {
+        ledger::tell_before_it_leaves(&host.core, &config, &flag, &reports);
+    }
     // Everything of it is in its stores; its other threads end with it.
     std::process::exit(crossing::CROSSES);
 }

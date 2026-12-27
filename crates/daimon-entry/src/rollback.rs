@@ -56,11 +56,12 @@ const NEW_SETTINGS: [&str; 14] = [
 /// without an error. A change that adds to it takes the next number, and its
 /// blocker in [`check`] counts for the ones below that number:
 /// 1. every blocker of [`check`] that names no number;
-/// 2. the conversations kept for projects (#1784), whose open work it does not
+/// 2. kept for the person's pause of everything (#2032);
+/// 3. the conversations kept for projects (#1784), whose open work it does not
 ///    see.
 const STATE: u32 = PROJECTS;
 /// The first number whose release serves the conversations kept for projects.
-pub(crate) const PROJECTS: u32 = 2;
+pub(crate) const PROJECTS: u32 = 3;
 /// Ends every blocker that is over by itself: with one, the entry that was
 /// kept from leaving goes on, and leaves once nothing is open (crossing.rs).
 /// It is in the reason that `start-topic` of whatever release records.
@@ -246,6 +247,11 @@ fn projects(path: &Path) -> Result<Vec<String>, String> {
         )
     });
     let mut said: Vec<String> = open.collect();
+    if !view.told {
+        said.push(format!(
+            "what a conversation kept for a project answered is not given to whoever asked yet, and an earlier entry would not give it; {GOES_BACK_BY_ITSELF}"
+        ));
+    }
     if said.is_empty() && !view.left_for_earlier {
         said.push(format!(
             "the requests that the conversations kept for projects had are not marked for an earlier entry, which would do again one whose answer was not received yet; {GOES_BACK_BY_ITSELF}"
@@ -571,6 +577,8 @@ struct CoreView {
     projects: Vec<(String, Vec<String>)>,
     /// An earlier entry finds what it needs to know of their requests.
     left_for_earlier: bool,
+    /// Whoever asked them has what they answered.
+    told: bool,
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
@@ -582,6 +590,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
         }
         return Ok(CoreView {
             left_for_earlier: true,
+            told: true,
             applied: vec![false; keys.len()],
             ..CoreView::default()
         });
@@ -656,7 +665,24 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
                 .map(|(id, open)| (id.0, open))
                 .collect(),
             left_for_earlier: core.left_for_earlier(),
+            told: told(config, &core)?,
         })
+    })
+}
+
+/// Whether whoever asked the conversations kept for projects has the answers,
+/// found in a copy of the ledger. Only where there is such a conversation.
+fn told(config: &Config, core: &Core) -> Result<bool, String> {
+    let home = daimon_core::ids::ConversationId::new(&config.conversation.id);
+    if core.projects_of(&home).is_empty() {
+        return Ok(true);
+    }
+    let ledger = &config.flag_store;
+    snapshot(ledger, JOURNAL, false, |copy| {
+        let copy = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        let copy = crate::Flag(std::sync::Mutex::new(copy));
+        crate::ledger::projects_told(core, home.as_str(), &copy)
+            .ok_or_else(|| format!("{}: what was answered cannot be read", ledger.display()))
     })
 }
 

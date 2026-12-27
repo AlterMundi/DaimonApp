@@ -145,9 +145,9 @@ def check(node, reads=0):
 
 
 def holds(node):
-    """The commission that keeps an earlier release from taking over: one that follows `current` (1) and does not see it; this one (2) does."""
+    """The commission that keeps an earlier release from taking over: one that follows `current` (1, 2) and does not see it; this one (3) does."""
     [named] = check(node, 1)
-    assert 'kept for one project' in named and 'commission' in named and named in check(node) and check(node, 2) == [], named
+    assert 'kept for one project' in named and 'commission' in named and named in check(node) and check(node, 2) == [named] and check(node, 3) == [], named
     return named
 
 

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use daimon_core::engine::{GIVEN_AGAIN, Incoming, ReturnKey};
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
+use daimon_core::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use daimon_core::model::{
     Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, InputKind,
     ON_ANOTHERS_WORDS, Phase, ProjectMark, Report, ReportState, ReturnAddress, Surface, Visibility,
@@ -166,6 +166,47 @@ pub(crate) fn pass(
 pub(crate) fn tell(core: &Core, config: &Config, flag: &Flag) -> bool {
     let answered = emit_answers_as(&outside(core), flag, || Signer::Down);
     close_asked(core, &config.conversation.id, flag) && answered
+}
+
+/// As this entry leaves for an earlier release, which knows no conversation
+/// kept for a project: whoever asked one has its answer first. What is not
+/// written here holds that release back ([`projects_told`]).
+pub(crate) fn tell_before_it_leaves(core: &Core, config: &Config, flag: &Flag, reports: &Reports) {
+    for _ in 0..10 {
+        let answered = emit_answers_as(&outside(core), flag, || Signer::of(reports));
+        if close_asked(core, &config.conversation.id, flag) && answered {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Whether whoever asked the conversations kept for projects has what they
+/// answered. `copy` is of the ledger, and is written: what that adds is what
+/// was not there. `None`: it cannot be read.
+pub(crate) fn projects_told(core: &Core, main: &str, copy: &Flag) -> Option<bool> {
+    let mut view = outside(core);
+    let kept: BTreeSet<OriginalId> = (core.observe().originals.into_iter())
+        .filter(|o| o.conversation.as_str() != main)
+        .map(|o| o.id)
+        .collect();
+    view.originals.retain(|o| kept.contains(&o.id));
+    if view.originals.is_empty() {
+        return Some(true);
+    }
+    let key = ConversationKey::new(main);
+    let there = || {
+        let events = copy.with(|s| s.obligation_events(&key))?.ok()?;
+        Some(
+            events
+                .into_iter()
+                .map(|e| e.event_id)
+                .collect::<BTreeSet<_>>(),
+        )
+    };
+    let before = there()?;
+    let all = emit_answers_as(&view, copy, || Signer::Down);
+    Some(all && before == there()?)
 }
 
 /// Executor: a request whose obligation is not open any more (its requester
@@ -1541,8 +1582,11 @@ mod tests {
                         tell(&mut s, None);
                     }
                 }
+                let told = |flag: &Flag| projects_told(&s.core, "100:8", flag);
+                assert_eq!(told(&flag()), Some(false), "{case}: an answer not written");
                 let flag = flag();
                 assert!(emit_answers(&outside(&s.core), &flag), "{case}");
+                assert_eq!(told(&flag), Some(true), "{case}");
                 assert!(emit_answers(&outside(&s.core), &flag), "{case}: twice");
                 let mut all = events(&flag);
                 all.retain(|e| {

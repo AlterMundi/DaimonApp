@@ -123,7 +123,8 @@ fn whether_the_other_release_serves_projects_is_its_own_word() {
         this.serves_projects()
     };
     assert_eq!(serves(r#"echo '{"ok":true,"state":1}'"#), Some(false));
-    assert_eq!(serves(r#"echo '{"ok":true,"state":2}'"#), Some(true));
+    assert_eq!(serves(r#"echo '{"ok":true,"state":2}'"#), Some(false));
+    assert_eq!(serves(r#"echo '{"ok":true,"state":3}'"#), Some(true));
     // It does not read this Topic, which `start-topic` finds; it knows no projects.
     let refuses = r#"echo '{"ok":false,"state":1,"error":"x"}'; exit 1"#;
     assert_eq!(serves(refuses), Some(false));
@@ -146,23 +147,19 @@ fn a_release_refused_for_open_work_of_projects_is_still_wanted() {
         "own left it: open work; {}",
         crate::rollback::GOES_BACK_BY_ITSELF
     );
-    let wanted = |why: &str, stopped: bool, open: bool| {
+    let wanted = |why: &str, stopped: bool| {
         let dir = tempfile::tempdir().unwrap();
         let refused = json!({"release": "other", "since": 0, "why": why, "stopped": stopped});
         let record = json!({"opened": "own", "ran": "own", "refused": refused});
         let this = between(dir.path(), "exit 1", &record);
         assert!(!this.wanted());
-        this.waits_for_projects(open).unwrap();
+        this.waits_for_projects().unwrap();
         let kept: Value = serde_json::from_slice(&std::fs::read(&this.record).unwrap()).unwrap();
         assert_eq!(kept.get("refused").is_none(), this.wanted());
         assert_eq!(kept["ran"], "own", "the rest of the record stays");
         this.wanted()
     };
-    assert!(wanted(&why, false, true));
-    assert!(
-        !wanted(&why, false, false),
-        "nothing is open: it would be refused again"
-    );
-    assert!(!wanted(&why, true, true));
-    assert!(!wanted("its session did not stay open", false, true));
+    assert!(wanted(&why, false));
+    assert!(!wanted(&why, true));
+    assert!(!wanted("its session did not stay open", false));
 }
