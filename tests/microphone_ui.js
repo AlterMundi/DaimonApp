@@ -3,14 +3,14 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const until=async fn=>{for(let n=0;n<100;n++){if(fn())return;await new Promise(yes=>setTimeout(yes,5));}throw Error('Expected microphone transition did not occur');};
 const deferred=()=>{let resolve;return {promise:new Promise(yes=>{resolve=yes;}),resolve:value=>resolve(value)};};
 function memoryRecovery(){
- const values=new Map(),writes=[];
+ const values=new Map(),writes=[],late={};
  const db={createObjectStore(){},close(){},transaction(_name,mode){
    const tx={aborted:false,abort(){this.aborted=true;this.onabort?.();},objectStore(){return {
-     get(key){const request={};queueMicrotask(()=>{request.result=values.get(key);request.onsuccess?.();queueMicrotask(()=>{if(!tx.aborted)tx.oncomplete?.();});});return request;},
+     get(key){const request={};queueMicrotask(()=>{request.result=values.get(key);request.onsuccess?.();queueMicrotask(async()=>{if(key==='kept')await late.told;if(!tx.aborted)tx.oncomplete?.();});});return request;},
      put(value,key){assert.equal(mode,'readwrite');values.set(key,value);writes.push(value);},delete(key){assert.equal(mode,'readwrite');values.delete(key);}
    };}};return tx;
  }};
- return {values,writes,open(){const request={result:db};queueMicrotask(()=>request.onsuccess?.());return request;}};
+ return {values,writes,late,open(){const request={result:db};queueMicrotask(()=>request.onsuccess?.());return request;}};
 }
 function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,originalEvents={}){
  let now=1000;
@@ -50,7 +50,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   if(mode==='retention-full'){mode=undefined;return {ok:false,status:507,json:async()=>({})};}
   if(mode==='visual-refusal'){mode=undefined;return {ok:false,status:400,json:async()=>({code:'visual_reselection',submission_attempted:false})};}
   if(mode==='denied'){mode=undefined;return {ok:false,status:403,json:async()=>({})};}
-  const result={id,phase:capturePhase,retired:captureRetired,visual:options.headers['X-Visual-Reference']?JSON.parse(options.headers['X-Visual-Reference']):undefined,voice:{audio_sha256:options.headers['X-Audio-Sha256'],...(_route.endsWith('/interrupt')?{avatar_interrupt:true}:{}),...(options.headers['X-Recording-Stop']?{capture_stop:options.headers['X-Recording-Stop']}:{})}};if(mode==='visual-extra'){mode=undefined;result.visual.push({source_id:'unexpected-third-image'});}
+  const result={id,...(originalEvents.entry?{entry_binding:originalEvents.entry}:{}),phase:capturePhase,retired:captureRetired,visual:options.headers['X-Visual-Reference']?JSON.parse(options.headers['X-Visual-Reference']):undefined,voice:{audio_sha256:options.headers['X-Audio-Sha256'],...(_route.endsWith('/interrupt')?{avatar_interrupt:true}:{}),...(options.headers['X-Recording-Stop']?{capture_stop:options.headers['X-Recording-Stop']}:{})}};if(mode==='visual-extra'){mode=undefined;result.visual.push({source_id:'unexpected-third-image'});}
   if(options.headers['X-File-References']){result.files=JSON.parse(decodeURIComponent(options.headers['X-File-References'])).map(f=>({size:f.size,name:f.name,mime:f.mime,sha256:f.sha256,file_id:f.file_id}));if(mode==='files-changed'){mode=undefined;result.files[0].size++;}}
   originals.set(id,result);
   if(uploadHold)await uploadHold.promise;
@@ -65,8 +65,8 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   setTimeout(fn,ms){const t={fn,ms};timers.push(t);return t;},clearTimeout(t){if(t)t.closed=true;}});
  vm.runInContext(fs.readFileSync('dashboard/web/voice-mode.js','utf8'),context);
  vm.runInContext(fs.readFileSync('dashboard/web/microphone.js','utf8'),context);
- let ui;ui=window.VoiceInput.mount({onKept:id=>originalEvents.kept?.(id),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
- ui.configure(true,live);ui.copiesOf('100');
+ let ui;ui=window.VoiceInput.mount({onKept:id=>originalEvents.kept?.(id),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();originalEvents.onUnauthorized?.(ui);},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;if(mode==='signed-out')error.status=401;throw error;}return value;}});
+ mode=originalEvents.first;ui.configure(true,live);if(originalEvents.person!==null)ui.copiesOf('100');
  return {splitControls,visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
   wakeLock:value=>{window.navigator.wakeLock=value;},confirmation:value=>{confirmDiscard=value;},confirmations,
   button:()=>nodes.get('#conversation-talk'),state:()=>nodes.get('#conversation-voice-state').textContent,
@@ -343,6 +343,47 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   const full=boot(false,store);await until(()=>!full.button().disabled);await full.click();full.click();
   await until(()=>store.values.get('kept').items.at(-1).id===full.received[0]?.id);
   assert.equal(store.values.get('kept').items.length,16);assert.equal(store.values.get('kept').items[0].id,'old-1');
+  // What one person's visit was still doing cannot touch the next one's copies,
+  // nor give the first one back what their access took.
+  const sha=saved.voice.audio_sha256,row=(id,person)=>({...copy,id,person,kept_at:1000}),ids=()=>Array.from(store.values.get('kept')?.items||[],v=>v.id);
+  store.values.delete('kept');
+  {
+   const turn=boot(false,store);await until(()=>!turn.button().disabled);turn.captureState('preparation_unconfirmed');
+   const told=deferred();store.late.told=told.promise;
+   await turn.click();turn.click();await until(()=>ids().length===1);const mine=turn.received[0].id;
+   store.late.told=undefined;turn.ui.reset();void turn.ui.forgetCopies();turn.ui.copiesOf('101');
+   await until(()=>!ids().includes(mine));store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('theirs','101'),row(mine,'100')]});
+   told.resolve();await until(()=>!ids().includes(mine));assert.deepEqual(ids(),['theirs'],'A late save takes back only itself');
+   assert(!turn.ui.keepsCopy(mine,sha));
+  }
+  {
+   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100'),row('two','100')]});
+   const turn=boot(false,store);await until(()=>turn.ui.keepsCopy('two',sha)&&turn.statusReads.length===2);
+   const told=deferred();store.late.told=told.promise;
+   turn.ui.observe({id:'one',phase:'accepted',voice:{audio_sha256:sha,transcription:{capture_id:'one',audio_sha256:sha}}});await until(()=>ids().length===1);
+   store.late.told=undefined;const gone=turn.ui.forgetCopies();told.resolve();await gone;await new Promise(resolve=>setTimeout(resolve,5));
+   assert.deepEqual(ids(),[]);assert(!turn.ui.keepsCopy('two',sha),'A late release does not bring back what access took');
+  }
+  // Recorded before the page read whose conversation it is: its receipt says so.
+  {
+   const early=boot(false,store,false,false,undefined,{person:null,entry:['100',{chat_id:1,thread_id:null},1,'n']});await until(()=>!early.button().disabled);
+   early.captureState('preparing');await early.click();early.click();await until(()=>early.received.length===1&&!store.values.has('pending'));
+   const id=early.received[0].id;assert.deepEqual(ids(),[id]);await until(()=>early.ui.keepsCopy(id,early.received[0].voice.audio_sha256));
+   await early.ui.forgetCopies();
+  }
+  // A receipt that says the access ended ends it, and asks for no other.
+  {
+   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100'),row('two','100')]});
+   const out=boot(false,store,false,false,undefined,{first:'signed-out',onUnauthorized:page=>page.forgetCopies()});
+   await until(()=>out.unauthorized()===1&&!store.values.has('kept'));assert.equal(out.statusReads.length,1);assert(!out.ui.keepsCopy('two',sha));
+  }
+  // A page left open lets go of an old copy too, and tells its card.
+  {
+   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[row('one','100')]});const cards=[];
+   const open=boot(false,store,false,false,undefined,{kept:id=>cards.push(id)});await until(()=>open.ui.keepsCopy('one',sha)&&open.statusReads.length===1);
+   open.advance(31*24*3600*1000);assert(!open.ui.keepsCopy('one',sha));await assert.rejects(open.ui.saveCopy('one',sha));
+   cards.length=0;open.ui.copiesOf('100');await until(()=>!store.values.has('kept'));await until(()=>cards.length===1);assert.equal(open.statusReads.length,1);
+  }
   // A message whose words came with it leaves nothing behind.
   const clean=memoryRecovery(),direct=boot(false,clean);await until(()=>!direct.button().disabled);direct.captureState('accepted');
   await direct.click();direct.click();await until(()=>direct.received.length===1);await until(()=>!clean.values.has('pending'));assert.equal(clean.values.size,0);

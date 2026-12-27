@@ -1143,12 +1143,13 @@ window.Conversation = (() => {
       const failed={timeout:"The transcription took too long.",network:"The transcription service could not be reached.",quota:"The transcription service reached its usage limit.",
         refusal:"The transcription service refused it.",silence:"No words were heard in it."}[again.failure?.class]||"It could not be transcribed.";
       const refused=again.offered===true?"":{preparing:" It is being transcribed.",silence:" It has no sound, so there is nothing to transcribe.",
-        original_missing:" Its audio is no longer on the server, so it cannot be transcribed again.",conversation_changed:" It belongs to an earlier conversation, so it cannot be transcribed again here.",
+        conversation_changed:" It belongs to an earlier conversation, so it cannot be transcribed again here.",
         held:" Transcribing is on hold for now. It will be possible again by itself.",moving:" This conversation is being moved. It will be possible again by itself.",
         owner_unreadable:" The conversation cannot take it right now. Check its status in a while.",not_configured:" No transcription service is set up for it.",
         attachment_missing:" A picture or file sent with it is gone, so it cannot be transcribed again.",live_receipt_missing:" It was transcribed while you spoke and those words did not arrive. It cannot be transcribed again.",
         live_voice:" Recover it from the voice conversation."}[again.why_not]||" It cannot be transcribed again now.";
-      return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}${!held?"":again.why_not==="original_missing"?" The copy on this device is the only one left. Press Save a copy to keep it.":" A copy is also kept on this device."}`;
+      if(again.why_not==="original_missing")return `This recording was not sent: it has no words. ${failed} Its audio is no longer on the server${held?". The copy on this device is the only one left. Press Save a copy to keep it.":", and there is no copy on this device. To send it, record it again."}`;
+      return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}${held?" A copy is also kept on this device.":""}`;
     }
     function subscriptionLimitText(limit,untaken=false) {
       const window=limit.window==="five_hour" ? "5-hour usage limit"
@@ -3216,7 +3217,7 @@ window.Conversation = (() => {
       }
     });
     setMode(initialMode(), true, false);
-    return {refresh, pause, identity:value=>hostSurface?.identity(value), stop:disableVoice,
+    return {refresh, pause, accessEnded:()=>microphone?.forgetCopies?.(), identity:value=>hostSurface?.identity(value), stop:disableVoice,
       unauthenticated() { hostSurface?.disconnect();ready=false; failed({status:401,message:document.documentElement.dataset.sharedAuth==='true'?"Sign in again to reconnect.":"Open your conversation access file to reconnect."}); },
       authenticated() { ready = true; $("#conversation-open").disabled = false; }};
   }
