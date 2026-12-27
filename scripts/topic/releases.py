@@ -1,8 +1,6 @@
 """The release that serves each Topic. `current`, the link beside the releases, is the only place that names the one to serve; what a Topic has
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
 tried, one that did not open and is not tried again until `current` is set again, and when the last starts were (`starts`). Read by start-topic, daimon-release and the scripts that open a Topic."""
-import contextlib
-import fcntl
 import json
 import os
 import pathlib
@@ -10,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 HOME = pathlib.Path.home()
@@ -19,10 +16,6 @@ UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
-# Settings that a release from before the conversations of projects refuses (rollback.rs has them too), and the first STATE that knows them.
-KNOWS = 2
-LATER = ('projects_registry', 'project', 'project_conversations', 'project_rest_ms')
-LEFT = 'left-out.json'  # those that are out of entry.json while such a release serves
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
@@ -88,108 +81,20 @@ def copy_core(at, release):
         shutil.rmtree(old)
 
 
-def settings(at, change):
-    """Changes entry.json in one step, with its mode as it is."""
-    path, new = at / 'entry.json', at / 'entry.json.new'
-    value = json.loads(path.read_text())
-    change(value)
-    shutil.copy2(path, new)
-    with open(new, 'w') as out:
-        out.write(json.dumps(value, ensure_ascii=False, indent=2) + '\n')
-        out.flush()
-        os.fsync(out.fileno())
-    new.replace(path)
-
-
-def left(at):
-    """The LATER settings that are out of entry.json. In a file of their own, which only the two that follow write, one at a time: the record is
-    written by whoever starts, by the entry and by earlier releases."""
+def state(unit):
+    """`up`, `down` or `between`: the one place that says of a unit that it is down. A main process of 0 does not: it is so too between two starts,
+    and the next one takes work at once. Down is inactive or failed with no job in the queue; what cannot be read is not down."""
     try:
-        return json.loads((at / LEFT).read_text())
-    except FileNotFoundError:
-        return {}
-
-
-@contextlib.contextmanager
-def alone(at):
-    with open(at / 'settings.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
-def leave_out(at):
-    """Takes the LATER settings out of entry.json for a release that refuses them, and says which. Their values are kept first."""
-    with alone(at):
-        value = json.loads((at / 'entry.json').read_text())
-        if found := {k: value[k] for k in LATER if k in value}:
-            new = at / f'{LEFT}.new'
-            with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as out:
-                out.write(json.dumps({**left(at), **found}) + '\n')
-                out.flush()
-                os.fsync(out.fileno())
-            new.replace(at / LEFT)
-            settings(at, lambda v: [v.pop(k) for k in found])
-    return sorted(found)
-
-
-def put_back(at):
-    """What `leave_out` took is there again, save what somebody wrote since. It is forgotten once the file is seen to have it."""
-    with alone(at):
-        out = left(at)
-        if out.keys() - json.loads((at / 'entry.json').read_text()).keys():
-            settings(at, lambda v: v.update({k: x for k, x in out.items() if k not in v}))
-            if lost := sorted(out.keys() - json.loads((at / 'entry.json').read_text()).keys()):
-                raise ValueError(f'entry.json has no {", ".join(lost)}')
-        (at / LEFT).unlink(missing_ok=True)
-
-
-class Silent(Exception):
-    """A release gave no answer: it timed out, could not run, or said what is none. That is no refusal: it is asked again."""
-
-
-def state(release, at):
-    """The STATE that a release says of itself, or None. Asked twice, as an answer may fail once."""
-    for _ in range(2):
-        try:
-            return json.loads(entry(release, 'takes-over', at / 'entry.json', tmp=at).stdout)['state']
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            pass
-    return None
-
-
-def fit(at, ran, release):
-    """entry.json has the LATER settings where `release`, which is to serve, knows them, and not where it does not. (Whether it is one that does not,
-    why it is not to serve so): one that may know them would serve without an error where they could not be put back, with the work of a project and
-    not its binding. One that refuses settings that are there says so itself when it is asked with that file
-    (`ready`), and the one that `ran` last is not stopped for want of an answer."""
-    known, why = state(release, at), ''
-    try:
-        if known is not None:
-            (leave_out if known < KNOWS else put_back)(at)
-        out = sorted(left(at))
-    except (OSError, ValueError, TypeError) as e:
-        why, out = f' ({type(e).__name__}: {e})'[:200], LATER
-        print(f'entry.json is left as it is{why}', file=sys.stderr)
-    if known is not None and known < KNOWS:
-        return True, None
-    if not out or known is None and ran == release:
-        return False, None
-    if known is None:
-        raise Silent(f'{release} does not say whether it knows the settings of projects')
-    return False, f'the settings of projects ({", ".join(out)}) could not be put back for {release}{why}'
-
-
-def concerns(at):
-    """Whether there are any of the LATER settings, here or left out."""
-    return (at / LEFT).exists() or holds(at)
-
-
-def holds(at):
-    """Whether any of the LATER settings are in entry.json."""
-    try:
-        return any(k in json.loads((at / 'entry.json').read_text()) for k in LATER)
-    except (OSError, ValueError, TypeError):
-        return False
+        done = subprocess.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Job', unit], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 'between'
+    said = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    runs, job = said.get('MainPID', '0') != '0', said.get('Job', '') not in ('', '0')
+    if done.returncode or job:
+        return 'between'
+    if said.get('ActiveState') in ('inactive', 'failed') and not runs:
+        return 'down'
+    return 'up' if said.get('ActiveState') == 'active' and runs else 'between'
 
 
 def names(what, now):
@@ -202,73 +107,22 @@ def entry(release, *args, tmp=None, seconds=300):
     return subprocess.run([str(RELEASES / release / 'bin/daimon-entry'), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
 
 
-@contextlib.contextmanager
-def as_for(known, at, tmp):
-    """The configuration of this Topic as a release that says `known` of itself is to have it (`fit`, once it is to serve): nothing changes now."""
-    value = json.loads((at / 'entry.json').read_text())
-    then = {k: v for k, v in value.items() if k not in LATER} if known < KNOWS else {**left(at), **value}
-    if then == value:
-        yield at / 'entry.json'
-        return
-    with tempfile.TemporaryDirectory(dir=tmp) as private:
-        path = pathlib.Path(private) / 'entry.json'
-        path.write_text(json.dumps(then))
-        yield path
-
-
-def left_by(wrote, path, state, tmp):
-    """What `wrote` says that it left. One that refuses the LATER settings, which are there for the release after it, is asked without them: they say
-    nothing of the store."""
-    def ask(path):
-        done = entry(wrote, 'rollback-check', path, '--for', state, tmp=tmp)
-        return json.loads(done.stdout), done
-    said, done = ask(path)
-    value = json.loads(path.read_text()) if said.get('error') else {}
-    if not any(k in value for k in LATER):
-        return said, done
-    with tempfile.TemporaryDirectory(dir=tmp) as private:
-        path = pathlib.Path(private) / 'entry.json'
-        path.write_text(json.dumps({k: v for k, v in value.items() if k not in LATER}))
-        return ask(path)
-
-
-def not_taken(release, at, wrote=None, tmp=None, actual=False):
-    """Why `release` cannot serve this Topic, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
-    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped, or where only
-    what stays there counts. `actual`: of the configuration that is there, which is what it starts with, and not as it could be made (`ready`); no
-    answer is then `Silent`, unless one of them said no."""
-    why = []
+def not_taken(release, at, wrote=None, tmp=None):
+    """Why `release` cannot serve this Topic as it is, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
+    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped."""
     try:
         done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
         said = json.loads(done.stdout)
-        with contextlib.nullcontext(at / 'entry.json') if actual else as_for(said['state'], at, tmp) as path:
-            if path != at / 'entry.json':
-                done = entry(release, 'takes-over', path, tmp=tmp)
-                said = json.loads(done.stdout)
+        if done.returncode or not said['ok']:
+            return f'{release} does not read this Topic: {said["error"]}'
+        if wrote and wrote != release:
+            done = entry(wrote, 'rollback-check', at / 'entry.json', '--for', said['state'], tmp=tmp)
+            said = json.loads(done.stdout)
             if done.returncode or not said['ok']:
-                why.append(f'{release} does not read this Topic: {said["error"]}')
-            if wrote and wrote != release:
-                said, done = left_by(wrote, path, said['state'], tmp)
-                if done.returncode or not said['ok']:
-                    named = '; '.join(said.get('blockers') or ()).replace(str(path), str(at / 'entry.json'))
-                    why.append(f'{wrote} left what {release} cannot take: ' + (said.get('error') or named))
+                return f'{wrote} left what {release} cannot take: ' + (said.get('error') or '; '.join(said['blockers']))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
-        unknown = f'whether {release} takes this Topic cannot be known: {type(e).__name__}'
-        if actual and not why:
-            raise Silent(unknown) from e
-        why.append(unknown)
-    return '. '.join(why) or None
-
-
-def ready(release, at, ran):
-    """entry.json is made fit for `release` (`fit`), and that release then reads the Topic with that very file: (whether it is one from before the
-    LATER settings, why it is not to start). A no is asked for twice. No answer is `Silent`, at once: whoever starts it asks again later."""
-    for _ in range(2):
-        old, why = fit(at, ran, release)
-        why = why or not_taken(release, at, wrote=ran, tmp=at, actual=True)
-        if not why:
-            break
-    return old, why
+        return f'whether {release} takes this Topic cannot be known: {type(e).__name__}'
+    return None
 
 
 def lists(value):
@@ -284,8 +138,29 @@ def files(name, at):
 
 
 def pinned(text):
-    """Whether a file names a release: one that `current` does not reach."""
-    return bool(re.search(re.escape(str(RELEASES)) + r'/(?!current/)[^/\s"]+/', text))
+    """The release that a file names, or None: one that `current` does not reach."""
+    found = re.search(re.escape(str(RELEASES)) + r'/(?!current/)([^/\s"]+)/', text)
+    return found and found[1]
+
+
+def half(name, at):
+    """{unit: its text} of the units of a Topic that name `current` themselves while its configuration names a release, with that one in its place:
+    started again they would run the next release on the files of this one. A unit of start-topic is not of these."""
+    release, found = pinned((at / 'entry.json').read_text()), {}
+    for unit in (UNITS / f'daimon-{name}{u}.service' for u in ('', '-relay')) if release else ():
+        text = unit.read_text() if unit.exists() else ''
+        if f'{RELEASES}/current/' in text and 'scripts/topic/start-topic' not in text:
+            found[unit] = text.replace(f'{RELEASES}/current/', f'{RELEASES}/{release}/')
+    return found
+
+
+def put(path, text):
+    """A file whole or not at all."""
+    new = path.with_name(path.name + '.new')
+    new.write_text(text)
+    if path.exists():
+        shutil.copymode(path, new)
+    new.replace(path)
 
 
 def follows(name, text):
@@ -304,8 +179,5 @@ def follows(name, text):
     return text
 
 
-if __name__ == '__main__':
-    # `releases.py put-back DIRECTORY`: the entry of a release that knows the LATER settings, before it reads them (crossing.rs).
-    if sys.argv[1:2] != ['put-back'] or len(sys.argv) != 3:
-        sys.exit('usage: releases.py put-back DIRECTORY')
-    put_back(pathlib.Path(sys.argv[2]))
+if __name__ == '__main__':  # releases.py state UNIT, for deploy-topic.sh
+    print(state(sys.argv[2]))

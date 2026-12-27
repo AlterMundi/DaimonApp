@@ -9,6 +9,12 @@ permissions:
 concurrency:
   group: telecodex-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+# The repository ruleset "master: CI green before a merge" requires these jobs by
+# name: scope, matrix-execution, matrix-host, routing-evaluation, deploy-tool,
+# speech-rendering, activity, audio, text, core, core-dependencies,
+# v1-acceptance, dashboard, and ledger of core-forward-port.yml. `text` and
+# `v1-acceptance` answer for the jobs they need. Renaming or removing one here
+# holds every merge until the ruleset names it too. Nobody bypasses it.
 jobs:
   scope:
     runs-on: ubuntu-latest
@@ -1208,9 +1214,10 @@ jobs:
           set -o pipefail
           cargo test --locked -p daimon-entry -p daimon-publication -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       # The scenario needs the runner's own user manager, as a host has one. With
-      # none this step fails: the row it shows is never skipped.
+      # none this step fails: the row it shows is never skipped. These tests run
+      # under managers of their own, in scopes of that one.
       - name: The production entry as a systemd unit, its worker inside it
-        timeout-minutes: 5
+        timeout-minutes: 30
         run: |
           set -o pipefail
           sudo loginctl enable-linger "$USER"
@@ -1218,6 +1225,9 @@ jobs:
           for _ in $(seq 30); do systemctl --user show -p Version >/dev/null 2>&1 && break; sleep 1; done
           systemctl --user show -p Version -p SystemState -p ControlGroup
           python3 -B tests/core_journeys/j_unit.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" j_unit
+          command -v pstree >/dev/null || sudo apt-get install -y psmisc
+          python3 -B scripts/topic/quiet_stop_test.py
+          python3 -B scripts/topic/stop_matrix_test.py
       # Before the long checks, which build nothing: a run they end early leaves
       # its build to the next one.
       - name: Save core Rust build cache

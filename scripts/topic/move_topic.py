@@ -510,6 +510,14 @@ class Moves:
                   if r['goal'] and harness != 'claude']
         return harness, session, reads, found, g['sessions']
 
+    def clear(self, key):
+        """Takes its goals off, and gives the reads for the export. The clear says nothing of a goal that Claude keeps in its own transcript: that was read apart."""
+        cleared = self.continuity('goal-clear', key)['reads']
+        _, _, reads, left, _ = self.goals(key)
+        if left:
+            raise Stays('its goal is still there after its clear')
+        return {**reads, **cleared}
+
     def copies(self, session):
         return [p for root in self.known['transcripts'].get('claude', []) for p in pathlib.Path(root).glob(f'*/{session}.jsonl')]
 
@@ -685,7 +693,7 @@ class Moves:
                         with self.slow(m, at) if not self.off else contextlib.nullcontext():
                             self.move(r, name, at, lock)
                 # Whatever happened, the store says how it is: one half way is ended here.
-                self.ends(r, name, at)
+                self.ends(r, name, at, lock)
             return True
         if self.conf is not None:
             self.leave()
@@ -764,9 +772,7 @@ class Moves:
             if goals:
                 r['cleared'] = True  # from here it may be: what is told is its text
                 self.keep(r)
-                reads = self.continuity('goal-clear', key)['reads']
-                if self.goals(key)[3]:
-                    raise Stays('its goal is still there after its clear')
+                reads = self.clear(key)
                 self.bundle(key, reads, bundle)
             self.step(r, 'export')
             said = json.loads(self.movable(bundle).stdout)
@@ -798,7 +804,7 @@ class Moves:
                 + (f'on the native {harness} session {session}, which is kept and nobody writes any more. ' if session else 'with no turn yet. ') + 'Its files, and what it left running outside its turns (a recording, a unit), are where they were: nothing of it was stopped or moved.\n'
                 + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again; they are told so with its text. Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
 
-    def ends(self, r, name, at):
+    def ends(self, r, name, at, lock):
         """How it ended is what the store says, never what a step returned."""
         h, key = self.host, r['conversation']
         now = next(m for m in h.flagged('moves') if m['id'] == r['id'])
@@ -812,7 +818,8 @@ class Moves:
             # Only what this move put there, and it never served.
             units = [f'daimon-{name}', f'daimon-{name}-relay']
             if r['steps'] and any((self.t.UNITS / f'{u}.service').exists() for u in units):
-                self.t.systemctl('stop', *units)
+                if (done := h.deploy('--halt', name, lock=lock)).returncode:  # the next tick ends it
+                    raise self.t.Broken(f'what the move of {name} opened did not stop: {done.stdout.strip()[-200:]}')
                 self.t.systemctl('disable', *units)
                 for u in units:
                     (self.t.UNITS / f'{u}.service').unlink(missing_ok=True)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The production entry as a systemd unit, with the properties the runbook gives
 it (docs/runbooks/core-rewrite-switch-on.md), the reference adapter and a fake
-Bot API. The unit is a transient one of the user's manager, with a name of its
-own, and is gone at the end. With no user manager the case fails.
+Bot API. The unit is a transient one of a manager of this test alone
+(tests/own_manager.py): with that of a host, or with none, the case fails.
 
 U1. the worker runs inside the unit of its conversation, one for the turns of
     the session and none started per turn. The entry dies in a turn: systemd
@@ -19,8 +19,11 @@ import os
 import pathlib
 import signal
 import subprocess
+import sys
 import uuid
 
+sys.path.insert(1, str(pathlib.Path(__file__).resolve().parents[1]))
+import own_manager
 from harness import run
 from j_files import BIN, Rig, wait
 
@@ -31,6 +34,7 @@ def systemctl(*args):
 
 class Unit(Rig):
     def start(self, program=None):
+        own_manager.guard()
         self.unit = f'daimon-journey-{uuid.uuid4().hex[:12]}'
         done = subprocess.run(['systemd-run', '--user', f'--unit={self.unit}', '--collect', '-p', 'Restart=on-failure', '-p', 'KillMode=process',
                                str(program or BIN / 'daimon-entry'), str(self.root / 'entry.json')],
@@ -106,4 +110,5 @@ def resident():
 
 
 if __name__ == '__main__':
+    own_manager.own()
     run([('U1 one resident worker inside the unit of its conversation, which systemd starts again', resident)])

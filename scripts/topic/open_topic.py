@@ -604,6 +604,23 @@ class Host:
         print(f'{name}: open')
         return True
 
+    def again(self):
+        """Every Topic whose stop still owes something, also one set up by hand: who asked may not know, or not have lived. What it owes is settled, and no more."""
+        for path in sorted(STATE.glob('daimon-*/stopping')):
+            at, name = path.parent, path.parent.name.removeprefix('daimon-')
+            try:
+                if (at / 'move.json').exists() and json.loads((at / 'move.json').read_text())['state'] == 'moving':
+                    continue  # the end of its move stops it (move_topic.py)
+                with open(at / 'switch.lock', 'a') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue  # who asked is still there
+                    if path.exists() and (done := self.deploy('--again', name, lock=lock.fileno())).returncode:
+                        self.troubles.append(f'{name}: {done.stdout.strip()[-200:]}')
+            except Exception as e:  # noqa: BLE001 - one Topic that breaks never holds the others
+                self.troubles.append(f'{name}: a stop of it did not end, and it was not looked at: {type(e).__name__}: {e}'[:300])
+
     def unused(self):
         """Stops the ones nobody used for `idle_days`. The next thing that comes to one opens it again."""
         waited, running = {w['conversation'] for w in self.waiting()}, self.running()
@@ -727,6 +744,7 @@ def tick(host):
     except Exception as e:  # noqa: BLE001 - what is wrong with the moves never holds a new Topic
         traceback.print_exc()
         host.troubles.append(f'the moves: {type(e).__name__}: {e}'[:300])
+    host.again()
     moved = host.moved()
     waiting = {f't{w["conversation"].split(":")[1]}': w for w in host.waiting()
                if (w['born_here'] or w['conversation'] in moved) and w['conversation'].split(':')[0] == host.chat and re.fullmatch(r'-?\d+:[1-9]\d*', w['conversation'])}
