@@ -363,6 +363,19 @@ the integrating conversation's stream; selecting a topic makes no network read.
   messages of each session, and some that the page folds or drops when it draws
   them (a duplicate report, joined requests, a reply with only its Coverage line
   or only tabs and line breaks) can count.
+- **The integrating conversation.** It keeps its own timeline, with the replies,
+  requests and inputs that Gateway presents. What the new core writes there in
+  Telegram, on both sides, is only in the stream: the timeline draws the last 60
+  of those messages (`core_*` rows of that topic), and looks through the last
+  240 for how far a person's message went. It says that older ones
+  are not shown. The core does not write there its answers to what was asked in
+  the web app, which arrive as replies; one that arrives both ways
+  (`newcore:<conversation>:<delivery>`) is shown once, as the reply. A person's message with a card of its own only takes
+  how far it went; it reads as answered by its own publication receipt, never by
+  a later reply. Two sources in one timeline are a bridge, and no third one
+  joins it: once the stream carries questions, requests, files, Matrix and voice
+  (Rewrite), the integrating conversation opens from it as any other topic and
+  its own timeline goes away (DaimonApp).
 - **Compatibility.** The Raw view, and every topic view when `stream.events` is
   unavailable (an older Gateway or dashboard, a refused or invalid page),
   keep the per-topic history reads. The composer's "To <topic>" destination

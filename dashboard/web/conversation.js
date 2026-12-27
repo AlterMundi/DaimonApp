@@ -523,6 +523,44 @@ window.Conversation = (() => {
       arrangeTimelineReplies();
       if(nearEnd)timeline.scrollTop=timeline.scrollHeight;
     }
+    // What the new core has of this conversation: what was said in Telegram, on
+    // both sides. Its answers to what was written here arrive as replies; one
+    // that arrives both ways is shown as the reply. A person's message that has its own card stays
+    // there, and only takes how far it went: that is looked for further back
+    // than what is drawn here.
+    const WRITTEN_SHOWN=60;
+    let written=[];const writtenBoxes=new Map(),writtenStart=node("p","Older Telegram messages are not shown here.","note");
+    const writtenOf=id=>written.find(item=>item.role==="user"&&item.input_id===id);
+    function showWritten(items){
+      written=items;
+      if(!timeline)return;
+      // What an earlier read said of a card stays only while this one says it.
+      for(const card of inputs.values())if(card.value.origin_kind==="telegram"){delete card.box.dataset.receipt;card.status.textContent=phaseText(card.value);}
+      const keep=new Set(),from=items.length-WRITTEN_SHOWN,replies=new Set([...cards.values()].map(card=>card.source.native_item));
+      items.forEach((item,at)=>{
+        const card=item.role==="user"&&inputs.get(item.input_id);
+        let box=card?.box;
+        if(!card&&(at<from||item.native_item&&replies.has(item.native_item)))return;
+        if(!card){
+          keep.add(item.id);box=writtenBoxes.get(item.id);
+          if(!box){
+            box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
+            const body=node("div",undefined,"reply-text"),actions=node("div",undefined,"reply-actions"),time=node("time",undefined,"message-time");
+            setReplyText(body,item.text);messageTime(time,item.timestamp);actions.append(copyButton(async()=>item.text));
+            box.append(node("h3",item.role==="user"?"You":"Conversation"),body,node("p","","reply-status"),actions);
+            if(item.cut)box.append(node("p",`This ${item.role==="user"?"message":"answer"} is cut here. The rest cannot be read here yet.`,"note"));
+            box.append(time);
+            box.dataset.event=item.id;writtenBoxes.set(item.id,box);
+            // Several can share their time: then their order is the stream's.
+            placeInTimeline(box,`stream:${item.id.slice(7).padStart(16,"0")}`,item.timestamp);
+          }
+          box.children[2].textContent=portableDeliveryText(item.portable_phase)??"";
+        }
+        if(item.receipt)box.dataset.receipt=item.receipt;else delete box.dataset.receipt;
+      });
+      for(const [id,box] of writtenBoxes)if(!keep.has(id)){box.remove();writtenBoxes.delete(id);}
+      if(from>0)placeInTimeline(writtenStart,"stream",items[from].timestamp);else writtenStart.remove();
+    }
     const cards = new Map(),progressCards=new Map(),settledProgress=new Map(),replyAnchors=new Map();
     // Device-local audio attention, scoped to this conversation binding. No
     // transcript, labels, native work state or playback backlog is persisted.
@@ -1086,7 +1124,7 @@ window.Conversation = (() => {
       stop_held:"Saved · not sent, this conversation was stopped",
       closed_by_move:"Saved · closed without being processed",
     })[phase]??"";
-    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? retainedText(value.phase) : value.retired ? "Saved from an earlier conversation binding."
+    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? portableDeliveryText(writtenOf(value.id)?.portable_phase) ?? retainedText(value.phase) : value.retired ? "Saved from an earlier conversation binding."
       // Gateway may take it up again after the limit or not: say what holds in both.
       : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit,value.target==="claude"&&["claude_rejected","retained_unsent"].includes(value.phase))
       : (limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) ? routeText(value.routing)
@@ -1176,7 +1214,7 @@ window.Conversation = (() => {
         else if(key&&action==="mute"){if(mutedSessions.has(key))mutedSessions.delete(key);else if(mutedSessions.size<256)mutedSessions.add(key);}
         else if(key&&action==="solo"){if(soloSessions.has(key))soloSessions.delete(key);else if(soloSessions.size<256)soloSessions.add(key);mutedSessions.clear();}
         audioFilterChanged();
-      },onReady:()=>{syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},
+      },onReady:()=>{syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},onEntry:showWritten,
       // Topic-history replies use this conversation's single player, voice and
       // Listen permission. The press is the only thing that requests audio.
       listen:{allowed:()=>canListen&&!readOnly,state:source=>listenState(source),
@@ -1277,7 +1315,7 @@ window.Conversation = (() => {
       disableVoice();timeline?.replaceChildren();
       codexVoiceSession?.resetHistory?.();
       publicLiveSession?.resetHistory?.();
-      foregroundCards.clear();
+      foregroundCards.clear();written=[];writtenBoxes.clear();
       inputGeneration++; inputs.clear(); instructions.clear(); inputNewest = 0; inputBinding = inputEntryBinding = undefined;
       latestComposerId = undefined;syncComposerRecovery(); composerNotice("",false);clearFocus();routingChoices=[];
       telegramNewest=0;telegramLoaded=false;
@@ -1586,6 +1624,7 @@ window.Conversation = (() => {
       if(owned!==inputGeneration)return;
       if(result.binding!==binding || result.schema!=="telecodex.telegram-input-list/v1")throw new Error("Telegram observation binding changed");
       for(const value of result.items)inputCard(value,observation);
+      showWritten(written);
       if(direction==="after" || !telegramLoaded)telegramNewest=Math.max(telegramNewest,result.newest||0);
       telegramLoaded=true;
       return result;
@@ -2388,6 +2427,7 @@ window.Conversation = (() => {
         const card=cards.get(source.id);
         if(card)card.listen.disabled=canSpeakLive && liveSpeech?.needsReconcile(source)===true;
       }
+      showWritten(written);
       if(direction==="after")for(const source of sources)if(!["matrix_inbox","matrix_response","matrix_visibility"].includes(source.kind))companion?.reply(source);
       for(const source of [...sources].sort((a,b)=>(Date.parse(a.observed_at)||0)-(Date.parse(b.observed_at)||0))){
         if(active?.source.kind==="integrator_live" && active.source.native_turn===source.native_turn && active.source.native_item===source.native_item)rememberPosition();
