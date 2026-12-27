@@ -65,7 +65,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
   setTimeout(fn,ms){const t={fn,ms};timers.push(t);return t;},clearTimeout(t){if(t)t.closed=true;}});
  vm.runInContext(fs.readFileSync('dashboard/web/voice-mode.js','utf8'),context);
  vm.runInContext(fs.readFileSync('dashboard/web/microphone.js','utf8'),context);
- let ui;ui=window.VoiceInput.mount({beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
+ let ui;ui=window.VoiceInput.mount({onKept:id=>originalEvents.kept?.(id),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
  ui.configure(true,live);
  return {splitControls,visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
   wakeLock:value=>{window.navigator.wakeLock=value;},confirmation:value=>{confirmDiscard=value;},confirmations,
@@ -278,7 +278,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
 
  const retryStore=memoryRecovery(),autoRetry=boot(false,retryStore,true);await until(()=>!autoRetry.button().disabled);autoRetry.mode('before');await autoRetry.click();autoRetry.click();await until(()=>autoRetry.state().startsWith('Recording unconfirmed'));
  const firstAttempt=autoRetry.uploads[0],retryTimer=autoRetry.timers.find(t=>!t.closed&&t.ms===1000);retryTimer.closed=true;retryTimer.fn();await until(()=>autoRetry.received.length===1);
- assert.equal(autoRetry.uploads.length,2,'Confirmed absence permits one bounded automatic same-original retry');assert.equal(autoRetry.uploads[1].body,firstAttempt.body);assert.deepEqual(autoRetry.uploads[1].headers,firstAttempt.headers);assert.equal(autoRetry.mediaRequests(),1);assert.equal(retryStore.values.size,0);
+ assert.equal(autoRetry.uploads.length,2,'Confirmed absence permits one bounded automatic same-original retry');assert.equal(autoRetry.uploads[1].body,firstAttempt.body);assert.deepEqual(autoRetry.uploads[1].headers,firstAttempt.headers);assert.equal(autoRetry.mediaRequests(),1);assert.equal(retryStore.values.has('pending'),false);
  const boundedRetry=boot(false,undefined,true);boundedRetry.mode('before');await boundedRetry.click();boundedRetry.click();await until(()=>boundedRetry.state().startsWith('Recording unconfirmed'));
  for(let n=0;n<4;n++){boundedRetry.mode('before');const timer=boundedRetry.timers.find(t=>!t.closed&&[1000,3000,10000,30000].includes(t.ms));assert(timer);timer.closed=true;timer.fn();await until(()=>!boundedRetry.nodes.get('#conversation-voice-check').disabled);}
  assert.equal(boundedRetry.uploads.length,3,'Initial upload plus at most two automatic retries');assert.equal(boundedRetry.statusReads.length,4);assert(boundedRetry.ui.ownsSend(),'Exhaustion preserves the original and manual recovery');
@@ -286,7 +286,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  const legacyStore=memoryRecovery();legacyStore.values.set('pending',{id:crypto.randomUUID(),binding:'original-binding',mime:'audio/wav',blob:new Blob(['review only']),audio_sha256:'a'.repeat(64)});const legacy=boot(false,legacyStore,true);await until(()=>legacy.state().startsWith('An unfinished recording was recovered'));const legacyTimer=legacy.timers.find(t=>!t.closed&&t.ms===1000);legacyTimer.closed=true;legacyTimer.fn();await until(()=>legacy.statusReads.length===1&&!legacy.nodes.get('#conversation-voice-check').disabled);assert.equal(legacy.uploads.length,0,'Legacy or review-only recovery without Send intent cannot auto-submit');
  const exhaustedStore=memoryRecovery();exhaustedStore.values.set('pending',{...legacyStore.values.get('pending'),submissionRequested:true,automaticRetries:2});const exhausted=boot(false,exhaustedStore,true);await until(()=>exhausted.state().startsWith('An unfinished recording was recovered'));const exhaustedTimer=exhausted.timers.find(t=>!t.closed&&t.ms===1000);exhaustedTimer.closed=true;exhaustedTimer.fn();await until(()=>exhausted.statusReads.length===1&&!exhausted.nodes.get('#conversation-voice-check').disabled);assert.equal(exhausted.uploads.length,0,'Reload cannot reset the persisted retry limit');
  const ackStore=memoryRecovery(),beforeAckReload=boot(false,ackStore);await until(()=>!beforeAckReload.button().disabled);beforeAckReload.mode('after');await beforeAckReload.click();beforeAckReload.click();await until(()=>beforeAckReload.state().startsWith('Recording unconfirmed'));
- const savedAck=[...beforeAckReload.originals.values()][0],restoredAck=boot(false,ackStore);restoredAck.originals.set(savedAck.id,savedAck);await until(()=>restoredAck.state().startsWith('An unfinished recording was recovered'));const restoredTimer=restoredAck.timers.find(t=>!t.closed&&t.ms===1000);assert(restoredTimer);restoredTimer.closed=true;restoredTimer.fn();await until(()=>restoredAck.received.length===1);assert.equal(ackStore.values.size,0);assert.equal(restoredAck.uploads.length,0);assert.equal(restoredAck.mediaRequests(),0);
+ const savedAck=[...beforeAckReload.originals.values()][0],restoredAck=boot(false,ackStore);restoredAck.originals.set(savedAck.id,savedAck);await until(()=>restoredAck.state().startsWith('An unfinished recording was recovered'));const restoredTimer=restoredAck.timers.find(t=>!t.closed&&t.ms===1000);assert(restoredTimer);restoredTimer.closed=true;restoredTimer.fn();await until(()=>restoredAck.received.length===1);assert.equal(ackStore.values.has('pending'),false);assert.equal(restoredAck.uploads.length,0);assert.equal(restoredAck.mediaRequests(),0);
  const offlineRecovery=boot();offlineRecovery.mode('before');await offlineRecovery.click();offlineRecovery.click();await until(()=>offlineRecovery.state().startsWith('Recording unconfirmed'));offlineRecovery.online(false);
  const beforeOnline=offlineRecovery.timers.find(t=>!t.closed&&t.ms===1000);beforeOnline.closed=true;beforeOnline.fn();assert.equal(offlineRecovery.statusReads.length,0,'Offline observation must wait for connectivity');
  const upload=offlineRecovery.uploads[0],savedId=upload.headers['X-Input-Id'];offlineRecovery.originals.set(savedId,{id:savedId,phase:'accepted',voice:{audio_sha256:upload.headers['X-Audio-Sha256']}});offlineRecovery.online(true);offlineRecovery.events.online();const onlineTimer=offlineRecovery.timers.find(t=>!t.closed&&t.ms===0);assert(onlineTimer);onlineTimer.closed=true;onlineTimer.fn();await until(()=>offlineRecovery.received.length===1);assert.equal(offlineRecovery.uploads.length,1);
@@ -304,7 +304,39 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  await afterReload.check();assert.equal(afterReload.uploads.length,0);assert.match(afterReload.state(),/local audio is kept/);
  await afterReload.click();await until(()=>afterReload.received.length===1);
  assert.equal(afterReload.uploads[0].headers['X-Input-Id'],retained.id);assert.equal(afterReload.uploads[0].body,retained.blob);
- assert.equal(storage.values.size,0,'Only a matching receipt retires local recovery');
+ assert.equal(storage.values.has('pending'),false,'Only a matching receipt retires local recovery');
+ // A recording the server holds without its words keeps its copy here, apart from
+ // the unfinished ones, until exactly its words arrive.
+ {
+  const store=memoryRecovery(),told=[],page=boot(false,store,false,false,undefined,{kept:id=>told.push(id)});
+  await until(()=>!page.button().disabled);page.captureState('preparation_unconfirmed');
+  await page.click();page.click();await until(()=>store.values.has('kept')&&!store.values.has('pending'));
+  const saved=page.received[0],copy=store.values.get('kept').items[0];
+  assert.equal(copy.id,saved.id);assert.equal(copy.audio_sha256,saved.voice.audio_sha256);assert.equal(copy.blob,page.uploads[0].body);
+  assert(page.ui.keepsCopy(saved.id));assert.deepEqual(told,[saved.id]);assert(!page.ui.ownsSend(),'A kept copy never holds up the next recording');
+  page.ui.observe({...saved,phase:'preparing'});page.ui.observe({...saved,phase:'accepted'});
+  page.ui.observe({...saved,phase:'accepted',voice:{audio_sha256:'f'.repeat(64),transcription:{capture_id:saved.id}}});
+  await new Promise(resolve=>setTimeout(resolve,5));
+  assert(store.values.has('kept'),'Only the words of this same audio release its copy');
+  page.ui.observe({...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id}}});
+  await until(()=>!store.values.has('kept'));assert(!page.ui.keepsCopy(saved.id));
+  // Another visit asks once for each copy: without words, or without an answer, it stays.
+  for(const answer of [undefined,{...saved},{...saved,phase:'accepted',voice:{...saved.voice,transcription:{capture_id:saved.id}}}]){
+   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[copy]});const visit=boot(false,store);
+   if(answer)visit.originals.set(saved.id,answer);
+   await until(()=>visit.statusReads.length===1);await new Promise(resolve=>setTimeout(resolve,5));
+   assert.equal(store.values.has('kept'),!answer?.voice.transcription);assert.equal(visit.ui.keepsCopy(saved.id),!answer?.voice.transcription);
+   visit.ui.configure(true);assert.equal(visit.statusReads.length,1);assert.equal(visit.uploads.length,0);
+  }
+  // Bounded: the oldest copies leave first.
+  store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:Array.from({length:16},(_,n)=>({...copy,id:'old-'+n}))});
+  const full=boot(false,store);await until(()=>!full.button().disabled);await full.click();full.click();
+  await until(()=>store.values.get('kept').items.at(-1).id===full.received[0]?.id);
+  assert.equal(store.values.get('kept').items.length,16);assert.equal(store.values.get('kept').items[0].id,'old-1');
+  // A message whose words came with it leaves nothing behind.
+  const clean=memoryRecovery(),direct=boot(false,clean);await until(()=>!direct.button().disabled);direct.captureState('accepted');
+  await direct.click();direct.click();await until(()=>direct.received.length===1);await until(()=>!clean.values.has('pending'));assert.equal(clean.values.size,0);
+ }
  // The continuous owner uses the ordinary original writer and bounded store.
  const continuousStore=memoryRecovery(),continuous=boot(true,continuousStore);
  await until(()=>continuous.ui.canStartContinuous());continuous.ui.continuousOwner(true);
@@ -321,7 +353,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  assert.equal(continuousStore.values.get('pending').id,second.id,'One receipt leaves the other exact original in the legacy single-item shape');
  continuous.ui.continuousOwner(false);await until(()=>continuous.state().startsWith('An unfinished recording was recovered'));
  assert.equal(continuous.uploads.length,1,'Leaving or restoring never retries a retained original');
- await continuous.click();await until(()=>continuous.received.length===2);assert.equal(continuous.uploads[1].headers['X-Input-Id'],second.id);assert.equal(continuousStore.values.size,0);
+ await continuous.click();await until(()=>continuous.received.length===2);assert.equal(continuous.uploads[1].headers['X-Input-Id'],second.id);assert.equal(continuousStore.values.has('pending'),false);
 
  // A lost continuous upload response must recover only that accepted original.
  const lostPairStore=memoryRecovery(),lostPair=boot(true,lostPairStore);
@@ -397,7 +429,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  queueReview.cancel();await until(()=>queueReview.state().startsWith('An unfinished recording was recovered'));
  await queueReview.click();await until(()=>queueReview.received.length===1);
  assert.equal(queueReview.uploads[0].headers['X-Input-Id'],second.id,'Discard exposes the next retained original without reload');
- assert.equal(queueReview.mediaRequests(),0);assert.equal(discardStore.values.size,0);
+ assert.equal(queueReview.mediaRequests(),0);assert.equal(discardStore.values.has('pending'),false);
  const discarded=boot();discarded.mode('before');await discarded.click();discarded.click();await until(()=>discarded.state().startsWith('Recording unconfirmed'));
  discarded.confirmation(false);discarded.cancel();assert.equal(discarded.nodes.get('#conversation-voice-check').hidden,false);
  discarded.confirmation(true);discarded.cancel();assert.equal(discarded.ui.ownsSend(),false);assert.equal(discarded.button()['aria-label'],'Record a voice message');
@@ -519,9 +551,9 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  const reviewStorage=memoryRecovery(),storedReview=boot(true,reviewStorage);await until(()=>!storedReview.button().disabled);await storedReview.click();storedReview.devices[0].captureStop='audio_flush_unconfirmed';storedReview.click();
  await until(()=>storedReview.button()['aria-label']==='Send recording');assert.equal(storedReview.uploads.length,0);assert.equal(reviewStorage.values.size,1,'A fragment awaiting explicit review survives reload');
  const loadedReview=boot(false,reviewStorage);await until(()=>loadedReview.state().startsWith('An unfinished recording was recovered'));assert(loadedReview.state().includes('ending may be missing'));assert.equal(loadedReview.uploads.length,0,'Reload never sends the fragment');
- await loadedReview.click();await until(()=>loadedReview.received.length===1);assert.equal(loadedReview.received[0].voice.capture_stop,'audio_flush_unconfirmed');assert.equal(reviewStorage.values.size,0);
+ await loadedReview.click();await until(()=>loadedReview.received.length===1);assert.equal(loadedReview.received[0].voice.capture_stop,'audio_flush_unconfirmed');assert.equal(reviewStorage.values.has('pending'),false);
  const racedLimit=boot(true);await racedLimit.click();racedLimit.devices[0].captureStop='duration_limit';racedLimit.click();await until(()=>racedLimit.received.length===1);assert.equal(racedLimit.received[0].voice.capture_stop,'duration_limit','Send racing a streaming limit cannot erase the stop reason');
- const limitStorage=memoryRecovery(),limitedRecovery=boot(true,limitStorage);await until(()=>!limitedRecovery.button().disabled);await limitedRecovery.click();limitedRecovery.devices[0].preparedText='The complete captured fragment';limitedRecovery.timers.find(t=>t.ms===120000).fn();await until(()=>limitedRecovery.button()['aria-label']==='Send recording');limitedRecovery.mode('before');limitedRecovery.click();await until(()=>limitedRecovery.uploads.length===1&&limitedRecovery.state().includes('unconfirmed'));const restoredLimited=boot(false,limitStorage);await until(()=>restoredLimited.state().startsWith('An unfinished recording was recovered'));await restoredLimited.click();await until(()=>restoredLimited.received.length===1);assert.equal(restoredLimited.received[0].voice.capture_stop,'duration_limit');assert.equal(restoredLimited.uploads[0].headers['X-Input-Id'],limitedRecovery.uploads[0].headers['X-Input-Id']);assert.equal(limitStorage.values.size,0);
+ const limitStorage=memoryRecovery(),limitedRecovery=boot(true,limitStorage);await until(()=>!limitedRecovery.button().disabled);await limitedRecovery.click();limitedRecovery.devices[0].preparedText='The complete captured fragment';limitedRecovery.timers.find(t=>t.ms===120000).fn();await until(()=>limitedRecovery.button()['aria-label']==='Send recording');limitedRecovery.mode('before');limitedRecovery.click();await until(()=>limitedRecovery.uploads.length===1&&limitedRecovery.state().includes('unconfirmed'));const restoredLimited=boot(false,limitStorage);await until(()=>restoredLimited.state().startsWith('An unfinished recording was recovered'));await restoredLimited.click();await until(()=>restoredLimited.received.length===1);assert.equal(restoredLimited.received[0].voice.capture_stop,'duration_limit');assert.equal(restoredLimited.uploads[0].headers['X-Input-Id'],limitedRecovery.uploads[0].headers['X-Input-Id']);assert.equal(limitStorage.values.has('pending'),false);
  for(const [phase,retired,phrase] of [['answered',false,'answer recorded'],['retained_unsent',false,'no work was submitted'],['preparation_unconfirmed',false,'transcription unconfirmed'],['preparing',true,'no longer eligible']]){
   const saved=boot();saved.captureState(phase,retired);await saved.click();saved.click();await until(()=>saved.received.length===1);assert(saved.state().includes(phrase),'A receipt must show actual preparation eligibility');
  }

@@ -7,11 +7,9 @@ window.VoiceInput = (() => {
   // uncertain original for capacity. Matching confirmation/explicit discard
   // retires it. Reload only reads. Older clients retain the unknown two-item
   // envelope rather than overwriting it; use this decoder to recover both.
-  function recoveryStore(key='pending') {
-    if(!['pending','codex_voice'].includes(key))throw Error('Unknown recording recovery key');
-    if(!window.indexedDB)return;
+  function captureDatabase(){
     let opening;
-    async function db(){
+    return async function db(){
       if(!opening)opening=new Promise((resolve,reject)=>{
         let settled=false;const timer=setTimeout(()=>{settled=true;reject(Error('Local recording storage timed out'));},3000);
         const request=window.indexedDB.open('daimon-voice-recovery',1);
@@ -20,7 +18,39 @@ window.VoiceInput = (() => {
         request.onerror=request.onblocked=()=>{clearTimeout(timer);settled=true;reject(Error('Local recording storage unavailable'));};
       });
       return opening;
+    };
+  }
+  // Copies of recordings the server holds without their words yet. They live
+  // apart from the unfinished ones, so they never hold up a new recording, and
+  // the oldest leave first: the server has the original of every one.
+  function keptStore(){
+    if(!window.indexedDB)return;
+    const db=captureDatabase(),limit=16,room=20*1024*1024;
+    async function change(edit){
+      const value=await db();return new Promise((resolve,reject)=>{
+        const tx=value.transaction('capture','readwrite'),store=tx.objectStore('capture'),request=store.get('kept');let items=[];
+        const timer=setTimeout(()=>{try{tx.abort();}catch{}reject(Error('Local recording copies timed out'));},3000);
+        request.onsuccess=()=>{
+          const old=request.result,before=old?.schema==='telecodex.voice-kept/v1'&&Array.isArray(old.items)?old.items.filter(v=>v?.id&&v.audio_sha256&&Number.isFinite(v.blob?.size)):[];
+          items=edit(before);if(items===before)return;
+          let size=items.reduce((sum,v)=>sum+v.blob.size,0);
+          while(items.length>limit||size>room)size-=items.shift().blob.size;
+          if(items.length)store.put({schema:'telecodex.voice-kept/v1',items},'kept');else store.delete('kept');
+        };
+        tx.oncomplete=()=>{clearTimeout(timer);resolve(items);};tx.onerror=tx.onabort=()=>{clearTimeout(timer);reject(Error('Local recording copies unavailable'));};
+      });
     }
+    const same=(a,b)=>a.id===b.id&&a.audio_sha256===b.audio_sha256;
+    return {
+      list:()=>change(items=>items),
+      keep:({id,binding,audio_sha256,mime,blob})=>change(items=>[...items.filter(v=>v.id!==id),{id,binding,audio_sha256,mime,blob}]),
+      release:value=>change(items=>items.some(v=>same(v,value))?items.filter(v=>!same(v,value)):items)
+    };
+  }
+  function recoveryStore(key='pending') {
+    if(!['pending','codex_voice'].includes(key))throw Error('Unknown recording recovery key');
+    if(!window.indexedDB)return;
+    const db=captureDatabase();
     async function operation(mode,change){
       const value=await db();return new Promise((resolve,reject)=>{
         const tx=value.transaction('capture',mode),store=tx.objectStore('capture'),request=store.get(key);let result;
@@ -146,12 +176,36 @@ window.VoiceInput = (() => {
     };
   }
 
-  function mount({api, headers, getBinding, beforeOriginal, onOriginalAttempt=()=>{}, onOriginalDiscard=()=>{}, startRead=()=>undefined, onInput, onTiming=()=>{}, onTranscript=()=>{}, getReply=()=>undefined, getPlayback=()=>undefined, getCaptureQuestions=()=>undefined, canEditDraft=()=>false, getTranscriptionProfile=()=>undefined, canFinalizeOpenAIFile=()=>false, getVisual=()=>undefined, getFiles=()=>undefined, onFilesSent=()=>{}, onVisualSent=()=>{}, pauseAudio, onActivity=()=>{}, onLevel=()=>{}, getLevelSink=()=>undefined, unauthorized, telegram, onLocalDiscard=()=>{}}) {
+  function mount({api, headers, getBinding, beforeOriginal, onOriginalAttempt=()=>{}, onOriginalDiscard=()=>{}, startRead=()=>undefined, onInput, onTiming=()=>{}, onTranscript=()=>{}, getReply=()=>undefined, getPlayback=()=>undefined, getCaptureQuestions=()=>undefined, canEditDraft=()=>false, getTranscriptionProfile=()=>undefined, canFinalizeOpenAIFile=()=>false, getVisual=()=>undefined, getFiles=()=>undefined, onFilesSent=()=>{}, onVisualSent=()=>{}, pauseAudio, onActivity=()=>{}, onLevel=()=>{}, getLevelSink=()=>undefined, unauthorized, telegram, onLocalDiscard=()=>{}, onKept=()=>{}}) {
     const box=document.querySelector('#conversation-voice'), button=document.querySelector('#conversation-talk'),send=document.querySelector('#conversation-send');
     const discard=document.querySelector('#conversation-voice-discard'), check=document.querySelector('#conversation-voice-check');
     const state=document.querySelector('#conversation-voice-state'),save=document.querySelector('#conversation-voice-save'),review=document.querySelector('#conversation-recording-review');
     const remaining=document.querySelector('#conversation-voice-remaining');
     const OPENING_MILLIS=20000,CONTEXT_WAIT_MILLIS=750,RECORDING_MILLIS=120000,clock=()=>window.performance?.now?.()??Date.now();
+    const copies=keptStore(),kept=new Map();let keptBinding;
+    const written=value=>value.voice?.transcription?.capture_id===value.id;
+    const awaitsWords=value=>!written(value)&&['preparing','preparation_unconfirmed'].includes(value.phase);
+    function holding(items){kept.clear();for(const item of items)kept.set(item.id,item);}
+    async function releaseCopy(value){
+      const item=kept.get(value.id);
+      if(!item||!written(value)||item.audio_sha256!==value.voice.audio_sha256)return;
+      try{holding(await copies.release(item));onKept(value.id);}catch{}
+    }
+    // Each copy an earlier visit left is asked for once: its words may have come since.
+    async function restoreCopies(){
+      const binding=getBinding();if(!copies||!binding||keptBinding===binding)return;keptBinding=binding;
+      try{holding(await copies.list());}catch{return;}
+      for(const item of [...kept.values()]){
+        onKept(item.id);if(binding!==getBinding())return;
+        try{await releaseCopy(await api(window.GatewayClientV1.receipt(item.id)));}catch{}
+      }
+    }
+    async function offerCopy(item){
+      const name=`recording-${item.id}.${item.mime.includes('wav')?'wav':item.mime.includes('mp4')?'m4a':item.mime.includes('ogg')?'ogg':'webm'}`;
+      if(window.NativeFiles?.save)return window.NativeFiles.save(item.blob,name);
+      const url=window.URL.createObjectURL(item.blob),link=document.createElement('a');link.href=url;link.download=name;
+      document.body.append(link);link.click();link.remove();setTimeout(()=>window.URL.revokeObjectURL(url),10000);return true;
+    }
     const recovery=recoveryStore();let restoreBinding,restoring=false,continuousOwned=false,recoveryFree=false,lastConfirmed;
     let captureOriginal;
     function originalAttempt(value){if(captureOriginal?.id===value.id)captureOriginal.attempted=true;try{onOriginalAttempt({id:value.id,binding:value.binding});}catch{}}
@@ -331,6 +385,7 @@ window.VoiceInput = (() => {
       if(available && !supported())notice('Microphone unavailable in this browser. You can keep writing.',true);
       controls();
       if(available && recovery && getBinding() && restoreBinding!==getBinding() && !pending && phase==='idle')void restore();
+      if(available)void restoreCopies();
     }
     async function restore(){
       const binding=getBinding(),owned=generation;restoreBinding=binding;restoring=true;controls();
@@ -367,6 +422,8 @@ window.VoiceInput = (() => {
       lastConfirmed=value;
       onInput(value,frozen.focusVersion,observation);onVisualSent(frozen.visual);onFilesSent(frozen.files);pending=undefined;phase='idle';
       if(!frozen.avatarInterrupt||interruptionDelivered(value)){
+        // Its words are still to come: the copy stays until they are here.
+        if(copies&&!frozen.dictation&&awaitsWords(value))try{holding(await copies.keep(frozen));onKept(frozen.id);}catch{}
         try{await recovery?.remove(frozen);if(recovery)recoveryFree=(await recovery.list()).length===0;}catch{recoveryFree=false;}
       }
       const receipt=frozen.dictation&&!value.retired&&value.phase!=='retained_unsent'?'Edited message and originals saved.':value.phase==='foreground_captured'?'Voice original saved; its interpretation is pending. No work was started.':value.phase==='foreground'?'Voice original and interpretation saved in the foreground conversation.':value.phase==='answered'?'Recording and automatic transcript saved; answer recorded for the selected question.':value.retired?'This saved recording is no longer eligible to start work.':
@@ -381,6 +438,7 @@ window.VoiceInput = (() => {
       if(!continuousOwned&&recovery)void restore();
     }
     function observe(value,message) {
+      void releaseCopy(value);
       if(value.voice?.avatar_interrupt===true&&interruptionDelivered(value)&&recovery&&pending?.id!==value.id){
         const binding=getBinding();
         if(binding&&(!value.binding||value.binding===binding)){
@@ -682,13 +740,12 @@ window.VoiceInput = (() => {
     });
     save?.addEventListener('click',async()=>{
       if(!pending || uploading || !window.URL?.createObjectURL)return;
-      const frozen=pending,name=`recording-${frozen.id}.${frozen.mime.includes('wav')?'wav':frozen.mime.includes('mp4')?'m4a':frozen.mime.includes('ogg')?'ogg':'webm'}`;
+      const frozen=pending;
       if(window.NativeFiles?.save){
-        try {const saved=await window.NativeFiles.save(frozen.blob,name);if(pending===frozen)notice(saved?'Recording copy saved. The original is kept; nothing was resent.':'Save cancelled. The recording is kept; nothing was sent.',true);}
+        try {const saved=await offerCopy(frozen);if(pending===frozen)notice(saved?'Recording copy saved. The original is kept; nothing was resent.':'Save cancelled. The recording is kept; nothing was sent.',true);}
         catch(error){if(pending===frozen)notice(error.message||'Could not save a copy. The recording is kept.',true);}return;
       }
-      const url=window.URL.createObjectURL(frozen.blob),link=document.createElement('a');link.href=url;link.download=name;
-      document.body.append(link);link.click();link.remove();setTimeout(()=>window.URL.revokeObjectURL(url),10000);
+      void offerCopy(frozen);
       notice('Recording copy offered for download. Check its saved status or retry the same original; nothing was resent.',true);
     });
     async function checkStatus(automatic=false){
@@ -721,7 +778,7 @@ window.VoiceInput = (() => {
     window.addEventListener('online',()=>scheduleStatus(true));
     window.addEventListener('nativecapturebackground',()=>{clearStatusTimer();deactivate();});
     window.addEventListener('pagehide',()=>{clearStatusTimer();deactivate();});telegram?.onEvent?.('deactivated',()=>{clearStatusTimer();deactivate();});
-    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
+    controls();return {pauseEditing,editDraft,continueEditing,configure,reset,deactivate,observe,keepsCopy:id=>kept.has(id),saveCopy:async id=>{const item=kept.get(id);if(!item)throw Error('This recording is no longer on this device.');return offerCopy(item);},submit,ownsSend,hold,startConversation:()=>liveAvailable&&liveMode==='prepared'&&start(true),retainContinuous,reviewNativeContinuous,prepareReconnect,releaseContinuous,commitContinuous,reviewContinuous,continuousOwner,canStartNative:()=>!!recovery&&!restoring&&!ownsSend(),canStartContinuous:(openai=false)=>!!recovery&&recoveryFree&&available&&(openai?openaiLiveAvailable:liveAvailable&&liveMode==='prepared')&&supported()&&!restoring&&!ownsSend(),syncControls:syncSend};
   }
   return {mount,recoveryStore};
 })();

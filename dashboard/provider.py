@@ -1639,6 +1639,25 @@ class Provider:
         prefix = 'input retry-human ' if paired is True else 'input retry '
         return self.input_now(self.presentation(prefix+json.dumps({**body, 'id':ident})))
 
+    def conversation_voice_again(self, ident, body):
+        """Ask for one new transcription of a retained clip, for the failure the person saw.
+
+        Gateway decides: the same request twice transcribes once, and one it
+        cannot take now comes back with its reason and nothing consumed.
+        """
+        self.input_id(ident)
+        if (not isinstance(body, dict) or set(body) != {'binding', 'audio_sha256', 'asked'}
+                or any(not isinstance(body[key], str) or not re.fullmatch('[a-f0-9]{64}', body[key])
+                       for key in ('binding', 'audio_sha256'))
+                or type(body['asked']) is not int or not 0 <= body['asked'] < 2**32):
+            raise ValueError('Select one saved recording and the failure it is for')
+        if self.presentation('input voice capabilities').get('voice_again') != 'v1':
+            raise ProviderUnavailable('This Gateway does not transcribe a saved recording again')
+        value = self.decorate_input(self.presentation('input voice recover '+json.dumps({**body, 'id':ident, 'again':True})))
+        value['instructions'] = self.input_instructions(value)
+        self.retire_voice_capture(value)
+        return value
+
     @staticmethod
     def check_capture_questions(value):
         import re
