@@ -2363,11 +2363,143 @@ fn the_way_back_waits_for_a_project_and_takes_no_other_request() {
     assert!(s.core.left_for_earlier() && s.core.project_work(&c("s")).is_empty());
     // The same request offered again is the one it has.
     assert_eq!(ask(&mut s, 2, Some("alpha"), "the next one"), two);
-    // This release is wanted again before it left: nothing stands for them.
+    // This release is wanted again before it left: nothing stands for them,
+    // and what waits is of its project again.
     goes(&mut s, &link, None);
-    assert_eq!(read_before(&path), [in_main(2, "submitting")]);
-    s.serve(&main, "done");
+    assert_eq!(read_before(&path), []);
+    assert!(waits(&s, &main), "the parent took a project's request");
+    assert_eq!(ask(&mut s, 2, Some("alpha"), "the next one"), two);
+    let (turn, inputs, project) = begin(&mut s, &alpha);
+    assert_eq!((inputs.len(), project.unwrap().id.as_str()), (1, "alpha"));
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "done");
     assert_eq!(s.outcome_of(&two), "settled");
+}
+
+/// A conversation that works for beta and keeps another for alpha leaves two
+/// requests of alpha for an earlier release: one begun by nobody, whatever
+/// that one wrote, and one that it took.
+fn left_two() -> (
+    tempfile::TempDir,
+    Sim,
+    [SessionId; 2],
+    Arc<Link>,
+    [OriginalId; 2],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let (mut s, first, link) = with_link(&path);
+    s.say("s", "words of before");
+    s.serve(&first, "said before");
+    let (main, _) = moved(&mut s, &first, "beta");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, ..) = begin(&mut s, &alpha);
+    goes(&mut s, &link, Some(2));
+    let waiting = [2, 3].map(|n| ask(&mut s, n, Some("alpha"), &format!("work {n}")));
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "ruled");
+    all_rest(&mut s, &[&main, &alpha]);
+    s.advance(10);
+    assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
+    let there = [
+        in_main(1, "answered"),
+        in_main(2, "queued"),
+        in_main(3, "queued"),
+    ];
+    assert_eq!(read_before(&path), there);
+    (dir, s, [main, alpha], link, waiting)
+}
+
+/// The turn that takes these requests is of alpha, each is given once, and the
+/// parent, which works for beta, gets none.
+fn only_alpha_takes(
+    s: &mut Sim,
+    main: &SessionId,
+    alpha: &SessionId,
+    requests: &[(u32, &OriginalId)],
+) {
+    let mut given = Vec::new();
+    while given.len() < requests.len() {
+        let (turn, inputs, project) = begin(s, alpha);
+        let project = project.expect("the context of a project");
+        assert_eq!(
+            (project.id.as_str(), project.revision.as_deref()),
+            ("alpha", Some("alpha-0"))
+        );
+        given.extend(inputs.iter().map(|i| i.text.clone()));
+        call(s, alpha, Some(&turn), report(ReportState::Done, ""));
+        s.complete(alpha, &turn, "ruled");
+        s.advance(10);
+    }
+    assert!(waits(s, main), "the parent took a project's request");
+    assert!(waits(s, alpha), "it was given again");
+    for (n, id) in requests {
+        let text = format!("work {n}");
+        assert_eq!(
+            given.iter().filter(|t| t.contains(&text)).count(),
+            1,
+            "{given:?}"
+        );
+        assert_eq!(
+            &ask(s, *n, Some("alpha"), &text),
+            *id,
+            "it is known by its key"
+        );
+        assert_eq!(s.outcome_of(id), "settled");
+    }
+}
+
+#[test]
+fn a_way_back_that_is_cancelled_returns_each_request_to_its_project() {
+    let (_dir, mut s, [main, alpha], link, [two, three]) = left_two();
+    goes(&mut s, &link, None);
+    only_alpha_takes(&mut s, &main, &alpha, &[(2, &two), (3, &three)]);
+}
+
+/// The same with a stop in between. The earlier release that served meanwhile
+/// writes a request again without what it does not know, and began another one:
+/// that one is not done again.
+#[test]
+fn a_store_that_served_an_earlier_release_returns_only_what_nobody_began() {
+    for took in [false, true] {
+        let (dir, s, _, _, [two, three]) = left_two();
+        drop(s);
+        let path = dir.path().join("core.sqlite");
+        if took {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let write = |id: &OriginalId, change: &str| {
+                let sql =
+                    format!("UPDATE docs SET body = {change} WHERE kind = 'original' AND id = ?1");
+                assert_eq!(db.execute(&sql, [&id.0]).unwrap(), 1);
+            };
+            write(&two, "json_remove(body, '$.project')");
+            write(
+                &three,
+                "json_set(json_remove(body, '$.project'), '$.phase', json('{\"phase\": \"answered\"}'), '$.obligation', json('null'))",
+            );
+        }
+        let link = Arc::new(Link::default());
+        let config = CoreConfig {
+            successor: Some(link),
+            ..with(3)
+        };
+        let mut s = Sim::with(config, Store::open(&path).unwrap(), caps());
+        let t = s.t();
+        s.core.serves_again(t).unwrap();
+        s.drain();
+        let main = s.obs().conversations[0].session.clone().unwrap();
+        s.boot(&main);
+        let alpha = up(&mut s, "alpha");
+        s.advance(10);
+        if took {
+            only_alpha_takes(&mut s, &main, &alpha, &[(2, &two)]);
+            assert_eq!(ask(&mut s, 3, Some("alpha"), "work 3"), three);
+            assert!(waits(&s, &main) && waits(&s, &alpha), "it was done twice");
+        } else {
+            only_alpha_takes(&mut s, &main, &alpha, &[(2, &two), (3, &three)]);
+        }
+    }
 }
 
 /// Requests that never cease in two projects do not hold it for ever: the

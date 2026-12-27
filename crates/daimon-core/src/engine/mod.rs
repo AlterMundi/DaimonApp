@@ -57,7 +57,7 @@ use crate::ids::{
 use crate::model::{
     Attempt, Audience, BindingState, Consultation, ConsultationState, Conversation,
     ConversationProject, Delivery, DeliveryKind, DeliveryState, Goal, Hold, ModuleRecord, Original,
-    Phase, ProgressText, ResolveAction, Session, Surface, TopicCreation, Turn,
+    Phase, ProgressText, ProjectMark, ResolveAction, Session, Surface, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -352,6 +352,16 @@ pub struct ConformanceRecord {
     pub passed_at: Timestamp,
 }
 
+/// Where a request of a project's conversation is of, while an earlier release
+/// has it. Apart from the request, which that release writes again without what
+/// it does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeftThere {
+    pub original: OriginalId,
+    pub conversation: ConversationId,
+    pub project: Option<ProjectMark>,
+}
+
 /// Everything the core stores.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
@@ -360,6 +370,9 @@ pub(crate) struct State {
     pub projects: BTreeMap<ConversationId, ConversationProject>,
     /// What stands in an earlier release for their requests is written.
     pub given_back: bool,
+    /// The requests that nobody began and that an earlier release was left in
+    /// the parent's queue: where each one is of.
+    pub left_there: BTreeMap<OriginalId, LeftThere>,
     pub sessions: BTreeMap<SessionId, Session>,
     pub originals: BTreeMap<OriginalId, Original>,
     pub attempts: BTreeMap<AttemptId, Attempt>,
@@ -855,6 +868,9 @@ impl State {
         for p in decode::<ConversationProject>(store, "conversation_project")? {
             state.projects.insert(p.conversation.clone(), p);
         }
+        for l in decode::<LeftThere>(store, "left_there")? {
+            state.left_there.insert(l.original.clone(), l);
+        }
         for s in both::<Session>(store, "session")? {
             state.sessions.insert(s.id.clone(), s);
         }
@@ -1004,6 +1020,7 @@ impl State {
         match kind {
             "conversation" => enc(self.conversations.get(&ConversationId::new(id))),
             "conversation_project" => enc(self.projects.get(&ConversationId::new(id))),
+            "left_there" => enc(self.left_there.get(&OriginalId::new(id))),
             "session" => enc(self.sessions.get(&SessionId::new(id))),
             "original" => match id.strip_suffix(STANDS) {
                 Some(id) => enc(self.stand_in(id).as_ref()),
@@ -1270,11 +1287,11 @@ impl Core {
                 id: id.clone(),
                 body: self.state.body(kind, id)?,
             });
-            // One that went from a project's conversation to its parent's
-            // is in one place.
-            if split && *kind == "original" && apart.is_none() {
+            // One that went from a project's conversation to its parent's, or
+            // back, is in one place.
+            if split && *kind == "original" {
                 docs.push(DocWrite {
-                    kind: "project_original",
+                    kind: apart.map_or("project_original", |_| "original"),
                     id: id.clone(),
                     body: None,
                 });

@@ -3,11 +3,12 @@
 //! there. So it is a crossing like any other, at rest, and open work of a
 //! project is not rest: it goes on here, named, until it ends. A request that
 //! nobody began is not that work. It crosses with the conversation, which has
-//! it in its own queue there. Nothing is cut, and none but a person's order
+//! it in its own queue there, and returns to its project before this release
+//! serves again ([`Core::comes_back`]). Nothing is cut, and none but a person's order
 //! closes what does not end ([`Core::close_projects`]).
 
-use super::Core;
 use super::commission::{is_reminder, outside_request};
+use super::{Core, LeftThere};
 use crate::error::CoreError;
 use crate::ids::{ConversationId, OriginalId, Timestamp};
 use crate::model::{
@@ -91,33 +92,62 @@ impl Core {
         if matches!(self.way(), Way::Back) && self.crossing_waits().is_none() {
             self.leave_for_earlier();
         } else if self.config.successor.is_some() {
-            self.stand_ins(false);
+            self.comes_back();
         }
     }
 
-    /// This release serves here again.
+    /// This release serves here again. Called before anything is dispatched.
     ///
     /// # Errors
     /// The store's.
     pub fn serves_again(&mut self, now: Timestamp) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.stand_ins(false);
+            core.comes_back();
             Ok(())
         })
+    }
+
+    /// Takes away what was left for an earlier release. A request that still
+    /// nobody began goes to the conversation of its project, with the key it is
+    /// known by. One that was begun there is of whoever began it.
+    fn comes_back(&mut self) {
+        self.stand_ins(false);
+        for (id, left) in std::mem::take(&mut self.state.left_there) {
+            self.dirty.insert(("left_there", id.0.clone()));
+            let there = self.state.originals.get(&id).cloned();
+            let there =
+                there.filter(|o| self.unbegun(o) && self.state.is_child(&left.conversation));
+            if let Some(mut o) = there {
+                o.project = left.project;
+                self.moves(o, left.conversation);
+            }
+        }
+    }
+
+    /// Puts a request in the queue of another conversation of its family.
+    fn moves(&mut self, mut o: Original, to: ConversationId) {
+        if let Some(key) = &o.dedup {
+            let was = (o.conversation.clone(), key.clone());
+            self.state.dedup.remove(&was);
+        }
+        o.conversation = to;
+        self.store_original(o);
     }
 
     fn leave_for_earlier(&mut self) {
         let all = self.state.originals.values();
         let waits = all.filter(|o| self.state.is_child(&o.conversation) && self.unbegun(o));
         let waits: Vec<Original> = waits.cloned().collect();
-        for mut o in waits {
+        for o in waits {
+            let left = LeftThere {
+                original: o.id.clone(),
+                conversation: o.conversation.clone(),
+                project: o.project.clone(),
+            };
+            self.dirty.insert(("left_there", o.id.0.clone()));
+            self.state.left_there.insert(o.id.clone(), left);
             let to = self.address_of(&o.conversation);
-            if let Some(key) = &o.dedup {
-                let was = (o.conversation.clone(), key.clone());
-                self.state.dedup.remove(&was);
-            }
-            o.conversation = to;
-            self.store_original(o);
+            self.moves(o, to);
         }
         self.stand_ins(true);
     }

@@ -27,6 +27,16 @@ X5. this release is tried, does not start, and gives no answer about the way
     alert and one message in the Topic, whose answer is lost, and opens on the
     earlier one once there is an answer. Only with an earlier launcher that
     knows of it (`Silent` in its releases.py).
+X6. as X4, and the ledger takes nothing when a person closes: the Topic is left
+    stopped, that is said, and nobody is told anything. Run again once it does,
+    whoever asked is told once, and the earlier one serves.
+X7. a project's commission ends and the entry is killed before its answer is in
+    the ledger. The earlier one does not serve until it is; the answer comes
+    once, and nothing is done again.
+X8. a person's message is passed on to a project while this release is tried,
+    which then does not open. What was begun is not left behind in silence: the
+    Topic is stopped with its alert, a person closes the work, and the earlier
+    one serves. The message is not done again, and what became of it is told.
 
 usage: project_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
 """
@@ -49,7 +59,7 @@ import own_manager  # noqa: E402
 import project_conversations as kept  # noqa: E402
 from harness import run  # noqa: E402
 from j_files import BIN, wait  # noqa: E402
-from project_checks import given  # noqa: E402
+from project_checks import given, records  # noqa: E402
 
 OLD = pathlib.Path(sys.argv[3]).resolve()
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -321,6 +331,97 @@ def closed_by_a_person(route):
         assert len([o for o in alpha.observe()['originals'] if 'it does not start' in o['text']]) == 1
 
 
+@contextlib.contextmanager
+def ledger_full(topic):
+    """The ledger takes no answer meanwhile, for a write that fails and not for one that waits."""
+    path = json.loads((topic.at / 'entry.json').read_text())['flag_store']
+
+    def does(sql):
+        with contextlib.closing(sqlite3.connect(path, timeout=30)) as db, db:
+            db.execute(sql)
+    does("CREATE TRIGGER of_this_test BEFORE INSERT ON obligation_events BEGIN SELECT RAISE(ABORT, 'full'); END")
+    try:
+        yield
+    finally:
+        does('DROP TRIGGER of_this_test')
+
+
+def not_told_yet(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        kept.ask(alpha, 'Judge', 'alpha-net', 'slow=600000+reply=One')
+        wait('the ruling', lambda: f'{judge.key}#alpha-net' in kept.live(judge), 40)
+        topic.breaks_now()
+        assert topic.use('earlier', by='later').returncode == 0
+        topic.kill()
+        wait('the refusal', lambda: topic.record().get('refused'), 120)
+        told = lambda: [o for o in alpha.observe()['originals'] if 'it does not start' in o['text']]  # noqa: E731
+        with ledger_full(topic):
+            for _ in range(2):
+                done = topic.act('later', 'close-projects', 'judge', 'it does not start')
+                assert done.returncode and 'run this again' in done.stdout + done.stderr, done
+                assert topic.ctl('show', '-p', 'ActiveState', '--value', topic.unit.name) in ('inactive', 'failed') and not told()
+        done = topic.act('later', 'close-projects', 'judge', 'it does not start')
+        assert done.returncode == 0, done
+        topic.serves('earlier')
+        wait('who asked is told', told, 60)
+        kept.ask(alpha, 'Judge', None, 'report=done:closed+reply=After')
+        kept.back(alpha, 'After')
+        assert len(told()) == 1 and not kept.returns(alpha, 'One'), told()
+
+
+def killed_before_it_is_written(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        kept.ask(alpha, 'Judge', 'alpha-net', 'slow=8000+report=done:closed+reply=One')
+        wait('the ruling', lambda: f'{judge.key}#alpha-net' in kept.live(judge), 40)
+        with ledger_full(topic):
+            wait('its turn ends', lambda: not kept.live(judge), 40)
+            assert topic.use('earlier', by='later').returncode == 0
+            topic.kill()
+            until = time.monotonic() + 30
+            while time.monotonic() < until:
+                assert topic.record().get('ran') != 'earlier' and not kept.returns(alpha, 'One'), topic.record()
+                time.sleep(0.5)
+        kept.back(alpha, 'One')
+        topic.serves('earlier')
+        kept.ask(alpha, 'Judge', None, 'report=done:closed+reply=After')
+        kept.back(alpha, 'After')
+        given_ = [p for p in project_prompts(judge) if 'reply=One' in p]
+        assert len(kept.returns(alpha, 'One')) == 1 and len(given_) == 1, given_
+
+
+def project_prompts(node):
+    return [t for r in records(node) for t in kept.texts(r)]
+
+
+def tried_with_a_project(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, _alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root), first='earlier') as topic:
+        topic.serves('earlier')
+        assert topic.use('later', by='earlier').returncode == 0
+        wait('it is tried', lambda: topic.health().get('running') == 'later' and topic.record().get('trying'), 60)
+        judge.say('Hold the second door [fixture:consult=own,about=alpha-net,consulted_do=slow=600000,reply=Passed on]')
+        wait('the project works', lambda: f'{judge.key}#alpha-net' in kept.live(judge), 40)
+        topic.breaks_now()
+        assert topic.record().get('opened') == 'earlier', 'it opened before this could look'
+        topic.kill()
+        wait('it is stopped', lambda: (topic.record().get('refused') or {}).get('stopped'), 120)
+        assert 'open work' in topic.record()['refused']['why'], topic.record()
+        alerts = [p for p in map(json.loads, topic.alerts.read_text().splitlines()) if 'open work' in p['summary']]
+        assert len({p['incident_id'] for p in alerts}) == 1, alerts
+        done = topic.act('later', 'close-projects', 'judge', 'the new one does not open')
+        assert done.returncode == 0, done
+        topic.serves('earlier')
+        judge.say('And now [fixture:reply=after it]')
+        wait('its answer', lambda: 'after it' in given(judge), 60)
+        said = [o['text'] for o in judge.observe()['originals'] if 'the new one does not open' in o['text']]
+        times = [sum('Hold the second door' in t for t in kept.texts(r)) for r in records(judge)]
+        assert len(said) == 1 and given(judge).count('Passed on') == 1 and max(times) == 1, (said, times)
+
+
 def silent(route):
     with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, _alpha), tempfile.TemporaryDirectory() as root, \
             Topic(judge, pathlib.Path(root), first='earlier') as topic:
@@ -393,4 +494,7 @@ if __name__ == '__main__':
          ('X2 the same, killed before it crosses, codex', lambda: there_and_back('codex', True)),
          ('X3 a project whose file is lost keeps the Topic from opening, and is still there', lambda: lost('codex')),
          ('X4 one that does not start: a person closes its projects, and the earlier one serves', lambda: closed_by_a_person('claude-agent-sdk')),
+         ('X6 closed by a person while the ledger takes nothing: it says so, and run again who asked is told once', lambda: not_told_yet('codex')),
+         ('X7 killed before the answer of a project is written: it is written once before the earlier one serves', lambda: killed_before_it_is_written('claude-agent-sdk')),
+         ('X8 work of a project that a release began while it was tried is not lost in silence, nor done again', lambda: tried_with_a_project('codex')),
          *([('X5 one that does not start and says nothing: the Topic is told once, and is not left stopped', lambda: silent('codex'))] if knows else [])])
