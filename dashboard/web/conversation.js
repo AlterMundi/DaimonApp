@@ -1061,6 +1061,7 @@ window.Conversation = (() => {
       if(contextUnavailable(route))return `#${route.label}: Your message is saved. Claude Code could not recover the earlier context it needs.`;
       if(route.subscription_limit)return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
       if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[route.phase]||"control outcome retained.");
+      if(route.phase==="cancelled"&&route.new_core===true)return `#${route.label}: sent to this session. Work may continue.`;
       return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[route.phase]||"route retained; inspect its current state.");
     }
     const commandPanel=$("#conversation-commands"), commandList=$("#conversation-commands-list");

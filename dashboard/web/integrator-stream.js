@@ -123,7 +123,9 @@
           if (!original) continue;
           if (d.native_accepted === true) { original.native_accepted = true; continue; }
           if (event.source === "core_originals" && d.published === true) original.published = true;
-          if (typeof d.phase === "string") original.phase = d.phase;
+          // The new core took it: this engine settles it as cancelled, but it was
+          // sent and its answer comes from there.
+          if (typeof d.phase === "string") original.phase = d.phase === "cancelled" && d.new_core === true ? undefined : d.phase;
           const turn = key(d.local_turn);
           if (turn && original.turn !== turn) {
             original.turn = turn;

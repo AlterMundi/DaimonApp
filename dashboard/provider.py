@@ -801,6 +801,32 @@ class Provider:
             raise ValueError('Invalid conversation input identity')
         return ident
 
+    @staticmethod
+    def crossed(db, instructions):
+        """Of these cancelled instructions, those the new core took.
+
+        Gateway settles an original it hands to the new core as cancelled and
+        keeps the receipt in `new_core_journal`: it was sent, not withdrawn.
+        """
+        named = sorted({value for value in instructions if isinstance(value, str)})
+        if not named:
+            return set()
+        return {row[0] for row in db.execute(f'''SELECT id FROM interaction_instructions
+            WHERE id IN ({','.join('?' * len(named))}) AND phase='cancelled'
+              AND json_type(doc,'$.new_core_journal')='object'
+            ''', named)}
+
+    def mark_crossed(self, items):
+        """Tell an original's route to a conversation of the new core from a withdrawn one."""
+        routes = [route for item in items if isinstance(route := item.get('routing'), dict)
+                  and route.get('phase') == 'cancelled']
+        if routes:
+            with closing(readonly(self.receiver['db_path'])) as db:
+                crossed = self.crossed(db, [route.get('instruction') for route in routes])
+            for route in routes:
+                if route.get('instruction') in crossed:
+                    route['new_core'] = True
+
     def conversation_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63 - 1:
             raise ValueError('Invalid input history cursor')
@@ -810,11 +836,13 @@ class Provider:
         for item in page['items']:
             self.decorate_input(item,page.get('routing_choices'),page['entry_binding'],page['binding'])
             self.retire_voice_capture(item, page["entry_binding"])
+        self.mark_crossed(page['items'])
         return page
 
     def conversation_input_status(self, ident):
         value = self.decorate_input(self.presentation(f'input status {self.input_id(ident)}'))
         self.retire_voice_capture(value)
+        self.mark_crossed([value])
         return value
 
     def retire_voice_capture(self, value, entry_binding=None):
@@ -946,18 +974,28 @@ class Provider:
                     newest = rows[-1]['seq'] if rows else max(before - 1, 0)
                     later = db.execute('SELECT 1 FROM integrator_stream WHERE human_id=? AND seq>? LIMIT 1',
                                        (self.human, newest)).fetchone() is not None
+                docs = {}
+                for row in rows[:limit]:
+                    try:
+                        doc = json.loads(row['doc']) if row['doc'] is not None else None
+                    except ValueError:
+                        doc = None
+                    docs[row['seq']] = doc if isinstance(doc, dict) else None
+                settled = [docs[row['seq']] for row in rows[:limit] if docs[row['seq']]
+                           and row['source'] == 'interaction_instructions'
+                           and docs[row['seq']].get('phase') == 'cancelled']
+                crossed = self.crossed(db, [doc.get('instruction') for doc in settled])
+                for doc in settled:
+                    if doc.get('instruction') in crossed:
+                        doc['new_core'] = True
             except sqlite3.OperationalError:
                 raise ProviderUnavailable('Integrator stream unavailable') from None
         items = []
         for row in rows[:limit]:
-            try:
-                doc = json.loads(row['doc']) if row['doc'] is not None else None
-            except ValueError:
-                doc = None
             items.append({'seq': row['seq'], 'topic': topics.get(row['session_id']),
                           'session_id': row['session_id'], 'kind': row['kind'], 'source': row['source'],
                           'key': row['source_key'], 'at': row['at'], 'text': row['text'],
-                          'doc': doc if isinstance(doc, dict) else None})
+                          'doc': docs[row['seq']]})
         if before is not None:
             return {'schema': self.STREAM, 'items': items, 'after': newest, 'more': later,
                     'before': items[0]['seq'] if items else before, 'earlier': earlier}

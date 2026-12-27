@@ -286,6 +286,9 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                     (100, 2, 'reply', 'interaction_native_messages', 'n:t:f', '2026-12-07T10:00:04.000Z', 'Topic reply',
                      '{"local_turn":5}'),
                     (100, 99, 'status', 'turns', '9:completed', '2026-12-07T10:00:05.000Z', None, 'not json')]
+            db.executescript('''CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT);
+                INSERT INTO interaction_instructions VALUES('i-crossed','cancelled','{"new_core_journal":{"journal":"j"}}'),
+                    ('i-withdrawn','cancelled','{}'),('i-back','queued','{}');''')
             db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) '
                            'VALUES(?,?,?,?,?,?,?,?)', rows)
         topics = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
@@ -298,6 +301,19 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertIsNone(page['items'][4]['doc'])
         self.assertEqual((page['after'], page['more']), (6, False))
         self.assertEqual(self.local.stream(), page)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executemany('''INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,doc)
+                VALUES(100,2,'status','interaction_instructions',?,'2026-12-07T10:00:06.000Z',?)''',
+                [(name + ':cancelled', json.dumps({'instruction': name, 'phase': 'cancelled'}))
+                 for name in ('i-crossed', 'i-withdrawn', 'i-back')])
+        settled = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
+        self.assertEqual([item['doc'].get('new_core') for item in settled['items']], [True, None, None])
+        items = [{'routing': {'phase': 'cancelled', 'instruction': name}} for name in ('i-crossed', 'i-withdrawn')]
+        items += [{'routing': {'phase': 'accepted', 'instruction': 'i-crossed'}}, {'routing': None}, {}]
+        self.provider.mark_crossed(items)
+        self.assertEqual([(item.get('routing') or {}).get('new_core') for item in items], [True, None, None, None, None])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('DELETE FROM integrator_stream WHERE seq>6')
         after = self.client.get('/api/gateway/v1/stream?after=3', headers=self.owner).json()
         self.assertEqual([i['seq'] for i in after['items']], [4, 5, 6])
         self.assertEqual(self.local.stream(6), {'schema': 'daimon.gateway-stream/v1', 'items': [], 'after': 6, 'more': False})

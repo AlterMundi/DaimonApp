@@ -271,5 +271,19 @@ if(require.main===module)(async()=>{
     try{assert.equal(IntegratorStream.encargo('portable_handoff_input',text),'Encargo de #Harmonic Flow: Slice the v4 siren.');}
     finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
   }
+  // An original the new core took is settled as cancelled here: it was sent,
+  // and a later reply answers it. One withdrawn is still told as cancelled.
+  {
+    const j=journal();
+    j.original('b','crossed','To the new core',{channel:'conversation'});
+    j.instruction('b','crossed','queued');
+    const status=j.instruction('b','crossed','cancelled');
+    const first=()=>{const [item]=IntegratorStream.thread(j.events);return [item.pending,item.portable_phase,item.receipt];};
+    assert.deepEqual(first(),[false,'cancelled',undefined],'Withdrawn');
+    j.events.find(event=>event.seq===status).doc.new_core=true;
+    assert.deepEqual(first(),[false,undefined,'received'],'Sent, not answered yet');
+    j.add('b','reply','core_deliveries','100/100:7/d-1','Here is the answer',{delivery:'d-1',engine:'new',kind:'answer',local_turn:'t-1'});
+    assert.deepEqual(first(),[false,undefined,'done'],'Answered');
+  }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});
