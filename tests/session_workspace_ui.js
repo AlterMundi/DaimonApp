@@ -15,8 +15,8 @@ class Element{
   getBoundingClientRect(){return {top:0,bottom:0};}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows}={}){
-  const document={createElement:tag=>new Element(tag)},window={localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows,lang}={}){
+  const document={createElement:tag=>new Element(tag)},window={navigator:lang?{language:lang}:undefined,localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
   let observer;
   window.IntersectionObserver=class{
     constructor(callback){this.callback=callback;this.nodes=new Set();observer=this;}
@@ -520,5 +520,45 @@ if(require.main===module)(async()=>{
   stale.click();assert.equal(heard.length,2,'Leaving the topic retires its controls');
   const noPlayer=boot();await noPlayer.control.refresh('binding');noPlayer.byText('Busy work').click();await tick();
   assert.equal(noPlayer.all().filter(node=>node.className==='session-message-listen').every(node=>node.hidden),true,'Without the Listen permission no control is shown');
+
+  // Paused goal, sleeping topic with/without kept work (EN & ES), and a failed
+  // follow-up state/history read never hides already-loaded history.
+  {
+    const statesView=boot({sessionRows:row=>[
+      {...row('p','Paused topic',7),fresh:true,execution:'idle',goal_state:'paused',goal_revision:5},
+      {...row('sw','Sleeping waiting',8),fresh:false,execution:'queued',goal_state:'unknown',sleeping:true,waiting_count:2},
+      {...row('si','Sleeping quiet',9),fresh:false,execution:'unknown',goal_state:'unknown',sleeping:true,waiting_count:0},
+      {...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null},
+    ]});
+    await statesView.control.refresh('binding');
+    const stateOf=(v,title)=>v.rows().find(r=>r.children[0].textContent===title).children[1].textContent;
+    assert(stateOf(statesView,'Paused topic').includes('Goal paused'),stateOf(statesView,'Paused topic'));
+    assert(stateOf(statesView,'Sleeping waiting').includes('Asleep')&&stateOf(statesView,'Sleeping waiting').includes('waiting to open'),
+      stateOf(statesView,'Sleeping waiting'));
+    assert(!stateOf(statesView,'Sleeping waiting').includes('Waiting to start'),stateOf(statesView,'Sleeping waiting'));
+    assert.equal(stateOf(statesView,'Sleeping quiet'),'◌ Asleep');
+    // Spanish copy for the same states.
+    const esView=boot({lang:'es-AR',sessionRows:row=>[
+      {...row('p','Tema pausado',7),fresh:true,execution:'idle',goal_state:'paused',goal_revision:5},
+      {...row('sw','Tema dormido',8),fresh:false,execution:'queued',goal_state:'unknown',sleeping:true,waiting_count:1},
+      {...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null},
+    ]});
+    await esView.control.refresh('binding');
+    assert(stateOf(esView,'Tema pausado').includes('Objetivo pausado'),stateOf(esView,'Tema pausado'));
+    assert(stateOf(esView,'Tema dormido').includes('Dormido')&&stateOf(esView,'Tema dormido').includes('abrir'),
+      stateOf(esView,'Tema dormido'));
+    // Once history has loaded, a failed state or follow-up history read keeps
+    // the loaded messages visible and never says "Conversation unavailable".
+    statesView.byText('Paused topic').click();await tick();
+    assert(statesView.root.textContent.includes('Retained answer'));
+    statesView.failHistory(503);
+    statesView.failWorkspace(true);
+    await statesView.control.refresh('binding');await tick();
+    statesView.control.observeSubmission(statesView.reference(7));await tick();
+    const log=statesView.all().find(n=>n.className==='session-messages');
+    assert(log.children.some(box=>box.textContent.includes('Retained answer')),'Loaded history stays visible');
+    const histStatus=statesView.all().find(n=>n.className==='session-history-status');
+    assert(!histStatus.textContent.includes('Conversation unavailable'),histStatus.textContent);
+  }
   console.log('Session workspace: exact reply, pin/expand/Back, stale generation, late history, technical view, audio and grant loss passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

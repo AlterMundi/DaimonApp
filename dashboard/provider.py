@@ -17,7 +17,7 @@ import threading
 import time
 import tomllib
 
-from scripts.activity_indicator import Native, Rollout, linked_child, readonly, timestamp, read_topic_inventory, topic_activity_inventory, pending_requests, goal_recovery_state, read_owner_json, inventory_source
+from scripts.activity_indicator import Native, Rollout, linked_child, readonly, timestamp, read_topic_inventory, topic_activity_inventory, pending_requests, goal_recovery_state, read_owner_json, inventory_source, read_core_states
 from scripts.speech_render import sync_directory
 from .media_retention import RetentionUnavailable
 from .private_state import read_json
@@ -372,6 +372,15 @@ class Provider:
             raise ProviderUnavailable('Command list unavailable')
         return {key: result[key] for key in ('harness', 'available', 'native')}
 
+    def _core_states(self, db):
+        ef = self.receiver.get('engine_flag') or {}
+        return read_core_states(
+            db,
+            flag_store=ef.get('store') or self.config.get('flag_store'),
+            core_state_root=self.config.get('core_state_root'),
+            old_engine_off=ef.get('old_engine_off'),
+        )
+
     def session_workspace(self):
         """All owned session metadata, without opening native/model processes."""
         self.assert_binding()
@@ -380,8 +389,8 @@ class Provider:
         portable_status={}
         try:
             selected=self.presentation('input workspace')
-        except ProviderUnavailable:
-            selected=None  # Older readers retain the metadata-only workspace.
+        except (ProviderUnavailable, TimeoutError, OSError):
+            selected=None  # Older or slow readers retain the metadata-only workspace.
         if selected is not None:
             if selected.get('schema')!='daimon.session-destinations/v1' or not isinstance(selected.get('items'),list):
                 raise ProviderUnavailable('Session destination receipt unavailable')
@@ -411,7 +420,9 @@ class Provider:
         from .session_view import result_revision
         directory=self.config.get('activity_state_dir')
         with closing(readonly(self.receiver['db_path'])) as db:
-            inventory=read_topic_inventory(db,Path(directory)/'topics.json') if directory else topic_activity_inventory(db,{})
+            core_states=self._core_states(db)
+            inventory=(read_topic_inventory(db,Path(directory)/'topics.json',core_states=core_states)
+                       if directory else topic_activity_inventory(db,{},core_states=core_states))
             # Archived sessions (#1561) stay in the store but leave the default list.
             archived=set()
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_archive'").fetchone():
@@ -445,33 +456,48 @@ class Provider:
             items=[]
             for row in owned:
                 chat,topic=map(int,row['key'].split(':'))
-                requests=pending_requests(db,chat,topic,self.human) if row.get('native') else None
+                is_core=row.get('engine')=='new'
+                requests=None if is_core else (pending_requests(db,chat,topic,self.human) if row.get('native') else None)
                 ident=self.identity({'id':row['session'],'chat_id':chat,'thread_id':topic,'codex_thread_id':row['native']})
                 available=results_available.get(row['key'])
                 latest_result=db.execute('''SELECT m.item_id FROM interaction_native_messages m
                     JOIN turns t ON t.id=m.local_turn WHERE t.session_id=? AND m.native_thread=?
                     AND COALESCE(m.phase,'final_answer') IN ('final_answer','final')
-                    ORDER BY m.rowid DESC LIMIT 1''', (row['session'],row['native'])).fetchone() if available else None
+                    ORDER BY m.rowid DESC LIMIT 1''', (row['session'],row['native'])).fetchone() if available and not is_core else None
                 is_entry=chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id']
-                runtime=runtime_view(entry_runtime if is_entry else runtimes.get(row['key']))
-                observation=portable_status.get(row['key'])
-                portable_view=isinstance(observation,dict) and observation.get('session')==row['session']
-                if portable_view:
-                    execution=observation.get('execution')
-                    sampled=observation.get('observed_at')
-                    selected_runtime=runtime_view(observation.get('runtime'))
-                    if execution not in ('working','idle','queued') or type(sampled) not in (int,float) or not math.isfinite(sampled) or not selected_runtime:
-                        raise ProviderUnavailable('Invalid portable session observation')
-                    runtime=selected_runtime
-                    row={**row,'execution':execution,'observed_at':sampled,'fresh':True,
-                         'goal_state':'unknown','waiting_for_human':None,'tools_running':None,
-                         'error':None,'marker':'⚙' if execution=='working' else ''}
+                if is_core:
+                    runtime=runtime_view(row.get('runtime'))
+                    portable_view=False
+                    sleeping=False
+                    waiting_count=row.get('waiting_count')
+                else:
+                    runtime=runtime_view(entry_runtime if is_entry else runtimes.get(row['key']))
+                    observation=portable_status.get(row['key'])
+                    portable_view=isinstance(observation,dict) and observation.get('session')==row['session']
+                    if portable_view:
+                        execution=observation.get('execution')
+                        sampled=observation.get('observed_at')
+                        selected_runtime=runtime_view(observation.get('runtime'))
+                        if execution not in ('working','idle','queued') or type(sampled) not in (int,float) or not math.isfinite(sampled) or not selected_runtime:
+                            raise ProviderUnavailable('Invalid portable session observation')
+                        runtime=selected_runtime
+                        row={**row,'execution':execution,'observed_at':sampled,'fresh':True,
+                             'goal_state':'unknown','waiting_for_human':None,'tools_running':None,
+                             'error':None,'marker':'⚙' if execution=='working' else ''}
+                    sleeping=bool(row.get('sleeping'))
+                    waiting_count=row.get('waiting_count')
+                    if sleeping and portable_view and row['execution']=='queued':
+                        waiting_count=max(waiting_count or 0,1)
+                    if sleeping and (waiting_count or 0)>0 and row['execution'] not in ('working','running'):
+                        row={**row,'execution':'queued'}
                 items.append({'id':ident,'topic_ref':self.logical_topic_ref(self.human,row['session'],chat,topic),
                     'runtime':runtime,'audio_key':row['key'],'title':row['title_summary'] or 'Untitled session',
                     # Two sources until no topic of this being runs on the old engine:
                     # then the observed one goes away and the stream's stays.
                     'last_activity_at':max((at for at in (row['last_observed_conversation_at'],told.get(row['session'])) if at),default=None),'observed_at':row['observed_at'],
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
+                    'goal_revision':row.get('goal_revision'),'engine':row.get('engine','old'),
+                    'sleeping':sleeping,'waiting_count':waiting_count,
                     'human_action_pending':bool(requests and requests['pending']) or row['waiting_for_human'] is True,
                     'results_review':'unknown','result_available':available,'destination':destinations.get(row['key']),
                     # The stream has its conversation: it can be read without a destination.
@@ -545,12 +571,16 @@ class Provider:
         expected=next((row.get('harness') for row in profile.get('targets',[])
                        if profile.get('chat_id')==selected['chat_id']
                        and row.get('topic_id')==selected['thread_id']),None)
+        key=f"{selected['chat_id']}:{selected['thread_id']}"
+        with closing(readonly(self.receiver['db_path'])) as db:
+            core_states=self._core_states(db)
+        if key in core_states['new_owners']:
+            return expected if expected in portable_harnesses else None
         try:
             receipt=self.presentation('input workspace')
-        except ProviderUnavailable:
-            if expected in portable_harnesses:raise
-            return None
-        key=f"{selected['chat_id']}:{selected['thread_id']}"
+        except (ProviderUnavailable, TimeoutError, OSError):
+            # A slow or failed state read must not hide a history that can still be read.
+            return expected if expected in portable_harnesses else None
         portable=receipt.get('portable_status',{})
         if not isinstance(portable,dict):
             raise ProviderUnavailable('Portable routing inventory changed')
@@ -690,7 +720,9 @@ class Provider:
             selected.setdefault(f"{profile['chat_id']}:{int(selector[1:])}",str(target['label'])[:128])
         directory=self.config.get('activity_state_dir')
         with closing(readonly(self.receiver['db_path'])) as db:
-            inventory=read_topic_inventory(db,Path(directory)/'topics.json') if directory else topic_activity_inventory(db,{})
+            core_states=self._core_states(db)
+            inventory=(read_topic_inventory(db,Path(directory)/'topics.json',core_states=core_states)
+                       if directory else topic_activity_inventory(db,{},core_states=core_states))
             owned={item['key']:item for item in inventory['items'] if item['human']==self.human}
             quota=observed_codex_weekly(db,directory)
             items=[]

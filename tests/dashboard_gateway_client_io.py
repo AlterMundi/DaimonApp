@@ -513,6 +513,141 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         with self.assertRaises(ValueError):
             self.local.topic_history(rows[2], before='stale')
 
+    def test_core_topic_state_sleeping_and_history_survives_failed_state_read(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import time
+        from scripts.activity_indicator import atomic_json, inventory_source, readonly
+        # Set up a flag store bound to self.db, with topic 100:7 owned by the new core,
+        # topic 100:9 owned by the new core (unreachable), and topic 100:10 sleeping with a kept original.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''INSERT INTO sessions VALUES
+                (4,100,9,100,'old-9',0,'Core Silent',0,''),
+                (5,100,10,100,'old-10',0,'Sleeping Topic',0,'');
+                CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,session_id INTEGER,phase TEXT,doc TEXT);
+                INSERT INTO interaction_instructions VALUES
+                    ('stale-7',2,'queued','{"target_execution":{"harness":"claude"}}'),
+                    ('kept-10',5,'queued','{"target_execution":{"harness":"claude"}}');''')
+        state_root = self.root / 'local-state'
+        (state_root / 'daimon-engine-flag').mkdir(parents=True)
+        flag_path = state_root / 'daimon-engine-flag' / 'flag.sqlite'
+        with closing(sqlite3.connect(flag_path)) as flag, flag:
+            flag.executescript('''CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL);
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, applied INTEGER DEFAULT 0);''')
+            flag.execute("INSERT INTO meta VALUES('old_store', ?)", (json.dumps(str(self.db)),))
+            flag.execute("INSERT INTO meta VALUES('old_engine_off', 'true')")
+            flag.executemany("INSERT INTO owners VALUES(?, 'new')", [('100:7',), ('100:9',)])
+        now = time.time()
+        recent_ms = int((now - 20) * 1000)
+        reset_at = int(now) + 3600
+        hits = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self_h):
+                hits.append(self_h.path)
+                body = json.dumps({
+                    'ok': True,
+                    'topic': {
+                        'conversation': '100:7', 'harness': 'claude', 'model': 'claude-opus-5-6',
+                        'effort': 'high', 'execution': 'working', 'work_started_at': int((now - 45) * 1000),
+                        'queued': 0, 'goal_state': 'active', 'goal_revision': 12,
+                        'tools_running': True, 'stopped': False, 'error': False,
+                        'last_conversation_at': recent_ms,
+                        'usage': {'weekly_available_percent': 55.0, 'weekly_resets_at': reset_at},
+                    },
+                }).encode()
+                self_h.send_response(200)
+                self_h.send_header('Content-Type', 'application/json')
+                self_h.send_header('Content-Length', str(len(body)))
+                self_h.end_headers()
+                self_h.wfile.write(body)
+            def log_message(self_h, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for name, cid, port in (('t7', '100:7', server.server_address[1]), ('t9', '100:9', 1)):
+            d = state_root / f'daimon-{name}'
+            d.mkdir(parents=True)
+            (d / 'entry.json').write_text(json.dumps({
+                'conversation': {'id': cid, 'harness': 'claude'},
+                'status': f'127.0.0.1:{port}', 'flag_store': str(flag_path),
+            }))
+        activity_dir = self.root / 'activity'
+        activity_dir.mkdir(mode=0o700)
+        with closing(readonly(self.db)) as db:
+            src = inventory_source(db)
+        atomic_json(activity_dir / 'topics.json', {
+            'schema': 'telecodex.topic-observations/v1', 'source': src, 'connected': True,
+            'observations': {
+                '100:7': {'native': 'worker', 'human': 100, 'execution': 'idle', 'goal_state': 'blocked',
+                          'observed_at': now, 'last_conversation_at': now - 864000},
+                '100:9': {'native': 'old-9', 'human': 100, 'execution': 'idle', 'goal_state': 'blocked',
+                          'observed_at': now, 'last_conversation_at': now - 864000},
+            },
+        })
+        self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1}
+        self.config['activity_state_dir'] = str(activity_dir)
+        self.config['core_state_root'] = str(state_root)
+        # Old Gateway portable_status falsely says 100:7 is queued with goal_state unknown.
+        def ws_presentation(command):
+            if command.startswith('input topic-projects '):
+                raise ProviderUnavailable('No topic projects')
+            if command == 'input workspace':
+                return {
+                    'schema': 'daimon.session-destinations/v1', 'items': [],
+                    'portable_status': {
+                        '100:7': {'session': 2, 'execution': 'queued', 'observed_at': now,
+                                  'runtime': {'harness': 'codex', 'model': 'old-model'}},
+                        '100:10': {'session': 5, 'execution': 'queued', 'observed_at': now,
+                                   'runtime': {'harness': 'claude', 'model': 'claude-opus-5-5'}},
+                    },
+                }
+            return self.presentation(command)
+        with patch.object(self.provider, 'presentation', side_effect=ws_presentation):
+            ws = self.client.get('/api/interaction/sessions', headers=self.owner).json()
+            rooms = self.provider.topic_rooms(
+                next(r['topic_ref'] for r in ws['sessions'] if r['audio_key'] == '100:7'),
+                include_projects=True,
+            )['rooms'][0]
+        # Core reader cached for a few seconds -> second view (topic_rooms) reused the first read.
+        self.assertEqual(len(hits), 1)
+        by_key = {row['audio_key']: row for row in ws['sessions']}
+        # 100:7 shows core state, NOT stale portable_status queued or old Codex thread blocked.
+        self.assertEqual((by_key['100:7']['execution'], by_key['100:7']['goal_state'],
+                          by_key['100:7']['goal_revision'], by_key['100:7']['fresh']),
+                         ('working', 'active', 12, True))
+        self.assertEqual(by_key['100:7']['runtime']['model'], 'claude-opus-5-6')
+        self.assertEqual(by_key['100:7']['runtime']['weekly_available_percent'], 55.0)
+        self.assertEqual(rooms['work']['execution'], 'working')
+        # 100:9 unreachable core -> unknown and not fresh, never old thread's blocked/idle.
+        self.assertEqual((by_key['100:9']['execution'], by_key['100:9']['goal_state'], by_key['100:9']['fresh']),
+                         ('unknown', 'unknown', False))
+        self.assertIsNone(by_key['100:9']['runtime'])
+        # 100:10 sleeping in old engine with kept original.
+        self.assertTrue(by_key['100:10']['sleeping'])
+        self.assertEqual(by_key['100:10']['waiting_count'], 1)
+        # When old Gateway state read times out (12 s limit), session_workspace AND session_view history still load!
+        native = self.root / 'native'
+        (native / 'sessions').mkdir(parents=True)
+        rollout = native / 'sessions' / 'old-10.jsonl'
+        rollout.write_text(
+            json.dumps({'type': 'session_meta', 'payload': {'id': 'old-10'}}) + '\n'
+            + json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': 'History survived state timeout'}]}}) + '\n'
+        )
+        with closing(sqlite3.connect(native / 'state_5.sqlite')) as ndb, ndb:
+            ndb.execute('CREATE TABLE threads(id TEXT,rollout_path TEXT,archived INTEGER)')
+            ndb.execute('INSERT INTO threads VALUES(?,?,0)', ('old-10', str(rollout)))
+        self.provider.native_home = native
+        with patch.object(self.provider, 'presentation', side_effect=TimeoutError('12s limit')):
+            ws_timeout = self.client.get('/api/interaction/sessions', headers=self.owner)
+            self.assertEqual(ws_timeout.status_code, 200, ws_timeout.text)
+            hist = self.client.get('/api/interaction/sessions/' + by_key['100:10']['id'], headers=self.owner)
+            self.assertEqual(hist.status_code, 200, hist.text)
+            self.assertEqual(hist.json()['items'][0]['text'], 'History survived state timeout')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -221,3 +221,60 @@ fn both_holds_are_shown() {
     );
     assert!(!held_words(Timestamp(0), Some("it tries"), false).contains("loop brake"));
 }
+
+#[test]
+fn topic_snapshot_projects_goal_revision_model_effort_and_usage() {
+    let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let c = config(root.path());
+    let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+    let mut core = daimon_core::Core::open(store, crate::core_config(&c), Timestamp(1_000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+    let conv = ConversationId::new("100:1");
+    let person = crate::human(&c);
+    let reports = started(&c, "h");
+    let state = root.path().join("adapter");
+    std::fs::create_dir_all(&state).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        state.join("model.json"),
+        json!({"harness": "h", "model": "one-2", "effort": "high"}).to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let now = Timestamp(1_796_000_000_000);
+    std::fs::write(
+        state.join("usage.json"),
+        json!({"harness": "h", "windows": [
+            {"minutes": 300, "used_percent": 20.0, "resets_at": 1_796_003_600, "seen_at": 1_795_999_990},
+            {"minutes": 10_080, "used_percent": 35.5, "resets_at": 1_796_090_000, "seen_at": 1_795_999_990}
+        ]})
+        .to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    core.human_goal(
+        Timestamp(3_000),
+        &conv,
+        daimon_core::engine::HumanGoal::Set("ship it".into()),
+        person.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let ts = core.topic_status(&conv).unwrap_or_else(|| panic!("no topic"));
+    let snap = super::topic_snapshot(&ts, now, &c, &reports, &Chosen::default());
+    assert_eq!(snap["conversation"], "100:1");
+    assert_eq!(snap["harness"], "h");
+    assert_eq!(snap["model"], "one-2");
+    assert_eq!(snap["effort"], "high");
+    assert_eq!(snap["execution"], "idle");
+    assert_eq!(snap["goal_state"], "active");
+    assert_eq!(snap["goal_revision"], 1);
+    assert_eq!(snap["tools_running"], false);
+    assert_eq!(snap["usage"]["session_available_percent"], 80.0);
+    assert_eq!(snap["usage"]["weekly_available_percent"], 64.0);
+
+    core.stop(Timestamp(4_000), &conv, &person)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let ts_paused = core.topic_status(&conv).unwrap_or_else(|| panic!("no topic"));
+    let snap_paused = super::topic_snapshot(&ts_paused, now, &c, &reports, &Chosen::default());
+    assert_eq!(snap_paused["goal_state"], "paused");
+    assert_eq!(snap_paused["stopped"], true);
+}

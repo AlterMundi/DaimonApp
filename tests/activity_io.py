@@ -1545,5 +1545,215 @@ class TopicActivityIO(unittest.TestCase):
         self.assertFalse((state / 'messages.json').exists())
 
 
+class CoreTopicStateIO(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temporary.name)
+        self.path = self.root / 'bridge.sqlite'
+        self.database = sqlite3.connect(self.path)
+        self.database.row_factory = sqlite3.Row
+        self.database.executescript('''CREATE TABLE users(tg_user_id INTEGER,allowed INTEGER);
+            INSERT INTO users VALUES(100,1);
+            CREATE TABLE sessions(id INTEGER,chat_id INTEGER,thread_id INTEGER,
+                creator_user_id INTEGER,codex_thread_id TEXT,force_fresh_thread INTEGER,session_title TEXT);
+            CREATE TABLE turns(id INTEGER PRIMARY KEY,session_id INTEGER,from_user_id INTEGER,started_at TEXT,
+                status TEXT,execution_harness TEXT);
+            CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,session_id INTEGER,phase TEXT,doc TEXT);
+            CREATE TABLE bot_state(key TEXT,value TEXT);
+            INSERT INTO sessions VALUES
+                (1,100,7,100,'old-thread-7',0,'Moved active'),
+                (2,100,8,100,'old-thread-8',0,'Moved paused'),
+                (3,100,9,100,'old-thread-9',0,'Moved silent'),
+                (4,100,10,100,'old-thread-10',0,'Old engine'),
+                (5,100,11,100,'old-thread-11',0,'Sleeping kept');
+            INSERT INTO turns VALUES(1,1,100,'2026-12-01T00:00:00Z','completed','codex');
+            INSERT INTO interaction_instructions VALUES
+                ('stale-core-q',1,'queued','{"target_execution":{"harness":"claude"}}'),
+                ('sleep-kept-q',5,'queued','{"target_execution":{"harness":"claude"}}');''')
+        self.database.commit()
+        self.state_root = self.root / 'local-state'
+        (self.state_root / 'daimon-engine-flag').mkdir(parents=True)
+        self.flag_path = self.state_root / 'daimon-engine-flag' / 'flag-rewrite.sqlite'
+        with sqlite3.connect(self.flag_path) as flag:
+            flag.executescript('''CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
+                    revision INTEGER DEFAULT 1, position INTEGER DEFAULT 0, changed_at INTEGER DEFAULT 0);
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+                    entry TEXT, kind TEXT, dedup TEXT, payload TEXT, at INTEGER, taken_by TEXT, applied INTEGER DEFAULT 0);''')
+            flag.execute("INSERT INTO meta VALUES('old_store', ?)", (json.dumps(str(self.path)),))
+            flag.execute("INSERT INTO meta VALUES('old_engine_off', 'false')")
+            flag.executemany("INSERT INTO owners(conversation, engine) VALUES(?, 'new')",
+                             [('100:7',), ('100:8',), ('100:9',)])
+            flag.commit()
+        self.now = time.time()
+        self.snapshot = {'schema': 'telecodex.topic-observations/v1',
+                         'source': activity.inventory_source(self.database), 'connected': True,
+                         'observations': {
+                             '100:7': {'native': 'old-thread-7', 'human': 100, 'goal_state': 'blocked',
+                                       'execution': 'idle', 'observed_at': self.now,
+                                       'last_conversation_at': self.now - 13 * 86400},
+                             '100:8': {'native': 'old-thread-8', 'human': 100, 'goal_state': 'complete',
+                                       'execution': 'working', 'observed_at': self.now,
+                                       'last_conversation_at': self.now - 10 * 86400},
+                             '100:9': {'native': 'old-thread-9', 'human': 100, 'goal_state': 'blocked',
+                                       'execution': 'idle', 'observed_at': self.now,
+                                       'last_conversation_at': self.now - 9 * 86400},
+                             '100:10': {'native': 'old-thread-10', 'human': 100, 'goal_state': 'active',
+                                        'execution': 'working', 'observed_at': self.now,
+                                        'last_conversation_at': self.now - 60},
+                         }}
+        self.servers = []
+
+    def tearDown(self):
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+        self.database.close()
+        self.temporary.cleanup()
+
+    def serve_core(self, name, conv_id, routes, *, delay=0.0):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self_h):
+                if delay:
+                    time.sleep(delay)
+                answer = routes.get(self_h.path)
+                if answer is None:
+                    self_h.send_response(404)
+                    self_h.end_headers()
+                    return
+                body = json.dumps(answer).encode()
+                self_h.send_response(200)
+                self_h.send_header('Content-Type', 'application/json')
+                self_h.send_header('Content-Length', str(len(body)))
+                self_h.end_headers()
+                self_h.wfile.write(body)
+            def log_message(self_h, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.servers.append(server)
+        port = server.server_address[1]
+        entry_dir = self.state_root / f'daimon-{name}'
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        (entry_dir / 'entry.json').write_text(json.dumps({
+            'conversation': {'id': conv_id, 'name': name, 'harness': 'claude'},
+            'status': f'127.0.0.1:{port}',
+            'flag_store': str(self.flag_path),
+            'app_stream': {'store': str(self.path)},
+        }))
+        return port
+
+    def test_core_topics_override_old_thread_and_unreachable_core_never_holds_list(self):
+        recent_ms = int((self.now - 30) * 1000)
+        reset_at = int(self.now) + 7200
+        # Core 100:7 serves compact /v1/health topic status (active goal + running turn + tools + runtime).
+        self.serve_core('active', '100:7', {
+            '/v1/health': {
+                'ok': True,
+                'topic': {
+                    'conversation': '100:7',
+                    'harness': 'claude',
+                    'model': 'claude-opus-5-6',
+                    'effort': 'high',
+                    'execution': 'working',
+                    'work_started_at': int((self.now - 90) * 1000),
+                    'queued': 0,
+                    'goal_state': 'active',
+                    'goal_revision': 43,
+                    'tools_running': True,
+                    'stopped': False,
+                    'error': False,
+                    'last_conversation_at': recent_ms,
+                    'usage': {
+                        'weekly_available_percent': 62.0,
+                        'weekly_resets_at': reset_at,
+                        'session_available_percent': 80.0,
+                        'session_resets_at': reset_at,
+                    },
+                },
+            },
+        })
+        # Core 100:8 is an older release without health.topic -> falls back to /v1/observe (paused goal).
+        self.serve_core('paused', '100:8', {
+            '/v1/health': {'ok': True, 'harness': {'harness': 'codex'}},
+            '/v1/observe': {
+                'conversations': [{'id': '100:8', 'harness': 'codex', 'stopped': False,
+                                   'stop_state': None, 'failed_opens': 0, 'failures_held': None}],
+                'goals': [{'conversation': '100:8', 'status': 'paused', 'revision': 5}],
+                'turns': [],
+                'originals': [{'conversation': '100:8', 'outcome': 'settled',
+                               'author': {'kind': 'human', 'id': '100'},
+                               'receipts': {'reception': recent_ms}}],
+                'deliveries': [],
+            },
+        })
+        # Core 100:9 hangs for 2.5 s -> exceeds 0.4 s timeout, must become unknown & not fresh without delaying the list.
+        self.serve_core('silent', '100:9', {'/v1/health': {'ok': True}}, delay=2.5)
+        started = time.monotonic()
+        core_states = activity.read_core_states(self.database, core_state_root=self.state_root,
+                                                timeout=0.4, cache_ttl=0)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5, 'Parallel short timeout prevents a hanging core from holding the list')
+        view = activity.topic_activity_inventory(self.database, self.snapshot, now=self.now,
+                                                 core_states=core_states)
+        items = {row['key']: row for row in view['items']}
+        # 100:7: active goal + running turn from core, NOT old thread's blocked/idle/13d-old date or stale queued.
+        t7 = items['100:7']
+        self.assertEqual((t7['engine'], t7['fresh'], t7['execution'], t7['goal_state'], t7['goal_revision']),
+                         ('new', True, 'working', 'active', 43))
+        self.assertTrue(t7['tools_running'])
+        self.assertIsNone(t7['waiting_for_human'])
+        self.assertEqual(t7['runtime']['model'], 'claude-opus-5-6')
+        self.assertEqual(t7['runtime']['effort'], 'high')
+        self.assertEqual(t7['runtime']['harness'], 'claude')
+        self.assertEqual(t7['runtime']['weekly_available_percent'], 62.0)
+        self.assertAlmostEqual(t7['last_observed_conversation_at'], recent_ms / 1000.0, places=2)
+        # 100:8: older core entry via /v1/observe -> paused goal rev 5, idle, fresh, no invented model/tools.
+        t8 = items['100:8']
+        self.assertEqual((t8['engine'], t8['fresh'], t8['execution'], t8['goal_state'], t8['goal_revision']),
+                         ('new', True, 'idle', 'paused', 5))
+        self.assertIsNone(t8['tools_running'])
+        self.assertIsNone(t8['waiting_for_human'])
+        self.assertEqual(t8['runtime'], {'harness': 'codex'})
+        # 100:9: core did not answer -> unknown, not fresh, never old thread's blocked/idle.
+        t9 = items['100:9']
+        self.assertEqual((t9['engine'], t9['fresh'], t9['execution'], t9['goal_state'], t9['goal_revision']),
+                         ('new', False, 'unknown', 'unknown', None))
+        self.assertIsNone(t9['last_observed_conversation_at'])
+        self.assertIsNone(t9['runtime'])
+        # 100:10: old-engine Topic unchanged.
+        t10 = items['100:10']
+        self.assertEqual((t10['fresh'], t10['execution'], t10['goal_state']), (True, 'working', 'active'))
+        # Counts reflect core active_goal (100:7) + old active_goal (100:10) = 2, and 100:9 is unknown.
+        self.assertEqual(view['counts']['active_goal'], 2)
+        # Telegram activity status text for core Topic uses core state, never old thread.
+        card7 = activity.core_status_line(core_states['states']['100:7'], self.now)
+        self.assertIn('Working', card7)
+        self.assertIn('Goal · active', card7)
+        self.assertIn('Tools running', card7)
+        card9 = activity.core_status_line(core_states['states'].get('100:9'), self.now)
+        self.assertIn('unavailable', card9.lower())
+
+    def test_sleeping_old_engine_topic_reports_kept_originals_when_old_engine_off(self):
+        with sqlite3.connect(self.flag_path) as flag:
+            flag.execute("UPDATE meta SET value='true' WHERE key='old_engine_off'")
+            flag.execute("INSERT INTO journal(conversation, applied) VALUES('100:11', 0)")
+            flag.commit()
+        core_states = activity.read_core_states(self.database, core_state_root=self.state_root,
+                                                timeout=0.4, cache_ttl=0)
+        view = activity.topic_activity_inventory(self.database, self.snapshot, now=self.now,
+                                                 core_states=core_states)
+        items = {row['key']: row for row in view['items']}
+        # 100:11 sleeps with kept originals (1 in flag journal + 1 queued in old store).
+        self.assertTrue(items['100:11']['sleeping'])
+        self.assertEqual(items['100:11']['waiting_count'], 2)
+        # 100:10 sleeps with nothing kept.
+        self.assertTrue(items['100:10']['sleeping'])
+        self.assertEqual(items['100:10']['waiting_count'], 0)
+        # 100:7 is owned by the new core -> never sleeping, never counts old store's stale queued row.
+        self.assertFalse(items['100:7']['sleeping'])
+
+
 if __name__ == '__main__':
     unittest.main()

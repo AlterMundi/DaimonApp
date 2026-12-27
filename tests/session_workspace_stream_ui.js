@@ -457,5 +457,22 @@ if(require.main===module)(async()=>{
     Date.now=clock;
     assert.deepEqual(asked.map(ids=>ids.length),[128,128,128]);assert.equal(new Set(asked.flat()).size,300);
   }
+  // A failed state read after a core topic's stream history loaded never hides
+  // the history.
+  {
+    const c=journal(),topicId='9'.repeat(24);
+    c.add(topicId,'original','core_originals','o-1','Question in core',{channel:'telegram:9',role:'human',input_id:'o-1'});
+    c.add(topicId,'reply','core_deliveries','d-1','Core answer stays visible',{delivery:'d-1',engine:'new',kind:'answer',local_turn:'t-1'});
+    const v=boot({portableDeliveryText:label,streamPages:server(c.events)});
+    v.setSessions(v.getSessions().concat({...v.getSessions()[0],id:topicId,title:'Core Lab',
+      destination:null,latest_reply:null,view_available:true,fresh:true,execution:'idle',goal_state:'active',goal_revision:2}));
+    await v.control.refresh('binding');await settle();
+    v.byText('Core Lab').click();await settle();
+    assert.deepEqual(rendered(v).map(r=>r[1]),['Question in core','Core answer stays visible']);
+    v.failWorkspace(true);
+    await v.control.refresh('binding');v.advance(9000);await settle();
+    assert.deepEqual(rendered(v).map(r=>r[1]),['Question in core','Core answer stays visible']);
+    assert.equal(v.timeline.hidden,true,'History view remains open after state read failure');
+  }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});
