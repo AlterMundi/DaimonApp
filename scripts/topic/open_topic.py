@@ -497,23 +497,17 @@ class Host:
         ask = urllib.request.Request(f'{arg("api", "https://api.telegram.org")}/bot{token}/sendMessage', method='POST',
                                      data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
                                      headers={'Content-Type': 'application/json'})
-        try:
-            with urllib.request.urlopen(ask, timeout=20):
-                return 'said', None
-        except urllib.error.HTTPError as e:
-            body = e.read()
-            if e.code == 429:
-                try:
-                    seconds = max(1, int(json.loads(body)['parameters']['retry_after']))
-                except (ValueError, KeyError, TypeError):
-                    seconds = 60
-                self.flagged('bot-limited', bot, seconds)
-                return None, seconds
-            return ('gone' if e.code == 400 and b'thread not found' in body else None), None
-        except urllib.error.URLError as e:
-            return (None, 60) if isinstance(e.reason, (ConnectionRefusedError, socket.gaierror)) else ('said', None)
-        except OSError:
+        sent, code, body = releases.send(ask)
+        if code == 429:
+            try:
+                seconds = max(1, int(json.loads(body)['parameters']['retry_after']))
+            except (ValueError, KeyError, TypeError):
+                seconds = 60
+            self.flagged('bot-limited', bot, seconds)
+            return None, seconds
+        if sent is not False:
             return 'said', None
+        return (None, 60) if code is None else ('gone' if code == 400 and b'thread not found' in body else None, None)
 
     # ---- one Topic -----------------------------------------------------
 
