@@ -64,12 +64,13 @@ def action_input(name, inputs):
     check(isinstance(revision, str) and 0 < len(revision) <= 128
           and isinstance(key, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', key)
           and isinstance(args, dict), 400, 'invalid_tool_input')
+    check('topic' not in args, 400, 'topic_provenance_is_server_owned')
     hidden = args.get('hiddenOn', [])
     # A surface filter only hides on a known projection surface. Readers
     # (the grant) stay Home's single DAC decision.
     check(isinstance(hidden, list) and len(set(map(str, hidden))) == len(hidden)
           and all(value in SURFACES for value in hidden), 400, 'invalid_surface_filter')
-    return {'expectedRevision': revision, 'idempotencyKey': key, 'args': args}
+    return {'expectedRevision': revision, 'idempotencyKey': key, 'args': dict(args)}
 
 
 class HomePublisher:
@@ -98,8 +99,9 @@ class HomePublisher:
         except (ProviderUnavailable, OSError, sqlite3.Error):
             raise Refusal(503, 'receiving_unavailable') from None
         check(authorized, 403, 'paired_human_unavailable')
-        check(any(self.provider.identity(row) == topic for row in rows), 409, 'topic_changed')
-        return topic
+        matches = [row for row in rows if self.provider.identity(row) == topic]
+        check(len(matches) == 1, 409, 'topic_changed')
+        return matches[0]
 
     def authenticate(self, header, topic):
         check(self.enabled, 404, 'home_publisher_not_configured')
@@ -119,8 +121,7 @@ class HomePublisher:
         # The grant names one topic. Another topic on the same host is refused
         # before any Home request, even for the same being.
         check(secrets.compare_digest(str(grant.get('topic')), topic), 403, 'wrong_topic')
-        self.owned_topic(topic)
-        return grant
+        return self.owned_topic(topic)
 
     def enroll(self, topic, output, seconds, label='Home publisher'):
         check(self.enabled, 404, 'home_publisher_not_configured')
@@ -171,7 +172,15 @@ class HomePublisher:
     def binding(self):
         try:
             value = read_json(self.binding_path)
-        except (OSError, ValueError):
+            if isinstance(value, dict) and set(value) == {'schema', 'base', 'home', 'actor', 'credential_file'}:
+                credential = Path(value.pop('credential_file'))
+                if not credential.is_absolute():
+                    raise ValueError('Home publisher credential file must be absolute')
+                native = read_json(credential)
+                if not isinstance(native, dict) or set(native) != {'actor', 'token'} or native['actor'] != value['actor']:
+                    raise ValueError('Home publisher credential actor does not match its binding')
+                value['token'] = native['token']
+        except (OSError, TypeError, ValueError):
             value = None
         check(isinstance(value, dict) and set(value) == {'schema', 'base', 'home', 'actor', 'token'}
               and value['schema'] == BINDING and all(isinstance(value[key], str) and value[key]
@@ -208,7 +217,7 @@ class HomePublisher:
         return value
 
     def call(self, header, topic, name, inputs):
-        self.authenticate(header, topic)
+        selected = self.authenticate(header, topic)
         body = action_input(name, inputs)
         binding = self.binding()
         identity = self.http(binding, '/access/self')
@@ -217,6 +226,18 @@ class HomePublisher:
               409, 'publisher_binding_mismatch')
         if body is None:
             return {'topic': topic, 'home': self.http(binding, '/resources/' + quote(binding['home'], safe=''))}
+        chat, thread = selected.get('chat_id'), selected.get('thread_id')
+        if name == 'publish' and type(chat) is int and type(thread) is int and thread > 0:
+            topic_key = f'{chat}-{thread}'
+            if re.fullmatch(r'-?[0-9]{1,20}-[1-9][0-9]{0,19}', topic_key):
+                try:
+                    schema = self.http(binding, '/schemas/publish')
+                except Refusal as error:
+                    if error.status != 404:
+                        raise
+                    schema = {}
+                if isinstance(schema, dict) and isinstance(schema.get('properties'), dict) and 'topic' in schema['properties']:
+                    body['args']['topic'] = topic_key
         # Re-check the grant and topic generation immediately before the write.
         self.authenticate(header, topic)
         result = self.http(binding, '/actions/' + ACTIONS[name], {'target': binding['home'], **body})

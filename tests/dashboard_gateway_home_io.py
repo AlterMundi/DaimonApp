@@ -175,6 +175,11 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         entries = self.home_get('/resources/pair-home', 'Ada')['data']['publications']
         entry, = [e for e in entries if e['title'] == 'Topic note']
         self.assertEqual((entry['author'], entry['hiddenOn']), ('Muse', ['holodeck']))
+        if 'topic' in self.home_get('/schemas/publish', 'Ada')['properties']:
+            self.assertEqual(entry['topic'], '100-7')
+            self.assertEqual(saved['result']['result']['topic'], '100-7')
+        else:
+            self.assertNotIn('topic', entry)
         # Home's one DAC decision admits the reader; the surface filter only hides.
         self.assertIn('Topic note', self.surface('publications'))
         self.assertNotIn('Topic note', self.surface('house-publications'))
@@ -212,6 +217,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                 reason='publisher_credential_required')
         attempt(self.worker, headers, 'surface', {'kind': 'note', 'title': 'x', 'content': 'x', 'readers': [],
                                                  'hiddenOn': ['television']}, 400, 'invalid_surface_filter')
+        attempt(self.worker, headers, 'forged-provenance', {'kind': 'note', 'title': 'x', 'content': 'x',
+                 'readers': [], 'topic': '-100-8'}, 400, 'topic_provenance_is_server_owned')
         attempt(self.worker, headers, 'unknown-reader', {'kind': 'note', 'title': 'x', 'content': 'x',
                                                         'readers': ['Stranger']}, 400, 'home_invalid')
         self.bind('Ada')  # A binding for the paired human is not the being's publisher.
@@ -337,6 +344,21 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         with self.assertRaises(Refusal):
             self.publisher.enroll(foreign, self.root / 'foreign.json', 3600)
         self.assertFalse((self.root / 'foreign.json').exists())
+
+    def test_private_native_credential_is_referenced_and_actor_checked(self):
+        native = self.root / 'native.json'
+        native.write_text(json.dumps({'actor': 'Muse', 'token': self.tokens['Muse']}))
+        native.chmod(0o600)
+        self.binding.write_text(json.dumps({'schema': 'dm.home-dac-publisher/v1', 'base': self.base,
+                                           'home': 'pair-home', 'actor': 'Muse',
+                                           'credential_file': str(native)}))
+        _, _, headers = self.enroll(self.worker)
+        api = '/api/gateway/v1/topics/' + self.worker + '/home'
+        self.assertEqual(self.client.get(api, headers=headers).status_code, 200)
+        native.write_text(json.dumps({'actor': 'Ada', 'token': self.tokens['Ada']}))
+        response = self.client.get(api, headers=headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['reason'], 'home_binding_unavailable')
 
 
 if __name__ == '__main__':
