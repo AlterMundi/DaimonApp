@@ -26,6 +26,9 @@
 //! - `relay_down`: its relay has not listened for a minute;
 //! - `entry_ends`: the entry ended and was started five times in an hour, of a
 //!   release that had opened ([`told_by_start`]);
+//! - `opening_refused`: the settings of projects or the store refuse the
+//!   start, until one serves; apart from `entry_ends`, which its starts bring
+//!   and which would hide the reason;
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
 //! - `harness_version`: the harness runs a version other than the one its
 //!   adapter was qualified with, by the adapter's own report. The turns run;
@@ -154,6 +157,7 @@ pub(crate) enum Kind {
     ReleaseRefused,
     RelayDown,
     EntryEnds,
+    OpeningRefused,
 }
 
 impl Kind {
@@ -170,6 +174,7 @@ impl Kind {
             Kind::ReleaseRefused => "release_refused",
             Kind::RelayDown => "relay_down",
             Kind::EntryEnds => "entry_ends",
+            Kind::OpeningRefused => "opening_refused",
         }
     }
 }
@@ -328,19 +333,21 @@ pub(crate) fn failing(
         .conversations
         .iter()
         .find(|c| c.id.as_str() == conversation);
+    // The conversations it keeps for projects too (#1784), each session by
+    // itself.
+    let kept: Vec<_> = (obs.projects.iter())
+        .filter(|p| p.parent.as_str() == conversation)
+        .collect();
     let mut finished: Vec<(&TurnView, &TurnResult, u64)> = obs
         .turns
         .iter()
-        .filter(|t| t.conversation.as_str() == conversation)
+        .filter(|t| of_its_own(obs, conversation, t))
         .filter_map(|t| Some((t, t.result.as_ref()?, t.finished_at?.0)))
         .collect();
     finished.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.id.cmp(&b.0.id)));
-    if let Some(why) = turns_failing(
-        &finished,
-        conv.and_then(|c| c.session.as_ref()),
-        state,
-        now_ms,
-    ) {
+    let sessions = conv.and_then(|c| c.session.as_ref()).into_iter();
+    let mut sessions = sessions.chain(kept.iter().filter_map(|p| p.session.as_ref()));
+    if let Some(why) = sessions.find_map(|s| turns_failing(&finished, s, state, now_ms)) {
         out.insert(Kind::TopicTurns, why);
     } else if conv.is_some_and(|c| c.failures_held.is_some()) {
         // The core holds it for its failed turns (#1833): the incident lasts
@@ -350,7 +357,8 @@ pub(crate) fn failing(
     if conv.is_some_and(|c| {
         c.failed_opens as usize >= FAILURE_STREAK
             || (state.active.contains_key(&Kind::SessionStart) && !c.serving)
-    }) {
+    }) || (kept.iter()).any(|p| p.failed_opens as usize >= FAILURE_STREAK)
+    {
         out.insert(Kind::SessionStart, "session_does_not_open".into());
     }
     if conv.is_some_and(|c| c.session_state == IDENTITY_FENCE) {
@@ -435,7 +443,7 @@ pub(crate) fn failing(
 /// neutral: they neither count nor end a streak.
 fn turns_failing(
     finished: &[(&TurnView, &TurnResult, u64)],
-    session: Option<&daimon_core::ids::SessionId>,
+    session: &daimon_core::ids::SessionId,
     state: &State,
     now_ms: u64,
 ) -> Option<String> {
@@ -446,7 +454,6 @@ fn turns_failing(
             .any(|(_, r, at)| *at > since && matches!(count(r), Count::Completed));
         return (!healed).then(|| "continuing".into());
     }
-    let session = session?;
     let mut fails = Vec::new();
     for (_, r, at) in finished
         .iter()
@@ -485,12 +492,20 @@ pub(crate) fn version(report: Option<&Value>, state: &State, on: Option<&str>) -
     }
 }
 
+/// Whether a turn is the conversation's, or of one it keeps for a project.
+fn of_its_own(obs: &Observation, conversation: &str, t: &TurnView) -> bool {
+    let kept = |p: &daimon_core::ProjectView| {
+        p.parent.as_str() == conversation && p.conversation == t.conversation
+    };
+    t.conversation.as_str() == conversation || obs.projects.iter().any(kept)
+}
+
 /// When the newest failure of the current session finished, or the core held
 /// the conversation for one.
 fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
     obs.turns
         .iter()
-        .filter(|t| t.conversation.as_str() == conversation)
+        .filter(|t| of_its_own(obs, conversation, t))
         .filter(|t| t.result.as_ref().and_then(failed).is_some())
         .filter_map(|t| t.finished_at.map(|f| f.0))
         .chain(
@@ -549,6 +564,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::EntryEnds => (
             format!("The entry of the new-core topic {name} keeps ending and is started again each time: {reason}. What runs when it ends is cut."),
             "Look at the log of its unit, daimon-NAME. The way back for all is `daimon-release use` of the release before. This ends once it has not happened so often for an hour.".into(),
+        ),
+        Kind::OpeningRefused => (
+            format!("The new-core topic {name} does not open: {reason}"),
+            "Put right what the reason names; the log of its unit, daimon-NAME, has it whole. It is started again each time and opens by itself then.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal: {}.", reason.lines().next().unwrap_or_default()),
@@ -1150,6 +1169,12 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, wh
     eprintln!("daimon-entry: the standing identity refuses the start: {why}");
     let why = "standing_identity_unreadable".into();
     unserved(config, a, flag, Kind::Identity, why);
+}
+
+/// The same where the settings of projects or the store refuse the start: it is
+/// started again and again, and no start of it lives to say why.
+pub(crate) fn opening_refused(config: &Config, a: &AlertsConfig, flag: &Flag, why: &str) {
+    unserved(config, a, flag, Kind::OpeningRefused, why.into());
 }
 
 /// `daimon-entry not-opened CONFIG WHY`: `start-topic` leaves the Topic

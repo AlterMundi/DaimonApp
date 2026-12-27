@@ -6,6 +6,9 @@
                               before its crossing, it runs what it ran
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
+daimon-release close-projects TOPIC REASON  closes what is open for projects in one Topic, for what does not end or cannot be waited for, and starts it on the release
+                              of `current`. By hand, of a person. Its entry is stopped and nothing is asked of it: the release that ran last closes it in
+                              the store, cut and with the reason, and whoever asked is told. A Topic that was closed stays so
 
 What serves is named by one link, `current`; there is no list, request nor other release for one Topic."""
 import concurrent.futures
@@ -25,6 +28,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
 
 RECORD = 'v1-acceptance-record.json'
+NOT_TOLD = 3  # of `daimon-entry close-projects`: it is closed, and not all of who asked was told
 
 
 def whole(release):
@@ -133,6 +137,43 @@ def reload(units):
         subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True, timeout=120, start_new_session=True)
 
 
+def close_projects(name, why):
+    at = releases.STATE / f'daimon-{name}'
+    if not re.fullmatch(r'[A-Za-z0-9][\w-]*', name) or not why.strip() or not (at / 'core/core.sqlite').exists():
+        sys.exit(f'{name}: no such Topic here, or no reason given. Nothing changed')
+    with open(at / 'switch.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f'{name}: another act on this Topic goes on. Nothing changed')
+        kept, starts = releases.record(at), ctl('is-enabled', at.name) not in ('disabled', 'not-found', '')
+        wrote = kept.get('ran') or kept.get('opened') or releases.current()[0]
+        if starts:  # what is cut from here is started again by the next act on it, or the next tick of open_topic.py (deploy-topic.sh)
+            releases.put(at / 'stopping', 'restart\n')
+        try:
+            subprocess.run(['systemctl', '--user', 'stop', at.name], check=True, capture_output=True, text=True, timeout=200)
+            if (is_ := releases.state(at.name)) != 'down':
+                raise OSError(f'its entry is not down ({is_})')
+            done = releases.entry(wrote, 'close-projects', at / 'entry.json', '--reason', why, tmp=at)
+            code, said = done.returncode, (done.stdout if done.returncode == 0 else done.stderr).strip()[-2000:]
+        except (OSError, subprocess.SubprocessError) as e:
+            code, said = 1, f'{type(e).__name__}: {e}'
+        print(f'{name}: {said}', flush=True)
+        if code == NOT_TOLD:  # an earlier release would not tell it
+            (at / 'stopping').unlink(missing_ok=True)
+            sys.exit(f'{name} is left stopped, as its next release would not tell who asked: run this again')
+        if code == 0 and (over := {k: v for k, v in kept.items() if k not in ('refused', 'trying', 'silent')}) != kept:
+            releases.keep(at, over)  # what held it is over: `current` is tried again
+        if starts:
+            again = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).resolve().parent / 'deploy-topic.sh'), '--again', name], capture_output=True, text=True,
+                                   timeout=600, pass_fds=(lock.fileno(),),
+                                   env={**os.environ, 'DAIMON_CORE_RELEASES': str(releases.RELEASES), 'DAIMON_TOPIC_LOCK_FD': str(lock.fileno())})
+            print((again.stdout + again.stderr).strip()[-500:])
+            code = code or again.returncode
+    if code:
+        sys.exit(f'{name}: not all of it was done')
+
+
 def ctl(*args):
     return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=30).stdout.strip()
 
@@ -198,6 +239,8 @@ if __name__ == '__main__':
     match sys.argv[1:]:
         case ['use', release]:
             use(release)
+        case ['close-projects', name, why]:
+            close_projects(name, why)
         case ['status', *more] if more in ([], ['--json']):
             status(bool(more))
         case _:

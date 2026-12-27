@@ -20,13 +20,20 @@
 //!   SESSION --reason TEXT [--session ID]`, `daimon-entry cd CONFIG PATH
 //!   [--session ID]`: the same requests to the running entry of a config,
 //!   found by its `ready_file`.
+//! - `daimon-entry close-projects CONFIG --reason TEXT`: closes what is open in
+//!   the conversations kept for projects ([`daimon_core::Core::close_projects`]),
+//!   by a person's order, for an earlier release that is to serve. It works on
+//!   the store, holding the place of the entry, which must not run: nothing is
+//!   asked of one that may not answer. Sent again it closes and says what is
+//!   left. `scripts/topic/daimon-release close-projects` stops the entry first
+//!   and starts it again.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use daimon_core::CoreError;
 use daimon_core::host::{Host, HostHandle};
-use daimon_core::ids::{ConversationId, SessionId};
+use daimon_core::ids::{ConversationId, SessionId, Timestamp};
+use daimon_core::{Core, CoreError};
 use serde_json::{Value, json};
 
 use crate::http;
@@ -119,6 +126,7 @@ pub(crate) fn serve(
 /// Does it, in one operation of the host's thread: the sessions as they are
 /// then, with what was done.
 fn act(host: &mut Host, conv: &ConversationId, asked: Asked) -> Result<Value, CoreError> {
+    let now = daimon_core::ids::Timestamp::now();
     let (Asked::Bind { seen, .. } | Asked::Cd { seen, .. }) = &asked else {
         return list(host, conv);
     };
@@ -137,8 +145,7 @@ fn act(host: &mut Host, conv: &ConversationId, asked: Asked) -> Result<Value, Co
         }
         Asked::Cd { workspace, .. } => {
             host.core.check_relocate(conv)?;
-            host.core
-                .relocate(daimon_core::ids::Timestamp::now(), conv, workspace)?;
+            host.core.relocate(now, conv, workspace)?;
         }
         Asked::List => {}
     }
@@ -184,6 +191,7 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
         let how = match name {
             "bind" => "bind <config.json> --to SESSION --reason TEXT [--session ID]",
             "cd" => "cd <config.json> PATH [--session ID]",
+            "close-projects" => "close-projects <config.json> --reason TEXT",
             _ => "sessions <config.json>...",
         };
         (2, format!("usage: daimon-entry {how}"))
@@ -192,6 +200,15 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
     if name == "sessions" {
         let all = args.iter().map(|c| ask(c, "/v1/sessions", &json!({})));
         return Ok(all.collect::<Result<Vec<_>, _>>()?.join("\n"));
+    }
+    if name == "close-projects" {
+        let [flag, why] = rest else {
+            return Err(usage());
+        };
+        if flag != "--reason" || why.trim().is_empty() {
+            return Err(usage());
+        }
+        return close_projects(config, why.trim());
     }
     let mut body = json!({});
     let mut rest = rest.iter();
@@ -217,6 +234,42 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
     }
     let asked = ask(config, "/v1/cd", &body)?;
     settled(config, &body["workspace"], asked)
+}
+
+/// What `close-projects` ends with when that is so (`daimon-release` reads it).
+const NOT_TOLD: i32 = 3;
+
+/// Closes them in the store, and then writes for whoever asked what became of
+/// it: nobody else would, once an earlier release serves.
+fn close_projects(config: &str, why: &str) -> Result<String, (i32, String)> {
+    let config = crate::Config::read(Path::new(config)).map_err(|e| (1, e))?;
+    let failed = |e: &dyn std::fmt::Display| (1, e.to_string());
+    let key = daimon_engine_flag::ConversationKey::new(&config.conversation.id);
+    let flag = daimon_engine_flag::FlagStore::open(&config.flag_store).map_err(|e| failed(&e))?;
+    let _writer = crate::writer_lock(&config.flag_store, &key).map_err(|e| {
+        (
+            1,
+            format!("stop its entry first, which would write over this: {e}"),
+        )
+    })?;
+    let file = config.dir.join("core.sqlite");
+    if !file.is_file() {
+        return Err((1, format!("{}: there is no store", file.display())));
+    }
+    let store = daimon_core::Store::open(&file).map_err(|e| failed(&e))?;
+    let now = Timestamp::now();
+    let mut core = Core::open(store, crate::core_config(&config), now).map_err(|e| failed(&e))?;
+    let closed = core.close_projects(now, why).map_err(|e| failed(&e))?;
+    let flag = crate::Flag(std::sync::Mutex::new(flag));
+    if !crate::ledger::tell(&core, &config, &flag) {
+        let why = "it is closed, and not all of who asked was told: run this again";
+        return Err((NOT_TOLD, why.into()));
+    }
+    let closed: serde_json::Map<String, Value> = closed
+        .into_iter()
+        .map(|(id, open)| (id.0, json!(open)))
+        .collect();
+    Ok(json!({ "closed": closed }).to_string())
 }
 
 /// Waits for the harness to confirm a move.

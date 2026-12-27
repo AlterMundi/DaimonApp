@@ -301,6 +301,9 @@ K106 Claude's wake-ups (ScheduleWakeup) end with its process: the next prompt
 K107 A task ends and the harness's own run reads of it for longer than the core
     waits: the adapter says that it is being read, and that it was only once
     that run completed; one that is cut is not told as read.
+K108 The subagents of a conversation are given its project, each time one
+    starts, and those of a conversation without one are given nothing; a
+    harness that gives them nothing asks its session to pass it on (#1784).
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -4042,6 +4045,26 @@ def k102(route):
             assert r['parts'] == [], r
 
 
+def k108(route):
+    """What the adapter keeps for the subagents, turn after turn."""
+    beta = {'id': 'beta', 'revision': 'r1', 'status': 'Where it stands.', 'brief': 'The criteria of beta.'}
+    with Agy((), route) as a:
+        a.open()
+        for tid, project in (('t1', beta), ('t2', beta), ('t3', None)):
+            prepare, commit = turn(tid, f'Work of {tid} [fixture:subagent]')
+            a.w.send({**prepare, **({'project': project} if project else {})})
+            a.w.send(commit)
+            assert answer(a.outcome(tid))
+            [prompt] = [t for t in history(a) if f'Work of {tid}' in t]
+            assert ('[Project beta: current context]' in prompt) == bool(project), prompt
+            by_hand = 'does not give this to your own subagents' in prompt
+            if route != 'acp-antigravity':
+                sub = a.record()['subagents'][-1]
+                assert not by_hand and ('The criteria of beta.' in sub if project else sub is None), (tid, sub)
+            else:
+                assert by_hand == bool(project), prompt
+
+
 def k107(route):
     """The end of a task, read in a run of the harness's own that goes on."""
     with Agy((), route) as a:
@@ -4713,6 +4736,7 @@ def k95(route, extra=()):
             assert params['features']['memories'] is False, params
             assert params['features']['external_agent_memory_import'] is False, params
             assert params['memories'] == {'generate_memories': False, 'use_memories': False}, params
+            assert params['agents.max_depth'] == 2, params
             want = extra[1].split('=', 1)[1] if extra else None
             assert params['sandbox'] == want, f'{options}: {params}'
         else:
@@ -4915,6 +4939,8 @@ def main():
                         lambda r=r: k105(r)) for r in ('acp-antigravity', 'acp-muse')),
                      *((f'K106 {r}: a wake-up that ended with the process is told once', lambda r=r: k106(r))
                        for r in ('claude-sdk', 'claude-agent-sdk')),
+                     *((f"K108 {r}: the conversation's project goes to its subagents", lambda r=r: k108(r))
+                       for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      *((f'K107 {r}: an end read in a long run of its own is told as read once that completes',
                         lambda r=r: k107(r)) for r in ('agy-sdk', 'claude-sdk')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',

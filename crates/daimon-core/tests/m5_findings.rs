@@ -7,6 +7,7 @@ use daimon_core::contract::{AdapterEvent, Request, SteerAck};
 use daimon_core::engine::Incoming;
 use daimon_core::ids::{OriginalId, SessionId, TurnId};
 use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
+use daimon_core::provenance::{Born, Provenance};
 
 /// Steers a person's message into the running turn and acknowledges it as
 /// read.
@@ -310,6 +311,7 @@ fn a_return_of_an_own_consultation_takes_a_person_steer() {
                 question: "audit this".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -328,7 +330,11 @@ fn a_return_of_an_own_consultation_takes_a_person_steer() {
         .receive_consultation_return(
             t,
             &cid,
-            "audit done".into(),
+            &Provenance::of(Born::Carried {
+                mark: None,
+                text: "",
+            })
+            .tells("audit done"),
             None,
             None,
             daimon_core::model::CommissionState::Done,

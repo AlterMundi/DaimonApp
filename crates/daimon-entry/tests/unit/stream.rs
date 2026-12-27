@@ -295,6 +295,7 @@ use daimon_core::model::DeliveryState;
 
 fn observed(deliveries: Vec<daimon_core::model::Delivery>) -> Observation {
     Observation {
+        projects: Vec::new(),
         conversations: Vec::new(),
         originals: Vec::new(),
         turns: Vec::new(),
@@ -407,6 +408,10 @@ fn turn(
         progress: Vec::new(),
         stopped_early: None,
         rest_requested: false,
+        project: None,
+        provenance: daimon_core::provenance::Provenance::of(daimon_core::provenance::Born::Word {
+            about: None,
+        }),
         started_at: Timestamp(5),
         goal_revision: None,
         for_another: false,

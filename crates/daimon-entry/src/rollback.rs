@@ -54,9 +54,17 @@ const NEW_SETTINGS: [&str; 14] = [
 
 /// What this release leaves in a conversation that an earlier one reads wrong
 /// without an error. A change that adds to it takes the next number, and its
-/// blocker in [`check`] counts for the ones below that number. Every blocker
-/// there now is for releases from before the first.
-const STATE: u32 = 1;
+/// blocker in [`check`] counts for the ones below that number:
+/// 1. every blocker of [`check`] that names no number;
+/// 2. the conversations kept for projects (#1784), whose open work it does not
+///    see.
+const STATE: u32 = PROJECTS;
+/// The first number whose release serves the conversations kept for projects.
+pub(crate) const PROJECTS: u32 = 2;
+/// Ends every blocker that is over by itself: with one, the entry that was
+/// kept from leaving goes on, and leaves once nothing is open (crossing.rs).
+/// It is in the reason that `start-topic` of whatever release records.
+pub(crate) const GOES_BACK_BY_ITSELF: &str = "it goes back by itself once nothing of that is open";
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let (path, reads) = match args {
@@ -73,7 +81,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found = check(Path::new(path)).and_then(|b| Ok((b, notes(Path::new(path))?)));
+    let found = check(Path::new(path), reads).and_then(|b| Ok((b, notes(Path::new(path))?)));
     match found {
         Ok((blockers, notes)) => {
             let ok = blockers.is_empty();
@@ -120,6 +128,7 @@ fn missing(text: &str, release: &Path) -> Vec<String> {
 
 fn takes_over(path: &Path) -> Result<(), String> {
     let config = Config::read(path)?;
+    keeps_project(&config, &crate::project::Settings::beside(path)?)?;
     let settings = std::sync::Arc::new(crate::settings::Settings::open(&config.dir)?);
     let launcher = crate::EntryLauncher::of(&config, &settings)?;
     let release = daimon_core::release::dir().ok_or("this program is of no release")?;
@@ -177,8 +186,12 @@ fn refused_settings(raw: &Value) -> Vec<String> {
         .filter(|k| raw.get(**k).is_some())
         .map(|key| (*key).to_string())
         .chain((NEW_CORE_SETTINGS.iter().filter(|k| core(k))).map(|key| format!("core.{key}")))
-        .map(|key| format!("remove `{key}` from the configuration"))
+        .map(|key| remove(&key))
         .collect()
+}
+
+fn remove(key: &str) -> String {
+    format!("remove `{key}` from the configuration")
 }
 
 fn configuration(path: &Path) -> Result<(Value, Config), String> {
@@ -210,8 +223,51 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// What keeps an earlier entry from taking over now.
-pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
+/// What keeps an earlier entry, of a release that says `reads` of itself,
+/// from taking over now.
+pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
+    let mut blockers = projects(path)?;
+    if reads == 0 {
+        blockers.extend(before_the_first(path)?);
+    }
+    Ok(blockers)
+}
+
+/// What is open in the conversations kept for projects (#1784): it would
+/// neither run nor answer it. It stays in the store, for the release that
+/// knows it.
+fn projects(path: &Path) -> Result<Vec<String>, String> {
+    let (_, config) = configuration(path)?;
+    let view = core_view(&config, &[])?;
+    let open = view.projects.into_iter().map(|(id, open)| {
+        format!(
+            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)",
+            open.join("; ")
+        )
+    });
+    let mut said: Vec<String> = open.collect();
+    if said.is_empty() && !view.left_for_earlier {
+        said.push(format!(
+            "the requests that the conversations kept for projects had are not marked for an earlier entry, which would do again one whose answer was not received yet; {GOES_BACK_BY_ITSELF}"
+        ));
+    }
+    Ok(said)
+}
+
+/// Whether these settings are of the project that the conversation has in its
+/// store, which a start would refuse otherwise
+/// ([`daimon_core::Core::set_project`]).
+pub(crate) fn keeps_project(config: &Config, of: &crate::project::Settings) -> Result<(), String> {
+    let has = core_view(config, &[])?.project;
+    daimon_core::project::stays(
+        &config.conversation.id,
+        has.as_deref(),
+        of.project.as_deref(),
+    )
+}
+
+/// What an entry from before the first number reads wrong.
+fn before_the_first(path: &Path) -> Result<Vec<String>, String> {
     let (raw, config) = configuration(path)?;
     let mut blockers = refused_settings(&raw);
     // Read in the order an item moves: journal, receipt, core. Before its
@@ -509,6 +565,12 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// The project it has, or waits for.
+    project: Option<String>,
+    /// What is open in the conversations kept for projects.
+    projects: Vec<(String, Vec<String>)>,
+    /// An earlier entry finds what it needs to know of their requests.
+    left_for_earlier: bool,
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
@@ -519,6 +581,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             return Err(format!("{}: a log without its store", store.display()));
         }
         return Ok(CoreView {
+            left_for_earlier: true,
             applied: vec![false; keys.len()],
             ..CoreView::default()
         });
@@ -585,6 +648,14 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            project: {
+                let stands = core.project_stands(&home);
+                stands.project.or(stands.wanted)
+            },
+            projects: (core.project_work(&home).into_iter())
+                .map(|(id, open)| (id.0, open))
+                .collect(),
+            left_for_earlier: core.left_for_earlier(),
         })
     })
 }

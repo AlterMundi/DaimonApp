@@ -87,7 +87,11 @@ class Harness:
         tdir.mkdir(parents=True, exist_ok=True)
         self.transcript = tdir / f'{self.session}.jsonl'
         if self.o['resume'] and not self.transcript.exists():
-            print(f'No conversation found with session ID: {self.session}', file=sys.stderr)
+            # As Claude Code 2.1.354 says it: on both, before it answers anything.
+            words = f'No conversation found with session ID: {self.session}'
+            print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                              'session_id': self.session, 'errors': [words]}), flush=True)
+            print(words, file=sys.stderr)
             sys.exit(1)
         if not self.o['resume'] and self.transcript.exists():
             print(f'Error: Session ID {self.session} is already in use.', file=sys.stderr)
@@ -242,6 +246,9 @@ class Harness:
         if d.get('aside'):
             self.draft(aside(d))
         self.first_work(d, text)
+        if d.get('subagent'):
+            self.native.subagent(self.ask_hook('SubagentStart', {
+                'hook_event_name': 'SubagentStart', 'agent_id': str(uuid.uuid4()), 'agent_type': 'general-purpose'}))
         if d.get('hook_stop'):
             return self.hook_stopped()
         if d.get('long_tool'):

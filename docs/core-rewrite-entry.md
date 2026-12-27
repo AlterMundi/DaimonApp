@@ -724,6 +724,151 @@ not touch. `GET /v1/health` has the latest receipt and what is pending under
 An earlier entry refuses `direction`: `rollback-check` names it. The receipts are
 lost there, not the work (`tests/core_routes/direction_checks.py` takes a
 conversation there and back when it is given an earlier release).
+## The host's projects (#1914, `src/project.rs`)
+
+The settings of projects are in a file of their own, `projects.json`, beside
+`entry.json`, and in no other place: one of them in `entry.json` is refused with
+its name. A Topic with no such file has no project; one that is there and cannot
+be read stops the opening. `open_topic.py` gives a new Topic its model's.
+
+`projects_registry` names one owner-held JSON file (a regular file only its
+owner can write), the same for every entry of the host and read at each use: a
+project is added, renamed or removed with no restart.
+
+```json
+{"schema": "daimon.projects/v1", "projects": [{
+  "id": "my-project", "aliases": ["My Project"],
+  "repository": "https://github.com/ORG/my-project.git", "ref": "main",
+  "source": "/path/to/a/local/clone",
+  "compare": ["scripts/check_direction.py"]}]}
+```
+
+`source` is any local clone, and is only read. What it lacks is fetched into a
+bare repository of the entry's own, `projects/ID.git` in its directory, which
+borrows the clone's objects: the command a session is given to read a file
+names that one, where every commit is. One fetch brings at most 512 MB, what it
+leaves when it is cut is removed, and a repository of more than 1 GB is begun
+again. `compare` (optional) lists paths whose change makes the
+guide change though the map does not link them; they are never read or run. A
+list that is not valid is used for nothing and is named in the refusal.
+`map_from` (optional) names the listed project whose guide holds this one's
+map, when the map is in another repository: the guide is then this project's
+own files at its commit and that project's guide at its own, the revision is
+written `COMMIT+PROJECT@COMMIT`, and both are compared. One level only. It is
+the owner's word: a link to another repository is never followed, and without
+`map_from` it is told as a gap.
+
+What the guide is, the project declares: `AGENTS.md`, `NORTE.md` and the
+relative links of `NORTE.md` (a link with `#section` is the block that governs,
+and what that block links is compared and named). A session is given at most
+48 KiB, governing parts first; what does not fit is named with the command that
+reads it at that commit. A symbolic link, a path outside the repository, a file
+that is not text and a missing one are not given, and are told as gaps.
+
+A project's repository is not trusted to speak for anybody. Its text is indented
+under the entry's own lines, whatever it uses to end a line, and its names are
+written with their control and invisible characters escaped, at most 200 bytes
+each. All the gaps take at most 4 KiB and at most 20 changed files are named;
+the entry keeps at most 256 KiB of a guide while it reads it. What git complains
+of goes to the service's log, not to the session.
+
+`consult` and `register_worker` take `project`, and a session of the old engine
+names it in the first line of its request, `[project: ID]`. What happens with a
+request about a project is in *One project for each conversation* below.
+
+| State | Way out |
+|---|---|
+| Unknown project | Refused, or answered to another entry's request, with the known ids: ask again |
+| The list is missing, invalid or not the owner's | The same refusal says why; turns of a conversation that has a project go on, `UNVERIFIED` |
+| The origin does not answer | The last commit here is given, `UNVERIFIED`; it is asked again after a minute |
+| No `NORTE.md`, or one still to be completed | The guide is what there is, and the gap is told |
+| The guide changed under a result | It is delivered once, `NOT CURRENT` with the files: whoever asked decides whether to ask again |
+| The comparison at the return does not end | After 60 seconds the result is delivered `UNVERIFIED` |
+| One link cannot be read | Only that one is lost: a gap, and the result is `UNVERIFIED` |
+| A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
+| More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
+
+The project of what is under way is lost in an earlier release, not the work
+(`tests/core_routes/project_rollback.py` takes a conversation there and back).
+
+## One project for each conversation (#1784)
+
+A conversation has one project or none, for good (ADR 0013).
+
+```json
+{"projects_registry": "/path/to/projects.json", "project": "my-project",
+ "project_conversations": 3, "project_rest_ms": 600000}
+```
+
+All of `STATE/projects.json` is optional, and `project` needs `projects_registry`.
+`project` is the one this conversation works for; without it, it has none, as
+an arbiter's. It does not depend on `arbiter`: whoever is asked about a project
+it does not have keeps a conversation apart for that project, and answers in its
+own name. `project_conversations` is how many turns may run at once in all of
+them, the main one's among them (3: a person can be answered while two projects
+are ruled on). `project_rest_ms` is how long a project's harness stays up with
+nothing to do (10 minutes); its next request starts it again in the same native
+session.
+
+The `project` tool says which project the conversation has, which there are and
+how the conversation of each one stands. A person's words about a project are
+passed on with `consult`, `project` and no `to`; a message only its writer may
+see is not, and its answer says that no project guide was applied.
+
+`GET /v1/health` has them under `projects`: `conversation` (the project it has,
+the first one that waits for what is open), `kept` (each project's: its session,
+whether its harness is up, what waits and why, what is open), and the figures to
+set the time by, `resident`, `sessions`, `history_files` and `history_bytes`.
+Nothing deletes a history. `/status` says which projects work or wait.
+
+| State | Way out |
+|---|---|
+| Asked about a project with no name given | Answered in the main conversation; an arbiter's answer says that none was named: ask again with it |
+| More turns than `project_conversations` | The rest wait, the oldest first; `kept` says for what |
+| `project` is given to a conversation that worked for none, with something open | The entry starts with none; the person is told once what is open, and it has it by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the project can be asked |
+| `project` names another one than the conversation has, or none, or `projects.json` is not there or cannot be read | It does not open, and nothing is changed: its log and one alert (`opening_refused`) say why, and `use` from another release is refused with the same reason. Give it its project again there; its unit starts it by itself. Work of another project has its own conversation |
+| The harness no longer has a project's history | It begins again once, by itself; the person and the next answer are told. If the new session does not open either, it is retried as any other, and an alert says so |
+| A project's session does not open | It is retried by itself and with each request; the person is told once, with the way out: `project` with `renew` |
+| A project's session is to begin again | `project` with `renew`, once nothing runs in it: neither a turn, nor a subagent or a command of its list, nor anything else by its adapter's word (`rest`). No word is not rest. Until then it serves, and `project` and `kept` (`change_waits`) say what holds it and, where that is its adapter's word or silence, for how long. The same for one that follows its parent to another harness, and for a first `project` |
+| Something is open in one and an earlier release is to serve | It is work that is not at rest, and the crossing waits for its end, named as any other wait (`status`: what, for which project and since when), with one alert after 24 hours. At its first rest the Topic crosses by itself, before it takes the next request |
+| That does not end | `daimon-release close-projects TOPIC "REASON"`, by a person: see below |
+
+A project's harness is ended at rest only on its adapter's word (`rest`) that
+it runs nothing: a terminal of Codex or a task of Muse keeps it up, and so does
+an adapter that gives no answer.
+
+An earlier entry never looks at `projects.json`, so its `entry.json` is the same
+for both and nothing is moved. It does not see the projects' conversations nor
+lose them. So the way back to it is a crossing like the way on: `daimon-release
+use OLDER` asks no more than going forward. What is begun in a project's
+conversation is open work: the Topic stays here, and says why and since when,
+until nothing of it is open. A request that no turn had yet is not that: it
+crosses in the conversation's own queue and is answered there. For each request
+that was served here, the earlier release finds a finished one with its name and
+does not work it twice; those go when this release serves again. Whether the
+other release serves projects is what it says of itself (`takes-over`, `state`),
+asked only where there is a project's conversation; until it says, nothing is
+held and nothing crosses. Where the entry ended before that rest, the launcher is told
+by this release that work is open (`rollback-check --for 1`), goes on with this
+one, and its entry waits for the end and crosses then.
+
+`daimon-release close-projects TOPIC "REASON"` closes what is open for projects,
+in one Topic: it stops its entry, asks nothing of it, closes in its store what
+was begun, cut and with the reason, tells whoever asked, and starts the Topic on
+the release of `current`. It is for work that does not end, for a release that
+does harm while it serves and for one whose entry does not start. It is run from
+the scripts of the release that has the projects
+(`$R/REL/scripts/topic/daimon-release`): an earlier one does not know it. It needs that
+release's program to open its own store; without that there is only the copy in
+`before/`. If someone could not be told, the Topic is left stopped and the same
+command goes on (`tests/core_routes/project_crossing.py`, with each release's own launcher).
+
+The real harnesses' own subagents, one that a
+subagent starts in the background among them, are checked by hand with a
+stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
+Codex by default lets no subagent start another: its adapter sets
+`agents.max_depth` to 2, or to what the body's own configuration says if that is
+more.
 
 ## The conversation's role (#1785)
 
@@ -1478,6 +1623,11 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   and ends with 75, and its unit starts it again by the link. What came meanwhile is
   in the queue, a person's first; a goal goes on as after any restart. With
   something at work nothing is held: turns and goal go on, and it is asked again.
+  A conversation and those it keeps for projects cross together, and turns that overlap would leave no moment with all at rest. So
+  one is made: from the first moment a goal begins no step while another of them has a turn, and after 10 minutes nor does a message. The turns that
+  run end by themselves, all cross, and the queue goes on. One that a running turn asked something begins all the same, as that turn may wait
+  for it. The person whose message waits is told so at once, with what it waits for. After 10 minutes more all goes on here: nothing waits for those
+  turns again, and for others only after a pause, of 30 minutes and twice as long each time, up to 8 hours. Work in the background is not waited for.
   What cannot be known is no rest, and is named.
 - **`start-topic`**, the first time a Topic gets another release: asks it again whether it
   takes the Topic, now with its entry stopped, and the release that ran last, opened or not, whether it left what the other
@@ -1516,7 +1666,9 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   (`systemd-run --user`, `tmux`): `KillMode=process` leaves it. A job that a command only put in
   the background is below the harness: it holds the crossing until it ends, and is named.
 - **A release changes what an earlier one would read wrong without an error**:
-  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back.
+  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the conversations kept for projects.
+- **A new setting that the release before would refuse does not go in `entry.json`** while one can go back to that release: it has a file of its own
+  beside it, which that release never looks at, as `projects.json`. What a way back needs besides, the new release does when it leaves, at rest.
 - **The first crossing** of a Topic whose files name a release:
   `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
   runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs, the same processes for 5 seconds.
@@ -2396,6 +2548,10 @@ somebody closes it.
 | `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
 | `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
+A request served here is reminded only while nothing works on it: while it waits
+for its turn or runs, its check is put off. The reminder of one whose turn was
+cut says that part of it may be done.
+
 - **What waits for the person** is the same record in the same state: a
   commission of the conversation to itself, `blocked` from the start, that
   the daimon opens with `report` (`blocked`, `what` and why, no `commission`).
@@ -2502,17 +2658,8 @@ somebody closes it.
   runs the adapter names that task in `reading`, and the core does not tell it:
   not after it completed (`told`), and at once where it was cut or its worker
   went away. No limit of time stands for that: past `turn_max_ms` the person is
-  told once, the commission is marked (`stalled`), what waits for it (a restart
-  or a crossing) says so, and the end is still given to nobody else.
-
-  A release from before this needs nothing for a way back
-  (`tests/core_routes/wake_crossing.py`). A crossing waits for that work and for
-  the run that reads of it. Where the entry was killed instead, the earlier one
-  finds the task on record with no process, and tells its end once; it does not
-  read `stalled`. The `history` tool stores nothing. One limit is that release's
-  own, also with no other: a native session of Antigravity that was killed while
-  it worked never says again that it rests, so its turns there last until a
-  person's `/stop`. This release goes on in that same session.
+  told once, the commission is marked (`stalled`), what waits for it (a restart,
+  a crossing, another session) says so, and the end is still given to nobody else.
 - **Between entries.** A report travels in the obligation ledger as an event
   of a kind both engines know (`completed` for done and declined, `progress`
   for progress and blocked) with `report.state` in its body. A conversation of

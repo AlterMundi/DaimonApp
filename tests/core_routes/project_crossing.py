@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""A Topic with a project and open work goes to the earlier release and comes
+back, by `daimon-release use`, as units of a systemd manager of this test alone
+(tests/own_manager.py). Each release runs its own launcher: the earlier one's
+start-topic, releases.py and daimon-release are those of its commit
+(EARLIER_RELEASE, or the one its programs say) or, where OLD_BIN is of a whole
+release, that release's. They know nothing of projects.
+
+X1. `use` of the earlier one while a project's commission runs. The Topic stays
+    here, and says why and since when; another request that comes for the
+    project is not begun, and a message is answered. When the commission ends
+    it crosses by itself, and the earlier one answers that request. No file of
+    the Topic changes. `use` of this one again, with the earlier one's launcher:
+    the same project, the same native session, all of it answered once.
+X2. the same on the other harness, with the entry killed while it waits: the
+    earlier launcher is told that work is open, this one goes on with it, and
+    crosses by itself when it ends.
+X3. `projects.json` is lost while the store has a project: the entry does not
+    open, says why, and is alerted; `use` from the earlier one is refused with
+    the same reason and changes nothing. With the file there again it opens by
+    itself, and the project is there.
+X4. this release does not start any more, with a commission open: a person
+    closes it (`daimon-release close-projects`), whoever asked reads why, and
+    the Topic opens on the earlier one. Its request after that is answered.
+X5. this release is tried, does not start, and gives no answer about the way
+    back either. The Topic is not left stopped: it is asked again, with one
+    alert and one message in the Topic, whose answer is lost, and opens on the
+    earlier one once there is an answer. Only with an earlier launcher that
+    knows of it (`Silent` in its releases.py).
+
+usage: project_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
+"""
+import contextlib
+import json
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+sys.path[1:1] = [str(pathlib.Path(__file__).resolve().parents[n]) + d for n, d in ((1, '/core_journeys'), (1, ''))]
+import own_manager  # noqa: E402
+import project_conversations as kept  # noqa: E402
+from harness import run  # noqa: E402
+from j_files import BIN, wait  # noqa: E402
+from project_checks import given  # noqa: E402
+
+OLD = pathlib.Path(sys.argv[3]).resolve()
+REPO = pathlib.Path(__file__).resolve().parents[2]
+LAUNCHER = ('releases.py', 'start-topic', 'daimon-release')
+BESIDE = ('deploy-topic.sh', 'topic-switch.sh', 'owed.py', 'topic-unfinished.py')  # what `close-projects` starts it again with
+SETTINGS = {'project': 'beta-net', 'project_conversations': 2, 'project_rest_ms': 600_000}
+UNIT = '''[Service]
+Environment=DAIMON_CORE_RELEASES={found}
+ExecStart={python} -I {found}/current/scripts/topic/start-topic judge
+Restart=on-failure
+RestartSec=2
+RestartForceExitStatus=75
+SuccessExitStatus=75
+KillMode=process
+StandardOutput=append:{log}
+StandardError=append:{log}
+[Install]
+WantedBy=default.target
+'''
+RELAY = '''[Service]
+Environment=DAIMON_CORE_RELEASES={found}
+ExecStart={python} -I {found}/current/scripts/topic/start-topic judge relay --listen 127.0.0.1:{port}
+[Install]
+WantedBy=default.target
+'''
+# The entry here speaks with the test's Bot API: of a relay only that it runs and listens is looked at.
+STANDS = '''import socket, sys, time
+s = socket.create_server(("127.0.0.1", int(sys.argv[2].split(":")[1])))
+time.sleep(86400)
+'''
+# A release that breaks: where there is a file `broken`, it does not serve; `silent`, it says nothing of the way back.
+BREAKS = '''#!/bin/sh
+at=$(dirname "$(readlink -f "$0")")
+case "$1" in
+  rollback-check) [ ! -e "$at/silent" ] || exit 1;;
+  /*) [ ! -e "$at/broken" ] || exit 1;;
+esac
+exec "$at/daimon-entry.real" "$@"
+'''
+
+
+def commit_of(bins):
+    done = subprocess.run([str(bins / 'daimon-engine-flag'), 'acceptance'], capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stdout)['commit']
+
+
+def package(at, bins, scripts):
+    """A release whole enough for `daimon-release use`: its own programs, and its launcher (`scripts`: the words of each, by its path)."""
+    (at / 'bin').mkdir(parents=True)
+    for program in bins.glob('daimon-*'):
+        if program.is_file() and not program.suffix:
+            shutil.copy(program, at / 'bin')
+    (at / 'scripts/topic').mkdir(parents=True)
+    for name in (*LAUNCHER, *BESIDE):
+        (at / 'scripts/topic' / name).write_text(scripts(f'scripts/topic/{name}'))
+    (at / 'scripts/telegram_relay.py').write_text(STANDS)
+    (at / 'v1-acceptance-record.json').write_text(json.dumps({'complete': True, 'commit': commit_of(bins)}))
+    summed(at)
+
+
+def summed(at):
+    sums = subprocess.run(['sha256sum', 'bin/daimon-entry', *(f'scripts/topic/{n}' for n in LAUNCHER)], cwd=at, capture_output=True, text=True, check=True)
+    (at / 'release.sha256').write_text(sums.stdout)
+
+
+def of_earlier(path):
+    """A file of the earlier release: of that release where it is whole, or of its commit."""
+    if (OLD.parent / 'release.sha256').exists():
+        return (OLD.parent / path).read_text()
+    commit = os.environ.get('EARLIER_RELEASE') or commit_of(OLD)
+    return subprocess.run(['git', 'show', f'{commit}:{path}'], cwd=REPO, capture_output=True, text=True, check=True).stdout
+
+
+def earlier(at):
+    if (OLD.parent / 'release.sha256').exists():
+        shutil.copytree(OLD.parent, at, symlinks=True)
+        (at / 'scripts/telegram_relay.py').write_text(STANDS)
+        summed(at)
+    else:
+        package(at, OLD, of_earlier)
+    assert 'projects.json' not in ''.join((at / 'scripts/topic' / n).read_text() for n in LAUNCHER), 'it knows them: this shows nothing'
+
+
+class Topic:
+    """The conversation of a node, taken from the test that made it, as a Topic of this home: its files, its unit and its two releases."""
+
+    def __init__(self, node, root, first='later'):
+        self.node, self.at, self.found = node, node.root, root / 'releases'
+        kept.stop(node)
+        package(self.found / 'later', BIN.resolve(), lambda p: (REPO / p).read_text())
+        earlier(self.found / 'earlier')
+        (self.found / 'current').symlink_to(first)
+        home = pathlib.Path.home()
+        self.unit = home / '.config/systemd/user/daimon-judge.service'
+        self.unit.parent.mkdir(parents=True, exist_ok=True)
+        (home / '.local/state').mkdir(parents=True, exist_ok=True)
+        self.state = home / '.local/state/daimon-judge'
+        self.state.symlink_to(self.at)
+        (self.at / 'core').symlink_to('entry')
+        self.alerts = root / 'alerts'
+        script = root / 'alert.py'
+        script.write_text('import json, sys\np = json.load(sys.stdin)\n'
+                          f'open({str(self.alerts)!r}, "a").write(json.dumps(p) + "\\n")\n'
+                          'print(json.dumps({**{k: p[k] for k in ("schema", "producer_id", "incident_id", "revision")}, "accepted_at": p["updated_at"], "idempotent": False}))\n')
+        entry = self.at / 'entry.json'
+        value = json.loads(entry.read_text())
+        value['adapter'] = json.loads(json.dumps(value['adapter']).replace(f'{BIN.resolve()}/', '{release}/bin/'))
+        value['alerts'] = {'command': [sys.executable, '-I', str(script)], 'producer_id': 'test', 'receiving_scope': 'test', 'resource_ref': 'test'}
+        entry.write_text(json.dumps(value))
+        self.unit.write_text(UNIT.format(found=self.found, python=sys.executable, log=self.at / 'entry.log'))
+        self.relay = self.unit.with_name('daimon-judge-relay.service')
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            self.relay.write_text(RELAY.format(found=self.found, python=sys.executable, port=free.getsockname()[1]))
+        self.ctl('daemon-reload')
+        self.ctl('enable', self.unit.name, self.relay.name)
+        self.ctl('start', '--no-block', self.unit.name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        if kind:
+            print((self.at / 'entry.log').read_text()[-4000:], flush=True)
+        self.ctl('kill', '--kill-whom=all', '--signal=KILL', self.unit.name)
+        self.ctl('stop', self.unit.name, self.relay.name)
+        self.ctl('disable', self.unit.name, self.relay.name)
+        self.unit.unlink()
+        self.relay.unlink()
+        self.state.unlink()
+
+    @staticmethod
+    def ctl(*args):
+        assert 'OWN_MANAGER' in os.environ, 'not on the manager of the host'
+        return own_manager.ctl(*args).stdout.strip()
+
+    def kill(self):
+        """SIGKILL to the entry that runs. Between two starts the unit has no process and says 0, which `kill` takes for the group of this test."""
+        pid = wait('its process', lambda: int(self.ctl('show', '-p', 'MainPID', '--value', self.unit.name) or 0), 60)
+        assert pid > 1, pid
+        os.kill(pid, signal.SIGKILL)
+
+    def alerted(self):
+        """The alert that it does not open, for its project, is open: one episode, told once however many starts it has."""
+        told = [json.loads(line) for line in self.alerts.read_text().splitlines()] if self.alerts.exists() else []
+        told = [p for p in told if p['phase'] == 'opening_refused']
+        return told and told[-1]['processing_state'] == 'open' and 'project' in told[-1]['summary']
+
+    def record(self):
+        return json.loads((self.at / 'release.json').read_text())
+
+    def files(self):
+        return [p.read_bytes() for p in (self.at / 'entry.json', self.at / 'projects.json', self.unit)]
+
+    def use(self, release, by):
+        time.sleep(1.1)  # `current` is set at another moment, in seconds
+        return self.act(by, 'use', release)
+
+    def act(self, by, *args):
+        return subprocess.run([sys.executable, '-B', str(self.found / by / 'scripts/topic/daimon-release'), *args],
+                              capture_output=True, text=True, env={**os.environ, 'DAIMON_CORE_RELEASES': str(self.found)}, timeout=600)
+
+    def breaks_now(self, silent=False):
+        """The later release does not start any more, and says nothing of the way back where it is `silent`."""
+        at = self.found / 'later/bin'
+        (at / 'daimon-entry').rename(at / 'daimon-entry.real')
+        (at / 'daimon-entry').write_text(BREAKS)
+        (at / 'daimon-entry').chmod(0o755)
+        for what in ('broken', *(['silent'] if silent else [])):
+            (at / what).write_text('')
+        summed(at.parent)
+        return at
+
+    def serves(self, release):
+        """This release serves, and has opened."""
+        def there():
+            with contextlib.suppress(OSError, ValueError):
+                return self.health().get('running') == release and self.record().get('opened') == release
+        wait(f'{release} serves', there, 120)
+
+    def health(self):
+        """What the entry that runs now says of its release; each start has its own address."""
+        try:
+            self.node.status = 'http://' + json.loads((self.at / 'ready.json').read_text())['status']
+            with urllib.request.urlopen(self.node.status + '/v1/health', timeout=5) as answer:
+                return json.load(answer).get('release') or {}
+        except (OSError, ValueError, KeyError):
+            return {}
+
+    def project(self):
+        """The project that the store has, whatever serves."""
+        with sqlite3.connect(f'file:{self.at}/entry/core.sqlite?mode=ro', uri=True) as db:
+            found = [json.loads(b) for (b,) in db.execute("SELECT body FROM docs WHERE kind = 'conversation_project'")]
+        return [p['project'] for p in found if p['conversation'] == self.node.key]
+
+
+def there_and_back(route, killed):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        whole = topic.files()
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=First')
+        kept.back(alpha, 'First')
+        session = kept.of(judge, 'alpha-net')['id']
+        kept.ask(alpha, 'Judge', 'alpha-net', f'slow={40000 if killed else 20000}+report=done:closed+reply=One')
+        wait('the ruling', lambda: f'{judge.key}#alpha-net' in kept.live(judge), 40)
+        done = topic.use('earlier', by='later')
+        assert done.returncode == 0, done
+        if killed:
+            topic.kill()
+            wait('it goes on here', lambda: topic.health().get('running') == 'later' and topic.health().get('waits'), 120)
+            assert 'refused' not in topic.record(), topic.record()
+        said = wait('it says why', lambda: (h := topic.health()) and 'alpha-net' in (h.get('waits') or '') and h, 60)
+        assert said['running'] == 'later' and said['current'] == 'earlier' and said['since'] > 0 and 'before projects' in said['waits'], said
+        # One that comes now is not begun, and a message is answered.
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Next')
+        wait('the next one waits', lambda: kept.views(judge)['alpha-net']['queued'] == 1, 40)
+        if not killed:
+            judge.say('Meanwhile [fixture:reply=here]')
+            wait('its answer', lambda: 'here' in given(judge), 40)
+            assert topic.health()['running'] == 'later'
+        topic.serves('earlier')
+        assert topic.files() == whole
+        kept.back(alpha, 'One')
+        kept.back(alpha, 'Next')
+        judge.say('Third [fixture:reply=three]')
+        wait('its own answer', lambda: 'three' in given(judge), 60)
+        # The act of the way here is of the launcher that knows nothing.
+        done = topic.use('later', by='earlier')
+        assert done.returncode == 0, done
+        topic.serves('later')
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Last')
+        kept.back(alpha, 'Last')
+        kept.rest(judge)
+        time.sleep(3)
+        assert topic.files() == whole
+        assert [len(kept.returns(alpha, n)) for n in ('First', 'One', 'Next', 'Last')] == [1] * 4 and given(judge).count('three') == 1, given(judge)
+        assert kept.health(judge)['conversation']['project'] == 'beta-net' == topic.project()[0], kept.health(judge)
+        r = kept.of(judge, 'alpha-net')
+        texts = '\n'.join(kept.texts(r))
+        assert r['id'] == session and texts.count('reply=One') == 1 and 'reply=Next' not in texts, r
+
+
+def closed_by_a_person(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        whole = topic.files()
+        kept.ask(alpha, 'Judge', 'alpha-net', 'slow=600000+reply=One')
+        wait('the ruling', lambda: f'{judge.key}#alpha-net' in kept.live(judge), 40)
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Next')
+        wait('the next one waits', lambda: kept.views(judge)['alpha-net']['queued'] == 1, 40)
+        topic.breaks_now()
+        done = topic.use('earlier', by='later')
+        assert done.returncode == 0, done
+        topic.kill()
+        wait('the refusal', lambda: topic.record().get('refused'), 120)
+        refused = topic.record()['refused']
+        assert not refused['stopped'] and 'open work' in refused['why'], refused
+        done = topic.act('later', 'close-projects', 'judge', 'it does not start')
+        assert done.returncode == 0, done
+        topic.serves('earlier')
+        assert topic.files() == whole
+        [told] = wait('who asked is told', lambda: [o['text'] for o in alpha.observe()['originals'] if 'Closed before its end' in o['text']], 60)
+        assert 'it does not start' in told, told
+        kept.back(alpha, 'Next')
+        time.sleep(5)
+        assert len(kept.returns(alpha, 'Next')) == 1 and not kept.returns(alpha, 'One')
+        assert len([o for o in alpha.observe()['originals'] if 'it does not start' in o['text']]) == 1
+
+
+def silent(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, _alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root), first='earlier') as topic:
+        topic.serves('earlier')
+        judge.say('First [fixture:reply=one]')
+        wait('its answer', lambda: 'one' in given(judge), 60)
+        at = topic.breaks_now(silent=True)
+        assert topic.use('later', by='earlier').returncode == 0
+        judge.bot.drop_when = lambda body: 'cannot start' in (body.get('text') or '')
+        wait('it was asked in vain more than five times', lambda: (topic.record().get('silent') or {}).get('times', 0) >= 7, 600)
+        told = [m for m in judge.bot.sent if 'cannot start' in m['text']]
+        assert 'refused' not in topic.record() and len(told) == 1, (topic.record(), told)
+        alerts = [p for p in map(json.loads, topic.alerts.read_text().splitlines()) if 'times in a row' in p['summary']]
+        assert alerts and len({p['incident_id'] for p in alerts}) == 1, alerts
+        (at / 'silent').unlink()
+        topic.serves('earlier')
+        judge.say('Second [fixture:reply=two]')
+        wait('its answer', lambda: 'two' in given(judge), 60)
+        assert given(judge).count('one') == 1 and 'silent' not in topic.record(), topic.record()
+
+
+def lost(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, _alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        path = topic.at / 'projects.json'
+        kept_file = path.read_bytes()
+
+        def refused(what, release):
+            for change in (path.unlink, lambda: path.write_text('{"projects_registry"')):
+                topic.serves(release)
+                change()
+                what()
+                path.write_bytes(kept_file)
+
+        def does_not_open():
+            log = topic.at / 'entry.log'
+            before = len(log.read_text())
+            topic.kill()
+            wait('it says why', lambda: any(w in log.read_text()[before:] for w in ('is for project beta-net', 'projects.json: ')), 60)
+            wait('its alert', topic.alerted, 60)
+            assert topic.project() == ['beta-net']
+            time.sleep(5)
+            assert topic.project() == ['beta-net'] and 'running' not in topic.health(), 'it serves with no project'
+
+        refused(does_not_open, 'later')
+        topic.serves('later')
+        assert kept.health(judge)['conversation'] == {'project': 'beta-net'}
+        done = topic.use('earlier', by='later')
+        assert done.returncode == 0, done
+        topic.serves('earlier')
+
+        def not_used():
+            done = topic.use('later', by='earlier')
+            assert done.returncode and 'Nothing changed' in done.stderr and 'project' in done.stderr, done
+            assert (topic.found / 'current').readlink().name == 'earlier'
+
+        refused(not_used, 'earlier')
+        assert topic.use('later', by='earlier').returncode == 0
+        topic.serves('later')
+        assert kept.health(judge)['conversation'] == {'project': 'beta-net'}
+
+
+if __name__ == '__main__':
+    own_manager.own()
+    knows = 'class Silent' in of_earlier('scripts/topic/releases.py')
+    if not knows:
+        print('X5 is not run: the launcher of the earlier release takes a silence for a refusal', flush=True)
+    run([('X1 there and back by use, each release with its own launcher, claude-agent-sdk', lambda: there_and_back('claude-agent-sdk', False)),
+         ('X2 the same, killed before it crosses, codex', lambda: there_and_back('codex', True)),
+         ('X3 a project whose file is lost keeps the Topic from opening, and is still there', lambda: lost('codex')),
+         ('X4 one that does not start: a person closes its projects, and the earlier one serves', lambda: closed_by_a_person('claude-agent-sdk')),
+         *([('X5 one that does not start and says nothing: the Topic is told once, and is not left stopped', lambda: silent('codex'))] if knows else [])])

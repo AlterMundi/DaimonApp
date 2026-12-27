@@ -26,6 +26,8 @@ pub(super) struct Hand {
     pub message: Option<String>,
     pub scope: ConsultScope,
     pub visibility: Visibility,
+    /// The project it is about.
+    pub project: Option<String>,
 }
 
 fn begins(o: &Original) -> String {
@@ -107,12 +109,21 @@ impl Core {
         if o.text.trim().is_empty() {
             return refused(ControllerRefusal::NoText);
         }
+        let project = hand.project.as_deref();
+        let goes = self.route(&hand.to, project);
+        let goes_to = match project.filter(|_| hand.to == conv.id) {
+            Some(project) => format!("your conversation of project {project}"),
+            None => hand.to.to_string(),
+        };
         let before = self.state.consultations.values().find(|c| {
-            let to = c.held().map_or(&c.to, |h| &h.to);
+            let about = c.project.as_ref().map(|p| p.id.as_str());
+            let to = c
+                .held()
+                .map_or_else(|| c.to.clone(), |h| self.route(&h.to, about));
             let undone = c.withdrawn
                 || c.chain_revoked
                 || (c.commission.as_ref()).is_some_and(|m| m.state == CommissionState::Declined);
-            c.from == conv.id && c.handed.as_ref() == Some(&o.id) && same(to, &hand.to) && !undone
+            c.from == conv.id && c.handed.as_ref() == Some(&o.id) && same(&to, &goes) && !undone
         });
         if let Some(c) = before {
             return ControllerReply::Ok {
@@ -126,18 +137,18 @@ impl Core {
                     } else {
                         "was already sent to"
                     },
-                    hand.to,
+                    goes_to,
                     c.id,
                     begins(&o)
                 )),
             };
         }
-        let to = hand.to.clone();
         let ask = Ask {
             to: hand.to,
             question: self.handed_text(&o),
             scope: hand.scope,
             visibility: hand.visibility,
+            project: hand.project,
             handed: Some(o.id.clone()),
         };
         let mut reply = self.send_consult(conv, live, named, ask);
@@ -154,9 +165,9 @@ impl Core {
             let begins = begins(&o);
             *note = Some(match note.take() {
                 Some(held) => format!(
-                    "NOT delivered yet: it waits until there is room, and then goes to {to} word for word: «{begins}». {held}"
+                    "NOT delivered yet: it waits until there is room, and then goes to {goes_to} word for word: «{begins}». {held}"
                 ),
-                None => format!("Handed over to {to}, word for word: «{begins}»"),
+                None => format!("Handed over to {goes_to}, word for word: «{begins}»"),
             });
         }
         reply
@@ -188,6 +199,35 @@ impl Core {
         )
     }
 
+    /// Whether a conversation may ask this: its own side for a project, one it
+    /// reaches (whom a project's conversation reaches is its parent's to
+    /// say), or one of the other engine.
+    pub(super) fn reaches(&self, conv: &Conversation, ask: &Ask) -> bool {
+        if ask.to == conv.id {
+            return ask.project.is_some();
+        }
+        let asker = self.state.conversations.get(&self.address_of(&conv.id));
+        if self.state.conversations.contains_key(&ask.to) {
+            asker.is_some_and(|c| c.reachable.contains(&ask.to))
+        } else {
+            self.config.outside_consult
+        }
+    }
+
+    /// The text of a request, with the project it names where it leaves this
+    /// core.
+    pub(super) fn asked_outside(
+        &self,
+        to: &ConversationId,
+        project: Option<&str>,
+        question: String,
+    ) -> String {
+        match project.filter(|_| !self.state.conversations.contains_key(to)) {
+            Some(project) => crate::project::addressed(project, &question),
+            None => question,
+        }
+    }
+
     /// Asks another conversation, on the authority of the turn or, for a
     /// message handed over, of that message.
     pub(super) fn send_consult(
@@ -200,8 +240,7 @@ impl Core {
         let refused = |reason| ControllerReply::Refused { reason };
         // A conversation this core does not serve is asked through the
         // other engine, which decides (#1728).
-        let inside = self.state.conversations.contains_key(&ask.to);
-        if !(inside && conv.reachable.contains(&ask.to) || !inside && self.config.outside_consult) {
+        if !self.reaches(conv, &ask) {
             return refused(ControllerRefusal::Unreachable);
         }
         // Over the bound it waits its turn, with the same authority.
@@ -211,7 +250,7 @@ impl Core {
         }
         let (original, goal) = match named.map(|t| self.chain_authority(conv, t)) {
             Some(Authority::Revoked) => return refused(ControllerRefusal::ChainRevoked),
-            _ if ask.handed.is_some() => (ask.handed, None),
+            _ if ask.handed.is_some() => (ask.handed.clone(), None),
             // No human authority is needed to consult (Nicolás,
             // 2026-12-19): a turn of a session request or of a
             // core's message consults too.
@@ -231,16 +270,7 @@ impl Core {
             self.pause_spent(&conv.id);
             return refused(ControllerRefusal::Paused);
         }
-        let cid = self.open_consultation(
-            conv,
-            live,
-            original,
-            goal,
-            ask.to,
-            ask.question,
-            ask.scope,
-            ask.visibility,
-        );
+        let cid = self.open_consultation(conv, live, original, goal, ask);
         ControllerReply::Ok {
             goal: None,
             consultation: Some(cid),

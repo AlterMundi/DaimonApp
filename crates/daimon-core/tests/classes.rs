@@ -183,6 +183,7 @@ fn f7_reachability_from_membership() {
         question: "q".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Private,
+        project: None,
     };
     let t = s.t();
     assert_eq!(

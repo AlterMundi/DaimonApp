@@ -126,6 +126,16 @@ pub(crate) struct Known {
     pub settings: Arc<Settings>,
     /// The owner's standing identity.
     pub identity: Option<Arc<crate::identity::Identity>>,
+    /// The crossing to and from other releases.
+    pub crossing: Option<Arc<crate::crossing::Crossing>>,
+}
+
+impl Known {
+    /// Whether the release of this entry has not opened here yet.
+    pub(crate) fn is_tried(&self) -> bool {
+        let crossing = self.crossing.as_ref();
+        crossing.is_some_and(|c| c.is_tried().unwrap_or(false))
+    }
 }
 
 /// The answer to a command this entry does not offer.
@@ -305,7 +315,7 @@ pub(crate) fn run(
         if drained && whole {
             accounted(handle, config, flag);
         }
-        ledger::pass(handle, config, flag, &known.reports, &mut read);
+        ledger::pass(handle, config, flag, known, &mut read);
         restart_for_settings(handle, config, &known.settings);
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -487,7 +497,9 @@ fn apply(
             })
         }
         Item::Media(..) => return false,
-        Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
+        Item::Request(request) => {
+            receive_request(handle, config, ledger::installed(), &request).map(|r| r.map(|_| ()))
+        }
         Item::Original(incoming) => {
             // A plain text of the person in the Topic may be the answer they
             // were asked for with a button of `/pending`.
@@ -901,8 +913,20 @@ fn who_asked(config: &Config, e: &JournalEntry) -> Option<(ReturnAddress, String
 pub(crate) fn receive_request(
     handle: &HostHandle,
     config: &Config,
+    flag: Option<&Flag>,
     request: &SessionRequest,
 ) -> Option<Result<String, CoreError>> {
+    // Without a list of projects no line of a request names one: it is text.
+    let projects = config.projects();
+    let named = daimon_core::project::asked_about(&request.text).filter(|_| projects.is_some());
+    let about = match named {
+        None => None,
+        Some(name) => match daimon_core::project::resolve(projects.as_deref(), name) {
+            Ok(id) => Some(id),
+            // Its sender is answered at once: nothing works on it here.
+            Err(unknown) => return Some(ledger::unknown_project(flag, config, request, &unknown)),
+        },
+    };
     let incoming = original(
         config,
         author(request),
@@ -924,7 +948,7 @@ pub(crate) fn receive_request(
     let key = format!("request:{}", request.instruction);
     call(handle, move |core, now| {
         core.apply_once(now, &key, |core, now| {
-            let fresh = !core.receive(now, incoming.clone())?.duplicate;
+            let fresh = !core.receive_about(now, incoming.clone(), about)?.duplicate;
             if let Some(post) = post.filter(|_| fresh) {
                 core.notify(now, home, post)?;
             }

@@ -12,7 +12,7 @@ use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
@@ -42,6 +42,10 @@ const HOUR_S: u64 = 3600;
 /// How long after `current` was set a conversation that has not crossed is
 /// alerted.
 const LATE_MS: u64 = 24 * 3600 * 1000;
+/// How long a release has to say which stores it reads, and how long after it
+/// did not it is asked again.
+const SAYS_WITHIN: Duration = Duration::from_secs(60);
+const ASKED_AGAIN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
@@ -73,9 +77,21 @@ pub(crate) struct Crossing {
     /// `current`.
     link: PathBuf,
     record: PathBuf,
-    refused: Option<Refused>,
+    config: PathBuf,
+    refused: Mutex<Option<Refused>>,
     /// It got to serve.
     serves: AtomicBool,
+    next: Arc<Mutex<Next>>,
+}
+
+/// What the release that `current` names says of the stores it reads
+/// (`takes-over`, `state`), asked once for each.
+#[derive(Debug, Default)]
+struct Next {
+    of: Option<PathBuf>,
+    state: Option<u64>,
+    asks: bool,
+    asked: Option<Instant>,
 }
 
 /// What is seen of the session of a release that is tried.
@@ -148,8 +164,8 @@ impl Trial {
 /// nothing more may begin.
 static INTAKE: Mutex<(usize, bool)> = Mutex::new((0, false));
 
-fn intake() -> std::sync::MutexGuard<'static, (usize, bool)> {
-    INTAKE.lock().unwrap_or_else(PoisonError::into_inner)
+fn intake() -> MutexGuard<'static, (usize, bool)> {
+    lock(&INTAKE)
 }
 
 /// A file that came is being read: the crossing waits for it.
@@ -186,7 +202,7 @@ fn name(release: &Path) -> String {
 impl Crossing {
     /// None where this process was not started by `start-topic`, or is of no
     /// release.
-    pub(crate) fn open() -> Result<Option<Self>, String> {
+    pub(crate) fn open(config: &Path) -> Result<Option<Self>, String> {
         let (Some(record), Some(own)) = (std::env::var_os(RECORD), daimon_core::release::dir())
         else {
             return Ok(None);
@@ -198,8 +214,10 @@ impl Crossing {
             own,
             link,
             record,
-            refused,
+            config: config.to_owned(),
+            refused: Mutex::new(refused),
             serves: AtomicBool::new(false),
+            next: Arc::default(),
         }))
     }
 
@@ -210,10 +228,26 @@ impl Crossing {
     }
 
     /// The one it did not open with, while `current` still names it.
-    fn stays(&self) -> Option<&Refused> {
+    fn stays(&self) -> Option<Refused> {
         let (to, set) = self.current()?;
-        let refused = self.refused.as_ref();
+        let refused = lock(&self.refused).clone();
         refused.filter(|r| r.release == name(&to) && r.since == set)
+    }
+
+    /// A release from before projects was refused here for what is open for
+    /// them, and nothing else: this one waits for that, and then crosses.
+    /// `open`: whether something is, by the store as this process found it.
+    pub(crate) fn waits_for_projects(&self, open: bool) -> Result<(), String> {
+        let waits =
+            |r: &Refused| !r.stopped && r.why.contains(crate::rollback::GOES_BACK_BY_ITSELF);
+        if !open || !self.stays().as_ref().is_some_and(waits) {
+            return Ok(());
+        }
+        let mut record = read(&self.record)?;
+        record.refused = None;
+        write(&self.record, &record)?;
+        *lock(&self.refused) = None;
+        Ok(())
     }
 
     /// Its release opened.
@@ -258,7 +292,7 @@ impl Crossing {
     }
 
     /// Whether its release has not opened here yet.
-    fn is_tried(&self) -> Result<bool, String> {
+    pub(crate) fn is_tried(&self) -> Result<bool, String> {
         Ok(read(&self.record)?.opened != Some(name(&self.own)))
     }
 
@@ -320,6 +354,36 @@ impl Crossing {
     }
 }
 
+/// The number of the stores that a release reads, by its own word; `None`: it
+/// did not say. Whether it takes this conversation is asked by `start-topic`.
+fn reads(release: &Path, config: &Path) -> Option<u64> {
+    let mut child = std::process::Command::new(release.join("bin/daimon-entry"))
+        .arg("takes-over")
+        .arg(config)
+        .env("TMPDIR", config.parent()?)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Its answer is one short line, which the pipe holds.
+    let until = Instant::now() + SAYS_WITHIN;
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let said = child.wait_with_output().ok()?.stdout;
+    serde_json::from_slice::<Value>(&said).ok()?["state"].as_u64()
+}
+
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn waits(handle: &HostHandle) -> String {
     match crate::call(handle, |core, _| core.crossing_waits()) {
         Some(Some(waits)) => waits,
@@ -341,6 +405,31 @@ impl daimon_core::Successor for Crossing {
         let mut now = intake();
         now.1 |= now.0 == 0;
         now.1
+    }
+
+    fn serves_projects(&self) -> Option<bool> {
+        let (to, _) = self.current()?;
+        let mut next = lock(&self.next);
+        if next.of.as_ref() != Some(&to) {
+            *next = Next {
+                of: Some(to.clone()),
+                ..Next::default()
+            };
+        }
+        let due = next.asked.is_none_or(|at| at.elapsed() >= ASKED_AGAIN);
+        if next.state.is_none() && !next.asks && due {
+            next.asks = true;
+            let (known, config) = (self.next.clone(), self.config.clone());
+            std::thread::spawn(move || {
+                let state = reads(&to, &config);
+                let mut next = lock(&known);
+                if next.of.as_ref() == Some(&to) {
+                    (next.state, next.asks, next.asked) = (state, false, Some(Instant::now()));
+                }
+            });
+        }
+        next.state
+            .map(|n| n >= u64::from(crate::rollback::PROJECTS))
     }
 }
 

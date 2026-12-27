@@ -31,6 +31,9 @@ impl Successor for Link {
     fn closes(&self) -> bool {
         self.waits().is_none()
     }
+    fn serves_projects(&self) -> Option<bool> {
+        Some(true)
+    }
 }
 
 fn sim() -> (Sim, SessionId, Arc<Link>) {
@@ -310,6 +313,7 @@ fn a_session_that_its_account_does_not_open_is_told_apart() {
                 reason,
                 ended,
                 account,
+                gone: false,
             },
         );
         s.core.stands(&c("c1"))

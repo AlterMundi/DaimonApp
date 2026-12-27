@@ -107,6 +107,7 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     s.event(
         &sid,
         AdapterEvent::OpenFailed {
+            gone: false,
             reason,
             ended: false,
             account: false,
@@ -135,6 +136,7 @@ fn a_worker_opens_the_session_it_could_not_open_before() {
             reason,
             ended,
             account: false,
+            gone: false,
         },
     );
     let waits = s.say("c1", "Waits");
@@ -179,6 +181,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
                     reason,
                     ended,
                     account: false,
+                    gone: false,
                 },
             );
         };
@@ -306,6 +309,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
                 reason: "journal: damaged".into(),
                 ended: true,
                 account: false,
+                gone: false,
             },
         );
         if exited {
@@ -381,6 +385,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
                 reason: "still closed".into(),
                 ended: false,
                 account: false,
+                gone: false,
             },
         );
         assert_eq!(
@@ -421,6 +426,7 @@ fn a_stopping_conversation_holds_its_failed_open_retry_until_resumed() {
             reason: "a process may still write it".into(),
             ended: false,
             account: false,
+            gone: false,
         },
     );
     assert!(s.core.stopped(&c("c1")) && !s.core.stop_confirmed(&c("c1")));

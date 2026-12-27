@@ -63,6 +63,7 @@ mod maintenance;
 mod media;
 mod operator;
 mod pending;
+mod project;
 mod publication;
 mod role;
 mod rollback;
@@ -273,21 +274,37 @@ pub(crate) struct Config {
     /// record alone are.
     #[serde(default)]
     pub direction: Option<direction::Files>,
+    /// The settings of projects, of their own file ([`project::Settings`]).
+    #[serde(skip)]
+    pub of_projects: project::Settings,
 }
 
 impl Config {
-    /// The configuration in a file, of the release that reads it.
+    /// The configuration in a file, of the release that reads it: without the
+    /// settings of projects, which only an entry that opens needs.
     pub fn read(path: &Path) -> Result<Self, String> {
         std::fs::read(path)
             .map_err(|e| e.to_string())
             .and_then(daimon_core::release::resolved)
-            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+            .and_then(|b| {
+                project::Settings::elsewhere(&b)?;
+                serde_json::from_slice(&b).map_err(|e| e.to_string())
+            })
             .map_err(|e| format!("bad config: {e}"))
     }
 
     /// Where the files of messages are, each named by its SHA-256.
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
+    }
+
+    /// The host's projects, if the owner lists them.
+    pub fn projects(&self) -> Option<Arc<dyn daimon_core::project::Projects>> {
+        let file = self.of_projects.projects_registry.as_deref()?;
+        Some(Arc::new(project::Source::new(
+            file,
+            &self.dir.join("projects"),
+        )))
     }
 
     /// Every adapter by the harness it serves: `adapter` for
@@ -906,7 +923,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
-    if let Some(name @ ("sessions" | "bind" | "cd")) = args.first().map(String::as_str) {
+    if let Some(name @ ("sessions" | "bind" | "cd" | "close-projects")) =
+        args.first().map(String::as_str)
+    {
         std::process::exit(sessions::cli(name, &args[1..]));
     }
     if args.first().map(String::as_str) == Some("switch-harness") {
@@ -957,7 +976,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(config) {
+    if let Err(e) = run(config, Path::new(&path)) {
         eprintln!("daimon-entry failed: {e}");
         std::process::exit(1);
     }
@@ -998,6 +1017,10 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .direction
             .clone()
             .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
+        projects: config.projects(),
+        project_conversations: (config.of_projects.project_conversations)
+            .unwrap_or(d.project_conversations),
+        project_rest_ms: (config.of_projects.project_rest_ms).unwrap_or(d.project_rest_ms),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -1114,6 +1137,9 @@ fn bind_home(
     // there even before any human has written.
     core.set_home_surface(now, &home, Surface::Telegram)?;
     core.set_arbiter(now, &home, config.arbiter.is_some())?;
+    core.set_project(now, &home, config.of_projects.project.clone())?;
+    // An earlier release may have served since.
+    core.serves_again(now)?;
     // It asks no other conversation until #1728 gives a route: an earlier
     // entry may have saved some it could, and nobody would take the question.
     core.set_reachable(now, &home, Vec::new())?;
@@ -1175,8 +1201,8 @@ fn writer_lock(
 }
 
 /// Serves until the process ends, or this entry leaves for another release.
-fn run(mut config: Config) -> Result<(), String> {
-    let crossing = crossing::Crossing::open()?.map(Arc::new);
+fn run(mut config: Config, path: &Path) -> Result<(), String> {
+    let crossing = crossing::Crossing::open(path)?.map(Arc::new);
     if let Some(c) = &crossing {
         c.watch_opening()?;
     }
@@ -1240,6 +1266,17 @@ fn run(mut config: Config) -> Result<(), String> {
             return Err(e);
         }
     };
+    // Nor do settings of projects that cannot be read: nobody knows then
+    // which project this conversation is for.
+    config.of_projects = match project::Settings::beside(path) {
+        Ok(of) => of,
+        Err(e) => {
+            if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
+                alerts::opening_refused(&config, a, &Flag(Mutex::new(store)), &e);
+            }
+            return Err(e);
+        }
+    };
     let text = role::compose(&config, text);
     // An earlier process of this entry is gone (the lock says so): its direct
     // admissions for this conversation stop holding anything. Another
@@ -1259,6 +1296,10 @@ fn run(mut config: Config) -> Result<(), String> {
         .clone()
         .map(|c| c as Arc<dyn daimon_core::Successor>);
     let mut core = Core::open(core_store, serving, Timestamp::now()).map_err(|e| e.to_string())?;
+    if let Some(c) = &crossing {
+        let home = ConversationId::new(&config.conversation.id);
+        c.waits_for_projects(!core.project_work(&home).is_empty() || !core.left_for_earlier())?;
+    }
     if held {
         let ended = handover::incoming(
             &mut core,
@@ -1288,7 +1329,14 @@ fn run(mut config: Config) -> Result<(), String> {
     if let Some(text) = text {
         core.set_standing_identity(text);
     }
-    prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
+    let seed = seed_text(&config)?;
+    // It refuses, among others, another project than the one it has.
+    if let Err(e) = prepare(&mut core, &config, seed).map_err(|e| e.to_string()) {
+        if let Some(a) = &config.alerts {
+            alerts::opening_refused(&config, a, &flag, &e);
+        }
+        return Err(e);
+    }
     let harnesses = launcher.harnesses();
     bound_harness_served(&core, &config, &harnesses)?;
     let reports = Arc::new(launcher.reports());
@@ -1312,6 +1360,7 @@ fn run(mut config: Config) -> Result<(), String> {
             reports: reports.clone(),
             settings: settings.clone(),
             identity: standing.clone(),
+            crossing: crossing.clone(),
         });
         std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &known));
     }
@@ -1502,6 +1551,26 @@ struct StatusView<'a> {
     crossing: Option<&'a crossing::Crossing>,
 }
 
+/// The project of the conversation, what holds a change of it, and the
+/// conversations it keeps for others: how each stands, and how many files of
+/// history their sessions left and their size, which nothing deletes.
+fn projects_health(core: &Core, home: &ConversationId) -> serde_json::Value {
+    let kept = core.projects_of(home);
+    let files = kept.iter().flat_map(|p| &p.transcripts);
+    let sizes: Vec<u64> = files
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .collect();
+    json!({
+        "conversation": core.project_stands(home),
+        "kept": kept,
+        "resident": kept.iter().filter(|p| p.resident).count(),
+        "sessions": kept.iter().map(|p| p.sessions).sum::<usize>(),
+        "history_files": sizes.len(),
+        "history_bytes": sizes.iter().sum::<u64>(),
+    })
+}
+
 fn status(
     handle: &HostHandle,
     flag: &Flag,
@@ -1563,6 +1632,8 @@ fn status(
                 view.limits,
                 &(harness.flatten()).unwrap_or_else(|| config.conversation.harness.clone()),
             );
+            h["projects"] = call(handle, move |core, _| projects_health(core, &home))
+                .unwrap_or_else(|| json!({ "error": "the core did not answer" }));
             // What each compaction lost and was given back (#1914).
             h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())
