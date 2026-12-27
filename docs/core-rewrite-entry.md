@@ -1613,7 +1613,9 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   a release that knows them (its `takes-over` says `state` 2 or more): for another they are taken out, and open work for projects is set aside.
   Both come back with the next one that knows them (`left-out.json` has the values); where they cannot be put back, that one is not started, and the
   one before goes on. The one before goes on only after it has read this very `entry.json` and the store, and is asked again at each of its starts:
-  where it refuses them, or gives no answer twice, the Topic is stopped. If neither can take the Topic it stays stopped, with
+  where it refuses them the Topic is stopped. No answer (a timeout, a program that does not run) is no refusal: nothing is written as stopped,
+  `start-topic` ends with 1 after 30 seconds and systemd starts it again, without an end, with the alert of one that keeps ending from the fifth start in
+  an hour. Of a release that is tried, it is one of its three tries. If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
 - **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
   until an hour passes without that.

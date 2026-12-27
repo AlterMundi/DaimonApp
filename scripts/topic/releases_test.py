@@ -242,8 +242,10 @@ class Case(unittest.TestCase):
         known = states.pop('core-new')
         with mock.patch.object(releases, 'not_taken', return_value=None):
             self.points('core-new', 350)
+            for _ in range(3):
+                self.assertRaisesRegex(releases.Silent, 'does not say whether it knows', self.chosen)
             self.assertEqual(self.chosen(), 'core-old')
-        refused('does not say whether it knows them')
+        refused('no answer')
         # The one that runs is not stopped for an answer that fails.
         states.pop('core-old')
         self.points('core-old', 400)
@@ -264,7 +266,8 @@ class Case(unittest.TestCase):
         self.points('core-new', 100)
 
         def says(release, what, *args, **_):
-            fails(release, what)
+            if (silence := fails(release, what)) is not None:
+                return silence
             if what == 'rollback-check':
                 return mock.Mock(returncode=0, stdout='{"ok": true, "blockers": []}')
             if what != 'takes-over':
@@ -301,7 +304,7 @@ class Case(unittest.TestCase):
                 left[0] -= 1
                 raise releases.subprocess.TimeoutExpired('daimon-entry', 300)
         self.returns(fails)
-        self.assertEqual([self.chosen() for _ in range(3)], ['core-old'] * 3)
+        self.assertEqual([self.started() for _ in range(3)], ['core-old'] * 3)
         kept = releases.record(self.at)
         self.assertEqual((left[0], kept['refused']['stopped'], kept['ran']), (0, False, 'core-old'))
         self.assertEqual((releases.json.loads((self.at / 'entry.json').read_text()), releases.left(self.at)), ({'status': 'x'}, {'project': 'a'}))
@@ -313,6 +316,75 @@ class Case(unittest.TestCase):
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
         kept = releases.record(self.at)
         self.assertTrue(kept['refused']['stopped'] and 'unknown field' in kept['refused']['why'], kept)
+
+    def started(self):
+        """What a start by the unit comes to: the release that serves, or the code it ends with. systemd starts it again unless that is 0."""
+        ran = []
+        with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(start, 'relay_runs', lambda *_: True), mock.patch.object(start, 'say'), \
+                mock.patch.object(start, 'become', lambda program, *_, **__: ran.append(program.parts[-3])), mock.patch.object(start.time, 'sleep') as slept:
+            code = start.main('t60')
+        if code:
+            slept.assert_called_once_with(start.PAUSE)
+        return ran[0] if ran else code
+
+    def alerts(self, kind):
+        return [c.args for c in releases.entry.call_args_list if c.args[1] == kind]
+
+    def test_a_silence_is_no_refusal(self):
+        def times_out():
+            raise releases.subprocess.TimeoutExpired('daimon-entry', 300)
+
+        def does_not_run():
+            raise FileNotFoundError('daimon-entry')
+        for silence in (times_out, does_not_run, lambda: mock.Mock(returncode=1, stdout='Killed')):
+            # The one that is to go on, or the one that says what it left.
+            for silent in (('core-old', 'takes-over'), ('core-new', 'rollback-check')):
+                with self.subTest(silent=silent):
+                    is_silent = [True]
+                    self.returns(lambda *asked, now=is_silent, of=silent, does=silence: does() if now[0] and asked == of else None)
+                    self.assertEqual([self.started() for _ in range(7)], [1] * 7)
+                    self.assertNotIn('refused', releases.record(self.at))
+                    self.assertFalse(self.alerts('not-opened'))
+                    # It lasts: from the fifth start in an hour that is told, by whoever can.
+                    self.assertTrue(self.alerts('keeps-ending'))
+                    self.assertIn('no answer', self.alerts('keeps-ending')[0][3])
+                    is_silent[0] = False
+                    self.assertEqual([self.started() for _ in range(2)], ['core-old'] * 2)
+                    kept = releases.record(self.at)
+                    self.assertEqual((kept['refused']['stopped'], kept['ran']), (False, 'core-old'))
+                    # The same for the one that goes on already.
+                    is_silent[0] = True
+                    if silent[0] == 'core-old':
+                        self.assertEqual([self.started() for _ in range(3)], [1] * 3)
+                        self.assertEqual(releases.record(self.at)['refused'], kept['refused'])
+                        is_silent[0] = False
+                    self.assertEqual(self.started(), 'core-old')
+                    releases.entry.reset_mock()
+
+    def test_a_silent_new_release_has_its_tries(self):
+        is_silent = [True]
+
+        def fails(release, what):
+            if is_silent[0] and release == 'core-new':
+                raise releases.subprocess.TimeoutExpired('daimon-entry', 300)
+        self.returns(fails)
+        served = {'opened': 'core-old', 'ran': 'core-old'}
+        releases.keep(self.at, served)
+        self.assertEqual(self.started(), 1)
+        self.assertEqual(releases.record(self.at)['trying']['tries'], 1)
+        is_silent[0] = False
+        self.assertEqual(self.started(), 'core-new')
+        # Silent in all of them: the one before goes on, and `current` says so until it is set again.
+        is_silent[0] = True
+        releases.keep(self.at, served)
+        self.assertEqual([self.started() for _ in range(5)], [1] * 3 + ['core-old'] * 2)
+        self.assertIn('no answer', releases.record(self.at)['refused']['why'])
+        # Back by `use` to the one that opened, which is silent: nobody else is to take it, and it is asked until it answers.
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
+        self.points('core-new', 300)
+        self.assertEqual([self.started() for _ in range(4)], [1] * 4)
+        is_silent[0] = False
+        self.assertEqual(self.started(), 'core-new')
 
     def test_the_way_back_by_use_starts_none_that_refuses_the_file(self):
         self.returns(lambda *_: None)

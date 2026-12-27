@@ -143,6 +143,10 @@ def put_back(at):
         (at / LEFT).unlink(missing_ok=True)
 
 
+class Silent(Exception):
+    """A release gave no answer: it timed out, could not run, or said what is none. That is no refusal: it is asked again."""
+
+
 def state(release, at):
     """The STATE that a release says of itself, or None. Asked twice, as an answer may fail once."""
     for _ in range(2):
@@ -170,7 +174,9 @@ def fit(at, ran, release):
         return True, None
     if not out or known is None and ran == release:
         return False, None
-    return False, f'the settings of projects ({", ".join(out)}) could not be put back for {release}{why or ": it does not say whether it knows them"}'
+    if known is None:
+        raise Silent(f'{release} does not say whether it knows the settings of projects')
+    return False, f'the settings of projects ({", ".join(out)}) could not be put back for {release}{why}'
 
 
 def concerns(at):
@@ -229,7 +235,8 @@ def left_by(wrote, path, state, tmp):
 def not_taken(release, at, wrote=None, tmp=None, actual=False):
     """Why `release` cannot serve this Topic, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
     until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped, or where only
-    what stays there counts. `actual`: of the configuration that is there, which is what it starts with, and not as it could be made (`ready`)."""
+    what stays there counts. `actual`: of the configuration that is there, which is what it starts with, and not as it could be made (`ready`); no
+    answer is then `Silent`, unless one of them said no."""
     why = []
     try:
         done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
@@ -246,13 +253,16 @@ def not_taken(release, at, wrote=None, tmp=None, actual=False):
                     named = '; '.join(said.get('blockers') or ()).replace(str(path), str(at / 'entry.json'))
                     why.append(f'{wrote} left what {release} cannot take: ' + (said.get('error') or named))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
-        why.append(f'whether {release} takes this Topic cannot be known: {type(e).__name__}')
+        unknown = f'whether {release} takes this Topic cannot be known: {type(e).__name__}'
+        if actual and not why:
+            raise Silent(unknown) from e
+        why.append(unknown)
     return '. '.join(why) or None
 
 
 def ready(release, at, ran):
     """entry.json is made fit for `release` (`fit`), and that release then reads the Topic with that very file: (whether it is one from before the
-    LATER settings, why it is not to start). Twice, as an answer may fail once."""
+    LATER settings, why it is not to start). A no is asked for twice. No answer is `Silent`, at once: whoever starts it asks again later."""
     for _ in range(2):
         old, why = fit(at, ran, release)
         why = why or not_taken(release, at, wrote=ran, tmp=at, actual=True)

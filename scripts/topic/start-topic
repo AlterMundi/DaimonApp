@@ -4,10 +4,15 @@ start-topic N relay ARGS...  what daimon-N-relay.service runs: becomes its Teleg
 
 The first time a Topic gets another release, that one says whether it reads the Topic as it is, core/ is copied, and its relay is started before
 it. A release has opened once its entry answers and its session stays open for some seconds (the entry writes that down). One that did not in three
-tries, or that does not read the Topic, is left: the last one that opened goes on, if the last one that ran left nothing that it cannot take; the
+tries (no answer is one of them), or that does not read the Topic, is left:
+the last one that opened goes on, if the last one that ran left nothing that it cannot take; the
 entry that serves gives the one alert. With nobody who can take it the Topic stays stopped, with its alert. Either way it is not tried again until
 `current` is set again (daimon-release use). The way back by `use` is asked the same: whoever ran last wrote the store, opened or not.
 A Topic with no release that opened there has nobody to go back to: whoever opens it (deploy-topic.sh --open) waits for that, and stops it if not.
+
+Only an answer decides. Where the one that is to go on, or the one that wrote the store, gives none (a host under load, after it started), nothing is
+written as stopped: this ends with 1 after a pause, and systemd starts it again, without an end. The pause is here since a unit may have no RestartSec,
+and systemd gives up on one that starts five times in 10 seconds. From the fifth start in an hour it has the alert of one that keeps ending.
 
 A release that had opened and is started five times in an hour is one that keeps ending: it is started again, and there is one alert until that is over.
 
@@ -26,6 +31,7 @@ import releases  # noqa: E402
 
 TRIES = 3
 STARTS, HOUR = 5, 3600  # as the entry has them (crossing.rs)
+PAUSE = 30
 
 
 def say(text):
@@ -51,7 +57,7 @@ def way_back(at, kept, before):
         try:
             aside = releases.entry(kept['ran'], 'set-aside', at / 'entry.json', '--all-stopped', tmp=at).returncode == 0
         except (OSError, subprocess.SubprocessError) as e:
-            say(f'what is open for projects was not set aside: {e}')
+            raise releases.Silent(f'whether what is open for projects was set aside cannot be known: {type(e).__name__}') from e
         why = releases.ready(before, at, kept['ran'])[1]
     if why or not old or not (aside or releases.left(at)):
         return why, ''
@@ -80,7 +86,11 @@ def refuse(at, kept, now, why):
 def stopped(at, now, before, why):
     """The one alert that nobody can take this Topic."""
     for release in filter(None, (now[0], before)):
-        told = releases.entry(release, 'not-opened', at / 'entry.json', f'{now[0]} did not open, and it is stopped: {why}')
+        try:
+            told = releases.entry(release, 'not-opened', at / 'entry.json', f'{now[0]} did not open, and it is stopped: {why}')
+        except (OSError, subprocess.SubprocessError) as e:
+            say(f'the alert was not given: {type(e).__name__}')
+            continue
         if told.returncode == 0:
             return None
         say(f'the alert was not given: {told.stderr.strip()[-300:]}')
@@ -88,7 +98,8 @@ def stopped(at, now, before, why):
 
 
 def choose(at, now):
-    """The release that starts now, or None. `ran`, in the record, is the last one that did: it wrote the store last."""
+    """The release that starts now, or None: stopped. `releases.Silent` where nobody said which. `ran`, in the record, is the last one that did: it
+    wrote the store last."""
     kept = releases.record(at)
     if releases.names(refused := kept.get('refused'), now):
         if refused['stopped']:
@@ -105,9 +116,14 @@ def choose(at, now):
     trying = kept.pop('trying', None)
     tries = trying['tries'] if releases.names(trying, now) else 0
     if tries >= TRIES:
-        return refuse(at, kept, now, f'its relay, its entry or its session did not stay open in {TRIES} tries')
+        return refuse(at, kept, now, f'it gave no answer, or its relay, its entry or its session did not stay open, in {TRIES} tries')
     if ran not in (None, now[0]):
-        why = releases.ready(now[0], at, ran)[1]
+        try:
+            why = releases.ready(now[0], at, ran)[1]
+        except releases.Silent:
+            if opened not in (None, now[0]):  # another can go on: this was one of its tries
+                releases.keep(at, {**kept, 'trying': {'release': now[0], 'since': now[1], 'tries': tries + 1}})
+            raise
     else:
         why = releases.fit(at, ran, now[0])[1] if releases.concerns(at) else None
     if why:
@@ -126,18 +142,26 @@ def choose(at, now):
     return now[0]
 
 
-def ends_often(at, release):
-    """Counts this start of a release that opened here. The entry says it too while it lives, and when it is over."""
+def ends_often(at, release, silent=False, tells=()):
+    """Counts this start of a release that opened here. The entry says it too while it lives, and when it is over. `silent`: it was to start, and
+    there was no answer. `tells`: who else may give the alert."""
     kept = releases.record(at)
-    if kept.get('opened') != release:
+    if not release or kept.get('opened') != release:
         return  # its tries are counted
     last = kept.get('starts') or {}
     starts = [*(last['at'] if last.get('of') == release else []), int(time.time())][-STARTS:]
     releases.keep(at, {**kept, 'starts': {'of': release, 'at': starts}})
     if len(starts) == STARTS and starts[0] > starts[-1] - HOUR:
-        why = f'{release} started {STARTS} times in an hour'
+        why = f'{release} started {STARTS} times in an hour' + (', the last time with no answer on whether it takes this Topic; it is asked again' if silent else '')
         say(why)
-        if (told := releases.entry(release, 'keeps-ending', at / 'entry.json', why, seconds=30)).returncode:
+        for teller in dict.fromkeys((release, *tells)):
+            try:
+                told = releases.entry(teller, 'keeps-ending', at / 'entry.json', why, seconds=30)
+            except (OSError, subprocess.SubprocessError) as e:
+                say(f'the alert was not given: {type(e).__name__}')
+                continue
+            if told.returncode == 0:
+                return
             say(f'the alert was not given: {told.stderr.strip()[-300:]}')
 
 
@@ -175,7 +199,16 @@ def main(name, *args):
     if args[:1] == ('relay',):
         release = serving(releases.record(at), now)
         become(sys.executable, '-I', releases.RELEASES / release / 'scripts/telegram_relay.py', *args[1:])
-    release = choose(at, now)
+    try:
+        release = choose(at, now)
+    except releases.Silent as e:
+        say(f'{e}. It is asked again')
+        try:
+            ends_often(at, releases.record(at).get('opened'), silent=True, tells=(now[0],))
+        except Exception as e:  # noqa: BLE001 - as below
+            say(f'its starts were not counted: {type(e).__name__}: {e}'[:300])
+        time.sleep(PAUSE)
+        return 1
     if release is None:
         return 0  # stopped, and told: systemd does not start it again
     if not relay_runs(name, release):
