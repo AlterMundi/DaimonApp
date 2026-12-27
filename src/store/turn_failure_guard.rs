@@ -82,9 +82,6 @@ pub(crate) struct NoticeVoice {
     /// The general conversation: its notice does not suggest a fresh session,
     /// which would drop the daimon's main thread of work.
     pub(crate) general: Option<SessionKey>,
-    /// A message of the general that Claude refused for its usage limit goes on
-    /// by itself once after the reset.
-    pub(crate) general_quota_resumes: bool,
     /// The general conversation is shown in its Telegram topic, so a message
     /// written in the app may be quoted there.
     pub(crate) general_projected: bool,
@@ -320,7 +317,7 @@ impl Store {
                 noticed.push(key);
             }
         }
-        for key in super::unsent_messages::tell_on(&tx, human, now, voice, &self.instance_id)? {
+        for key in super::unsent_messages::tell_on(&tx, human, voice)? {
             if !noticed.contains(&key) {
                 noticed.push(key);
             }
@@ -397,7 +394,6 @@ mod tests {
         NoticeVoice {
             spanish: true,
             general: None,
-            general_quota_resumes: false,
             general_projected: false,
         }
     }
@@ -776,7 +772,6 @@ mod tests {
                 let voice = NoticeVoice {
                     spanish,
                     general: general.then_some(key),
-                    general_quota_resumes: false,
                     general_projected: false,
                 };
                 let now = Utc::now().timestamp();

@@ -342,7 +342,6 @@ mod tests {
         let voice = crate::store::NoticeVoice {
             spanish: true,
             general: Some(ENTRY),
-            general_quota_resumes: false,
             general_projected: false,
         };
         let now = Utc::now().timestamp();

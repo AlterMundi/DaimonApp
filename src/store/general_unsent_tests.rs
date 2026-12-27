@@ -398,11 +398,11 @@ fn a_proven_unsent_notice_stays_so_when_the_store_opens() {
     assert_eq!(general.next(), general.resumed());
 }
 
-fn guard(general: &General, resumes: bool) -> usize {
-    guard_shown(general, resumes, false)
+fn guard(general: &General) -> usize {
+    guard_shown(general, false)
 }
 
-fn guard_shown(general: &General, resumes: bool, projected: bool) -> usize {
+fn guard_shown(general: &General, projected: bool) -> usize {
     general
         .store
         .turn_failure_guard_prepare(
@@ -412,7 +412,6 @@ fn guard_shown(general: &General, resumes: bool, projected: bool) -> usize {
             &crate::store::NoticeVoice {
                 spanish: true,
                 general: Some(general.key),
-                general_quota_resumes: resumes,
                 general_projected: projected,
             },
         )
@@ -429,10 +428,12 @@ fn publish(general: &General) -> Vec<String> {
             .unwrap()?;
         assert_eq!(claimed.kind, "turn_failure_notice");
         assert!(claimed.direct);
-        general
+        let parts = general
             .store
             .topic_publication_parts(claimed.id, std::slice::from_ref(&claimed.body))
             .unwrap();
+        // What goes out is the prepared part, not the body it was made from.
+        assert_eq!(parts.len(), 1);
         assert!(
             general
                 .store
@@ -444,7 +445,7 @@ fn publish(general: &General) -> Vec<String> {
             .topic_publication_receipt(claimed.id, 0, Some(claimed.id), false)
             .unwrap();
         general.store.topic_publication_finish(claimed.id).unwrap();
-        Some(claimed.body)
+        Some(parts[0].1.clone())
     })
     .collect()
 }
@@ -486,13 +487,13 @@ fn each_message_refused_in_an_episode_is_told_once() {
     for source in ["one", "two", "three"] {
         refuse_automatic(&general, source);
     }
-    assert_eq!(guard(&general, false), 1);
+    assert_eq!(guard(&general), 1);
     let episode = publish(&general);
     assert_eq!(episode.len(), 1, "{episode:?}");
 
     for _ in 0..2 {
         refuse_human(&general);
-        assert_eq!(guard(&general, false), 1);
+        assert_eq!(guard(&general), 1);
         let told = publish(&general);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("no tomó este mensaje"), "{told:?}");
@@ -505,11 +506,11 @@ fn each_message_refused_in_an_episode_is_told_once() {
     }
 
     // Another round, a restart and another automatic input tell nothing more.
-    assert_eq!(guard(&general, false), 0);
+    assert_eq!(guard(&general), 0);
     general = general.restarted();
-    assert_eq!(guard(&general, false), 0);
+    assert_eq!(guard(&general), 0);
     refuse_automatic(&general, "four");
-    assert_eq!(guard(&general, false), 0);
+    assert_eq!(guard(&general), 0);
     assert_eq!(publish(&general), Vec::<String>::new());
 }
 
@@ -520,12 +521,12 @@ fn a_first_message_that_a_restart_dropped_is_told_once() {
     let general = General::new();
     let input = general.queued(true);
     let general = general.restarted();
-    assert_eq!(guard(&general, false), 1);
+    assert_eq!(guard(&general), 1);
     let told = publish(&general);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("Hace falta que lo mandes de nuevo"));
     let general = general.restarted();
-    assert_eq!(guard(&general, false), 0);
+    assert_eq!(guard(&general), 0);
     assert_eq!(publish(&general), Vec::<String>::new());
     // Its record is its own: ended, with no native session, and no failure.
     let conn = general.store.conn.lock().unwrap();
@@ -565,12 +566,12 @@ fn a_message_of_the_app_is_not_quoted_in_telegram_without_its_projection() {
             .unwrap();
         let sends = telegram || projected;
         assert_eq!(
-            guard_shown(&general, false, projected),
+            guard_shown(&general, projected),
             usize::from(sends),
             "{case}"
         );
         // Turned on later, the projection sends nothing of before.
-        assert_eq!(guard_shown(&general, false, true), 0, "{case}");
+        assert_eq!(guard_shown(&general, true), 0, "{case}");
         let claimed = general
             .store
             .topic_publication_claim(general.key, 100)
@@ -622,7 +623,7 @@ fn a_message_the_person_stopped_or_that_may_have_arrived_is_not_called_refused()
         .store
         .finish_portable_turn(&input, local, &Value::Null)
         .unwrap();
-    assert_eq!(guard(&general, false), 0);
+    assert_eq!(guard(&general), 0);
 }
 
 fn refuse_for_quota(general: &General) -> ConversationInput {
@@ -652,13 +653,14 @@ fn refuse_for_quota(general: &General) -> ConversationInput {
     input
 }
 
-const WAITS: &str = "Antes de mandarlo de nuevo fijate en qué quedó este mensaje";
 const AGAIN: &str = "Hace falta que lo mandes de nuevo";
 
-/// Refused for the usage limit: it waits only where this same Gateway can take
-/// it up again, and then the person is told to look before writing it again.
+/// Refused for the usage limit, a message may go on by itself or not, and that
+/// can change while its notice waits to be sent. The notice says one thing that
+/// holds in both, so a part prepared before a restart needs no correction,
+/// whether the transport or the guard comes first after it.
 #[test]
-fn a_message_waits_for_quota_only_while_its_writer_can_take_it_up() {
+fn a_quota_notice_says_the_same_in_every_order() {
     let due = |general: &General| {
         general
             .store
@@ -666,47 +668,60 @@ fn a_message_waits_for_quota_only_while_its_writer_can_take_it_up() {
             .unwrap()
             .is_some()
     };
-    for (case, resumes, restart, later, waits) in [
-        ("open", true, false, false, true),
-        ("switched off", false, false, false, false),
-        ("another writer", true, true, false, false),
-        ("a later message", true, false, true, false),
-    ] {
-        let mut general = General::new();
-        let input = refuse_for_quota(&general);
-        if restart {
+    let mut told = Vec::new();
+    for prepared in [false, true] {
+        for guard_first in [false, true] {
+            let mut general = General::new();
+            refuse_for_quota(&general);
+            assert!(due(&general));
+            assert_eq!(guard(&general), 1);
+            if prepared {
+                let claimed = general
+                    .store
+                    .topic_publication_claim(general.key, 100)
+                    .unwrap()
+                    .unwrap();
+                general
+                    .store
+                    .topic_publication_parts(claimed.id, &[claimed.body])
+                    .unwrap();
+            }
             general = general.restarted();
+            // Another writer never takes it up again.
+            assert!(!due(&general));
+            if guard_first {
+                guard(&general);
+            }
+            told.extend(publish(&general));
         }
-        if later {
-            general.queued(true);
-        }
-        assert_eq!(due(&general), !restart && !later, "{case}");
-        assert_eq!(guard(&general, resumes), 1, "{case}");
-        let told = publish(&general);
-        assert_eq!(told.len(), 1, "{case} {told:?}");
-        assert_eq!(told[0].contains(WAITS), waits, "{case} {told:?}");
-        assert_eq!(told[0].contains(AGAIN), !waits, "{case} {told:?}");
-        assert!(!told[0].contains("no hay respuesta"), "{case} {told:?}");
-        drop(input);
+    }
+    // Written where it could go on, and where it could not.
+    let general = General::new();
+    refuse_for_quota(&general);
+    assert_eq!(guard(&general), 1);
+    told.extend(publish(&general));
+    let mut general = General::new();
+    refuse_for_quota(&general);
+    general = general.restarted();
+    assert_eq!(guard(&general), 1);
+    told.extend(publish(&general));
+
+    assert_eq!(told.len(), 6, "{told:?}");
+    assert!(told.iter().all(|text| *text == told[0]), "{told:#?}");
+    for text in &told {
+        assert!(text.contains("Puede que no se entregue solo"), "{text}");
+        assert!(text.contains("Antes de mandarlo de nuevo"), "{text}");
+        assert!(!text.contains(AGAIN), "{text}");
+        assert!(text.ends_with("«Work»"), "{text}");
     }
 }
 
-/// Written while it could wait and still not sent when the Gateway restarts:
-/// the notice says what holds then. One already taken up again says nothing.
+/// Taken up again before its notice was sent, a message needs none.
 #[test]
-fn an_unsent_quota_notice_follows_what_becomes_of_the_message() {
-    let general = General::new();
-    refuse_for_quota(&general);
-    assert_eq!(guard(&general, true), 1);
-    let general = general.restarted();
-    guard(&general, true);
-    let told = publish(&general);
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains(AGAIN), "{told:?}");
-
+fn a_quota_notice_is_not_sent_once_the_message_goes_on() {
     let general = General::new();
     let input = refuse_for_quota(&general);
-    assert_eq!(guard(&general, true), 1);
+    assert_eq!(guard(&general), 1);
     let resets: i64 = general
         .store
         .conversation_input_read(100, general.key, &input.id)

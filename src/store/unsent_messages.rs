@@ -25,15 +25,8 @@ pub(super) fn cutoff_on(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Write the notice of every message not taken since the cutoff that has none,
-/// and correct one that is not sent yet when what it says no longer holds.
-pub(super) fn tell_on(
-    tx: &Connection,
-    human: i64,
-    now: i64,
-    voice: &NoticeVoice,
-    writer: &str,
-) -> Result<Vec<SessionKey>> {
+/// Write the notice of every message not taken since the cutoff that has none.
+pub(super) fn tell_on(tx: &Connection, human: i64, voice: &NoticeVoice) -> Result<Vec<SessionKey>> {
     // A message that a Stop of the person ended is theirs to know about.
     type Found = (String, i64, Option<i64>, Option<String>, bool);
     let found: Vec<Found> = {
@@ -59,7 +52,7 @@ pub(super) fn tell_on(
                  WHERE b.key IN ('person_stopped_turn:'||t.id,'stopped_turn:'||t.id))
                AND NOT EXISTS(SELECT 1 FROM topic_publications p
                  WHERE p.kind='turn_failure_notice' AND p.source='original:'||c.id
-                   AND p.session_id=c.session_id AND p.phase<>'ready')
+                   AND p.session_id=c.session_id)
              ORDER BY c.rowid"
         ))?;
         query
@@ -74,33 +67,14 @@ pub(super) fn tell_on(
         if crate::client_surface::ClientSurface::is_deploy_canary(input.client) {
             continue;
         }
-        let waits = voice.general_quota_resumes
-            && super::conversation_inputs::quota_continuation_open_on(tx, &id, writer, now)?;
-        let cause = if input.subscription_limit.is_some() {
+        let limited = input.subscription_limit.is_some();
+        let cause = if limited {
             Some("quota")
         } else {
             reason.as_deref()
         };
-        let body = text(&input.text, cause, waits, voice.spanish);
+        let body = text(&input.text, cause, limited, voice.spanish);
         let source = format!("original:{id}");
-        let waiting: Option<String> = tx
-            .query_row(
-                "SELECT body FROM topic_publications
-                 WHERE kind='turn_failure_notice' AND source=?1 AND session_id=?2",
-                params![source, session],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(waiting) = waiting {
-            if waiting != body {
-                tx.execute(
-                    "UPDATE topic_publications SET body=?3
-                     WHERE kind='turn_failure_notice' AND source=?1 AND session_id=?2 AND phase='ready'",
-                    params![source, session, body],
-                )?;
-            }
-            continue;
-        }
         let turn = match turn {
             Some(turn) => turn,
             None => never_begun_on(tx, &input)?,
@@ -147,10 +121,11 @@ fn never_begun_on(tx: &Connection, input: &ConversationInput) -> Result<i64> {
     Ok(tx.last_insert_rowid())
 }
 
-/// It quotes the message, because several can wait for the same answer. One that
-/// Gateway may take up again is never said to need another: it can be running
-/// when this is read.
-fn text(message: &str, cause: Option<&str>, waits: bool, spanish: bool) -> String {
+/// It quotes the message, because several can wait for the same answer. One
+/// refused for the usage limit may still go on by itself or not, and that can
+/// change after this is written, prepared or read: it says only what holds in
+/// both.
+fn text(message: &str, cause: Option<&str>, limited: bool, spanish: bool) -> String {
     let message = message.trim();
     let mut quoted: String = message.chars().take(QUOTE).collect();
     if quoted.len() < message.len() {
@@ -160,12 +135,12 @@ fn text(message: &str, cause: Option<&str>, waits: bool, spanish: bool) -> Strin
         .and_then(|cause| super::silence::cause_words(cause, spanish))
         .map(|why| format!(" ({why})"))
         .unwrap_or_default();
-    let said = match (waits, spanish) {
+    let said = match (limited, spanish) {
         (true, true) => format!(
-            "La sesión todavía no tomó este mensaje{why}. Queda guardado y puede retomarse solo cuando haya cupo, aunque no es seguro. Antes de mandarlo de nuevo fijate en qué quedó este mensaje: puede estar en curso."
+            "La sesión no tomó este mensaje{why}. Queda guardado. Puede que no se entregue solo. Antes de mandarlo de nuevo fijate si ya tiene respuesta o está en curso."
         ),
         (true, false) => format!(
-            "The session has not taken this message yet{why}. It is saved and may go on by itself once there is quota, though that is not certain. Before you send it again, check what became of this message: it may be running."
+            "The session did not take this message{why}. It is saved. It may not be delivered by itself. Before you send it again, check whether it already has an answer or is running."
         ),
         (false, true) => format!(
             "La sesión no tomó este mensaje{why} y no se entrega solo. Hace falta que lo mandes de nuevo."
