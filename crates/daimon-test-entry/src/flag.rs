@@ -303,6 +303,13 @@ impl Flag {
         }
     }
 
+    /// The conversation's ownership epoch (its owner record's revision),
+    /// read under a direct admission the caller holds (#1823).
+    pub(crate) fn owner_revision(&self, conv: &str) -> Option<u64> {
+        self.with(|s| s.owner(&key(conv)).ok().map(|o| o.revision))
+            .flatten()
+    }
+
     /// The entry point accepted (or refused) an item admitted directly: a
     /// handover stops waiting for exactly this admission.
     pub(crate) fn confirm(&self, admitted: &Admit) {

@@ -1,56 +1,83 @@
-//! The attention module in the test entry: its tick on a timer, and
-//! producers offering alerts, inbox and mailbox items over the web API.
+//! The attention module in the test entry: the shared driver of
+//! `daimon-attention` on a timer (the same `run` the production entry
+//! uses), and producers offering alerts, inbox and mailbox items over the
+//! web API.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use daimon_attention::{Config, Offer};
+use daimon_attention::driver::{self, Admitted, CoreCall, CoreStep, Ownership, StepError, Stepped};
+use daimon_attention::{AttentionConfig, Config, Offer};
 use daimon_core::host::HostHandle;
 
-/// Runs the module's tick until the host is gone. With an engine flag, a
-/// tick writes only to the conversations this engine holds a direct
-/// admission for (it owns them, no handover is in progress, nothing waits
-/// in the journal), released after the tick: a handover never reaches rest
-/// while a tick may still write, and a heartbeat is never written into a
-/// copy that was already exported.
+struct Host<'a>(&'a HostHandle);
+
+impl CoreCall for Host<'_> {
+    fn call(&self, f: CoreStep) -> Option<Result<Stepped, StepError>> {
+        self.0.call(move |host: &mut daimon_core::host::Host| {
+            let now = host.now();
+            let r = f(&mut host.core, now);
+            host.apply();
+            r
+        })
+    }
+}
+
+/// With an engine flag, a step writes a conversation only under a direct
+/// admission (it owns it, no handover is in progress, nothing waits in the
+/// journal), its owner revision read under it and released after the step:
+/// a handover never reaches rest while a step may still write, and nothing
+/// is written into a copy that was already exported.
+struct Flagged(Arc<crate::flag::Flag>);
+
+struct Release(Arc<crate::flag::Flag>, crate::flag::Admit);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.confirm(&self.1);
+    }
+}
+
+impl Ownership for Flagged {
+    fn admit(&self, conversation: &str) -> Option<Admitted> {
+        let admit = self.0.try_direct(conversation);
+        if !matches!(admit, crate::flag::Admit::Here(_)) {
+            return None;
+        }
+        let guard = Release(self.0.clone(), admit);
+        let epoch = self.0.owner_revision(conversation)?;
+        Some(Admitted {
+            epoch,
+            guard: Box::new(guard),
+        })
+    }
+}
+
+/// Runs the shared driver until the host is gone, for the conversations of
+/// the legacy heartbeat configuration that this entry serves.
 pub fn run(
     handle: &HostHandle,
     config: &Config,
-    flag: Option<&crate::flag::Flag>,
+    flag: Option<Arc<crate::flag::Flag>>,
     conversations: &[String],
+    dir: &std::path::Path,
 ) {
-    loop {
-        std::thread::sleep(Duration::from_millis(200));
-        let config = config.clone();
-        let admitted: Vec<(String, crate::flag::Admit)> = match flag {
-            Some(f) => conversations
-                .iter()
-                .map(|c| (c.clone(), f.try_direct(c)))
-                .collect(),
-            None => Vec::new(),
-        };
-        let allowed: Option<std::collections::BTreeSet<String>> = flag.map(|_| {
-            admitted
-                .iter()
-                .filter(|(_, a)| matches!(a, crate::flag::Admit::Here(_)))
-                .map(|(c, _)| c.clone())
-                .collect()
-        });
-        let ticked = handle.call(move |host: &mut daimon_core::host::Host| {
-            let now = host.now();
-            let r = daimon_attention::tick_where(&mut host.core, now, &config, &|c| {
-                allowed.as_ref().is_none_or(|a| a.contains(c))
-            });
-            host.apply();
-            r
-        });
-        if let Some(f) = flag {
-            for (_, a) in &admitted {
-                f.confirm(a);
-            }
-        }
-        if ticked.is_none() {
-            return;
-        }
+    let configs: Vec<AttentionConfig> = config
+        .attention()
+        .into_iter()
+        .filter(|c| conversations.contains(&c.conversation))
+        .collect();
+    let host = Host(handle);
+    let tick = Duration::from_millis(200);
+    // Evidence over the inline limit is staged here and handed to the
+    // attachments the harness reads with its batch.
+    let pinner = driver::DirPinner {
+        staging: dir.join("attention").join("staging"),
+        store: dir.join("attachments"),
+    };
+    match flag {
+        Some(f) => driver::run(&host, &configs, &Flagged(f), Some(&pinner), tick),
+        None => driver::run(&host, &configs, &driver::Always, Some(&pinner), tick),
     }
 }
 

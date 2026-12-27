@@ -1,35 +1,50 @@
 //! # daimon-attention
 //!
-//! The attention module (core-spec §2.1 J6; classes F1, F2, F10): it offers
-//! attention returns (a heartbeat on a schedule, alerts, inbox and mailbox
-//! items) to a conversation as **module originals**, through the core's
-//! public API only, and keeps none of them stuck.
+//! The attention module (core-spec §2.1 J6; classes F1, F2, F10; #1823,
+//! design §5): it offers attention (a heartbeat on a schedule, report
+//! changes, alerts, inbox and mailbox items) to a conversation as **module
+//! originals**, through the core's public API only.
 //!
-//! - Each return is an original authored by the module, on the internal
-//!   surface, with a dedup key: a producer offering the same item again
-//!   (after a restart, a retry) never queues it twice.
+//! - Configured sources are read model-free ([`source`]); a gate turns
+//!   their observations into occurrences whose keys never collide with an
+//!   earlier one ([`gate`]); occurrences wait in a bounded backlog and are
+//!   drained fairly into batches of at most four items and 16 KiB inline,
+//!   one pending batch per conversation ([`driver`]).
+//! - All of it lives in the conversation's module record, committed with
+//!   the batch original and its wake-budget charge in one conditional
+//!   `Core::commit_module`: a cursor, an episode or a backlog never
+//!   disagrees with what the core admitted, across restarts and handovers.
 //! - Human originals go first: module originals are not first-class in the
-//!   core's queue.
-//! - A heartbeat is offered only when the conversation's previous heartbeat
-//!   has settled, so heartbeats never pile up behind a stop or a slow turn
-//!   (F1: no global epoch; F2: whatever harness serves the conversation).
+//!   core's queue. Attention is routine: it never lifts a goal's brake or
+//!   ends a goal's wait.
 //! - A proven fact is never relabeled: `retained_unsent` is retried by the
 //!   core's delivery loop, not by the module (F10).
-//! - The module's obligation, not a human's: an attention return left
-//!   `uncertain` longer than `stuck_after_ms` is resolved `dismissed` by the
-//!   module (never sent again), so the next heartbeat does not wait for it.
+//! - An attention original whose outcome is lost (uncertain) is never
+//!   resent and never dismissed by age (design §9.1): it frees its slot, is
+//!   kept as unreconciled and raised in health ([`health`]).
 //!
-//! The module keeps no state of its own: everything it needs is read back
-//! from the core's observation view, so it survives any restart.
+//! [`offer`] is the direct producer path of the test entry (a web or
+//! journaled offer), outside the record: one original per producer key.
 
 #![forbid(unsafe_code)]
+
+pub mod config;
+pub mod driver;
+pub mod gate;
+pub mod health;
+mod schedule;
+pub mod source;
+pub mod state;
 
 use daimon_core::Core;
 use daimon_core::engine::Incoming;
 use daimon_core::ids::{ConversationId, OriginalId, Timestamp};
-use daimon_core::model::{Audience, Author, InputKind, ResolveAction, ReturnAddress, Surface};
-use daimon_core::observe::OriginalView;
+use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
 use serde::{Deserialize, Serialize};
+
+pub use config::{AttentionConfig, SourceConfig, SourceKind};
+
+const PREFIX: &str = gate::PREFIX;
 
 /// The kinds of attention return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +72,9 @@ impl Kind {
     }
 }
 
-/// Configuration.
+/// The legacy configuration of the test entry (J6): a plain heartbeat for
+/// some conversations. Each maps to an [`AttentionConfig`] with one interval
+/// schedule source, run by the shared driver.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Conversations that receive a heartbeat.
@@ -69,7 +86,8 @@ pub struct Config {
     /// The heartbeat's text.
     #[serde(default = "default_text")]
     pub heartbeat_text: String,
-    /// An attention return uncertain this long is dismissed by the module.
+    /// Admitted attention older than this is raised in health (never
+    /// dismissed: design §9.1).
     #[serde(default = "default_stuck")]
     pub stuck_after_ms: u64,
 }
@@ -80,6 +98,40 @@ fn default_text() -> String {
 
 fn default_stuck() -> u64 {
     600_000
+}
+
+impl Config {
+    /// The module configuration of each heartbeat conversation. The wake
+    /// budget keeps the legacy cadence (at least 12 an hour, at most 1024).
+    pub fn attention(&self) -> Vec<AttentionConfig> {
+        if self.heartbeat_ms == 0 {
+            return Vec::new();
+        }
+        let per_hour = (driver::WAKE_WINDOW_MS / self.heartbeat_ms).clamp(12, 1024) as u32;
+        self.heartbeat
+            .iter()
+            .map(|conversation| AttentionConfig {
+                conversation: conversation.clone(),
+                interval_ms: self.heartbeat_ms.min(30_000),
+                stuck_after_ms: self.stuck_after_ms,
+                max_wakes_per_hour: per_hour,
+                batch: config::BatchLimits::default(),
+                backlog: config::BacklogLimits::default(),
+                sources: vec![SourceConfig {
+                    id: "heartbeat".into(),
+                    kind: SourceKind::Schedule {
+                        every_ms: Some(self.heartbeat_ms),
+                        utc_slots: Vec::new(),
+                        text: self.heartbeat_text.clone(),
+                    },
+                    min_severity: None,
+                    remind_after_ms: None,
+                    every_crossing: false,
+                    instructions_version: None,
+                }],
+            })
+            .collect()
+    }
 }
 
 /// One return offered by a producer.
@@ -93,29 +145,6 @@ pub struct Offer {
     pub key: String,
     /// The text the session reads.
     pub text: String,
-}
-
-/// What one tick did.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Tick {
-    /// Heartbeats offered.
-    pub heartbeats: Vec<OriginalId>,
-    /// Stuck returns dismissed.
-    pub dismissed: Vec<OriginalId>,
-}
-
-const PREFIX: &str = "attention:";
-const DONE: [&str; 5] = [
-    "settled",
-    "resolved",
-    "interrupted",
-    "reconciliation",
-    "unanswered",
-];
-
-fn ours(o: &OriginalView) -> bool {
-    matches!(o.author, Author::Module { .. })
-        && o.dedup.as_deref().is_some_and(|d| d.starts_with(PREFIX))
 }
 
 /// Offers one return. Offering the same producer key again returns the
@@ -150,65 +179,4 @@ pub fn offer(
         },
     )?;
     Ok(received.original)
-}
-
-/// The module's periodic step: due heartbeats and stuck returns.
-pub fn tick(
-    core: &mut Core,
-    now: Timestamp,
-    config: &Config,
-) -> Result<Tick, daimon_core::CoreError> {
-    tick_where(core, now, config, &|_| true)
-}
-
-/// As [`tick`], writing only to conversations `allowed` names (an entry
-/// with an engine flag: the conversations this engine may write now).
-pub fn tick_where(
-    core: &mut Core,
-    now: Timestamp,
-    config: &Config,
-    allowed: &dyn Fn(&str) -> bool,
-) -> Result<Tick, daimon_core::CoreError> {
-    let mut out = Tick::default();
-    let view = core.observe();
-    for o in view
-        .originals
-        .iter()
-        .filter(|o| ours(o) && o.outcome == "uncertain" && allowed(o.conversation.as_str()))
-    {
-        if now.0.saturating_sub(o.receipts.reception.0) >= config.stuck_after_ms {
-            core.resolve(now, &o.id, ResolveAction::Dismissed)?;
-            out.dismissed.push(o.id.clone());
-        }
-    }
-    if config.heartbeat_ms == 0 {
-        return Ok(out);
-    }
-    for conv in config.heartbeat.iter().filter(|c| allowed(c)) {
-        let beats: Vec<&OriginalView> = view
-            .originals
-            .iter()
-            .filter(|o| o.conversation.as_str() == conv && ours(o))
-            .filter(|o| matches!(&o.author, Author::Module { name } if name == "heartbeat"))
-            .collect();
-        if beats.iter().any(|o| !DONE.contains(&o.outcome.as_str())) {
-            continue; // the previous heartbeat has not settled: never pile up
-        }
-        let last = beats.iter().map(|o| o.receipts.reception.0).max();
-        if last.is_some_and(|t| now.0 < t + config.heartbeat_ms) {
-            continue;
-        }
-        let id = offer(
-            core,
-            now,
-            &Offer {
-                conversation: conv.clone(),
-                kind: Kind::Heartbeat,
-                key: now.0.to_string(),
-                text: config.heartbeat_text.clone(),
-            },
-        )?;
-        out.heartbeats.push(id);
-    }
-    Ok(out)
 }
