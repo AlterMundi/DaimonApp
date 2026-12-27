@@ -20,7 +20,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},onEntry=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -307,7 +307,7 @@
       renderSelection();syncAudio();
     }
     function resetBinding(next){
-      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();loadReviewed();restoreChecked=false;
+      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();entryTold=undefined;loadReviewed();restoreChecked=false;
       // A saved selection holds the input until the sessions are read, or until
       // the person picks another destination. It is read only here: after that
       // the choices of this view count, whatever the storage says.
@@ -350,7 +350,7 @@
           renderSelection();onTarget();
         }
         reviewVisibleResult();render();onReady(true);
-        syncStream();
+        syncStream();tellEntry(new Set());
         if(expanded&&!expanded.is_entry&&!streamTopic&&(activeHistory||!retryHistory.hidden&&Date.now()-lastHistoryAttempt>=5000))
           void history(activeHistory?'after':undefined);
         return true;
@@ -407,7 +407,7 @@
       }};
     }
     function revoke(){
-      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
+      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();entryTold=undefined;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
       shell.hidden=false;rail.hidden=true;toolbar.hidden=hosted||!selected();
       status.textContent=selected()?'Session workspace access is unavailable. Return the input to the conversation, or restore access.':'';
       onReady(false);
@@ -629,6 +629,17 @@
         });
       }else if(stream.state==='ready')void stream.follow();
     }
+    // The integrating conversation keeps its own timeline: it is told what the
+    // new core wrote there, when the newest of it or how far back it goes changes.
+    let entryTold;
+    function tellEntry(changed){
+      const id=[...inventory.values()].find(row=>row.is_entry)?.id;
+      if(!id||stream?.state!=='ready'||changed.size&&!changed.has(id))return;
+      const items=stream.core(id,STREAM_MAX),told=JSON.stringify(items);
+      if(told===entryTold)return;
+      entryTold=told;onEntry(items);
+    }
+    stream?.subscribe(tellEntry);
     let streamQueued=false;
     stream?.subscribe(changed=>{
       if(streamQueued||view.hidden||technical||!expanded||expanded.is_entry||activeHistory||historyBusy)return;

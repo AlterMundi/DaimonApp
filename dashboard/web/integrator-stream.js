@@ -460,6 +460,19 @@
       if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic), instructions); entry.threadVersion = entry.version; }
       return entry.thread;
     }
+    // The latest messages of the new core in one topic. It writes there what
+    // was said in Telegram, which the integrating conversation's own reads do
+    // not have. Read back from the newest event, so a long history costs nothing.
+    function core(topic, count) {
+      const all = events(topic), found = [];
+      let messages = 0;
+      for (let at = all.length - 1; at >= 0 && messages < count; at--) {
+        if (!all[at].source.startsWith("core_")) continue;
+        found.push(all[at]);
+        if (all[at].kind !== "status") messages++;
+      }
+      return thread(found.reverse());
+    }
     function reset() {
       generation++;
       topics.clear();
@@ -473,7 +486,7 @@
       loading = following = backfilling = undefined;
     }
     return {
-      initial, backfill, follow, more, events, thread: topicThread, reset, ingest,
+      initial, backfill, follow, more, events, core, thread: topicThread, reset, ingest,
       subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
       get state() { return state; },
       // A transient first-page failure may be read again after 30 s.
