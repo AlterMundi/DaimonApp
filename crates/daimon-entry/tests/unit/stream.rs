@@ -45,6 +45,7 @@ fn row(kind: &'static str, key: &str, at: u64) -> Row {
         at,
         text: Some("hola".into()),
         doc: json!({"input_id": key}),
+        only: Only::Always,
     }
 }
 
@@ -369,6 +370,147 @@ fn an_answer_whose_coverage_grows_is_replayed_not_a_conflict() {
         })
     );
     assert_eq!(keys(&path).len(), 1);
+}
+
+fn turn(number: u32, continuation: bool, result: Option<TurnResult>) -> daimon_core::TurnView {
+    use daimon_core::ids::{ConversationId, SessionId, TurnId};
+    daimon_core::TurnView {
+        id: TurnId::new(format!("t-e{number:010}")),
+        conversation: ConversationId::new("-1001:8"),
+        session: SessionId::new("s-e0000000001"),
+        continuation,
+        state: if result.is_some() {
+            "finished"
+        } else {
+            "running"
+        }
+        .into(),
+        finished_at: result.as_ref().map(|_| Timestamp(15)),
+        result,
+        originals: Vec::new(),
+        progress: Vec::new(),
+        stopped_early: None,
+        rest_requested: false,
+        project: None,
+        provenance: daimon_core::provenance::Provenance::of(daimon_core::provenance::Born::Word {
+            about: None,
+        }),
+        started_at: Timestamp(5),
+        goal_revision: None,
+        for_another: false,
+    }
+}
+
+fn completed() -> TurnResult {
+    TurnResult::Completed {
+        parts: Vec::new(),
+        files: Vec::new(),
+    }
+}
+
+/// What the app has, in its order: kind, id and what it says.
+fn told(path: &Path) -> Vec<String> {
+    let conn = ok(Connection::open(path));
+    let mut all = ok(conn.prepare("SELECT source_key,doc FROM integrator_stream ORDER BY seq"));
+    let all = ok(all.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))));
+    all.map(|row| {
+        let (key, doc) = ok(row);
+        let doc: Value = ok(serde_json::from_str(&doc));
+        let key = key.rsplit('/').next().unwrap_or_default().to_string();
+        match doc["kind"].as_str() {
+            Some(kind) => format!("{key} {kind}"),
+            None => key,
+        }
+    })
+    .collect()
+}
+
+/// What a turn says while it runs is in the app as soon as Telegram has it,
+/// after its turn is told to run. It is written once: when it proves to be a
+/// part of the answer, and when the answer is the same words again.
+#[test]
+fn what_a_turn_says_is_told_while_it_runs_and_once() {
+    use daimon_core::ids::DeliveryId;
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    let said = |id: u32, text: &str, kind| {
+        let mut d = answer(&[], published());
+        d.id = DeliveryId::new(format!("d-e{id:010}"));
+        (d.text, d.kind) = (text.into(), kind);
+        d
+    };
+    let write = |w: &mut Writer, ended: bool, deliveries| {
+        let mut obs = observed(deliveries);
+        obs.turns = vec![turn(2, false, ended.then(completed))];
+        ok(ok(w.write(&rows(&obs, "-1001:8", "e", "100", Timestamp(20)))).ok_or("waits"))
+    };
+    let (look, last) = ("I look", "It is done");
+    let running = vec![
+        said(3, look, DeliveryKind::Progress),
+        said(4, last, DeliveryKind::Progress),
+    ];
+    assert_eq!(write(&mut w, false, running).new, 3);
+    let live = [
+        "t-e0000000002:running",
+        "d-e0000000003 progress",
+        "d-e0000000004 progress",
+    ];
+    assert_eq!(told(&path), live);
+    // It ended: the first text is a part of the answer, and the last one has
+    // a message of its own now.
+    let mut ended = vec![
+        said(3, look, DeliveryKind::Answer),
+        said(4, last, DeliveryKind::Progress),
+        said(5, last, DeliveryKind::Answer),
+    ];
+    ended[0].parts = 2;
+    (ended[2].part, ended[2].parts) = (1, 2);
+    assert_eq!(write(&mut w, true, ended.clone()).new, 1);
+    let all = [&live[..], &["t-e0000000002:completed"]].concat();
+    assert_eq!(told(&path), all);
+    // A restart finds the same.
+    let mut again = ok(Writer::new(&path, "100", "-1001:8"));
+    let done = write(&mut again, true, ended.clone());
+    assert_eq!((done.new, done.conflicting), (0, 0));
+    assert_eq!(told(&path), all);
+
+    // One that ended before it was seen has its answer whole, as always.
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    write(&mut w, true, ended);
+    assert_eq!(
+        told(&path),
+        [
+            "t-e0000000002:running",
+            "d-e0000000003 answer",
+            "d-e0000000005 answer",
+            "t-e0000000002:completed"
+        ]
+    );
+}
+
+/// A step of the goal is told to run though it said nothing yet, and then how
+/// it ended. One that ended before, with nothing to show, is not told.
+#[test]
+fn a_step_of_the_goal_is_told_while_it_runs() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    for ended in [false, true] {
+        let mut obs = observed(Vec::new());
+        obs.turns = vec![
+            turn(2, true, Some(completed())),
+            turn(3, true, ended.then(completed)),
+            turn(4, false, None),
+        ];
+        ok(w.write(&rows(&obs, "-1001:8", "e", "100", Timestamp(20))));
+    }
+    assert_eq!(
+        told(&path),
+        ["t-e0000000003:running", "t-e0000000003:completed"]
+    );
 }
 
 /// Round 2, finding 2: only what Telegram acknowledged (or the human
