@@ -160,7 +160,17 @@ impl Cut {
         let p = load(&conn, 100, session).unwrap().unwrap();
         let control = control_on(&conn, 100, session).unwrap().unwrap();
         let now = self.x.start + self.x.minute * 60_000;
-        lane_health_on(&conn, &p, &control, None, now, self.x.s.moved(self.x.e)).unwrap()[lane]["reason"].clone()
+        lane_health_on(
+            &conn,
+            &p,
+            &control,
+            None,
+            &|_, _| Some(0),
+            now,
+            self.x.s.moved(self.x.e),
+        )
+        .unwrap()[lane]["reason"]
+            .clone()
     }
     fn settle(&self) {
         self.x
@@ -420,6 +430,7 @@ impl Flag {
                 cross_engine: false,
                 doors: Default::default(),
                 old_engine_off: false,
+                global_stop: false,
                 new_topic_door: None,
             }))
             .unwrap();

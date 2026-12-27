@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
     Admission, ClosedCommand, CommandAdmission, ConversationKey, EffectAdmission, Engine,
-    EventKind, FlagStore, GatewayDelivery, JournalEntry, Obligation, ObligationEvent,
+    EventKind, FlagStore, GatewayDelivery, JournalEntry, Obligation, ObligationEvent, Pause,
+    PauseAnswer, PauseAsk, PauseCame,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -104,6 +105,11 @@ pub struct EngineFlagConfig {
     /// the acceptance report of its class is valid.
     #[serde(default)]
     pub new_topic_door: Option<String>,
+    /// Whether the person's `/stop all` pauses every conversation of this host
+    /// (`app::stop_all`). Off, the default, it stops nothing and says so. On
+    /// only once every entry runs a release that reads the pause.
+    #[serde(default)]
+    pub global_stop: bool,
 }
 
 /// What the new engine's door did with a request of this engine.
@@ -148,6 +154,8 @@ pub(crate) struct EngineFlag {
     path: Option<PathBuf>,
     /// `EngineFlagConfig::old_engine_off`.
     off: bool,
+    /// `EngineFlagConfig::global_stop`.
+    global_stop: bool,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
@@ -209,6 +217,7 @@ impl EngineFlag {
             new_topic_door: None,
             path: None,
             off: false,
+            global_stop: false,
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -244,6 +253,7 @@ impl EngineFlag {
             new_topic_door: config.new_topic_door.clone(),
             path: Some(config.store.clone()),
             off: config.old_engine_off,
+            global_stop: config.global_stop,
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -643,6 +653,45 @@ impl EngineFlag {
     pub(crate) fn rename_taken(&self, conversation: &str, name: &str) -> Result<()> {
         self.with(|s| s.rename_taken(conversation, name))?;
         Ok(())
+    }
+
+    /// `EngineFlagConfig::global_stop`.
+    pub(crate) fn global_stop(&self) -> bool {
+        self.global_stop
+    }
+
+    /// Decides the person's order of a pause of everything, or of its end
+    /// (`app::stop_all`, its only caller), once and in the order they wrote
+    /// them: what it changed.
+    pub(crate) fn decide_pause(
+        &self,
+        order: (u64, u64),
+        asks: &PauseAsk,
+        now: u64,
+    ) -> Result<PauseCame> {
+        self.with(|s| s.decide_pause(order, asks, now))?
+            .context("No store of the pause is configured")
+    }
+
+    /// The newest pause of everything, also when it is over.
+    pub(crate) fn pause(&self) -> Result<Option<Pause>> {
+        Ok(self.with(|s| s.pause())?.flatten())
+    }
+
+    /// How long the pause held a conversation between two moments: only one of
+    /// the new core, whose entry applies it. `None`: it cannot be read now.
+    pub(crate) fn stood(&self, k: SessionKey, from: i64, to: i64) -> Option<i64> {
+        let at = |ms: i64| u64::try_from(ms).unwrap_or(0);
+        let stood = self.with(|s| match s.owner(&key(k))?.engine {
+            Engine::New => s.paused_ms(&key(k), at(from), at(to)),
+            Engine::Old => Ok(0),
+        });
+        i64::try_from(stood.ok()?.unwrap_or(0)).ok()
+    }
+
+    /// What each conversation says of it.
+    pub(crate) fn pause_answers(&self, pause: &str) -> Result<Vec<PauseAnswer>> {
+        Ok(self.with(|s| s.pause_answers(pause))?.unwrap_or_default())
     }
 
     /// Whether an item this engine reserved from the journal is being applied
@@ -1208,6 +1257,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         assert_eq!(
@@ -1290,6 +1340,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off: false,
                 new_topic_door: None,
+                global_stop: false,
             }))
             .unwrap();
             assert!(f.foreign(rewrite).unwrap());
@@ -1301,6 +1352,34 @@ mod tests {
             };
             assert!(!f.refuses_cross_engine(ours).unwrap());
         }
+    }
+
+    /// Only a conversation of the new core applies the pause: the other one
+    /// goes on, and so do its clocks.
+    #[test]
+    fn the_pause_is_counted_only_where_it_holds_something() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let mut store = FlagStore::open(&path).unwrap();
+        let f = EngineFlag::open(Some(&EngineFlagConfig {
+            store: path,
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors: Default::default(),
+            old_engine_off: false,
+            global_stop: true,
+            new_topic_door: None,
+        }))
+        .unwrap();
+        let at = now();
+        let ask = daimon_engine_flag::PauseAsk::Stand("100".into(), at + 600_000);
+        store.decide_pause((at, 1), &ask, at).unwrap();
+        let at = i64::try_from(at).unwrap();
+        let stood = |f: &EngineFlag| f.stood(K, at - 60_000, at + 60_000);
+        assert_eq!(stood(&f), Some(0));
+        store.assign(&key(K), Engine::New, 1).unwrap();
+        assert_eq!(stood(&f), Some(60_000));
+        assert_eq!(stood(&EngineFlag::disabled()), Some(0));
     }
 
     /// Kept, so that no commission opens it; what may still run is stopped here.
@@ -1315,6 +1394,7 @@ mod tests {
                 cross_engine: true,
                 doors: Default::default(),
                 old_engine_off: off,
+                global_stop: false,
                 new_topic_door: None,
             }))
             .unwrap()
@@ -1365,6 +1445,7 @@ mod tests {
                 .into(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         assert_eq!(f.door(rewrite).unwrap(), Some(door));
@@ -1405,6 +1486,7 @@ mod tests {
             cross_engine: false,
             doors: Default::default(),
             new_topic_door: door.map(str::to_string),
+            global_stop: false,
             old_engine_off: false,
         };
         for bad in ["door.sock", "/run/door.sock"] {
@@ -1448,6 +1530,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         let mut answered = |id: &str| {
@@ -1492,6 +1575,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off,
                 new_topic_door: door.map(str::to_string),
+                global_stop: false,
             }))
             .unwrap()
         };
@@ -1542,6 +1626,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: false,
         }))
         .unwrap();
         const OTHER: SessionKey = SessionKey {
@@ -1597,6 +1682,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off,
                 new_topic_door: None,
+                global_stop: false,
             }))
             .unwrap()
         };

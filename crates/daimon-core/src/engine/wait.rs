@@ -665,9 +665,10 @@ impl Core {
     }
 
     /// What a wait needs now: the one reading of every wait.
-    fn step(&self, waiter: &Waiter, wait: &Wait) -> Step {
+    fn step(&self, conversation: &ConversationId, waiter: &Waiter, wait: &Wait) -> Step {
         let now = self.now;
-        if wait.deadline.is_some_and(|d| d <= now) {
+        let over = |at| self.due(conversation, wait.since, at);
+        if wait.deadline.is_some_and(over) {
             return Step::Over(format!(
                 "its deadline was reached ({} did not happen)",
                 wait.awaited()
@@ -675,8 +676,7 @@ impl Core {
         }
         let mut held: Vec<(usize, String)> = wait.met.clone();
         for (i, on) in wait.conditions() {
-            if matches!(on, WakeOn::Time { at } if *at <= now) && held.iter().all(|(n, _)| *n != i)
-            {
+            if matches!(on, WakeOn::Time { at } if over(*at)) && held.iter().all(|(n, _)| *n != i) {
                 let seconds = now.0.saturating_sub(wait.since.0) / 1000;
                 held.push((i, format!("its time came, after {seconds} s")));
             }
@@ -715,7 +715,7 @@ impl Core {
 
     /// Reads a wait and acts on it: it is over, or a check goes out.
     fn advance_wait(&mut self, conversation: &ConversationId, waiter: &Waiter, wait: &Wait) {
-        match self.step(waiter, wait) {
+        match self.step(conversation, waiter, wait) {
             Step::Over(evidence) => self.wait_over(waiter, &evidence),
             Step::Check(condition, watch) => {
                 self.poll(conversation, waiter, condition, wait.since, watch);
@@ -753,7 +753,6 @@ impl Core {
     /// only a gone worker could end becomes a timed re-check, and a wake no
     /// turn took is continued.
     pub(crate) fn wait_tick(&mut self) {
-        let now = self.now;
         let stale: Vec<Waiter> = self
             .waits
             .flights
@@ -764,7 +763,7 @@ impl Core {
                     .state
                     .conversations
                     .get(&f.conversation)
-                    .is_none_or(|c| c.stop.is_some());
+                    .is_none_or(|c| c.stop.is_some() || self.paused(&c.id));
                 stopped || self.wait_of(&f.waiter).is_none_or(|w| w.since != f.since)
             })
             .map(|f| f.waiter.clone())
@@ -801,7 +800,7 @@ impl Core {
             .state
             .goals
             .values()
-            .filter(|g| g.status == GoalStatus::Active)
+            .filter(|g| g.status == GoalStatus::Active && !self.paused(&g.conversation))
             .filter_map(|g| {
                 Some((
                     g.conversation.clone(),
@@ -812,8 +811,8 @@ impl Core {
             .collect();
         for (conversation, sid, wait) in waiting {
             // Its background work has no check: the harness reports it.
-            if matches!(wait.on, WakeOn::Background { .. }) && wait.deadline.is_none_or(|d| d > now)
-            {
+            let over = |at| self.due(&conversation, wait.since, at);
+            if matches!(wait.on, WakeOn::Background { .. }) && !wait.deadline.is_some_and(over) {
                 self.background_wait(&conversation, &sid, &wait);
                 continue;
             }
@@ -871,11 +870,15 @@ impl Core {
                     wait.reason
                 );
                 let at = self.now.plus(self.config.wait_backoff_ms.max(1_000));
+                // The new wait begins now: what is left of the old one.
+                let Some(stood) = self.stood(conversation, wait.since) else {
+                    return;
+                };
                 self.park(
                     conversation,
                     reason,
                     WakeOn::Time { at },
-                    wait.deadline,
+                    wait.deadline.map(|d| d.plus(stood)),
                     None,
                     WaitBy::Core,
                 );

@@ -1205,7 +1205,7 @@ mod early_stop_cases;
 
 #[cfg(test)]
 #[path = "../../daimon-core/tests/common/mod.rs"]
-mod sim;
+pub(crate) mod sim;
 
 #[cfg(test)]
 mod tests {
@@ -1256,7 +1256,14 @@ mod tests {
                     conversation: "100:1".into(),
                     message: Some("a1".into()),
                 };
-                crate::ingress::resume_and_tell_goal(&mut s.core, t, &home, &sim::human(), app)
+                crate::ingress::resume_and_tell_goal(
+                    &mut s.core,
+                    t,
+                    &home,
+                    &sim::human(),
+                    app,
+                    None,
+                )
             } else {
                 crate::ingress::control(
                     &mut s.core,
@@ -1349,7 +1356,7 @@ mod tests {
             }
             let before = s.obs().deliveries.len();
             let t = s.t();
-            resume_and_tell_goal(&mut s.core, t, &conv, &sim::human(), reply.clone())
+            resume_and_tell_goal(&mut s.core, t, &conv, &sim::human(), reply.clone(), None)
                 .unwrap_or_else(|e| panic!("{e}"));
             s.drain();
             let seen = s.obs().deliveries.split_off(before);

@@ -7,11 +7,12 @@ use std::path::Path;
 
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Capabilities, ContractVersion, Descriptor, IdentityCheck,
-    InterruptSupport, NativeGoal, Request, TurnInput,
+    InterruptSupport, NativeGoal, RecoveredTurn, Request, TurnInput,
 };
-use daimon_core::engine::{Incoming, NewConversation};
+use daimon_core::engine::{Incoming, NewConversation, PauseRow};
 use daimon_core::ids::{
-    ConversationId, HarnessName, HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId,
+    ConversationId, HarnessName, HumanId, Order, OriginalId, RequestId, SessionId, Timestamp,
+    TurnId,
 };
 use daimon_core::model::{
     Audience, Author, EarlyStop, Embodiment, InputKind, ResultPart, ReturnAddress, Surface,
@@ -46,6 +47,8 @@ pub struct Sim {
     pub reads: Vec<(SessionId, RequestId, Box<daimon_core::history::Recall>)>,
     /// Leaves them so, until [`Self::read_now`].
     pub hold_reads: bool,
+    /// How long each conversation stood paused, as the store of its host says.
+    pub paused: std::sync::Arc<std::sync::Mutex<Vec<(ConversationId, u64, u64)>>>,
 }
 
 pub fn caps() -> Capabilities {
@@ -110,6 +113,7 @@ impl Sim {
             unwatched: Vec::new(),
             reads: Vec::new(),
             hold_reads: false,
+            paused: std::sync::Arc::default(),
         };
         sim.drain();
         sim
@@ -136,6 +140,7 @@ impl Sim {
             unwatched: Vec::new(),
             reads: Vec::new(),
             hold_reads: false,
+            paused: std::sync::Arc::default(),
         };
         sim.drain();
         sim
@@ -241,6 +246,28 @@ impl Sim {
 
     /// The worker of a session announces itself and opens.
     pub fn boot(&mut self, sid: &SessionId) {
+        self.boot_with(sid, Vec::new());
+    }
+
+    /// The same, with what the last process's worker left.
+    pub fn boot_with(&mut self, sid: &SessionId, recovered: Vec<RecoveredTurn>) {
+        self.describe(sid);
+        if self.take_open(sid) {
+            self.event(
+                sid,
+                AdapterEvent::Opened {
+                    native_session: format!("native-{sid}"),
+                    identity: IdentityCheck::Attestation {
+                        identity: "b@e".into(),
+                    },
+                    recovered,
+                },
+            );
+        }
+    }
+
+    /// Its worker is up, and is asked to open the session.
+    pub fn describe(&mut self, sid: &SessionId) {
         let caps = self
             .caps
             .get(sid)
@@ -265,18 +292,6 @@ impl Sim {
                 },
             },
         );
-        if self.take_open(sid) {
-            self.event(
-                sid,
-                AdapterEvent::Opened {
-                    native_session: format!("native-{sid}"),
-                    identity: IdentityCheck::Attestation {
-                        identity: "b@e".into(),
-                    },
-                    recovered: Vec::new(),
-                },
-            );
-        }
     }
 
     pub fn take_open(&mut self, sid: &SessionId) -> bool {
@@ -341,6 +356,73 @@ impl Sim {
             audience,
             daimon_core::model::WakeClass::Evidence,
         )
+    }
+
+    /// The pause of everything of this order stands here, from now.
+    pub fn pause(&mut self, conv: &str, order: Order, until: Timestamp) {
+        let since = self.t();
+        self.out_of_pause(conv);
+        self.paused
+            .lock()
+            .unwrap()
+            .push((c(conv), since.0, until.0));
+        let all = self.paused.clone();
+        self.core.ask_paused(Box::new(move |id, from, to| {
+            let all = all.lock().unwrap();
+            let here = all.iter().filter(|(c, ..)| c == id);
+            let stood = here.map(|(_, a, b)| to.0.min(*b).saturating_sub(from.0.max(*a)));
+            Some(stood.sum())
+        }));
+        let row = PauseRow {
+            order,
+            since,
+            until,
+        };
+        self.core.set_pause(since, &c(conv), Some(row)).unwrap();
+        self.drain();
+    }
+
+    /// Its clocks run again from now.
+    pub fn out_of_pause(&mut self, conv: &str) {
+        for (id, _, until) in self.paused.lock().unwrap().iter_mut() {
+            if *id == c(conv) {
+                *until = self.now.min(*until);
+            }
+        }
+    }
+
+    /// The person's message, as Telegram dates it; it is received now.
+    pub fn say_sent(&mut self, conv: &str, text: &str, at: Timestamp) -> OriginalId {
+        self.seq += 1;
+        self.say_update(conv, text, at, self.seq.into())
+    }
+
+    /// The same, of this update.
+    pub fn say_update(&mut self, conv: &str, text: &str, at: Timestamp, n: u64) -> OriginalId {
+        let update = serde_json::json!({"update_id": n, "message": {"date": at.0 / 1_000}});
+        let t = self.t();
+        let received = self.core.receive(
+            t,
+            Incoming {
+                conversation: c(conv),
+                author: human(),
+                surface: Surface::Telegram,
+                kind: InputKind::Text,
+                text: text.into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: conv.into(),
+                    message: Some(format!("m{n}")),
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("tg:{n}")),
+                envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(&update)),
+                wake: daimon_core::model::WakeClass::Evidence,
+            },
+        );
+        self.drain();
+        received.unwrap().original
     }
 
     /// A module's routine attention (#1823): a heartbeat, a report digest.

@@ -1449,7 +1449,7 @@ fn a_resume_before_the_stop_is_confirmed_is_refused() {
         assert_eq!(s.obs().deliveries.len(), told);
         // An entry that cannot answer tells it, once for each time it is asked.
         let t = s.t();
-        s.core.resume_or_tell(t, &c("c1"), human()).unwrap();
+        s.core.resume_or_tell(t, &c("c1"), human(), None).unwrap();
         let last = s.obs().deliveries.into_iter().skip(told);
         let last: Vec<_> = last.map(|d| d.text).collect();
         assert!(

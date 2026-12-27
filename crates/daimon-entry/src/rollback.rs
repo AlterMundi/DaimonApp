@@ -20,7 +20,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use daimon_core::ids::Timestamp;
+use daimon_core::ids::{Order, Timestamp};
 use daimon_core::model::{ConsultationState, Phase};
 use daimon_core::{Core, Store};
 use serde_json::{Value, json};
@@ -54,9 +54,10 @@ const NEW_SETTINGS: [&str; 14] = [
 
 /// What this release leaves in a conversation that an earlier one reads wrong
 /// without an error. A change that adds to it takes the next number, and its
-/// blocker in [`check`] counts for the ones below that number. Every blocker
-/// there now is for releases from before the first.
-const STATE: u32 = 1;
+/// blocker in [`check`] counts for the ones below that number:
+/// 1. every blocker of [`check`] that names no number;
+/// 2. the pause of everything, which it does not know: it would go on.
+const STATE: u32 = 2;
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let (path, reads) = match args {
@@ -73,11 +74,15 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found = check(Path::new(path)).and_then(|b| Ok((b, notes(Path::new(path))?)));
+    let found = check(Path::new(path), reads).and_then(|b| Ok((b, notes(Path::new(path))?)));
     match found {
         Ok((blockers, notes)) => {
             let ok = blockers.is_empty();
             let mut said = json!({ "ok": ok, "blockers": blockers });
+            // Nothing but time is in the way, and until when.
+            if let ([_], Ok(Some(until))) = (&blockers[..], paused(Path::new(path), reads)) {
+                said["until"] = json!(until.0);
+            }
             if !notes.is_empty() {
                 said["notes"] = json!(notes);
             }
@@ -210,8 +215,45 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// What keeps an earlier entry from taking over now.
-pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
+/// What keeps an earlier entry, of a release that says `reads` of itself,
+/// from taking over now.
+pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
+    let mut blockers = Vec::from_iter(paused(path, reads)?.map(|until| {
+        let until = daimon_core::engine::people_time(until);
+        format!("everything is paused until {until}: wait for it, or the person sends /resume all")
+    }));
+    if reads == 0 {
+        blockers.extend(before_the_first(path)?);
+    }
+    Ok(blockers)
+}
+
+/// The end of the person's pause of everything, which would not hold in a
+/// release that does not read it. The person may have ordered or ended it with
+/// nobody serving here: the row says it, and the core only when they last
+/// resumed this conversation.
+fn paused(path: &Path, reads: u32) -> Result<Option<Timestamp>, String> {
+    if reads >= 2 {
+        return Ok(None);
+    }
+    let (_, config) = configuration(path)?;
+    if !there(&config.flag_store)? {
+        return Ok(None);
+    }
+    let row = snapshot(&config.flag_store, JOURNAL, false, |copy| {
+        let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        flag.pause().map_err(|e| e.to_string())
+    })?;
+    let Some(row) = row.filter(|row| row.holds(Timestamp::now().0)) else {
+        return Ok(None);
+    };
+    let order = Order::telegram(Timestamp(row.at), row.number);
+    let held = core_view(&config, &[])?.resumed < Some(order);
+    Ok(held.then_some(Timestamp(row.until)))
+}
+
+/// What an entry from before the first number reads wrong.
+fn before_the_first(path: &Path) -> Result<Vec<String>, String> {
     let (raw, config) = configuration(path)?;
     let mut blockers = refused_settings(&raw);
     // Read in the order an item moves: journal, receipt, core. Before its
@@ -509,6 +551,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// The person's last Resume here, which a pause from before does not hold.
+    resumed: Option<Order>,
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
@@ -585,6 +629,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            resumed: core.resumed_last(&home),
         })
     })
 }

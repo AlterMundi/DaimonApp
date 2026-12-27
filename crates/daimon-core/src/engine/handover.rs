@@ -1027,7 +1027,12 @@ impl Core {
     fn adopt(&mut self, kind: &str, id: &str, body: &Value) -> Result<(), CoreError> {
         let v = body.clone();
         match kind {
-            "conversation" => self.put_conversation(serde_json::from_value(v)?),
+            "conversation" => {
+                let conv: crate::model::Conversation = serde_json::from_value(v)?;
+                // What is made here comes after its last Stop.
+                self.state.counter = self.state.counter.max(conv.fence.unwrap_or(0));
+                self.put_conversation(conv);
+            }
             "session" => self.put_session(serde_json::from_value(v)?),
             // History, not an arrival: an imported goal's wait stays as it
             // was (a genuinely new return is queued by
@@ -1064,11 +1069,7 @@ impl Core {
         }
         // Counters continue past every imported id, so this core never
         // reissues one.
-        if let Some(n) = id.rsplit('-').next().and_then(|n| {
-            n.trim_start_matches(|c: char| !c.is_ascii_digit())
-                .parse::<u64>()
-                .ok()
-        }) {
+        if let Some(n) = crate::ids::made_as(id) {
             self.state.counter = self.state.counter.max(n);
         }
         Ok(())

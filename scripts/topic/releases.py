@@ -16,6 +16,7 @@ UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
+WAITS = 10  # seconds between two questions, while only time is in the way
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
@@ -107,17 +108,27 @@ def entry(release, *args, tmp=None, seconds=300):
     return subprocess.run([str(RELEASES / release / 'bin/daimon-entry'), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
 
 
+def left_by(wrote, at, state, tmp):
+    """What `wrote` says that it left."""
+    done = entry(wrote, 'rollback-check', at / 'entry.json', '--for', state, tmp=tmp)
+    return json.loads(done.stdout), done
+
+
 def not_taken(release, at, wrote=None, tmp=None):
     """Why `release` cannot serve this Topic as it is, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
-    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped."""
+    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped. Where only time
+    is in the way (`until`: the person paused everything), it is waited for: that is no reason to give up a release."""
     try:
         done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
         said = json.loads(done.stdout)
         if done.returncode or not said['ok']:
             return f'{release} does not read this Topic: {said["error"]}'
         if wrote and wrote != release:
-            done = entry(wrote, 'rollback-check', at / 'entry.json', '--for', said['state'], tmp=tmp)
-            said = json.loads(done.stdout)
+            state = said['state']
+            said, done = left_by(wrote, at, state, tmp)
+            while said.get('until', 0) > time.time() * 1000:
+                time.sleep(min(WAITS, max(0.1, said['until'] / 1000 - time.time())))
+                said, done = left_by(wrote, at, state, tmp)
             if done.returncode or not said['ok']:
                 return f'{wrote} left what {release} cannot take: ' + (said.get('error') or '; '.join(said['blockers']))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:

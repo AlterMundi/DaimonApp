@@ -36,6 +36,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         cross_engine,
         doors: Default::default(),
         old_engine_off: false,
+        global_stop: false,
         new_topic_door: None,
     }))
     .unwrap()
@@ -434,7 +435,7 @@ fn flag_db(dir: &TempDir) -> rusqlite::Connection {
 
 /// A Telegram API that accepts every call (a sent message is message 1), and
 /// the calls it received, in order (method and body).
-async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
+pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
     let calls = Arc::new(StdMutex::new(Vec::new()));
     let log = calls.clone();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2596,17 +2597,18 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
         store.set_explicit_session_title(B, "Old").unwrap();
         store.set_explicit_session_title(C, "Bee").unwrap();
         store.set_session_codex_thread(A, "native-entry-2").unwrap();
-        Arc::get_mut(&mut app.shared).unwrap().engine_flag =
+        Arc::get_mut(&mut app.shared).unwrap().engine_flag = Arc::new(
             EngineFlag::open(Some(&EngineFlagConfig {
                 store: dir.path().join("flag.sqlite"),
                 topics: vec!["*".into()],
                 cross_engine: false,
                 doors: Default::default(),
                 old_engine_off: false,
+                global_stop: false,
                 new_topic_door: None,
             }))
-            .unwrap()
-            .into();
+            .unwrap(),
+        );
         let again = submitted(&app, &id, &page, text).await.unwrap();
         assert_eq!(again["phase"], "journaled", "{text}: {again}");
         assert_eq!(again["binding"], page, "{text}: {again}");
@@ -2910,6 +2912,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             doors: Default::default(),
             new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
             old_engine_off: false,
+            global_stop: false,
         }))
         .unwrap()
         .into();
@@ -2971,6 +2974,7 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
             doors: Default::default(),
             new_topic_door: door,
             old_engine_off: false,
+            global_stop: false,
         }))
         .unwrap()
         .into();

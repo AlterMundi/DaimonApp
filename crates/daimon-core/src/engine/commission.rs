@@ -134,16 +134,16 @@ impl Core {
     /// Whether something may be done for a commission of this conversation:
     /// it is served here, not stopped, and not a copy under a handover.
     pub(crate) fn commission_runs(&self, conversation: &ConversationId) -> bool {
-        self.state
-            .conversations
-            .get(conversation)
-            .is_some_and(|c| c.stop.is_none())
+        let conv = self.state.conversations.get(conversation);
+        conv.is_some_and(|c| c.stop.is_none())
+            && !self.paused(conversation)
             && self.handover_holds(conversation).is_empty()
     }
 
     /// When a commission is checked next, after so many checks: each time
     /// twice as late.
-    fn check_after(&self, checks: u32) -> Timestamp {
+    fn check_after(&self, m: &mut Commission, checks: u32) -> Timestamp {
+        m.counted_from = Some(self.now);
         let base = self.config.consultation_deadline_ms.max(1);
         let spaced = base.saturating_mul(1u64 << checks.min(32));
         self.now.plus(spaced.min(CHECK_MAX.max(base)))
@@ -151,14 +151,15 @@ impl Core {
 
     /// The commissions whose check date came.
     pub(crate) fn check_commissions(&mut self) {
-        let now = self.now;
+        // By the clock of whoever is to do it, which stands still in a pause.
+        let from = |m: Option<&Commission>, at| m.and_then(|m| m.counted_from).unwrap_or(at);
         let asked: Vec<Consultation> = self
             .state
             .idx
             .asked
             .iter()
             .filter_map(|cid| self.state.consultations.get(cid))
-            .filter(|c| c.deadline <= now)
+            .filter(|c| self.due(&c.to, from(c.commission.as_ref(), c.opened_at), c.deadline))
             .cloned()
             .collect();
         for c in asked {
@@ -170,11 +171,12 @@ impl Core {
             .owed
             .iter()
             .filter(|oid| {
-                self.state
-                    .originals
-                    .get(oid)
-                    .and_then(|o| o.commission.as_ref()?.check_at)
-                    .is_some_and(|at| at <= now)
+                let o = self.state.originals.get(oid);
+                o.is_some_and(|o| {
+                    let (m, received) = (o.commission.as_ref(), o.receipts.reception);
+                    m.and_then(|m| m.check_at)
+                        .is_some_and(|at| self.due(&o.conversation, from(m, received), at))
+                })
             })
             .cloned()
             .collect();
@@ -210,7 +212,8 @@ impl Core {
                 && (self.unread_check(&c.to, &format!("{REMINDER}{id}:{}", m.checks))
                     || self.works_for(&c.to, &id)))
         {
-            c.deadline = self.check_after(0);
+            c.deadline = self.check_after(&mut m, 0);
+            c.commission = Some(m);
             return self.put_consultation(c);
         }
         m.checks += 1;
@@ -222,7 +225,7 @@ impl Core {
             self.put_consultation(c.clone());
             return self.checks_ran_out(&c);
         }
-        c.deadline = self.check_after(checks);
+        c.deadline = self.check_after(&mut m, checks);
         c.commission = Some(m);
         self.put_consultation(c.clone());
         // One nobody works on any more is its executor's to finish.
@@ -778,7 +781,7 @@ impl Core {
         if self.unread_check(&o.conversation, &format!("{REMINDER}{id}:{}", m.checks))
             || self.works_for(&o.conversation, &id)
         {
-            m.check_at = Some(self.check_after(0));
+            m.check_at = Some(self.check_after(&mut m, 0));
             o.commission = Some(m);
             return self.put_original(o);
         }
@@ -804,7 +807,7 @@ impl Core {
             self.put_original(o);
             return self.commission_moved(&conversation, &id, CommissionState::Blocked);
         }
-        m.check_at = Some(self.check_after(checks));
+        m.check_at = Some(self.check_after(&mut m, checks));
         o.commission = Some(m);
         self.put_original(o);
         self.remind(oid, &id, checks, state);
@@ -887,7 +890,8 @@ impl Core {
                 original: rid.clone(),
             };
         } else {
-            c.deadline = self.check_after(m.checks);
+            let checks = m.checks;
+            c.deadline = self.check_after(&mut m, checks);
         }
         c.commission = Some(m);
         self.put_consultation(c.clone());
@@ -1192,7 +1196,10 @@ impl Core {
             ),
             request,
             state: ConsultationState::Open,
-            deadline: check_ms.map_or_else(|| self.check_after(0), |ms| self.now.plus(ms)),
+            deadline: check_ms.map_or_else(
+                || self.check_after(&mut Commission::default(), 0),
+                |ms| self.now.plus(ms),
+            ),
             result: Vec::new(),
             opened_at: self.now,
             answer: None,
@@ -1439,7 +1446,7 @@ impl Core {
         }
         if let Some(end) = c.commission.as_ref().and_then(|m| m.ended.clone()) {
             let task = c.commission.as_ref().and_then(|m| m.task.as_ref());
-            if end.due > self.now {
+            if !self.told_by_now(c) {
                 return;
             }
             if self.still_reads(&c.from, task) {
@@ -1474,16 +1481,16 @@ impl Core {
     /// once, where that discloses nothing ([`Core::tell_apart`]) and without
     /// the task's name: the mark is not the proof that they were.
     fn reading_stalls(&mut self, mut c: Consultation) {
-        let now = self.now;
         let limit = self.config.turn_max_ms;
         let Some(end) = c.commission.as_mut().and_then(|m| m.ended.as_mut()) else {
             return;
         };
         if end.stalled.is_none() {
-            if now < end.due.plus(limit) {
+            // A pause cuts that run: the time in it is none of its own.
+            if !self.due(&c.from, end.due, end.due.plus(limit)) {
                 return;
             }
-            end.stalled = Some(now);
+            end.stalled = Some(self.now);
             self.put_consultation(c.clone());
         }
         let long = super::deadline::span(limit);
@@ -1511,13 +1518,20 @@ impl Core {
     /// What is read of a task that has no record here, and so would be marked
     /// by nobody, holds a goal no longer than a turn may last.
     pub(super) fn end_comes(&self, conversation: &ConversationId, due: Timestamp) -> bool {
-        let told_now = |c: &Consultation| {
-            let end = c.commission.as_ref().and_then(|m| m.ended.as_ref());
-            end.is_some_and(|e| e.due <= self.now)
-        };
-        let within = self.now < due.plus(self.config.turn_max_ms);
+        let within = !self.due(conversation, due, due.plus(self.config.turn_max_ms));
         within && self.still_reads(conversation, None)
-            || self.harness_work(conversation).iter().any(told_now)
+            || (self.harness_work(conversation).iter()).any(|c| self.told_by_now(c))
+    }
+
+    /// Whether the harness had its time to tell the end of this task, which a
+    /// pause does not give it.
+    fn told_by_now(&self, c: &Consultation) -> bool {
+        let Some(end) = c.commission.as_ref().and_then(|m| m.ended.as_ref()) else {
+            return false;
+        };
+        let grace = self.config.wait_background_grace_ms;
+        let since = Timestamp(end.due.0.saturating_sub(grace));
+        self.due(&c.from, since, end.due)
     }
 
     /// The harness told the model itself of the end of these tasks, by their
@@ -1714,8 +1728,11 @@ impl Core {
         if matches!(result, TurnResult::Completed { .. }) || !lines.is_empty() {
             m.state = state;
         }
-        m.check_at = (!m.state.closes() && m.state != CommissionState::Blocked)
-            .then(|| self.check_after(m.checks));
+        let (open, checks) = (
+            !m.state.closes() && m.state != CommissionState::Blocked,
+            m.checks,
+        );
+        m.check_at = open.then(|| self.check_after(&mut m, checks));
         let (state, conversation) = (m.state, o.conversation.clone());
         o.commission = Some(m);
         self.put_original(o);
@@ -1890,7 +1907,8 @@ impl Core {
         m.reports.push(report);
         if !with {
             m.state = state.into();
-            m.check_at = (state == ReportState::Progress).then(|| self.check_after(m.checks));
+            let (goes_on, checks) = (state == ReportState::Progress, m.checks);
+            m.check_at = goes_on.then(|| self.check_after(&mut m, checks));
         }
         let conversation = o.conversation.clone();
         o.commission = Some(m);
@@ -1944,7 +1962,9 @@ impl Core {
                 format!("Commission {cid} is closed ({}).", m.state.as_str())
             }
             ReportState::Progress => {
-                c.deadline = self.check_after(m.checks);
+                let checks = m.checks;
+                c.deadline = self.check_after(&mut m, checks);
+                c.commission = Some(m);
                 let next = short_time(c.deadline);
                 self.put_consultation(c);
                 format!("Commission {cid} stays open and is checked at {next}.")
