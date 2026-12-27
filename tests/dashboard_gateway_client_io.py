@@ -292,9 +292,55 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             expected[late] = False
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
+            db.execute('CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT)')
             db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', rows)
             told = self.provider.instructions_now(expected, db)
-        self.assertEqual({ident: now['carried'] for ident, now in told.items()}, expected)
+        self.assertEqual({ident: now['status'] == 'carried' for ident, now in told.items()}, expected)
+
+    def test_one_word_says_where_an_instruction_stands(self):
+        words = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())['$defs']['instructionStatus']['enum']
+        phases = ('queued', 'submitting', 'steering', 'retained_unsent', 'accepted', 'uncertain', 'rejected', 'cancelled')
+        self.assertEqual(words, ['taken', 'carried', 'received', *phases])
+        page = (ROOT / 'dashboard/web/gateway-client.js').read_text()
+        listed = page[page.index('STATUSES = Object.freeze(['):]
+        self.assertEqual(json.loads(listed[listed.index('['):listed.index(']') + 1]), words)
+        rows, expected, packet = [], {}, str(uuid.uuid4())
+        for phase in phases:
+            for core in (None, {'journal': 'j'}):
+                for late in (None, {'instruction': packet}):
+                    for accepted in (None, True):
+                        for turn in (None, 1, 2):  # None, running, completed.
+                            ident = str(uuid.uuid4())
+                            rows.append((ident, phase, json.dumps({key: value for key, value in (
+                                ('human_id', 100), ('new_core_journal', core), ('late_context', late),
+                                ('native_input_accepted', accepted), ('local_turn', turn)) if value is not None})))
+                            expected[ident] = {'local_turn': turn, 'status': 'taken' if core else 'carried' if late
+                                               else 'received' if (phase, accepted, turn) == ('submitting', True, 1) else phase}
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT,doc TEXT)')
+            db.execute('CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT)')
+            db.executemany('INSERT INTO turns VALUES(?,?)', ((1, 'running'), (2, 'completed')))
+            db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?)', [*rows, (packet, 'accepted', '{"human_id":100}')])
+            told = self.provider.instructions_now(expected, db)
+        self.assertEqual(told, expected)
+
+    def test_a_telegram_message_names_the_instruction_of_its_own_topic(self):
+        own, routed, other = (str(uuid.uuid4()) for _ in range(3))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,input_id TEXT,session_id INTEGER,phase TEXT,doc TEXT);
+                CREATE TABLE interaction_sources(id TEXT PRIMARY KEY,human_id INTEGER,channel TEXT,update_id INTEGER,
+                    origin_chat INTEGER,origin_thread INTEGER);
+                INSERT INTO interaction_sources VALUES('in-7',100,'telegram:9',7,100,7),('in-8',101,'telegram:9',8,100,7);''')
+            db.executemany('INSERT INTO interaction_instructions VALUES(?,?,?,?,?)', [
+                (own, 'in-7', 2, 'cancelled', '{"human_id":100,"new_core_journal":{"journal":"j"}}'),
+                (routed, 'in-7', 1, 'accepted', '{"human_id":100}'), (other, 'in-8', 2, 'queued', '{"human_id":101}')])
+        page = {'items': [{'id': 'telegram:7', 'sequence': 7, 'portable_phase': 'cancelled'},
+                          {'id': 'telegram:8', 'sequence': 8, 'portable_phase': 'queued'},
+                          {'id': 'telegram:9', 'sequence': 9, 'portable_phase': None}]}
+        with patch.object(self.provider, 'presentation', side_effect=lambda command: json.loads(json.dumps(page))):
+            told = self.provider.conversation_telegram_inputs()
+        self.assertEqual([item.get('instruction') for item in told['items']], [own, None, None])
+        self.assertEqual(told['instructions'], {own: {'status': 'taken', 'local_turn': None}})
 
     def test_stream_events_reads_only_the_owner_stream_in_order(self):
         # A synthetic stream as Gateway's triggers record it (one table, one writer).
@@ -344,17 +390,17 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                  for name, phase in (('crossed', 'cancelled'), ('withdrawn', 'cancelled'), ('back', 'cancelled'),
                                      ('withdrawn', 'retained_unsent'), ('held', 'retained_unsent'))])
         # The history stays as recorded; the instruction says where it stands.
-        stands = {named['crossed']: {'phase': 'cancelled', 'new_core': True, 'local_turn': None, 'carried': False},
-                  named['withdrawn']: {'phase': 'cancelled', 'new_core': False, 'local_turn': None, 'carried': False},
-                  named['back']: {'phase': 'queued', 'new_core': False, 'local_turn': None, 'carried': False},
-                  named['held']: {'phase': 'accepted', 'new_core': False, 'local_turn': 22, 'carried': False}}
+        stands = {named['crossed']: {'status': 'taken', 'local_turn': None},
+                  named['withdrawn']: {'status': 'cancelled', 'local_turn': None},
+                  named['back']: {'status': 'queued', 'local_turn': None},
+                  named['held']: {'status': 'accepted', 'local_turn': 22}}
         told = valid('streamPage', self.client.get('/api/gateway/v1/stream?after=6', headers=self.owner).json())
         self.assertEqual(told['instructions'], stands)
         self.assertEqual([set(item['doc']) for item in told['items']], [{'instruction', 'phase'}] * 5)
         asked = '/api/gateway/v1/stream?instructions='
         late = self.provider.instructions_now(named[name] for name in ('carried', 'taken', 'left', 'held'))
-        self.assertEqual({name: late[named[name]]['carried'] for name in ('carried', 'taken', 'left', 'held')},
-                         {'carried': True, 'taken': True, 'left': False, 'held': False})
+        self.assertEqual({name: late[named[name]]['status'] for name in ('carried', 'taken', 'left', 'held')},
+                         {'carried': 'carried', 'taken': 'carried', 'left': 'retained_unsent', 'held': 'accepted'})
         alone = valid('streamInstructions', self.client.get(asked + ','.join([*stands, named['foreign']]), headers=self.owner).json())
         self.assertEqual(alone, {'schema': 'daimon.gateway-stream/v1', 'instructions': stands})
         self.assertEqual(self.client.get(asked + named['back']).status_code, 401)

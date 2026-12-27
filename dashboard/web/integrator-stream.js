@@ -6,10 +6,11 @@
 // caller's api() keeps credentials, CSRF, timeouts and error handling; this
 // module adds no timer, poller or service: the caller asks it to follow.
 (function (root, factory) {
-  const value = factory();
-  if (typeof module === "object" && module.exports) module.exports = value;
+  const node = typeof module === "object" && module.exports;
+  const value = factory(node ? require("./gateway-client.js") : root.GatewayClientV1);
+  if (node) module.exports = value;
   else root.IntegratorStream = value;
-})(typeof window !== "undefined" ? window : globalThis, () => {
+})(typeof window !== "undefined" ? window : globalThis, ({ status: standing }) => {
   const SCHEMA = "daimon.gateway-stream/v1";
   const PAGE = 256;
   // The stream keeps at most 4000 characters of an event's text.
@@ -17,9 +18,9 @@
   // How often instructions that can still change are read again, and how many.
   const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
-  const WAITING = new Set(["queued", "submitting", "steering", "retained_unsent"]);
+  const WAITING = new Set(["queued", "submitting", "received", "steering", "retained_unsent"]);
   // Phases that stay labelled after the original stopped waiting.
-  const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled"]);
+  const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled", "unknown"]);
   // An original retained unsent until capacity or a usage window allows it.
   const HELD_PHASES = new Set(["retained_unsent", "retained"]);
   // Turn statuses that ended without an answer: a failure, or a Stop the
@@ -91,7 +92,8 @@
 
   // Whether a status can still change. It can without a new event: the stream
   // records each phase once.
-  const unsettled = (now) => now.new_core || !now.carried && (now.phase === "uncertain" || WAITING.has(now.phase));
+  const SETTLED = new Set(["accepted", "carried", "rejected", "cancelled"]);
+  const unsettled = (now) => !SETTLED.has(now.status);
 
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
@@ -100,9 +102,8 @@
   // returns) and statuses are not messages.
   //
   // The events are the history: what was natively accepted, how turns ended and
-  // the replies. Where an instruction stands now (phase, new core, the turn it
-  // is bound to, whether a later packet carried it) comes only from
-  // instructions, as the provider reads it. What comes later in the topic
+  // the replies. Where an instruction stands now (its status and the turn it is
+  // bound to) comes only from instructions, as the provider says it. What comes later in the topic
   // decides the place of an original with an instruction, never its status.
   function thread(events, instructions = new Map()) {
     const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set(), handoffTurns = new Set();
@@ -200,8 +201,7 @@
     if (lastAck) lastAck.latest_acknowledgement = true;
     for (const original of originals.values()) {
       const now = instructions.get(original.instruction);
-      // The new core has it: it was sent, and what answers it is told there.
-      if (now) original.phase = now.new_core ? undefined : now.phase;
+      if (original.instruction) original.phase = now && standing(now);
       // Only an original without an instruction keeps the turn and the phase of
       // its history, and is told as answered by a later reply: nothing else says it.
       if (original.instruction) {
@@ -213,6 +213,9 @@
       if (original.turn !== undefined && !byTurn.has(original.turn)) byTurn.set(original.turn, []);
       byTurn.get(original.turn)?.push(original);
       const phase = original.phase, turn = original.turn;
+      // It was sent, by the new core or in a later packet: what answers it is
+      // not told here.
+      const sent = phase === "taken" || phase === "carried";
       const running = turn !== undefined && turnStatus.get(turn) === "running";
       if (original.core) {
         // Completion is this original's own publication receipt, never a
@@ -229,12 +232,12 @@
             : HELD_PHASES.has(phase) ? "held"
             : FAILED_TURNS.has(status) ? "failed"
             : STOPPED_TURNS.has(status) ? undefined
-            : original.native_accepted || (running && phase === "accepted") ? "working" : "received";
+            : original.native_accepted || phase === "received" || (running && phase === "accepted") ? "working" : "received";
         }
         continue;
       }
       let waiting = WAITING.has(phase) || (running && (phase === "accepted" || phase === "uncertain"));
-      if (now?.carried || turn !== undefined && replyTurns.has(turn)) waiting = false;
+      if (turn !== undefined && replyTurns.has(turn)) waiting = false;
       // What still waits comes last, except an unsent original the
       // conversation left behind: it keeps its place and its label.
       original.pending = waiting && !(phase === "retained_unsent" && lastReply > original.seq);
@@ -247,12 +250,12 @@
       const answered = turn !== undefined ? replyTurns.has(turn) : !original.instruction && !waiting && lastReply > original.seq;
       if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
         const status = turn !== undefined ? turnStatus.get(turn) : undefined;
-        original.receipt = now?.new_core || now?.carried ? "received"
+        original.receipt = sent ? "received"
           : answered ? "done"
           : HELD_PHASES.has(phase) || HELD_PHASES.has(original.input_phase) ? "held"
           : FAILED_TURNS.has(status) ? "failed"
           : STOPPED_TURNS.has(status) ? undefined
-          : original.native_accepted || (running && phase === "accepted") ? "working" : "received";
+          : original.native_accepted || phase === "received" || (running && phase === "accepted") ? "working" : "received";
       }
     }
     // Capture order, except that a turn's reply follows the originals of that
@@ -290,7 +293,7 @@
         if (topic === undefined) continue;
         open.delete(id);
         if (unsettled(now)) open.add(id);
-        if (known?.phase === now.phase && known.new_core === now.new_core && known.local_turn === now.local_turn && known.carried === now.carried) continue;
+        if (known?.status === now.status && known.local_turn === now.local_turn) continue;
         index(topic).version++;
         changed.add(topic);
       }

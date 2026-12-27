@@ -804,17 +804,22 @@ class Provider:
     INSTRUCTION_READ = 128  # An address of that many identities stays under 5 KiB.
 
     def instructions_now(self, named, db=None):
-        """Where these instructions of the paired owner stand: {id: {phase, new_core, local_turn, carried}}.
+        """Where these instructions of the paired owner stand: {id: {status, local_turn}}.
 
         The instruction is the only source of an original's current status:
         the stream records each phase once, so its last one may be past, and
-        Gateway can clear or change the turn it is bound to.
-        new_core: Gateway handed the original to the new core. It settles it
-        as cancelled and keeps the receipt in `new_core_journal`; it was sent.
+        Gateway can clear or change the turn it is bound to. Its status is said
+        here once, in one word (instructionStatus in the contract), so that no
+        reader has to combine these facts. The first that applies:
+        taken: Gateway handed the original to the new core. It settles it as
+        cancelled and keeps the receipt in `new_core_journal`; it was sent.
         carried: a later packet took in the original that was never sent
         itself. Gateway decides it in Store::late_context_status, one original
         at a time; this reads the same receipt and packet for a whole page.
         This copy goes away with that engine.
+        received: the native session has it and works on it, although Gateway
+        settles its phase only when the turn ends.
+        Otherwise, its phase.
         """
         named = sorted({value for value in named if isinstance(value, str)})
         if not named:
@@ -822,16 +827,29 @@ class Provider:
         if db is None:
             with closing(readonly(self.receiver['db_path'])) as db:
                 return self.instructions_now(named, db)
-        return {row[0]: {'phase': row[1], 'new_core': bool(row[2]), 'local_turn': row[3], 'carried': bool(row[4])}
-                for row in db.execute(f'''SELECT i.id,i.phase,json_type(i.doc,'$.new_core_journal') IS 'object',
-            json_extract(i.doc,'$.local_turn'),EXISTS(SELECT 1 FROM interaction_instructions p
-                WHERE p.id=json_extract(i.doc,'$.late_context.instruction')
-                  AND (p.phase='accepted' OR json_extract(p.doc,'$.native_input_accepted')=1))
+        return {row[0]: {'status': row[1], 'local_turn': row[2]} for row in db.execute(f'''SELECT i.id,CASE
+                WHEN json_type(i.doc,'$.new_core_journal')='object' THEN 'taken'
+                WHEN EXISTS(SELECT 1 FROM interaction_instructions p
+                    WHERE p.id=json_extract(i.doc,'$.late_context.instruction')
+                      AND (p.phase='accepted' OR json_extract(p.doc,'$.native_input_accepted')=1)) THEN 'carried'
+                WHEN i.phase='submitting' AND json_extract(i.doc,'$.native_input_accepted')=1
+                    AND EXISTS(SELECT 1 FROM turns t WHERE t.id=json_extract(i.doc,'$.local_turn')
+                      AND t.status='running') THEN 'received'
+                ELSE i.phase END,json_extract(i.doc,'$.local_turn')
             FROM interaction_instructions i WHERE i.id IN ({','.join('?' * len(named))})
               AND json_extract(i.doc,'$.human_id')=?''', (*named, self.human))}
 
     def routed_now(self, routes):
         return self.instructions_now(route.get('instruction') for route in routes if isinstance(route, dict))
+
+    def input_now(self, value):
+        """The receipt of a written original. A failed read here says nothing about the writing."""
+        value = self.decorate_input(value)
+        try:
+            value['instructions'] = self.routed_now([value.get('routing')])
+        except (sqlite3.Error, OSError):
+            pass
+        return value
 
     def conversation_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63 - 1:
@@ -1020,7 +1038,20 @@ class Provider:
     def conversation_telegram_inputs(self, before=0, direction='before'):
         if type(before) is not int or not 0 <= before <= 2**63-1 or direction not in ('before','after'):
             raise ValueError('Invalid Telegram observation cursor')
-        return self.presentation(f'input telegram-list {before} {direction}')
+        page = self.presentation(f'input telegram-list {before} {direction}')
+        # Its portable phase is that of the instruction in the topic it was written in.
+        updates = [item['sequence'] for item in page['items'] if item.get('portable_phase') is not None]
+        with closing(readonly(self.receiver['db_path'])) as db:
+            named = dict(db.execute(f'''SELECT s.update_id,i.id FROM interaction_sources s
+                JOIN interaction_instructions i ON i.input_id=s.id
+                JOIN sessions w ON w.id=i.session_id AND w.chat_id=s.origin_chat AND w.thread_id=s.origin_thread
+                WHERE s.human_id=? AND s.channel LIKE 'telegram:%'
+                  AND s.update_id IN ({','.join('?' * len(updates))})''', (self.human, *updates))) if updates else {}
+            page['instructions'] = self.instructions_now(named.values(), db)
+        for item in page['items']:
+            if item['sequence'] in named:
+                item['instruction'] = named[item['sequence']]
+        return page
 
     def conversation_trace_text(self, ident, source, offset):
         max_offset = 65536 if source == 'claude-reply' else 32768
@@ -1368,7 +1399,7 @@ class Provider:
                 if not existing:
                     raise SubmissionRefused(refusal.reason) from None
             raise
-        return self.decorate_input(value)
+        return self.input_now(value)
 
     CLIENT_SURFACES = ('telegram', 'daimonapp-web', 'holodeck', 'voice')
     CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
@@ -1509,7 +1540,7 @@ class Provider:
                 or not isinstance(body['binding'], str) or not re.fullmatch('[a-f0-9]{64}', body['binding'])
                 or not isinstance(body['selector'], str) or not 1 <= len(body['selector']) <= 128):
             raise ValueError('Select one destination for this original message')
-        return self.decorate_input(self.presentation('input route '+json.dumps({**body, 'id':ident})))
+        return self.input_now(self.presentation('input route '+json.dumps({**body, 'id':ident})))
 
     def conversation_input_retry(self, ident, body, *, paired=False):
         import re
@@ -1519,7 +1550,7 @@ class Provider:
             raise ValueError('Select one saved, definitely-unsent route')
         self.input_id(body['instruction'])
         prefix = 'input retry-human ' if paired is True else 'input retry '
-        return self.decorate_input(self.presentation(prefix+json.dumps({**body, 'id':ident})))
+        return self.input_now(self.presentation(prefix+json.dumps({**body, 'id':ident})))
 
     @staticmethod
     def check_capture_questions(value):
@@ -1675,7 +1706,7 @@ class Provider:
                 raise ProviderUnavailable('Original conversation binding changed')
             if capabilities.get('voice_paired_actor') == 'v1':
                 prefix = 'input voice submit-human '
-        value = self.decorate_input(self.presentation(prefix + json.dumps(metadata)))
+        value = self.input_now(self.presentation(prefix + json.dumps(metadata)))
         self.retire_voice_capture(value)
         if archive_pending:
             value['media_retention'] = {'state':'pending', 'original_retained':True,

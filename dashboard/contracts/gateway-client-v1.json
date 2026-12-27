@@ -384,17 +384,30 @@
       ],
       "additionalProperties": false
     },
+    "instructionStatus": {
+      "description": "The current status of an original, said once by the provider; a reader shows it and combines nothing. The first that applies: taken: the new core has it, and it was sent. carried: it was never sent itself, and a later packet that was taken in carried it; it does not say that it was answered. received: its session has it and works on it. Otherwise, the phase of its instruction. A reader shows a word it does not know as not known.",
+      "enum": [
+        "taken",
+        "carried",
+        "received",
+        "queued",
+        "submitting",
+        "steering",
+        "retained_unsent",
+        "accepted",
+        "uncertain",
+        "rejected",
+        "cancelled"
+      ]
+    },
     "instructions": {
-      "description": "Where instructions stand now, by identity. An event's phase is history: each phase is recorded once, so the last one may be past. new_core: the original was handed to the new core; it was sent, although its phase here is cancelled.",
+      "description": "Where instructions stand now, by identity. The phase of an event or of a route is history: it may be past, and it is read only for an instruction that is not named here.",
       "type": "object",
       "additionalProperties": {
         "type": "object",
         "properties": {
-          "phase": {
-            "type": "string"
-          },
-          "new_core": {
-            "type": "boolean"
+          "status": {
+            "$ref": "#/$defs/instructionStatus"
           },
           "local_turn": {
             "description": "The turn it is bound to now; null when it has none.",
@@ -402,17 +415,11 @@
               "integer",
               "null"
             ]
-          },
-          "carried": {
-            "description": "It was never sent itself, and a later packet that was taken in carried it. It does not say that it was answered.",
-            "type": "boolean"
           }
         },
         "required": [
-          "phase",
-          "new_core",
-          "local_turn",
-          "carried"
+          "status",
+          "local_turn"
         ],
         "additionalProperties": false
       }

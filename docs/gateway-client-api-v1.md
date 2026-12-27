@@ -293,13 +293,20 @@ sequence (`before=0`: the newest events), still oldest first, with `before`
 (the page's first sequence) and `earlier` (older events exist); `after` and
 `more` keep their meaning, so a client follows from that page's `after`.
 `before` and a non-zero `after` together are refused. `instructions` tells where
-the instructions a page names stand now, as `{ID: {phase, new_core, local_turn, carried}}`:
+the instructions a page names stand now, as `{ID: {status, local_turn}}`:
 the events are the history and record each phase once, so their last phase may
-be past. `new_core` means that the new core took the original; it was sent,
-although this engine settles it as `cancelled`. `local_turn` is the turn it is
-bound to now, or null. `carried` means that it was never sent itself and that
-a later packet that was taken in carried it (`Store::late_context_status`); it
-does not say that it was answered. `?instructions=ID,ID` (at most
+be past. `status` is one word of a closed list (`instructionStatus` in the
+schema), decided once by the provider, and a reader combines nothing: `taken`
+(the new core took the original; it was sent, although this engine settles it
+as `cancelled`), then `carried` (it was never sent itself and a later packet
+that was taken in carried it, `Store::late_context_status`; it does not say
+that it was answered), then `received` (its session has it and works on it),
+then the phase of the instruction. A word the reader does not know is shown as
+not known. `local_turn` is the turn it is bound to now, or null. The receipt,
+list, trace and Telegram reads of the web adapter carry the same
+`instructions`; the phase of a route is read only for an instruction that no
+read has named (`GatewayClientV1.status`).
+`?instructions=ID,ID` (at most
 128) returns only that, for instructions already read. `topic` is the owner's
 topic identity when the event's session is one of the owner's bindings. It has
 the permission of `original.list` and reads the journal read-only. The owner

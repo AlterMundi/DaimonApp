@@ -5,6 +5,7 @@ const assert=require('node:assert/strict');
 const {performance}=require('node:perf_hooks');
 const {boot,tick}=require('./session_workspace_ui.js');
 const IntegratorStream=require('../dashboard/web/integrator-stream.js');
+const {STATUSES}=require('../dashboard/web/gateway-client.js');
 
 // A stream as Gateway's triggers record it, one event per source row change.
 function journal(){
@@ -29,7 +30,7 @@ function journal(){
 
 // Where each instruction stands: as last recorded, unless told otherwise.
 const standing=(events,told={})=>Object.fromEntries(events.filter(event=>event.source==='interaction_instructions'&&event.doc.phase)
-  .map(event=>[event.doc.instruction,{phase:event.doc.phase,new_core:false,local_turn:event.doc.local_turn,carried:false,...told[event.doc.instruction]}]));
+  .map(event=>[event.doc.instruction,{status:event.doc.phase,local_turn:event.doc.local_turn,...told[event.doc.instruction]}]));
 const topicThread=(events,told)=>IntegratorStream.thread(events,new Map(Object.entries(standing(events,told))));
 
 // stream.events over HTTP: after (oldest first, more) and the additive
@@ -298,7 +299,7 @@ if(require.main===module)(async()=>{
       assert.deepEqual(status(topicThread(j.events,told)),page,'A fresh page says the same: '+why);
       assert.deepEqual(page,expected,why);
     };
-    const taken={phase:'cancelled',new_core:true};
+    const taken={status:'taken',local_turn:null};
     for(const name of ['one','two']){j.original('b',name,name,{channel:'conversation'});j.instruction('b',name,'queued');}
     await open.initial();
     for(const name of ['one','two']){j.instruction('b',name,'cancelled');told['i-'+name]=taken;}
@@ -306,25 +307,25 @@ if(require.main===module)(async()=>{
     j.add('b','reply','core_deliveries','100/100:7/d-1','Quota notice',{delivery:'d-1',engine:'new',kind:'notice',local_turn:null});
     j.add('b','reply','core_deliveries','100/100:7/d-2','An answer to something else',{delivery:'d-2',engine:'new',kind:'answer',local_turn:'t-9'});
     await step({one:received,two:received},'A notice or another answer completes neither');
-    told['i-one']={phase:'queued'};
+    told['i-one']={status:'queued'};
     await step({one:queued,two:received},'Came back: it waits');
     drawn=0;await step({one:queued,two:received},'Still waiting');assert.equal(drawn,0,'Nothing new to draw');
-    j.instruction('b','one','retained_unsent');told['i-one']={phase:'retained_unsent'};
+    j.instruction('b','one','retained_unsent');told['i-one']={status:'retained_unsent'};
     await step({one:held,two:received},'Held during a rollout');
     j.add('b','reply','core_deliveries','100/100:7/d-3','Another notice',{delivery:'d-3',engine:'new',kind:'notice',local_turn:null});
     await step({one:held,two:received},'A notice while held answers nothing');
     told['i-one']=taken;
     await step({one:received,two:received},'Crossed again from held');
-    told['i-one']={phase:'retained_unsent'};
+    told['i-one']={status:'retained_unsent'};
     await step({one:held,two:received},'Came back and held again');
-    told['i-one']={phase:'cancelled'};
+    told['i-one']={status:'cancelled'};
     await step({one:withdrawn,two:received},'Withdrawn from held');
     // Only what can still change is asked again, alone, while the page is seen.
     reads.length=0;now+=30000;visible=false;await open.follow();
     assert.deepEqual(reads,['gateway/v1/stream?after='+open.last]);
     visible=true;await open.follow();await open.follow();
     assert.deepEqual(reads.filter(route=>route.includes('instructions')),['gateway/v1/stream?instructions=i-two']);
-    told['i-two']={phase:'accepted',local_turn:19};now+=30000;await open.follow();
+    told['i-two']={status:'accepted',local_turn:19};now+=30000;await open.follow();
     reads.length=0;now+=30000;await open.follow();
     assert(!reads.some(route=>route.includes('instructions')),'Everything is settled');
     // A running turn refuses a follow-up: it is queued again, without a turn
@@ -338,18 +339,18 @@ if(require.main===module)(async()=>{
     const rest={one:withdrawn,two:received},six=(a,b,c)=>step({...rest,six:a,seven:b},c);
     await six([true,'steering','working'],[true,'uncertain',undefined],'Sent into running turns');
     for(const turn of [21,23]){j.reply('b',turn,'Answer to earlier work '+turn);j.turn('b',turn,'completed');}
-    for(const name of ['six','seven'])told['i-'+name]={phase:'queued',local_turn:null};
+    for(const name of ['six','seven'])told['i-'+name]={status:'queued',local_turn:null};
     await six(queued,queued,'Refused: both wait, and nothing answered them');
     await six(queued,queued,'Still waiting');
     j.turn('b',22,'running');
-    for(const name of ['six','seven']){j.instruction('b',name,'accepted',22);told['i-'+name]={phase:'accepted',local_turn:22};}
+    for(const name of ['six','seven']){j.instruction('b',name,'accepted',22);told['i-'+name]={status:'accepted',local_turn:22};}
     await six([true,'accepted','working'],[true,'accepted','working'],'Accepted by a later turn');
     j.reply('b',22,'Their own answer');j.turn('b',22,'completed');
     await six([false,undefined,'done'],[false,undefined,'done'],'Answered');
     rest.six=rest.seven=[false,undefined,'done'];
     // The live differences: past phases that the history still ends in.
     for(const [name,last,phase] of [['three','retained_unsent','queued'],['four','submitting','rejected'],['five','retained_unsent','accepted']]){
-      j.original('b',name,name,{channel:'conversation'});j.instruction('b',name,last);told['i-'+name]={phase};
+      j.original('b',name,name,{channel:'conversation'});j.instruction('b',name,last);told['i-'+name]={status:phase};
     }
     await step({...rest,three:queued,four:[false,'rejected',undefined],five:received},'Each as it stands');
     Date.now=clock;
@@ -358,8 +359,8 @@ if(require.main===module)(async()=>{
     {
       const j=journal(),told={};let now=clock();Date.now=()=>now;
       const entries=[];
-      for(const phase of ['queued','submitting','steering','retained_unsent','accepted','uncertain','rejected','cancelled'])
-        for(const extra of [{},{new_core:true},{carried:true}])for(const local_turn of [null,'ended','failed','running'])entries.push({phase,...extra,local_turn});
+      for(const status of [...STATUSES,'a word of a later provider'])
+        for(const local_turn of [null,'ended','failed','running'])entries.push({status,local_turn});
       const turns={ended:501,failed:502,running:503};
       for(const [name,turn] of Object.entries(turns)){j.turn('b',turn,'running');if(name!=='running')j.turn('b',turn,name==='ended'?'completed':'failed');}
       entries.forEach((entry,n)=>{
@@ -385,14 +386,16 @@ if(require.main===module)(async()=>{
         assert.deepEqual(all(page.thread('b')),before,'Open page: '+add);
         assert.deepEqual(all(topicThread(j.events,told)),before,'Fresh page: '+add);
       }
-      const at=(phase,extra,turn)=>before['e'+entries.findIndex(e=>e.phase===phase&&e.local_turn===turn&&!!e.carried===!!extra.carried&&!!e.new_core===!!extra.new_core)];
-      assert.deepEqual(at('retained_unsent',{},null),['retained_unsent','held',undefined],'Not carried: held');
-      assert.deepEqual(at('retained_unsent',{carried:true},null),[undefined,'received',undefined],'Carried: received, not answered');
-      assert.deepEqual(at('retained_unsent',{carried:true},'failed'),[undefined,'received',undefined]);
+      const at=(status,turn)=>before['e'+entries.findIndex(e=>e.status===status&&e.local_turn===turn)];
+      assert.deepEqual(at('retained_unsent',null),['retained_unsent','held',undefined],'Not carried: held');
+      assert.deepEqual(at('carried',null),[undefined,'received',undefined],'Carried: received, not answered');
+      for(const word of ['taken','carried'])for(const turn of [null,'failed'])assert.deepEqual(at(word,turn),[undefined,'received',undefined],word);
+      assert.deepEqual(at('received','running'),['received','working',undefined],'The session works on it');
+      assert.deepEqual(at('a word of a later provider',null),['unknown',undefined,undefined],'Not known is said, never guessed');
       // Its place may change, and its map entry changes what it says.
-      const held='e'+entries.findIndex(e=>e.phase==='retained_unsent'&&!e.carried&&!e.new_core&&e.local_turn===null);
+      const held='e'+entries.findIndex(e=>e.status==='retained_unsent'&&e.local_turn===null);
       assert.equal(page.thread('b').find(item=>item.text===held).pending,false,'Held where it was written');
-      told['i-'+held]={phase:'retained_unsent',local_turn:null,carried:true};
+      told['i-'+held]={status:'carried',local_turn:null};
       now+=30000;await page.follow();
       assert.deepEqual(all(page.thread('b')),{...before,[held]:[undefined,'received',undefined]},'Only the one whose entry changed');
       assert.deepEqual(all(topicThread(j.events,told)),all(page.thread('b')));

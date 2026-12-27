@@ -887,9 +887,18 @@ window.Conversation = (() => {
     }
 
     const inputs = new Map();
-    // Where each instruction stands, as last read; the new core has what it took.
+    // Where each instruction stands, as the latest read that named it says:
+    // one that started earlier and ends later does not undo it.
     const instructions = new Map();
-    const observeInstructions=value=>{for(const [id,now] of Object.entries(value?.instructions||{}))instructions.set(id,now);return value;};
+    function observeInstructions(value,observation) {
+      for(const [id,now] of Object.entries(value?.instructions||{}))
+        if(!(instructions.get(id)?.observation>observation))instructions.set(id,{...now,observation});
+      return value;
+    }
+    // The one status of an original, for every place that shows it.
+    const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);
+    // The new core or a later packet has it: no earlier trouble of its own delivery stands.
+    const sentOn=route=>["taken","carried"].includes(statusOf(route));
     const compose = $("#conversation-compose"), draft = $("#conversation-message"), send = $("#conversation-send");
     const runtimeSummary=$("#conversation-runtime");
     function syncRuntimeSummary(){
@@ -949,8 +958,8 @@ window.Conversation = (() => {
     const draftState=readOnly?undefined:window.ConversationSurface?.mountDraft?.({field:draft,api,
       busy:()=>posting||captureBusy||!!transcriptPreview,
       async check(id,text){
-        const owned=inputGeneration,selected=inputBinding;
-        const result=observeInstructions(await api(gatewayClient().receipt(id)));
+        const owned=inputGeneration,selected=inputBinding,observation=++inputObservation;
+        const result=observeInstructions(await api(gatewayClient().receipt(id)),observation);
         if(owned!==inputGeneration||!selected||selected!==inputBinding||result.id!==id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==selected)return;
@@ -962,8 +971,8 @@ window.Conversation = (() => {
       },
       async retry(original){
         if(posting||captureBusy||!ready||original.binding!==binding||inputBinding!==binding)return;
-        const owned=inputGeneration;
-        const result=await api(gatewayClient().submit(),{...original,client:gatewayClient().client()});
+        const owned=inputGeneration,observation=++inputObservation;
+        const result=observeInstructions(await api(gatewayClient().submit(),{...original,client:gatewayClient().client()}),observation);
         if(owned!==inputGeneration||result.id!==original.id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==original.binding)return;
@@ -1017,32 +1026,43 @@ window.Conversation = (() => {
     }
     const claudeReplied = phase => ["matrix_replied","claude_replied"].includes(phase);
     const claudeFailure = phase => ["claude_rejected","claude_unconfirmed"].includes(phase);
-    const savedWaiting=value=>value.routing ? value.routing.phase==="queued" : ["retained","queued"].includes(value.phase);
-    const contextUnavailable=route=>route?.phase==="retained_unsent" && route.context_unavailable;
-    const goalControlUnavailable=route=>route?.phase==="retained_unsent" && route.goal_control_unavailable;
+    const savedWaiting=value=>value.routing ? statusOf(value.routing)==="queued" : ["retained","queued"].includes(value.phase);
+    const contextUnavailable=route=>statusOf(route)==="retained_unsent" && route.context_unavailable;
+    const goalControlUnavailable=route=>statusOf(route)==="retained_unsent" && route.goal_control_unavailable;
+    const limitOf=value=>!sentOn(value.routing)&&(value.subscription_limit||value.routing?.subscription_limit)||undefined;
+    const toolDeclined=route=>!sentOn(route)&&route?.native_tool_declined;
     const nativeToolDeclinedText="A tool request was declined and the session ended without a reply. Your message is saved.";
     function inputNotice(value){
       if(savedWaiting(value))return composerNotice('',false);
       // An unconfirmed original is shown on its own message card.
       if(draftState&&!value.phase&&!value.routing)return composerNotice('',false);
-      composerNotice(phaseText(value),!!(value.subscription_limit || value.routing?.subscription_limit || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || value.routing?.native_tool_declined) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection','not_submitted'].includes(value.phase) || (!value.phase && !value.routing));
+      composerNotice(phaseText(value),!!(limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection','not_submitted'].includes(value.phase) || (!value.phase && !value.routing));
     }
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
     let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
     let telegramNewest=0,telegramLoaded=false,telegramReading=false;
+    // A Telegram message says its delivery on itself, beside the phase of its input.
+    const telegramText=value=>{
+      const route={instruction:value.instruction,phase:value.portable_phase};
+      return sentOn(route) ? portableDeliveryText(statusOf(route)) : portableDeliveryText(statusOf(route),value.native_tool_declined,value.subscription_limit);
+    };
     const portableDeliveryText = (phase,toolDeclined,limit) => limit ? subscriptionLimitText(limit) : toolDeclined ? nativeToolDeclinedText : ({
       queued:"Saved · waiting for the session",
       submitting:"Sending to the session…",
       steering:"Waiting for the session to pick up this message",
       accepted:"Received by the session",
+      received:"Received by the session",
+      taken:"Received by the session",
+      carried:"Received as context; not sent as a separate request",
+      unknown:"Saved · its status is not known here",
       retained_unsent:"Saved · waiting to send",
       uncertain:"Saved · delivery unconfirmed",
       rejected:"Saved · the session did not receive this message",
       cancelled:"Saved · sending cancelled",
     })[phase];
-    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? portableDeliveryText(value.portable_phase,value.native_tool_declined,value.subscription_limit) ?? `Telegram input retained (${value.phase}). Inspect its routing path for delivery evidence.${value.ordering_unknown?" Historical capture order unavailable.":""}${!value.received_at?" Historical capture time unavailable.":""}` : value.retired ? "Saved from an earlier conversation binding."
-      : value.subscription_limit ? subscriptionLimitText(value.subscription_limit)
-      : (value.routing?.subscription_limit || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || value.routing?.native_tool_declined) ? routeText(value.routing)
+    const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? `Telegram input retained (${value.phase}). Inspect its routing path for delivery evidence.${value.ordering_unknown?" Historical capture order unavailable.":""}${!value.received_at?" Historical capture time unavailable.":""}` : value.retired ? "Saved from an earlier conversation binding."
+      : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit)
+      : (limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) ? routeText(value.routing)
       : value.target==="claude" ? ({retained:"Saved for Claude Code.",sending:"Sending to Claude Code…",matrix_received:"Received by Claude Code. Waiting for a confirmed reply.",matrix_replied:"",claude_preparing:"Preparing Claude Code…",claude_running:"Waiting for Claude Code…",claude_replied:"",retained_unsent:"Saved. Claude Code did not receive this message.",uncertain:"Delivery to Claude Code is unconfirmed.",claude_rejected:"Claude Code could not start. Your message is saved.",claude_unconfirmed:"Claude Code’s reply could not be confirmed. Your message is saved."})[value.phase]??"Check this message’s status before sending again."
       : value.routing ? routeText(value.routing) : ({foreground:"Saved in the voice conversation; no work requested automatically.",foreground_captured:"Voice original saved; waiting for its interpretation.",awaiting_target:"Choose the session for this saved message.",preparing:"Confirming transcript…", preparation_unconfirmed:"Recording saved; transcription unconfirmed. No work was submitted automatically.", retained:"Saved · in queue", queued:"Saved · in queue",
           sending:"Sending to your conversation…", steering:"Sending to your conversation…",
@@ -1059,13 +1079,12 @@ window.Conversation = (() => {
       return `Claude Code reached its ${window}. Your message is saved.${when}`;
     }
     function routeText(route) {
-      if(route.native_tool_declined)return `#${route.label}: ${nativeToolDeclinedText}`;
+      if(toolDeclined(route))return `#${route.label}: ${nativeToolDeclinedText}`;
       if(goalControlUnavailable(route))return `#${route.label}: This Claude session could not apply the goal control. Use /goal to check its status.`;
       if(contextUnavailable(route))return `#${route.label}: Your message is saved. Claude Code could not recover the earlier context it needs.`;
-      if(route.subscription_limit)return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
-      if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[route.phase]||"control outcome retained.");
-      const now=instructions.get(route.instruction),phase=now?.new_core?"accepted":now?.phase||route.phase;
-      return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[phase]||"route retained; inspect its current state.");
+      if(route.subscription_limit&&!sentOn(route))return `#${route.label}: ${subscriptionLimitText(route.subscription_limit)}`;
+      if(!route.instruction)return `#${route.label}: `+({requested:"turn interruption requested.",no_active_turn:"no selected running turn.",scope_unavailable:"the original turn selection is unavailable; no interruption was made.",unconfirmed:"interruption remains unconfirmed; nothing will be repeated."}[statusOf(route)]||"control outcome retained.");
+      return `#${route.label}: `+({accepted:"sent to this session. Work may continue.",received:"sent to this session. Work may continue.",taken:"sent to this session. Work may continue.",carried:"received as context; not sent as a separate request.",unknown:"its status is not known here.",queued:"saved; waiting for this session.",submitting:"sending to this session…",steering:"sending to this session…",retained_unsent:"saved; not sent.",uncertain:"delivery unconfirmed. Check status.",cancelled:"not sent; withdrawn.",rejected:"not accepted by this execution."}[statusOf(route)]||"route retained; inspect its current state.");
     }
     const commandPanel=$("#conversation-commands"), commandList=$("#conversation-commands-list");
     let commandRead=0;
@@ -1163,7 +1182,7 @@ window.Conversation = (() => {
       card.routePending=frozen;card.routeBusy=true;renderRoute(card);
       const owned=inputGeneration,observation=++inputObservation;
       try {
-        const result=await api(`interaction/inputs/${card.value.id}/route`,frozen);
+        const result=observeInstructions(await api(`interaction/inputs/${card.value.id}/route`,frozen),observation);
         if(owned===inputGeneration && inputs.get(card.value.id)===card)inputCard(result,observation);
       } catch(e) {
         if(owned!==inputGeneration)return;
@@ -1189,7 +1208,7 @@ window.Conversation = (() => {
     function savedRecovery(card) {
       if(card.value.retired)return null;
       return (card.value.recoveries||[]).find(r=>r.instruction &&
-        !(card.value.routing?.instruction===r.instruction && card.value.routing.phase==="accepted"));
+        !(card.value.routing?.instruction===r.instruction && ["accepted","received","taken","carried"].includes(statusOf(card.value.routing))));
     }
     function renderRetry(card) {
       const recovery=savedRecovery(card);
@@ -1202,7 +1221,7 @@ window.Conversation = (() => {
     function syncComposerRecovery(){
       if(!composerCheck)return;
       const card=inputs.get(latestComposerId),value=card?.value;
-      const checkable=value&&!savedWaiting(value)&&(!value.phase&&!draftState||['uncertain','claude_unconfirmed','preparation_unconfirmed','retained_unsent'].includes(value.phase)||value.routing?.phase==='uncertain');
+      const checkable=value&&!savedWaiting(value)&&(!value.phase&&!draftState||['uncertain','claude_unconfirmed','preparation_unconfirmed','retained_unsent'].includes(value.phase)||statusOf(value.routing)==='uncertain');
       composerCheck.hidden=readOnly||posting||!checkable||value.binding!==binding;
       composerCheck.disabled=!!card?.checking;
       composerDismiss.hidden=readOnly||(!noticeAttention&&composerCheck.hidden);
@@ -1219,7 +1238,7 @@ window.Conversation = (() => {
     function inputActivity() {
       syncComposerRecovery();
       presentState({transcribing:[...inputs.values()].some(c=>c.value.voice && c.value.phase==="preparing"),
-        routing:[...inputs.values()].some(c=>["requested","queued","submitting","steering"].includes(c.value.routing?.phase))});
+        routing:[...inputs.values()].some(c=>["requested","queued","submitting","steering"].includes(statusOf(c.value.routing)))});
     }
     function resetInputs() {
       canDecideRequests=false;
@@ -1239,13 +1258,14 @@ window.Conversation = (() => {
     }
     async function readTrace(card) {
       if (card.traceBusy) return;
-      const owned=inputGeneration;
+      const owned=inputGeneration,observation=++inputObservation;
       card.traceBusy=true;card.traceRefresh.disabled=true;
       card.traceState.textContent="Reading saved routing evidence…";
       try {
-        const value=observeInstructions(await api(gatewayClient().trace(card.value.id)));
+        const value=observeInstructions(await api(gatewayClient().trace(card.value.id)),observation);
         if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
         if(value.id!==card.value.id || value.schema!=="telecodex.conversation-trace/v1")throw new Error("Wrong routing observation");
+        card.status.textContent=phaseText(card.value);
         const original=node("section");
         original.append(node("h3",value.voice?"Voice transcript":"Original text"),node("p",value.text||"No transcript is confirmed yet.","reply-text"));
         traceTextMore(card,original,original.children[1],"original",value.text_next_offset);
@@ -1253,7 +1273,7 @@ window.Conversation = (() => {
         for(const route of value.routes) {
           const step=node("section",undefined,"route-step");
           const relation=({new:"New task",amends:"Correction",context:"Additional context"})[route.relation?.kind]||"Related input";
-          step.append(node("h3",`→ #${route.label} · ${relation}`),node("p",routeText({...route,phase:route.transport_phase}),"reply-status"));
+          step.append(node("h3",`→ #${route.label} · ${relation}`),node("p",routeText(route),"reply-status"));
           step.append(node("p","Exact original forwarded to this session:","note"),node("p",route.forwarded_original,"reply-text"));
           traceTextMore(card,step,step.children[3],route.instruction,route.forwarded_next_offset);
           if(!route.target_available)step.append(node("p","This session is no longer available in your current scope. Its response is not exposed.","note"));
@@ -1300,8 +1320,8 @@ window.Conversation = (() => {
     function updateAvatarAdmission(value, track = false) {
       if (voiceChoice !== 'conversation' || !voiceMode?.active || value.binding !== undefined && value.binding !== binding
           || (!track && !avatarVoiceAdmissions.has(value.id))) return;
-      const phase = value.routing?.phase || value.phase;
-      if (value.retired || ['accepted','answered','cancelled','rejected'].includes(phase))
+      const phase = statusOf(value.routing) || value.phase;
+      if (value.retired || ['accepted','received','taken','carried','answered','cancelled','rejected'].includes(phase))
         avatarVoiceAdmissions.delete(value.id);
       else {
         const waiting = ['retained','queued','preparing','sending','steering','submitting'].includes(phase);
@@ -1384,7 +1404,7 @@ window.Conversation = (() => {
           const owned = inputGeneration, observation = ++inputObservation;
           check.disabled = true;
           try {
-            const result = observeInstructions(await api(gatewayClient().receipt(value.id)));
+            const result = observeInstructions(await api(gatewayClient().receipt(value.id)),observation);
             if (owned !== inputGeneration || inputs.get(value.id) !== card) return;
             inputCard(result, observation);
             if(savedWaiting(card.value))status.textContent="Still in queue · waiting for a turn";
@@ -1402,6 +1422,7 @@ window.Conversation = (() => {
           card.retryBusy=true;retry.disabled = true;
           try {
             const result = recovery ? await api(`interaction/inputs/${card.value.id}/retry`,{binding:card.value.binding,instruction:recovery.instruction}) : await api(gatewayClient().submit(), {client:gatewayClient().client(),id:card.value.id,binding:card.value.binding,text:card.value.text,...(card.value.reply?{reply:card.value.reply}:{}),...(card.value.visual?{visual:card.value.visual}:{}),...(card.value.files?.length?{files:card.value.files}:{}),...(card.value.playback?{playback:card.value.playback}:{})});
+            observeInstructions(result,observation);
             if (owned === inputGeneration) inputCard(result, observation);
           } catch(e) {
             if (owned !== inputGeneration) return;
@@ -1523,7 +1544,7 @@ window.Conversation = (() => {
       if (inputBinding && inputBinding !== result.binding) {resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();}
       inputBinding = result.binding;
       inputEntryBinding = Array.isArray(result.entry_binding)&&result.entry_binding.length===4?result.entry_binding:undefined;
-      observeInstructions(result);
+      observeInstructions(result,observation);
       setCsrf(result.csrf);routingChoices=result.routing_choices||[];
       if(draftState && result.conversation_draft)draftState.bind(result.conversation_draft.owner,binding,hostedTopic);
       for (const value of result.items) inputCard(value, observation,value.native_binding_current===true?inputBinding:undefined);
@@ -1534,7 +1555,7 @@ window.Conversation = (() => {
     }
     async function telegramPage(before=0,direction="before") {
       const owned=inputGeneration,observation=++inputObservation;
-      const result=await api(`interaction/telegram-inputs?before=${before}&direction=${direction}`);
+      const result=observeInstructions(await api(`interaction/telegram-inputs?before=${before}&direction=${direction}`),observation);
       if(owned!==inputGeneration)return;
       if(result.binding!==binding || result.schema!=="telecodex.telegram-input-list/v1")throw new Error("Telegram observation binding changed");
       for(const value of result.items)inputCard(value,observation);
@@ -1622,13 +1643,13 @@ window.Conversation = (() => {
         const original={binding:selectedBinding,id,text,...(reply?{reply}:{}),...(selectedVisual?{visual:selectedVisual}:{}),...(selectedFiles?.length?{files:selectedFiles}:{}),...(playback?{playback}:{})};
         draftState?.attempt(original);
         workspace?.previewSubmission?.(reply,id,text);
-        const result=await api(gatewayClient().submit(),{...original,client:gatewayClient().client()});
+        const result=observeInstructions(await api(gatewayClient().submit(),{...original,client:gatewayClient().client()}),observation);
         if (owned !== inputGeneration) return;
         if(result.id!==id || result.binding!==undefined&&result.binding!==selectedBinding || !result.phase)throw Error('Wrong message receipt');
         hostSurface?.status(result);retainedCorrection(result);
         const confirmed = inputCard(result, observation,selectedBinding);
         if(result.phase==="accepted"||result.phase==="routed"){
-          workspace?.settlePreview?.(id,result.routing?.phase==="queued"?"Saved. Waiting for this session.":"Message saved.");
+          workspace?.settlePreview?.(id,statusOf(result.routing)==="queued"?"Saved. Waiting for this session.":"Message saved.");
           workspace?.observeSubmission?.(reply);
         }else workspace?.settlePreview?.(id,phaseText(confirmed.value));
         visual?.consumed(selectedVisual);attachedFiles?.consumed(selectedFiles);
