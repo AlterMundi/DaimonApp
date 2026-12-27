@@ -435,8 +435,12 @@ def main():
                         code, out = r.status, r.read()
                 except urllib.error.HTTPError as e:
                     code, out = e.code, e.read()
+                    if code == 502:
+                        # The API had it, whatever it says: a 502 that the entry reads is only this relay's own word.
+                        note({'method': method, 'failed': 'HTTP 502', 'written': True})
+                        return self.reply(502, {'ok': False, 'description': 'relay: HTTP 502, it may have arrived'})
             except NotSent as e:
-                # Proven: the entry sends it again. `relay` is only in what this relay says itself.
+                # Proven: the entry sends it again. Nothing else here says `relay`.
                 note({'method': method, 'failed': str(e), 'written': False})
                 return self.reply(502, {'ok': False, 'description': f'relay: {e}, nothing was sent', 'relay': 'not_sent'})
             except (OSError, http.client.HTTPException) as e:

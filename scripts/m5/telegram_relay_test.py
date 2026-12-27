@@ -41,7 +41,12 @@ def closed():
 
 
 def cut(c):
-    c.recv(65536)
+    """Takes the whole request, as what is left unread would reset the connection."""
+    c.settimeout(5)
+    head, _, body = c.recv(65536).partition(b'\r\n\r\n')
+    length = next((int(line.split(b':')[1]) for line in head.lower().split(b'\r\n') if line.startswith(b'content-length:')), 0)
+    while len(body) < length and (more := c.recv(65536)):
+        body += more
 
 
 def post(url, body=b'{}', timeout=5):
@@ -93,9 +98,13 @@ class Relay(unittest.TestCase):
         def short(c):
             cut(c)
             c.sendall(b'HTTP/1.1 200 x\r\nContent-Length: 9\r\n\r\nok')
-        with tempfile.TemporaryDirectory() as d, server(cut) as (cuts, _), server(short) as (shorts, _):
+
+        def alike(c):  # the API took it, and says what only the relay may say
+            cut(c)
+            c.sendall(b'HTTP/1.1 502 x\r\nContent-Length: 31\r\n\r\n{"ok":false,"relay":"not_sent"}')
+        with tempfile.TemporaryDirectory() as d, server(cut) as (cuts, _), server(short) as (shorts, _), server(alike) as (alikes, _):
             (at := pathlib.Path(d, 'token')).write_text('S3CRET')
-            for port, failed, written in ((closed(), 'ConnectionRefusedError', False), (cuts, 'RemoteDisconnected', True), (shorts, 'IncompleteRead', True)):
+            for port, failed, written in ((closed(), 'ConnectionRefusedError', False), (cuts, 'RemoteDisconnected', True), (shorts, 'IncompleteRead', True), (alikes, 'HTTP 502', True)):
                 log = pathlib.Path(d, f'log-{port}')
                 relay = subprocess.Popen([sys.executable, '-B', telegram_relay.__file__, '--token-file', at, '--chat', '100', '--thread', '7',
                                           '--log', log, '--api', f'http://127.0.0.1:{port}'])
