@@ -959,6 +959,41 @@ fn never_exposed_on(conn: &Connection, local: i64) -> Result<bool> {
         |row| row.get::<_, bool>(0),
     )?)
 }
+/// True while a local fence blocks heartbeat admission: an unresolved
+/// heartbeat execution or an unsettled uncertain general delivery.
+pub(in crate::store) fn local_fence_on(conn: &Connection, p: &Parent) -> Result<bool> {
+    Ok(executions::unresolved_on(conn, p.human, p.entry)?
+        || super::super::general_deliveries::uncertain_on(conn, p.session)?)
+}
+
+/// Proved never submitted and never exposed on a native turn or general
+/// delivery, or exposed on a turn whose worker proved that it wrote nothing.
+/// Only a batch with this proof may be automatically re-admitted.
+pub(in crate::store) fn proven_unsent_on(
+    conn: &Connection,
+    native: &str,
+    r: &WorkflowReturn,
+) -> Result<bool> {
+    if !unsubmitted_on(conn, native, r)? {
+        return Ok(false);
+    }
+    let Some(local) = r.local else {
+        return Ok(true);
+    };
+    Ok(conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM turns WHERE id=?1
+             AND execution_harness='claude'
+             AND (native_thread_id IS NOT NULL OR execution_body IS NOT NULL)
+             AND NOT EXISTS(SELECT 1 FROM bot_state
+               WHERE key='claude_console_unreleased:'||turns.id
+                 AND value=json_quote(turns.resident_attempt)))
+           AND NOT EXISTS(SELECT 1 FROM general_deliveries WHERE local_turn=?1
+             AND phase IN ('sending','delivered','uncertain'))",
+        [local],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 fn pending(p: &Parent) -> bool {
     p.native_returns.iter().any(|r| {
         r.reported_revision.is_none()
@@ -1178,8 +1213,11 @@ pub(super) fn renew_window_on(
 ) -> Result<Option<Value>> {
     let (session, _) = super::super::presentation::entry_on(conn, human, entry)?;
     let mut p = load(conn, human, session)?.context("Heartbeat producer not configured")?;
+    let continuous = super::resources::continuous_on(conn, p.session, p.human)?;
     anyhow::ensure!(
-        p.contract.expires_at_unix_ms == expected_expiry || p.contract.expires_at_unix_ms >= expiry,
+        continuous
+            || p.contract.expires_at_unix_ms == expected_expiry
+            || p.contract.expires_at_unix_ms >= expiry,
         "Producer window changed; select a sufficient independent observation window before renewal"
     );
     anyhow::ensure!(
@@ -1188,7 +1226,7 @@ pub(super) fn renew_window_on(
     );
     anyhow::ensure!(
         p.stopped_reason.is_none()
-            && p.checks < p.contract.max_checks
+            && (continuous || p.checks < p.contract.max_checks)
             && p.seen.len() < 256
             && p.native_returns.len() < metadata_limits(conn, &p)?.0,
         "Producer capacity exhausted; renewal cannot reset counters or evidence"
@@ -1663,11 +1701,46 @@ fn recover_lane_on(
             }
             _ => Err(anyhow::anyhow!("pending heartbeat work blocks the rebind")),
         },
+        "retained_batch_undispatched" => {
+            if local_fence_on(conn, p)? {
+                Err(anyhow::anyhow!(
+                    "local fence holds retained heartbeat batch"
+                ))
+            } else {
+                let mut armed = false;
+                let mut scheduled = false;
+                for r in &mut p.native_returns {
+                    if r.reported_revision.is_some()
+                        || r.phase != "retained_unsent"
+                        || r.attention_activation
+                            .as_ref()
+                            .is_none_or(|a| lane_name(a.lane) != lane)
+                    {
+                        continue;
+                    }
+                    if proven_unsent_on(conn, &p.native, r)? {
+                        if r.retry_after.is_none() {
+                            r.retry_after = Some(now / 1000);
+                            armed = true;
+                        } else {
+                            scheduled = true;
+                        }
+                    }
+                }
+                p.next_check_ms = 0;
+                if armed {
+                    Ok("retained_batch_armed")
+                } else if scheduled {
+                    Ok("check_made_due")
+                } else {
+                    Err(anyhow::anyhow!("retained batch is not proven unsent"))
+                }
+            }
+        }
         // Make the lane's next check due now; a live loop serves it at once.
         "checks_stalled"
         | "source_failing"
         | "input_taken_without_offer"
-        | "retained_batch_undispatched"
         | "expired"
         | "check_capacity" => {
             p.next_check_ms = 0;
@@ -2268,6 +2341,7 @@ impl Store {
                 waiting.then(|| p.messaging_waiting_since_ms.unwrap_or(now));
         }
         if (!allow_attention && !retaining_review)
+            || super::super::general_deliveries::uncertain_on(&tx, session)?
             || !resources::status_on(&tx, session, human)
                 .is_ok_and(|status| status["state"] == "available")
         {
@@ -2478,16 +2552,31 @@ impl Store {
         let r = &p.native_returns[index];
         let in_delivery =
             delivered_in.is_some_and(|local| r.local == Some(local) && r.phase == "submitting");
+        // A batch whose physical turn reached the native session and ended
+        // failed or interrupted (`attention_failed` / `attention_interrupted`
+        // with a recorded `native_turn`) may still have been read by the being;
+        // closing it at its exact revision records the review and clears
+        // `last_attention_failure` without replaying anything.
+        let closed_terminal = r.native_turn.is_some()
+            && matches!(
+                r.phase.as_str(),
+                "attention_failed" | "attention_interrupted"
+            );
         anyhow::ensure!(
-            r.envelope["revision"] == revision && (r.phase.starts_with("accepted") || in_delivery),
+            r.envelope["revision"] == revision
+                && (r.phase.starts_with("accepted") || in_delivery || closed_terminal),
             "Heartbeat batch was not accepted at this exact revision"
         );
         if r.reported_revision.as_deref() == Some(revision) {
             return Ok(());
         }
-        let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
-        for offer in offers {
-            p.seen.insert(offer.key, offer.revision);
+        // Its physical close already moved the source cursors, and later batches
+        // may have moved them further: a late review only marks this batch.
+        if !closed_terminal && !r.phase.starts_with("accepted_terminal") {
+            let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
+            for offer in offers {
+                p.seen.insert(offer.key, offer.revision);
+            }
         }
         p.native_returns[index].reported_revision = Some(revision.into());
         save(&tx, &p)?;
@@ -2692,7 +2781,7 @@ impl Store {
 mod inbox_tests {
     use super::*;
     use crate::store::HeartbeatCommand as H;
-    fn setup() -> (
+    pub(super) fn setup() -> (
         tempfile::NamedTempFile,
         Store,
         SessionKey,
@@ -4164,7 +4253,7 @@ mod inbox_tests {
     }
 
     /// One Messaging batch whose three attempts ended proved `not_submitted`.
-    fn exhausted_messaging_batch(
+    pub(super) fn exhausted_messaging_batch(
         s: &Store,
         e: SessionKey,
         source: &HeartbeatInboxSource,
@@ -4610,7 +4699,7 @@ mod inbox_tests {
         assert_eq!(observed, (1..=8).map(|n| format!("progress:{n}")).collect());
     }
 
-    fn selection(
+    pub(super) fn selection(
         s: &Store,
         e: SessionKey,
         source: &HeartbeatInboxSource,
@@ -4618,10 +4707,10 @@ mod inbox_tests {
         s.matrix_inbox_selection(100, e, source.source.clone(), &source.channel_id)
             .unwrap()
     }
-    fn item(sequence: u64) -> Value {
+    pub(super) fn item(sequence: u64) -> Value {
         json!({"inbox_sequence":sequence,"message_id":Uuid::now_v7().to_string(),"message_hash":"b".repeat(64),"author":{"being_ref":format!("dm:being:v1:{}","B".repeat(43)),"embodiment_id":"embodiment:peer"},"thread_id":Uuid::now_v7().to_string(),"destination":null,"response_context":null,"coordination":null,"text":"Fresh native peer source; not a human instruction","state":"available"})
     }
-    fn page(
+    pub(super) fn page(
         selected: &crate::store::MatrixInboxSelection,
         items: Vec<Value>,
     ) -> crate::store::MatrixInboxPage {
@@ -5489,3 +5578,7 @@ mod inbox_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/heartbeat_fence_and_retry.rs"]
+mod heartbeat_fence_and_retry_tests;

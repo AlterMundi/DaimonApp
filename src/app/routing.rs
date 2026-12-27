@@ -857,24 +857,6 @@ pub(super) fn context_unavailable_notice(spanish: bool) -> &'static str {
     }
 }
 
-/// A correction the session may not have received. It names the text, because
-/// nothing sends it again: the human decides.
-fn unconfirmed_notice(text: &str, spanish: bool) -> String {
-    let mut quoted: String = text.chars().take(3000).collect();
-    if quoted.len() < text.len() {
-        quoted.push('…');
-    }
-    if spanish {
-        format!(
-            "No pude confirmar que la sesión haya recibido este mensaje. No lo repito, para no mandarlo dos veces. Si no ves una respuesta, mandalo de nuevo:\n\n{quoted}"
-        )
-    } else {
-        format!(
-            "The session may have received this message; acceptance is unconfirmed. I will not repeat it, so that it is not sent twice. If you see no answer, send it again:\n\n{quoted}"
-        )
-    }
-}
-
 pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
     matches!(
         reason,
@@ -3592,6 +3574,14 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                     }
                 }
             }
+            // This Gateway is stopping while the turn's worker is retained: its
+            // successor reads the worker's receipts and settles the correction.
+            None if app.shared.shutdown.is_cancelled()
+                && app
+                    .shared
+                    .store
+                    .resident_turn_pending(i.target)
+                    .unwrap_or(false) => {}
             _ => {
                 let settled = app.shared.store.interaction_transport(
                     &i.id,
@@ -3610,21 +3600,18 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                             .as_ref()
                             .is_none_or(|author| author["kind"] == "late_originals") =>
                     {
-                        let text = unconfirmed_notice(&i.text, human_spanish(&app.shared));
+                        let text = crate::store::unconfirmed_correction(
+                            &i.text,
+                            human_spanish(&app.shared),
+                        );
                         notice(app.shared.clone(), i.origin, text);
                     }
                     // Between sessions, nobody else would say that it may be lost.
                     Ok(Some(author)) => {
-                        let what = match author["kind"].as_str() {
-                            Some("session_request") => "a request another session sent it",
-                            Some("session_result") => "the result of a request it made",
-                            _ => return,
+                        let topic = label(&app.shared, i.target);
+                        let Some(text) = crate::store::unconfirmed_request(&author, &topic) else {
+                            return;
                         };
-                        let text = format!(
-                            "#{}: the worker may have received {what} (local request {}); acceptance is unconfirmed. It was retained without replay.",
-                            label(&app.shared, i.target),
-                            author["local_request"].as_str().unwrap_or("unknown")
-                        );
                         notice_original(app.shared.clone(), i.origin, text);
                     }
                     Ok(None) | Err(_) => {}

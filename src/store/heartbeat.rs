@@ -282,9 +282,12 @@ impl Store {
             // Same command after a lost ACK observes its retained effect.
             return Ok(());
         }
+        let continuous = resources::continuous_on(&tx, session, human)?;
         let now = chrono::Utc::now().timestamp_millis();
         anyhow::ensure!(
-            expected_expiry <= now && expiry > now && expiry <= now + 7 * 86400 * 1000,
+            (continuous || expected_expiry <= now)
+                && expiry > now
+                && expiry <= now + 7 * 86400 * 1000,
             "Select an expired predecessor and a new finite window within seven days"
         );
         resources::renew_window_on(&tx, session, human, expected_expiry, expiry)?;

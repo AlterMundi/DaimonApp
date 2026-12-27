@@ -2244,6 +2244,12 @@ worker.cmw.account_verified = lambda *_: True
 limit = {"status": "rejected", "resetsAt": 1796316000, "rateLimitType": "five_hour"}
 
 def refusal(parent):
+    if scenario == "auth-error":
+        # The console's own API error row: not a quota refusal, no end_turn answer.
+        return dict(type="assistant", uuid=str(uuid4()), parentUuid=parent, error="authentication_failed",
+                    isApiErrorMessage=True,
+                    message={"model": "<synthetic>", "stop_reason": "stop_sequence",
+                             "content": [{"type": "text", "text": "Not logged in · Please run /login"}]})
     return dict(type="assistant", uuid=str(uuid4()), parentUuid=parent, error="rate_limit",
                 isApiErrorMessage=True, quotaLimits=limit,
                 message={"model": "<synthetic>", "stop_reason": "stop_sequence",
@@ -2275,6 +2281,9 @@ console = SimpleNamespace(state=state, unit_status=lambda: SimpleNamespace(stdou
                           running_session=lambda: native, screen=lambda: quota_footer if waiting else "", paste=paste,
                           key=lambda _: None,
                           server_alive=lambda: True, working=lambda: waiting)
+if scenario == "auth-error":
+    # Bounded: a turn the worker does not settle ends at this deadline instead of six hours.
+    worker.TURN_DEADLINE_SECONDS, worker.DEADLINE_GRACE_SECONDS = 20, 0
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
@@ -2688,6 +2697,21 @@ class ConsoleQuota(unittest.TestCase):
                 phase="subscription_limited", sessionId=native,
                 limit={"window": "five_hour", "resets_at": 1796316000},
                 workObserved=False, terminalObserved=True, quotaResumeBound=True, steerSubmitted=[]))
+
+    def test_an_api_error_that_ends_the_turn_settles_it_at_once(self):
+        # #2052: "Not logged in" (authentication_failed) ended the native turn at
+        # once, yet the collector waited for an end_turn answer until its deadline.
+        with TemporaryDirectory(prefix="claude-console-quota-") as root:
+            native = str(uuid4())
+            started = time.monotonic()
+            frames = self.run_quota_turn("auth-error", root, native)
+            self.assertLess(time.monotonic() - started, 15)
+            self.assertEqual([frame["type"] for frame in frames],
+                             ["prepare_submission", "input_accepted", "outcome"])
+            # The original reached the session: never repeated, never a completed reply.
+            self.assertEqual(frames[-1]["outcome"], dict(
+                phase="uncertain", sessionId=native, reason="console_api_error",
+                apiError="authentication_failed", steerSubmitted=[]))
 
     def test_refusal_after_work_stays_unbound(self):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:

@@ -131,6 +131,9 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
         // Visible handoff notices carry their own retained owner/request scope,
         // revalidated by the store before every part. Both topics see them.
         let handoff = handoff_notice(&publication.kind);
+        // The notice of a message is not output of its turn.
+        let of_message = publication.source.starts_with("original:")
+            || publication.kind == "uncertain_original_notice";
         if !publication.direct && !handoff && !enabled(shared, key, human) {
             shared
                 .store
@@ -172,8 +175,7 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
                         // A goal control can select the integrating return on an
                         // already-running direct turn. Its opted-in source-topic
                         // projection still uses this same canonical publication.
-                        // The notice of a message is not output of its turn.
-                        if !publication.source.starts_with("original:")
+                        if !of_message
                             && !shared
                                 .store
                                 .workflow_native_visible(publication.local_turn)?
@@ -185,7 +187,7 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
                             && (!publication.direct
                                 // A notice of the person's own Telegram
                                 // message answers it where it was written.
-                                || (!publication.source.starts_with("original:")
+                                || (!of_message
                                     && shared
                                         .store
                                         .conversation_turn_return(publication.local_turn)?)))

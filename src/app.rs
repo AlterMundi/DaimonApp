@@ -4004,9 +4004,9 @@ impl App {
                         &recovered_sender,
                     ),
                     Ok(()) => {}
-                    Err(_) => {
+                    Err(error) => {
                         routing::suspend_resident_recovery(&shared, key, &id);
-                        tracing::warn!("Resident turn is retained for reconciliation");
+                        tracing::warn!(%error, "Resident turn is retained for reconciliation");
                     }
                 }
             }

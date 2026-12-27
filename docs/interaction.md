@@ -1440,6 +1440,80 @@ the current ordinary worker, signed body, native scope and generation. The
 original and its outcome remain uncertain. Only a different, definitely unsent
 message may use the pinned session after reconciliation.
 
+A resident turn whose worker no longer exists is settled at start (#2052).
+After a host reboot the attempt's unit is gone with its broker. When systemd
+reports the unit `inactive` or `failed` and nothing answers the broker's
+socket, the opted-in receiver does not reattach: the same collector reads the
+broker's retained journal instead, and writes nothing to the native session.
+
+- A complete answer in the journal is delivered and the turn is `completed`,
+  also when the reboot came before the broker wrote its terminal row.
+- Without an answer the turn fails and the original stays `uncertain` and is
+  never sent again. For Claude the same start records the terminated-writer
+  boundary, so the next distinct original resumes the same native session.
+- Corrections of the turn settle with it: one with a native receipt stays
+  accepted, any other becomes `uncertain` and is never sent again.
+- A missing journal, an answer followed by more output or by a failed exit, or
+  an answer with an unanswered controller call settles nothing: the turn stays
+  retained for reconciliation. So does a unit that still runs, a broker that
+  still answers, or a probe that errors.
+
+The person is told once, in their language, about each of their originals that
+stays uncertain this way, and about one whose Claude turn ended `uncertain`
+with `console_api_error`. The notice (`uncertain_original_notice`) is a row of
+the topic publication journal, committed with the settlement: DaimonApp shows
+it from that commit, and an original written in Telegram gets it there through
+the journal's own sends. After a restart a notice known not sent is sent; one
+whose send has an unknown outcome is not repeated.
+
+A message to a Claude-served general has one notice in all, this one or the
+one that no turn took it (`docs/silence-supervision.md`). A notice never
+changes what it says. If the message was refused first and nobody had reserved
+that notice to send it, it is retired and this one is written in its place, in
+the same transaction. If the first was sent, no second follows: the person was
+already told to look at that message. If its send stayed uncertain, no second
+follows either: the person may not have received it, and it is seen in the app
+like any uncertain send and is not repeated. If the owner proves later that the
+session never received the message, this notice still stands and no other is
+written.
+
+A topic's original can go on its way again after its cut, when the owner proves
+that its session never received it. A notice not sent yet then waits: it is
+sent if that turn is cut too, and retired if a turn takes the message. This
+holds at every step of a sender: one that was refused the send keeps the notice
+if the message is uncertain again when it finishes.
+
+`input reconcile-claude-terminated-writer INSTRUCTION`
+accepts the same proof (a failed turn, its unit gone and its broker's socket
+dead) when the journal has no terminal row; with a live broker it still needs
+the one terminal receipt.
+
+A Claude-served general carries its automatic deliveries in a pipe worker,
+not a resident one. A delivery cut by a restart stays `uncertain`, and later
+deliveries are refused with `topic_native_session_unavailable` until the
+owner settles it with `general settle-uncertain DELIVERY_ID EVIDENCE`
+(`general deliveries` lists them). Nothing is resent; the next delivery then
+continues the same native session. Refusals caused by a local fence (an
+unsettled uncertain general delivery or an unresolved heartbeat execution) do
+not spend a heartbeat batch's delivery attempt; a proven-unsent
+(`retained_unsent`) heartbeat batch re-admits by itself with bounded back-off
+(2 s, 5 s, then 60 s doubling up to 1 h) once the fence clears, while a batch
+that may have reached the model is never sent again. `heartbeat renew-window`
+also works in continuous mode without refilling resources or resetting
+counters, `general_delivery_capture` accepts attempt numbers past 3 for a
+Claude-served general, and a failed `deliver` logs its reason. A batch that
+reached the model and ended `attention_failed` or `attention_interrupted` can
+be closed with `heartbeat_reported` at its exact revision; that marks the
+batch and does not move the source cursors, which its close already recorded.
+
+`general settle-uncertain` settles only the delivery. A restart after a
+heartbeat delivery started its native turn (`heartbeat_native_started`) and
+before its terminal was recorded also leaves an unresolved heartbeat execution
+with the physical identity `claude-delivery:<turn>`. The command does not touch
+that execution and a start does not clear it: Codex cannot observe it, and the
+departed-owner recovery skips an execution with a physical identity. It can keep
+fencing heartbeat batches after the delivery is settled.
+
 When an ordinary SDK worker exited normally at a provider quota limit after
 some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
 Gateway checks the released resident journal for the exact committed native
@@ -3148,7 +3222,10 @@ native boundary, then distinguishes `accepted`, `rejected`, `uncertain` and
 `retained_unsent`. Restart changes an unsubmitted reservation to `retained_unsent`
 and an unresolved submission to `uncertain`. With the existing adapter explicitly
 enabled, the maintenance heartbeat can claim the same retained known-unsent intent
-again after2 then5 seconds, at most3 total attempts and4 claims per heartbeat.
+again after2 then5 seconds, at most3 total attempts and4 claims per heartbeat
+(heartbeat batches do not spend attempts against a local fence and continue
+re-admitting proven-unsent batches with bounded exponential back-off up to 1 h
+so a lane is never silenced without end).
 It rechecks current authority, binding, generation, expiry, unreported source and
 revision; it does not discover new events on startup. Submitting, uncertain,
 rejected and acknowledged returns are never retried automatically. Attempts and
