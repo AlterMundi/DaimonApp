@@ -16,8 +16,7 @@
 //! and the review is written once, by the first pass that sees the item
 //! applied.
 use super::producer::{
-    Offer, current, ended_journaled, lift_dropped, load, load_return, note_late, save,
-    settle_unreviewed,
+    Offer, current, ended_journaled, late_outcome, load, load_return, save, settle_unreviewed,
 };
 use super::*;
 use crate::store::workflows::WorkflowReturn;
@@ -322,24 +321,25 @@ impl Store {
     }
 
     /// The new core's outcome of such a batch, recorded once. A review is one.
-    /// A dropped batch was not handled: its sources are offered again. With any
-    /// other outcome they stay fenced.
-    pub(crate) fn heartbeat_journal_late(&self, id: &str, outcome: &str) -> Result<()> {
+    /// One proven never run has its sources offered again; with any other
+    /// outcome, an interruption included, they stay fenced.
+    pub(crate) fn heartbeat_journal_late(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        id: &str,
+        outcome: &str,
+    ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
-        if !note_late(&mut p, id, "new_core", json!(outcome)) {
+        let (session, _) = super::super::presentation::entry_on(&tx, human, entry)?;
+        let Some(mut p) = load(&tx, human, session)? else {
             return Ok(());
+        };
+        if late_outcome(&mut p, id, outcome, chrono::Utc::now().timestamp_millis()) {
+            save(&tx, &p)?;
+            tx.commit()?;
         }
-        let r = &mut p.native_returns[index];
-        if outcome == "reviewed" && r.reported_revision.is_none() {
-            r.reported_revision = r.envelope["revision"].as_str().map(str::to_owned);
-            r.phase = "accepted_terminal_reviewed".into();
-        } else if outcome == "dropped" && r.reported_revision.is_none() {
-            lift_dropped(&mut p, index)?;
-        }
-        save(&tx, &p)?;
-        tx.commit()?;
         Ok(())
     }
 

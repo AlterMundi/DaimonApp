@@ -1526,13 +1526,15 @@ async fn a_journaled_batch_this_engine_takes_back_ends_and_holds_nothing() {
 }
 
 /// Only a resume of its lane ends a journaled batch with no outcome. What the
-/// new core records later is kept once: a reviewed batch is not offered again,
-/// and one that a Stop dropped, which nobody handled, is offered once more.
+/// new core records later is kept once: neither a reviewed batch nor one that a
+/// Stop interrupted, maybe after some work, is offered again; one that never
+/// ran is, once.
 #[tokio::test]
 async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
     for outcome in [
         daimon_engine_flag::JournalOutcome::Reviewed,
         daimon_engine_flag::JournalOutcome::Dropped,
+        daimon_engine_flag::JournalOutcome::NotRun,
     ] {
         let (app, db, _dir, mut driver) = flagged_app();
         let _receiver = worker(&app, A, true).await.unwrap();
@@ -1581,11 +1583,11 @@ async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
             outcome.as_str(),
             "{receipt}"
         );
-        let dropped = outcome == daimon_engine_flag::JournalOutcome::Dropped;
-        assert_eq!(receipt["sources_offered_again"], dropped, "{receipt}");
+        let unrun = outcome == daimon_engine_flag::JournalOutcome::NotRun;
+        assert_eq!(receipt["sources_offered_again"], unrun, "{receipt}");
         store.heartbeat_test_due(100, A).unwrap();
         let again = store.heartbeat_produce(100, A).unwrap();
-        assert_eq!(again.is_some(), dropped, "{}", outcome.as_str());
+        assert_eq!(again.is_some(), unrun, "{}", outcome.as_str());
         new_core::settle_heartbeat(&app, 100, A).unwrap();
         store.heartbeat_test_due(100, A).unwrap();
         assert!(store.heartbeat_produce(100, A).unwrap().is_none(), "once");

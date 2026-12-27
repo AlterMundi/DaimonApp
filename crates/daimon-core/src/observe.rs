@@ -11,9 +11,10 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
-    Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, Restoration,
-    RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnProject, TurnResult, TurnState,
+    Attempt, AttemptState, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState,
+    EarlyStop, Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts,
+    Restoration, RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnProject, TurnResult,
+    TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -413,17 +414,28 @@ impl Core {
 
     /// The originals whose surface dedup key starts with `prefix` and that no
     /// automatic step changes any more (terminal, or covered by a result that
-    /// had nothing for them): their conversation, dedup key and phase. For an
-    /// entry that tells a producer what became of the work it handed over
-    /// (#1785).
-    pub fn settled_by_dedup(&self, prefix: &str) -> Vec<(ConversationId, String, Phase)> {
+    /// had nothing for them): their conversation, dedup key, phase, and whether
+    /// it may have reached a harness: false only when every attempt is proven
+    /// not sent. For an entry that tells a producer what became of the work it
+    /// handed over (#1785).
+    pub fn settled_by_dedup(&self, prefix: &str) -> Vec<(ConversationId, String, Phase, bool)> {
         self.state
             .originals
             .values()
             .filter(|o| o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. }))
             .filter_map(|o| {
                 let dedup = o.dedup.as_ref().filter(|d| d.starts_with(prefix))?;
-                Some((o.conversation.clone(), dedup.clone(), o.phase.clone()))
+                let reached = o.receipts.incorporation.is_some()
+                    || o.attempts.iter().any(|id| {
+                        let attempt = self.state.attempts.get(id);
+                        attempt.is_none_or(|a| a.state != AttemptState::NotSent)
+                    });
+                Some((
+                    o.conversation.clone(),
+                    dedup.clone(),
+                    o.phase.clone(),
+                    reached,
+                ))
             })
             .collect()
     }

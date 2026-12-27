@@ -139,7 +139,10 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
                 tracing::warn!(batch = %id, "Heartbeat batch settled by the new core without a review; kept unreviewed, its sources not offered again");
                 store.heartbeat_journal_unreviewed(&id, &revision)?;
             }
-            Some(daimon_engine_flag::JournalOutcome::Dropped) => {
+            Some(
+                daimon_engine_flag::JournalOutcome::Dropped
+                | daimon_engine_flag::JournalOutcome::NotRun,
+            ) => {
                 tracing::info!(batch = %id, "Heartbeat batch dropped by a Stop of the new core; its sources are offered again");
                 store.heartbeat_journal_dropped(&id, &revision)?;
             }
@@ -150,7 +153,7 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
     // An outcome that came after an explicit resume ended the batch.
     for (id, revision) in store.heartbeat_ended_journaled(human, entry)? {
         if let Some(outcome) = flag.journal_outcome(entry, &batch_key(&id, &revision))? {
-            store.heartbeat_journal_late(&id, outcome.as_str())?;
+            store.heartbeat_journal_late(human, entry, &id, outcome.as_str())?;
         }
     }
     Ok(())

@@ -818,9 +818,30 @@ The answer has `resume.ended` (each with `may_have_been_delivered`) and
 `resume.still_held`: each batch that the resume leaves held, and why. The incident names
 the exact order. `lane_health.LANE.ended_by_resume` keeps the receipt, and what arrives
 later about that batch (its delivery, the end of its turn, its review, the outcome of the
-new core) is recorded once in `arrived_later`, without opening the batch again. If the new
-core says that it dropped the batch, nobody handled it: its originals are offered again.
-A resume also ends the wait before the lane's next offer.
+new core) is recorded once in `arrived_later`, without opening the batch again. A resume
+also ends the wait before the lane's next offer.
+
+The receipts show the last eight. The outcome of the new core is looked for apart from
+them, for up to 32 ended batches (`awaiting_outcome`); one more gives up the oldest, whose
+originals stay fenced (`outcomes_given_up`). Only `not_run` releases originals: the entry
+says it when every attempt to give the batch to a harness is proven not sent. `dropped`
+says that a Stop interrupted its turn, maybe after some work, so the originals of an ended
+batch stay fenced. An original that a later batch took is not released either.
+`sources_offered_again` is true only if one was released (`sources_released` says how many).
+
+### The places of the cursor
+
+The cursor keeps each attempted original at its exact revision, in 256 places that all the
+lanes share. An original takes its place when it is offered, counting those of every batch
+with no outcome yet; one that finds none stays to be offered later. So every batch that was
+admitted can settle, in any order, also in a store that was over its places already.
+
+From 192 on, the cursor lets go what can never be offered again: mail that is gone, answered
+replies, workflows that ended or expired, reports no longer configured, and progress older
+than the newest 64 attempted, behind the first one not attempted yet. If it is still full,
+the checks stop with `cursor_capacity`, which is an incident with its exact order. A
+`resume` or `resume-lane` then keeps everything fenced and gives 256 more places
+(`resume.cursor_enlarged`); they go back when the cursor empties.
 
 A batch journaled for a conversation of the new core may offer the task of
 `private_projection` or `alerts_repair`. Its text then says how to run that action

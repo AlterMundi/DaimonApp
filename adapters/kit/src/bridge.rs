@@ -30,6 +30,19 @@ pub fn socket_path(state_dir: &Path, key: &str) -> PathBuf {
     }
 }
 
+/// What the socket of a session is named by: its native id, when this process
+/// holds the lock of it (`owned`). Before that id is known nobody holds a lock,
+/// and another adapter may open the same session: each gets a path of its own,
+/// so neither replaces nor removes the other's.
+pub fn socket_key(owned: Option<&str>, session: &str) -> std::io::Result<String> {
+    if let Some(native) = owned {
+        return Ok(native.into());
+    }
+    let mut nonce = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut nonce)?;
+    Ok(format!("{session}/{:032x}", u128::from_ne_bytes(nonce)))
+}
+
 /// Binds the socket (replacing a stale one) and forwards each request to
 /// the adapter loop as [`Msg::Bridge`].
 pub fn serve(path: &Path, tx: Sender<Msg>) -> std::io::Result<()> {
@@ -45,8 +58,9 @@ pub fn serve(path: &Path, tx: Sender<Msg>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A socket this process bound, known by its file and not only by its path:
-/// another adapter may have bound the same path since.
+/// A socket this process bound. Only one process at a time uses its path: the
+/// one with the lock of the session, or the only one that got that path
+/// ([`socket_key`]). It is still known by its file and not only by its path.
 pub struct Bound {
     path: PathBuf,
     file: (u64, u64),

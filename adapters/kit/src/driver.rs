@@ -989,8 +989,8 @@ pub(crate) struct Driver<B: Backend> {
     journal: Journal,
     jpath: Option<PathBuf>,
     lock: Option<owner::Lock>,
-    /// The session's socket when it is outside the state folder.
-    short_socket: Option<bridge::Bound>,
+    /// The session's socket when this process has to clear it.
+    own_socket: Option<bridge::Bound>,
     session: Option<SessionId>,
     /// The turns a session that did not open was to recover.
     unsettled: Vec<TurnId>,
@@ -1229,7 +1229,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         journal: Journal::default(),
         jpath: None,
         lock: None,
-        short_socket: None,
+        own_socket: None,
         session: None,
         unsettled: Vec::new(),
         alone: false,
@@ -1803,9 +1803,8 @@ impl<B: Backend> Driver<B> {
             return None;
         }
         self.b.shutdown(&mut self.kit);
-        // A socket that did not fit in the state folder is nobody's to clear.
         // Before the lock goes: the next adapter may bind the same path.
-        if let Some(socket) = self.short_socket.take() {
+        if let Some(socket) = self.own_socket.take() {
             socket.remove();
         }
         drop(self.lock.take());
@@ -1970,17 +1969,17 @@ impl<B: Backend> Driver<B> {
         if req.native.is_none() {
             req.fresh = self.b.new_native_id();
         }
-        let key = req
-            .native
-            .clone()
-            .or_else(|| req.fresh.clone())
-            .unwrap_or_else(|| req.session.0.clone());
+        let owned = req.native.clone().or_else(|| req.fresh.clone());
+        let key = match bridge::socket_key(owned.as_deref(), &req.session.0) {
+            Ok(key) => key,
+            Err(e) => return self.open_failed(format!("bridge: {e}")),
+        };
         self.session = Some(req.session.clone());
         self.seed = seed;
         self.unsettled = recovering.to_vec();
         // Exclusivity first: a second worker of the same native session waits
         // here, and only then takes over the socket the hooks reach.
-        if let Some(n) = req.native.clone().or_else(|| req.fresh.clone()) {
+        if let Some(n) = owned.clone() {
             match self.take_lock(&n, &req, recovering) {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -2003,13 +2002,17 @@ impl<B: Backend> Driver<B> {
             }
         }
         req.socket = bridge::socket_path(&state, &key);
+        if let Some(before) = self.own_socket.take() {
+            before.remove();
+        }
         if let Err(e) =
             bridge::serve(&req.socket, self.kit.sender()).and_then(|()| self.reachable(&req.socket))
         {
             self.open_failed(format!("bridge: {e}"));
             return;
         }
-        self.short_socket = (!req.socket.starts_with(&state))
+        // One of its own, or outside the state folder, is nobody's to clear.
+        self.own_socket = (owned.is_none() || !req.socket.starts_with(&state))
             .then(|| bridge::Bound::at(&req.socket))
             .flatten();
         let exe = std::env::current_exe()
