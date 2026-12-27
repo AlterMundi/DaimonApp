@@ -202,7 +202,9 @@ def close_projects(name, why):
         if starts:
             again = act('--again', name, lock)
             print((again.stdout + again.stderr).strip()[-500:])
-            code = code or again.returncode
+            if again.returncode and not code:
+                sys.exit(f'{name}: its projects were closed. It was not seen to run again yet, which `status` says; with a release that does not start '
+                         'this takes its three tries')
     if code:
         sys.exit(f'{name}: not all of it was done')
 

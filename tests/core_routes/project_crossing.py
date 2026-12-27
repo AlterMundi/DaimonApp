@@ -410,10 +410,12 @@ def tried_with_a_project(route):
         topic.kill()
         wait('it is stopped', lambda: (topic.record().get('refused') or {}).get('stopped'), 120)
         assert 'open work' in topic.record()['refused']['why'], topic.record()
-        alerts = [p for p in map(json.loads, topic.alerts.read_text().splitlines()) if 'open work' in p['summary']]
-        assert len({p['incident_id'] for p in alerts}) == 1, alerts
+        told = lambda: [p for p in map(json.loads, topic.alerts.read_text().splitlines()) if 'cannot take' in p['summary']]  # noqa: E731
+        wait('it is alerted', lambda: topic.alerts.exists() and told(), 30)  # after its record
+        assert len({p['incident_id'] for p in told()}) == 1, told()
         done = topic.act('later', 'close-projects', 'judge', 'the new one does not open')
-        assert done.returncode == 0, done
+        # `later` is tried again first, which may outlast what waits for it to run.
+        assert done.returncode == 0 or 'its projects were closed' in done.stderr, done
         topic.serves('earlier')
         judge.say('And now [fixture:reply=after it]')
         wait('its answer', lambda: 'after it' in given(judge), 60)
