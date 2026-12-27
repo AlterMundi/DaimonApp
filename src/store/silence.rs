@@ -616,19 +616,15 @@ impl Store {
     }
 
     /// Human originals that are neither incorporated nor given a visible status.
-    /// With `reactions_suffice`, an original still on its way (queued,
-    /// submitting or steering) into the topic the human wrote it in is not
-    /// silent: its reactions there (👀, then ✍) already show it, so the topic
-    /// gets no text notice quoting it. It is listed again if it is retained,
-    /// uncertain or rejected. An original relayed from another conversation
-    /// keeps its notice where the human wrote it.
+    /// A claimed notice is withheld from another send, but stays visible in
+    /// the alert count until delivery is confirmed.
     pub(crate) fn silent_originals(
         &self,
         human: i64,
         captured_since: &str,
         captured_before: &str,
         limit: usize,
-        reactions_suffice: bool,
+        for_notice: bool,
     ) -> Result<Vec<SilentOriginal>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut q = conn.prepare(
@@ -637,13 +633,22 @@ impl Store {
              FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
              WHERE s.human_id=?1 AND julianday(s.created_at)>=julianday(?2)
                AND julianday(s.created_at)<=julianday(?3)
+               AND (s.channel IN ('conversation','telegram') OR instr(s.channel,'telegram:')=1)
                AND i.phase IN ('queued','submitting','steering','retained_unsent','uncertain','rejected')
                AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
-               AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
-               AND NOT (?5 AND i.phase IN ('queued','submitting','steering')
-                 AND json_extract(i.doc,'$.origin.chat_id')=json_extract(i.doc,'$.target.chat_id')
-                 AND COALESCE(json_extract(i.doc,'$.origin.thread_id'),0)
-                     =COALESCE(json_extract(i.doc,'$.target.thread_id'),0))
+               AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id
+                   AND (?5 OR x.kind NOT LIKE 'pending:%'))
+               AND NOT EXISTS(SELECT 1 FROM original_status_lines l
+                   WHERE l.chat_id=s.origin_chat AND l.origin_message=s.origin_message)
+               AND NOT EXISTS(
+                   SELECT 1 FROM late_original_packets p
+                   JOIN json_each(p.originals) member ON member.value=i.id
+                   JOIN interaction_instructions carrier ON carrier.id=p.instruction
+                       AND carrier.session_id=i.session_id
+                   WHERE p.human_id=s.human_id AND p.session_id=i.session_id
+                       AND p.instruction=json_extract(i.doc,'$.late_context.instruction')
+                       AND json_extract(carrier.doc,'$.native_thread') IS NOT NULL
+                       AND (carrier.phase='accepted' OR json_extract(carrier.doc,'$.native_input_accepted')=1))
              ORDER BY s.created_at,i.rowid LIMIT ?4",
         )?;
         let rows = q
@@ -652,8 +657,8 @@ impl Store {
                     human,
                     captured_since,
                     captured_before,
-                    limit as i64 * 4,
-                    reactions_suffice
+                    limit as i64,
+                    for_notice
                 ],
                 |r| {
                     Ok((
@@ -755,8 +760,22 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
             "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at) VALUES(?1,?2,?3,?4)",
-            params![instruction, human, kind, now],
+            params![instruction, human, format!("pending:{kind}"), now],
         )? == 1)
+    }
+
+    pub(crate) fn original_web_status_confirm(
+        &self,
+        instruction: &str,
+        human: i64,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute(
+            "UPDATE original_supervision_status SET kind='notice',at=?3
+             WHERE instruction=?1 AND human_id=?2 AND kind LIKE 'pending:%'",
+            params![instruction, human, now],
+        )?;
+        Ok(())
     }
 
     /// A reply notice to the human's own message is visible status for every
@@ -770,10 +789,12 @@ impl Store {
     ) -> Result<usize> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
-            "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
+            "INSERT INTO original_supervision_status(instruction,human_id,kind,at)
              SELECT i.id,s.human_id,?3,?4 FROM interaction_sources s
              JOIN interaction_instructions i ON i.input_id=s.id
-             WHERE s.origin_chat=?1 AND s.origin_message=?2",
+             WHERE s.origin_chat=?1 AND s.origin_message=?2
+             ON CONFLICT(instruction) DO UPDATE SET kind=excluded.kind,at=excluded.at
+                 WHERE original_supervision_status.kind LIKE 'pending:%'",
             params![chat, message, kind, now],
         )?)
     }
@@ -1016,13 +1037,8 @@ mod tests {
     }
 
     /// #Refactor, 2026-12-09: a message written in a topic while its turn
-    /// ran got a bot reply there quoting it ("recibido; se lo estoy
-    /// entregando a la sesión"), read as the message being sent again. In the
-    /// topic the human wrote in, reactions show a message on its way; a relay
-    /// from the general conversation keeps its notice, and so does a same-topic
-    /// message that is retained, uncertain or rejected.
     #[test]
-    fn a_same_topic_original_on_its_way_needs_no_text_status() -> Result<()> {
+    fn a_queued_original_is_silent_until_its_status_is_confirmed() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults())?;
         let cutoff = store.supervision_cutoff()?;
@@ -1048,25 +1064,76 @@ mod tests {
         original("relayed-queued", 1, "queued")?;
         original("same-retained", 7, "retained_unsent")?;
         original("same-uncertain", 7, "uncertain")?;
-        let ids = |reactions_suffice: bool| -> Result<Vec<String>> {
+        let ids = |for_notice: bool| -> Result<Vec<String>> {
             Ok(store
-                .silent_originals(
-                    100,
-                    &cutoff,
-                    &Utc::now().to_rfc3339(),
-                    16,
-                    reactions_suffice,
-                )?
+                .silent_originals(100, &cutoff, &Utc::now().to_rfc3339(), 16, for_notice)?
                 .into_iter()
                 .map(|original| original.id)
                 .collect())
         };
-        assert_eq!(
-            ids(true)?,
-            ["relayed-queued", "same-retained", "same-uncertain"]
-        );
-        // The observer still counts every original without a status.
+        assert_eq!(ids(true)?.len(), 5);
+        assert!(store.original_status_claim(
+            "same-queued",
+            100,
+            "waiting_delivery",
+            Utc::now().timestamp()
+        )?);
+        assert!(!ids(true)?.contains(&"same-queued".to_owned()));
         assert_eq!(ids(false)?.len(), 5);
+        store.original_status_by_origin(100, 1, "notice", Utc::now().timestamp())?;
+        assert!(ids(false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_exact_native_accepted_packet_members_stop_counting_as_silent() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults())?;
+        let cutoff = store.supervision_cutoff()?;
+        let now = Utc::now();
+        {
+            let conn = store.conn.lock().unwrap();
+            for (id, order, phase, doc) in [
+                (
+                    "retained",
+                    1,
+                    "retained_unsent",
+                    json!({"target":{"chat_id":100,"thread_id":7},"late_context":{"instruction":"carrier"}}),
+                ),
+                (
+                    "not-member",
+                    2,
+                    "retained_unsent",
+                    json!({"target":{"chat_id":100,"thread_id":7},"late_context":{"instruction":"carrier"}}),
+                ),
+                (
+                    "carrier",
+                    3,
+                    "uncertain",
+                    json!({"native_thread":"native","target":{"chat_id":100,"thread_id":7}}),
+                ),
+            ] {
+                conn.execute("INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                    VALUES(?1,100,'conversation',?1,100,7,'{}',?2)", params![id, now.to_rfc3339()])?;
+                conn.execute("INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                    VALUES(?1,?1,1,?2,?3,?4,'fixture')", params![id, order, phase, doc.to_string()])?;
+            }
+            conn.execute("INSERT INTO late_original_packets(id,human_id,session_id,instruction,originals,mode,created_at)
+                VALUES('packet',100,1,'carrier',json_array('retained'),'automatic',?1)", [now.to_rfc3339()])?;
+        }
+        let waiting = || -> Result<Vec<String>> {
+            Ok(store
+                .silent_originals(100, &cutoff, &now.to_rfc3339(), 16, false)?
+                .into_iter()
+                .map(|original| original.id)
+                .collect())
+        };
+        assert_eq!(waiting()?, ["retained", "not-member", "carrier"]);
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET phase='accepted' WHERE id='carrier'",
+            [],
+        )?;
+        assert_eq!(waiting()?, ["not-member"]);
         Ok(())
     }
 

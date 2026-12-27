@@ -321,13 +321,13 @@ fn status_text(
     let (kind, es_text, en_text) = match phase {
         "queued" | "submitting" | "steering" => (
             "waiting_delivery",
-            "recibido; se lo estoy entregando a la sesión.",
-            "received; delivering it to the session.",
+            "recibido; sigue en cola. La sesión todavía no confirmó la entrega.",
+            "received; still queued. The session has not confirmed delivery.",
         ),
         "retained_unsent" => (
             "retained",
-            "recibido; la sesión todavía no lo tomó. Lo reintento automáticamente, sin duplicarlo.",
-            "received; the session has not taken it yet. I retry by myself without duplicating it.",
+            "recibido; sigue guardado. La entrega todavía no está confirmada.",
+            "received and saved. Delivery is not yet confirmed.",
         ),
         "uncertain" => (
             "uncertain",
@@ -336,8 +336,8 @@ fn status_text(
         ),
         _ => (
             "rejected",
-            "recibido; la sesión no lo aceptó. Queda guardado para reintentarlo.",
-            "received; the session did not accept it. It stays saved for a retry.",
+            "recibido; la sesión no lo aceptó. Quedó guardado.",
+            "received; the session did not accept it. It remains saved.",
         ),
     };
     (
@@ -346,7 +346,7 @@ fn status_text(
     )
 }
 
-/// One bounded supervision pass. Returns how many statuses were shown.
+/// One bounded supervision pass. Returns how many notice attempts were claimed.
 pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let Some((_, settings)) = settings(&app.shared) else {
         return Ok(0);
@@ -355,8 +355,6 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let now = Utc::now();
     let after = settings.status_after_seconds.clamp(1, 120) as i64;
     let mut shown = 0;
-    // In the topic the human wrote in, reactions show a message on its way;
-    // only a relay from another conversation gets a text status there.
     for original in store.silent_originals(human, cutoff, &now.to_rfc3339(), 16, true)? {
         let age = chrono::DateTime::parse_from_rfc3339(&original.captured_at)
             .map(|at| now.timestamp() - at.timestamp())
@@ -387,7 +385,7 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         let Some(instruction) = store.interaction_instruction(&original.id, human)? else {
             continue;
         };
-        routing::notice_original(app.shared.clone(), instruction.origin, text);
+        routing::notice_supervised_original(app.shared.clone(), instruction, text);
         shown += 1;
     }
     if let Err(error) = human_waiting_pass(app, human, cutoff, &settings, now) {
@@ -1182,7 +1180,7 @@ mod tests {
         assert_eq!(kind, "waiting_delivery");
         assert_eq!(
             text,
-            "#Refactor: recibido; se lo estoy entregando a la sesión."
+            "#Refactor: recibido; sigue en cola. La sesión todavía no confirmó la entrega."
         );
     }
 

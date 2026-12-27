@@ -270,6 +270,14 @@ own targets in the same observer, which runs every 30 seconds.
 
 ## Acceptance
 
+The silence projection treats a retained original as incorporated only when
+the exact same-owner, same-session late packet lists it and its carrier has
+native acceptance. Being queued in the topic where it was written does not
+prove that the person saw a reaction. A timed-out queued original without
+confirmed status is eligible for one ordinary reply notice. A claim is not a
+visible status: an unconfirmed notice stays in the alert count without
+repeating the send. This never submits the original or starts a model.
+
 `store::silence::tests::storm_of_176_failures_opens_one_durable_circuit_and_both_originals_get_status`
 simulates 176 failures two seconds apart with two human originals and a
 restart in the middle: the circuit opens at the third failure, stays open
