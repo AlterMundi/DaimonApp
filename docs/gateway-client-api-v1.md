@@ -351,10 +351,10 @@ the integrating conversation's stream; selecting a topic makes no network read.
   history does not have what the new core wrote: a message of it that fills the
   4000 characters says that it is cut, and offers no Continue reading.
 - **What opens.** A topic opens when it has a destination or when the stream has
-  a message or a reply of it, also one born in the new core, which has no
+  a message of it that the page shows, also one born in the new core, which has no
   per-topic history; without a destination it is read only. Its last activity,
   for the order and the 24 hours of the list, is the later of the observed
-  conversation and the stream's last message or reply; a status is not activity.
+  conversation and the latest message the page shows, by its own time.
 - **Compatibility.** The Raw view, and every topic view when `stream.events` is
   unavailable (an older Gateway or dashboard, a refused or invalid page),
   keep the per-topic history reads. The composer's "To <topic>" destination

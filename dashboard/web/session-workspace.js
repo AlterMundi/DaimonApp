@@ -570,7 +570,7 @@
         box.append(time);
       }
       let offset=item.next,part=item.stream?undefined:{position:item.position,id:item.id};
-      if(item.cut)box.append(el('p',item.role==='user'?'This message is cut here.':'This answer is cut here. The whole text is in Telegram.','note'));
+      if(item.cut)box.append(el('p',`This ${item.role==='user'?'message':'answer'} is cut here. The rest cannot be read here yet.`,'note'));
       if(item.more){
         const more=button('Continue reading','Read the next part of this message',async()=>{
           const owned=historyEpoch,selection=expanded;if(!selection||more.disabled)return;

@@ -241,6 +241,7 @@ if(require.main===module)(async()=>{
     core('original','o-1','Question in the lab',{channel:'telegram:9',role:'human',input_id:'o-1'});
     core('reply','d-1','x'.repeat(3999),{delivery:'d-1',engine:'new',kind:'answer',local_turn:'t-1'});
     core('reply','d-2','y'.repeat(4000),{delivery:'d-2',engine:'new',kind:'answer',local_turn:'t-1'});
+    core('reply','d-3','w'.repeat(3998)+'🌟',{delivery:'d-3',engine:'new',kind:'answer',local_turn:'t-1'});
     c.reply(topicId,9,'z'.repeat(4000));
     const born=boot({portableDeliveryText:label,streamPages:server(c.events)});
     const row=(view_available)=>born.getSessions().filter(value=>value.id!==topicId).concat({...born.getSessions()[0],id:topicId,title:'Lab',
@@ -256,9 +257,9 @@ if(require.main===module)(async()=>{
     const told=()=>born.all().find(node=>node.textContent==='You can read this conversation here, but you cannot write to it from here yet.').hidden;
     assert.equal(told(),false,'And the page says so');
     const shown=log(born).children.map(box=>[box.children[1].textContent.slice(0,1),
-      box.children.some(child=>child.textContent==='This answer is cut here. The whole text is in Telegram.'),
+      box.children.some(child=>child.textContent==='This answer is cut here. The rest cannot be read here yet.'),
       box.children.some(child=>child.textContent==='Continue reading')]);
-    assert.deepEqual(shown,[['Q',false,false],['x',false,false],['y',true,false],['z',false,true]]);
+    assert.deepEqual(shown,[['Q',false,false],['x',false,false],['y',true,false],['w',false,false],['z',false,true]]);
     born.byText('Earlier work').click();await settle();assert.equal(told(),true,'One with a destination is written to');
   }
 

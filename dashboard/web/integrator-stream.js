@@ -16,8 +16,9 @@
   // The stream keeps at most 4000 characters of an event's text. The history
   // the page can read has the rest, but not of what the new core wrote.
   const TEXT_BOUND = 4000;
-  const rest = ({ source, text }) => (text || "").length < TEXT_BOUND ? { more: false }
-    : source.startsWith("core_") ? { more: false, cut: true } : { more: true };
+  // Characters, not the UTF-16 units of length: an emoji is one.
+  const full = (text) => typeof text === "string" && text.length >= TEXT_BOUND && Array.from(text).length >= TEXT_BOUND;
+  const rest = ({ source, text }) => (!full(text) ? { more: false } : source.startsWith("core_") ? { more: false, cut: true } : { more: true });
   // How often instructions that can still change are read again, and how many.
   const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
@@ -164,7 +165,7 @@
           if (!text.trim()) continue;
           lastAck = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
             role: "assistant", text, timestamp: event.at, handoff_acknowledgement: true, publication: key(d.publication),
-            more: text.length >= TEXT_BOUND };
+            more: full(text) };
           items.push(lastAck);
         } else if (event.source === "topic_publications" && HANDOFFS.has(d.kind)) {
           const raw = typeof event.text === "string" ? event.text : "";
@@ -175,7 +176,7 @@
           if (d.kind === "portable_handoff_input" && turn) handoffTurns.add(turn);
           items.push({ id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
             role: "assistant", text: encargo(d.kind, raw), timestamp: event.at, handoff: true, handoff_kind: d.kind,
-            publication: key(d.publication), more: raw.length >= TEXT_BOUND });
+            publication: key(d.publication), more: full(raw) });
         }
         continue;
       }

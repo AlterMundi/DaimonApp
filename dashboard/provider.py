@@ -976,15 +976,27 @@ class Provider:
     STREAM = 'daimon.gateway-stream/v1'
     STREAM_PAGE = 256
 
+    # Statuses that the page shows as messages (HANDOFFS and the acknowledgement in integrator-stream.js).
+    SHOWN_HANDOFFS = ('handoff_acknowledgement', 'portable_handoff_input', 'portable_report_request', 'handoff_request')
+
     def stream_activity(self, db, sessions):
-        """When the stream last took a message or a reply of each session, whichever engine wrote it."""
+        """{session: when its latest message that the page shows was written}, whichever engine wrote it.
+
+        The latest by its own time: a delivery settled late is recorded late, with
+        the time it was written. The last 20 are enough for that, and spare
+        reading the whole stream for each list.
+        """
         told = {}
         try:
             for session in sessions:
-                row = db.execute("""SELECT at FROM integrator_stream WHERE human_id=? AND session_id=?
-                    AND kind IN ('original','reply') ORDER BY seq DESC LIMIT 1""", (self.human, session)).fetchone()
-                if row:
-                    told[session] = timestamp(row[0])
+                at = db.execute(f"""SELECT MAX(at) FROM (SELECT at FROM integrator_stream
+                    WHERE human_id=? AND session_id=? AND trim(coalesce(text,''))<>'' AND CASE kind
+                        WHEN 'original' THEN json_extract(doc,'$.role') IN ('human','peer')
+                        WHEN 'reply' THEN coalesce(json_extract(doc,'$.internal'),0)=0
+                        ELSE source='topic_publications' AND json_extract(doc,'$.kind') IN ({','.join('?' * len(self.SHOWN_HANDOFFS))}) END
+                    ORDER BY seq DESC LIMIT 20)""", (self.human, session, *self.SHOWN_HANDOFFS)).fetchone()[0]
+                if at is not None:
+                    told[session] = timestamp(at)
         except sqlite3.OperationalError:  # A Gateway without the stream: only its own activity is known.
             return {}
         return told
