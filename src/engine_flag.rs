@@ -417,14 +417,23 @@ impl EngineFlag {
                 .is_ok_and(|mut said| said.insert(instruction.into()))
     }
 
-    /// The events of the ledger of what a conversation asked or executes.
-    pub(crate) fn events_of(
+    /// What the ledger says was told of an obligation.
+    pub(crate) fn said_of(
         &self,
-        k: SessionKey,
-    ) -> Result<Vec<daimon_engine_flag::ObligationEvent>> {
-        Ok(self
-            .with(|s| s.obligation_events(&key(k)))?
-            .unwrap_or_default())
+        id: &str,
+    ) -> Result<
+        Vec<(
+            String,
+            daimon_engine_flag::EventKind,
+            daimon_engine_flag::Engine,
+        )>,
+    > {
+        Ok(self.with(|s| s.said_of(id))?.unwrap_or_default())
+    }
+
+    /// Whether the ledger holds this event.
+    pub(crate) fn holds_event(&self, event_id: &str) -> Result<bool> {
+        Ok(self.with(|s| s.holds_event(event_id))?.unwrap_or_default())
     }
 
     /// Records the door's answer; true when it is news.
