@@ -154,7 +154,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
       const selected=rows.slice(0,8);
-      const snapshot={binding:"fixture",csrf:"synthetic",instructions:Object.fromEntries(selected.filter(v=>v.stands).map(v=>[v.routing.instruction,v.stands])),routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
+      const snapshot={binding:"fixture",...(options.inputEntryBinding?{entry_binding:options.inputEntryBinding}:{}),csrf:"synthetic",instructions:Object.fromEntries(selected.filter(v=>v.stands).map(v=>[v.routing.instruction,v.stands])),routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
       if (heldInputs && (!heldInputs.direction || heldInputs.direction===direction)) {const held=heldInputs;heldInputs=undefined;held.started();await held.promise;}
       return snapshot;
     }
@@ -221,7 +221,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   vm.runInContext(fs.readFileSync("dashboard/web/requests.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/gateway-client.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/microphone.js", "utf8"), context);
-  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
+  if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},copiesOf:who=>options.copies?.push(who),forgetCopies:()=>options.copies?.push('gone'),keepsCopy:()=>options.copies?.at(-1)==='100',pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
   if(options.continuous){
     context.window.ContinuousConversation={create(hooks){continuousHooks=hooks;return continuousSession={active:false,floor:false,originals:[],canReconnect(){return !this.active;},reconnect(){continuousCalls.push(['reconnect']);this.start();},start(){this.active=true;continuousCalls.push(['start']);hooks.onState({active:true,starting:false,floor:false,pending:false});},hold(){this.active=false;continuousCalls.push(['hold']);return options.continuousHold?.();},release:id=>continuousCalls.push(['release',id])};}};
     if(options.continuousDriver){
@@ -2217,6 +2217,15 @@ function boot(readOnly=false,standalone=false,options={}) {
     const page=boot();page.originals.set("clip",wordless(again));await page.ui.refresh();
     const clip=clipOf(page);assert.match(clip.status(),said);assert.equal(clip.again.hidden,true);
     await clip.again.handlers.click();assert.equal(page.recoveryPosts.length,0);page.ui.stop();
+  }
+  // The kept copies follow the person: named by the entry, gone with the access.
+  {
+    const options={capture:true,copies:[],inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]},page=boot(false,false,options);
+    page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();const clip=clipOf(page);
+    assert(options.copies.length&&options.copies.every(who=>who==="100"));
+    assert.match(clip.status(),/A copy is also kept on this device/);assert.equal(clip.copy.hidden,false);
+    page.failPage("TypeError");await page.ui.refresh();assert(!options.copies.includes("gone"),"A lost connection is not a lost access");
+    page.failPage("Denied",401);await page.ui.refresh();assert.equal(options.copies.at(-1),"gone");page.ui.stop();
   }
   // Offered in the list, refused when asked: the reason shows and nothing was used up.
   {

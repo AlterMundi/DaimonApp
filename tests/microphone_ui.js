@@ -66,7 +66,7 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
  vm.runInContext(fs.readFileSync('dashboard/web/voice-mode.js','utf8'),context);
  vm.runInContext(fs.readFileSync('dashboard/web/microphone.js','utf8'),context);
  let ui;ui=window.VoiceInput.mount({onKept:id=>originalEvents.kept?.(id),beforeOriginal,onOriginalAttempt:value=>originalEvents.attempt?.(value),onOriginalDiscard:value=>originalEvents.discard?.(value),headers:()=>({'X-Dashboard-CSRF':'synthetic'}),getBinding:()=>binding,onTranscript:value=>transcripts.push(value),canEditDraft:()=>true,onTiming:(id,stage,detail)=>timing.push({id,stage,detail}),getReply:()=>selection,getPlayback:()=>playback,getTranscriptionProfile:()=>transcriptionProfile,canFinalizeOpenAIFile:()=>!!originalEvents.openaiFile,getCaptureQuestions:()=>captureQuestions,getFiles:()=>fileReferences,getVisual:()=>{if(visualFailure)throw Error('Selected image loading or unavailable');return visual;},pauseAudio(){paused++;},onActivity(value){activities.push(value);},onLevel(value){levels.push(value);},getLevelSink:originalEvents.levelSink,onInput(value){received.push(value);},unauthorized(){unauthorized++;ui.reset();},async api(route,body){assert(!route.startsWith('interaction/inputs'),'Originals use the Gateway client v1 routes');if(route==='gateway/v1/originals'){if(mode==='before'){mode=undefined;throw Error('Offline before capture');}const value={...body,phase:'accepted'};originals.set(body.id,value);return value;}statusReads.push(route);if(receiptHold)await receiptHold.promise;const value=originals.get(route.split('/').at(-1));if(!value){const error=Error('No recording');if(status404)error.status=404;throw error;}return value;}});
- ui.configure(true,live);
+ ui.configure(true,live);ui.copiesOf('100');
  return {splitControls,visibility:hidden=>{document.hidden=hidden;events.visibilitychange();},profile:value=>{transcriptionProfile=value;},cueContexts,cueTones,timing,statusReads,levels,online:value=>{window.navigator.onLine=value;},advance:ms=>{now+=ms;},files:value=>{fileReferences=value;},ui,nodes,uploads,originals,received,devices,events,timers,media,activities,questions:value=>{captureQuestions=value;},playback:value=>{playback=value;},transcripts,preparation:()=>preparation,
   wakeLock:value=>{window.navigator.wakeLock=value;},confirmation:value=>{confirmDiscard=value;},confirmations,
   button:()=>nodes.get('#conversation-talk'),state:()=>nodes.get('#conversation-voice-state').textContent,
@@ -326,8 +326,16 @@ function boot(live=false,recovery,status404=false,cues=false,beforeOriginal,orig
    if(answer)visit.originals.set(saved.id,answer);
    await until(()=>visit.statusReads.length===1);await new Promise(resolve=>setTimeout(resolve,5));
    assert.equal(store.values.has('kept'),!answer?.voice.transcription);assert.equal(visit.ui.keepsCopy(saved.id),!answer?.voice.transcription);
-   visit.ui.configure(true);assert.equal(visit.statusReads.length,1);assert.equal(visit.uploads.length,0);
+   visit.ui.copiesOf('100');assert.equal(visit.statusReads.length,1);assert.equal(visit.uploads.length,0);
   }
+  // Nobody else finds it, it ends by itself, and it goes with the person's access.
+  const put=extra=>store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:[{...copy,...extra}]});
+  for(const extra of [{person:'101'},{person:undefined},{kept_at:-31*24*3600*1000}]){
+   put(extra);const other=boot(false,store);await until(()=>!store.values.has('kept'));assert(!other.ui.keepsCopy(saved.id));assert.equal(other.statusReads.length,0);
+  }
+  put({});const leaving=boot(false,store);await until(()=>leaving.ui.keepsCopy(saved.id));
+  leaving.ui.reset();await new Promise(resolve=>setTimeout(resolve,5));assert(store.values.has('kept'),'A changed conversation is still the same person');
+  await leaving.ui.forgetCopies();assert(!store.values.has('kept'));assert(!leaving.ui.keepsCopy(saved.id));
   // Bounded: the oldest copies leave first.
   store.values.set('kept',{schema:'telecodex.voice-kept/v1',items:Array.from({length:16},(_,n)=>({...copy,id:'old-'+n}))});
   const full=boot(false,store);await until(()=>!full.button().disabled);await full.click();full.click();

@@ -107,9 +107,13 @@ asked}` asks for a new transcription of a retained recording ("Transcribe
 again", docs/interaction-v02.md). The page sends the `asked` it showed and never
 raises it, so repeating the request after an error is safe. It answers what the
 input status answers; a Gateway without `voice_again:"v1"` gets no request (409).
-The page keeps its copy of a recording until `voice.transcription` names it: at
-most 16 copies and 20 MiB, the oldest leaving first, apart from the unfinished
-recordings, so a copy never holds up a new one.
+A new transcription uses the server's original. The page's own copy is only for
+the person to save: it stays on the device until `voice.transcription` names it,
+and says so on the card. It is that person's: every copy goes when their access
+ends or someone else comes in, after 30 days, and beyond 16 copies or 20 MiB,
+oldest first. It lives apart from the unfinished recordings, so it never holds
+up a new one. It stays when the server has lost its original: then it is the
+only one left.
 
 ### Owner-local binding
 
