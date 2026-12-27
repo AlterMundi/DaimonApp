@@ -163,20 +163,43 @@ pub(in crate::store) fn general_delivery_controller_record_on(
     Ok(Some(record))
 }
 
-/// Whether the general session has any unsettled uncertain delivery fencing
-/// continuation of its native session.
+/// Whether the general session has an uncertain delivery that it has not gone
+/// on past: see [`oldest_uncertain_on`].
 pub(in crate::store) fn uncertain_on(conn: &Connection, session: i64) -> Result<bool> {
     Ok(oldest_uncertain_on(conn, session)?.is_some())
 }
-/// The one that has waited longest for its settlement, and since when (ms).
+/// A turn `t` that its native session continues from, or is held by: a human
+/// original or a delivery of the general that Claude may have received.
+const CONTINUED_FROM: &str = "t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+   AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||t.id
+     AND value=json_quote(t.resident_attempt))
+   AND (EXISTS(SELECT 1 FROM general_deliveries d WHERE d.local_turn=t.id)
+     OR EXISTS(SELECT 1 FROM conversation_inputs p WHERE p.local_turn=t.id
+       AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')
+       AND NOT (t.status='failed' AND p.phase='claude_rejected'
+                AND json_extract(p.doc,'$.native_submission_proven_unsent') IS 1)))";
+/// The uncertain delivery that has waited longest for its settlement, and since
+/// when (ms). Not one that its native session has gone on past, which a later
+/// completed turn of that session and generation shows: a session has one
+/// writer, and [`general_continuation_on`] lets no turn into it while the one
+/// before is neither completed nor at a confirmed end. Such a delivery stays
+/// `uncertain`, since what became of it is still not known.
 pub(in crate::store) fn oldest_uncertain_on(
     conn: &Connection,
     session: i64,
 ) -> Result<Option<(String, i64)>> {
     let oldest: Option<(String, String)> = conn
         .query_row(
-            "SELECT id,updated_at FROM general_deliveries
-             WHERE session_id=?1 AND phase='uncertain' ORDER BY updated_at,rowid LIMIT 1",
+            &format!(
+                "SELECT held.id,held.updated_at FROM general_deliveries held
+                 WHERE held.session_id=?1 AND held.phase='uncertain'
+                   AND NOT EXISTS(SELECT 1 FROM turns was JOIN turns t
+                      ON t.session_id=was.session_id AND t.from_user_id=was.from_user_id
+                     AND t.execution_generation=was.execution_generation
+                     AND t.native_thread_id=was.native_thread_id AND t.id>was.id
+                     WHERE was.id=held.local_turn AND t.status='completed' AND {CONTINUED_FROM})
+                 ORDER BY held.updated_at,held.rowid LIMIT 1"
+            ),
             [session],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -204,22 +227,14 @@ pub(in crate::store) fn general_continuation_on(
     type Prior = (String, Option<String>, Option<String>, Option<String>, bool);
     let prior: Option<Prior> = conn
         .query_row(
-            "SELECT t.status,t.native_thread_id,t.execution_native_scope,t.execution_body,
+            &format!("SELECT t.status,t.native_thread_id,t.execution_native_scope,t.execution_body,
                EXISTS(SELECT 1 FROM general_deliveries s WHERE s.local_turn=t.id AND s.phase='settled')
                  OR EXISTS(SELECT 1 FROM bot_state guard WHERE guard.key='claude_loop_guard_stop:'||t.id
                    AND guard.value=json_quote(t.native_thread_id)) FROM turns t
              JOIN turns current ON current.id=?1 AND current.session_id=t.session_id
              WHERE t.session_id=?2 AND t.id<current.id AND t.id>?4 AND t.from_user_id=?3
-               AND t.execution_harness='claude'
-               AND t.execution_generation=current.execution_generation AND t.native_thread_id IS NOT NULL
-               AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||t.id
-                 AND value=json_quote(t.resident_attempt))
-               AND (EXISTS(SELECT 1 FROM general_deliveries d WHERE d.local_turn=t.id)
-                 OR EXISTS(SELECT 1 FROM conversation_inputs p WHERE p.local_turn=t.id
-                   AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')
-                   AND NOT (t.status='failed' AND p.phase='claude_rejected'
-                            AND json_extract(p.doc,'$.native_submission_proven_unsent') IS 1)))
-             ORDER BY t.id DESC LIMIT 1",
+               AND t.execution_generation=current.execution_generation AND {CONTINUED_FROM}
+             ORDER BY t.id DESC LIMIT 1"),
             params![local, session, human, cutoff],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )

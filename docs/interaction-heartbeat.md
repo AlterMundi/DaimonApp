@@ -828,6 +828,18 @@ incident of each lane that nothing else explains (`general_delivery_uncertain`),
 incident opened while there is one gives both orders. The next check goes on from where each batch
 was.
 
+A delivery holds the conversation only while it may still be the end of its native
+session. Once a later turn of that session, in the same generation of the conversation,
+has completed, the session went on past it: it holds nothing, is no incident and asks for
+no order. It stays `uncertain`, since nobody knows what became of it.
+
+All of this is of the old engine's native session, so it applies only while the old engine
+owns the conversation. In one that the new core owns, an execution or a delivery that the
+old engine left unresolved stops no check and no offer, opens no incident and is not named
+by a resume; if the conversation comes back to the old engine, it does again. The owner is
+asked of the engine flag each time. A batch that was open before the move is of its lane
+and keeps the rules above: past its bound, `resume-lane` ends it.
+
 A batch that a restart cut after its delivery had been recorded as not sent is proven
 unsent by that record. The first check after the restart writes it so, and it is tried
 again. A batch labeled `retained_unsent` without the proof is not tried again, and
@@ -1029,7 +1041,8 @@ different inbox owner than configured (`inbox_source_mismatch`); Messaging
 holds taken mail with no offer for 30 minutes (`input_taken_without_offer`);
 a lane source failing for 10 minutes; a batch undispatched or without an outcome
 past its bound (above); no check of the lane for 10 minutes (`checks_stalled`); a
-delivery to the general `uncertain` for 30 minutes (`general_delivery_uncertain`).
+delivery to the general `uncertain` for 30 minutes (`general_delivery_uncertain`, only
+while the old engine owns the conversation).
 
 **Alerts.** Each broken lane opens one incident (`heartbeat-<lane>-…`)
 through the existing Alerts outbox (the goal-recovery adapter, every minute)
