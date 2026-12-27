@@ -1,6 +1,6 @@
 //! Authenticated conversation ingress into the existing native worker and steer.
 use super::*;
-use crate::store::{ConversationInput, ConversationInputEvent as E};
+use crate::store::{ConversationInput, ConversationInputEvent as E, LIVE_RECEIPT};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -198,16 +198,20 @@ fn decorate_voice(app: &App, input: &ConversationInput, value: &mut Value) -> Re
         return Ok(());
     };
     let mut why_not = app.shared.store.conversation_voice_again_refusal(input)?;
-    if why_not.is_none() {
+    if why_not.is_none_or(|why| why == LIVE_RECEIPT) {
+        let profile = voice.transcription_profile.as_deref();
         let configured = app.shared.config.voice.as_ref().is_some_and(|config| {
-            config
-                .select_new_attempt(voice.transcription_profile.as_deref())
-                .is_ok()
+            config.select_profile(profile).is_ok_and(|config| {
+                !crate::voice::live_profile(profile)
+                    || config.completed_transcription_command.is_some()
+            })
         });
         if !configured {
             why_not = Some("not_configured");
         } else if !voice_original(app, &input.id).is_file() {
             why_not = Some("original_missing");
+        } else if let Some(why) = super::new_core::cannot_ask(app, input.entry) {
+            why_not = Some(why);
         }
     }
     // A failure of an earlier release, or outside the command, has no class of
@@ -861,13 +865,21 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             again: bool,
             #[serde(default)]
             audio_sha256: Option<String>,
+            /// The failure they saw: `voice_again.asked` as it was then.
+            #[serde(default)]
+            asked: Option<u32>,
         }
         let selected: Recovery = serde_json::from_str(body)?;
         let input = app
             .shared
             .store
             .conversation_input_read(human, cfg.entry(), &selected.id)?;
+        let mut mode = VoiceMode::Completed;
         if selected.again {
+            let asked = selected
+                .asked
+                .context("A new transcription names the failure it is for")?;
+            mode = VoiceMode::Again { asked };
             anyhow::ensure!(
                 selected.audio_sha256.is_some()
                     && selected.audio_sha256.as_ref()
@@ -875,7 +887,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 "A new transcription requires the same voice original"
             );
             let answer = response(app, &input, false)?;
-            if answer["voice_again"]["offered"] != true {
+            let state = &answer["voice_again"];
+            if state["asked"] != asked
+                || state["offered"] != true && state["why_not"] != LIVE_RECEIPT
+            {
                 return Ok(answer);
             }
         }
@@ -898,11 +913,6 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             payload["foreground_dialogue"] = json!(dialogue);
         }
         let payload = payload.to_string();
-        let mode = if selected.again {
-            VoiceMode::Again
-        } else {
-            VoiceMode::Completed
-        };
         return boxed(|| voice_submit(app, human, cfg.entry(), &payload, mode, portable_paired))
             .await;
     }
@@ -2638,8 +2648,11 @@ enum VoiceMode {
     Submit,
     /// Recovery that only reads an already completed transcript.
     Completed,
-    /// The new transcription the person asked for.
-    Again,
+    /// The new transcription the person asked for, after the failure they saw.
+    /// Of a live session, the reading of its own completed receipt once more.
+    Again {
+        asked: u32,
+    },
 }
 
 async fn voice_submit(
@@ -2686,15 +2699,14 @@ async fn voice_submit(
         .as_ref()
         .context("Voice input is not configured")?;
     let profile = request.transcription_profile.as_deref();
-    let mut config = if mode == VoiceMode::Again {
-        config.select_new_attempt(profile)?
-    } else {
-        config.select_profile(profile)?
-    };
+    let mut config = config.select_profile(profile)?;
+    let again = matches!(mode, VoiceMode::Again { .. });
+    config.new_attempt = again && !crate::voice::live_profile(profile);
     // A deferred acoustic reservation starts no recognizer and therefore does
     // not require an unused completed-transcript command. Ordinary foreground
     // recovery still selects only its configured completed reader.
     let completed_only = mode == VoiceMode::Completed
+        || (again && !config.new_attempt)
         || (request.foreground_dialogue.is_some() && !request.defer_foreground);
     if completed_only {
         config.transcription_command = config
@@ -2841,7 +2853,20 @@ async fn voice_submit(
             portable.as_ref(),
         )?
     };
-    if mode == VoiceMode::Again {
+    if let VoiceMode::Again { asked } = mode {
+        // The words would go to the engine that has the conversation now. It
+        // says first whether it takes work: nothing is transcribed, and nothing
+        // of the request is consumed, while it does not or cannot be asked.
+        if input.voice_asked_again.unwrap_or(0) == asked
+            && let Some(why) = super::new_core::takes_no_work(app, entry).await
+        {
+            let mut answer = response(app, &input, false)?;
+            if answer["voice_again"].is_object() {
+                answer["voice_again"]["offered"] = json!(false);
+                answer["voice_again"]["why_not"] = json!(why);
+            }
+            return Ok(answer);
+        }
         let audio_sha256 = input
             .voice
             .as_ref()
@@ -2853,6 +2878,7 @@ async fn voice_submit(
             &request.binding,
             &request.id,
             &audio_sha256,
+            asked,
         )?;
     } else if recover {
         (input, fresh) = app.shared.store.conversation_voice_resume(

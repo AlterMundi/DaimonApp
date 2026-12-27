@@ -114,6 +114,12 @@ impl VoiceFailureCause {
     }
 }
 
+/// These profiles only read the completed receipt of their own ended session.
+/// Nothing else may transcribe such a clip.
+pub fn live_profile(profile: Option<&str>) -> bool {
+    matches!(profile, Some("openai-live" | "previous-live"))
+}
+
 /// Set for the command only when the person asked for a new transcription: a
 /// command that keeps an unknown earlier outcome may then try once more.
 const NEW_ATTEMPT: &str = "DAIMON_VOICE_NEW_ATTEMPT";
@@ -293,20 +299,6 @@ impl VoiceConfig {
         config.transcription_profiles.clear();
         config.default_transcription_profile = None;
         config.validate()?;
-        Ok(config)
-    }
-
-    /// The transcriber of a new transcription the person asked for: the one
-    /// frozen with the original. A live profile only reads the result of its
-    /// own ended session, so its provider's file profile takes the clip, as the
-    /// app does itself when a live session gave no text.
-    pub fn select_new_attempt(&self, profile: Option<&str>) -> Result<Self> {
-        let mut config = self.select_profile(match profile {
-            Some("openai-live") => Some("openai"),
-            Some("previous-live") => Some("previous"),
-            frozen => frozen,
-        })?;
-        config.new_attempt = true;
         Ok(config)
     }
 
@@ -1185,28 +1177,5 @@ mod failure_diagnostic_tests {
         let script = r#"[ "$DAIMON_VOICE_NEW_ATTEMPT" = 1 ] && exit 3; exit 4"#;
         assert_eq!(failed(script, 20, false).await.exit_status, Some(4));
         assert_eq!(failed(script, 20, true).await.exit_status, Some(3));
-    }
-
-    #[test]
-    fn a_live_profile_is_transcribed_again_by_its_providers_file_profile() {
-        let mut config: VoiceConfig = serde_json::from_value(serde_json::json!({
-            "transcription_command": ["base"], "transcriber_label": "base",
-            "transcription_profiles": {
-                "openai": {"transcription_command": ["file"], "transcriber_label": "file"},
-                "openai-live": {"transcription_command": ["live"], "transcriber_label": "live"}}}))
-        .unwrap();
-        for (frozen, command) in [
-            (None, "base"),
-            (Some("openai"), "file"),
-            (Some("openai-live"), "file"),
-        ] {
-            let selected = config.select_new_attempt(frozen).unwrap();
-            assert_eq!(selected.transcription_command, [command]);
-            assert!(selected.new_attempt);
-        }
-        // No fallback to the base command or to another provider.
-        assert!(config.select_new_attempt(Some("previous-live")).is_err());
-        config.transcription_profiles.remove("openai");
-        assert!(config.select_new_attempt(Some("openai-live")).is_err());
     }
 }

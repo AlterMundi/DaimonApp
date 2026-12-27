@@ -7,6 +7,7 @@ import uuid
 import wave
 import hashlib
 import os
+import shutil
 import stat
 from pathlib import Path
 import subprocess
@@ -177,8 +178,33 @@ class Retention(unittest.TestCase):
         self.assertEqual(state.read_bytes(),state_before)
         self.assertEqual(original.read_bytes(),original_before)
         self.assertEqual(self.calls(),0)
-        with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome-no-automatic-retry'):
-            self.run_asr()
+        self.assertEqual(self.run_asr()['text'],value['text'])
+        self.assertEqual(state.read_bytes(),state_before);self.assertEqual(self.calls(),0)
+    def test_a_new_attempt_reads_the_late_receipt_and_its_mirror_before_any_call(self):
+        for phase in ('unconfirmed','intent'):
+            record, value, state, original = self.late_receipt_fixture()
+            kept=json.loads(state.read_text());kept['phase']=phase;state.write_bytes(asr.canonical(kept))
+            before=(state.read_bytes(),original.read_bytes())
+            for _ in range(2):
+                self.assertEqual(asr.process(self.source,self.binding,new_attempt=True)['text'],value['text'])
+                record.unlink(missing_ok=True)
+            self.assertEqual((state.read_bytes(),original.read_bytes()),before)
+            self.assertEqual(self.calls(),0)
+            shutil.rmtree(record.parent);shutil.rmtree(self.root/'cache')
+    def test_a_new_attempt_keeps_the_evidence_of_the_unknown_one(self):
+        record, value, state, original = self.late_receipt_fixture();record.unlink()
+        before=json.loads(state.read_text())
+        broken=patch.object(asr.importlib.util,'module_from_spec',side_effect=OSError('Lost'))
+        with broken,self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):
+            asr.process(self.source,self.binding,new_attempt=True)
+        after=json.loads(state.read_text())
+        self.assertEqual((after['phase'],after['earlier_attempts']),('unconfirmed',[before]))
+        moved=state.parent/asr.EARLIER/original.name
+        self.assertEqual(moved.read_bytes(),b'uncertain provider evidence')
+        self.assertEqual(asr.process(self.source,self.binding,new_attempt=True)['text'],'Final words')
+        done=json.loads(state.read_text())
+        self.assertEqual([v['phase'] for v in done['earlier_attempts']],['unconfirmed']*2)
+        self.assertFalse(moved.parent.exists())
     def test_completed_only_late_receipt_requires_matching_legacy_identity(self):
         record, value, state, _ = self.late_receipt_fixture()
         previous = json.loads(state.read_text()); previous['source_sha256']='a'*64
@@ -244,14 +270,17 @@ class Retention(unittest.TestCase):
         with self.assertRaisesRegex(asr.RenderError,'streaming-audio-original-changed'):
             self.run_asr()
         self.assertEqual(self.calls(),0)
-    def test_uncertain_file_asr_is_not_overridden_by_later_live_text(self):
+    def test_a_later_live_text_is_read_without_a_call_or_a_change_of_the_uncertain_job(self):
         record,value=self.streaming_fixture();record.unlink()
         self.helper.write_text(HELPER.replace("if source.read_bytes()==b'failed operation'",'if source.exists()'))
         with self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):
             self.run_asr()
-        record.write_text(json.dumps(value))
         with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome-no-automatic-retry'):
             self.run_asr()
+        before=[p.read_bytes() for p in (self.root/'cache').glob('*/state.json')]
+        record.write_text(json.dumps(value))
+        self.assertEqual(self.run_asr()['text'],'Live final words')
+        self.assertEqual([p.read_bytes() for p in (self.root/'cache').glob('*/state.json')],before)
         self.assertEqual(self.calls(),1)
 
     def test_completed_text_reused_after_media_disposal_without_paid_replay(self):
@@ -520,6 +549,27 @@ class OpenAIOriginal(unittest.TestCase):
             with self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):self.run_asr()
             with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome'):self.run_asr()
             self.assertEqual(recognizer.transcribe.call_count,1)
+
+    def test_a_result_of_the_installed_release_is_found_under_its_own_job(self):
+        # Exactly what gateway-2026.12.25.1 wrote: its script's digest is in the
+        # identity, which names the job directory and its lock.
+        installed='e4a58a7db96fd71349ea3ad92bfa4bbf0f3768c4809e6711f66a604d5065a5f4'
+        identity={'schema':'telecodex.interaction-asr-result/v1','source_sha256':asr.digest(self.source.read_bytes()),
+                  'route_sha256':asr.digest(self.binding.read_bytes()),'helper_sha256':installed}
+        result={'text':'Words of before'}
+        job=self.root/'cache'/asr.digest(asr.canonical(identity));job.mkdir(mode=0o700,parents=True)
+        (job/'state.json').write_bytes(asr.canonical({**identity,'phase':'completed','preparation_kind':'openai',
+            'result':result,'result_sha256':asr.digest(asr.canonical(result))}))
+        with patch.object(asr,'openai_recognizer',side_effect=AssertionError('No second call')):
+            for mode in ({'completed_only':True},{'new_attempt':True},{}):
+                self.assertEqual(asr.process(self.source,self.binding,**mode)['text'],'Words of before')
+        # A job of any other script is not this clip's result.
+        shutil.rmtree(job);other={**identity,'helper_sha256':'a'*64}
+        job=self.root/'cache'/asr.digest(asr.canonical(other));job.mkdir(mode=0o700)
+        (job/'state.json').write_bytes(asr.canonical({**other,'phase':'completed','preparation_kind':'openai',
+            'result':result,'result_sha256':asr.digest(asr.canonical(result))}))
+        with self.assertRaisesRegex(asr.RenderError,'no-completed'):
+            asr.process(self.source,self.binding,completed_only=True)
 
     def test_the_person_can_ask_an_unknown_call_again_and_its_text_is_kept(self):
         from unittest.mock import Mock

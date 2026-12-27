@@ -50,6 +50,62 @@ pub(super) fn owned_by_new(app: &App, k: SessionKey) -> bool {
     app.shared.engine_flag.foreign(k).unwrap_or(false)
 }
 
+/// The owner of the conversation cannot be asked now whether it takes work:
+/// it is moving between engines, or its engine has no door here.
+pub(super) fn cannot_ask(app: &App, k: SessionKey) -> Option<&'static str> {
+    let flag = &app.shared.engine_flag;
+    let asked = || {
+        Ok::<_, anyhow::Error>(if flag.handover_in_progress(k)? {
+            Some("moving")
+        } else if flag.foreign(k)? && flag.door(k)?.is_none() {
+            Some(OWNER_UNREADABLE)
+        } else {
+            None
+        })
+    };
+    asked().unwrap_or(Some(OWNER_UNREADABLE))
+}
+
+const OWNER_UNREADABLE: &str = "owner_unreadable";
+
+/// Why the engine that has the conversation now takes no work, its Stop
+/// included; `None`: it does. Asked before something that may be charged.
+pub(super) async fn takes_no_work(app: &App, k: SessionKey) -> Option<&'static str> {
+    if let Some(why) = cannot_ask(app, k) {
+        return Some(why);
+    }
+    let flag = &app.shared.engine_flag;
+    let door = match flag.foreign(k).and_then(|foreign| {
+        Ok(match foreign {
+            true => Some(flag.door(k)?.context("The conversation has no door")?),
+            false => None,
+        })
+    }) {
+        Ok(door) => door,
+        Err(_) => return Some(OWNER_UNREADABLE),
+    };
+    let takes = match door {
+        Some(door) => crate::engine_door::takes_work(&door, crate::engine_flag::key(k).as_str())
+            .await
+            .map_err(|error| {
+                tracing::warn!("The new engine did not say if it takes work: {error:#}")
+            }),
+        // This engine's own Stop is its store's fence, read with the claim.
+        None => flag
+            .try_direct(k)
+            .map(|route| {
+                let _confirm = flag.confirm_on_drop(route);
+                route != Route::Journaled
+            })
+            .map_err(|error| tracing::warn!("The conversation's owner cannot be read: {error:#}")),
+    };
+    match takes {
+        Ok(true) => None,
+        Ok(false) => Some("held"),
+        Err(()) => Some(OWNER_UNREADABLE),
+    }
+}
+
 /// The text the new core's conversation receives for a batch.
 pub(super) fn batch_text(batch: &Value) -> String {
     let policy = batch["policy"].as_str().unwrap_or_default();

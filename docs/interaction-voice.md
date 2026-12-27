@@ -110,7 +110,12 @@ transcription behavior, the original input API or the supplied recording.
 
 The final transcript and its helper result survive before verified manifest-listed
 source/chunk copies are removed. A later exact audio/route/helper lookup returns
-that final text without calling the helper again. An unknown outcome is called once
+that final text without calling the helper again. For the providers the adapter
+reads itself, the identity carries a fixed recognition id (`RECOGNITION`), which
+changes only when recognition does: an edit of the script hides no result. In every
+mode a verified completed text (result, mirror, late streaming receipt) is looked
+for before an unknown outcome is reported or called again, and the record of that
+outcome is kept. An unknown outcome is called once
 more only under `DAIMON_VOICE_NEW_ATTEMPT=1`, set by the Gateway for a new
 transcription the person asked for; a failed run answers a fixed `cause`. Cleanup interrupted after the
 completed receipt can finish on the same lookup. Changed bytes, unsafe paths and

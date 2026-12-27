@@ -137,9 +137,9 @@ print(json.dumps({'text':item['text'],'final':True}))
         assert trace.json()['voice_failure']=={'stage':'audio_signal','interrupted':False,'completed_only':False}
         nothing={'offered':False,'why_not':'silence','asked':0,'failure':{'class':'silence','exit_status':None}}
         assert status(silent_id)['voice_again']==nothing
-        def again(ident,digest):
-            return j.read('input','voice','recover',json.dumps({'binding':binding,'id':ident,'again':True,'audio_sha256':digest}))
-        again(silent_id,hashlib.sha256(silent).hexdigest())
+        def again(ident,digest,asked):
+            return j.read('input','voice','recover',json.dumps({'binding':binding,'id':ident,'again':True,'audio_sha256':digest,'asked':asked}))
+        again(silent_id,hashlib.sha256(silent).hexdigest(),0)
         assert status(silent_id)['voice_again']==nothing,'Silence is told, never tried again'
         # Failed originals recover only already completed text, preserving order/identity.
         recovery_data=audio(610);recovery_digest=register(recovery_data,'Recovered original')
@@ -181,18 +181,22 @@ print(json.dumps({'text':item['text'],'final':True}))
             assert kept.read_bytes()==again_data and 'private words' not in json.dumps(page)
         failed(0,'quota')
         transcripts[again_digest]['fail']='timeout';(j.root/'transcripts.json').write_text(json.dumps(transcripts))
-        again(again_id,again_digest);failed(1,'timeout')
+        again(again_id,again_digest,0);failed(1,'timeout')
+        # The same request again, also after a restart, was for the failure before.
+        again(again_id,again_digest,0);failed(1,'timeout')
+        j.stop();j.start();j.wait_control_socket(j.socket)
+        again(again_id,again_digest,0);failed(1,'timeout')
         transcripts[again_digest].update(fail=False,again=True,hold=True);(j.root/'transcripts.json').write_text(json.dumps(transcripts))
-        kept.rename(j.root/'aside');again(again_id,again_digest)
+        kept.rename(j.root/'aside');again(again_id,again_digest,1)
         assert status(again_id)['voice_again']['why_not']=='original_missing' and status(again_id)['voice_again']['asked']==1
         (j.root/'aside').rename(kept)
-        for _ in range(3):again(again_id,again_digest)
+        for _ in range(3):again(again_id,again_digest,1)
         assert status(again_id)['voice_again']=={'offered':False,'why_not':'preparing','asked':2,'failure':None}
         j.wait(lambda:again_digest in calls());(j.root/('release-'+again_digest)).touch()
         j.wait(lambda:status(again_id)['phase']=='accepted')
         done=status(again_id);assert done['text']=='Words of the second attempt.' and 'voice_again' not in done
         assert done['voice']['transcription']['audio_sha256']==again_digest and not kept.exists()
-        again(again_id,again_digest);assert upload(again_data,again_id)[1].json()['new_input'] is False
+        again(again_id,again_digest,1);again(again_id,again_digest,2);assert upload(again_data,again_id)[1].json()['new_input'] is False
         assert calls().count(again_digest)==1 and len(j.packets)==4
         # Restoring a revoked grant cannot revive an in-flight voice capture.
         data2=audio(660);digest2=register(data2,'Must not run after authority retirement',True)

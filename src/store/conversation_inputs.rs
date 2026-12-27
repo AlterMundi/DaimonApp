@@ -678,6 +678,9 @@ pub(super) fn eligible_carried_on(
     eligible_binding_carried_on(conn, input, carried)
 }
 
+/// A clip of a live session: only its own completed receipt has its words.
+pub(crate) const LIVE_RECEIPT: &str = "live_receipt_missing";
+
 /// Fixed words, for the person's client. A clip without sound is told as such:
 /// the same bytes would give the same silence.
 fn voice_again_refusal_on(
@@ -699,6 +702,9 @@ fn voice_again_refusal_on(
         .voice_failure
         .as_ref()
         .is_some_and(|f| f.stage == crate::voice::VoiceFailureStage::AudioSignal)
+        || input
+            .voice_failure_cause
+            .is_some_and(|c| c.class == crate::voice::VoiceFailureClass::Silence)
     {
         Some("silence")
     } else if input.retired
@@ -712,6 +718,8 @@ fn voice_again_refusal_on(
         Some("held")
     } else if validate_source_attachments(conn, input).is_err() {
         Some("attachment_missing")
+    } else if crate::voice::live_profile(voice.transcription_profile.as_deref()) {
+        Some(LIVE_RECEIPT)
     } else {
         None
     })
@@ -1909,9 +1917,10 @@ impl Store {
         self.voice_claim(human, entry, binding, id, None)
     }
 
-    /// The person asked for a new transcription of exactly this clip. One
-    /// request claims the failed original, under its id and digest; a second
-    /// one finds it claimed. What the earlier attempt left is kept in the audit.
+    /// The person asked for a new transcription of exactly this clip, after the
+    /// failure they saw: `asked`, how many they had asked for then. The claim
+    /// consumes it, so the same request again starts nothing, also after that
+    /// attempt failed. What the earlier attempt left is kept in the audit.
     pub fn conversation_voice_again(
         &self,
         human: i64,
@@ -1919,8 +1928,9 @@ impl Store {
         binding: &str,
         id: &str,
         audio_sha256: &str,
+        asked: u32,
     ) -> Result<(ConversationInput, bool)> {
-        self.voice_claim(human, entry, binding, id, Some(audio_sha256))
+        self.voice_claim(human, entry, binding, id, Some((audio_sha256, asked)))
     }
 
     /// Why this failed clip is not offered a new transcription, if it is not.
@@ -1937,7 +1947,7 @@ impl Store {
         entry: SessionKey,
         binding: &str,
         id: &str,
-        again: Option<&str>,
+        again: Option<(&str, u32)>,
     ) -> Result<(ConversationInput, bool)> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -1946,7 +1956,7 @@ impl Store {
             bail!("Entry changed before voice recovery");
         }
         let mut input = read_on(&tx, id, human)?;
-        if let Some(audio_sha256) = again {
+        if let Some((audio_sha256, asked)) = again {
             if input.entry != entry
                 || input
                     .voice
@@ -1955,12 +1965,14 @@ impl Store {
             {
                 bail!("A new transcription requires the same voice original");
             }
-            if voice_again_refusal_on(&tx, &input)?.is_some() {
+            if input.voice_asked_again.unwrap_or(0) != asked
+                || voice_again_refusal_on(&tx, &input)?.is_some_and(|why| why != LIVE_RECEIPT)
+            {
                 return Ok((input, false));
             }
             // Asked now: a Stop of before this request does not hold it.
             input.epoch = super::stopping::admission_epoch_on(&tx, entry)?;
-            let asked = input.voice_asked_again.unwrap_or(0).saturating_add(1);
+            let asked = asked.saturating_add(1);
             input.voice_asked_again = Some(asked);
             tx.execute(
                 "INSERT INTO audit_log(actor_user_id,action,details_json,created_at)
@@ -4500,8 +4512,8 @@ mod tests {
         let (_file, store, key, binding) = setup();
         let id = Uuid::now_v7().to_string();
         let digest = clip().audio_sha256;
-        let again = |human, binding: &str, digest: &str| {
-            store.conversation_voice_again(human, key, binding, &id, digest)
+        let again = |human, binding: &str, digest: &str, asked| {
+            store.conversation_voice_again(human, key, binding, &id, digest, asked)
         };
         let refusal = || {
             let input = store.conversation_input_read(100, key, &id).unwrap();
@@ -4530,9 +4542,9 @@ mod tests {
         assert_eq!(refusal(), Some("preparing"));
         fail(S::TranscriptionCommand, C::Network);
         assert_eq!(refusal(), None);
-        assert!(again(101, &binding, &digest).is_err());
-        assert!(again(100, "wrong", &digest).is_err());
-        assert!(again(100, &binding, &"0".repeat(64)).is_err());
+        assert!(again(101, &binding, &digest, 0).is_err());
+        assert!(again(100, "wrong", &digest, 0).is_err());
+        assert!(again(100, &binding, &"0".repeat(64), 0).is_err());
         // A Stop of before the request does not hold what the person asks now.
         store
             .save_bot_state("stop_admission_epoch:100", "later")
@@ -4542,23 +4554,27 @@ mod tests {
                 .conversation_voice_resume(100, key, &binding, &id)
                 .is_err()
         );
-        let (claimed, fresh) = again(100, &binding, &digest).unwrap();
+        let (claimed, fresh) = again(100, &binding, &digest, 0).unwrap();
         assert!(fresh && claimed.phase == "preparing" && claimed.voice_failure.is_none());
-        assert!(!again(100, &binding, &digest).unwrap().1);
+        assert!(!again(100, &binding, &digest, 0).unwrap().1);
         // The new attempt's own reason replaces the earlier one, kept in the audit.
         fail(S::TranscriptionCommand, C::Quota);
         let failed = store.conversation_input_read(100, key, &id).unwrap();
         assert_eq!(failed.voice_failure_cause.unwrap().class, C::Quota);
         assert_eq!(failed.voice_asked_again, Some(1));
-        assert!(again(100, &binding, &digest).unwrap().1);
+        // The same request once more was for the failure before this one.
+        let (repeated, fresh) = again(100, &binding, &digest, 0).unwrap();
+        assert!(!fresh && repeated.phase == "preparation_unconfirmed");
+        assert!(!again(100, &binding, &digest, 2).unwrap().1);
+        assert!(again(100, &binding, &digest, 1).unwrap().1);
         store
             .conversation_voice_commit(100, &id, "Its words", voice_proof(&id))
             .unwrap();
         assert_eq!(refusal(), Some("transcribed"));
-        assert!(!again(100, &binding, &digest).unwrap().1);
+        assert!(!again(100, &binding, &digest, 2).unwrap().1);
         // Delivery not confirmed: the words are kept, the clip is not taken again.
         fail(S::NativeAdmission, C::Other);
-        let (kept, fresh) = again(100, &binding, &digest).unwrap();
+        let (kept, fresh) = again(100, &binding, &digest, 2).unwrap();
         assert!(!fresh && kept.phase == "retained_unsent" && kept.text == "Its words");
         let conn = store.conn.lock().unwrap();
         let audit: Vec<String> = conn
@@ -4575,7 +4591,11 @@ mod tests {
     #[test]
     fn a_clip_that_cannot_be_transcribed_again_says_why() {
         use crate::voice::{VoiceFailureDiagnostic as D, VoiceFailureStage as S};
-        for reason in ["silence", "conversation_changed"] {
+        for (reason, class) in [
+            ("silence", None),
+            ("silence", Some(crate::voice::VoiceFailureClass::Silence)),
+            ("conversation_changed", None),
+        ] {
             let (_file, store, key, binding) = setup();
             let id = Uuid::now_v7().to_string();
             store
@@ -4586,7 +4606,7 @@ mod tests {
                     100,
                     &id,
                     &D {
-                        stage: if reason == "silence" {
+                        stage: if reason == "silence" && class.is_none() {
                             S::AudioSignal
                         } else {
                             S::TranscriptionCommand
@@ -4594,7 +4614,12 @@ mod tests {
                         interrupted: false,
                         completed_only: false,
                     },
-                    None,
+                    class
+                        .map(|class| crate::voice::VoiceFailureCause {
+                            class,
+                            exit_status: Some(1),
+                        })
+                        .as_ref(),
                 )
                 .unwrap();
             if reason == "conversation_changed" {
@@ -4608,6 +4633,7 @@ mod tests {
                     page["binding"].as_str().unwrap(),
                     &id,
                     &clip().audio_sha256,
+                    0,
                 )
                 .unwrap();
             assert!(!fresh && input.phase == "preparation_unconfirmed");
