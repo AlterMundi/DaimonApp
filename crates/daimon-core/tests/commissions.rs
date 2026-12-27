@@ -11,7 +11,7 @@ use daimon_core::contract::{
     ControllerRefusal, ControllerReply, Request, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::engine::{Ended, Incoming, Watch};
-use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
+use daimon_core::ids::{HumanId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, DeliveryKind,
     InputKind, InterruptCause, RefusalReason, ReportState, ReturnAddress, Surface, TurnResult,
@@ -1473,6 +1473,71 @@ fn an_end_read_for_longer_than_a_turn_may_last_is_marked_and_given_to_nobody_els
         assert!(open.iter().all(|c| c.state != ConsultationState::Open));
         s.advance(limit);
         assert!(next(&mut s, &sid).is_none(), "{ends}: once");
+    }
+}
+
+/// A task that one person asked for in private is told to nobody else as it
+/// stalls, whoever wrote last, and never by its name; with two people here, and
+/// one of them in private, nobody is told. It is marked all the same.
+#[test]
+fn a_stall_tells_nobody_of_private_work() {
+    for other in [false, true] {
+        let mut s = with(listing(true));
+        let sid = s.conversation("c1", "alpha");
+        let only = Audience::Human {
+            id: HumanId::new("100"),
+        };
+        let from = Surface::Telegram;
+        s.say_as(
+            "c1",
+            "between us",
+            from,
+            InputKind::Text,
+            human(),
+            only.clone(),
+        );
+        let (turn, _) = s.start(&sid);
+        let one = json!({ "tasks": ["the secret plan"], "ids": ["t1"] });
+        background(&mut s, &sid, one);
+        s.complete(&sid, &turn, "it runs");
+        let end = json!({ "task": "the secret plan", "id": "t1", "status": "done" });
+        background(&mut s, &sid, json!({ "tasks": [], "ended": [end] }));
+        background(&mut s, &sid, json!({ "tasks": [], "reading": ["t1"] }));
+        let by = if other {
+            Author::Human {
+                id: HumanId::new("200"),
+            }
+        } else {
+            human()
+        };
+        s.say_as(
+            "c1",
+            "to all",
+            from,
+            InputKind::Text,
+            by,
+            Audience::Everyone,
+        );
+        s.serve(&sid, "answered to all");
+        for _ in 0..2 {
+            s.advance(config().wait_background_grace_ms + config().turn_max_ms + 1);
+        }
+        let all = s.obs().deliveries;
+        assert!(all.iter().all(|d| !d.text.contains("secret")), "{all:?}");
+        let told: Vec<_> = all
+            .iter()
+            .filter(|d| d.text.contains("has not finished"))
+            .collect();
+        assert_eq!(told.len(), usize::from(!other), "{told:?}");
+        for d in told {
+            assert_eq!(d.audience, only);
+        }
+        let open = s.obs().consultations;
+        let end = open[0].commission.as_ref().and_then(|m| m.ended.as_ref());
+        assert!(end.unwrap().stalled.is_some(), "{open:?}");
+        background(&mut s, &sid, json!({ "tasks": [], "told": ["t1"] }));
+        s.advance(1);
+        assert!(next(&mut s, &sid).is_none(), "nothing is given twice");
     }
 }
 
