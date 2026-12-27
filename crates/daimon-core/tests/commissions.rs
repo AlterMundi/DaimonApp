@@ -1891,3 +1891,63 @@ fn earlier_documents_open_unchanged() {
     assert_eq!(back.stand(), CommissionState::Asked);
     let _: fn(Store, daimon_core::CoreConfig, Timestamp) -> Result<Core, _> = Core::open;
 }
+
+/// `topic_status` reads indexed queue counts, human wait (same rule as
+/// `/pending`), and indexed latest exchange without scanning history.
+#[test]
+fn topic_status_tracks_indexed_queue_exchange_and_pending() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let ts0 = s.core.topic_status(&c("c1")).expect("topic exists");
+    assert_eq!(
+        (
+            ts0.execution,
+            ts0.queued,
+            ts0.waiting_for_human,
+            ts0.stopped
+        ),
+        ("idle", 0, false, false)
+    );
+    assert!(ts0.last_conversation_at.is_none());
+
+    s.say("c1", "start work");
+    let (turn, _) = s.start(&sid);
+    let ts_run = s.core.topic_status(&c("c1")).expect("topic exists");
+    assert_eq!(ts_run.execution, "working");
+    let human_at = ts_run
+        .last_conversation_at
+        .expect("human original recorded");
+
+    let id = for_person(&mut s, &sid, &turn, "confirm action", "waiting for human");
+    assert!(
+        s.core
+            .topic_status(&c("c1"))
+            .expect("topic")
+            .waiting_for_human
+    );
+    s.complete(&sid, &turn, "ready");
+    let ts_done = s.core.topic_status(&c("c1")).expect("topic");
+    assert_eq!(
+        (ts_done.execution, ts_done.waiting_for_human),
+        ("idle", true)
+    );
+    assert!(ts_done.last_conversation_at >= Some(human_at));
+
+    report(&mut s, &sid, None, &id, ReportState::Done, "confirmed");
+    assert!(
+        !s.core
+            .topic_status(&c("c1"))
+            .expect("topic")
+            .waiting_for_human
+    );
+
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.say("c1", "queued while stopped");
+    let ts_q = s.core.topic_status(&c("c1")).expect("topic");
+    assert_eq!(
+        (ts_q.stopped, ts_q.queued, ts_q.execution),
+        (true, 1, "queued")
+    );
+}

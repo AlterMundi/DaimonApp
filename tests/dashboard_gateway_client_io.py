@@ -513,6 +513,355 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         with self.assertRaises(ValueError):
             self.local.topic_history(rows[2], before='stale')
 
+    def test_core_topic_state_sleeping_and_history_survives_failed_state_read(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import time
+        from scripts.activity_indicator import atomic_json, inventory_source, readonly
+        # Set up a flag store bound to self.db, with topic 100:7 owned by the new core,
+        # topic 100:9 owned by the new core (unreachable), and topic 100:10 sleeping with a kept original.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''INSERT INTO sessions VALUES
+                (4,100,9,100,'old-9',0,'Core Silent',0,''),
+                (5,100,10,100,'old-10',0,'Sleeping Topic',0,'');
+                CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,session_id INTEGER,phase TEXT,doc TEXT);
+                INSERT INTO interaction_instructions VALUES
+                    ('stale-7',2,'queued','{"target_execution":{"harness":"claude"}}'),
+                    ('kept-10',5,'queued','{"target_execution":{"harness":"claude"}}');''')
+        state_root = self.root / 'local-state'
+        state_root.mkdir(parents=True)
+        flag_path = self.root / 'flag.sqlite'
+        with closing(sqlite3.connect(flag_path)) as flag, flag:
+            flag.executescript('''CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL);
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, applied INTEGER DEFAULT 0);''')
+            flag.execute("INSERT INTO meta VALUES('old_engine_off', 'true')")
+            flag.executemany("INSERT INTO owners VALUES(?, 'new')", [('100:7',), ('100:9',)])
+        now = time.time()
+        recent_ms = int((now - 20) * 1000)
+        reset_at = int(now) + 3600
+        hits = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self_h):
+                hits.append(self_h.path)
+                body = json.dumps({
+                    'ok': True,
+                    'topic': {
+                        'conversation': '100:7', 'harness': 'claude', 'model': 'claude-opus-5-6',
+                        'effort': 'high', 'execution': 'working', 'work_started_at': int((now - 45) * 1000),
+                        'queued': 0, 'goal_state': 'active', 'goal_revision': 12,
+                        'tools_running': True, 'stopped': False, 'error': False,
+                        'last_conversation_at': recent_ms,
+                        'usage': {'weekly_available_percent': 55.0, 'weekly_resets_at': reset_at, 'weekly_seen_at': int(now) - 60},
+                    },
+                }).encode()
+                self_h.send_response(200)
+                self_h.send_header('Content-Type', 'application/json')
+                self_h.send_header('Content-Length', str(len(body)))
+                self_h.end_headers()
+                self_h.wfile.write(body)
+            def log_message(self_h, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for name, cid, port in (('t7', '100:7', server.server_address[1]), ('t9', '100:9', 1)):
+            d = state_root / f'daimon-{name}'
+            d.mkdir(parents=True)
+            (d / 'entry.json').write_text(json.dumps({
+                'conversation': {'id': cid, 'harness': 'claude'},
+                'status': f'127.0.0.1:{port}', 'flag_store': str(flag_path),
+            }))
+        activity_dir = self.root / 'activity'
+        activity_dir.mkdir(mode=0o700)
+        with closing(readonly(self.db)) as db:
+            src = inventory_source(db)
+        atomic_json(activity_dir / 'topics.json', {
+            'schema': 'telecodex.topic-observations/v1', 'source': src, 'connected': True,
+            'observations': {
+                '100:7': {'native': 'worker', 'human': 100, 'execution': 'idle', 'goal_state': 'blocked',
+                          'observed_at': now, 'last_conversation_at': now - 864000},
+                '100:9': {'native': 'old-9', 'human': 100, 'execution': 'idle', 'goal_state': 'blocked',
+                          'observed_at': now, 'last_conversation_at': now - 864000},
+            },
+        })
+        self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1}
+        self.provider.receiver['engine_flag'] = {'store': str(flag_path)}
+        self.config['activity_state_dir'] = str(activity_dir)
+        self.config['core_state_root'] = str(state_root)
+        # Old Gateway portable_status falsely says 100:7 is queued with goal_state unknown.
+        def ws_presentation(command):
+            if command.startswith('input topic-projects '):
+                raise ProviderUnavailable('No topic projects')
+            if command == 'input workspace':
+                return {
+                    'schema': 'daimon.session-destinations/v1', 'items': [],
+                    'portable_status': {
+                        '100:7': {'session': 2, 'execution': 'queued', 'observed_at': now,
+                                  'runtime': {'harness': 'codex', 'model': 'old-model'}},
+                        '100:10': {'session': 5, 'execution': 'queued', 'observed_at': now,
+                                   'runtime': {'harness': 'claude', 'model': 'claude-opus-5-5'}},
+                    },
+                }
+            return self.presentation(command)
+        with patch.object(self.provider, 'presentation', side_effect=ws_presentation):
+            ws = self.client.get('/api/interaction/sessions', headers=self.owner).json()
+            rooms = self.provider.topic_rooms(
+                next(r['topic_ref'] for r in ws['sessions'] if r['audio_key'] == '100:7'),
+                include_projects=True,
+            )['rooms'][0]
+        # Core reader cached for a few seconds -> second view (topic_rooms) reused the first read.
+        self.assertEqual(len(hits), 1)
+        by_key = {row['audio_key']: row for row in ws['sessions']}
+        # 100:7 shows core state, NOT stale portable_status queued or old Codex thread blocked.
+        self.assertEqual((by_key['100:7']['execution'], by_key['100:7']['goal_state'],
+                          by_key['100:7']['goal_revision'], by_key['100:7']['fresh']),
+                         ('working', 'active', 12, True))
+        self.assertEqual(by_key['100:7']['runtime']['model'], 'claude-opus-5-6')
+        self.assertEqual(by_key['100:7']['runtime']['weekly_available_percent'], 55.0)
+        self.assertEqual(by_key['100:7']['runtime']['weekly_seen_at'], float(int(now) - 60))
+        self.assertIs(by_key['100:7']['stopped'], False)
+        self.assertEqual(rooms['work']['execution'], 'working')
+        # 100:9 unreachable core -> unknown and not fresh, never old thread's blocked/idle.
+        self.assertEqual((by_key['100:9']['execution'], by_key['100:9']['goal_state'], by_key['100:9']['fresh']),
+                         ('unknown', 'unknown', False))
+        self.assertIsNone(by_key['100:9']['runtime'])
+        # 100:10 sleeping in old engine with kept original.
+        self.assertTrue(by_key['100:10']['sleeping'])
+        self.assertEqual(by_key['100:10']['waiting_count'], 1)
+        # When old Gateway state read times out (12 s limit), session_workspace AND session_view history still load!
+        native = self.root / 'native'
+        (native / 'sessions').mkdir(parents=True)
+        rollout = native / 'sessions' / 'old-10.jsonl'
+        rollout.write_text(
+            json.dumps({'type': 'session_meta', 'payload': {'id': 'old-10'}}) + '\n'
+            + json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': 'History survived state timeout'}]}}) + '\n'
+        )
+        with closing(sqlite3.connect(native / 'state_5.sqlite')) as ndb, ndb:
+            ndb.execute('CREATE TABLE threads(id TEXT,rollout_path TEXT,archived INTEGER)')
+            ndb.execute('INSERT INTO threads VALUES(?,?,0)', ('old-10', str(rollout)))
+        self.provider.native_home = native
+        with patch.object(self.provider, 'presentation', side_effect=TimeoutError('12s limit')):
+            ws_timeout = self.client.get('/api/interaction/sessions', headers=self.owner)
+            self.assertEqual(ws_timeout.status_code, 200, ws_timeout.text)
+            hist = self.client.get('/api/interaction/sessions/' + by_key['100:10']['id'], headers=self.owner)
+            self.assertEqual(hist.status_code, 200, hist.text)
+            self.assertEqual(hist.json()['items'][0]['text'], 'History survived state timeout')
+
+    def test_core_topic_and_entry_suppress_old_result_and_latest_reply_and_unknown_owner_hides_portable(self):
+        import time
+        from scripts.activity_indicator import atomic_json, inventory_source, readonly
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''INSERT INTO sessions VALUES
+                (4,100,10,100,'old-10',0,'Old Topic',0,'');
+                INSERT INTO turns(id,session_id,from_user_id,started_at,status,native_thread_id,execution_harness)
+                VALUES(10,2,100,'2026-12-01T00:00:00Z','completed','worker','codex'),
+                      (11,4,100,'2026-12-01T00:00:00Z','completed','old-10','codex');
+                INSERT INTO interaction_native_messages(local_turn,text,native_thread,native_turn,item_id,phase)
+                VALUES(10,'Old reply','worker','t1','item-old-7','final_answer'),
+                      (11,'Old reply 10','old-10','t1','item-old-10','final_answer');''')
+        state_root = self.root / 'local-state-f3'
+        state_root.mkdir(parents=True)
+        flag_path = self.root / 'flag-f3.sqlite'
+        with closing(sqlite3.connect(flag_path)) as flag, flag:
+            flag.executescript('''CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL);
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);''')
+            flag.executemany("INSERT INTO owners VALUES(?, 'new')", [('100:1',), ('100:7',)])
+        activity_dir = self.root / 'activity-f3'
+        activity_dir.mkdir(mode=0o700)
+        now = time.time()
+        with closing(readonly(self.db)) as db:
+            src = inventory_source(db)
+        atomic_json(activity_dir / 'topics.json', {
+            'schema': 'telecodex.topic-observations/v1', 'source': src, 'connected': True,
+            'observations': {
+                '100:1': {'native': 'entry', 'human': 100, 'execution': 'idle', 'goal_state': 'absent', 'observed_at': now},
+                '100:7': {'native': 'worker', 'human': 100, 'execution': 'idle', 'goal_state': 'blocked', 'observed_at': now},
+                '100:10': {'native': 'old-10', 'human': 100, 'execution': 'idle', 'goal_state': 'absent', 'observed_at': now},
+            },
+        })
+        self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1}
+        self.provider.receiver['engine_flag'] = {'store': str(flag_path)}
+        self.config['activity_state_dir'] = str(activity_dir)
+        self.config['core_state_root'] = str(state_root)
+        rev = 'b' * 64
+        def ws_presentation(command):
+            if command.startswith('input topic-projects '):
+                raise ProviderUnavailable('No topic projects')
+            if command == 'input workspace':
+                return {
+                    'schema': 'daimon.session-destinations/v1',
+                    'entry_latest_reply': {'source': 'native:99', 'revision': rev, 'context_only': True},
+                    'entry_runtime': {'harness': 'codex', 'model': 'old-entry'},
+                    'items': [
+                        {'audio_key': '100:7', 'destination': {'source': 'session:2', 'revision': rev},
+                         'result_available': True,
+                         'latest_reply': {'source': 'session:2/44', 'revision': rev},
+                         'runtime': {'harness': 'codex', 'model': 'old-worker'}},
+                        {'audio_key': '100:10', 'destination': {'source': 'session:4', 'revision': rev},
+                         'result_available': True,
+                         'latest_reply': {'source': 'session:4/55', 'revision': rev},
+                         'runtime': {'harness': 'codex', 'model': 'old-10'}},
+                    ],
+                    'portable_status': {
+                        '100:10': {'session': 4, 'execution': 'working', 'observed_at': now,
+                                   'runtime': {'harness': 'claude', 'model': 'claude-opus-5-5'}},
+                    },
+                }
+            return self.presentation(command)
+        with patch.object(self.provider, 'presentation', side_effect=ws_presentation):
+            ws = self.client.get('/api/interaction/sessions', headers=self.owner).json()
+            by_key = {row['audio_key']: row for row in ws['sessions']}
+            # Moved topic 100:7 (silent new owner): keeps destination, suppresses old result & latest_reply.
+            self.assertEqual(by_key['100:7']['destination'], {'source': 'session:2', 'revision': rev})
+            self.assertIsNone(by_key['100:7']['result_available'])
+            self.assertIsNone(by_key['100:7']['result_revision'])
+            self.assertIsNone(by_key['100:7']['latest_reply'])
+            rooms7 = self.provider.topic_rooms(by_key['100:7']['topic_ref'], include_projects=True)['rooms'][0]
+            self.assertFalse(rooms7['work']['result'])
+            # Moved entry conversation 100:1: suppresses old entry_latest_reply and old entry_runtime.
+            self.assertTrue(by_key['100:1']['is_entry'])
+            self.assertIsNone(by_key['100:1']['latest_reply'])
+            self.assertIsNone(by_key['100:1']['runtime'])
+            # Old topic 100:10 keeps destination, result_available, latest_reply and portable override.
+            self.assertTrue(by_key['100:10']['result_available'])
+            self.assertEqual(by_key['100:10']['latest_reply']['source'], 'session:4/55')
+            self.assertEqual(by_key['100:10']['execution'], 'working')
+            # Configured store failure -> ownership unknown: NO old observation, NO portable override, NO old result/reply.
+            self.provider.receiver['engine_flag'] = {'store': str(self.root / 'missing-flag.sqlite')}
+            ws_fail = self.client.get('/api/interaction/sessions', headers=self.owner).json()
+            fail_by_key = {row['audio_key']: row for row in ws_fail['sessions']}
+            for k in ('100:1', '100:7', '100:10'):
+                self.assertEqual((fail_by_key[k]['engine'], fail_by_key[k]['fresh'],
+                                  fail_by_key[k]['execution'], fail_by_key[k]['goal_state']),
+                                 ('unknown', False, 'unknown', 'unknown'))
+                self.assertIsNone(fail_by_key[k]['runtime'])
+                self.assertIsNone(fail_by_key[k]['result_available'])
+                self.assertIsNone(fail_by_key[k]['latest_reply'])
+                self.assertIsNone(fail_by_key[k]['human_action_pending'])
+
+    def test_core_waiting_for_human_open_resolved_and_unknown_through_workspace(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import time
+        from scripts import activity_indicator as activity
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''INSERT INTO sessions VALUES
+                (4,100,9,100,'old-9',0,'Core Unpub',0,''),
+                (5,100,10,100,'old-10',0,'Core Silent',0,'');''')
+        state_root = self.root / 'local-state-f4'
+        state_root.mkdir(parents=True)
+        flag_path = self.root / 'flag-f4.sqlite'
+        with closing(sqlite3.connect(flag_path)) as flag, flag:
+            flag.executescript('CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL);')
+            flag.executemany("INSERT INTO owners VALUES(?, 'new')", [('100:7',), ('100:9',), ('100:10',)])
+        waiting_state = {'open': True}
+        def make_server(payload_fn):
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self_h):
+                    body = json.dumps(payload_fn()).encode()
+                    self_h.send_response(200)
+                    self_h.send_header('Content-Type', 'application/json')
+                    self_h.send_header('Content-Length', str(len(body)))
+                    self_h.end_headers()
+                    self_h.wfile.write(body)
+                def log_message(self_h, *args):
+                    pass
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return srv.server_address[1]
+        p7 = make_server(lambda: {
+            'ok': True,
+            'topic': {
+                'conversation': '100:7', 'harness': 'claude', 'execution': 'idle', 'queued': 0,
+                'goal_state': 'active', 'goal_revision': 2, 'tools_running': False,
+                'waiting_for_human': waiting_state['open'], 'stopped': False, 'error': False,
+            },
+        })
+        # Stopped core topic exposes stopped=True on the workspace row.
+        p9 = make_server(lambda: {
+            'ok': True,
+            'topic': {
+                'conversation': '100:9', 'harness': 'claude', 'execution': 'idle', 'queued': 0,
+                'goal_state': 'absent', 'tools_running': False, 'stopped': True, 'error': False,
+            },
+        })
+        for name, cid, port in (('t7', '100:7', p7), ('t9', '100:9', p9), ('t10', '100:10', 1)):
+            d = state_root / f'daimon-{name}'
+            d.mkdir(parents=True)
+            (d / 'entry.json').write_text(json.dumps({
+                'conversation': {'id': cid, 'harness': 'claude'},
+                'status': f'127.0.0.1:{port}', 'flag_store': str(flag_path),
+            }))
+        self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1}
+        self.provider.receiver['engine_flag'] = {'store': str(flag_path)}
+        self.config['core_state_root'] = str(state_root)
+        def ws_presentation(command):
+            if command.startswith('input topic-projects '):
+                raise ProviderUnavailable('No topic projects')
+            if command == 'input workspace':
+                return {'schema': 'daimon.session-destinations/v1', 'items': []}
+            if command == f'input list {2**63-1} after':
+                return {'routing_choices': [{'selector': 't7', 'label': 'W'}, {'selector': 't9', 'label': 'U'}, {'selector': 't10', 'label': 'S'}]}
+            return self.presentation(command)
+        with patch.object(self.provider, 'presentation', side_effect=ws_presentation):
+            ws_open = {r['audio_key']: r for r in self.client.get('/api/interaction/sessions', headers=self.owner).json()['sessions']}
+            self.assertIs(ws_open['100:7']['waiting_for_human'], True)
+            self.assertIs(ws_open['100:7']['human_action_pending'], True)
+            self.assertIsNone(ws_open['100:9']['waiting_for_human'])
+            self.assertIsNone(ws_open['100:9']['human_action_pending'])
+            self.assertIs(ws_open['100:9']['stopped'], True)
+            self.assertIsNone(ws_open['100:10']['waiting_for_human'])
+            self.assertIsNone(ws_open['100:10']['human_action_pending'])
+            self.assertIsNone(ws_open['100:10']['stopped'])
+            sonic_open = {s['id']: s for s in self.client.get('/api/interaction/sonic', headers=self.owner).json()['sources']}
+            self.assertIs(sonic_open['100:7']['pending'], True)
+            self.assertIsNone(sonic_open['100:9']['pending'])
+            self.assertIsNone(sonic_open['100:10']['pending'])
+            # Resolve the open item -> now False (not None, not True).
+            waiting_state['open'] = False
+            with activity._CORE_CACHE_LOCK:
+                activity._CORE_CACHE.clear()
+            ws_done = {r['audio_key']: r for r in self.client.get('/api/interaction/sessions', headers=self.owner).json()['sessions']}
+            self.assertIs(ws_done['100:7']['waiting_for_human'], False)
+            self.assertIs(ws_done['100:7']['human_action_pending'], False)
+            sonic_done = {s['id']: s for s in self.client.get('/api/interaction/sonic', headers=self.owner).json()['sources']}
+            self.assertIs(sonic_done['100:7']['pending'], False)
+
+    def test_portable_session_runtime_fallback_only_on_unavailability_not_refusal_or_mismatch(self):
+        from dashboard.provider import OwnerControlIdentityMismatch, OwnerControlRefused, OwnerControlReplyUnavailable
+        self.journey.stop()
+        try:
+            self.provider.receiver['interaction'] = {
+                'human_id': 100, 'chat_id': 100, 'topic_id': 1,
+                'targets': [{'name': 'Worker', 'topic_id': 7, 'harness': 'claude'}],
+            }
+            selected = {'id': 2, 'chat_id': 100, 'thread_id': 7, 'codex_thread_id': 'worker'}
+            # Genuine unavailability (timeout, no connection, closed reply) falls back to local binding.
+            for err in (TimeoutError('12s limit'), ConnectionRefusedError('socket down'),
+                        OwnerControlReplyUnavailable('eof')):
+                with patch('dashboard.provider.control', side_effect=err):
+                    self.assertEqual(self.provider.portable_session_runtime(selected), 'claude')
+            # Identity mismatch (different entry_binding returned by control) MUST propagate by type.
+            wrong_binding = {
+                'schema': 'daimon.session-destinations/v1',
+                'entry_binding': [100, {'chat_id': 100, 'thread_id': 999}, 1, 'other'],
+                'items': [],
+            }
+            with patch('dashboard.provider.control', return_value=wrong_binding):
+                with self.assertRaises(OwnerControlIdentityMismatch):
+                    self.provider.portable_session_runtime(selected)
+            # Explicit refusal (ok: false) MUST propagate by type.
+            with patch('dashboard.provider.control', side_effect=OwnerControlRefused('denied')):
+                with self.assertRaises(OwnerControlRefused):
+                    self.provider.portable_session_runtime(selected)
+        finally:
+            self.journey.start()
+
 
 if __name__ == '__main__':
     unittest.main()

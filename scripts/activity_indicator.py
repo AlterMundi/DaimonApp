@@ -3,16 +3,19 @@
 import argparse
 import base64
 import collections
+import concurrent.futures
 import datetime as dt
 import fcntl
 import hashlib
 import html
+import http.client
 import importlib.util
 import json
 import math
 import os
 import pathlib
 import queue
+import re
 import signal
 import sqlite3
 import stat
@@ -30,6 +33,11 @@ NATIVE_RPC_TIMEOUT_SECONDS = 10
 # A native connection must keep failing this long, measured from the first
 # failure since the last successful sweep, before cards say it is unavailable.
 NATIVE_UNAVAILABLE_GRACE_SECONDS = 45
+CORE_PROBE_TIMEOUT = 1.0
+CORE_CACHE_TTL = 5.0
+CORE_HEALTH_MAX_BYTES = 256 * 1024
+_LOOPBACK_STATUS = re.compile(r'^(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$')
+_CORE_CACHE, _CORE_CACHE_LOCK = {}, threading.Lock()
 
 
 def atomic_json(path, value):
@@ -437,11 +445,17 @@ CARD_LABELS = {
     'en': {'heading': '⚙ {count} background task(s) working · {age}',
            'during_turn': '⚙ {count} background task(s)',
            'agent': 'agent', 'shell': 'command', 'more': '+{count} more',
-           'working': 'working', 'starting': 'starting', 'waiting': '{count} waiting'},
+           'working': 'working', 'starting': 'starting', 'waiting': '{count} waiting',
+           'unavailable': '⚠️ Core activity unavailable · state unconfirmed', 'tools': 'Tools running',
+           'stopped': '⏸ Stopped', 'idle': '◻️ Idle', 'attention': '⚠️ Needs attention',
+           'goal': '🎯 Goal · {state}{rev}', 'goal_active': 'active', 'goal_paused': 'paused', 'goal_complete': 'complete'},
     'es': {'heading': '⚙ {count} tarea(s) trabajando en segundo plano · {age}',
            'during_turn': '⚙ {count} tarea(s) en segundo plano',
            'agent': 'agente', 'shell': 'comando', 'more': '+{count} más',
-           'working': 'trabajando', 'starting': 'iniciando', 'waiting': '{count} en espera'},
+           'working': 'trabajando', 'starting': 'iniciando', 'waiting': '{count} en espera',
+           'unavailable': '⚠️ Actividad del núcleo no disponible · estado sin confirmar', 'tools': 'Usando herramientas',
+           'stopped': '⏸ Detenido', 'idle': '◻️ Sin actividad', 'attention': '⚠️ Necesita atención',
+           'goal': '🎯 Objetivo · {state}{rev}', 'goal_active': 'activo', 'goal_paused': 'pausado', 'goal_complete': 'completo'},
 }
 BACKGROUND_LABELS = CARD_LABELS['en']
 
@@ -1411,13 +1425,239 @@ def latest_input(database, chat, topic):
         (chat, topic)).fetchone()
 
 
-def topic_activity_inventory(database, snapshot, days=7, now=None):
-    """Join current authorized bindings with dated native facts, never cached counts."""
+def _ms_seconds(value):
+    return (value / 1000.0 if value > 1e11 else float(value)) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+
+def _loopback_status(address):
+    s = address.strip() if isinstance(address, str) else ''
+    match = _LOOPBACK_STATUS.fullmatch(s)
+    return s if match and int(match[1]) <= 65535 else None
+
+
+def _core_entries(flag_id, wanted, core_state_root=None):
+    entries = {}
+    state_root = pathlib.Path(core_state_root) if core_state_root is not None else pathlib.Path.home() / '.local/state'
+    if not wanted or not state_root.is_dir():
+        return entries
+    for entry_file in sorted(state_root.glob('daimon-*/entry.json'))[:256]:
+        try:
+            if entry_file.is_symlink() or not entry_file.is_file() or entry_file.stat().st_size > CORE_HEALTH_MAX_BYTES:
+                continue
+            data = json.loads(entry_file.read_text())
+            cid = data.get('conversation', {}).get('id') if isinstance(data, dict) and isinstance(data.get('conversation'), dict) else None
+            address = _loopback_status(data.get('status')) if cid in wanted else None
+            ref = data.get('flag_store') if address else None
+            if ref and (os.stat(ref).st_dev, os.stat(ref).st_ino) == flag_id:
+                entries[cid] = address
+        except (OSError, ValueError, TypeError):
+            continue
+    return entries
+
+
+def core_ownership(flag_store=None, *, core_state_root=None, old_engine_off=None, resolve_entries=True):
+    """Read core-owned topics, sleeping flag and loopback entry addresses from engine_flag.store.
+
+    Three distinct outcomes: unconfigured legacy installation (flag_store absent),
+    readable configured store (ownership_unknown=False), or unreadable configured
+    store (ownership_unknown=True).
+    """
+    if not flag_store:
+        return {'flag_store': None, 'ownership_unknown': False, 'new_owners': set(),
+                'owner_revisions': {}, 'entries': {}, 'old_engine_off': False, 'journal_waiting': {}}
+    flag_path = pathlib.Path(flag_store)
+    unknown = {'flag_store': str(flag_path), 'ownership_unknown': True, 'new_owners': set(),
+               'owner_revisions': {}, 'entries': {}, 'old_engine_off': False, 'journal_waiting': {}}
+    try:
+        flag_stat = os.stat(flag_path)
+    except OSError:
+        return unknown
+    if not stat.S_ISREG(flag_stat.st_mode):
+        return unknown
+    flag_id = (flag_stat.st_dev, flag_stat.st_ino)
+    new_owners, owner_revisions, journal_waiting = set(), {}, {}
+    engine_off = bool(old_engine_off) if old_engine_off is not None else False
+    try:
+        flag_db = readonly(flag_path)
+        try:
+            if not has_table(flag_db, 'owners'):
+                return unknown
+            cols = {c['name'] for c in flag_db.execute('PRAGMA table_info(owners)')}
+            if 'revision' in cols:
+                for r in flag_db.execute("SELECT conversation, revision FROM owners WHERE engine='new'"):
+                    if isinstance(r[0], str):
+                        new_owners.add(r[0])
+                        owner_revisions[r[0]] = r[1]
+            else:
+                for r in flag_db.execute("SELECT conversation FROM owners WHERE engine='new'"):
+                    if isinstance(r[0], str):
+                        new_owners.add(r[0])
+            if old_engine_off is None and has_table(flag_db, 'meta'):
+                row = flag_db.execute("SELECT value FROM meta WHERE key='old_engine_off'").fetchone()
+                engine_off = row is not None and str(row[0]).strip().lower() == 'true'
+            if has_table(flag_db, 'journal'):
+                journal_waiting = {r[0]: r[1] for r in flag_db.execute('SELECT conversation, count(*) FROM journal WHERE applied=0 GROUP BY conversation')
+                                   if isinstance(r[0], str) and type(r[1]) is int and r[1] > 0}
+        finally:
+            flag_db.close()
+    except sqlite3.Error:
+        return unknown
+    entries = _core_entries(flag_id, new_owners, core_state_root) if resolve_entries else {}
+    return {'flag_store': str(flag_path), 'flag_id': flag_id, 'ownership_unknown': False,
+            'new_owners': new_owners, 'owner_revisions': owner_revisions, 'entries': entries,
+            'old_engine_off': engine_off, 'journal_waiting': journal_waiting}
+
+
+def fetch_core_state(key, address, *, timeout=CORE_PROBE_TIMEOUT, now=None):
+    """Read one core entry's /v1/health topic snapshot via loopback HTTP."""
+    address = _loopback_status(address)
+    if not address:
+        return None
+    try:
+        with urllib.request.urlopen(f'http://{address}/v1/health', timeout=max(0.05, float(timeout))) as response:
+            raw = response.read(CORE_HEALTH_MAX_BYTES + 1) if response.status == 200 else b''
+        if not raw or len(raw) > CORE_HEALTH_MAX_BYTES:
+            return None
+        health = json.loads(raw)
+        topic = health.get('topic') if isinstance(health, dict) and health.get('ok') is True else None
+        if not isinstance(topic, dict) or topic.get('conversation') != key:
+            return None
+        execution, goal = topic.get('execution'), topic.get('goal_state')
+        if execution not in ('working', 'queued', 'idle') or goal not in ('absent', 'active', 'paused', 'complete'):
+            return None
+        now = time.time() if now is None else now
+        runtime = {k: v.strip() for k in ('harness', 'model', 'effort')
+                   if isinstance(v := topic.get(k), str) and v.strip() and len(v) <= 128 and not any(ord(c) < 32 for c in v)}
+        usage = topic.get('usage')
+        if isinstance(usage, dict):
+            for p in ('weekly', 'session'):
+                avail, reset, seen = usage.get(f'{p}_available_percent'), usage.get(f'{p}_resets_at'), usage.get(f'{p}_seen_at')
+                if type(avail) in (int, float) and math.isfinite(avail) and 0 <= avail <= 100:
+                    runtime[f'{p}_available_percent'] = float(avail)
+                    if type(reset) in (int, float) and math.isfinite(reset) and reset > now:
+                        runtime[f'{p}_resets_at'] = float(reset)
+                    if type(seen) in (int, float) and math.isfinite(seen) and seen > 0:
+                        runtime[f'{p}_seen_at'] = float(seen)
+        rev, queued = topic.get('goal_revision'), topic.get('queued')
+        return {'engine': 'new', 'fresh': True, 'observed_at': now, 'execution': execution, 'goal_state': goal,
+                'goal_revision': rev if type(rev) is int and rev >= 0 else None,
+                'tools_running': topic['tools_running'] if type(topic.get('tools_running')) is bool else None,
+                'waiting_for_human': topic['waiting_for_human'] if type(topic.get('waiting_for_human')) is bool else None,
+                'error': topic['error'] if type(topic.get('error')) is bool else None,
+                'stopped': topic['stopped'] if type(topic.get('stopped')) is bool else None,
+                'queued': queued if type(queued) is int and queued >= 0 else 0,
+                'work_started_at': _ms_seconds(topic.get('work_started_at')) if execution == 'working' else None,
+                'last_conversation_at': _ms_seconds(topic.get('last_conversation_at')), 'runtime': runtime or None}
+    except (OSError, ValueError, urllib.error.URLError, TimeoutError, http.client.HTTPException):
+        return None
+
+
+def read_core_states(flag_store=None, *, core_state_root=None, old_engine_off=None,
+                     timeout=CORE_PROBE_TIMEOUT, cache_ttl=CORE_CACHE_TTL, now=None):
+    """Read current ownership each time; cache only observations, keyed by owner."""
+    if not flag_store:
+        return {'flag_store': None, 'ownership_unknown': False, 'new_owners': set(), 'entries': {},
+                'old_engine_off': False, 'journal_waiting': {}, 'states': {}, 'observed_at': time.time() if now is None else now}
+    owned = core_ownership(flag_store, core_state_root=core_state_root,
+                           old_engine_off=old_engine_off, resolve_entries=False)
+    observed_at = time.time() if now is None else now
+    if owned['ownership_unknown']:
+        return {'flag_store': owned['flag_store'], 'ownership_unknown': True, 'new_owners': set(),
+                'entries': {}, 'old_engine_off': False, 'journal_waiting': {}, 'states': {}, 'observed_at': observed_at}
+    state_root_key = str(core_state_root) if core_state_root is not None else None
+    flag_id = owned['flag_id']
+    revisions = owned['owner_revisions']
+    monotonic_now = time.monotonic()
+    states, entries, missing = {}, {}, set()
+    if cache_ttl and cache_ttl > 0:
+        with _CORE_CACHE_LOCK:
+            for cid in owned['new_owners']:
+                cached = _CORE_CACHE.get((flag_id, state_root_key, cid, 'new', revisions.get(cid)))
+                if cached is not None and monotonic_now - cached[0] < cache_ttl:
+                    addr, value = cached[1]
+                    if addr:
+                        entries[cid] = addr
+                    if isinstance(value, dict):
+                        states[cid] = value
+                else:
+                    missing.add(cid)
+    else:
+        missing = set(owned['new_owners'])
+    if missing:
+        found = _core_entries(flag_id, missing, core_state_root)
+        entries.update(found)
+        if found:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(found))) as pool:
+                futures = {pool.submit(fetch_core_state, k, addr, timeout=timeout, now=now): k for k, addr in found.items()}
+                for future in concurrent.futures.as_completed(futures):
+                    cid = futures[future]
+                    try:
+                        value = future.result()
+                    except (OSError, ValueError, urllib.error.URLError, TimeoutError, http.client.HTTPException):
+                        value = None
+                    if isinstance(value, dict):
+                        states[cid] = value
+        if cache_ttl and cache_ttl > 0:
+            with _CORE_CACHE_LOCK:
+                for cid in missing:
+                    if cid in states:
+                        _CORE_CACHE[(flag_id, state_root_key, cid, 'new', revisions.get(cid))] = (
+                            monotonic_now, (found.get(cid), states[cid]))
+    return {'flag_store': owned['flag_store'], 'ownership_unknown': False, 'new_owners': owned['new_owners'],
+            'entries': entries, 'old_engine_off': owned['old_engine_off'],
+            'journal_waiting': owned['journal_waiting'], 'states': states, 'observed_at': observed_at}
+
+
+def core_status_line(state, now, *, labels=BACKGROUND_LABELS):
+    """Telegram status text from a core topic's own state, never an old thread."""
+    if not isinstance(state, dict) or state.get('fresh') is not True:
+        return labels['unavailable']
+    execution = state.get('execution')
+    if execution == 'working':
+        started = state.get('work_started_at')
+        elapsed = max(0, int(now - started)) if isinstance(started, (int, float)) and math.isfinite(started) else 0
+        line = f"⏳ {labels['working'].capitalize()} · {duration_label(elapsed)}" + (' · ' + labels['tools'] if state.get('tools_running') is True else '')
+    elif execution == 'queued':
+        line = '⏳ ' + labels['waiting'].format(count=state.get('queued') or 1)
+    elif state.get('stopped'):
+        line = labels['stopped']
+    elif execution == 'idle':
+        line = labels['idle']
+    else:
+        return labels['unavailable']
+    goal = state.get('goal_state')
+    if goal in ('active', 'paused', 'complete'):
+        rev = f" (r{state['goal_revision']})" if type(state.get('goal_revision')) is int else ''
+        line += '\n' + labels['goal'].format(state=labels[f'goal_{goal}'], rev=rev)
+    return line + ('\n' + labels['attention'] if state.get('error') is True else '')
+
+
+def _old_engine_waiting_count(database, session_id, key, journal_waiting):
+    count = journal_waiting.get(key, 0)
+    try:
+        if has_table(database, 'interaction_instructions'):
+            row = database.execute("SELECT count(*) FROM interaction_instructions WHERE session_id=? AND phase='queued' AND json_extract(doc,'$.local_turn') IS NULL", (session_id,)).fetchone()
+            count += row[0] if row and type(row[0]) is int else 0
+        if has_table(database, 'conversation_inputs') and {'session_id', 'phase', 'retired', 'local_turn'} <= {c['name'] for c in database.execute('PRAGMA table_info(conversation_inputs)')}:
+            row = database.execute("SELECT count(*) FROM conversation_inputs WHERE session_id=? AND phase='queued' AND retired=0 AND local_turn IS NULL", (session_id,)).fetchone()
+            count += row[0] if row and type(row[0]) is int else 0
+    except sqlite3.Error:
+        pass
+    return count
+
+
+def topic_activity_inventory(database, snapshot, days=7, now=None, *, core_states=None):
+    """Join current authorized bindings with dated native or core facts, never cached counts."""
     if not 1 <= days <= 365:
         raise ValueError('choose 1–365 activity days')
     now = time.time() if now is None else now
     observations = snapshot.get('observations', {})
     connected = snapshot.get('connected') is True
+    ownership_unknown = bool((core_states or {}).get('ownership_unknown'))
+    new_owners = set() if ownership_unknown else set((core_states or {}).get('new_owners') or ())
+    states = {} if ownership_unknown else ((core_states or {}).get('states') or {})
+    old_engine_off = False if ownership_unknown else bool((core_states or {}).get('old_engine_off'))
+    journal_waiting = {} if ownership_unknown else ((core_states or {}).get('journal_waiting') or {})
     counts = dict.fromkeys(('active_goal', 'working_without_active_goal', 'passive',
                             'unknown', 'passive_recent', 'passive_recency_unknown'), 0)
     rows = database.execute('''SELECT s.id,s.chat_id,s.thread_id,s.creator_user_id,
@@ -1430,16 +1670,31 @@ def topic_activity_inventory(database, snapshot, days=7, now=None):
     items = []
     for row in rows[:512]:
         key = f"{row['chat_id']}:{row['thread_id']}"
-        observed = observations.get(key, {})
-        at = observed.get('observed_at')
-        age = now - at if isinstance(at, (int, float)) and math.isfinite(at) else None
-        matched = (observed.get('native') == row['codex_thread_id'] and
-                   observed.get('human') == row['creator_user_id'] and
-                   row['codex_thread_id'] is not None and not row['force_fresh_thread'])
-        fresh = connected and matched and age is not None and 0 <= age <= 20
+        owner = 'unknown' if ownership_unknown else ('new' if key in new_owners else 'old')
+        is_core = owner == 'new'
+        is_old = owner == 'old'
+        if is_core:
+            observed = states.get(key) or {}
+            fresh = observed.get('fresh') is True
+            matched = fresh
+            at = observed.get('observed_at') if fresh else None
+            age = 0 if fresh else None
+            last = observed.get('last_conversation_at') if fresh else None
+            if not (isinstance(last, (int, float)) and math.isfinite(last) and last <= now):
+                last = None
+        elif is_old:
+            observed = observations.get(key, {})
+            at = observed.get('observed_at')
+            age = now - at if isinstance(at, (int, float)) and math.isfinite(at) else None
+            matched = (observed.get('native') == row['codex_thread_id'] and
+                       observed.get('human') == row['creator_user_id'] and
+                       row['codex_thread_id'] is not None and not row['force_fresh_thread'])
+            fresh = connected and matched and age is not None and 0 <= age <= 20
+        else:
+            observed, at, age, matched, fresh, last = {}, None, None, False, False, None
         execution = observed.get('execution', 'unknown') if fresh else 'unknown'
         goal = observed.get('goal_state', 'unknown') if fresh else 'unknown'
-        if execution not in ('working', 'idle'):
+        if execution not in (('working', 'idle', 'queued') if is_core else ('working', 'idle')):
             execution = 'unknown'
         if goal not in ('absent', 'active', 'paused', 'blocked', 'usageLimited',
                         'budgetLimited', 'complete'):
@@ -1453,33 +1708,40 @@ def topic_activity_inventory(database, snapshot, days=7, now=None):
         else:
             category, marker = 'passive', ''
         counts[category] += 1
-        # A bounded native tail can prove recent conversation, never its absence.
-        candidates = [timestamp(row['bridge_conversation_at'])]
-        if matched:
-            native_at = observed.get('last_conversation_at')
-            if isinstance(native_at, (int, float)) and math.isfinite(native_at):
-                candidates.append(native_at)
-        last = max((value for value in candidates if value is not None and value <= now), default=None)
+        if is_old:
+            # A bounded native tail can prove recent conversation, never its absence.
+            candidates = [timestamp(row['bridge_conversation_at'])]
+            if matched:
+                native_at = observed.get('last_conversation_at')
+                if isinstance(native_at, (int, float)) and math.isfinite(native_at):
+                    candidates.append(native_at)
+            last = max((value for value in candidates if value is not None and value <= now), default=None)
         recent = True if last is not None and now - last <= days * 86400 else None
         if category == 'passive':
             counts['passive_recent' if recent else 'passive_recency_unknown'] += 1
         catalog = json.loads(row['catalog']) if row['catalog'] else None
+        sleeping = old_engine_off if is_old else False
         items.append({'session': row['id'], 'key': key, 'native': row['codex_thread_id'],
                       'human': row['creator_user_id'], 'telegram': catalog,
                       'title_summary': row['session_title'], 'category': category,
                       'marker': marker, 'execution': execution, 'goal_state': goal,
+                      'goal_revision': observed.get('goal_revision') if is_core and fresh else None,
                       'waiting_for_human': observed.get('waiting_for_human') if fresh and type(observed.get('waiting_for_human')) is bool else None,
                       'tools_running': observed.get('tools_running') if fresh and type(observed.get('tools_running')) is bool else None,
                       'error': observed.get('error') if fresh and type(observed.get('error')) is bool else None,
+                      'stopped': observed.get('stopped') if is_core and fresh and type(observed.get('stopped')) is bool else None,
                       'fresh': fresh, 'observed_at': at if matched else None,
                       'work_started_at': observed.get('work_started_at') if fresh and execution == 'working'
                           and type(observed.get('work_started_at')) in (int,float)
                           and math.isfinite(observed['work_started_at']) and 0 <= observed['work_started_at'] <= now else None,
                       'last_observed_conversation_at': last, 'recent_conversation': recent,
                       # A resident Claude console's work; its native session is not a Codex binding.
-                      'background': observed['background'] if connected and isinstance(observed.get('background'), dict)
+                      'background': observed['background'] if is_old and connected and isinstance(observed.get('background'), dict)
                           and observed.get('human') == row['creator_user_id'] and age is not None and 0 <= age <= 20
-                          else None})
+                          else None,
+                      'engine': owner, 'runtime': observed.get('runtime') if is_core and fresh else None,
+                      'sleeping': sleeping,
+                      'waiting_count': (observed.get('queued') if fresh else None) if is_core else (_old_engine_waiting_count(database, row['id'], key, journal_waiting) if is_old and sleeping else None)})
     return {'schema': 'telecodex.topic-activity/v1', 'observed_at': now,
             'connected': connected, 'activity_days': days, 'counts': counts,
             'items': items, 'truncated': len(rows) > 512,
@@ -1512,11 +1774,15 @@ def topic_name_revision(item, name):
     return hashlib.sha256(json.dumps([item['human'], name], sort_keys=True).encode()).hexdigest()
 
 
-def read_topic_inventory(database, path, days=7):
+def read_topic_inventory(database, path, days=7, *, flag_store=None, core_state_root=None,
+                         old_engine_off=None, core_states=None):
     retained = read_owner_json(path)
     snapshot = retained if (retained.get('schema') == 'telecodex.topic-observations/v1' and
                            retained.get('source') == inventory_source(database)) else {}
-    view = topic_activity_inventory(database, snapshot, days)
+    if core_states is None:
+        core_states = read_core_states(flag_store, core_state_root=core_state_root,
+                                       old_engine_off=old_engine_off)
+    view = topic_activity_inventory(database, snapshot, days, core_states=core_states)
     marker_record = read_owner_json(path.with_name('topic-markers.json'))
     markers = marker_record.get('items', {}) if marker_record.get('source') == inventory_source(database) else {}
     for item in view['items']:
@@ -1542,13 +1808,13 @@ class TopicMarkers:
         atomic_json(self.path, {'schema': 'telecodex.topic-markers/v1',
                                'source': self.source, 'items': self.state})
 
-    def update(self, database, snapshot, *, restore=False, now=None):
+    def update(self, database, snapshot, *, restore=False, now=None, core_states=None):
         now = time.time() if now is None else now
         source = inventory_source(database)
         if self.source is not None and self.source != source:
             raise ValueError('topic marker receipts belong to another database')
         self.source = source
-        view = topic_activity_inventory(database, snapshot, now=now)
+        view = topic_activity_inventory(database, snapshot, now=now, core_states=core_states)
         for item in view['items']:
             key = item['key']
             if int(key.split(':')[1]) <= 0:
@@ -1619,8 +1885,11 @@ def run(args):
         raise ValueError('activity state directory must be owner-only')
     if args.inventory:
         database = readonly(config['db_path'])
+        ef = config.get('engine_flag') or {}
         try:
-            print(json.dumps(read_topic_inventory(database, state / 'topics.json', args.activity_days)))
+            print(json.dumps(read_topic_inventory(
+                database, state / 'topics.json', args.activity_days,
+                flag_store=ef.get('store'), old_engine_off=ef.get('old_engine_off'))))
         finally:
             database.close()
         return
@@ -1675,14 +1944,22 @@ def run(args):
                 if native is None:
                     native = Native(str(config['codex'].get('binary', 'codex')))
                 weekly.read(native, time.monotonic())
+                ef = config.get('engine_flag') or {}
+                core_states = read_core_states(ef.get('store'), old_engine_off=ef.get('old_engine_off'))
+                core_owners = core_states['new_owners']
+                ownership_unknown = core_states.get('ownership_unknown') is True
                 consoles = console_sessions(console_root) if background_reader else []
-                topics = activity_topics(bridge, portable_supported, consoles)
+                topics = [] if ownership_unknown else activity_topics(bridge, portable_supported, consoles)
                 known = set()
                 for topic in topics:
                     tid = topic['codex_thread_id']
                     key = f"{topic['chat_id']}:{topic['thread_id']}"
                     known.add(key)
                     now = time.time()
+                    if key in core_owners:
+                        if publisher and (entry := publisher.snapshot().get(key)):
+                            publisher.retire(key, entry)  # The new core owns Telegram cards for this topic.
+                        continue
                     portable = (portable_activity(bridge, topic['chat_id'], topic['thread_id'],
                                                   topic['creator_user_id'], now, quiet, labels)
                                 if portable_supported else None)
@@ -1836,15 +2113,24 @@ def run(args):
                         publications.append((key, topic['chat_id'], topic['thread_id'],
                                              command['operation'] if command else reader.request_id or reader.turn_id, text, now,
                                              active_text, position, pending_markup(pending), tid, interval))
+                for core_key in core_owners:
+                    core_state = core_states['states'].get(core_key)
+                    reports[core_key] = core_status_line(core_state, time.time(), labels=labels)
+                    if isinstance(core_state, dict):
+                        row = bridge.execute("SELECT s.creator_user_id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE u.allowed=1 AND s.chat_id||':'||s.thread_id=? ORDER BY s.id DESC LIMIT 1", (core_key,)).fetchone()
+                        if row is not None:
+                            topic_observations[core_key] = {**core_state, 'human': row['creator_user_id']}
+                            observations.append({'status': 'active' if core_state['execution'] == 'working' else 'idle', 'visible': False, 'working': core_state['execution'] == 'working', 'command': False})
                 # Publish the native snapshot before automatic Telegram delivery can wait.
                 cache.update(reports, bindings, weekly, contexts)
                 topic_snapshot['connected'] = True
                 topic_snapshot['observations'] = topic_observations
                 atomic_json(state / 'topics.json', topic_snapshot)
-                inventory = topic_activity_inventory(bridge, topic_snapshot, args.activity_days)
+                inventory = topic_activity_inventory(bridge, topic_snapshot, args.activity_days,
+                                                     core_states=core_states)
                 if publisher:
                     if markers:
-                        markers.update(bridge, topic_snapshot)
+                        markers.update(bridge, topic_snapshot, core_states=core_states)
                     for publication in publications:
                         publisher.update(*publication[:6], active_text=publication[6],
                                          position=publication[7], markup=publication[8],
@@ -1865,7 +2151,7 @@ def run(args):
                 if args.probe:
                     print(json.dumps({'connected': True, 'topics': observations, 'weekly_available': weekly.available}))
                     return
-            except (OSError, ValueError, sqlite3.Error, queue.Empty, TimeoutError):
+            except (OSError, ValueError, sqlite3.Error, queue.Empty, TimeoutError, http.client.HTTPException):
                 if native:
                     native.close()
                 native = None

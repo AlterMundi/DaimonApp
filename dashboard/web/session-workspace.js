@@ -6,7 +6,9 @@
   const replyIcon='<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H9l-5 5Z"/><path d="M8 8h8M8 12h5"/></svg>';
   const muteIcon=muted=>'<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4Z"/>'+
     (muted?'<path d="m16 9 5 6m0-6-5 6"/>':'<path d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>')+'</svg>';
-  const active=row=>row.background?.count>0||row.fresh===true&&(row.execution==='working'||row.execution==='running'||row.execution==='queued'||row.tools_running===true||row.goal_state==='active');
+  const isSpanish=()=>{const nav=(typeof window!=='undefined'&&window.navigator)||(typeof navigator!=='undefined'?navigator:undefined);const lang=String(nav?.language||(typeof document!=='undefined'?document.documentElement?.lang:'')||'');return /^es(?:-|$)/i.test(lang);};
+  const say=(en,es)=>isSpanish()?es:en;
+  const active=row=>row.background?.count>0||(row.sleeping===true&&row.waiting_count>0)||row.fresh===true&&(row.execution==='working'||row.execution==='running'||row.execution==='queued'||row.tools_running===true||row.goal_state==='active');
   // A resident console's running background work: a count, then the first items with their age.
   const ages=seconds=>{seconds=Math.max(0,Math.floor(seconds));return seconds<60?`${seconds}s`:seconds<3600?`${Math.floor(seconds/60)}m`:`${Math.floor(seconds/3600)}h ${Math.floor(seconds%3600/60)}m`;};
   function backgroundLine(work,now){
@@ -242,18 +244,25 @@
     }
     function annotate(row){
       const states=[];
-      if(row.human_action_pending)states.push('◆ Needs you');
-      if(row.results_review===true || row.results_review==='pending')states.push('▣ Results to review');
-      else if(row.result_available===true&&(!row.result_revision||reviewed.get(row.id)!==row.result_revision))states.push('▣ Result available');
-      if(row.goal_state==='blocked')states.push('⏸ Goal blocked');
-      else if(row.goal_state==='active')states.push('◎ Goal active');
-      if(row.tools_running)states.push('⚒ Tools running');
-      if(row.execution==='working' || row.execution==='running')states.push('⚙ Working');
-      else if(row.execution==='queued')states.push('○ Waiting to start');
-      else if(row.execution==='idle')states.push('○ Idle');
-      if(row.error)states.push('! Needs attention');
-      if(!row.fresh)states.push('◌ Status not current');
-      if(!states.length)states.push('? Status unknown');
+      if(row.human_action_pending)states.push(say('◆ Needs you','◆ Te necesita'));
+      if(row.results_review===true || row.results_review==='pending')states.push(say('▣ Results to review','▣ Resultados para revisar'));
+      else if(row.result_available===true&&(!row.result_revision||reviewed.get(row.id)!==row.result_revision))states.push(say('▣ Result available','▣ Resultado disponible'));
+      if(row.goal_state==='blocked')states.push(say('⏸ Goal blocked','⏸ Objetivo bloqueado'));
+      else if(row.goal_state==='active')states.push(say('◎ Goal active','◎ Objetivo activo'));
+      else if(row.goal_state==='paused')states.push(say('⏸ Goal paused','⏸ Objetivo pausado'));
+      if(row.tools_running)states.push(say('⚒ Tools running','⚒ Usando herramientas'));
+      if(row.sleeping===true){
+        if(row.waiting_count>0||row.execution==='queued')states.push(say('◌ Asleep · work waiting to open','◌ Dormido · trabajo esperando para abrir'));
+        else states.push(say('◌ Asleep','◌ Dormido'));
+      }else{
+        if(row.execution==='working' || row.execution==='running')states.push(say('⚙ Working','⚙ Trabajando'));
+        else if(row.stopped===true)states.push(say('⏸ Stopped','⏸ Detenido'));
+        else if(row.execution==='queued')states.push(say('○ Waiting to start','○ Esperando para empezar'));
+        else if(row.execution==='idle')states.push(say('○ Idle','○ Sin actividad'));
+      }
+      if(row.error)states.push(say('! Needs attention','! Necesita atención'));
+      if(!row.fresh&&row.sleeping!==true)states.push(say('◌ Status not current','◌ Estado sin actualizar'));
+      if(!states.length)states.push(say('? Status unknown','? Estado desconocido'));
       return states.join(' · ');
     }
     function syncAudio(){
@@ -803,7 +812,11 @@
             if(error.status===409)clearHistory();
             if(error.status===409&&!recovered)return history(undefined,true);
             retryDirection=error.status===409?undefined:direction;
-            historyStatus.textContent=error.status===409?'This conversation changed. Retry reading to refresh.':'Conversation unavailable. Your draft is kept.';
+            historyStatus.textContent=error.status===409
+              ? say('This conversation changed. Retry reading to refresh.','Esta conversación cambió. Volvé a leer para actualizar.')
+              : entries.children.length
+                ? say('Could not refresh right now. What loaded stays here.','No se pudo actualizar ahora. Lo que cargó sigue acá.')
+                : say('Conversation unavailable. Your draft is kept.','Conversación no disponible. Tu borrador sigue guardado.');
             retryHistory.hidden=false;
           }
         }

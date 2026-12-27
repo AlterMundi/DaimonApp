@@ -313,6 +313,99 @@ fn usage(reported: Option<&Value>, now: Timestamp) -> Vec<String> {
     lines
 }
 
+/// Compact structured topic status for `/v1/health`: the core's live state
+/// joined with the harness/model/effort/quota already tracked for `/status`.
+pub(crate) fn topic_snapshot(
+    ts: &daimon_core::observe::TopicStatus,
+    now: Timestamp,
+    config: &Config,
+    reports: &Reports,
+    chosen: &Chosen,
+) -> Value {
+    let harness = ts
+        .harness
+        .as_deref()
+        .unwrap_or(&config.conversation.harness);
+    let adapters = config.harness_adapters().unwrap_or_default();
+    let configured = |key: &str| adapters.get(harness).and_then(|a| a.option(key));
+    let reported = reports.of(harness, MODEL);
+    let choice = chosen.of(harness);
+    let pick = |key: &str, selected: Option<String>| -> Option<String> {
+        selected
+            .or_else(|| {
+                reported
+                    .as_ref()
+                    .and_then(|r| r[key].as_str())
+                    .map(str::to_owned)
+            })
+            .or_else(|| configured(key).map(str::to_owned))
+    };
+    let model = pick("model", choice.model);
+    let effort = pick("effort", choice.effort);
+    let seconds = now.0 / 1000;
+    let mut usage_map = serde_json::Map::new();
+    if let Some(windows) = reports
+        .of(harness, USAGE)
+        .and_then(|r| r["windows"].as_array().cloned())
+    {
+        for w in windows {
+            let Some(resets) = w["resets_at"].as_u64().filter(|at| *at > seconds) else {
+                continue;
+            };
+            let Some(used) = w["used_percent"].as_f64().filter(|u| u.is_finite()) else {
+                continue;
+            };
+            let Some(seen) = w["seen_at"].as_u64() else {
+                continue;
+            };
+            let prefix = match w["minutes"].as_u64() {
+                Some(10_080) => "weekly",
+                Some(300) => "session",
+                _ => continue,
+            };
+            let left = (100.0 - used).clamp(0.0, 100.0).floor();
+            usage_map.insert(
+                format!("{prefix}_available_percent"),
+                serde_json::json!(left),
+            );
+            usage_map.insert(format!("{prefix}_resets_at"), serde_json::json!(resets));
+            usage_map.insert(format!("{prefix}_seen_at"), serde_json::json!(seen));
+        }
+    }
+    let mut out = serde_json::json!({
+        "conversation": ts.conversation,
+        "harness": harness,
+        "execution": ts.execution,
+        "queued": ts.queued,
+        "goal_state": ts.goal_state,
+        "waiting_for_human": ts.waiting_for_human,
+        "stopped": ts.stopped,
+        "error": ts.error,
+    });
+    if let Some(m) = model {
+        out["model"] = serde_json::json!(m);
+    }
+    if let Some(e) = effort {
+        out["effort"] = serde_json::json!(e);
+    }
+    if let Some(at) = ts.work_started_at {
+        out["work_started_at"] = serde_json::json!(at);
+    }
+    if let Some(rev) = ts.goal_revision {
+        out["goal_revision"] = serde_json::json!(rev);
+    }
+    if let Some(tools) = ts.tools_running {
+        out["tools_running"] = serde_json::json!(tools);
+    }
+    if let Some(at) = ts.last_conversation_at {
+        out["last_conversation_at"] = serde_json::json!(at);
+    }
+    if !usage_map.is_empty() {
+        out["usage"] = Value::Object(usage_map);
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/status.rs"]
 mod tests;

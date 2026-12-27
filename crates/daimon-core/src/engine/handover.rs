@@ -781,6 +781,7 @@ impl Core {
                     }
                 }
             }
+            core.state.recompute_exchange(&conv);
             // The consulted side answered on the other engine: the return
             // is queued here for its owner, exactly as a local answer.
             for (theirs, fresh) in forward {
@@ -967,7 +968,11 @@ impl Core {
     pub(super) fn forget(&mut self, kind: &str, id: &str) {
         let s = &mut self.state;
         let known = match kind {
-            "conversation" => s.conversations.remove(&ConversationId::new(id)).is_some(),
+            "conversation" => {
+                let cid = ConversationId::new(id);
+                s.idx.last_exchange.remove(&cid);
+                s.conversations.remove(&cid).is_some()
+            }
             "session" => s.sessions.remove(&crate::ids::SessionId::new(id)).is_some(),
             "original" => {
                 let o = s.originals.remove(&OriginalId::new(id));

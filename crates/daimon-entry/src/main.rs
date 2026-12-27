@@ -1430,16 +1430,18 @@ fn run(mut config: Config) -> Result<(), String> {
                     })
                     .or_else(|| switch::serve(&handle, &switching, control.as_deref(), req))
                     .unwrap_or_else(|| {
-                        let app = app.as_deref();
                         status(
                             &handle,
                             &flag,
-                            &reports,
-                            standing.as_deref(),
                             &config,
-                            &limits,
-                            app,
-                            crossing.as_deref(),
+                            &StatusView {
+                                reports: &reports,
+                                standing: standing.as_deref(),
+                                app: app.as_deref(),
+                                settings: &settings,
+                                limits: &limits,
+                                crossing: crossing.as_deref(),
+                            },
                             req,
                         )
                     })
@@ -1491,21 +1493,25 @@ fn health(
     health
 }
 
-#[allow(clippy::too_many_arguments)]
+struct StatusView<'a> {
+    reports: &'a Reports,
+    standing: Option<&'a identity::Identity>,
+    app: Option<&'a stream_point::Switch>,
+    settings: &'a settings::Settings,
+    limits: &'a Limits,
+    crossing: Option<&'a crossing::Crossing>,
+}
+
 fn status(
     handle: &HostHandle,
     flag: &Flag,
-    reports: &Reports,
-    standing: Option<&identity::Identity>,
     config: &Config,
-    limits: &Limits,
-    app: Option<&stream_point::Switch>,
-    crossing: Option<&crossing::Crossing>,
+    view: &StatusView<'_>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
-            let mut h = health(reports, standing, config.role.as_ref());
+            let mut h = health(view.reports, view.standing, config.role.as_ref());
             // The switch of a topic that opens by itself (#1778), as the gate reads it.
             h["new_topic_door"] = flag
                 .with(|s| s.new_topics(now()))
@@ -1514,14 +1520,26 @@ fn status(
             if !config.open_at_birth.is_empty() {
                 h["open_at_birth"] = json!(config.open_at_birth);
             }
-            if let Some(app) = app {
+            if let Some(app) = view.app {
                 h["app_stream"] = app.health();
             }
             // Which release serves, and why not yet the one that is to.
-            h["release"] = crossing.map_or_else(
+            h["release"] = view.crossing.map_or_else(
                 || json!({ "error": "not started by start-topic: it follows no release" }),
                 |c| c.health(handle),
             );
+            // Compact topic state for dashboard, activity cards and topic catalogue (#2042).
+            let home_id = ConversationId::new(&config.conversation.id);
+            if let Some(Some(ts)) = call(handle, move |core, _| core.topic_status(&home_id)) {
+                let chosen = view.settings.get();
+                h["topic"] = status::topic_snapshot(
+                    &ts,
+                    daimon_core::ids::Timestamp(now()),
+                    config,
+                    view.reports,
+                    &chosen,
+                );
+            }
             // The rollback gate (#1823): a binary without the wake class would
             // resume these goals earlier; hold or pause them before a
             // downgrade. Only an explicit `safe: true` clears one: a core
@@ -1542,7 +1560,7 @@ fn status(
             });
             h["automatic_limit"] = automatic_limit_health(
                 config,
-                limits,
+                view.limits,
                 &(harness.flatten()).unwrap_or_else(|| config.conversation.harness.clone()),
             );
             // What each compaction lost and was given back (#1914).
