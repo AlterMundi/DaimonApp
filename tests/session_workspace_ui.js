@@ -45,6 +45,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     return {schema:'daimon.session-view/v1',session:url.pathname.split('/').at(-1),revision:'f'.repeat(64),items:completedItems||[{kind:'message',role:'assistant',text:'Retained answer',result_revision:resultRevision,id:url.pathname,position:50,next_position:150,timestamp:'2026-11-05T01:00:00Z',next:15,more:false}],before:50,after:150,before_scan:scanPage,after_scan:scanPage,has_earlier:scanPage,more:scanPage,pending_items:pendingItems,unconfirmed_items:unconfirmedItems,handoff_acknowledgements:acknowledgementItems,console_replies:consoleReplies,links_input_ids:true};
   }
   vm.runInNewContext(fs.readFileSync('dashboard/web/reply-listen.js','utf8'),{window,document,Object});
+  vm.runInNewContext(fs.readFileSync('dashboard/web/gateway-client.js','utf8'),{window,Object,encodeURIComponent});
   if(streamPages)vm.runInNewContext(fs.readFileSync('dashboard/web/integrator-stream.js','utf8'),{window,Promise,Map,Set,JSON,Number,Error,Object,Math,Array,String});
   if(sessionRows)sessions=sessionRows(row);
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});

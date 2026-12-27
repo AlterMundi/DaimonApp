@@ -384,6 +384,63 @@
       ],
       "additionalProperties": false
     },
+    "instructionStatus": {
+      "description": "The current status of an original, said once by the provider; a reader shows it and combines nothing. The first that applies: taken: the new core has it, and it was sent. carried: it was never sent itself, and a later packet that was taken in carried it; it does not say that it was answered. received: its session has it and works on it. Otherwise, the phase of its instruction. A reader shows a word it does not know as not known.",
+      "enum": [
+        "taken",
+        "carried",
+        "received",
+        "queued",
+        "submitting",
+        "steering",
+        "retained_unsent",
+        "accepted",
+        "uncertain",
+        "rejected",
+        "cancelled"
+      ]
+    },
+    "instructions": {
+      "description": "Where instructions stand now, by identity. The phase of an event or of a route is history: it may be past, and it is read only for an instruction that is not named here.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/$defs/instructionStatus"
+          },
+          "local_turn": {
+            "description": "The turn it is bound to now; null when it has none.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "local_turn"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "streamInstructions": {
+      "description": "Result of stream.events with instructions=ID,ID: only where those instructions of the paired owner stand now, at most 128. One it does not have is absent.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-stream/v1"
+        },
+        "instructions": {
+          "$ref": "#/$defs/instructions"
+        }
+      },
+      "required": [
+        "schema",
+        "instructions"
+      ],
+      "additionalProperties": false
+    },
     "streamPage": {
       "description": "Result of stream.events: one page of the paired owner's integrator stream, oldest first. Gateway records every original, reply and status of every topic at ingest time; SQLite triggers on the source tables are its only writer. Resume with after; a read with before (0: the newest) returns the latest events before that sequence, still oldest first, with before and earlier. topic is the owner's topic identity when the event's session is one of the owner's bindings. An event is an observation of a recorded row, not proof of delivery or completion.",
       "type": "object",
@@ -460,6 +517,9 @@
             ],
             "additionalProperties": false
           }
+        },
+        "instructions": {
+          "$ref": "#/$defs/instructions"
         },
         "after": {
           "type": "integer",
