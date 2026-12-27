@@ -34,14 +34,30 @@ macro_rules! undecided {
 }
 
 /// The publication `p` is the notice of a message that is not known, now, to be
-/// taken or not: it is not sent yet, and not retired either.
+/// taken or not: it is not sent yet, and not retired either. Nor is the one of
+/// an uncertain original of a topic that is on its way again.
 pub(super) const NOTICE_WAITS: &str = concat!(
-    "(p.kind='turn_failure_notice' AND p.source LIKE 'original:%'
+    "((p.kind='turn_failure_notice' AND p.source LIKE 'original:%'
       AND EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.id=substr(p.source,10)
         AND c.phase IN (",
     undecided!(),
-    ")))"
+    ")))
+      OR (p.kind='uncertain_original_notice'
+      AND EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.id=p.source
+        AND i.phase IN ('queued','retained_unsent','submitting','steering'))))"
 );
+
+/// The publication `p` is the one notice of the message `c`: that no turn took
+/// it, or that a turn may have (`uncertain_notices`). When the second takes the
+/// place of the first, it is the one that is owed.
+macro_rules! notice_of {
+    () => {
+        "p.session_id=c.session_id
+         AND ((p.kind='turn_failure_notice' AND p.source='original:'||c.id)
+           OR (p.kind='uncertain_original_notice' AND p.source=c.id AND p.phase<>'retired'))"
+    };
+}
+const NOTICE_OF: &str = notice_of!();
 
 /// The person is owed a notice of the message `c` while no turn is known to
 /// have taken it, until it is told or they stop it, which is theirs to know
@@ -59,9 +75,10 @@ pub(super) const DEBT: &str = concat!(
         OR json_type(c.doc,'$.foreground_delegation') IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM bot_state b
         WHERE b.key IN ('person_stopped_turn:'||c.local_turn,'stopped_turn:'||c.local_turn))
-      AND COALESCE((SELECT p.phase IN ('ready','publishing') FROM topic_publications p
-          WHERE p.kind='turn_failure_notice' AND p.source='original:'||c.id
-            AND p.session_id=c.session_id),
+      AND COALESCE((SELECT max(p.phase IN ('ready','publishing')) FROM topic_publications p
+          WHERE ",
+    notice_of!(),
+    "),
         julianday(COALESCE((SELECT t.completed_at FROM turns t WHERE t.id=c.local_turn),c.created_at))
           >=julianday((SELECT value FROM bot_state
             WHERE key='unsent_message_notice:activated_at'))))"
@@ -82,9 +99,7 @@ pub(super) fn tell_on(tx: &Connection, human: i64, voice: &NoticeVoice) -> Resul
              WHERE c.human_id=?1 AND c.phase IN {NOT_TAKEN}
                AND {DEBT}
                AND (t.id IS NULL OR (t.session_id=c.session_id AND t.from_user_id=c.human_id))
-               AND NOT EXISTS(SELECT 1 FROM topic_publications p
-                 WHERE p.kind='turn_failure_notice' AND p.source='original:'||c.id
-                   AND p.session_id=c.session_id)
+               AND NOT EXISTS(SELECT 1 FROM topic_publications p WHERE {NOTICE_OF})
              ORDER BY c.rowid"
         ))?;
         query

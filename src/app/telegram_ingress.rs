@@ -766,7 +766,7 @@ fn moves(app: &App, key: SessionKey, update: &Update) -> Result<bool> {
     };
     shared
         .engine_flag
-        .moves_by_message(key, || shared.store.topic_at_rest(key, cfg.human_id))
+        .moves_by_message(key, None, || shared.store.topic_at_rest(key, cfg.human_id))
 }
 
 /// Whether nothing of a topic of the paired human runs in this engine.
@@ -789,16 +789,20 @@ fn open_asleep(app: &App) -> Result<()> {
     let Some(cfg) = shared.config.interaction.as_ref() else {
         return Ok(());
     };
-    for held in shared.engine_flag.held(cfg.human_id)? {
+    for mut held in shared.engine_flag.held(cfg.human_id)? {
         let key = conversation_key(held.conversation.as_str());
         let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id && k.thread_id > 0) else {
             continue;
         };
-        if !held.person && (held.stopped || !commissioned(shared, &held.asked)?) {
-            continue;
+        if !held.person {
+            held.asked = commissioned(shared, held.asked)?;
+            if held.stopped || held.asked.is_empty() {
+                continue;
+            }
         }
         let at_rest = || shared.store.topic_at_rest(key, cfg.human_id);
-        if shared.engine_flag.moves_by_message(key, at_rest)? {
+        let by = Some((&held, cfg.human_id));
+        if shared.engine_flag.moves_by_message(key, by, at_rest)? {
             tracing::info!(
                 chat = key.chat_id,
                 thread = key.thread_id,
@@ -810,17 +814,21 @@ fn open_asleep(app: &App) -> Result<()> {
     Ok(())
 }
 
-/// Whether one of these still waits here to be handed over: not one that this
+/// Those of these that still wait here to be handed over: not one that this
 /// engine had started before it was switched off, or that a Stop ended.
-fn commissioned(shared: &AppShared, asked: &[daimon_engine_flag::Asked]) -> Result<bool> {
+fn commissioned(
+    shared: &AppShared,
+    asked: Vec<daimon_engine_flag::Asked>,
+) -> Result<Vec<daimon_engine_flag::Asked>> {
+    let mut waiting = Vec::new();
     for one in asked {
         let standing =
             (shared.store).new_engine_standing(&one.id, shared.engine_flag.old_engine_off())?;
         if standing.is_some_and(|s| s.state == crate::store::NewEngineState::Queued) {
-            return Ok(true);
+            waiting.push(one);
         }
     }
-    Ok(false)
+    Ok(waiting)
 }
 
 /// A topic born on the new engine has no session here, and DaimonApp and the

@@ -537,6 +537,29 @@ pub(super) async fn deliver_fenced(
     selected: crate::store::ReturnDispatch,
     pass: Option<super::heartbeat::fence::Epoch>,
 ) -> Result<()> {
+    let id = selected.id.clone();
+    let attempt = selected.attempts;
+    let result = deliver_fenced_inner(app, selected, pass).await;
+    if let Err(error) = &result
+        && !error
+            .downcast_ref::<super::heartbeat::fence::Fenced>()
+            .is_some_and(super::heartbeat::fence::Fenced::ownership_moved)
+    {
+        tracing::warn!(
+            return_id = %id,
+            attempt,
+            reason = %error,
+            "Native return delivery failed before submission"
+        );
+    }
+    result
+}
+
+async fn deliver_fenced_inner(
+    app: &App,
+    selected: crate::store::ReturnDispatch,
+    pass: Option<super::heartbeat::fence::Epoch>,
+) -> Result<()> {
     use super::heartbeat::fence;
     // Core M4: Matrix, mailbox and heartbeat returns resolve the owning
     // engine. A journaled return stays retained here (its delivery attempt
