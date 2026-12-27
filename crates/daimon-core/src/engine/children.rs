@@ -12,13 +12,14 @@
 //! They read its Stop, its workspace and whether it is an arbiter from it.
 //! Their work is never done by the parent: where they cannot serve, it waits.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::Serialize;
 
 use super::Core;
 use super::commission::is_request;
+use super::crossing::Ending;
 use super::queue::admission;
 use crate::error::CoreError;
 use crate::events::EventKind;
@@ -71,6 +72,9 @@ pub struct ProjectView {
     pub waits_for: Option<String>,
     /// What is not finished there, in words.
     pub open: Vec<String>,
+    /// It is to go on in another session, and what of its harness holds that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_waits: Option<String>,
 }
 
 impl ProjectView {
@@ -90,6 +94,9 @@ impl ProjectView {
         }
         if !self.open.is_empty() {
             let _ = write!(out, "; open: {}", self.open.join("; "));
+        }
+        if let Some(why) = &self.change_waits {
+            let _ = write!(out, "; its new session waits for this to end: {why}");
         }
         out
     }
@@ -393,15 +400,54 @@ impl Core {
     fn holds_change(&self, record: &ConversationProject) -> Vec<String> {
         let mut open = self.open_words(&record.conversation);
         let wanted = record.wanted.as_ref().and_then(|w| w.project.as_deref());
-        // What it keeps apart for that project would be its own from then on.
-        if let Some(wanted) = wanted {
-            let id = child_id(&record.conversation, wanted);
-            if self.state.is_child(&id) {
-                let words = self.open_words(&id);
-                open.extend(words.into_iter().map(|w| format!("project {wanted}: {w}")));
-            }
-        }
+        open.extend(wanted.map_or_else(Vec::new, |p| self.open_apart(&record.conversation, p)));
         open
+    }
+
+    /// What is open in the conversation it keeps apart for a project, which
+    /// would be its own if it got that project.
+    fn open_apart(&self, conversation: &ConversationId, project: &str) -> Vec<String> {
+        let id = child_id(conversation, project);
+        if !self.state.is_child(&id) {
+            return Vec::new();
+        }
+        let words = self.open_words(&id).into_iter();
+        words.map(|w| format!("project {project}: {w}")).collect()
+    }
+
+    /// The sessions of a conversation that worked for another project than the
+    /// one it has now, each with that project. What a turn worked for is kept
+    /// with it; a session none of whose turns had a project (all of those
+    /// before a conversation was first given one) is of no other project, and
+    /// goes with the conversation whatever it is given.
+    pub(crate) fn of_other_projects(
+        &self,
+        conversation: &ConversationId,
+    ) -> BTreeMap<&SessionId, &str> {
+        let now = self.project_of(conversation);
+        let turns = self.state.turns.values();
+        turns
+            .filter(|t| &t.conversation == conversation)
+            .filter_map(|t| Some((&t.session, t.project.as_ref()?.id.as_str())))
+            .filter(|(_, project)| now.as_deref() != Some(*project))
+            .collect()
+    }
+
+    /// Where the first session of its project now is told to look for what
+    /// was before: the last one that is not another project's.
+    fn seed_of_project(&self, conversation: &ConversationId) -> Option<String> {
+        let others = self.of_other_projects(conversation);
+        let worked = |s: &&Session| self.state.turns.values().any(|t| t.session == s.id);
+        let sessions = self.state.sessions.values();
+        let last = sessions
+            .filter(|s| &s.conversation == conversation && !others.contains_key(&s.id))
+            .filter(worked)
+            .max_by_key(|s| s.revision);
+        match last {
+            Some(last) => Some(super::control::archived_seed(last)),
+            None if others.is_empty() => None,
+            None => Some("The earlier sessions of this conversation worked for another project: this one does not continue them.".into()),
+        }
     }
 
     /// Changes the session of a conversation that is to ([`Self::changes`]),
@@ -414,8 +460,22 @@ impl Core {
             return false;
         }
         if let Some(sid) = &conv.session
-            && self.links.contains_key(sid)
+            && let Some(link) = self.links.get(sid)
         {
+            // What its harness still runs would be lost, and what nobody
+            // knows of it too: the session goes on until it runs nothing. One
+            // that did not open was given nothing.
+            if link.opened {
+                if self.background_of(&conv.id, sid).is_some() {
+                    return false;
+                }
+                if !self.may_end(sid, Ending::Change) {
+                    // Nothing more is given to it while it may still answer.
+                    let link = self.links.get(sid);
+                    let asked = link.and_then(|l| l.change_rest.as_ref());
+                    return asked.is_some_and(|r| r.said.is_none());
+                }
+            }
             self.end_worker(sid);
             return true;
         }
@@ -458,7 +518,8 @@ impl Core {
             return;
         };
         let reason = format!("{now}, as its owner's settings say");
-        let sid = self.open_session(conv.clone(), harness, None, None);
+        let seed = self.seed_of_project(&conv.id);
+        let sid = self.open_session(conv.clone(), harness, seed, None);
         self.notice_home(
             &conv.id,
             Vec::new(),
@@ -515,7 +576,7 @@ impl Core {
 
     /// Ends the harness of a project's conversation that had nothing to do,
     /// nor its harness, for [`super::CoreConfig::project_rest_ms`], and whose
-    /// adapter says then that it runs nothing ([`Core::may_end_idle`]). The next
+    /// adapter says then that it runs nothing ([`Core::may_end`]). The next
     /// request starts it again with the same session.
     pub(crate) fn end_resting(&mut self) {
         let now = self.listened;
@@ -524,22 +585,20 @@ impl Core {
             let conv = self.state.sessions.get(&sid).map(|s| &s.conversation);
             let conv = conv.and_then(|c| self.state.conversations.get(c));
             let rests = conv.is_some_and(|c| self.rests(c));
-            // Whoever set it aside asked for its end, whatever it runs.
-            let aside = conv.is_some_and(|c| self.is_aside(&c.id));
             let Some(link) = self.links.get_mut(&sid) else {
                 continue;
             };
             let works = link.background.as_ref().is_some_and(|b| !b.is_empty());
-            if !rests || (works && !aside) || !link.opened || link.restoring.is_some() {
-                (link.idle, link.idle_rest, link.idle_silent) = (None, None, 0);
+            if !rests || works || !link.opened || link.restoring.is_some() {
+                (link.idle, link.idle_rest) = (None, None);
                 continue;
             }
             let since = *link.idle.get_or_insert(now);
             if now.0.saturating_sub(since.0) >= self.config.project_rest_ms
-                && (aside || self.may_end_idle(&sid))
+                && self.may_end(&sid, Ending::Idle)
             {
                 if let Some(link) = self.links.get_mut(&sid) {
-                    (link.idle, link.idle_rest, link.idle_silent) = (None, None, 0);
+                    (link.idle, link.idle_rest) = (None, None);
                 }
                 self.end_worker(&sid);
             }
@@ -645,8 +704,12 @@ impl Core {
                 }
                 return Ok(());
             }
-            let began = |o: &&Original| &o.conversation == conversation;
-            if core.state.originals.values().find(began).is_none() {
+            let state = &core.state;
+            let began = (state.originals.values()).any(|o| &o.conversation == conversation)
+                || (state.turns.values()).any(|t| &t.conversation == conversation);
+            let apart = project.as_deref();
+            let apart = apart.map_or_else(Vec::new, |p| core.open_apart(conversation, p));
+            if !began && apart.is_empty() {
                 (record.project, record.wanted, record.since) = (project, None, core.now);
                 core.put_project(record);
                 return Ok(());
@@ -682,7 +745,12 @@ impl Core {
         let record = self.project_record(conversation);
         ProjectStands {
             open: match record.wanted {
-                Some(_) => self.holds_change(&record),
+                Some(_) => match self.holds_change(&record) {
+                    open if open.is_empty() => {
+                        self.change_waits(conversation).into_iter().collect()
+                    }
+                    open => open,
+                },
                 None => Vec::new(),
             },
             project: record.project,
@@ -857,6 +925,7 @@ impl Core {
             queued,
             waits_for: waits_for.flatten(),
             open: self.open_words(id),
+            change_waits: self.changes(conv).then(|| self.change_waits(id)).flatten(),
             conversation: id.clone(),
             parent,
             project,
@@ -868,7 +937,9 @@ impl Core {
     /// Sets a project's conversation aside, so that an earlier release, which
     /// does not know it, can serve: its turn ends, nothing more starts there,
     /// and whoever asked is told. All of it stays open, and goes on when this
-    /// release starts again ([`Core::bring_back`]). Nobody else is stopped.
+    /// release starts again ([`Core::bring_back`]). Nobody else is stopped. A
+    /// turn whose harness has work in the background is not cut, as that work
+    /// would be lost with it: it ends by itself.
     ///
     /// # Errors
     /// It is no project's conversation, or the store's.
@@ -887,6 +958,7 @@ impl Core {
             if record.aside.is_none() {
                 record.aside = Some(core.now);
                 let live = core.live_turn_of(conversation);
+                let live = live.filter(|t| core.works_behind(conversation, &t.session).is_none());
                 // One that was asked to stop before is not cut by this.
                 let cut = live.iter().filter(|t| t.interrupt_requested.is_none());
                 // What was cut the last time and has not ended yet stays.
@@ -903,15 +975,26 @@ impl Core {
                     core.request_interrupt(&t, InterruptReason::Hold);
                 }
             }
-            let ends = if core.may_run(conversation) {
-                " Its turn was asked to end: wait until it has before this entry stops."
-            } else {
-                ""
+            let session = core.state.conversations.get(conversation);
+            let session = session.and_then(|c| c.session.as_ref());
+            let works = session.and_then(|sid| core.works_behind(conversation, sid));
+            let ends = match works {
+                Some(works) => format!(" It is not cut, and holds the change of release until it ends: {works}."),
+                None if core.may_run(conversation) => {
+                    " Its turn was asked to end: wait until it has before this entry stops.".into()
+                }
+                None => String::new(),
             };
             Ok(format!(
                 "{conversation} is set aside, with all that is open there; whoever asked was told. It goes on when this release starts again.{ends}"
             ))
         })
+    }
+
+    /// What its harness, which is up, runs in the background.
+    fn works_behind(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
+        self.links.get(sid)?;
+        self.background_of(id, sid)
     }
 
     fn put_stand_ins(&mut self, id: &ConversationId) {

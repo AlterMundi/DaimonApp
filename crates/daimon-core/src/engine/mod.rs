@@ -548,8 +548,8 @@ pub(crate) struct Link {
     pub rest: Option<crossing::Rest>,
     /// The same, to end one that had nothing to do for some time.
     pub idle_rest: Option<crossing::Rest>,
-    /// How many times in a row it gave no answer to that.
-    pub idle_silent: u32,
+    /// The same, to open another session of its conversation.
+    pub change_rest: Option<crossing::Rest>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.

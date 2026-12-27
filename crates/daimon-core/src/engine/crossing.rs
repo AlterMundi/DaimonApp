@@ -51,7 +51,16 @@ pub enum Stands {
 #[derive(Debug, Clone)]
 pub(crate) struct Rest {
     at: Listened,
-    said: Option<Result<(), String>>,
+    pub(super) said: Option<Result<(), String>>,
+}
+
+/// What a harness is to be ended for that nobody asked to end.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Ending {
+    /// It had nothing to do for some time.
+    Idle,
+    /// Its conversation goes on in another session.
+    Change,
 }
 
 /// How long an adapter may take to say whether its harness rests. The queue
@@ -68,11 +77,9 @@ const HOLD_MS: u64 = 10 * 60 * 1000;
 /// each time, up to 8 hours.
 const PAUSE_MS: u64 = 30 * 60 * 1000;
 const DOUBLED: u32 = 4;
-/// How long the harness of a project that had nothing to do has for the same
-/// answer, and how many times in a row it may give none: such an adapter
-/// serves nothing either.
-const IDLE_AGAIN_MS: u64 = 60_000;
-const SILENCES: u32 = 5;
+/// How long after an answer that something runs, or none, a harness is asked
+/// again that is to be ended for want of work or for another session.
+const END_AGAIN_MS: u64 = 60_000;
 const SILENT: &str = "the adapter does not say whether its harness is at rest";
 
 /// The moment of rest that the conversations of one core need to cross
@@ -213,7 +220,7 @@ impl Core {
                 &id,
                 Vec::new(),
                 format!(
-                    "I answer this in {} minutes at most: I go on in a newer release first, and wait for this to end: {why}.",
+                    "This waits {} minutes at most, and then I take it up: I go on in a newer release first, once this ends: {why}.",
                     HOLD_MS / 60_000
                 ),
             );
@@ -300,6 +307,7 @@ impl Core {
         if let Some(link) = link.filter(|_| !matches!(event, AdapterEvent::Rests { .. })) {
             link.rest.take_if(|r| matches!(r.said, Some(Ok(()))));
             link.idle_rest.take_if(|r| matches!(r.said, Some(Ok(()))));
+            link.change_rest.take_if(|r| matches!(r.said, Some(Ok(()))));
         }
     }
 
@@ -309,43 +317,68 @@ impl Core {
         let Some(link) = self.links.get_mut(sid) else {
             return;
         };
-        link.idle_silent = 0;
         let word = runs.map_or(Ok(()), Err);
-        let asked = [&mut link.rest, &mut link.idle_rest].into_iter().flatten();
-        for rest in asked.filter(|r| r.said.is_none()) {
+        let asked = [&mut link.rest, &mut link.idle_rest, &mut link.change_rest];
+        // One that comes late counts too: it is of now.
+        let open = |r: &&mut Rest| match &r.said {
+            None => true,
+            Some(heard) => heard.as_ref().is_err_and(|e| e == SILENT),
+        };
+        for rest in asked.into_iter().flatten().filter(open) {
             (rest.at, rest.said) = (now, Some(word.clone()));
         }
     }
 
-    /// Whether the harness of a project's conversation that had nothing to do
-    /// may be ended: on its adapter's word that it runs nothing, or where it
-    /// gives none again and again. One that has something is asked again. An
-    /// adapter that cannot be asked has said it in its list.
-    pub(crate) fn may_end_idle(&mut self, sid: &SessionId) -> bool {
+    /// Whether a harness may be ended that is not asked to: only on its
+    /// adapter's word that it runs nothing. One that runs something, or whose
+    /// adapter says nothing, is asked again and goes on.
+    pub(crate) fn may_end(&mut self, sid: &SessionId, to: Ending) -> bool {
         let now = self.listened;
         let Some(link) = self.links.get_mut(sid) else {
             return false;
         };
-        if !(link.descriptor.as_ref()).is_some_and(|d| d.contract.rests()) {
-            return true;
-        }
-        match &link.idle_rest {
+        let able = (link.descriptor.as_ref()).is_some_and(|d| d.contract.rests());
+        let asked = match to {
+            Ending::Idle => &mut link.idle_rest,
+            Ending::Change => &mut link.change_rest,
+        };
+        let past = |at: Listened| now.0.saturating_sub(at.0);
+        match asked {
             Some(Rest {
                 said: Some(Ok(())), ..
             }) => return true,
-            Some(r) if now.0.saturating_sub(r.at.0) < IDLE_AGAIN_MS => return false,
-            Some(r) if r.said.is_none() => link.idle_silent += 1,
+            Some(Rest { at, said: Some(_) }) if past(*at) < END_AGAIN_MS => return false,
+            Some(Rest { at, said: None }) if past(*at) < ANSWER_MS => return false,
+            Some(r) if r.said.is_none() => {
+                (r.at, r.said) = (now, Some(Err(SILENT.into())));
+                return false;
+            }
             _ => {}
         }
-        if link.idle_silent >= SILENCES {
-            return true;
-        }
-        link.idle_rest = Some(Rest {
+        *asked = Some(Rest {
             at: now,
-            said: None,
+            said: (!able).then(|| Err(SILENT.into())),
         });
-        self.send(sid, Request::Rest);
+        if able {
+            self.send(sid, Request::Rest);
+        }
         false
+    }
+
+    /// What of its harness holds another session for a conversation, in
+    /// words. `None` with nothing known: its adapter may still be to answer.
+    pub(crate) fn change_waits(&self, id: &ConversationId) -> Option<String> {
+        let sid = self.state.conversations.get(id)?.session.as_ref()?;
+        let word = || {
+            self.links
+                .get(sid)?
+                .change_rest
+                .as_ref()?
+                .said
+                .clone()?
+                .err()
+        };
+        self.background_of(id, sid).or_else(word)
     }
 
     /// At a stop hook's request: where the conversation may cross now, the

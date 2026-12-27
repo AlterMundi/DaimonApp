@@ -442,7 +442,9 @@ impl Core {
             self.resume.remove(id);
             return;
         }
-        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) || self.changes(&conv) {
+        // Another session waits for what the harness runs, and this one serves.
+        let changes = self.changes(&conv) && self.change_waits(id).is_none();
+        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) || changes {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {

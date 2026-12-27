@@ -40,7 +40,16 @@ after review: each round found one more exit that worked it out wrong (#1784,
    nothing yet has it at once. In any other the entry starts with the project
    it has, names what is open, once to the person and in `/v1/health`, and
    changes by itself, in a new session, when nothing is. The other project can
-   be asked meanwhile.
+   be asked meanwhile. One that did nothing waits too, while the conversation it
+   keeps for that project has something open.
+   What it did for each project stays apart: a turn keeps the project it worked
+   for, and a session is of the project of its turns. After a change the record
+   given back when the harness compacts, the session the new one is told to go on
+   from, and the sessions it can be bound to are never another project's, and are
+   there again when the project is. A session none of whose turns had a project,
+   as all of those from before a conversation was first given one, is of no other
+   project: it goes with the conversation. The `history` tool still reads them all,
+   when it is asked.
 7. **A history that is gone is begun again once, by itself**, and both the
    person and the next answer are told. A project's conversation can also be
    given a new session by its parent (`project` with `renew`).
