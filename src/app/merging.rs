@@ -270,11 +270,22 @@ async fn prepare(
                 "Share relevant research, understanding and open work between these conversations"
             )
         );
-        let (summary, selected) = app
-            .shared
-            .codex
-            .summarize_context(caller, &target, &context, POLICY)
-            .await?;
+        // The owner-selected pool summarizer has no native fallback.
+        let (summary, selected) = match crate::interaction::pool_summarizer(
+            app.shared.config.interaction.as_ref(),
+            crate::interaction::SummaryUse::Merge,
+        ) {
+            Some(pool) => {
+                crate::pool_call::summarize(&pool.socket, &pool.model, POLICY, &target, &context)
+                    .await?
+            }
+            None => {
+                app.shared
+                    .codex
+                    .summarize_context(caller, &target, &context, POLICY)
+                    .await?
+            }
+        };
         let excerpts = selected
             .iter()
             .map(|i| context[*i].as_str())

@@ -66,14 +66,14 @@ pub(super) fn freshness_on(
     // local activity counter. A later unsettled source must not be hidden by
     // the older card's recent local-equality receipt.
     let newer_source_unsettled: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM interaction_observer_attempts a WHERE a.session_id=?1 AND a.native_thread=?2 AND a.source_revision!=?3 AND a.phase IN ('summarizing','uncertain') AND a.rowid>COALESCE((SELECT MAX(original.rowid) FROM interaction_observer_attempts original JOIN interaction_observer_cards c ON c.attempt_id=original.id WHERE c.session_id=?1 AND c.native_thread=?2 AND original.source_revision=?3),0))",
+        "SELECT EXISTS(SELECT 1 FROM interaction_observer_attempts a WHERE a.session_id=?1 AND a.native_thread=?2 AND a.source_revision!=?3 AND a.phase IN ('summarizing','uncertain','rejected') AND a.rowid>COALESCE((SELECT MAX(original.rowid) FROM interaction_observer_attempts original JOIN interaction_observer_cards c ON c.attempt_id=original.id WHERE c.session_id=?1 AND c.native_thread=?2 AND original.source_revision=?3),0))",
         params![session,native,source], |r|r.get(0))?;
     let state = match &receipt {
         None => "not checked against local activity",
         Some((_, _, old)) if old != instance => "native reconciliation required after restart",
         Some((cut, _, _)) if *cut != current_cut => "new local activity since source read",
         Some(_) if newer_source_unsettled => {
-            "newer native source synthesis is pending or uncertain"
+            "newer native source synthesis is pending or uncertain, or was rejected before provider work"
         }
         Some(_) => "no local change since source read; external history remains sampled",
     };
@@ -459,6 +459,17 @@ mod tests {
         );
         let mut changed = source(0, "two");
         changed["entries"][0] = json!("An external native writer corrected the decision.");
+        // A pool rejection reached no provider; the newer source still counts as unsettled.
+        let ObserverPreparation::Ready(rejected) = store
+            .observer_prepare(key, 100, &changed, 1, false)
+            .unwrap()
+        else {
+            panic!()
+        };
+        store.observer_rejected(&rejected.id).unwrap();
+        let freshness = store.observer_freshness(key, 100, &card).unwrap();
+        assert!(freshness.state.contains("rejected before provider work"));
+        assert!(freshness.needs_refresh(read_at, 60));
         let ObserverPreparation::Ready(second) = store
             .observer_prepare(key, 100, &changed, 1, false)
             .unwrap()
