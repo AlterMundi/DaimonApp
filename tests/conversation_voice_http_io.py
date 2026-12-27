@@ -30,7 +30,7 @@ def audio(frequency=440,silence=False,frames=3200):
         wav.writeframes(b''.join(struct.pack('<h',0 if silence else int(5000*math.sin(2*math.pi*frequency*i/16000))) for i in range(frames)))
     return target.getvalue()
 
-def qualify(binary, stop_reason="duration_limit", profile=False, default=False):
+def qualify(binary, stop_reason="duration_limit", profile=False, default=False, older=None):
     j=Requests(str(Path(binary).resolve()));client=None
     try:
         j.start()
@@ -44,6 +44,7 @@ if '--completed-only' in sys.argv:
     result=root/('completed-'+digest+'.json')
     if not result.exists():sys.exit(2)
     print(result.read_text());sys.exit(0)
+with (root/'asr-runs').open('a') as output:output.write(digest+'\\n')
 if item.get('fail'):print(json.dumps({'cause':item['fail'],'detail':'private words'}));sys.exit(2)
 if item.get('again') and os.environ.get('DAIMON_VOICE_NEW_ATTEMPT')!='1':sys.exit(3)
 with (root/'asr-calls').open('a') as output:output.write(digest+'\\n')
@@ -172,9 +173,10 @@ print(json.dumps({'text':item['text'],'final':True}))
         (j.root/'transcripts.json').write_text(json.dumps(transcripts))
         again_id,r=upload(again_data);assert r.status_code==200
         kept=Path(str(j.root/'state.sqlite')+'.voice')/again_id
-        def failed(asked,cause):
+        def runs():return (j.root/'asr-runs').read_text().split().count(again_digest)
+        def failed(asked,cause,exit_status=2):
             j.wait(lambda:status(again_id)['phase']=='preparation_unconfirmed')
-            expected={'offered':True,'why_not':None,'asked':asked,'failure':{'class':cause,'exit_status':2}}
+            expected={'offered':True,'why_not':None,'asked':asked,'failure':{'class':cause,'exit_status':exit_status}}
             assert status(again_id)['voice_again']==expected
             page=client.get('/api/interaction/inputs',headers=headers).json()
             assert next(i for i in page['items'] if i['id']==again_id)['voice_again']==expected
@@ -185,7 +187,17 @@ print(json.dumps({'text':item['text'],'final':True}))
         # The same request again, also after a restart, was for the failure before.
         again(again_id,again_digest,0);failed(1,'timeout')
         j.stop();j.start();j.wait_control_socket(j.socket)
-        again(again_id,again_digest,0);failed(1,'timeout')
+        again(again_id,again_digest,0);failed(1,'timeout');assert runs()==2
+        if older:
+            # An earlier release looks for completed words and writes the clip
+            # back without what it does not know. The press stays used.
+            j.stop();newer,j.binary=j.binary,str(Path(older).resolve());j.start();j.wait_control_socket(j.socket)
+            j.read('input','voice','recover',json.dumps({'binding':binding,'id':again_id}))
+            j.wait(lambda:status(again_id)['phase']=='preparation_unconfirmed')
+            assert 'voice_again' not in status(again_id) and runs()==2
+            j.stop();j.binary=newer;j.start();j.wait_control_socket(j.socket)
+            for _ in range(2):failed(1,'other',None);again(again_id,again_digest,0)
+            failed(1,'other',None);assert runs()==2
         transcripts[again_digest].update(fail=False,again=True,hold=True);(j.root/'transcripts.json').write_text(json.dumps(transcripts))
         kept.rename(j.root/'aside');again(again_id,again_digest,1)
         assert status(again_id)['voice_again']['why_not']=='original_missing' and status(again_id)['voice_again']['asked']==1
@@ -197,7 +209,8 @@ print(json.dumps({'text':item['text'],'final':True}))
         done=status(again_id);assert done['text']=='Words of the second attempt.' and 'voice_again' not in done
         assert done['voice']['transcription']['audio_sha256']==again_digest and not kept.exists()
         again(again_id,again_digest,1);again(again_id,again_digest,2);assert upload(again_data,again_id)[1].json()['new_input'] is False
-        assert calls().count(again_digest)==1 and len(j.packets)==4
+        assert calls().count(again_digest)==1 and len(j.packets)==4 and runs()==3
+        if older:print('PASS an earlier Gateway between two identical requests: one call for each press; zero models.')
         # Restoring a revoked grant cannot revive an in-flight voice capture.
         data2=audio(660);digest2=register(data2,'Must not run after authority retirement',True)
         retired,r=upload(data2);assert r.status_code==200;j.wait(lambda:digest2 in calls())
@@ -738,6 +751,7 @@ print(json.dumps({'text':item['text'],'final':True}))
 
 if __name__=='__main__':
     if '--legacy-default-retention' in sys.argv[2:] or '--openai-default' in sys.argv[2:]:qualify(sys.argv[1],profile=True,default=True)
+    elif '--older' in sys.argv[2:]:qualify(sys.argv[1],older=sys.argv[sys.argv.index('--older')+1])
     elif '--openai-profile' in sys.argv[2:]:qualify(sys.argv[1],profile=True)
     elif '--archive-hold' in sys.argv[2:]:archive_hold(sys.argv[1])
     elif '--archive-legacy' in sys.argv[2:]:archive_hold(sys.argv[1],legacy=True)

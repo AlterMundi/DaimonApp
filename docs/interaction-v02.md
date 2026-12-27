@@ -323,8 +323,10 @@ when they pressed (0 the first time): it names the failure they answer. Without
 `again` the control stays what it was: the reader of a completed transcript.
 
 One press is one call at most. The Gateway compares `asked` and counts it up in
-the transaction that takes the clip. The same request again, also after a restart
-or after the new attempt failed too, answers the current status and starts
+the transaction that takes the clip. The count is that of the clip's
+`conversation_voice_again` audit rows and nowhere else, so an earlier release that
+writes the clip in between does not lose it. The same request again, also after a
+restart or after the new attempt failed too, answers the current status and starts
 nothing; another press needs the new `asked`. So a client that got no answer, or
 an error, does not know whether the attempt started: it may send the same request
 again, or read `input status ID`, and never raises `asked` by itself. A request

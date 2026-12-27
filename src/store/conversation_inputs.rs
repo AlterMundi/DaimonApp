@@ -8,6 +8,7 @@ pub(super) use portable::{
     general_earlier_original_on, general_earlier_originals_on, portable_controller_input_on,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Untrusted client media progress attached to one original, never hearing proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,9 +137,6 @@ pub struct ConversationInput {
     /// The bounded reason of that failure, for the person's own answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_failure_cause: Option<crate::voice::VoiceFailureCause>,
-    /// New transcriptions of this clip the person asked for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice_asked_again: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ConversationReply>,
     /// Text digest of an exact owned result observed at original capture.
@@ -681,6 +679,23 @@ pub(super) fn eligible_carried_on(
 /// A clip of a live session: only its own completed receipt has its words.
 pub(crate) const LIVE_RECEIPT: &str = "live_receipt_missing";
 
+const VOICE_ASKED: &str =
+    "SELECT json_extract(details_json,'$.original'),MAX(json_extract(details_json,'$.asked'))
+     FROM audit_log WHERE action='conversation_voice_again'
+     AND json_extract(details_json,'$.original') IN (SELECT value FROM json_each(?1)) GROUP BY 1";
+
+/// How many new transcriptions the person asked for, of each of these clips
+/// that has any. The audit row each claim writes is the only place of it: no
+/// writer of the document, of this or an earlier release, can lose it.
+fn voice_asked_on(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, u32>> {
+    Ok(conn
+        .prepare(VOICE_ASKED)?
+        .query_map([serde_json::to_string(ids)?], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Fixed words, for the person's client. A clip without sound is told as such:
 /// the same bytes would give the same silence.
 fn voice_again_refusal_on(
@@ -829,7 +844,9 @@ impl Store {
             doc TEXT NOT NULL,instance_id TEXT NOT NULL,created_at TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS conversation_inputs_entry ON conversation_inputs(session_id,human_id,native_thread);
             CREATE INDEX IF NOT EXISTS conversation_inputs_queued ON conversation_inputs(session_id,human_id,native_thread,instance_id)
-                WHERE phase='queued' AND retired=0;")?;
+                WHERE phase='queued' AND retired=0;
+            CREATE INDEX IF NOT EXISTS audit_log_voice_again ON audit_log(json_extract(details_json,'$.original'))
+                WHERE action='conversation_voice_again';")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS conversation_returns(
             human_id INTEGER NOT NULL,native_thread TEXT NOT NULL,source_input TEXT NOT NULL,
@@ -1832,7 +1849,6 @@ impl Store {
             voice: voice.clone(),
             voice_failure: None,
             voice_failure_cause: None,
-            voice_asked_again: None,
             reply,
             reply_text_sha256,
             playback,
@@ -1941,6 +1957,12 @@ impl Store {
         voice_again_refusal_on(&self.conn.lock().expect("store mutex poisoned"), input)
     }
 
+    /// How many new transcriptions the person asked for, of each of these clips
+    /// that has any.
+    pub fn conversation_voice_asked(&self, ids: &[&str]) -> Result<HashMap<String, u32>> {
+        voice_asked_on(&self.conn.lock().expect("store mutex poisoned"), ids)
+    }
+
     fn voice_claim(
         &self,
         human: i64,
@@ -1965,7 +1987,7 @@ impl Store {
             {
                 bail!("A new transcription requires the same voice original");
             }
-            if input.voice_asked_again.unwrap_or(0) != asked
+            if voice_asked_on(&tx, &[id])?.get(id).copied().unwrap_or(0) != asked
                 || voice_again_refusal_on(&tx, &input)?.is_some_and(|why| why != LIVE_RECEIPT)
             {
                 return Ok((input, false));
@@ -1973,7 +1995,6 @@ impl Store {
             // Asked now: a Stop of before this request does not hold it.
             input.epoch = super::stopping::admission_epoch_on(&tx, entry)?;
             let asked = asked.saturating_add(1);
-            input.voice_asked_again = Some(asked);
             tx.execute(
                 "INSERT INTO audit_log(actor_user_id,action,details_json,created_at)
                  VALUES(?1,'conversation_voice_again',?2,?3)",
@@ -4519,6 +4540,20 @@ mod tests {
             let input = store.conversation_input_read(100, key, &id).unwrap();
             store.conversation_voice_again_refusal(&input).unwrap()
         };
+        let asked = || {
+            let counts = store.conversation_voice_asked(&["other", &id]).unwrap();
+            assert!(counts.keys().all(|counted| *counted == id));
+            counts.get(&id).copied().unwrap_or(0)
+        };
+        let document = || -> String {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT doc FROM conversation_inputs WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
         let fail = |stage, class| {
             store
                 .conversation_voice_fail_diagnostic(
@@ -4554,6 +4589,8 @@ mod tests {
                 .conversation_voice_resume(100, key, &binding, &id)
                 .is_err()
         );
+        assert_eq!(asked(), 0);
+        let before = document();
         let (claimed, fresh) = again(100, &binding, &digest, 0).unwrap();
         assert!(fresh && claimed.phase == "preparing" && claimed.voice_failure.is_none());
         assert!(!again(100, &binding, &digest, 0).unwrap().1);
@@ -4561,7 +4598,19 @@ mod tests {
         fail(S::TranscriptionCommand, C::Quota);
         let failed = store.conversation_input_read(100, key, &id).unwrap();
         assert_eq!(failed.voice_failure_cause.unwrap().class, C::Quota);
-        assert_eq!(failed.voice_asked_again, Some(1));
+        assert_eq!(asked(), 1);
+        // An earlier release writes the document back without what it does not
+        // know, and a move back may bring an earlier one: the count is not there.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversation_inputs SET doc=?1 WHERE id=?2",
+                params![before, id],
+            )
+            .unwrap();
+        assert_eq!(asked(), 1);
         // The same request once more was for the failure before this one.
         let (repeated, fresh) = again(100, &binding, &digest, 0).unwrap();
         assert!(!fresh && repeated.phase == "preparation_unconfirmed");
@@ -4585,7 +4634,16 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(audit.len(), 2);
-        assert!(audit[0].contains("network") && audit[1].contains("quota"));
+        assert!(audit[0].contains("network") && audit[1].contains("network"));
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {VOICE_ASKED}"), ["[]"], |r| {
+                r.get(3)
+            })
+            .unwrap();
+        assert!(
+            plan.starts_with("SEARCH audit_log USING INDEX audit_log_voice_again"),
+            "{plan}"
+        );
     }
 
     #[test]

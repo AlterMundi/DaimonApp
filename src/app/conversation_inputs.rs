@@ -117,7 +117,10 @@ fn response(app: &App, input: &ConversationInput, fresh: bool) -> Result<Value> 
         }
     }
     decorate_recovery(app, input.human, input.entry, &input.id, &mut value)?;
-    decorate_voice(app, input, &mut value)?;
+    if input.voice.is_some() {
+        let asked = app.shared.store.conversation_voice_asked(&[&input.id])?;
+        decorate_voice(app, input, &asked, &mut value)?;
+    }
     value["continuation"] = json!(app.shared.store.conversation_continuation(
         input.human,
         input.entry,
@@ -187,7 +190,12 @@ fn decorate_recovery(
 /// A clip whose words are not written down: whether the person can ask for a
 /// new transcription, why not, and the bounded reason of the last failure.
 /// Nothing here starts one.
-fn decorate_voice(app: &App, input: &ConversationInput, value: &mut Value) -> Result<()> {
+fn decorate_voice(
+    app: &App,
+    input: &ConversationInput,
+    asked: &std::collections::HashMap<String, u32>,
+    value: &mut Value,
+) -> Result<()> {
     let Some(voice) = input.voice.as_ref().filter(|voice| {
         voice.transcription.is_none()
             && matches!(
@@ -226,7 +234,7 @@ fn decorate_voice(app: &App, input: &ConversationInput, value: &mut Value) -> Re
             })
     });
     value["voice_again"] = json!({"offered":why_not.is_none(),"why_not":why_not,
-        "asked":input.voice_asked_again.unwrap_or(0),"failure":failure});
+        "asked":asked.get(&input.id).copied().unwrap_or(0),"failure":failure});
     Ok(())
 }
 /// Where the client's upload keeps an original until its words are committed.
@@ -1005,6 +1013,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             parts.get(1) != Some(&"after"),
         )?;
         if let Some(items) = page["items"].as_array_mut() {
+            let clips: Vec<_> = items
+                .iter()
+                .filter(|item| item["voice"].is_object())
+                .filter_map(|item| item["id"].as_str())
+                .collect();
+            let asked = app.shared.store.conversation_voice_asked(&clips)?;
             for item in items {
                 if let Some(id) = item["id"].as_str().map(str::to_owned) {
                     decorate_recovery(app, human, cfg.entry(), &id, item)?;
@@ -1013,7 +1027,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                             app.shared
                                 .store
                                 .conversation_input_read(human, cfg.entry(), &id)?;
-                        decorate_voice(app, &input, item)?;
+                        decorate_voice(app, &input, &asked, item)?;
                     }
                 }
             }
@@ -2857,7 +2871,14 @@ async fn voice_submit(
         // The words would go to the engine that has the conversation now. It
         // says first whether it takes work: nothing is transcribed, and nothing
         // of the request is consumed, while it does not or cannot be asked.
-        if input.voice_asked_again.unwrap_or(0) == asked
+        let consumed = app
+            .shared
+            .store
+            .conversation_voice_asked(&[&request.id])?
+            .get(&request.id)
+            .copied()
+            .unwrap_or(0);
+        if consumed == asked
             && let Some(why) = super::new_core::takes_no_work(app, entry).await
         {
             let mut answer = response(app, &input, false)?;
