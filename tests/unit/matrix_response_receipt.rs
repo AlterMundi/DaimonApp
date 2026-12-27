@@ -22,11 +22,32 @@ fn mailbox_outcome(send: &str, parent: &str, legs: Value) -> Value {
     };
     json!({"schema":"daimon.matrix-response-outcome/v1","send_id":send,"parent_message_id":parent,
         "delivery":{"send_id":send,"state":state,"recipients":legs,"echo":null},
-        "meaning":"Native authored/receipt evidence, not model incorporation, task completion or human hearing"})
+        "meaning":"Native authored/receipt evidence, not model incorporation, task completion or human hearing",
+        "audience_complete":true})
 }
 
 fn leg(recipient: &str, state: &str, retrying: bool, error: Option<&str>) -> Value {
     json!({"recipient":recipient,"state":state,"retrying":retrying,"last_error":error})
+}
+
+/// What is known of one recipient; the list itself is sorted by recipient.
+fn leg_of<'a>(status: &'a Value, recipient: &str) -> &'a Value {
+    status["handling"]["outcome"]["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|leg| leg["recipient"] == recipient)
+        .unwrap()
+}
+
+/// What a read-only `--response-status` of a group reply records at `at`.
+fn read(s: &Store, e: SessionKey, id: &str, send: &str, report: Option<Value>, at: i64) -> Value {
+    let report = report.map(|mut r| {
+        r["audience_complete"] = json!(false);
+        r
+    });
+    s.record_matrix_response_outcome(100, e, id, send, report, false, at)
+        .unwrap()
 }
 
 #[test]
@@ -75,10 +96,7 @@ fn accepted_and_retrying_mailbox_reply_is_submitted_then_proved() {
         .matrix_response_outcome(100, e, &id, send, Some(retrying.clone()))
         .unwrap();
     assert_eq!(status["handling"]["phase"], "submitted");
-    assert_eq!(
-        status["handling"]["outcome"]["recipients"][0]["last_error"],
-        "no_route"
-    );
+    assert_eq!(leg_of(&status, "peer@medusa")["last_error"], "no_route");
     let delivered = mailbox_outcome(
         send,
         &id,
@@ -88,15 +106,13 @@ fn accepted_and_retrying_mailbox_reply_is_submitted_then_proved() {
         ]),
     );
     assert_eq!(
-        s.matrix_response_inspection(100, e, &id, send, Some(delivered))
-            .unwrap()["handling"]["phase"],
+        read(&s, e, &id, send, Some(delivered), 0)["handling"]["phase"],
         "recipient_copy_proved"
     );
     // Neither an older report nor a missing one takes the proof back.
     for later in [Some(retrying), None] {
         assert_eq!(
-            s.matrix_response_inspection(100, e, &id, send, later)
-                .unwrap()["handling"]["phase"],
+            read(&s, e, &id, send, later, 0)["handling"]["phase"],
             "recipient_copy_proved"
         );
     }
@@ -156,12 +172,10 @@ fn uncertain_mailbox_reply_settles_from_the_read_only_receipt_check() {
     )
     .unwrap();
     assert_eq!(status["handling"]["phase"], "uncertain");
-    let settled = s
-        .matrix_response_inspection(100, e, &id, send, Some(delivered))
-        .unwrap();
+    let settled = read(&s, e, &id, send, Some(delivered), deadline);
     // Without the initial send answer, a group reply stays submitted (never proved).
     assert_eq!(settled["handling"]["phase"], "submitted");
-    assert_eq!(settled["handling"]["receipt_terminal"], true);
+    assert_eq!(settled["handling"]["receipt_done"], "audience_unknown");
     assert_eq!(settled["handling"]["outcome"]["audience_complete"], false);
     assert_eq!(
         call(&s, e, &owner, reply(&id, &revision)).unwrap()["submit"],
@@ -179,12 +193,11 @@ fn inspect_while_submitting_never_proves_group_reply() {
         &id,
         json!([leg("peer@medusa", "entregado", false, None)]),
     );
-    let status = s
-        .matrix_response_inspection(100, e, &id, send, Some(delivered))
-        .unwrap();
+    let status = read(&s, e, &id, send, Some(delivered), 0);
     assert_eq!(status["handling"]["phase"], "submitted");
     assert_eq!(status["handling"]["outcome"]["audience_complete"], false);
-    assert_eq!(status["handling"]["receipt_terminal"], true);
+    // The send may still commit others: it is not settled.
+    assert!(status["handling"]["receipt_done"].is_null());
 }
 
 fn retain_direct(
@@ -254,7 +267,7 @@ fn legacy_failed_preserved_when_later_inspect_omits_it() {
         .matrix_response_outcome(100, e, &id, send, Some(initial))
         .unwrap();
     assert_eq!(first["handling"]["phase"], "submitted");
-    assert_eq!(first["handling"]["receipt_terminal"], true);
+    assert_eq!(first["handling"]["receipt_done"], "all_terminal");
     assert_eq!(first["handling"]["outcome"]["audience_complete"], true);
     assert_eq!(first["handling"]["outcome"]["failed_count"], 1);
     // Later inspect only reconstructs committed mailbox rows and omits legacy_*.
@@ -263,11 +276,9 @@ fn legacy_failed_preserved_when_later_inspect_omits_it() {
         &id,
         json!([leg("peer@medusa", "entregado", false, None)]),
     );
-    let second = s
-        .matrix_response_outcome(100, e, &id, send, Some(inspect_only))
-        .unwrap();
+    let second = read(&s, e, &id, send, Some(inspect_only), 0);
     assert_eq!(second["handling"]["phase"], "submitted");
-    assert_eq!(second["handling"]["receipt_terminal"], true);
+    assert_eq!(second["handling"]["receipt_done"], "all_terminal");
     assert_eq!(second["handling"]["outcome"]["audience_complete"], true);
     assert_eq!(second["handling"]["outcome"]["failed_count"], 1);
     assert_eq!(
@@ -277,10 +288,7 @@ fn legacy_failed_preserved_when_later_inspect_omits_it() {
             .len(),
         2
     );
-    assert_eq!(
-        second["handling"]["outcome"]["recipients"][1]["state"],
-        "legacy_failed"
-    );
+    assert_eq!(leg_of(&second, &legacy_peer)["state"], "legacy_failed");
     let selection = s
         .matrix_inbox_selection(100, e, owner.source.clone(), &owner.channel_id)
         .unwrap();
@@ -307,11 +315,12 @@ fn partial_commit_without_initial_send_answer_is_never_proved() {
         &id,
         json!([leg("first@medusa", "entregado", false, None)]),
     );
-    let status = s
-        .matrix_response_outcome(100, e, &id, send, Some(one_committed))
-        .unwrap();
+    let deadline = intent["effect_not_after_ms"].as_i64().unwrap();
+    let early = read(&s, e, &id, send, Some(one_committed.clone()), deadline - 1);
+    assert!(early["handling"]["receipt_done"].is_null());
+    let status = read(&s, e, &id, send, Some(one_committed), deadline);
     assert_eq!(status["handling"]["phase"], "submitted");
-    assert_eq!(status["handling"]["receipt_terminal"], true);
+    assert_eq!(status["handling"]["receipt_done"], "audience_unknown");
     assert_eq!(status["handling"]["outcome"]["audience_complete"], false);
     assert!(
         status["handling"]["outcome"]["observation"]
@@ -322,7 +331,6 @@ fn partial_commit_without_initial_send_answer_is_never_proved() {
     let selection = s
         .matrix_inbox_selection(100, e, owner.source.clone(), &owner.channel_id)
         .unwrap();
-    let deadline = intent["effect_not_after_ms"].as_i64().unwrap();
     assert_eq!(
         claim_response_receipt_on(&s.conn.lock().unwrap(), &selection, deadline).unwrap(),
         None
@@ -330,7 +338,7 @@ fn partial_commit_without_initial_send_answer_is_never_proved() {
 }
 
 #[test]
-fn substituted_recipient_is_refused() {
+fn a_report_naming_somebody_else_is_never_a_proof() {
     let (_f, s, e, owner, id, revision) = setup();
     let prepared = call(&s, e, &owner, reply(&id, &revision)).unwrap();
     let send = prepared["intent"]["send_id"].as_str().unwrap();
@@ -355,16 +363,25 @@ fn substituted_recipient_is_refused() {
             leg("other@host", "entregado", false, None)
         ]),
     );
-    assert!(
-        s.matrix_response_outcome(100, e, &id, send, Some(substituted))
-            .is_err()
+    read(&s, e, &id, send, Some(substituted), 0);
+    let delivered = json!([
+        leg("peer@medusa", "entregado", false, None),
+        leg("other@host", "entregado", false, None)
+    ]);
+    read(
+        &s,
+        e,
+        &id,
+        send,
+        Some(mailbox_outcome(send, &id, delivered)),
+        0,
     );
     let status = call(&s, e, &owner, Command::Status { message_id: id }).unwrap();
     assert_eq!(status["handling"]["phase"], "submitted");
-    assert_eq!(
-        status["handling"]["outcome"]["recipients"][0]["recipient"],
-        "peer@medusa"
-    );
+    let outcome = &status["handling"]["outcome"];
+    assert_eq!(outcome["reports_conflict"], true);
+    assert_eq!(outcome["recipient_count"], 2);
+    assert!(!outcome.to_string().contains("intruder"));
 }
 
 #[test]
@@ -381,16 +398,14 @@ fn missing_initial_audience_stays_submitted_and_warns_incomplete() {
         &id,
         json!([leg("peer@medusa", "enviado", true, Some("no_route"))]),
     );
-    let mid = s
-        .matrix_response_outcome(100, e, &id, send, Some(retrying))
-        .unwrap();
+    let deadline = intent["effect_not_after_ms"].as_i64().unwrap();
+    let mid = read(&s, e, &id, send, Some(retrying), deadline);
     assert_eq!(mid["handling"]["phase"], "submitted");
     assert_eq!(mid["handling"]["outcome"]["audience_complete"], false);
-    assert_ne!(mid["handling"]["receipt_terminal"], true);
+    assert!(mid["handling"]["receipt_done"].is_null());
     let selection = s
         .matrix_inbox_selection(100, e, owner.source.clone(), &owner.channel_id)
         .unwrap();
-    let deadline = intent["effect_not_after_ms"].as_i64().unwrap();
     assert!(
         claim_response_receipt_on(&s.conn.lock().unwrap(), &selection, deadline)
             .unwrap()
@@ -401,12 +416,10 @@ fn missing_initial_audience_stays_submitted_and_warns_incomplete() {
         &id,
         json!([leg("peer@medusa", "entregado", false, None)]),
     );
-    let settled = s
-        .matrix_response_outcome(100, e, &id, send, Some(delivered))
-        .unwrap();
+    let settled = read(&s, e, &id, send, Some(delivered), deadline);
     assert_eq!(settled["handling"]["phase"], "submitted");
     assert_eq!(settled["handling"]["outcome"]["audience_complete"], false);
-    assert_eq!(settled["handling"]["receipt_terminal"], true);
+    assert_eq!(settled["handling"]["receipt_done"], "audience_unknown");
     assert!(
         settled["handling"]["outcome"]["observation"]
             .as_str()
@@ -449,15 +462,6 @@ fn single_recipient_direct_reply_proves_and_refuses_extra_or_substituted() {
         .unwrap();
     assert_eq!(first["handling"]["phase"], "submitted");
     assert_eq!(first["handling"]["outcome"]["audience_complete"], true);
-    let substituted = mailbox_outcome(
-        send,
-        &id,
-        json!([leg("other@host", "entregado", false, None)]),
-    );
-    assert!(
-        s.matrix_response_outcome(100, e, &id, send, Some(substituted))
-            .is_err()
-    );
     let delivered = mailbox_outcome(
         send,
         &id,
@@ -468,6 +472,16 @@ fn single_recipient_direct_reply_proves_and_refuses_extra_or_substituted() {
         .unwrap();
     assert_eq!(proved["handling"]["phase"], "recipient_copy_proved");
     assert_eq!(proved["handling"]["outcome"]["audience_complete"], true);
+    let substituted = mailbox_outcome(
+        send,
+        &id,
+        json!([leg("other@host", "entregado", false, None)]),
+    );
+    let conflict = s
+        .matrix_response_outcome(100, e, &id, send, Some(substituted))
+        .unwrap();
+    assert_eq!(conflict["handling"]["phase"], "submitted");
+    assert_eq!(conflict["handling"]["outcome"]["reports_conflict"], true);
 }
 
 #[test]
@@ -556,7 +570,7 @@ fn failure_beyond_eighth_leg_is_counted_stops_refresh_and_frees_capacity() {
         .matrix_response_outcome(100, e, &id, send, Some(report))
         .unwrap();
     assert_eq!(status["handling"]["phase"], "submitted");
-    assert_eq!(status["handling"]["receipt_terminal"], true);
+    assert_eq!(status["handling"]["receipt_done"], "all_terminal");
     let outcome = &status["handling"]["outcome"];
     assert_eq!(outcome["recipients"].as_array().unwrap().len(), 8);
     assert_eq!(outcome["more_recipients"], true);
@@ -645,4 +659,129 @@ fn failure_beyond_eighth_leg_is_counted_stops_refresh_and_frees_capacity() {
         inspected["status"]["handling"]["outcome"]["failed_count"],
         1
     );
+}
+
+/// Every order in which the send's answer and reads of it can be recorded ends
+/// in the same state: who got it, who refused, whether it is settled.
+#[test]
+fn the_order_of_the_reports_changes_nothing() {
+    use super::super::inbox::claim_response_receipt_on;
+
+    let a = |state, retrying| leg("a@medusa", state, retrying, None);
+    let b = |state, retrying| leg("b@medusa", state, retrying, None);
+    let old =
+        json!({"recipient": format!("dm:being:v1:{}", "C".repeat(43)), "state": "legacy_failed"});
+    let (sent, fallo, entregado) = ("enviado", "fallo", "entregado");
+    // The send's answer (None: it was lost), the reads, and what they come to.
+    let cases = [
+        // A read before the send returned saw one recipient; the other one is pending.
+        (
+            Some(json!([a(entregado, false), b(sent, true)])),
+            vec![Some(json!([a(entregado, false)])), None],
+            ("submitted", Value::Null, 1, 0, 1),
+        ),
+        // A pending view older than the refusal, and one older than the proof.
+        (
+            Some(json!([a(sent, true), b(sent, true)])),
+            vec![
+                Some(json!([a(fallo, false), b(sent, true)])),
+                Some(json!([a(sent, true), b(entregado, false)])),
+                Some(json!([a(sent, true)])),
+            ],
+            ("submitted", json!("all_terminal"), 1, 1, 0),
+        ),
+        // The reads never name the one on the replaced channel.
+        (
+            Some(json!([a(sent, true), old])),
+            vec![
+                Some(json!([a(sent, true)])),
+                Some(json!([a(entregado, false)])),
+            ],
+            ("submitted", json!("all_terminal"), 1, 1, 0),
+        ),
+        (
+            Some(json!([a(sent, true), b(sent, true)])),
+            vec![
+                Some(json!([a(entregado, false)])),
+                Some(json!([a(entregado, false), b(entregado, false)])),
+                None,
+            ],
+            ("recipient_copy_proved", json!("all_terminal"), 2, 0, 0),
+        ),
+        // Somebody the send did not address: never a proof, whoever comes first.
+        (
+            Some(json!([a(sent, true)])),
+            vec![
+                Some(json!([a(entregado, false), b(entregado, false)])),
+                Some(json!([a(entregado, false)])),
+            ],
+            ("submitted", json!("all_terminal"), 1, 0, 0),
+        ),
+        // Without the send's answer nothing is proved, and it says why it stops.
+        (
+            None,
+            vec![
+                Some(json!([a(sent, true)])),
+                Some(json!([a(entregado, false), b(entregado, false)])),
+                Some(json!([b(sent, true)])),
+            ],
+            ("submitted", json!("audience_unknown"), 2, 0, 0),
+        ),
+    ];
+    let mut orders = 0;
+    for (answer, reads, (phase, done, delivered, failed, pending)) in cases {
+        let mut reports = vec![(true, answer)];
+        reports.extend(reads.into_iter().map(|read| (false, read)));
+        for order in permutations(reports.len()) {
+            let (_f, s, e, owner, id, revision) = setup();
+            let prepared = call(&s, e, &owner, reply(&id, &revision)).unwrap();
+            let intent = &prepared["intent"];
+            let send = intent["send_id"].as_str().unwrap();
+            let deadline = intent["effect_not_after_ms"].as_i64().unwrap();
+            let mut status = Value::Null;
+            // Each report twice: joining it again changes nothing.
+            for &at in order.iter().chain(&order) {
+                let (from_send, legs) = &reports[at];
+                let report = legs.clone().map(|legs| mailbox_outcome(send, &id, legs));
+                status = if *from_send {
+                    s.record_matrix_response_outcome(100, e, &id, send, report, true, deadline)
+                        .unwrap()
+                } else {
+                    read(&s, e, &id, send, report, deadline)
+                };
+            }
+            let handling = &status["handling"];
+            let outcome = &handling["outcome"];
+            assert_eq!(handling["phase"], phase, "{order:?}");
+            assert_eq!(handling["receipt_done"], done, "{order:?}");
+            assert_eq!(outcome["delivered_count"], delivered, "{order:?}");
+            assert_eq!(outcome["failed_count"], failed, "{order:?}");
+            assert_eq!(outcome["pending_count"], pending, "{order:?}");
+            // It is checked again exactly while somebody is pending.
+            let selection = s
+                .matrix_inbox_selection(100, e, owner.source.clone(), &owner.channel_id)
+                .unwrap();
+            let claimed =
+                claim_response_receipt_on(&s.conn.lock().unwrap(), &selection, deadline).unwrap();
+            assert_eq!(claimed.is_some(), pending > 0, "{order:?}");
+            orders += 1;
+        }
+    }
+    assert_eq!(orders, 6 + 24 + 6 + 24 + 6 + 24);
+}
+
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![vec![]];
+    }
+    permutations(n - 1)
+        .into_iter()
+        .flat_map(|rest| {
+            (0..n).map(move |at| {
+                let mut order = rest.clone();
+                order.insert(at, n - 1);
+                order
+            })
+        })
+        .collect()
 }

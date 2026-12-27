@@ -74,10 +74,11 @@ fn status(conn: &Connection, human: i64, entry: SessionKey, id: &str) -> Result<
             .context("Native original unavailable")?;
     let mut handling =
         load(conn, human, session, id)?.unwrap_or_else(|| json!({"phase":"pending"}));
-    let audience_complete = handling["_mailbox_audience"].is_array();
+    let facts = handling["_mailbox"].clone();
+    let audience_complete = facts["audience"].is_array();
     if let Some(fields) = handling.as_object_mut() {
         fields.remove("_receipt_checks");
-        fields.remove("_mailbox_audience");
+        fields.remove("_mailbox");
     }
     if handling["intent"].is_object() {
         let intent = &handling["intent"];
@@ -100,24 +101,23 @@ fn status(conn: &Connection, human: i64, entry: SessionKey, id: &str) -> Result<
                 .filter(|l| matches!(l["state"].as_str(), Some("fallo" | "legacy_failed")))
                 .count();
             let pending = all_legs.iter().filter(|l| l["state"] == "enviado").count();
-            let all_terminal = !all_legs.is_empty() && all_legs.iter().all(leg_terminal);
-            let observation = if !audience_complete {
-                if all_terminal && failed > 0 {
-                    "Group mailbox delivery report without the initial send's complete audience: this report may not name every recipient, so delivery is not proved. Every observed leg is terminal (terminal refusal recorded; nothing is retrying); not model uptake, task completion or human hearing"
-                } else if all_terminal {
-                    "Group mailbox delivery report without the initial send's complete audience: this report may not name every recipient, so delivery is not proved. Every observed leg is terminal (nothing is retrying); not model uptake, task completion or human hearing"
-                } else {
-                    "Group mailbox delivery report without the initial send's complete audience: this report may not name every recipient, so delivery is not proved; entregado is the recipient mailbox's signed commit, enviado is committed here and still being delivered, fallo a terminal refusal; not model uptake, task completion or human hearing"
-                }
-            } else if handling["phase"] == "recipient_copy_proved" {
-                "Group mailbox delivery report over the complete send audience: every recipient mailbox signed commit (entregado); not model uptake, task completion or human hearing"
-            } else if all_terminal && failed > 0 {
-                "Group mailbox delivery report over the complete send audience: every leg is terminal (not all delivered; terminal refusal recorded; nothing is retrying); not model uptake, task completion or human hearing"
-            } else if all_terminal {
-                "Group mailbox delivery report over the complete send audience: every leg is terminal (not all delivered; nothing is retrying); not model uptake, task completion or human hearing"
+            let scope = if facts["conflict"] == true {
+                "Group mailbox delivery reports of this send contradict each other about who it was for, so delivery is not proved"
+            } else if audience_complete {
+                "Group mailbox delivery report over the complete send audience"
             } else {
-                "Group mailbox delivery report over the complete send audience: entregado is the recipient mailbox's signed commit, enviado is committed here and still being delivered, fallo a terminal refusal; not model uptake, task completion or human hearing"
+                "Group mailbox delivery report without the send's own answer: it may not name every recipient, so delivery is not proved"
             };
+            let rest = match handling["receipt_done"].as_str() {
+                Some("all_terminal") => "nothing is retrying",
+                Some(_) => {
+                    "no further check is made; it is not known whether a recipient is missing"
+                }
+                None => "a recipient still pending is checked again",
+            };
+            let observation = format!(
+                "{scope}. entregado is the recipient mailbox's signed commit, enviado is committed here and still being delivered, fallo or legacy_failed a terminal refusal; {rest}. Not model uptake, task completion or human hearing"
+            );
             json!({
                 "mailbox_state": native["state"],
                 "recipients": legs,
@@ -127,7 +127,7 @@ fn status(conn: &Connection, human: i64, entry: SessionKey, id: &str) -> Result<
                 "failed_count": failed,
                 "pending_count": pending,
                 "audience_complete": audience_complete,
-                "receipt_terminal": all_terminal,
+                "reports_conflict": facts["conflict"] == true,
                 "observation": observation
             })
         } else {
@@ -266,106 +266,116 @@ fn validate_mailbox_delivery(delivery: &Value, intent: &Value) -> Result<()> {
     }
     Ok(())
 }
-/// Merges one validated mailbox report over the retained audience/legs.
-/// `recipient_copy_proved` requires complete audience evidence (direct parent
-/// or the send's own `--respond` answer) and every leg `entregado`.
-fn merge_mailbox_outcome(
-    previous: &mut Value,
-    result: Value,
-    from_send: bool,
-) -> Result<(bool, bool, Value)> {
-    validate_mailbox_delivery(&result["delivery"], &previous["intent"])?;
-    let direct = direct_parent(&previous["intent"]);
-    let send_answer =
-        from_send && previous["phase"] == "submitting" && previous["outcome"].is_null();
-    let reported_complete = match result.get("audience_complete") {
-        None => None,
-        Some(Value::Bool(b)) => Some(*b),
-        Some(_) => bail!("Invalid owner-host response receipt"),
+/// The one order between two reports of a recipient. The greater one is kept,
+/// so a late or repeated report never takes back a proof or a refusal.
+fn leg_order(leg: &Value) -> (u8, String) {
+    let rank = match leg["state"].as_str() {
+        Some("entregado") => 3,
+        Some("fallo") => 2,
+        Some("enviado") => 0,
+        _ => 1, // legacy_*
     };
+    (rank, leg.to_string())
+}
+/// Joins one mailbox report to what was observed before. Only facts are kept:
+/// the state of each recipient, and in `_mailbox` who the whole audience is
+/// (only the send's own complete answer tells, whenever it arrives; a direct
+/// reply has the one recipient of its parent), whether a report named somebody
+/// else, and whether a read was made after the send's deadline. The result is
+/// the same in whatever order the reports arrive, also repeated.
+fn join_mailbox_report(
+    handling: &mut Value,
+    mut report: Value,
+    from_send: bool,
+    now_ms: i64,
+) -> Result<()> {
+    validate_mailbox_delivery(&report["delivery"], &handling["intent"])?;
+    let complete = report
+        .as_object_mut()
+        .and_then(|fields| fields.remove("audience_complete"))
+        .and_then(|complete| complete.as_bool())
+        .context("Invalid owner-host response receipt")?;
     anyhow::ensure!(
-        reported_complete != Some(true) || direct || send_answer,
+        !complete || from_send || direct_parent(&handling["intent"]),
         "Invalid owner-host response receipt"
     );
-    let incoming_legs = result["delivery"]["recipients"]
+    let legs = |delivery: &Value| delivery["recipients"].as_array().cloned();
+    let incoming = legs(&report["delivery"]).unwrap_or_default();
+    let named = |leg: &Value| leg["recipient"].clone();
+    let facts = &handling["_mailbox"];
+    let audience: Option<Vec<Value>> = facts["audience"]
         .as_array()
-        .context("Invalid owner-host mailbox delivery report")?;
-    let audience: Option<Vec<String>> =
-        if let Some(existing) = previous["_mailbox_audience"].as_array() {
-            let known: Vec<String> = existing
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            anyhow::ensure!(
-                incoming_legs.iter().all(|leg| {
-                    leg["recipient"]
-                        .as_str()
-                        .is_some_and(|r| known.iter().any(|k| k == r))
-                }),
-                "Invalid owner-host mailbox delivery report"
-            );
-            Some(known)
-        } else if direct || (send_answer && reported_complete != Some(false)) {
-            let list: Vec<String> = incoming_legs
-                .iter()
-                .filter_map(|l| l["recipient"].as_str().map(str::to_owned))
-                .collect();
-            previous["_mailbox_audience"] = json!(list);
-            Some(list)
-        } else {
-            None
-        };
-    let mut incoming_map: std::collections::BTreeMap<&str, &Value> = incoming_legs
-        .iter()
-        .filter_map(|leg| leg["recipient"].as_str().map(|r| (r, leg)))
-        .collect();
-    let merged = if let Some(prev_legs) = previous["outcome"]["delivery"]["recipients"].as_array() {
-        let mut merged = Vec::new();
-        for prev_leg in prev_legs {
-            let Some(r) = prev_leg["recipient"].as_str() else {
-                continue;
-            };
-            if let Some(new_leg) = incoming_map.remove(r) {
-                if prev_leg["state"] == "entregado" && new_leg["state"] != "entregado" {
-                    merged.push(prev_leg.clone());
-                } else {
-                    merged.push(new_leg.clone());
-                }
-            } else {
-                merged.push(prev_leg.clone());
-            }
+        .cloned()
+        .or_else(|| complete.then(|| incoming.iter().map(named).collect()));
+    let late_read = facts["late_read"] == true
+        || handling["intent"]["effect_not_after_ms"]
+            .as_i64()
+            .is_some_and(|deadline| deadline <= now_ms);
+    let mut conflict = facts["conflict"] == true;
+    let mut seen = std::collections::BTreeMap::<String, Value>::new();
+    for leg in legs(&handling["outcome"]["delivery"])
+        .unwrap_or_default()
+        .into_iter()
+        .chain(incoming)
+    {
+        if audience.as_ref().is_some_and(|a| !a.contains(&named(&leg))) {
+            conflict = true;
+            continue;
         }
-        for leg in incoming_legs {
-            if let Some(r) = leg["recipient"].as_str()
-                && incoming_map.remove(r).is_some()
-            {
-                merged.push(leg.clone());
-            }
+        let kept = seen.entry(named(&leg).to_string()).or_insert(leg.clone());
+        if leg_order(&leg) > leg_order(kept) {
+            *kept = leg;
         }
-        merged
-    } else {
-        incoming_legs.clone()
-    };
+    }
+    let seen = seen.into_values().collect::<Vec<_>>();
     anyhow::ensure!(
-        !merged.is_empty() && merged.len() <= 256,
+        !seen.is_empty() && seen.len() <= 256,
         "Invalid owner-host mailbox delivery report"
     );
-    let mut stored = result;
-    if let Some(obj) = stored.as_object_mut() {
-        obj.remove("audience_complete");
-    }
-    stored["delivery"]["recipients"] = Value::Array(merged.clone());
-    stored["delivery"]["state"] = json!(derived_mailbox_state(&merged));
-    if stored["delivery"]["echo"].is_null() && previous["outcome"]["delivery"]["echo"].is_object() {
-        stored["delivery"]["echo"] = previous["outcome"]["delivery"]["echo"].clone();
+    report["delivery"]["state"] = json!(derived_mailbox_state(&seen));
+    report["delivery"]["recipients"] = Value::Array(seen);
+    if report["delivery"]["echo"].is_null() {
+        report["delivery"]["echo"] = handling["outcome"]["delivery"]["echo"].clone();
     }
     anyhow::ensure!(
-        serde_json::to_vec(&stored)?.len() <= 65536,
+        serde_json::to_vec(&report)?.len() <= 65536,
         "Invalid owner-host response receipt"
     );
-    let proved = audience.is_some() && merged.iter().all(|leg| leg["state"] == "entregado");
-    let all_terminal = merged.iter().all(leg_terminal);
-    Ok((proved, all_terminal, stored))
+    handling["_mailbox"] =
+        json!({"audience": audience, "conflict": conflict, "late_read": late_read});
+    handling["outcome"] = report;
+    // What the queries select by. Computed from the facts at each join, and
+    // never asked before accepting a report.
+    let (phase, done) = mailbox_view(handling);
+    handling["phase"] = json!(phase);
+    handling["receipt_done"] = json!(done);
+    Ok(())
+}
+/// The phase the facts of a mailbox reply come to, and why its receipt is not
+/// read again, if it is not.
+fn mailbox_view(handling: &Value) -> (&'static str, Option<&'static str>) {
+    let facts = &handling["_mailbox"];
+    let known = facts["audience"].is_array();
+    let legs = handling["outcome"]["delivery"]["recipients"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let proved = known
+        && facts["conflict"] != true
+        && !legs.is_empty()
+        && legs.iter().all(|leg| leg["state"] == "entregado");
+    let done = match legs.iter().all(leg_terminal) {
+        true if known => Some("all_terminal"),
+        // The send commits no other recipient after its own deadline.
+        true if facts["late_read"] == true => Some("audience_unknown"),
+        _ => None,
+    };
+    let phase = if proved {
+        "recipient_copy_proved"
+    } else {
+        "submitted"
+    };
+    (phase, done)
 }
 /// A separate mutable outgoing projection; never changes an incoming offer revision.
 pub(in crate::store) fn presentation_on(
@@ -546,7 +556,7 @@ impl Store {
              WHERE entry_session=?1 AND handling IS NOT NULL
                AND json_type(handling,'$.intent')='object'
                AND json_extract(handling,'$.phase')!='recipient_copy_proved'
-               AND COALESCE(json_extract(handling,'$.receipt_terminal'),0)!=1",
+               AND json_extract(handling,'$.receipt_done') IS NULL",
             [session],
             |r| r.get(0),
         )?;
@@ -582,7 +592,8 @@ impl Store {
         send: &str,
         outcome: Option<Value>,
     ) -> Result<Value> {
-        self.record_matrix_response_outcome(human, entry, id, send, outcome, true)
+        let now = chrono::Utc::now().timestamp_millis();
+        self.record_matrix_response_outcome(human, entry, id, send, outcome, true, now)
     }
     /// Read-only inspection outcome (`--response-status`). It never supplies a
     /// group send's initial complete audience, even if the send crashed while
@@ -595,8 +606,10 @@ impl Store {
         send: &str,
         outcome: Option<Value>,
     ) -> Result<Value> {
-        self.record_matrix_response_outcome(human, entry, id, send, outcome, false)
+        let now = chrono::Utc::now().timestamp_millis();
+        self.record_matrix_response_outcome(human, entry, id, send, outcome, false, now)
     }
+    #[allow(clippy::too_many_arguments)]
     fn record_matrix_response_outcome(
         &self,
         human: i64,
@@ -605,6 +618,7 @@ impl Store {
         send: &str,
         outcome: Option<Value>,
         from_send: bool,
+        now_ms: i64,
     ) -> Result<Value> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -625,13 +639,13 @@ impl Store {
                     && serde_json::to_vec(&result)?.len() <= 65536,
                 "Invalid owner-host response receipt"
             );
-            let (proved, terminal, stored) = if mailbox_report(delivery) {
+            if mailbox_report(delivery) {
                 anyhow::ensure!(
                     previous["outcome"].is_null()
                         || mailbox_report(&previous["outcome"]["delivery"]),
                     "Invalid owner-host response receipt"
                 );
-                merge_mailbox_outcome(&mut previous, result, from_send)?
+                join_mailbox_report(&mut previous, result, from_send, now_ms)?;
             } else {
                 let intent = &previous["intent"];
                 let parent = &intent["parent"];
@@ -662,25 +676,16 @@ impl Store {
                     .unwrap_or_default();
                 let proved =
                     !peers.is_empty() && peers.iter().all(|p| p["receiving_copy"] == "proved");
-                (proved, false, result)
-            };
-            if previous["phase"] != "recipient_copy_proved" || proved {
-                previous["phase"] = json!(if proved {
-                    "recipient_copy_proved"
-                } else {
-                    "submitted"
-                });
-                previous["outcome"] = stored;
-                if terminal {
-                    previous["receipt_terminal"] = json!(true);
-                } else if let Some(fields) = previous.as_object_mut() {
-                    fields.remove("receipt_terminal");
+                if previous["phase"] != "recipient_copy_proved" || proved {
+                    previous["phase"] = json!(if proved {
+                        "recipient_copy_proved"
+                    } else {
+                        "submitted"
+                    });
+                    previous["outcome"] = result;
                 }
             }
-        } else if !matches!(
-            previous["phase"].as_str(),
-            Some("submitted" | "recipient_copy_proved")
-        ) {
+        } else if previous["outcome"].is_null() {
             previous["phase"] = json!("uncertain");
         }
         if previous != original {
