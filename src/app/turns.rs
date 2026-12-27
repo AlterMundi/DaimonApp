@@ -615,6 +615,12 @@ pub(super) async fn process_turn(
     let controller_hint = controller_request.runtime_instructions;
 
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let mut steers = super::unsent::SteerInbox::new(
+        steer_rx,
+        shared.clone(),
+        queued.request.session_key,
+        turn_id,
+    );
     let steered_files = Arc::new(SteeredFiles::default());
     if queued.request.review_mode.is_none() {
         let active = ActiveTurnSteerHandle {
@@ -1124,7 +1130,7 @@ pub(super) async fn process_turn(
     };
     let run =
         runner
-            .run_turn(&session, &runtime_request, cancel.clone(), steer_rx, {
+            .run_turn(&session, &runtime_request, cancel.clone(), steers.receiver(), {
                 let sink = sink.clone();
                 let shared = shared.clone();
                 let approval_cancel = cancel.clone();
@@ -1654,6 +1660,7 @@ pub(super) async fn process_turn(
     } else {
         run.await
     };
+    drop(steers);
     if let Some(task) = arbiter_deadline {
         task.abort();
     }

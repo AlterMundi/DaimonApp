@@ -1359,6 +1359,12 @@ whose sending is uncertain holds nothing back and is not repeated. A file or a
 voice note sent in Telegram takes longer to prepare and does not hold back the
 text sent meanwhile; the notice about queued files tells the person so.
 
+What a Codex turn was offered and never read was never sent, for example when it
+fails while it opens its session. It returns to its place in the queue and runs
+once, also when its receipt timed out meanwhile; the turn's own first input stays
+retained as known unsent. What the turn did read keeps the outcome the harness
+reports, or stays uncertain and is never repeated.
+
 `#Name /interrupt` selects that listener-owned turn only. `/interaction` displays
 transport state and instruction IDs. `/interaction cancel ID` withdraws only
 known-unsent input; `/interaction retry ID` selects retained known-unsent input

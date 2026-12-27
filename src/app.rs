@@ -118,6 +118,7 @@ mod topic_publications;
 mod tribu;
 mod turns;
 mod unopened;
+mod unsent;
 mod voice;
 mod workflows;
 mod workspace_migration;
@@ -3958,7 +3959,7 @@ impl App {
                 .original_place(&OriginalId::Telegram(id))?,
             None => None,
         };
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, mut response_rx) = oneshot::channel();
         {
             // Whether it may join, and its place in the turn's channel, are
             // one decision under the lock the app's originals take too.
@@ -4031,7 +4032,7 @@ impl App {
 
         // An unconfirmed acknowledgement must not block later topic controls.
         // Timing out never authorizes replay of an input already transmitted.
-        let response = tokio::time::timeout(Duration::from_secs(10), response_rx).await;
+        let response = tokio::time::timeout(Duration::from_secs(10), &mut response_rx).await;
         match response {
             Ok(Ok(Ok(_))) => {
                 if let Some(id) = update_id {
@@ -4064,12 +4065,62 @@ impl App {
             Ok(Ok(Err(CodexSteerError::Undetermined(_)))) | Ok(Err(_)) | Err(_) => {
                 if let Some(id) = update_id {
                     self.shared.store.mark_update_steer_undetermined(id)?;
+                    if response.is_err() {
+                        let request = TurnRequest {
+                            session_key,
+                            from_user_id,
+                            prompt: text.to_owned(),
+                            runtime_instructions: None,
+                            attachments: attachments.to_vec(),
+                            review_mode: None,
+                            override_search_mode: None,
+                        };
+                        let app = self.clone();
+                        tokio::spawn(HUMAN_UPDATE_ID.scope(id, async move {
+                            app.queue_if_never_sent(id, request, active, response_rx)
+                                .await;
+                        }));
+                    }
                 }
                 self.send_status(session_key.chat_id,
                     Some(session_key.thread_id).filter(|value| *value != 0),
                     "Your message is retained while Codex acceptance is being checked. I will reconcile confirmed receipts and recover completed replies automatically. Do not resend it; /status shows native observation and Telegram delivery separately.").await?;
                 Ok(true)
             }
+        }
+    }
+
+    /// A Telegram steer without a receipt in time stays undetermined, unless
+    /// the turn ends without having read it: it then takes its place in the
+    /// queue.
+    async fn queue_if_never_sent(
+        &self,
+        update: i64,
+        request: TurnRequest,
+        active: ActiveTurnSteerHandle,
+        receipt: oneshot::Receiver<crate::codex::CodexSteerResponse>,
+    ) {
+        let Ok(Err(CodexSteerError::Rejected(_))) = receipt.await else {
+            return;
+        };
+        let store = &self.shared.store;
+        let client = format!("telegram:{update}");
+        if let Err(error) = store
+            .steers_never_sent(active.turn_id, &[&client])
+            .and_then(|()| store.reject_update_steer(update))
+        {
+            tracing::warn!(%error, "A Telegram message never sent stays undetermined");
+            return;
+        }
+        active.attachments.release(&request.attachments);
+        let kind = if request.session_key.chat_id > 0 {
+            "private"
+        } else {
+            "supergroup"
+        };
+        if let Err(error) = self.enqueue_turn(request, kind).await {
+            tracing::warn!(%error, "A Telegram message never sent could not be queued again");
+            let _ = self.shared.store.finish_update_dispatch(update, false);
         }
     }
 

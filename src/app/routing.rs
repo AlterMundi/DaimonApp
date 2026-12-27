@@ -3661,6 +3661,51 @@ pub(super) fn started(
     Ok(())
 }
 
+/// The instructions `unsent` were offered to turn `local`, which never read
+/// them. They wait in the topic's queue again, each at its own place, also one
+/// whose receipt timed out meanwhile; `finish_execution` starts the first.
+pub(super) fn requeue_unsent(
+    shared: &AppShared,
+    key: SessionKey,
+    local: i64,
+    unsent: &[&str],
+) -> Result<()> {
+    let Some(human) = shared.config.interaction.as_ref().map(|c| c.human_id) else {
+        return Ok(());
+    };
+    let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
+    let Some(run) = runs.get_mut(&key) else {
+        return Ok(());
+    };
+    let Some(active) = run.active.as_ref().filter(|a| a.turn_id == local) else {
+        return Ok(());
+    };
+    for i in shared.store.interaction_turn_inputs(local, human)? {
+        if unsent.contains(&i.id.as_str())
+            && matches!(i.phase, P::Steering | P::Uncertain)
+            && shared
+                .store
+                .interaction_requeue_steer(&i.id, human, local)?
+            && !run.pending.contains(&i.id)
+        {
+            run.pending.push(i.id);
+        }
+    }
+    // Those held behind a steer of this turn are in the queue already.
+    let mut gate = active.steer_gate.lock().expect("steer gate mutex poisoned");
+    gate.outstanding.clear();
+    gate.held.clear();
+    let mut places = HashMap::new();
+    for id in &run.pending {
+        if let Some(i) = shared.store.interaction_instruction(id, human)? {
+            places.insert(id.clone(), i.sequence);
+        }
+    }
+    run.pending
+        .sort_by_key(|id| places.get(id).copied().unwrap_or(i64::MAX));
+    Ok(())
+}
+
 /// A definite rejection waits for the next physical native turn, or for the
 /// existing owner execution to finish. It never creates a competing subscriber.
 pub(super) fn native_started(app: &App, key: SessionKey, local: i64, native: &str) -> Result<()> {

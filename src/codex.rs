@@ -1825,7 +1825,8 @@ impl CodexRunner {
         session: &SessionRecord,
         request: &TurnRequest,
         cancel: CancellationToken,
-        steer_rx: mpsc::UnboundedReceiver<CodexSteerRequest>,
+        // Lent by a caller that settles what a turn never sent; else given.
+        mut steer_rx: impl std::borrow::BorrowMut<mpsc::UnboundedReceiver<CodexSteerRequest>>,
         mut on_event: F,
     ) -> Result<RunSummary>
     where
@@ -1899,7 +1900,7 @@ impl CodexRunner {
             session,
             request,
             cancel,
-            steer_rx,
+            steer_rx.borrow_mut(),
             &mut on_event,
         )
         .await
@@ -2012,7 +2013,7 @@ async fn run_app_server_turn<F, Fut>(
     session: &SessionRecord,
     request: &TurnRequest,
     cancel: CancellationToken,
-    mut steer_rx: mpsc::UnboundedReceiver<CodexSteerRequest>,
+    steer_rx: &mut mpsc::UnboundedReceiver<CodexSteerRequest>,
     on_event: &mut F,
 ) -> Result<RunSummary>
 where
@@ -7599,7 +7600,7 @@ model = "ignored-tui-field"
         session.codex_thread_id = Some("same-history".into());
         let mut request = review_request();
         request.review_mode = None;
-        let (_, rx) = mpsc::unbounded_channel();
+        let (_, mut rx) = mpsc::unbounded_channel();
         let mut on_event = |_| async { Ok(CodexEventOutcome::None) };
         let result = run_app_server_turn(
             &binary,
@@ -7617,7 +7618,7 @@ model = "ignored-tui-field"
             &session,
             &request,
             CancellationToken::new(),
-            rx,
+            &mut rx,
             &mut on_event,
         )
         .await;

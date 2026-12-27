@@ -2506,9 +2506,10 @@ impl Store {
     /// The native provider proved that the initial packet was never written.
     /// This also covers corrections admitted into that still-preparing packet.
     /// It retains a known-unsent outcome and grants no automatic resubmission.
+    /// A correction still 'steering' was refused: its sender queues it again.
     pub fn conversation_inputs_not_submitted(&self, human: i64, local_turn: i64) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute(
-            "UPDATE conversation_inputs SET phase='retained_unsent' WHERE human_id=?1 AND local_turn=?2 AND instance_id=?3 AND phase IN ('sending','steering','uncertain')",
+            "UPDATE conversation_inputs SET phase='retained_unsent' WHERE human_id=?1 AND local_turn=?2 AND instance_id=?3 AND phase IN ('sending','uncertain')",
             params![human,local_turn,self.instance_id])?;
         Ok(())
     }

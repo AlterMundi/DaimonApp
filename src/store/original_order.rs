@@ -51,6 +51,32 @@ impl Store {
         .optional()?)
     }
 
+    /// Steers offered to `turn` that it never read, by their client message ids.
+    /// One whose receipt timed out has a known outcome now: it was not sent, so
+    /// it waits for its place in the queue as any refused one.
+    pub(crate) fn steers_never_sent(&self, turn: i64, ids: &[&str]) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        for id in ids {
+            if let Some(id) = id.strip_prefix("conversation:") {
+                conn.execute(
+                    "UPDATE conversation_inputs SET phase='steering'
+                     WHERE id=?1 AND local_turn=?2 AND instance_id=?3 AND phase='uncertain'",
+                    params![id, turn, self.instance_id],
+                )?;
+            } else if let Some(update) = id
+                .strip_prefix("telegram:")
+                .and_then(|id| id.rsplit(':').next())
+            {
+                conn.execute(
+                    "UPDATE incoming_updates SET status='steering',updated_at=?4
+                     WHERE update_id=?1 AND turn_id=?2 AND instance_id=?3 AND status='undetermined'",
+                    params![update, turn, self.instance_id, now_string()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The originals of this person in this conversation that came before
     /// `place` and have not reached their execution, in order. Not counted:
     /// Telegram files and voice, which take longer to prepare and do not hold

@@ -2386,7 +2386,7 @@ fn steer(
     worker: &SessionWorkerHandle,
     active: &ActiveTurnSteerHandle,
 ) -> Result<()> {
-    let (send, receive) = oneshot::channel();
+    let (send, mut receive) = oneshot::channel();
     let shared = app.shared.clone();
     let id = input.id.clone();
     let human = input.human;
@@ -2447,8 +2447,28 @@ fn steer(
     let worker = worker.clone();
     tokio::spawn(async move {
         let result: Result<()> = async {
-            match tokio::time::timeout(STEER_RECEIPT, receive).await {
-                Ok(Ok(Ok(_))) => {
+            let receipt = match tokio::time::timeout(STEER_RECEIPT, &mut receive).await {
+                Ok(receipt) => receipt,
+                Err(_) => {
+                    app.shared.store.conversation_input_event(
+                        human,
+                        &input.id,
+                        E::Uncertain { local_turn: turn },
+                    )?;
+                    // Uncertain until the turn says otherwise, if it does.
+                    match receive.await {
+                        Ok(Ok(native)) => Ok(Ok(native)),
+                        Ok(Err(CodexSteerError::Rejected(reason))) => {
+                            let client = format!("conversation:{}", input.id);
+                            app.shared.store.steers_never_sent(turn, &[&client])?;
+                            Ok(Err(CodexSteerError::Rejected(reason)))
+                        }
+                        _ => return Ok(()),
+                    }
+                }
+            };
+            match receipt {
+                Ok(Ok(_)) => {
                     app.shared.store.conversation_input_event(
                         human,
                         &input.id,
@@ -2459,10 +2479,10 @@ fn steer(
                         offer_in_order(&app, &worker, active, entry, human, i64::MAX);
                     }
                 }
-                Ok(Ok(Err(
+                Ok(Err(
                     error
                     @ (CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired),
-                ))) => {
+                )) => {
                     let reason = match error {
                         CodexSteerError::FreshExecutionRequired => "fresh_execution_required",
                         _ => "steer_rejected",
