@@ -148,6 +148,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     if (url.pathname.startsWith("/gateway/v1/originals/")) {
       statusReads.push(url.pathname);
       if (heldStatus) {const held=heldStatus;heldStatus=undefined;held.started();await held.promise;if(held.fail)throw new TypeError("Delayed status failure");}
+      if(options.receiptStatus)throw Object.assign(Error("Receipt refused"),{status:options.receiptStatus});
       return originals.get(url.pathname.split("/").at(-1));
     }
     if (url.pathname === "/gateway/v1/originals") {
@@ -2274,6 +2275,14 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert(!options.copies.some(what=>what.startsWith("refused")),"A session that ran out refuses nobody");
     options.listStatus=undefined;await page.ui.refresh();options.listStatus=403;await page.ui.refresh();
     assert(options.copies.includes("refused 100"));page.ui.stop();
+  }
+  // The same for a receipt read by its id, once newer messages push it off the list.
+  for(const status of [401,403]){
+    const options={capture:true,copies:[],inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]},page=boot(false,false,options);
+    page.originals.set("clip",wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"));await page.ui.refresh();
+    for(let n=2;n<14;n++)page.originals.set("later-"+n,{id:"later-"+n,text:"Later "+n,phase:"accepted",sequence:n});
+    options.receiptStatus=status;await page.ui.refresh();await until(()=>options.copies.includes("hidden"));
+    assert.equal(options.copies.includes("refused 100"),status===403);page.ui.stop();
   }
   // Offered in the list, refused when asked: the reason shows and nothing was used up.
   {

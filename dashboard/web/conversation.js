@@ -1661,12 +1661,17 @@ window.Conversation = (() => {
       inputActivity();
       return card;
     }
+    // One rule for every read of a person's own originals: a refusal ends what
+    // this device keeps for them, if the page still is the one that asked.
+    function readRefused(error,reader,owned) {
+      if(error.status===403&&reader!==undefined&&owned===inputGeneration)void microphone?.refuseCopies?.(String(reader));
+    }
     async function inputPage(before = 0, direction = "before", remember = true) {
       const owned = inputGeneration, observation = ++inputObservation;
       const reader=inputEntryBinding?.[0];
       let result;
       try{result = await api(gatewayClient().list({before,direction,draft:!!draftState&&before===0&&direction==='before'}));}
-      catch(error){if(error.status===403&&reader!==undefined)void microphone?.refuseCopies?.(String(reader));throw error;}
+      catch(error){readRefused(error,reader,owned);throw error;}
       if (owned !== inputGeneration) return;
       if (result.binding !== binding) throw new Error("Conversation changed. Refresh before sending.");
       if (inputBinding && inputBinding !== result.binding) {resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();}
@@ -2548,12 +2553,12 @@ window.Conversation = (() => {
       const waiting=[...inputs.values()].filter(card=>card.value.voice&&card.value.phase==="preparing"&&card.value.origin_kind!=="telegram"&&!card.value.retired&&!seen.has(card.value.id))
         .sort((a,b)=>(a.voiceRead||0)-(b.voiceRead||0)).slice(0,4);
       for(const card of waiting){
-        const observation=card.voiceRead=++inputObservation;
+        const observation=card.voiceRead=++inputObservation,reader=inputEntryBinding?.[0];
         try{
           const result=await api(gatewayClient().receipt(card.value.id));
           if(owned!==inputGeneration)return;
           inputCard(observeInstructions(result,observation),observation);
-        }catch(error){if(owned!==inputGeneration||[401,403].includes(error.status))throw error;}
+        }catch(error){readRefused(error,reader,owned);if(owned!==inputGeneration||[401,403].includes(error.status))throw error;}
       }
     }
     function refreshSavedInputs() {
