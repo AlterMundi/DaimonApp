@@ -16,7 +16,8 @@ Not real here, and what may differ on a host:
   same code. On a host it is the one of that run, or the release has none;
 - `systemctl` runs each unit's ExecStart and starts it again when it fails or
   ends with 75, as its Restart says, and nothing else of it: no order, no
-  slice, no limit of starts, no limit of time of the timer's own unit;
+  slice, no limit of starts, no limit of time of the timer's own unit. A frozen unit is the stopped processes below its program, and `systemd-run`
+  runs its command and then its ExecStopPost; both are tried on the real one by scripts/topic/quiet_stop_test.py;
 - the harness is the reference adapter. It checks its list of servers and starts
   none; a real one signs in, starts them, and takes longer to be there;
 - the harness of the old engine, its list of servers and Telegram are fakes, the
@@ -158,7 +159,7 @@ def runs(name):
         p = subprocess.Popen(shlex.split(command), stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
     (RUN / name).write_text(str(p.pid))
     code = p.wait()
-    return code != 0 and 'Restart=on-failure' in text
+    return code not in (0, -signal.SIGTERM) and 'Restart=on-failure' in text
 
 def stop(name):
     (RUN / f'{name}.stops').touch()
@@ -174,6 +175,28 @@ def stop(name):
         break
     (RUN / f'{name}.stops').unlink()
 
+def tree(root):
+    """The program of a unit and all it started, the program first."""
+    of = {}
+    for stat in pathlib.Path('/proc').glob('[0-9]*/stat'):
+        try:
+            of.setdefault(int(stat.read_text().rsplit(')', 1)[1].split()[1]), []).append(int(stat.parent.name))
+        except OSError:
+            pass
+    found = [root]
+    for p in found:
+        found += of.get(p, [])
+    return found
+
+def signals(pids, number):
+    for p in pids:
+        try:
+            os.kill(p, number)
+        except ProcessLookupError:
+            pass
+
+if (RUN / 'fails').exists() and verb in (RUN / 'fails').read_text().split():
+    sys.exit(f'fake systemctl: no {verb} now')
 if verb == 'start':
     for name in names:
         start(name)
@@ -193,6 +216,17 @@ elif verb == 'is-enabled':
     print('enabled' if (RUN / f'{names[0]}.enabled').exists() else 'disabled')
 elif verb == 'show':
     print({'ControlGroup': '', 'MainPID': pid(names[0]), 'ActiveState': 'active' if pid(names[0]) else 'activating' if supervised(names[0]) else 'inactive'}[prop])
+elif verb == 'freeze':
+    frozen = tree(pid(names[0]) or sys.exit(f'{names[0]} is not active'))
+    (RUN / f'{names[0]}.frozen').write_text(' '.join(map(str, frozen)))
+    signals(frozen, signal.SIGSTOP)
+elif verb == 'kill':  # a stopped process takes it when it goes on, before anything else
+    signals([pid(names[0])], signal.SIGTERM)
+    signals([pid(names[0])], signal.SIGCONT)
+elif verb == 'thaw':
+    if (frozen := RUN / f'{names[0]}.frozen').exists():
+        signals(map(int, frozen.read_text().split()), signal.SIGCONT)
+        frozen.unlink()
 elif verb == 'cat':
     print((UNITS / f'{names[0]}.service').read_text())
 elif verb == 'is-active':
@@ -203,6 +237,28 @@ elif verb == 'list-units':
             print(f'{unit.name} loaded active running')
 elif verb not in ('daemon-reload', 'reset-failed'):
     sys.exit(f'fake systemctl: {sys.argv[1:]}')
+'''
+SYSTEMD_RUN = r'''#!/usr/bin/env python3
+"""systemd-run --user --wait: its command, and then its ExecStopPost, whatever becomes of who asked."""
+import os, pathlib, shlex, subprocess, sys
+def runs(argv):
+    unit, after = None, None
+    while argv[0].startswith('-'):
+        opt = argv.pop(0)
+        if opt == '-p' and (value := argv.pop(0)).startswith('ExecStopPost='):
+            after = shlex.split(value.split('=', 1)[1])
+        elif opt.startswith('--unit='):
+            unit = pathlib.Path.home() / f'units/{opt[7:]}.main'
+        elif opt.startswith('--setenv='):
+            os.environ.__setitem__(*opt[9:].split('=', 1))
+    unit.write_text(str(os.getpid()))
+    code = subprocess.call(argv)
+    subprocess.call(after)
+    unit.unlink()
+    return code
+if sys.argv[1] == 'inside':
+    sys.exit(runs(sys.argv[2:]))
+sys.exit(subprocess.Popen([sys.executable, __file__, 'inside', *sys.argv[1:]], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL).wait())
 '''
 ALERT = '''import json, pathlib, sys
 value = json.load(sys.stdin)
@@ -223,9 +279,10 @@ class Host:
         tools = x.root / 'tools'
         for d in (self.state / 'daimon-model', self.units, self.home / '.config/daimon-core', self.releases, tools):
             d.mkdir(parents=True)
-        for name, text in (('systemctl', SYSTEMCTL), ('alert.py', ALERT), ('unfinished.py', 'print(0)\n')):
+        for name, text in (('systemctl', SYSTEMCTL), ('systemd-run', SYSTEMD_RUN), ('alert.py', ALERT), ('unfinished.py', 'print(0)\n')):
             (tools / name).write_text(text)
-        (tools / 'systemctl').chmod(0o755)
+        for name in ('systemctl', 'systemd-run'):
+            (tools / name).chmod(0o755)
         self.release('core-one')
         self.release('core-two')
         (self.releases / 'current').symlink_to('core-one')

@@ -330,7 +330,7 @@ class Case(unittest.TestCase):
             (at / 'opening.json').write_text(json.dumps({**NEW(f'100:{name[1:]}', 'x'), 'state': state, 'opened': [5], 'tries': int(state == 'opening')}))
         units = {'daimon-t61-relay', 'daimon-t65-relay', 'daimon-t65'}
         self.assertEqual(self.tick(self.host(), units=units), ['t61', 't63', 't66'])
-        self.assertEqual(owed(self.at('t61') / 'core/core.sqlite'), {'not_taken': 1, 'turns': 0, 'unpublished': 0})
+        self.assertEqual(owed(self.at('t61') / 'core/core.sqlite'), {'not_taken': 1, 'turns': 0, 'unpublished': 0, 'creating': 0})
 
     def test_a_topic_whose_lock_is_held_and_one_set_up_by_hand_are_left(self):
         (self.at('t62') / 'entry.json').write_text('{}')
