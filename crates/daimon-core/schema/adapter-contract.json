@@ -139,7 +139,7 @@
               "type": "string"
             },
             "gone": {
-              "description": "The harness said that the session's native history no longer\nexists (1.29): opening it again cannot work. Never guessed. An\nadapter that starts its harness with a turn says it then, after\nthat turn's outcome.",
+              "description": "The harness said that the session's native history no longer\nexists (1.30): opening it again cannot work. Never guessed. An\nadapter that starts its harness with a turn says it then, after\nthat turn's outcome.",
               "type": "boolean"
             },
             "reason": {
@@ -172,7 +172,7 @@
           "type": "object"
         },
         {
-          "description": "Whether the harness's own subagents get the project this turn was\ngiven (1.29, #1914). Said once per turn that has one; never said: it\nis not known that they do.",
+          "description": "Whether the harness's own subagents get the project this turn was\ngiven (1.30, #1914). Said once per turn that has one; never said: it\nis not known that they do.",
           "properties": {
             "event": {
               "const": "project_given",
@@ -1264,7 +1264,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project this work is for (1.29, #1914)."
+              "description": "The project this work is for (1.30, #1914)."
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -1488,7 +1488,7 @@
               "type": "string"
             },
             "project": {
-              "description": "The project it is about, by id or alias (1.29, #1914): the\nconversation of the other side that works for it answers. Never\nguessed: absent, none is named.",
+              "description": "The project it is about, by id or alias (1.30, #1914): the\nconversation of the other side that works for it answers. Never\nguessed: absent, none is named.",
               "type": [
                 "string",
                 "null"
@@ -1504,7 +1504,7 @@
             },
             "to": {
               "$ref": "#/$defs/ConversationId",
-              "description": "The consulted conversation. Empty, with a project (1.29): this\nconversation's own for that project."
+              "description": "The consulted conversation. Empty, with a project (1.30): this\nconversation's own for that project."
             },
             "visibility": {
               "$ref": "#/$defs/Visibility",
@@ -1521,7 +1521,7 @@
           "type": "object"
         },
         {
-          "description": "The project this conversation works for (1.29, #1914), fixed since it\nwas created: read it with the projects there are and with this\nconversation's own for each one.",
+          "description": "The project this conversation works for (1.30, #1914), fixed since it\nwas created: read it with the projects there are and with this\nconversation's own for each one.",
           "properties": {
             "op": {
               "const": "project",
@@ -1555,7 +1555,7 @@
               "type": "string"
             },
             "project": {
-              "description": "As in [`Self::Consult`] (1.29).",
+              "description": "As in [`Self::Consult`] (1.30).",
               "type": [
                 "string",
                 "null"
@@ -1723,7 +1723,7 @@
               "type": "string"
             },
             "project": {
-              "description": "As in [`Self::Consult`] (1.29).",
+              "description": "As in [`Self::Consult`] (1.30).",
               "type": [
                 "string",
                 "null"
@@ -1962,7 +1962,7 @@
           "type": "object"
         },
         {
-          "description": "Refused: the project it names is not one of the owner's list (1.29,\n#1914). Nothing was done.",
+          "description": "Refused: the project it names is not one of the owner's list (1.30,\n#1914). Nothing was done.",
           "properties": {
             "known": {
               "description": "The projects there are.",
@@ -1988,7 +1988,7 @@
           "type": "object"
         },
         {
-          "description": "Refused, in words that say what to do instead (1.29). Nothing was\ndone.",
+          "description": "Refused, in words that say what to do instead (1.30). Nothing was\ndone.",
           "properties": {
             "reply": {
               "const": "not_done",
@@ -2571,7 +2571,7 @@
       "type": "object"
     },
     "ProjectContext": {
-      "description": "What a turn is told of the project it works for (1.29, #1914), as the core\nread it from the project's own repository. Context for the work, attributed\nto its project\nand placed under the standing identity: it changes neither the identity,\nnor permissions, destination or policy, whatever its text says.",
+      "description": "What a turn is told of the project it works for (1.30, #1914), as the core\nread it from the project's own repository. Context for the work, attributed\nto its project\nand placed under the standing identity: it changes neither the identity,\nnor permissions, destination or policy, whatever its text says.",
       "properties": {
         "brief": {
           "description": "What the harness's own subagents are given, by the harness's own\nmechanism; the adapter answers whether it can\n([`AdapterEvent::ProjectGiven`]).",
@@ -2832,7 +2832,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project this turn works for (1.29, #1914). Absent: none was\nnamed."
+              "description": "The project this turn works for (1.30, #1914). Absent: none was\nnamed."
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -2869,7 +2869,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project it works for, whole again (1.29, #1914)."
+              "description": "The project it works for, whole again (1.30, #1914)."
             },
             "request": {
               "$ref": "#/$defs/RequestId",

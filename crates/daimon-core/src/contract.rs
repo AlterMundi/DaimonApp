@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 29,
+    minor: 30,
 };
 
 impl ContractVersion {
@@ -431,7 +431,7 @@ pub fn during_turn(text: &str) -> String {
     format!("{DURING_TURN}\n\n{text}")
 }
 
-/// What a turn is told of the project it works for (1.29, #1914), as the core
+/// What a turn is told of the project it works for (1.30, #1914), as the core
 /// read it from the project's own repository. Context for the work, attributed
 /// to its project
 /// and placed under the standing identity: it changes neither the identity,
@@ -494,7 +494,7 @@ pub enum ContinuationDecision {
         /// #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
-        /// The project this work is for (1.29, #1914).
+        /// The project this work is for (1.30, #1914).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Box<ProjectContext>>,
         /// What the core says beside the goal, given last in the prompt
@@ -545,7 +545,7 @@ pub enum ControllerOp {
     },
     /// Consult another conversation on behalf of the turn's original.
     Consult {
-        /// The consulted conversation. Empty, with a project (1.29): this
+        /// The consulted conversation. Empty, with a project (1.30): this
         /// conversation's own for that project.
         to: ConversationId,
         /// The question.
@@ -554,13 +554,13 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
-        /// The project it is about, by id or alias (1.29, #1914): the
+        /// The project it is about, by id or alias (1.30, #1914): the
         /// conversation of the other side that works for it answers. Never
         /// guessed: absent, none is named.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
-    /// The project this conversation works for (1.29, #1914), fixed since it
+    /// The project this conversation works for (1.30, #1914), fixed since it
     /// was created: read it with the projects there are and with this
     /// conversation's own for each one.
     Project {
@@ -583,7 +583,7 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
-        /// As in [`Self::Consult`] (1.29).
+        /// As in [`Self::Consult`] (1.30).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
@@ -654,7 +654,7 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
-        /// As in [`Self::Consult`] (1.29).
+        /// As in [`Self::Consult`] (1.30).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
         /// All of them must hold.
@@ -811,7 +811,7 @@ pub enum ControllerReply {
         /// Those it can name.
         messages: Vec<PersonMessage>,
     },
-    /// Refused: the project it names is not one of the owner's list (1.29,
+    /// Refused: the project it names is not one of the owner's list (1.30,
     /// #1914). Nothing was done.
     UnknownProject {
         /// The projects there are.
@@ -819,7 +819,7 @@ pub enum ControllerReply {
         /// Why the name was not taken.
         why: String,
     },
-    /// Refused, in words that say what to do instead (1.29). Nothing was
+    /// Refused, in words that say what to do instead (1.30). Nothing was
     /// done.
     NotDone {
         /// Why.
@@ -1003,7 +1003,7 @@ pub enum Request {
         /// (1.13, #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
-        /// The project this turn works for (1.29, #1914). Absent: none was
+        /// The project this turn works for (1.30, #1914). Absent: none was
         /// named.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Box<ProjectContext>>,
@@ -1016,7 +1016,7 @@ pub enum Request {
         /// As in [`Request::Prepare`]. Absent: nothing is owed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
-        /// The project it works for, whole again (1.29, #1914).
+        /// The project it works for, whole again (1.30, #1914).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Box<ProjectContext>>,
     },
@@ -1133,7 +1133,7 @@ pub enum AdapterEvent {
         #[serde(default)]
         account: bool,
         /// The harness said that the session's native history no longer
-        /// exists (1.29): opening it again cannot work. Never guessed. An
+        /// exists (1.30): opening it again cannot work. Never guessed. An
         /// adapter that starts its harness with a turn says it then, after
         /// that turn's outcome.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1145,7 +1145,7 @@ pub enum AdapterEvent {
         turn: TurnId,
     },
     /// Whether the harness's own subagents get the project this turn was
-    /// given (1.29, #1914). Said once per turn that has one; never said: it
+    /// given (1.30, #1914). Said once per turn that has one; never said: it
     /// is not known that they do.
     ProjectGiven {
         /// Turn.

@@ -582,9 +582,9 @@ pub struct Kit {
     /// The latest turn answers a person.
     pub from_person: bool,
     /// What the subagents of the turn that runs are given of its project
-    /// (1.29, #1914).
+    /// (1.30, #1914).
     pub project: Option<String>,
-    /// The harness said that it has no history of the session any more (1.29).
+    /// The harness said that it has no history of the session any more (1.30).
     pub history_gone: bool,
     /// The HOME of the harness alone, where it is not the configuration's: an
     /// account's. What else the kit starts stays on that one.

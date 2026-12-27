@@ -995,7 +995,7 @@ provider.
 and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
 adapter now would cut or lose something, answered with `rests` and what runs, in
 words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest;
-1.28 the `history` controller call and `reading` in `background`; 1.29 `project`
+1.28 the `history` controller call and `reading` in `background`; 1.30 `project`
 in `prepare`, `continue`, `restore` and the requests, `project_given`, the
 `project` call and an `open_failed` that says the session is `gone`. 1.18 to 1.20 are of no release.
 
@@ -1178,7 +1178,7 @@ lost:
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
 
-### The project of the work (contract 1.29, #1914, #1784)
+### The project of the work (contract 1.30, #1914, #1784)
 
 A conversation has one project or none, for good (ADR 0013), written once with it
 (`ConversationProject`) and read in one place (`Core::project_of`). Its turns,

@@ -301,7 +301,7 @@ K106 Claude's wake-ups (ScheduleWakeup) end with its process: the next prompt
 K107 A task ends and the harness's own run reads of it for longer than the core
     waits: the adapter says that it is being read, and that it was only once
     that run completed; one that is cut is not told as read.
-K108 The subagents of a conversation are given its project, each time one
+K110 The subagents of a conversation are given its project, each time one
     starts, and those of a conversation without one are given nothing; a
     harness that gives them nothing asks its session to pass it on (#1784).
 K97 A goal continuation gives the objective in full on the first one, after a
@@ -4045,7 +4045,7 @@ def k102(route):
             assert r['parts'] == [], r
 
 
-def k108(route):
+def k110(route):
     """What the adapter keeps for the subagents, turn after turn."""
     beta = {'id': 'beta', 'revision': 'r1', 'status': 'Where it stands.', 'brief': 'The criteria of beta.'}
     with Agy((), route) as a:
@@ -4939,7 +4939,7 @@ def main():
                         lambda r=r: k105(r)) for r in ('acp-antigravity', 'acp-muse')),
                      *((f'K106 {r}: a wake-up that ended with the process is told once', lambda r=r: k106(r))
                        for r in ('claude-sdk', 'claude-agent-sdk')),
-                     *((f"K108 {r}: the conversation's project goes to its subagents", lambda r=r: k108(r))
+                     *((f"K110 {r}: the conversation's project goes to its subagents", lambda r=r: k110(r))
                        for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      *((f'K107 {r}: an end read in a long run of its own is told as read once that completes',
                         lambda r=r: k107(r)) for r in ('agy-sdk', 'claude-sdk')),
