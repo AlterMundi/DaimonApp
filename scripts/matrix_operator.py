@@ -760,8 +760,15 @@ def respond(value, client, *, timeout=10, inspect_only=False):
         )
     result = response.get("result")
     if isinstance(result, dict) and "schema" not in result and "recipients" in result:
-        mailbox_report(result, value["send_id"])
-        return response_outcome(value, result)
+        direct = direct_parent(value)
+        mailbox_report(
+            result,
+            value["send_id"],
+            direct_author=parent["author"]["being_ref"] if direct else None,
+        )
+        return response_outcome(
+            value, result, audience_complete=(not inspect_only) or direct
+        )
     if not isinstance(result, dict):
         result = {}
     expected_parent = {
@@ -815,7 +822,24 @@ def reason_code(value):
     return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) is not None
 
 
-def mailbox_report(result, send_id):
+def direct_parent(value):
+    parent = value.get("parent")
+    source = value.get("source")
+    if not isinstance(parent, dict) or not isinstance(source, dict):
+        return False
+    dest = parent.get("destination")
+    author = parent.get("author")
+    return (
+        isinstance(dest, dict)
+        and dest.get("kind") in ("being", "body")
+        and dest.get("being_ref") == source.get("being_ref")
+        and isinstance(author, dict)
+        and isinstance(author.get("being_ref"), str)
+        and author.get("being_ref") != source.get("being_ref")
+    )
+
+
+def mailbox_report(result, send_id, *, direct_author=None):
     """Check the group mailbox's own delivery report of one retained send.
 
     A mailbox channel answers `messaging.reply` and `messaging.delivery` with
@@ -847,15 +871,20 @@ def mailbox_report(result, send_id):
             reason="mailbox_delivery_unknown",
         )
     mailbox_states = set()
+    seen = set()
     for leg in legs:
         if not isinstance(leg, dict) or not (
             isinstance(leg.get("recipient"), str) and 0 < len(leg["recipient"]) <= 320
         ):
             raise invalid
+        if leg["recipient"] in seen:
+            raise invalid
+        seen.add(leg["recipient"])
         if set(leg) == {"recipient", "state", "retrying", "last_error"}:
             if (
                 leg["state"] not in MAILBOX_STATES
                 or type(leg["retrying"]) is not bool
+                or (leg["state"] != "enviado" and leg["retrying"])
                 or not (leg["last_error"] is None
                         or isinstance(leg["last_error"], str) and 0 < len(leg["last_error"]) <= 128)
             ):
@@ -867,6 +896,11 @@ def mailbox_report(result, send_id):
                 raise invalid
         else:
             raise invalid
+    if direct_author is not None and (
+        len(legs) != 1
+        or ("retrying" not in legs[0] and legs[0]["recipient"] != direct_author)
+    ):
+        raise invalid
     # The mailbox's overall state is derived from its own legs only.
     overall = (
         "entregado" if mailbox_states == {"entregado"}
@@ -877,7 +911,7 @@ def mailbox_report(result, send_id):
         raise invalid
 
 
-def response_outcome(value, result):
+def response_outcome(value, result, *, audience_complete=None):
     output = {
         "schema": "daimon.matrix-response-outcome/v1",
         "send_id": value["send_id"],
@@ -885,6 +919,8 @@ def response_outcome(value, result):
         "delivery": result,
         "meaning": "Native authored/receipt evidence, not model incorporation, task completion or human hearing",
     }
+    if audience_complete is not None:
+        output["audience_complete"] = bool(audience_complete)
     if len(canonical(output).encode()) > 65536:
         raise MatrixExecutionError(
             "Bounded response receipt required; inspect retained native outcome",

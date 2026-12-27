@@ -89,3 +89,20 @@ async fn adapter_diagnostics_never_block_or_delay_its_outcome() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn refusal_near_deadline_with_descendant_holding_stderr_is_unconfirmed_not_deadline() {
+    let refused_near_deadline = config(
+        "import subprocess,sys,json,time;subprocess.Popen([sys.executable,'-c','import time;time.sleep(4)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL);time.sleep(0.85);print(json.dumps({'error':'MatrixExecutionError','reason':'mailbox_delivery_unknown'}),file=sys.stderr,flush=True);sys.exit(1)",
+        1,
+    );
+    let started = std::time::Instant::now();
+    let error = host_command_mode(&refused_near_deadline, &json!({}), Some("--body-status"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<InboxFailure>(),
+        Some(&InboxFailure::AdapterOutcomeUnconfirmed)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}

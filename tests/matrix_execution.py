@@ -2530,6 +2530,88 @@ class MailboxResponseReceiptTests(unittest.TestCase):
             operator_respond(self.intent, client, timeout=5, inspect_only=True)
         self.assertEqual(refused.exception.reason, "messaging_rejected")
 
+    def test_audience_completeness_and_report_integrity_checks(self):
+        # Send answer with legacy_failed has complete audience; inspect omits legacy_*
+        # and therefore cannot claim complete audience on a group send.
+        self.commit("peer@medusa", "entregado")
+        legacy = {"recipient": "dm:being:v1:" + "C" * 43, "state": "legacy_failed"}
+        send_report = self.report()
+        send_report["recipients"] = send_report["recipients"] + [legacy]
+        sent, _ = self.reply(send_report)
+        self.assertIs(sent["audience_complete"], True)
+        client, _ = self.client("messaging.delivery", self.report())
+        inspected = operator_respond(self.intent, client, timeout=5, inspect_only=True)
+        self.assertIs(inspected["audience_complete"], False)
+
+        # Two targets with outbox capacity 1: outbox_full after committing the first,
+        # no complete send answer; inspecting the one committed leg is incomplete.
+        limited_dir = __import__("tempfile").TemporaryDirectory()
+        self.addCleanup(limited_dir.cleanup)
+        limited = self.mailbox.Outbox(
+            Path(limited_dir.name) / "outbox.sqlite",
+            sender="source@host",
+            directory=None,
+            transport=None,
+            limits=self.mailbox.Limits(outbox_messages=1),
+        )
+        self.addCleanup(limited.close)
+        first_id = str(uuid.uuid5(uuid.UUID(self.intent["send_id"]), "first@host"))
+        with limited._store.transaction() as db:
+            db.execute(
+                "INSERT INTO outbox (message_id, recipient, envelope_sha256, envelope,"
+                " payload, state, attempts, last_error) VALUES (?,?,?,?,?,?,?,?)",
+                (first_id, "first@host", "0" * 64, b"{}", b"", "entregado", 1, None),
+            )
+        partial = self.mailbox.MailboxChannel.inspect(
+            SimpleNamespace(outbox=limited, mailbox=SimpleNamespace(echo_of=lambda _: None)),
+            client_id="integrator",
+            send_id=self.intent["send_id"],
+        )
+        client, _ = self.client("messaging.delivery", partial)
+        partial_outcome = operator_respond(self.intent, client, timeout=5, inspect_only=True)
+        self.assertIs(partial_outcome["audience_complete"], False)
+
+        # Direct parent has exactly one recipient: inspect is complete for one leg,
+        # and refuses two legs or a wrong legacy recipient.
+        direct_parent = self.parent | {
+            "destination": {"kind": "being", "being_ref": self.source["being_ref"]}
+        }
+        direct_intent = self.intent | {"parent": direct_parent}
+        client, _ = self.client("messaging.delivery", self.report())
+        direct_outcome = operator_respond(direct_intent, client, timeout=5, inspect_only=True)
+        self.assertIs(direct_outcome["audience_complete"], True)
+        two_legs = self.report() | {
+            "recipients": self.report()["recipients"]
+            + [{"recipient": "extra@host", "state": "entregado", "retrying": False, "last_error": None}]
+        }
+        wrong_legacy = {
+            "send_id": self.intent["send_id"],
+            "state": "enviado",
+            "recipients": [{"recipient": "dm:being:v1:" + "C" * 43, "state": "legacy_submitted"}],
+            "echo": None,
+        }
+        for bad_direct in (two_legs, wrong_legacy):
+            client, _ = self.client("messaging.delivery", bad_direct)
+            with self.assertRaises(MatrixExecutionError) as refused:
+                operator_respond(direct_intent, client, timeout=5, inspect_only=True)
+            self.assertEqual(refused.exception.reason, "mailbox_report_invalid")
+
+        # Duplicate recipients or a terminal leg claiming retrying=True are refused.
+        dup = self.report() | {"recipients": self.report()["recipients"] * 2}
+        retrying_delivered = self.report() | {
+            "recipients": [{
+                "recipient": "peer@medusa",
+                "state": "entregado",
+                "retrying": True,
+                "last_error": None,
+            }]
+        }
+        for bad in (dup, retrying_delivered):
+            client, _ = self.client("messaging.delivery", bad)
+            with self.assertRaises(MatrixExecutionError) as refused:
+                operator_respond(self.intent, client, timeout=5, inspect_only=True)
+            self.assertEqual(refused.exception.reason, "mailbox_report_invalid")
+
 
 class HostFailureRecordTests(unittest.TestCase):
     def test_host_failure_names_only_a_reason_code(self):

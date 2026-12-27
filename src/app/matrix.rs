@@ -125,15 +125,21 @@ pub(super) async fn response_tool(
         _=app.shared.shutdown.cancelled()=>None,
         result=host_command_mode(transport,intent,Some(mode))=>result.ok(),
     };
-    app.shared
-        .store
-        .matrix_response_outcome(human, key, id, send, result)
-        .inspect_err(|_| {
-            tracing::warn!(
-                reason = "owner_host_receipt_refused",
-                "Matrix response receipt refused; the retained phase is unchanged"
-            )
-        })
+    let recorded = if prepared["inspect"] == true {
+        app.shared
+            .store
+            .matrix_response_inspection(human, key, id, send, result)
+    } else {
+        app.shared
+            .store
+            .matrix_response_outcome(human, key, id, send, result)
+    };
+    recorded.inspect_err(|_| {
+        tracing::warn!(
+            reason = "owner_host_receipt_refused",
+            "Matrix response receipt refused; the retained phase is unchanged"
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -765,7 +771,13 @@ pub(super) async fn refresh_heartbeat_response_receipt(
     };
     if let Ok(receipt) = result {
         fence::commit(flag, &app.shared.store, epoch, || {
-            store.matrix_response_outcome(cfg.human_id, cfg.entry(), &message, send, Some(receipt))
+            store.matrix_response_inspection(
+                cfg.human_id,
+                cfg.entry(),
+                &message,
+                send,
+                Some(receipt),
+            )
         })
         .inspect_err(|_| {
             tracing::warn!(
@@ -777,17 +789,24 @@ pub(super) async fn refresh_heartbeat_response_receipt(
     Ok(())
 }
 
+#[cfg(unix)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Reads the adapter's stderr apart from its outcome, so neither a full pipe
 /// nor a descendant holding it open delays or changes that outcome. Only the
-/// first 4 KiB are kept, for `adapter_refusal`; the task ends at EOF, at the
-/// latest when the owned process group is closed.
+/// first 4 KiB are kept, for `adapter_refusal`; the task is aborted on drop
+/// (after collecting a refusal record or on cancellation).
 #[cfg(unix)]
 fn drain_diagnostics(
     mut stderr: tokio::process::ChildStderr,
-) -> (
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (std::sync::Arc<std::sync::Mutex<Vec<u8>>>, AbortOnDrop) {
     use tokio::io::AsyncReadExt;
     let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let filled = kept.clone();
@@ -805,7 +824,7 @@ fn drain_diagnostics(
             }
         }
     });
-    (kept, drain)
+    (kept, AbortOnDrop(drain))
 }
 
 /// The adapter's failure record on stderr is one JSON object with a class
@@ -956,9 +975,24 @@ async fn host_command_mode(
             .context(InboxFailure::AdapterOutcomeUnconfirmed)?
             .success()
         {
-            // The adapter writes its record before it exits; a descendant
-            // still holding the pipe only shortens what is read of it.
-            let _ = tokio::time::timeout(Duration::from_millis(250), &mut drain).await;
+            return Ok(None);
+        }
+        serde_json::from_slice(&output)
+            .context(InboxFailure::InvalidAdapterResponse)
+            .map(Some)
+    })
+    .await;
+    drop(group);
+    let _ = child.wait().await;
+    match result.context(InboxFailure::AdapterDeadline)?? {
+        Some(value) => Ok(value),
+        None => {
+            // Outcome is already decided (non-zero exit -> AdapterOutcomeUnconfirmed).
+            // Collect any buffered refusal record outside the command deadline,
+            // bounded to 250 ms without waiting for EOF from an escaped descendant,
+            // then abort the drain task.
+            let _ = tokio::time::timeout(Duration::from_millis(250), &mut drain.0).await;
+            drop(drain);
             let (error, reason) = adapter_refusal(
                 &diagnostics
                     .lock()
@@ -973,12 +1007,7 @@ async fn host_command_mode(
             );
             bail!(InboxFailure::AdapterOutcomeUnconfirmed);
         }
-        serde_json::from_slice(&output).context(InboxFailure::InvalidAdapterResponse)
-    })
-    .await;
-    drop(group);
-    let _ = child.wait().await;
-    result.context(InboxFailure::AdapterDeadline)?
+    }
 }
 
 #[cfg(not(unix))]
