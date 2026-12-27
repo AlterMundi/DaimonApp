@@ -1435,6 +1435,29 @@ the current ordinary worker, signed body, native scope and generation. The
 original and its outcome remain uncertain. Only a different, definitely unsent
 message may use the pinned session after reconciliation.
 
+A resident turn whose worker no longer exists is settled at start (#2052).
+After a host reboot the attempt's unit is gone with its broker, and the
+journal has no terminal row. When systemd reports the unit `inactive` or
+`failed` and nothing answers the broker's socket, the opted-in receiver
+does not reattach: the turn fails, the original stays `uncertain` and is
+never sent again, the session is freed and the person is told once, in their
+language, that the message was cut and has to be sent again. For Claude the
+same start records the terminated-writer boundary from the retained journal,
+so the next distinct original resumes the same native session. A unit that
+still runs, a broker that still answers, or a probe that errors settles
+nothing: the turn keeps its existing reattachment or stays retained for
+reconciliation. `input reconcile-claude-terminated-writer INSTRUCTION`
+accepts the same proof (a failed turn, its unit gone and its broker's socket
+dead) when the journal has no terminal row; with a live broker it still needs
+the one terminal receipt.
+
+A Claude-served general carries its automatic deliveries in a pipe worker,
+not a resident one. A delivery cut by a restart stays `uncertain`, and later
+deliveries are refused with `topic_native_session_unavailable` until the
+owner settles it with `general settle-uncertain DELIVERY_ID EVIDENCE`
+(`general deliveries` lists them). Nothing is resent; the next delivery then
+continues the same native session.
+
 When an ordinary SDK worker exited normally at a provider quota limit after
 some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
 Gateway checks the released resident journal for the exact committed native

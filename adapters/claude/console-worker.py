@@ -3628,7 +3628,10 @@ def restart_resident(profile, console, native, launched):
     if not cmw.workspace_transcript(config, workspace, native).is_file():
         raise ValueError("No transcript to resume in the new workspace")
     code_mode = session_code_mode(profile, cmw.workspace_transcript(config, workspace, native), native)
-    env = dict(cmw.launcher.environment(code_mode, config), HOME=profile["home"])
+    # The same account route as every other console start: a seat-proxied
+    # console without it answers each turn "Not logged in".
+    env = dict(cmw.launcher.environment(code_mode, config), HOME=profile["home"],
+               **seat_proxy_environment(profile))
     env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     options = [part for flag in SYSTEM_PROMPT_FLAGS if flag in launched for part in (flag, launched[flag])]
     trust_workspace(config, workspace)
@@ -4168,6 +4171,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     final_summary_id = None
     transcript_finished_at = None
     throttled = None
+    # The console's own API error row (Not logged in, invalid key, ...) that
+    # ended the native turn: (error code, when seen). Not a quota refusal.
+    api_error = None
     quota_noticed = False
     work_observed = False
     stop_seen_at = None
@@ -4360,6 +4366,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         cmw.send(coordinates, "native_progress",
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
+                    api_error = None
                     final_answer_id = final_goal_status_id = final_prompt_snapshot_id = None
                     final_summary_id = transcript_finished_at = None
                 if live_replies and (goal_verified or not goal_condition):
@@ -4380,6 +4387,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             turn_wait_log(console.state)({"event": "quota_limited", "inputId": start.get("inputId"),
                                                           "resetsAt": limit.get("resets_at"), "noticed": noticed})
                         continue
+                    # An API error ends the native turn without an end_turn
+                    # answer or a Stop summary: only this row says so.
+                    api_error = ((str(row["error"])[:64], time.monotonic())
+                                 if row.get("sessionId") == native and row.get("isApiErrorMessage")
+                                 and isinstance(row.get("error"), str) and row["error"] else None)
                     body = text_of(row).strip()
                     if row.get("sessionId") == native and not row.get("error"):
                         throttled = None
@@ -4523,6 +4535,14 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                                          and not submitted_steers
                                                          and (idle_now(console) or quota_waiting(console))),
                                     "steerSubmitted": submitted_steers})
+            if (api_error is not None and root_seen and not interrupted and throttled is None
+                    and now - api_error[1] >= 2 and idle_now(console)):
+                # Claude is idle after its API error: the turn ended. The original
+                # reached the session, so it stays uncertain and is never repeated.
+                turn_wait_log(console.state)({"event": "api_error", "inputId": start.get("inputId"),
+                                              "error": api_error[0]})
+                return outcome({"phase": "uncertain", "sessionId": native,
+                                "reason": "console_api_error", "apiError": api_error[0]})
             if submitted_control is not None and now >= submitted_control[1]:
                 cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],
                          phase="uncertain")

@@ -759,6 +759,8 @@ pub(super) fn verify_aborted_claude_collector(
 /// `KillMode=control-group`). Every frame must belong to this original and
 /// its pinned native session. The original's own effect stays uncertain: this
 /// proof only lets a later, distinct, known-unsent original resume the session.
+/// `broker_gone`: the caller found nothing answering the broker's socket, so a
+/// journal without a terminal row (a host reboot took the broker) is accepted.
 pub(super) fn verify_terminated_claude_writer(
     config: &ResidentWorkerConfig,
     attempt: uuid::Uuid,
@@ -766,6 +768,7 @@ pub(super) fn verify_terminated_claude_writer(
     native: &str,
     scope: &str,
     accepted: bool,
+    broker_gone: bool,
 ) -> Result<()> {
     use rusqlite::{Connection, OpenFlags};
     const FRAMES: usize = 1025;
@@ -777,7 +780,10 @@ pub(super) fn verify_terminated_claude_writer(
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let terminal: i64 = db.query_row("SELECT count(*) FROM terminal", [], |r| r.get(0))?;
-    ensure!(terminal == 1, "The Claude writer has no terminal receipt");
+    ensure!(
+        terminal == 1 || (broker_gone && terminal == 0),
+        "The Claude writer has no terminal receipt"
+    );
     let read = |sql: &str| -> Result<Vec<Value>> {
         let mut stmt = db.prepare(sql)?;
         let rows = stmt.query_map([BROKER_FRAME_BYTES], |r| r.get::<_, Vec<u8>>(0))?;
@@ -836,6 +842,33 @@ pub(super) fn verify_terminated_claude_writer(
         "Native acceptance differs from the retained original"
     );
     Ok(())
+}
+
+/// True only when nothing answers the attempt's broker socket any more: the
+/// path is gone or refuses connections (a reboot leaves a stale path or none).
+/// A live listener, or any other error, proves nothing.
+pub(super) fn broker_gone(config: &ResidentWorkerConfig, attempt: uuid::Uuid) -> bool {
+    let socket = config
+        .state_root
+        .join(attempt.simple().to_string())
+        .join("worker.sock");
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ),
+    }
+}
+
+/// A resident writer that can no longer write or be reattached: systemd
+/// reports its unit inactive or failed and its broker is gone. The socket is
+/// probed only after the unit, so a running worker is never touched.
+pub(super) async fn resident_writer_gone(
+    config: &ResidentWorkerConfig,
+    attempt: uuid::Uuid,
+) -> bool {
+    writer_unit_gone(config, attempt).await && broker_gone(config, attempt)
 }
 
 /// True only when systemd reports that the attempt's unit is not running.
@@ -1894,23 +1927,40 @@ mod unreleased_console_tests {
         };
         // A live writer has no terminal receipt yet.
         assert!(
-            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)
-                .is_err()
+            verify_terminated_claude_writer(
+                &config, attempt, "root", "native", "scope", true, false
+            )
+            .is_err()
+        );
+        // A reboot took the broker before it wrote one (#2052): its dead
+        // socket stands in for the receipt, with the same frame checks.
+        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true, true)?;
+        assert!(
+            verify_terminated_claude_writer(
+                &config, attempt, "root", "native", "other", true, true
+            )
+            .is_err()
         );
         db.execute("INSERT INTO terminal VALUES('exited',1)", [])?;
-        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)?;
+        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true, false)?;
         // Gateway's receipt must agree with the journal about acceptance.
         assert!(
-            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", false)
-                .is_err()
+            verify_terminated_claude_writer(
+                &config, attempt, "root", "native", "scope", false, false
+            )
+            .is_err()
         );
         assert!(
-            verify_terminated_claude_writer(&config, attempt, "root", "native", "other", true)
-                .is_err()
+            verify_terminated_claude_writer(
+                &config, attempt, "root", "native", "other", true, false
+            )
+            .is_err()
         );
         assert!(
-            verify_terminated_claude_writer(&config, attempt, "other", "native", "scope", true)
-                .is_err()
+            verify_terminated_claude_writer(
+                &config, attempt, "other", "native", "scope", true, false
+            )
+            .is_err()
         );
         // The turn that created the session (Eko topic 69921) retires the same.
         db.execute(
@@ -1919,10 +1969,12 @@ mod unreleased_console_tests {
                 json!({"type":"start","resume":null,"freshNativeSessionId":"native"}),
             )],
         )?;
-        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)?;
+        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true, false)?;
         assert!(
-            verify_terminated_claude_writer(&config, attempt, "root", "native", "other", true)
-                .is_err()
+            verify_terminated_claude_writer(
+                &config, attempt, "root", "native", "other", true, false
+            )
+            .is_err()
         );
         db.execute(
             "UPDATE input SET frame=?1 WHERE seq=1",
@@ -1931,8 +1983,10 @@ mod unreleased_console_tests {
             )],
         )?;
         assert!(
-            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)
-                .is_err()
+            verify_terminated_claude_writer(
+                &config, attempt, "root", "native", "scope", true, false
+            )
+            .is_err()
         );
         db.execute(
             "UPDATE input SET frame=?1 WHERE seq=1",
@@ -1947,8 +2001,10 @@ mod unreleased_console_tests {
             )],
         )?;
         assert!(
-            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)
-                .is_err()
+            verify_terminated_claude_writer(
+                &config, attempt, "root", "native", "scope", true, false
+            )
+            .is_err()
         );
         Ok(())
     }

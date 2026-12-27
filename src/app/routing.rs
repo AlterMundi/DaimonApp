@@ -809,6 +809,8 @@ enum NoticeFailure {
     NativeSession(i64),
     GoalControl(i64),
     NativeTool(i64),
+    /// Its turn was cut: the worker was gone after a restart.
+    Cut(i64),
 }
 
 struct ExpectedNotice {
@@ -1135,6 +1137,31 @@ pub(super) fn notice_native_tool_declined(
     );
 }
 
+/// The original's turn was cut: its worker was gone after a restart (#2052).
+/// It is uncertain and never sent again, so the person sends it again.
+pub(super) fn notice_cut_turn(shared: Arc<AppShared>, input: &Instruction, local_turn: i64) {
+    let text = cut_turn_notice(human_spanish(&shared));
+    notice_when(
+        shared,
+        input.origin.clone(),
+        text.into(),
+        Some(ExpectedNotice {
+            instruction: input.id.clone(),
+            human: input.human_id,
+            phase: P::Uncertain,
+            failure: Some(NoticeFailure::Cut(local_turn)),
+        }),
+    );
+}
+
+pub(super) fn cut_turn_notice(spanish: bool) -> &'static str {
+    if spanish {
+        "Tu mensaje quedó cortado: el proceso que lo atendía se detuvo antes de responder (por ejemplo, porque se reinició la computadora). No lo reenvío solo, para que nada se haga dos veces. Mandalo de nuevo."
+    } else {
+        "Your message was cut off: the process working on it stopped before it could answer (for example, the computer restarted). I will not send it again by myself, so that nothing is done twice. Please send it again."
+    }
+}
+
 /// Whether an expected notice still describes its original when it is shown.
 fn notice_still_expected(shared: &AppShared, expected: &ExpectedNotice) -> Result<bool> {
     if matches!(expected.failure, Some(NoticeFailure::NativeSession(_)))
@@ -1162,6 +1189,7 @@ fn notice_still_expected(shared: &AppShared, expected: &ExpectedNotice) -> Resul
                     Some(NoticeFailure::NativeTool(turn)) => {
                         i.native_tool_declined && i.local_turn == Some(turn)
                     }
+                    Some(NoticeFailure::Cut(turn)) => i.local_turn == Some(turn),
                     None => true,
                 }
         }))

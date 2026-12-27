@@ -3277,11 +3277,17 @@ pub(super) async fn repair_claude_writer_boundary(
     };
     let boundary = match exact {
         Some(boundary) => boundary,
-        None if resident::verify_terminated_claude_writer(
-            resident, attempt, &root, &native, &scope, accepted,
-        )
-        .is_ok()
-            && resident::writer_unit_gone(resident, attempt).await =>
+        None if resident::writer_unit_gone(resident, attempt).await
+            && resident::verify_terminated_claude_writer(
+                resident,
+                attempt,
+                &root,
+                &native,
+                &scope,
+                accepted,
+                resident::broker_gone(resident, attempt),
+            )
+            .is_ok() =>
         {
             "--terminated-writer-boundary"
         }
@@ -3389,11 +3395,20 @@ pub(super) async fn recover_claude_console(
     if receipt_flag == "--terminated-writer-boundary" {
         let scope = store.claude_sdk_abort_scope(&input, local, native)?;
         let accepted = input.native_input_accepted;
-        resident::verify_terminated_claude_writer(resident, attempt, id, native, &scope, accepted)?;
         anyhow::ensure!(
             resident::writer_unit_gone(resident, attempt).await,
             "The retired Claude writer's service is still present"
         );
+        // A reboot leaves no terminal row: a dead broker socket stands in for it.
+        resident::verify_terminated_claude_writer(
+            resident,
+            attempt,
+            id,
+            native,
+            &scope,
+            accepted,
+            resident::broker_gone(resident, attempt),
+        )?;
         store.reconcile_retired_claude(
             &input,
             local,
@@ -3625,6 +3640,14 @@ pub(super) async fn recover_resident_turn(
                 && requested.body.as_ref() == Some(&profile.transport.source)
         })
         .context("Resident worker selection changed")?;
+    // Nothing left to reattach (#2052): settled locally, before any body
+    // authentication, because nothing is written to the native session.
+    let attempt = uuid::Uuid::parse_str(&selected.attempt)?;
+    if resident::resident_writer_gone(config, attempt).await {
+        let schema = worker_schema(engine, profile.agy_cli);
+        return settle_gone_resident_turn(app, &selected, engine, config, cfg.entry(), schema)
+            .await;
+    }
     let MatrixDestination::Body {
         being_ref,
         embodiment_id,
@@ -4206,6 +4229,101 @@ pub(super) async fn recover_resident_turn(
     }
     Ok(())
 }
+
+/// The resident worker of a turn no longer exists: systemd reports its unit
+/// inactive or failed and nothing answers its broker's socket. A host reboot
+/// takes both and leaves no terminal row, so the turn would wait forever.
+/// Nothing can be reattached or written any more. The turn fails, the
+/// original stays uncertain and is never sent again, the session is freed,
+/// the Claude writer boundary is recorded so the next distinct original
+/// resumes the same native session, and the person is told once.
+#[cfg(target_os = "linux")]
+async fn settle_gone_resident_turn(
+    app: &super::App,
+    selected: &crate::store::ResidentRecovery,
+    engine: ForegroundEngine,
+    config: &crate::interaction::ResidentWorkerConfig,
+    entry: crate::models::SessionKey,
+    schema: &str,
+) -> Result<()> {
+    let store = &app.shared.store;
+    let input = &selected.instruction;
+    let local = input
+        .local_turn
+        .context("Resident result missing its local turn")?;
+    let native = input
+        .native_thread
+        .as_deref()
+        .context("Resident result missing its native thread")?;
+    let attempt = uuid::Uuid::parse_str(&selected.attempt)?;
+    anyhow::ensure!(
+        store.adopt_resident_recovery(selected, &[], &[])?,
+        "Resident owner, target or retained cursor changed"
+    );
+    let outcome = json!({"phase":"uncertain","sessionId":native,"reason":"resident_writer_gone",
+        "residentAttempt":selected.attempt,"residentSchema":schema,
+        "residentOutputCursor":selected.cursor});
+    let deliveries = store.finish_routed_portable(input, local, &outcome, Some(entry), None)?;
+    tracing::warn!(
+        instruction = input.id,
+        "Resident turn settled uncertain: its worker unit and broker are gone"
+    );
+    super::acceptance_reactions::wake(&app.shared);
+    if engine == ForegroundEngine::Claude
+        && let Err(error) = record_gone_claude_writer(store, config, input, local, native, attempt)
+    {
+        tracing::warn!(%error, "The cut Claude turn keeps its resume fence");
+    }
+    if store
+        .interaction_author(&input.id, input.human_id)?
+        .is_none()
+        && let Some(current) = store.interaction_instruction(&input.id, input.human_id)?
+    {
+        super::routing::notice_cut_turn(app.shared.clone(), &current, local);
+    }
+    super::topic_publications::wake(app.shared.clone(), input.target);
+    let _ = super::topic_publications::recover_handoffs(app.shared.clone());
+    super::routing::publish_results(app, input.human_id, deliveries);
+    Ok(())
+}
+
+/// The terminated-writer boundary of a cut Claude turn, from its retained
+/// journal. Only the resume fence is released; the original stays uncertain.
+#[cfg(target_os = "linux")]
+fn record_gone_claude_writer(
+    store: &crate::store::Store,
+    config: &crate::interaction::ResidentWorkerConfig,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    native: &str,
+    attempt: uuid::Uuid,
+) -> Result<()> {
+    let current = store
+        .interaction_instruction(&input.id, input.human_id)?
+        .context("Retained input missing")?;
+    let scope = store.claude_sdk_abort_scope(&current, local, native)?;
+    let accepted = current.native_input_accepted;
+    // The caller proved the unit and the broker gone: no terminal row is needed.
+    resident::verify_terminated_claude_writer(
+        config, attempt, &input.id, native, &scope, accepted, true,
+    )?;
+    store.reconcile_retired_claude(
+        &current,
+        local,
+        attempt,
+        native,
+        &scope,
+        if accepted {
+            "native_claude_sdk_abort_observed"
+        } else {
+            "native_claude_collector_abort_boundary"
+        },
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/unit/resident_cut_turn.rs"]
+mod resident_cut_turn_tests;
 
 fn routed_artifact_job(
     app: &super::App,
