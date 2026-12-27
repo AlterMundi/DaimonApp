@@ -739,3 +739,69 @@ fn a_quota_notice_is_not_sent_once_the_message_goes_on() {
     );
     assert_eq!(publish(&general), Vec::<String>::new());
 }
+
+/// Three days pass and the reactions are cleaned up.
+fn reactions_expire(general: &General) -> i64 {
+    general
+        .store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE general_telegram_originals SET created_at='2020-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    general.store.claim_reaction_lifecycle().unwrap();
+    general
+        .store
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM general_telegram_originals", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// That a message came from Telegram is known for as long as its notice is
+/// owed, not only while its reactions are fresh, so with the projection off it
+/// is still told there. After that it is cleaned up.
+#[test]
+fn the_telegram_origin_lasts_while_a_notice_is_owed() {
+    for case in ["queued", "refused", "written", "prepared"] {
+        let mut general = General::new();
+        if case == "queued" {
+            general.queued(true);
+            assert_eq!(reactions_expire(&general), 1, "{case}");
+            general = general.restarted();
+        } else {
+            refuse_human(&general);
+        }
+        if case == "refused" {
+            assert_eq!(reactions_expire(&general), 1, "{case}");
+        }
+        assert_eq!(guard(&general), 1, "{case}");
+        if case == "prepared" {
+            let claimed = general
+                .store
+                .topic_publication_claim(general.key, 100)
+                .unwrap()
+                .unwrap();
+            general
+                .store
+                .topic_publication_parts(claimed.id, &[claimed.body])
+                .unwrap();
+            assert_eq!(reactions_expire(&general), 1, "{case}");
+            general = general.restarted();
+        }
+        assert_eq!(reactions_expire(&general), 1, "{case}");
+        // `publish` asks that the claim is direct: not of the projection.
+        assert_eq!(publish(&general).len(), 1, "{case}");
+        assert_eq!(reactions_expire(&general), 0, "{case}");
+    }
+    // One that was answered owes nothing.
+    let general = General::new();
+    general.human_completes();
+    assert_eq!(reactions_expire(&general), 0);
+}

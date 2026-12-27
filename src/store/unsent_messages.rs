@@ -25,6 +25,15 @@ pub(super) fn cutoff_on(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The original `o` of a message that waits to be taken, or whose notice is not
+/// written or not sent yet: it is still needed to know where to tell it.
+pub(super) const ORIGIN_OWED: &str = "EXISTS(SELECT 1 FROM conversation_inputs c
+    WHERE c.id=o.input_id
+      AND c.phase IN ('retained','queued','sending','claude_rejected','retained_unsent')
+      AND NOT EXISTS(SELECT 1 FROM topic_publications p
+        WHERE p.kind='turn_failure_notice' AND p.source='original:'||c.id
+          AND p.session_id=c.session_id AND p.phase NOT IN ('ready','publishing')))";
+
 /// Write the notice of every message not taken since the cutoff that has none.
 pub(super) fn tell_on(tx: &Connection, human: i64, voice: &NoticeVoice) -> Result<Vec<SessionKey>> {
     // A message that a Stop of the person ended is theirs to know about.
