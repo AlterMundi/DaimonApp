@@ -1134,6 +1134,15 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             eprintln!("profile {} takes no plugins", args.profile);
             2
         }
+        Ok(Mode::Adapter(args)) if args.check_body => {
+            let servers = args.servers.as_ref();
+            let harness = backend.listed_as(&args.profile);
+            println!(
+                "{}",
+                json!({ "body": servers.and_then(|s| s.body_said(harness)) })
+            );
+            0
+        }
         Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
             // The model a worker would open with and whose account, for the entry.
             Ok(model) => {

@@ -338,6 +338,7 @@ impl Core {
             late: None,
             said: None,
             progress: None,
+            quiet: false,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
@@ -392,6 +393,7 @@ impl Core {
             late: None,
             said: None,
             progress: None,
+            quiet: false,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),

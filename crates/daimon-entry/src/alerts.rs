@@ -13,7 +13,7 @@
 //!   worker that opens it ends the episode, nothing else: the count starts
 //!   again with the entry;
 //! - `matrix_body`: the binding of the body the conversation signs as is not
-//!   verified (binding.rs); the conversation goes on;
+//!   verified for `body_after_seconds` (binding.rs); the conversation goes on;
 //! - `identity`: the session is fenced as `IdentityRefused`, or the owner's
 //!   standing identity file is not valid (the last valid revision is
 //!   served), or there is no valid revision and the entry refuses to start
@@ -61,9 +61,8 @@
 //! An episode of failed turns is also told once to the person, in the
 //! conversation itself: the cause in plain words, what happens to their
 //! messages and the way out, and one all-clear when it ends (the old
-//! guard's notice, #1900). So is, apart from the episodes, each MCP server
-//! that the harness says it did not connect, and that it is back. None of
-//! the others is sent to the human here.
+//! guard's notice, #1900). None of the others is sent to the human here. An
+//! MCP server that the harness did not connect is in `/status`.
 //!
 //! State: `alerts.json` and `alerts-later.json` in the entry's directory
 //! ([`crate::alert_store`]).
@@ -126,10 +125,18 @@ pub(crate) struct AlertsConfig {
     /// told.
     #[serde(default = "goal_after")]
     pub goal_after_seconds: u64,
+    /// How long the Matrix body is not verified before it is told. After the
+    /// start of the machine of 2026-12-27 it took up to 7 min 16 s to come back.
+    #[serde(default = "body_after")]
+    pub body_after_seconds: u64,
 }
 
 fn goal_after() -> u64 {
     600
+}
+
+pub(crate) fn body_after() -> u64 {
+    900
 }
 
 /// The kinds of episodes.
@@ -506,7 +513,9 @@ fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
 
 fn problem_code(kind: Kind, reason: &str) -> &'static str {
     match kind {
-        Kind::Identity | Kind::MatrixBody => "authentication_failed",
+        // Neither needs an act of the person: `authentication_failed` would
+        // promise them a card for it (`dashboard/alert_lexicon.json`).
+        Kind::MatrixBody => "service_unavailable",
         _ if reason.contains("quota") => "quota_exhausted",
         Kind::GoalRecovery => "provider_error",
         _ => "dispatch_unresolved",
@@ -873,59 +882,11 @@ pub(crate) fn person(state: &State, told: Option<&str>) -> Option<(String, Strin
     ))
 }
 
-/// What the core remembers it told the person of missing MCP servers: their
-/// names, with a comma between them.
-const TOLD_SERVERS: &str = "mcp_servers";
-
-/// The person's notice of the MCP servers that is due, with the state it
-/// leaves told: the ones the harness's `report` says are not connected, new
-/// since the last notice, the core's own too, and the ones they were told of that are connected
-/// again. A harness that does not say (no `connected`) tells nothing.
-pub(crate) fn servers(report: &Value, told: Option<&str>) -> Option<(String, String)> {
-    let named = |has: bool| {
-        let of = |key: &str| report[key].as_array().into_iter().flatten();
-        let all = of("servers").chain(of("core"));
-        all.filter(move |s| s["connected"] == has)
-            .filter_map(|s| s["name"].as_str())
-            .collect::<Vec<_>>()
-    };
-    let (missing, connected) = (named(false), named(true));
-    let told: Vec<&str> = told.unwrap_or_default().split(',').collect();
-    let told: Vec<&str> = told.into_iter().filter(|n| !n.is_empty()).collect();
-    let (back, still): (Vec<&str>, Vec<&str>) =
-        told.into_iter().partition(|n| connected.contains(n));
-    let new: Vec<&str> = missing.into_iter().filter(|n| !still.contains(n)).collect();
-    if new.is_empty() && back.is_empty() {
-        return None;
-    }
-    let mut lines = Vec::new();
-    if !new.is_empty() {
-        lines.push(format!(
-            "This conversation is working without these MCP servers, which did not connect: {}. The model knows that it does not have them. You will be told when they are back.",
-            new.join(", ")
-        ));
-    }
-    if !back.is_empty() {
-        lines.push(format!("Connected again: {}.", back.join(", ")));
-    }
-    Some(([still, new].concat().join(","), lines.join("\n")))
-}
-
 /// Tells the person what is due, once: the core writes down with the notice
 /// that it was told, so one that failed is tried at the next look.
-fn tell_person(handle: &HostHandle, config: &Config, state: &State, reports: &Arc<Reports>) {
+fn tell_person(handle: &HostHandle, config: &Config, state: &State) {
     let (home, state) = (crate::ingress::home(config, None), state.clone());
-    let (servers_home, reports) = (home.clone(), reports.clone());
     let _ = call(handle, move |core, now| {
-        let report = reports.latest("mcp-servers.json").unwrap_or_default();
-        let told = core.told_state(TOLD_SERVERS);
-        let told = told.and_then(|told| match servers(&report, told.as_deref()) {
-            Some((is, text)) => core.notify_state(now, servers_home, text, (TOLD_SERVERS, &is)),
-            None => Ok(()),
-        });
-        if let Err(e) = told {
-            eprintln!("daimon-entry: the person is not told of the MCP servers yet: {e}");
-        }
         let due = core
             .told_state(TOLD)
             .map(|told| person(&state, told.as_deref()));
@@ -1103,11 +1064,9 @@ pub(crate) fn run(
         if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
             found.insert(Kind::HarnessVersion, why);
         }
-        // With no report since the adapter started, an open episode stays.
-        let body = match crate::binding::read(reports) {
-            Some(body) => body.unverified,
-            None => (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.clone()),
-        };
+        let open = (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.as_deref());
+        let body = (reports.body.lock().ok())
+            .and_then(|known| known.failing(open, at, crate::binding::grace(config)));
         found.extend(body.map(|why| (Kind::MatrixBody, why)));
         found.extend(
             crossing
@@ -1140,7 +1099,7 @@ pub(crate) fn run(
             }
             dirty = false;
         }
-        tell_person(handle, config, &state, reports);
+        tell_person(handle, config, &state);
         let mut unwritten = false;
         deliver(
             &mut state,

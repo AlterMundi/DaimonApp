@@ -1,5 +1,5 @@
 {
-  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. headline is the one-line form used by the Apps launcher card and Sessions attention summary, whose severity symbol is shown separately. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report. card_title, card_pointer and card_pointer_other word the Questbook card a human-actionable incident opens for its responsible human, and the short Telegram pointer to it. policy.daimon_channel lists patterns of incident ids: what the daimon hears of incidents by. While one of those is broken the daimon cannot be said to handle it, so once it lasts the person is told, in the words of channel_consequence and channel_next.",
+  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins, so the phases of a topic's own incidents go before the resource, which is the same for all of them. headline is the one-line form used by the Apps launcher card and Sessions attention summary, whose severity symbol is shown separately. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report. card_title, card_pointer and card_pointer_other word the Questbook card a human-actionable incident opens for its responsible human, and the short Telegram pointer to it. policy.daimon_channel lists patterns of incident ids: what the daimon hears of incidents by. While one of those is broken the daimon cannot be said to handle it, so once it lasts the person is told, in the words of channel_consequence and channel_next.",
   "default_language": "en",
   "policy": {
     "human_action_codes": [
@@ -17,6 +17,30 @@
     ]
   },
   "subjects": [
+    {
+      "match": "(?:^| )(?:matrix_body)(?: |$)",
+      "key": "signature"
+    },
+    {
+      "match": "(?:^| )(?:topic_turns|session_start|entry_ends|release_refused)(?: |$)",
+      "key": "conversation"
+    },
+    {
+      "match": "(?:^| )(?:loop_brake|goal_recovery|topic_repetition)(?: |$)",
+      "key": "work"
+    },
+    {
+      "match": "(?:^| )(?:harness_version|release_behind)(?: |$)",
+      "key": "version"
+    },
+    {
+      "match": "(?:^| )(?:identity|standing_identity)(?: |$)",
+      "key": "identity"
+    },
+    {
+      "match": "(?:^| )(?:relay_down)(?: |$)",
+      "key": "telegram"
+    },
     {
       "match": "attention|heartbeat",
       "key": "attention"
@@ -46,6 +70,11 @@
         "storage": "the server's storage",
         "telegram": "my Telegram connection",
         "provider": "an outside service I use",
+        "signature": "the signature I use for my memory and with other daimons",
+        "conversation": "one of my conversations",
+        "work": "work I was doing by myself",
+        "version": "the version of one of my programs",
+        "identity": "the text that says who I am",
         "default": "one of my services"
       },
       "open": "⚠️ Something is wrong with {subject}.",
@@ -83,6 +112,11 @@
         "storage": "el almacenamiento del servidor",
         "telegram": "mi conexión con Telegram",
         "provider": "un servicio externo que uso",
+        "signature": "la firma que uso para mi memoria y con otros daimons",
+        "conversation": "una de mis conversaciones",
+        "work": "un trabajo que hacía por mi cuenta",
+        "version": "la versión de uno de mis programas",
+        "identity": "el texto que dice quién soy",
         "default": "uno de mis servicios"
       },
       "open": "⚠️ Hay un problema con {subject}.",

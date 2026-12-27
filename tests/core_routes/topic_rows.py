@@ -27,8 +27,9 @@ H. each topic gets its own Home grant: one without a grant has no publisher.
 P. the account pool's seat is the only way to pay a topic's Claude has, and
    it stays with the session across a restart; also while the pool serves an
    owner's component, a body of another machine, and renews an idle login.
-T. a server of the list that does not connect is told: to the model in every
-   turn, to the person once and once that it is back. The turns run.
+T. a server of the list that does not connect is told to the model in every
+   turn, and shown in /status and health. The person is sent nothing by
+   itself. The turns run.
 Q. the subagents that a quota cut stopped are named in the next prompt.
 V. another version of the harness than the qualified one: one alert to
    operations, both in /status and health, and its end when they match.
@@ -713,9 +714,10 @@ def body_unverified(route='codex', defined_too=False):
     """The binding of the topic's Matrix body is lost and verified again while
     the topic serves (F11). The conversation goes on; nothing goes out signed
     as that body, from the first call on and memory writes included; the
-    session knows what it cannot do and why, and names no body; the person is
-    told once each way, besides /status, the health and operations' alert; and
-    it comes back by itself, with the same entry. `defined_too`: Codex's own
+    session knows what it cannot do and why, and names no body. A short loss is
+    only in /status and the health. One that lasts opens operations' alert, and
+    a person who writes here then is told once, without a sound, and once that
+    it is over. It ends with no harness running too, with the same entry. `defined_too`: Codex's own
     configuration defines the memory writer the very same, and it makes no
     difference."""
     def adapter(root):
@@ -727,9 +729,25 @@ def body_unverified(route='codex', defined_too=False):
         return {'mcp_servers': listed(root, chosen)}
     both = '[fixture:mail=The blue one,remember=A rope is blue]'
     with matrix_body(BODIES[route]) as (chosen, _, grant, asked), \
-            topic(route, adapter, alerts=alerts_config(),
+            topic(route, adapter, alerts=lambda root: {**alerts_config()(root), 'body_after_seconds': 45},
                   standing_identity=standing) as x:
         entry = x.entry.pid
+
+        def alerts(state):
+            return [p for p in published(x) if p['phase'] == 'matrix_body' and p['processing_state'] == state]
+
+        def told():
+            """(message, without a sound) of each notice of the body."""
+            return [(m['text'], m.get('disable_notification')) for m in x.bot.sent if 'tribu' in m.get('text', '')]
+
+        def heard(state):
+            """The harness that runs reports it, and the entry looked at that
+            (each 2 s): the next turn is of a harness started anew."""
+            def now():
+                body = x.health()['mcp_servers']['body']
+                return body.get('now', body)['state'] == state and x.health()['matrix_body']['state'] == state
+            wait(f'the entry knows that it is {state}', now, 60)
+            time.sleep(3)
 
         def identity():
             """What the session is told now, whichever file holds it."""
@@ -751,8 +769,7 @@ def body_unverified(route='codex', defined_too=False):
         said = said_in(x, 'In the session that was open')
         assert 'inbox refused: Not done' in said and 'memory refused: Not done' in said, said
         assert len(asked()) == 3, asked()
-        [told] = wait('the person is told', lambda: x.texts('cannot be verified now'), 40)
-        assert 'goes on as usual' in told and 'writes no memory' in told and 'grant' not in told, told
+        heard('unverified')
         x.say(f'In a session of its own {both}')
         said = said_in(x, 'In a session of its own')
         assert 'no tribe mail' in said and 'no memory writer' in said and len(asked()) == 3, (said, asked())
@@ -762,19 +779,33 @@ def body_unverified(route='codex', defined_too=False):
         assert health['body']['state'] == 'unverified' and 'not of the selected body' in health['body']['reason'], health
         assert all(s['state'] == 'left_out' for s in health['servers']), health
         status('Matrix body: not verified')
-
-        def alerts(state):
-            return [p for p in published(x) if p['phase'] == 'matrix_body' and p['processing_state'] == state]
-        wait('the alert to operations', lambda: alerts('open'), 40)
+        assert x.health()['matrix_body']['state'] == 'unverified', x.health()['matrix_body']
+        assert (told(), alerts('open')) == ([], []), 'a short loss is told'
+        wait('the alert to operations', lambda: alerts('open'), 90)
+        assert alerts('open')[0]['problem_code'] == 'service_unavailable' and told() == [], (alerts('open'), told())
+        x.say('Is it lost for long?')
+        said_in(x, 'Is it lost for long?')
+        [(text, quiet)] = wait('who writes here is told', told, 30)
+        assert 'no puedo guardar' in text and 'I cannot keep' in text and quiet, (text, quiet)
 
         grant('codex-body')
-        wait('the person is told that it is back', lambda: x.texts('can sign again'), 40)
+        wait('the person is told that it is back', lambda: len(told()) == 2, 60)
+        assert 'otra vez' in told()[1][0] and told()[1][1], told()
+        heard('verified')
         x.say(f'Verified once more {both}')
         said = said_in(x, 'Verified once more')
         assert 'reply sent' in said and 'memory written' in said and len(asked()) == 6, (said, asked())
         assert 'NOT VERIFIED' not in identity(), identity()
         wait('the alert is resolved', lambda: alerts('resolved'), 40)
-        assert (len(x.texts('cannot be verified now')), len(x.texts('can sign again')), len(alerts('open'))) == (1, 1, 1)
+        assert (len(told()), len(alerts('open'))) == (2, 1), told()
+        if route == 'codex' and not defined_too:
+            # Lost again and back with no harness running, and nobody writes.
+            grant('another-body')
+            wait('another alert', lambda: len(alerts('open')) == 2, 120)
+            own_processes.end(x.root, name=f'daimon-adapter-{route}')
+            grant('codex-body')
+            wait('it is resolved', lambda: len(alerts('resolved')) == 2, 90)
+            assert len(told()) == 2, told()
         assert x.entry.pid == entry, 'it needed a restart of the entry'
 
 
@@ -882,8 +913,8 @@ def server_down(route):
                 assert states['drive'] == ('configured', True), states
                 return prompt.count(line), states['notes']
             assert turn('Work one') == (1, ('configured', False)), history(x)
-            [told] = wait('the person is told', lambda: x.texts('which did not connect'), 30)
-            assert 'did not connect: notes.' in told, told
+            x.say('/status', control={'command': '/status', 'args': ''})
+            wait('/status says so', lambda: x.texts('MCP servers not connected: notes'), 30)
             assert turn('Work two') == (1, ('configured', False)), history(x)
             x.restart()
             assert turn('Work three') == (1, ('configured', False)), history(x)
@@ -893,15 +924,13 @@ def server_down(route):
             wait('two continuations', lambda: given(x, 'Continue working on the goal') > 1)
             went_on = [t for t in history(x) if 'Continue working on the goal' in t]
             assert all(t.count(line) == 1 for t in went_on), went_on
-            assert len(x.texts('which did not connect')) == 1, 'told again'
             down.unlink()
             # The same process connects it: with no new session and no restart.
-            wait('it is back', lambda: x.texts('Connected again: notes.'), 30)
+            wait('it is back', lambda: all(s.get('connected') for s in x.health()['mcp_servers']['servers']), 30)
             x.say('/goal clear', control={'command': '/goal', 'args': 'clear'})
             wait('the goal is over', lambda: x.texts('Goal cleared'))
             assert turn('Work four') == (0, ('configured', True)), history(x)
-            time.sleep(6)
-            assert (len(x.texts('which did not connect')), len(x.texts('Connected again'))) == (1, 1), 'told again'
+            assert not x.texts('connect: ') and not x.texts('Connected again'), 'the person is sent nothing of it'
 
 
 def server_slow():
@@ -924,8 +953,7 @@ def server_slow():
         got = went_on()
         assert got[0] and got == sorted(got, reverse=True), got
         assert len(pids) == 1, f'the process was replaced: {pids}'
-        wait('the person knows both', lambda: x.texts('Connected again: notes.'), 30)
-        assert (len(x.texts('did not connect: notes.')), len(x.texts('Connected again'))) == (1, 1)
+        assert not x.texts('Connected again'), 'the person is sent nothing of it'
 
 
 def stopped_by_quota():
@@ -1501,7 +1529,7 @@ if __name__ == '__main__':
          ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),
          ('P Claude: a body with no login is lent a seat of its pool, and the topic keeps its own', lent_seat),
          ('P Claude: the login of an idle seat of its pool is renewed, and the topic keeps its own', idle_logins),
-         ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),
+         ('T Claude: a server that does not connect is told to the model each turn and shown in /status', lambda: server_down('claude-agent-sdk')),
          ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
          ('V Claude: another version than the qualified one is one alert, and shows in /status and health', another_version),

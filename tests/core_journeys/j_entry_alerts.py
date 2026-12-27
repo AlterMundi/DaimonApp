@@ -30,8 +30,8 @@ A7. (#1848) with no valid standing identity the entry still refuses to
     serves resolves it.
 A11. an identity that stops being valid while a valid revision is kept: the
     entry goes on, also through a start (what its harness is given is K54's),
-    opens one incident, tells the general and the person once; valid again, it
-    is resolved and both are told.
+    opens one incident and tells the general once; valid again, it is resolved
+    and the general is told. The person is sent nothing: /status says it.
 A8. (#1848 r2) a second entry for the same conversation, blocked by the
     writer lock, with no valid identity, reports nothing and leaves the
     serving producer's state alone.
@@ -315,7 +315,7 @@ def identity_refusal():
             assert p.returncode != 0, p.stderr
             assert 'no valid revision is kept' in p.stderr, p.stderr
         [opened] = [o for o in published(x) if o['phase'] == 'identity']
-        assert (opened['revision'], opened['problem_code']) == (1, 'authentication_failed'), opened
+        assert (opened['revision'], opened['problem_code']) == (1, 'dispatch_unresolved'), opened
         # The configured general is told, once, also from a refused start.
         told = [t for t in journal(x, GENERAL) if opened['incident_id'] in t['dedup']]
         assert len(told) == 1 and told[0]['dedup'].endswith(':open'), told
@@ -347,11 +347,13 @@ def identity_kept():
 
         def general():
             return [t['dedup'].rsplit(':', 1)[1] for t in journal(x, GENERAL) if incident in t['dedup']]
-        assert (set(stages()), general(), len(x.texts('file is not valid'))) == ({1}, ['open'], 1), (stages(), general(), x.bot.sent)
+        assert (set(stages()), general(), x.texts('identity file')) == ({1}, ['open'], []), (stages(), general(), x.bot.sent)
+        x.say('/status', control={'command': '/status', 'args': ''})
+        wait('/status says so', lambda: x.texts('Standing identity: its file is not valid'), 30)
         (x.root / 'identity.md').chmod(0o600)
         wait('resolved', lambda: 2 in stages(), 60)
         wait('the general hears it ended', lambda: general() == ['open', 'resolved'], 30)
-        wait('the person is told', lambda: x.texts('valid again'), 30)
+        assert not x.texts('valid again'), 'the person is sent nothing of it'
 
 
 def blocked_duplicate():
@@ -574,7 +576,7 @@ if __name__ == '__main__':
          ('A5 the receiving general keeps an alert once and its goal stays braked', receiving_general),
          ('A6 a crash after an acceptance replays the same content, one incident', crash_after_acceptance),
          ('A7 a start refused for the identity opens its incident first, and tells the general', identity_refusal),
-         ('A11 an identity no longer valid: it goes on, all are told once, and once when valid', identity_kept),
+         ('A11 an identity no longer valid: it goes on, the general is told once, and once when valid, and /status says it', identity_kept),
          ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
          ('A9 an incident keeps its general across a configuration change', destination_kept),
          ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open),

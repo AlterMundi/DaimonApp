@@ -431,6 +431,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
             } else {
                 let mut body = address(&d);
                 body["text"] = json!(d.text);
+                if d.quiet {
+                    body["disable_notification"] = json!(true);
+                }
                 if let Some(buttons) = buttons(handle, config, &d) {
                     body["reply_markup"] = buttons;
                 }

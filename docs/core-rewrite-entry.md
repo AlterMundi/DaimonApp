@@ -526,11 +526,9 @@ NUL, not blank, at most 16 KiB.
 
 A revision that is not valid stops nothing. The entry keeps the last valid one in
 `dir/standing-identity.last-valid` and serves it (or else the old engine's
-`FILE.last-valid`). It reads the file every 10 s: an invalid revision seen twice
-gives the conversation one notice with the reason, also across restarts, and one
-more when the file is valid again. The core writes down with the notice what it
-told, so a notice that could not be written is tried again. `GET /v1/health` says which is served in
-`standing_identity`; `ok` stays true. Only where no revision was ever valid does
+`FILE.last-valid`). It reads the file every 10 s. `/status`, `GET /v1/health`
+(`standing_identity`; `ok` stays true) and the alert `identity` say that it is
+not valid and why. The conversation is sent nothing: the file is of every topic. Only where no revision was ever valid does
 the entry refuse to start, with the reason.
 
 A session takes a new revision when its next worker opens it, also a resumed one.
@@ -861,7 +859,7 @@ custody `gateway_controller` (below).
 ```json
 "alerts": {"command": ["python3", "scripts/goal_recovery_alerts.py", "--config", "/private/alerts.json"],
            "producer_id": "...", "receiving_scope": "...", "resource_ref": "...",
-           "general": "CHAT:THREAD", "goal_after_seconds": 600}
+           "general": "CHAT:THREAD", "goal_after_seconds": 600, "body_after_seconds": 900}
 ```
 
 The client looks at the conversation every 5 s. It opens one Daimon Alerts
@@ -881,6 +879,8 @@ episodes are:
   revision at all. In the last case the entry still refuses to start; the
   incident is opened, written and offered first, and the next start that
   serves resolves it.
+- `matrix_body`: the body the topic signs as is not verified for
+  `body_after_seconds`. It needs no act of the person (`service_unavailable`).
 - `loop_brake`: the loop brake paused the conversation or its active goal. It
   says why and what lifts it, as the notice in the topic does.
   `core.automatic_limit` is computed when it is not written, from what each
@@ -1098,7 +1098,7 @@ means the harness was given the server, not that it loaded it. Where the harness
 itself says which servers it connected (Claude), each also has `connected`,
 asked before every prompt; it is never deduced. A server that is not connected
 never holds a turn, whichever it is: the model is told in every turn while it is
-missing, and the person once, and once when it is back (with `alerts`). It is
+missing, and `/status` says it. The person is sent nothing by itself. It is
 no reason to end the harness's process either, which may still connect it: one
 that connects late, or comes back, is in the next prompt of the same process.
 A server has a minute to connect. One that Claude gave up is started apart
@@ -1498,8 +1498,15 @@ goes out signed as that body: at a start those servers are left out, the block
 of this body says what the session cannot do and names no label, and the
 entry's own publications are refused; in a session that was open each call is
 refused with the reason. `body` in `mcp-servers.json` and in the health says
-`verified` or `unverified` with its reason, `/status` too; the person is told
-once each way and operations get the alert `matrix_body`. A verdict against it
+`verified` or `unverified` with its reason, `/status` too. While no harness
+runs, the entry asks the adapter every 30 s (`--check-body`, which starts
+nothing) until the body is verified; `matrix_body` in the health is what it
+knows. One cause of the machine, such as its start, loses the body of every
+topic at once, so a loss sends nothing by itself. Once it lasted
+`alerts.body_after_seconds` (900; after the start of 27/12/2026 the bodies took
+65 s to 7 min 16 s to come back) operations get the alert `matrix_body`, and a
+person who writes in the topic from then on is told there, once, in Spanish and
+English and without a sound, and once that it is over. A verdict against it
 counts once three checks in a row agree. The harness then starts again at rest,
 and again once it is verified, with no restart of the entry. Known limit: a
 server that Codex's own configuration defines the same is Codex's to run, so in

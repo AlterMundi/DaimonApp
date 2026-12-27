@@ -158,7 +158,7 @@ K52 Without the subscription account no Muse session opens, starts or moves:
     what is left in one can run before any prompt (#1631).
 K54 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
-    valid one is served, with one notice, and one when it is valid (#1605).
+    valid one is served and the health says why; no notice (#1605).
     A resumed Codex thread is told the new text once; Codex itself goes on with
     the instructions the thread began with.
 K59 What the core sent to a worker that died before it read it never reached the
@@ -3705,12 +3705,12 @@ def k54_entry():
     try:
         served(lambda health, view: health['standing_identity'] == 'valid' and open_now(view) and not told(view))
         file.write_text('x' * (16 * 1024 + 1))
-        for _ in range(2):  # one notice, also after a restart
+        for _ in range(2):  # also after a restart
             served(lambda health, view: 'over the limit' in health['standing_identity'] and open_now(view)
-                   and len(told(view)) == 1)
+                   and not told(view))
             assert own(given()) == 'I am Kit.', 'not the last valid revision'
         file.write_text('I am Kit again.')
-        served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
+        served(lambda health, view: health['standing_identity'] == 'valid' and not told(view)
                and own(given()) == 'I am Kit again.')
     finally:
         own_processes.end(root)
@@ -4855,7 +4855,7 @@ def main():
                      ('K52 Muse opens nothing without the subscription account', k52),
                      ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
                      ('K54 a resumed Codex thread is told its new standing identity once', k54_resumed),
-                     ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
+                     ('K54 an invalid standing identity holds nothing and shows in the health', k54_entry),
                      ('K59 what a dying worker never read is known as never given', k59),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),

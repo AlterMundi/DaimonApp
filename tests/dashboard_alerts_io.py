@@ -795,6 +795,21 @@ class Receiving(unittest.TestCase):
         # An ordinary incident of the daimon's is still its own, quietly.
         self.assertFalse(load_notices('es').notify_human(self.attention_incident('attention-3', severity='warning')))
 
+    def test_a_topics_incident_names_what_is_wrong_and_not_the_service_it_comes_from(self):
+        said = {}
+        for phase in ('matrix_body', 'topic_turns', 'session_start', 'entry_ends', 'release_refused', 'loop_brake',
+                      'goal_recovery', 'topic_repetition', 'harness_version', 'release_behind', 'identity', 'standing_identity', 'relay_down'):
+            value = self.lane_incident(f'core-{phase}-100_8-1', phase=phase)
+            for language, telegram in (('es', 'Telegram'), ('en', 'Telegram')):
+                notices = load_notices(language)
+                self.assertEqual(telegram in notices.headline(value), phase == 'relay_down', (phase, language))
+                self.assertNotEqual(notices.subject(value), 'default')
+                said[phase, language] = notices.subject(value)
+        self.assertEqual({said['matrix_body', 'es'], said['topic_turns', 'es'], said['identity', 'es']}, {'signature', 'conversation', 'identity'})
+        # A lost signature is nothing the person can repair: no notice, no card.
+        self.assertFalse(load_notices('es').notify_human(self.lane_incident(
+            'core-matrix_body-100_8-1', phase='matrix_body', severity='error', problem_code='service_unavailable')))
+
     def test_the_owner_names_the_general_conversations_own_failures_as_the_channel(self):
         general, other = 'core-topic_turns-100_1-1798000000000', 'core-topic_turns-100_8-1798000000000'
         self.config['alerts']['daimon_channel'] = ['^core-[a-z_]+-100_1-']

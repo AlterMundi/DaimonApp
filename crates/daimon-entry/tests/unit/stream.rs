@@ -320,6 +320,7 @@ fn answer(
         late: None,
         said: None,
         progress: None,
+        quiet: false,
     }
 }
 

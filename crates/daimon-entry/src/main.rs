@@ -611,10 +611,20 @@ impl EntryLauncher {
         harness: &str,
         chosen: &settings::Choice,
     ) -> Result<serde_json::Value, String> {
+        self.asked(harness, chosen, "--check-config")
+    }
+
+    /// What the adapter answers to a question that starts nothing.
+    fn asked(
+        &self,
+        harness: &str,
+        chosen: &settings::Choice,
+        question: &str,
+    ) -> Result<serde_json::Value, String> {
         let mut child = self
             .adapter_command(&HarnessName::new(harness), chosen)
             .ok_or_else(|| format!("there is no adapter for {harness}"))?
-            .arg("--check-config")
+            .arg(question)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -681,7 +691,16 @@ impl EntryLauncher {
             adapters: self.adapters.iter().filter_map(of).collect(),
             state: self.state_dir.clone(),
             running: self.running.clone(),
+            body: Mutex::default(),
         }
+    }
+
+    /// What the adapter says of the Matrix body its harness signs as, with no
+    /// harness running (`--check-body`): None where it has none.
+    fn body(&self, harness: &str) -> Result<Option<binding::Body>, String> {
+        let told = self.asked(harness, &settings::Choice::default(), "--check-body")?;
+        let body = told.get("body").ok_or("it does not say")?;
+        Ok(binding::of(&told).filter(|_| !body.is_null()))
     }
 }
 
@@ -702,6 +721,8 @@ pub(crate) struct Reports {
     /// The default state directory.
     state: PathBuf,
     running: Running,
+    /// How the Matrix body stands (binding.rs).
+    pub body: Mutex<binding::Known>,
 }
 
 impl Reports {
@@ -1330,6 +1351,7 @@ fn run(mut config: Config) -> Result<(), String> {
         let known = Arc::new(ingress::Known {
             reports: reports.clone(),
             settings: settings.clone(),
+            identity: standing.clone(),
         });
         std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &known));
     }
@@ -1388,7 +1410,10 @@ fn run(mut config: Config) -> Result<(), String> {
     }
     {
         let (handle, config, reports) = (handle.clone(), config.clone(), reports.clone());
-        std::thread::spawn(move || binding::watch(&handle, &config, &reports));
+        let asked = EntryLauncher::of(&config, &settings)?;
+        std::thread::spawn(move || {
+            binding::watch(&handle, &config, &reports, |harness| asked.body(harness));
+        });
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
@@ -1496,6 +1521,13 @@ fn health(
         health["role"] = role.health();
     }
     reports.add(&mut health);
+    match binding::stands(reports) {
+        binding::Stands::Unknown | binding::Stands::Without => {}
+        binding::Stands::Verified => health["matrix_body"] = json!({ "state": "verified" }),
+        binding::Stands::Lost(since, why) => {
+            health["matrix_body"] = json!({ "state": "unverified", "since": since, "reason": why });
+        }
+    }
     health
 }
 

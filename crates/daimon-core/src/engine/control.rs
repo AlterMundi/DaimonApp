@@ -3153,6 +3153,27 @@ impl Core {
         })
     }
 
+    /// The same, without a notification of the surface.
+    pub fn notify_quietly(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+        (topic, state): (&str, &str),
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            for id in core.notice(None, address, Vec::new(), text) {
+                if let Some(mut d) = core.state.deliveries.get(&id).cloned() {
+                    d.quiet = true;
+                    core.put_delivery(d);
+                }
+            }
+            core.meta_writes
+                .push((format!("told:{topic}"), state.to_string()));
+            Ok(())
+        })
+    }
+
     /// The state of `topic` that was told last, if any was.
     pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
         self.store.meta(&format!("told:{topic}"))

@@ -1307,6 +1307,9 @@ pub struct Delivery {
     /// message of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<ProgressText>,
+    /// It is shown without a sound or a notification of the surface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 /// A text of a turn's progress message (#1931).
