@@ -10,6 +10,7 @@ slot, its directory and an opaque name of its account, never the account.
 import hashlib
 import importlib.util
 import json
+import stat
 import sys
 import time
 
@@ -79,13 +80,22 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
     def history(account):
         return broker.transcript_paths(account["configurationDirectory"], workspace, native)[1]
 
+    def size(account):
+        """None: no history there, or `remove-copies` took that copy meanwhile."""
+        try:
+            info = history(account).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return info.st_size if stat.S_ISREG(info.st_mode) else None
+
     broker.named(pool)
-    held = [a for a in pool["accounts"] if a["configurationDirectory"] and history(a).is_file()]
+    sizes = [(size(a), a) for a in pool["accounts"] if a["configurationDirectory"]]
+    held = [(there, a) for there, a in sizes if there is not None]
     if started and not held:
         return {"refused": "claude_session_history_missing"}
     # A session from before the pool has no pin: its seat is the one that
     # holds its history.
-    original = max(held, key=lambda a: history(a).stat().st_size, default=None)
+    original = max(held, key=lambda of: of[0], default=(0, None))[1]
     session = {"home": home, "workspace": workspace, "native": native}
     # Early moves (the pool's `proactiveMoves`): past the broker's threshold
     # (80 % used, more with a fast burn) toward a seat with 15 points more

@@ -638,6 +638,27 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(slots.select(native, resumed=True)["slot"], "ai003")
             self.assertEqual(pooler.remove_copies(slots.pool, home=slots.home)["files"], 0)
 
+    def test_a_subagent_s_history_that_only_one_slot_has_outlives_a_move_back_to_it(self):
+        """With its transcript there and with that one removed as a copy, whichever way it differs."""
+        for removed in (True, False):
+            for only in (b'{"agent":"only here"}\n', b'{"agent":1}\n{"only":"here"}\n'):
+                with self.subTest(removed=removed, only=only), tempfile.TemporaryDirectory() as directory:
+                    slots, native, move, (_, second, third) = self.moved_twice(directory)
+                    side = second.with_suffix("") / "subagents" / "agent-a.jsonl"
+                    private_write(side, only)
+                    self.aged(directory)
+                    if removed:
+                        pooler.remove_copies(slots.pool, home=slots.home)
+                    self.assertEqual((second.exists(), side.read_bytes()), (not removed, only))
+                    self.assertEqual(move(2, 1)["slot"], "ai002")
+                    self.assertEqual((second.read_bytes(), side.read_bytes()), (third.read_bytes(), b'{"agent":1}\n'))
+                    aside, = second.parent.glob("**/*.diverged-*")
+                    self.assertEqual(aside.read_bytes(), only)
+                    self.aged(directory)
+                    # What has nothing of its own is replaced, and leaves nothing.
+                    self.assertEqual((move(1, 2)["slot"], move(2, 1)["slot"]), ("ai003", "ai002"))
+                    self.assertEqual(list(second.parent.glob("**/*.diverged-*")), [aside])
+
     def test_the_pinned_copy_stays_when_another_slot_has_a_longer_one(self):
         with tempfile.TemporaryDirectory() as directory:
             slots, _, _, (first, second, third) = self.moved_twice(directory)
