@@ -811,6 +811,8 @@ enum NoticeFailure {
     NativeTool(i64),
     /// Its turn was cut: the worker was gone after a restart.
     Cut(i64),
+    /// The console ended the turn with an API error (e.g. authentication_failed).
+    ApiError(i64),
 }
 
 struct ExpectedNotice {
@@ -1162,6 +1164,83 @@ pub(super) fn cut_turn_notice(spanish: bool) -> &'static str {
     }
 }
 
+pub(super) fn console_api_error_notice(api_error: Option<&str>, spanish: bool) -> &'static str {
+    let auth = api_error.is_some_and(|code| {
+        let lower = code.to_ascii_lowercase();
+        lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized")
+    });
+    match (auth, spanish) {
+        (true, true) => {
+            "La consola de Claude devolvió un error de acceso a la cuenta y el turno terminó sin respuesta. No reenvío tu mensaje solo, para que nada se haga dos veces. Mandalo de nuevo cuando la cuenta vuelva a estar disponible."
+        }
+        (true, false) => {
+            "The Claude console returned an account sign-in error and the turn ended without an answer. I will not send your message again by myself, so that nothing is done twice. Please send it again once the account is available."
+        }
+        (false, true) => {
+            "La consola de Claude devolvió un error de API y el turno terminó sin respuesta. No reenvío tu mensaje solo, para que nada se haga dos veces. Mandalo de nuevo."
+        }
+        (false, false) => {
+            "The Claude console returned an API error and the turn ended without an answer. I will not send your message again by myself, so that nothing is done twice. Please send it again."
+        }
+    }
+}
+
+/// The console ended a routed turn with an API error (#2052): tell the person
+/// once, in their language, without repeating the uncertain original.
+pub(super) fn notice_console_api_error(
+    shared: Arc<AppShared>,
+    input: &Instruction,
+    local_turn: i64,
+    api_error: Option<&str>,
+) {
+    let key = format!("console_api_error_notice:{local_turn}");
+    if !shared
+        .store
+        .claim_bot_state(&key, "\"noticed\"")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = shared.store.original_status_claim(
+        &input.id,
+        input.human_id,
+        "console_api_error",
+        Utc::now().timestamp(),
+    );
+    let text = console_api_error_notice(api_error, human_spanish(&shared));
+    notice_when(
+        shared,
+        input.origin.clone(),
+        text.into(),
+        Some(ExpectedNotice {
+            instruction: input.id.clone(),
+            human: input.human_id,
+            phase: P::Uncertain,
+            failure: Some(NoticeFailure::ApiError(local_turn)),
+        }),
+    );
+}
+
+/// The console ended a portable general turn with an API error (#2052): tell
+/// the person once in their language.
+pub(super) fn notice_portable_console_api_error(
+    shared: Arc<AppShared>,
+    input: &crate::store::ConversationInput,
+    local_turn: i64,
+    api_error: Option<&str>,
+) {
+    let key = format!("console_api_error_notice:{local_turn}");
+    if !shared
+        .store
+        .claim_bot_state(&key, "\"noticed\"")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let text = console_api_error_notice(api_error, human_spanish(&shared));
+    notice_topic(shared, input.entry, text.into());
+}
+
 /// Whether an expected notice still describes its original when it is shown.
 fn notice_still_expected(shared: &AppShared, expected: &ExpectedNotice) -> Result<bool> {
     if matches!(expected.failure, Some(NoticeFailure::NativeSession(_)))
@@ -1189,7 +1268,9 @@ fn notice_still_expected(shared: &AppShared, expected: &ExpectedNotice) -> Resul
                     Some(NoticeFailure::NativeTool(turn)) => {
                         i.native_tool_declined && i.local_turn == Some(turn)
                     }
-                    Some(NoticeFailure::Cut(turn)) => i.local_turn == Some(turn),
+                    Some(NoticeFailure::Cut(turn)) | Some(NoticeFailure::ApiError(turn)) => {
+                        i.local_turn == Some(turn)
+                    }
                     None => true,
                 }
         }))

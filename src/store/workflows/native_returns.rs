@@ -19,6 +19,16 @@ fn retry_delay(attempts: u8) -> Option<i64> {
         _ => None,
     }
 }
+/// Bounded back-off for a proven-unsent heartbeat batch: fast retries first
+/// (2 s, 5 s), then exponential back-off (60 s, 120 s, ..., capped at 1 h) so
+/// a proven-unsent batch never silences its lane without end.
+fn heartbeat_retry_delay(attempts: u8) -> i64 {
+    match attempts {
+        0 | 1 => 2,
+        2 => 5,
+        n => 60_i64.saturating_mul(1_i64 << (n - 3).min(6)).min(3600),
+    }
+}
 const MAX_ENVELOPE_BYTES: usize = 2048;
 /// A heartbeat return whose offered source moved to a newer revision before
 /// native submission. It is retired durably and nothing reached the native
@@ -549,15 +559,45 @@ fn recover_contexts_on(
     let mut selected = vec![];
     let now = Utc::now().timestamp();
     for mut w in contexts {
+        if let ReturnParent::Heartbeat(parent) = &w.parent
+            && super::super::heartbeat::producer::local_fence_on(tx, parent)?
+        {
+            continue;
+        }
         for index in 0..w.native_returns.len() {
             let r = &w.native_returns[index];
-            let owner_retry = r.id.starts_with("heartbeat:")
-                && super::super::heartbeat::producer::owner_window_retry_on(tx, r)?;
-            if selected.len() == 4
-                || r.phase != "retained_unsent"
-                || r.attempts == 0
-                || (r.automatic_retry_exhausted() && !owner_retry)
-                || (r.retry_after.is_none_or(|at| at > now) && !owner_retry)
+            if selected.len() == 4 || r.phase != "retained_unsent" {
+                continue;
+            }
+            if let ReturnParent::Heartbeat(parent) = &w.parent {
+                if !super::super::heartbeat::producer::proven_unsent_on(tx, &parent.native, r)? {
+                    continue;
+                }
+                let owner_retry = super::super::heartbeat::producer::owner_window_retry_on(tx, r)?;
+                if !current_on(tx, &w, index, true)? {
+                    continue;
+                }
+                if !owner_retry {
+                    if r.retry_after.is_none() {
+                        w.native_returns[index].retry_after =
+                            Some(now + heartbeat_retry_delay(r.attempts));
+                        continue;
+                    }
+                    if r.retry_after.is_some_and(|at| at > now) {
+                        continue;
+                    }
+                    if r.attempts == u8::MAX {
+                        // After exhausting u8 attempts over days of hourly
+                        // back-off, retire the proven-unsent wrapper so its
+                        // originals return cleanly to fresh offers.
+                        w.native_returns[index].phase = "retired_unsent".into();
+                        w.native_returns[index].retry_after = None;
+                        continue;
+                    }
+                }
+            } else if r.attempts == 0
+                || r.automatic_retry_exhausted()
+                || r.retry_after.is_none_or(|at| at > now)
                 || !current_on(tx, &w, index, true)?
             {
                 continue;
@@ -915,7 +955,19 @@ impl Store {
         .into();
         r.native_turn = native_turn.map(str::to_owned);
         r.retry_after = if r.phase == "retained_unsent" {
-            retry_delay(r.attempts).map(|seconds| Utc::now().timestamp() + seconds)
+            if let ReturnParent::Heartbeat(parent) = &w.parent {
+                if super::super::heartbeat::producer::proven_unsent_on(&tx, &parent.native, r)? {
+                    if super::super::heartbeat::producer::local_fence_on(&tx, parent)? {
+                        // Refusal against a local fence does not spend an attempt.
+                        r.attempts = r.attempts.saturating_sub(1);
+                    }
+                    Some(Utc::now().timestamp() + heartbeat_retry_delay(r.attempts))
+                } else {
+                    None
+                }
+            } else {
+                retry_delay(r.attempts).map(|seconds| Utc::now().timestamp() + seconds)
+            }
         } else {
             None
         };

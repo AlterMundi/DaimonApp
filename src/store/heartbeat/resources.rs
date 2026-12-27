@@ -202,11 +202,14 @@ pub(super) fn renew_window_on(
         "Resource window changed; inspect status before renewal"
     );
     anyhow::ensure!(
-        account
-            .contract
-            .max_provider_attempts
-            .checked_sub(account.reserved_provider_attempts)
-            .is_some_and(|remaining| remaining >= account.contract.provider_attempts_per_execution),
+        account.continuous.is_some()
+            || account
+                .contract
+                .max_provider_attempts
+                .checked_sub(account.reserved_provider_attempts)
+                .is_some_and(
+                    |remaining| remaining >= account.contract.provider_attempts_per_execution
+                ),
         "Heartbeat allocation exhausted; renewal cannot refill it"
     );
     account.contract.expires_at_unix_ms = expiry;

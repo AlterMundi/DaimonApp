@@ -4472,6 +4472,24 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn retained_console_api_error(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT json_extract(i.doc,'$.console_api_error')
+                 FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+                 WHERE i.id=?1 AND s.human_id=?2",
+                params![id, human],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub(crate) fn finish_routed_portable(
         &self,
         input: &Instruction,
@@ -5786,6 +5804,27 @@ impl Store {
         } else if current.goal_control_unavailable {
             tx.execute(
                 "UPDATE interaction_instructions SET doc=json_remove(doc,'$.goal_control_unavailable') WHERE id=?1",
+                [&input.id],
+            )?;
+        }
+        let console_api_error = outcome["phase"] == "uncertain"
+            && outcome["reason"] == "console_api_error"
+            && current
+                .target_execution
+                .as_ref()
+                .is_some_and(|target| target.harness == Harness::Claude);
+        if console_api_error {
+            let detail = outcome["apiError"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .unwrap_or("api_error");
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.console_api_error',?2) WHERE id=?1",
+                params![&input.id, detail],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_remove(doc,'$.console_api_error') WHERE id=?1",
                 [&input.id],
             )?;
         }

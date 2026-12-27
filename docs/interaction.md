@@ -1456,7 +1456,19 @@ not a resident one. A delivery cut by a restart stays `uncertain`, and later
 deliveries are refused with `topic_native_session_unavailable` until the
 owner settles it with `general settle-uncertain DELIVERY_ID EVIDENCE`
 (`general deliveries` lists them). Nothing is resent; the next delivery then
-continues the same native session.
+continues the same native session. Refusals caused by a local fence (an
+unsettled uncertain general delivery or an unresolved heartbeat execution) do
+not spend a heartbeat batch's delivery attempt; a proven-unsent
+(`retained_unsent`) heartbeat batch re-admits by itself with bounded back-off
+(2 s, 5 s, then 60 s doubling up to 1 h) once the fence clears, while a batch
+that may have reached the model is never sent again. `heartbeat renew-window`
+also works in continuous mode without refilling resources or resetting
+counters, `general_delivery_capture` accepts attempt numbers past 3 for a
+Claude-served general, and a failed `deliver` logs its reason. A batch that
+reached the model and ended `attention_failed` or `attention_interrupted` can
+be closed with `heartbeat_reported` at its exact revision. When a Claude
+console turn ends `uncertain` with `console_api_error`, the person is told
+once in plain words in their language to send the message again.
 
 When an ordinary SDK worker exited normally at a provider quota limit after
 some work, use `input reconcile-claude-sdk-quota INSTRUCTION` for its root.
@@ -3166,7 +3178,10 @@ native boundary, then distinguishes `accepted`, `rejected`, `uncertain` and
 `retained_unsent`. Restart changes an unsubmitted reservation to `retained_unsent`
 and an unresolved submission to `uncertain`. With the existing adapter explicitly
 enabled, the maintenance heartbeat can claim the same retained known-unsent intent
-again after2 then5 seconds, at most3 total attempts and4 claims per heartbeat.
+again after2 then5 seconds, at most3 total attempts and4 claims per heartbeat
+(heartbeat batches do not spend attempts against a local fence and continue
+re-admitting proven-unsent batches with bounded exponential back-off up to 1 h
+so a lane is never silenced without end).
 It rechecks current authority, binding, generation, expiry, unreported source and
 revision; it does not discover new events on startup. Submitting, uncertain,
 rejected and acknowledged returns are never retried automatically. Attempts and

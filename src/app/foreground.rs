@@ -3061,6 +3061,18 @@ pub(super) async fn run_portable_turn(
     }
     log_topic_continuation_failure(local, engine, &outcome);
     let deliveries = store.finish_portable_turn(input, local, &outcome)?;
+    if outcome["phase"] == "uncertain"
+        && outcome["reason"] == "console_api_error"
+        && input.tribu_source.is_none()
+        && input.private_matrix.is_none()
+    {
+        super::routing::notice_portable_console_api_error(
+            app.shared.clone(),
+            input,
+            local,
+            outcome["apiError"].as_str(),
+        );
+    }
     super::topic_publications::wake(app.shared.clone(), input.entry);
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
@@ -4325,6 +4337,10 @@ fn record_gone_claude_writer(
 #[path = "../../tests/unit/resident_cut_turn.rs"]
 mod resident_cut_turn_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/unit/console_api_error_notice.rs"]
+mod console_api_error_notice_tests;
+
 fn routed_artifact_job(
     app: &super::App,
     input: &crate::interaction::Instruction,
@@ -5332,6 +5348,20 @@ fn notice_routed_outcome(
     direct_original: bool,
 ) -> Result<()> {
     let store = &app.shared.store;
+    if human_authored
+        && let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)?
+        && instruction.local_turn == Some(local)
+        && instruction.phase == crate::interaction::TransportPhase::Uncertain
+        && let Some(api_error) = store.retained_console_api_error(&input.id, input.human_id)?
+    {
+        super::routing::notice_console_api_error(
+            app.shared.clone(),
+            &instruction,
+            local,
+            Some(&api_error),
+        );
+        return Ok(());
+    }
     if input.origin.message_id.is_none() {
         return notice_stopped_without_telegram(app, input, local, human_authored);
     }
