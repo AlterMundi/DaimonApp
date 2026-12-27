@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """daimon-release use REL        REL serves every Topic from now on: each crosses by itself between two of its turns. The way back is `use` of the
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
-                              also of the stopped ones, starting nothing. When one of all that fails nothing changes
+                              also of the stopped ones, starting nothing. When one of all that fails nothing changes. A unit that names
+                              `current` itself while its configuration names a release is first made to name that one: started again
+                              before its crossing, it runs what it ran
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 
@@ -55,15 +57,32 @@ def use(release):
         wrong = [f'{name}: {why}' for (name, _), why in zip(all_of_them, said, strict=True) if why]
     if wrong:
         sys.exit('\n'.join(wrong) + '\nNothing changed')
+    stays = {unit: text for name, at in all_of_them for unit, text in releases.half(name, at).items()}
+    was = {unit: unit.read_text() for unit in stays}
     link = releases.RELEASES / 'current'
     before = link.resolve().name if link.exists() else None
     new = releases.RELEASES / 'current.new'
-    new.unlink(missing_ok=True)
-    new.symlink_to(release)
-    new.replace(link)
+    try:
+        written(stays)
+        new.unlink(missing_ok=True)
+        new.symlink_to(release)
+        new.replace(link)
+    except BaseException as e:
+        written(was)
+        sys.exit(f'{type(e).__name__}: {e}. Nothing changed')
     with open(releases.RELEASES / 'deploy-log.txt', 'a') as log:
         log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: {before} -> {release}\n')
+    if stays:
+        print(f'{", ".join(u.stem for u in stays)}: named `current`, and until their crossing name the release of their configuration')
     print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
+
+
+def written(units):
+    """These units, as systemd knows them too: it starts what it read last."""
+    for path, text in units.items():
+        releases.put(path, text)
+    if units:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True, timeout=120)
 
 
 def ctl(*args):

@@ -121,8 +121,29 @@ def files(name, at):
 
 
 def pinned(text):
-    """Whether a file names a release: one that `current` does not reach."""
-    return bool(re.search(re.escape(str(RELEASES)) + r'/(?!current/)[^/\s"]+/', text))
+    """The release that a file names, or None: one that `current` does not reach."""
+    found = re.search(re.escape(str(RELEASES)) + r'/(?!current/)([^/\s"]+)/', text)
+    return found and found[1]
+
+
+def half(name, at):
+    """{unit: its text} of the units of a Topic that name `current` themselves while its configuration names a release, with that one in its place:
+    started again they would run the next release on the files of this one. A unit of start-topic is not of these."""
+    release, found = pinned((at / 'entry.json').read_text()), {}
+    for unit in (UNITS / f'daimon-{name}{u}.service' for u in ('', '-relay')) if release else ():
+        text = unit.read_text() if unit.exists() else ''
+        if f'{RELEASES}/current/' in text and 'scripts/topic/start-topic' not in text:
+            found[unit] = text.replace(f'{RELEASES}/current/', f'{RELEASES}/{release}/')
+    return found
+
+
+def put(path, text):
+    """A file whole or not at all."""
+    new = path.with_name(path.name + '.new')
+    new.write_text(text)
+    if path.exists():
+        shutil.copymode(path, new)
+    new.replace(path)
 
 
 def follows(name, text):

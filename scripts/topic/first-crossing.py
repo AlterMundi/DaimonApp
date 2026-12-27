@@ -11,7 +11,10 @@ First of all the timer's unit that opens new Topics is made to follow `current`:
 
 It stops the Topic only if deploy-topic.sh --close finds it idle (exit 3 otherwise: run it again), copies core/, writes its files with no release in
 them, and starts it. When that fails at any step, its files are put back and the release of before is started, unless what the new one wrote cannot be
-read by it: then it stays stopped, and this and `daimon-release status` say so. A unit of before that names `current` is put back with the release that
+read by it: then it stays stopped, and this and `daimon-release status` say so. The new one may have taken work by then: it is stopped only with nothing
+in its hands (deploy-topic.sh --halt), and otherwise left as it is, exit 3: run it again, which looks at it anew. No file is written before both units
+are down. Told to end (TERM), it comes to the end of the stop or of the way back that goes on: before the Topic was stopped nothing is, after it the
+Topic is put back. A unit of before that names `current` is put back with the release that
 entry.json names in its place: `current` is another one by then. That the release of before runs is looked at, not supposed. What it had is in STATE/before-current. Cut in the middle, run it again: it goes on."""
 import fcntl
 import os
@@ -30,17 +33,18 @@ DEPLOY = pathlib.Path(__file__).resolve().parent / 'deploy-topic.sh'
 OPENER = releases.UNITS / 'daimon-open-topic.service'
 
 
+TOLD = []  # to end, by a signal: looked at where nothing is left in the middle
+
+
 def ctl(*args):
     return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=120)
 
 
-def put(path, text):
-    """A file whole or not at all."""
-    new = path.with_name(path.name + '.new')
-    new.write_text(text)
-    if path.exists():
-        shutil.copymode(path, new)
-    new.replace(path)
+def show(what, unit):
+    done = ctl('show', '-p', what, '--value', unit)
+    if done.returncode:
+        raise OSError(f'systemctl does not say the {what} of {unit}')
+    return done.stdout.strip()
 
 
 def opener():
@@ -50,7 +54,7 @@ def opener():
     text = OPENER.read_text()
     now = re.sub(re.escape(str(releases.RELEASES)) + r'/[^/\s"]+/scripts/topic/open_topic\.py', f'{releases.RELEASES}/current/scripts/topic/open_topic.py', text)
     if now != text:
-        put(OPENER, now)
+        releases.put(OPENER, now)
         print('what opens new Topics follows `current`', flush=True)
     ctl('daemon-reload')
 
@@ -69,11 +73,19 @@ class Topic:
         return any(releases.pinned(p.read_text()) for p in self.files())
 
     def runs(self):
-        return ctl('show', '-p', 'MainPID', '--value', self.units[1]).stdout.strip() not in ('', '0')
+        while show('ActiveState', f'closing-daimon-{self.name}') not in ('inactive', 'failed', ''):
+            time.sleep(1)  # a stop that was asked and whose asker ended (deploy-topic.sh) comes to its end first
+        return show('MainPID', self.units[1]) not in ('', '0')
 
     def deploy(self, what):
         env = {**os.environ, 'DAIMON_CORE_RELEASES': str(releases.RELEASES), 'DAIMON_TOPIC_LOCK_FD': str(self.lock.fileno())}
-        return subprocess.run(['/bin/bash', DEPLOY, what, self.name], env=env, pass_fds=(self.lock.fileno(),), timeout=1200).returncode
+        with subprocess.Popen(['/bin/bash', DEPLOY, what, self.name], env=env, pass_fds=(self.lock.fileno(),)) as p:
+            until = time.monotonic() + 1200
+            while p.poll() is None:  # an opening is only looked at: that ends at once
+                if time.monotonic() > until or (TOLD and what == '--open'):
+                    p.kill()
+                time.sleep(0.2)
+        return p.returncode if p.returncode >= 0 else 1  # one that a signal ended says nothing
 
     def forward(self):
         now = releases.current()[0]
@@ -83,13 +95,17 @@ class Topic:
             return f'{self.name}: it does not run, and nothing was changed: start it first', 3
         if why := releases.not_taken(now, self.at):
             return self.back(why) if self.old.exists() else (f'{self.name}: {why}', 2)
-        if closes := self.runs() and self.pinned():
-            self.keep()  # nothing was stopped yet: if it cannot be, the Topic goes on as it is
         try:
-            if closes:
-                if code := self.deploy('--close'):
+            if self.runs() and self.pinned():
+                self.keep()
+                code = self.deploy('--close')
+                if self.runs():  # whatever it says or became of it: nothing was stopped, and there is nothing to undo
                     shutil.rmtree(self.old)
-                    return f'{self.name}: not stopped', code
+                    return f'{self.name}: not stopped' + (', and nothing was changed: it was told to end' if TOLD else ''), code or 1
+                if code:
+                    return self.back(f'its stop was cut ({code})')
+            if TOLD:
+                return self.back('it was told to end')
             ctl('enable', *self.units)  # a host that starts again in the middle of this starts it
             if not self.runs():
                 if kept := releases.record(self.at):  # one that was left stopped is tried again
@@ -103,13 +119,11 @@ class Topic:
                     staged.write_text(releases.follows(self.name, p.read_text()))
             if self.deploy('--open') == 0:
                 return f'{self.name}: follows `current`, on {now}', 0
-            return self.back(f'{now} did not open')
-        except BaseException as e:  # whatever it was, the Topic is not left stopped
-            done = self.back(f'{type(e).__name__}: {e}'[:300])
-            if isinstance(e, Exception):
-                return done
-            print(done[0], flush=True)
-            raise
+            return self.back('it was told to end' if TOLD else f'{now} did not open')
+        except Exception as e:  # noqa: BLE001 - whatever it was, the Topic is not left stopped
+            if self.runs() and self.pinned():
+                raise  # as it was
+            return self.back(f'{type(e).__name__}: {e}'[:300])
 
     def keep(self):
         new = self.at / 'before-current.new'
@@ -123,23 +137,25 @@ class Topic:
     def before(self):
         """The release that its files named: the one of entry.json first."""
         found = sorted(self.old.iterdir(), key=lambda p: (p.name != 'entry.json', p.name))
-        return re.search(re.escape(str(releases.RELEASES)) + r'/(?!current/)([^/\s"]+)/', ''.join(p.read_text() for p in found))[1]
+        return releases.pinned(''.join(p.read_text() for p in found))
 
     def programs(self, release):
-        """Whether its relay and its entry run, and are of this release."""
+        """The processes of its relay and its entry, where both are of this release."""
+        found = []
         for unit, program in zip(self.units, ('scripts/telegram_relay.py', 'bin/daimon-entry'), strict=True):
-            pid = ctl('show', '-p', 'MainPID', '--value', unit).stdout.strip()
+            found.append(show('MainPID', unit))
             try:
-                line = pathlib.Path(f'/proc/{pid}/cmdline').read_text().split('\0')
+                line = pathlib.Path(f'/proc/{found[-1]}/cmdline').read_text().split('\0')
             except OSError:
-                return False
+                return None
             if str(releases.RELEASES / release / program) not in line:
-                return False
-        return True
+                return None
+        return found
 
     def back(self, why):
-        """Its files as they were, and the release of before."""
-        ctl('stop', *self.units)
+        """Its files as they were, and the release of before: once both units are down, with nothing cut."""
+        if code := self.deploy('--halt'):
+            return f'{self.name}: {why}. NOT put back, and no file was changed: ' + ('it has work in hand, which is not cut. Run this again with it' if code == 3 else 'it could not be stopped'), code
         before = self.before()
         if kept := releases.record(self.at):  # another ran here
             # The state of the release of before (core-3f906962) is of number 1, which it cannot say.
@@ -149,7 +165,7 @@ class Topic:
                 releases.keep(self.at, {**kept, 'refused': {'release': now[0], 'since': now[1], 'why': f'{why}. The release of before cannot take it', 'stopped': True}})
                 return f'{self.name}: {why}. It stays STOPPED: the release of before cannot take what the other wrote: {asked.stdout.strip()[-600:]}', 1
         for p in (*self.files(), *(releases.UNITS / f'{u}.service' for u in self.units)):
-            put(p, (self.old / p.name).read_text().replace(f'{releases.RELEASES}/current/', f'{releases.RELEASES}/{before}/'))
+            releases.put(p, (self.old / p.name).read_text().replace(f'{releases.RELEASES}/current/', f'{releases.RELEASES}/{before}/'))
         for p in self.at.glob('*.next'):
             p.unlink()
         ctl('daemon-reload')
@@ -157,10 +173,11 @@ class Topic:
         ctl('reset-failed', *self.units)
         for act in ('enable', 'start'):
             ctl(act, *self.units)
-        until, seen = time.monotonic() + 60, 0
-        while seen < 5 and time.monotonic() < until:  # one that is started again and again does not run
+        until, seen, last = time.monotonic() + 60, 0, None
+        while seen < 5 and time.monotonic() < until:  # the same two processes for 5 s: one that is started again and again does not run
             time.sleep(1)
-            seen = seen + 1 if self.programs(before) else 0
+            now = self.programs(before)
+            seen, last = seen + 1 if now and now == last else 0, now
         if seen < 5:
             return f'{self.name}: {why}. Its files are as before, but {before} does NOT run: look at the logs of its units', 1
         shutil.rmtree(self.old)
@@ -169,10 +186,8 @@ class Topic:
     def undo(self):
         if not self.old.exists():
             return f'{self.name}: it did not cross by this: nothing to go back to', 2
-        if self.runs() and (code := self.deploy('--close')):
-            return f'{self.name}: not stopped', code
-        said, _ = self.back('asked to go back')
-        return said, int(not said.endswith(' runs'))
+        said, code = self.back('asked to go back')
+        return said, 0 if said.endswith(' runs') else code
 
 
 def act(name, back):
@@ -191,13 +206,18 @@ def main(names):
     back = names[:1] == ['--back']
     if not (names := names[back:]):
         sys.exit(__doc__)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit('it was told to end'))
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: TOLD.append(True))
     worst = 0
     if not back:
         if not (releases.RELEASES / 'current/scripts/topic/start-topic').is_file():
             sys.exit('`current` is of before all this: daimon-release use REL comes first')
         opener()
     for name in names:
+        if TOLD:
+            print(f'{name}: not begun: it was told to end', flush=True)
+            worst = max(worst, 1)
+            continue
         try:
             said, code = act(name, back)
         except Exception as e:  # noqa: BLE001 - one that breaks does not hold the others

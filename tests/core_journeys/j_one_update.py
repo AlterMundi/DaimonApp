@@ -59,6 +59,16 @@ U22. as U20, with a release that takes long to be prepared: it is open once
     start never becomes an entry is noticed.
 U23. the count of the starts cannot be written, or its alert does not end: the
     Topic starts.
+U24. the first crossing is told to end, or its stop is killed, while it still looks
+    whether a Topic is at rest: nothing is stopped and nothing is changed.
+    Told once the Topic was stopped, it puts it back.
+U25. told to end when the new release has taken work: the work is not cut, the
+    Topic stays there, and run again it is done.
+U26. a unit that cannot be stopped: no file is put back under it, and run again
+    it is.
+U27. a Topic whose units name `current` and whose files name a release, started
+    again between `use` and its crossing, runs the release of its files. A `use`
+    that is refused, or that cannot tell systemd, leaves those units as they were.
 U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
@@ -407,7 +417,7 @@ def u10():
         h.used('core-two')
         time.sleep(8)
         told, counts = status(h)
-        assert counts['files_that_name_a_release'] == 7 and told['t60']['state'] == 'follows no release' and old == {n: files(h, n) for n in old}, (told, counts)
+        assert counts['files_that_name_a_release'] == 9 and told['t60']['state'] == 'follows no release' and old == {n: files(h, n) for n in old}, (told, counts)
         timer = h.units / 'daimon-open-topic.service'
         timer.write_text(f'[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -B {h.releases}/core-one/scripts/topic/open_topic.py tick\n')
 
@@ -649,6 +659,106 @@ def u23():
         report('U23 what counts the starts keeps no Topic down', {'starts': len(record(h, 't60')['starts']['at'])})
 
 
+def told_to_end(p, whole=False):
+    (os.killpg if whole else os.kill)(p.pid, signal.SIGTERM)
+    said = p.communicate(timeout=200)[0]
+    return p.returncode, said
+
+
+def u24():
+    with host() as (x, h):
+        topics(x, h, 60)
+        old = pins(h, 't60')
+        h.used('core-two')
+        look, asked = x.root / 'tools/unfinished.py', h.home / 'asked'
+        ran, out = (pid(h, 't60'), pid(h, 't60-relay')), {}
+        for what, whole in (('who asked', False), ('its stop too', True)):
+            asked.unlink(missing_ok=True)
+            look.write_text(f'import pathlib, time\npathlib.Path({str(asked)!r}).touch()\ntime.sleep(4)\nprint(1)\n')
+            p = first_crossing(h, 't60')
+            wait('it looks', asked.exists, 30)
+            code, out[what] = told_to_end(p, whole)
+            time.sleep(5)
+            assert code and 'nothing was changed' in out[what] and files(h, 't60') == old and not (h.state / 'daimon-t60/before-current').exists(), (what, code, out)
+            assert ran == (pid(h, 't60'), pid(h, 't60-relay')) and h.running('t60'), (what, 'it was stopped', out)
+        look.write_text('print(0)\n')
+        h.slow('cp', '5')
+        p = first_crossing(h, 't60')
+        wait('it copies', lambda: list((h.state / 'daimon-t60').glob('copying-*')), 60)
+        code, out['after its stop'] = told_to_end(p)
+        h.slow('cp', None)
+        assert code == 1 and runs_in(h, 't60') == ('core-one', 'core-one') and files(h, 't60') == old, (code, out)
+        wait('it runs as before', lambda: h.health('t60'), 30)
+        x.j.admit('And now [fixture:reply=still here]', topic=60)
+        wait('it answers', lambda: posts(x, 60, 'still here'), 40)
+        report('U24 told to end before the stop it changes nothing, after it the Topic is put back', {k: v.splitlines()[-1] for k, v in out.items()})
+
+
+def u25():
+    with host() as (x, h):
+        h.entry['core']['turn_deadline_ms'] = 120000
+        h.model()
+        topics(x, h, 60)
+        pins(h, 't60')
+        h.used('core-two')
+        p = first_crossing(h, 't60')
+        wait('the new one runs', lambda: (h.health('t60') or {}).get('release', {}).get('running') == 'core-two', 60)
+        x.j.admit('Long work [fixture:slow=45000,reply=the long work is done]', topic=60)
+        wait('at work', lambda: any(t['state'] == 'running' for t in seen(h, 't60')['turns']), 20)
+        ran = pid(h, 't60')
+        code, said = told_to_end(p)
+        assert code == 3 and 'work in hand' in said and pid(h, 't60') == ran, (code, said)
+        wait('it ends', lambda: posts(x, 60, 'the long work is done'), 60)
+        again = cross(h, 't60')
+        assert again[0] == 0 and pid(h, 't60') == ran and runs_in(h, 't60') == ('core-two', 'core-two'), again
+        time.sleep(2)
+        assert len(posts(x, 60, 'the long work is done')) == 1 and not posts(x, 60, 'cannot confirm')
+        report('U25 what the new release has taken is not cut by whoever ends the crossing', {'said': said.splitlines()[-1]})
+
+
+def u26():
+    with host() as (x, h):
+        topics(x, h, 61)
+        old, fails = pins(h, 't61'), h.home / 'units/fails'
+        h.instead('core-two', f'[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && {{ echo stop >{fails}; exit 1; }}')
+        h.used('core-two')
+        left = cross(h, 't61')
+        now = files(h, 't61')
+        assert left[0] == 1 and 'could not be stopped' in left[1] and not {now[0], *now[2:]} & {*old}, left
+        (h.releases / 'core-two/bin/daimon-entry').write_text((h.releases / 'core-two/bin/daimon-entry').read_text().replace(f'echo stop >{fails};', ''))
+        fails.unlink()
+        done = cross(h, 't61')
+        assert done[0] == 1 and 'core-one runs' in done[1] and runs_in(h, 't61') == ('core-one', 'core-one') and files(h, 't61') == old, done
+        report('U26 no file is put back under a unit that did not stop, and run again it is', {'said': left[1].splitlines()[-1]})
+
+
+def u27():
+    with host() as (x, h):
+        topics(x, h, 62)
+        old, fails = pins(h, 't62', units=False), h.home / 'units/fails'
+        damaged = h.releases / 'core-two/scripts/topic/owed.py'
+        kept = damaged.read_bytes()
+        damaged.write_bytes(kept + b'\n')
+        not_whole = h.use('core-two')
+        damaged.write_bytes(kept)
+        fails.write_text('daemon-reload')
+        not_told = h.use('core-two')
+        fails.unlink()
+        assert not_whole.returncode and not_told.returncode and files(h, 't62') == old and (h.releases / 'current').readlink().name == 'core-one', (not_whole, not_told)
+        ran = pid(h, 't62')
+        h.used('core-two')
+        assert pid(h, 't62') == ran, 'it was started again'
+        for unit in ('t62-relay', 't62'):
+            os.kill(pid(h, unit), signal.SIGKILL)
+        wait('it is started again', lambda: pid(h, 't62') != ran and h.health('t62'), 30)
+        assert runs_in(h, 't62') == ('core-one', 'core-one'), runs_in(h, 't62')
+        x.j.admit('And now [fixture:reply=still here]', topic=62)
+        wait('it answers', lambda: posts(x, 62, 'still here'), 40)
+        there = wait('it is idle', lambda: (said := cross(h, 't62'))[0] != 3 and said, 60)
+        assert there[0] == 0 and runs_in(h, 't62') == ('core-two', 'core-two'), there
+        report('U27 started again before its crossing, one whose units named `current` runs the release of its files', {'units': 2})
+
+
 # In front of an adapter: with nobody signed in, its harness says that and does not open.
 SIGNED_OUT = """#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys  # the entry gives it no HOME
@@ -740,7 +850,7 @@ def u19():
         report('U19 one that the first crossing leaves stopped is counted, and crosses when it can', {'why': told['t61']['why']})
 
 
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23}
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23, 'U24': u24, 'U25': u25, 'U26': u26, 'U27': u27}
 
 if __name__ == '__main__':
     run_cases(CASES, 4)
