@@ -1494,3 +1494,38 @@ fn an_r3_withdrawal_converges_whichever_write_fails() {
         assert_eq!(withdrawn, 1, "{fault}");
     }
 }
+
+/// A turn that the console loop guard stopped leaves its marker in the store:
+/// the topic it belongs to takes it along, and any other one still exports.
+#[test]
+fn a_loop_guard_stop_does_not_stop_an_export() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let mine = SessionKey::new(100, Some(7));
+    let other = SessionKey::new(100, Some(8));
+    for key in [mine, other] {
+        store
+            .ensure_session(key, HUMAN, &defaults(root.path()))
+            .unwrap();
+        turn(&store, key);
+    }
+    let marker = format!(
+        "{}{}",
+        crate::store::CLAUDE_LOOP_GUARD_STOP,
+        turn(&store, mine)
+    );
+    store.save_bot_state(&marker, "\"native\"").unwrap();
+    assert!(bot_keys(&export_one(&db, mine)).contains(&marker));
+    assert!(!bot_keys(&export_one(&db, other)).contains(&marker));
+}
+
+/// A key of a family that BOT_STATE does not name is refused when a test
+/// writes it, not when a conversation is exported.
+#[test]
+fn a_store_in_the_tests_refuses_an_unclassified_family() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    assert!(store.save_bot_state("brand_new_family:1", "1").is_err());
+}

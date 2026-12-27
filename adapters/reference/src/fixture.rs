@@ -50,6 +50,7 @@
 //! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
+//! | `subagent` | leave a subagent at work as the turn ends, which never ends and is told only to a core that asks what runs (1.27) |
 //! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
@@ -141,6 +142,7 @@ struct Directives {
     file: Option<String>,
     /// Work of the harness's own that outlives the turn by that long.
     background_ms: Option<u64>,
+    subagent: bool,
 }
 
 /// The reasoning efforts the fixture takes (`--check-config`).
@@ -234,6 +236,7 @@ fn parse(text: &str) -> Directives {
                 "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
                 "background" => d.background_ms = value.parse().ok(),
+                "subagent" => d.subagent = true,
                 _ => {}
             }
         }
@@ -485,6 +488,8 @@ pub struct Fixture {
     current: Option<Current>,
     /// A person's Stop waits for the answer that no turn runs (1.15).
     halted: Option<u64>,
+    /// A subagent goes on, and nobody was told (`subagent`).
+    subagent: bool,
     timers: Vec<(Instant, Timer)>,
     goal: GoalView,
     /// What the goal's next continuation consults (`goal_consult`, #1778).
@@ -519,6 +524,7 @@ impl Fixture {
             lock: None,
             current: None,
             halted: None,
+            subagent: false,
             timers: Vec::new(),
             goal_consult: None,
             goal: GoalView {
@@ -683,6 +689,20 @@ impl Fixture {
             }
             // Nor does it compact, so it asks for nothing back.
             Request::InterruptAtRest { .. } | Request::Restore { .. } => {}
+            Request::Rest => {
+                let task = |t: &(Instant, Timer)| matches!(t.1, Timer::Background(_));
+                let runs = if self.subagent {
+                    Some("a subagent of the fixture is at work")
+                } else if self.timers.iter().any(task) {
+                    Some("a background task of the fixture")
+                } else if self.current.is_some() || !self.timers.is_empty() {
+                    Some("a turn of the fixture")
+                } else {
+                    None
+                };
+                let runs = runs.map(Into::into);
+                Self::emit(&AdapterEvent::Rests { runs });
+            }
             Request::Halt { order, on } => self.halted = on.then_some(order),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
@@ -1556,6 +1576,7 @@ impl Fixture {
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
+        self.subagent |= c.directives.subagent;
         if let Some(ms) = c.directives.background_ms {
             // Started by the turn, it goes on after it (#1846): reported as
             // the turn ends, before its outcome.

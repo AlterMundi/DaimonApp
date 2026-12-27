@@ -47,6 +47,7 @@ mod alerts;
 mod binding;
 mod body;
 mod commands;
+mod crossing;
 mod deliveries;
 mod direction;
 mod door;
@@ -275,6 +276,15 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    /// The configuration in a file, of the release that reads it.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(daimon_core::release::resolved)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+            .map_err(|e| format!("bad config: {e}"))
+    }
+
     /// Where the files of messages are, each named by its SHA-256.
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
@@ -866,6 +876,17 @@ fn main() {
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("takes-over") {
+        std::process::exit(rollback::takes_over_cli(&args[1..]));
+    }
+    for (command, kind) in [
+        ("not-opened", alerts::Kind::ReleaseRefused),
+        ("keeps-ending", alerts::Kind::EntryEnds),
+    ] {
+        if args.first().is_some_and(|a| a == command) {
+            std::process::exit(alerts::told_by_start(kind, &args[1..]));
+        }
+    }
     if args.first().map(String::as_str) == Some("movable") {
         std::process::exit(handover::movable(&args[1..]));
     }
@@ -874,17 +895,14 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | movable <bundle.json.gz> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
-    let config: Config = match std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-    {
+    let config = match Config::read(Path::new(&path)) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("bad config: {e}");
+            eprintln!("{e}");
             std::process::exit(2);
         }
     };
@@ -1051,7 +1069,12 @@ fn writer_lock(
     }
 }
 
+/// Serves until the process ends, or this entry leaves for another release.
 fn run(mut config: Config) -> Result<(), String> {
+    let crossing = crossing::Crossing::open()?.map(Arc::new);
+    if let Some(c) = &crossing {
+        c.watch_opening()?;
+    }
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher::of(&config, &settings)?;
@@ -1122,8 +1145,11 @@ fn run(mut config: Config) -> Result<(), String> {
     ledger::install(flag.clone());
 
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
-    let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
-        .map_err(|e| e.to_string())?;
+    let mut serving = core_config(&config);
+    serving.successor = crossing
+        .clone()
+        .map(|c| c as Arc<dyn daimon_core::Successor>);
+    let mut core = Core::open(core_store, serving, Timestamp::now()).map_err(|e| e.to_string())?;
     if held {
         let ended = handover::incoming(
             &mut core,
@@ -1197,23 +1223,24 @@ fn run(mut config: Config) -> Result<(), String> {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
-    if let Some(a) = config.alerts.clone() {
+    if config.alerts.is_some() {
         let state = alert_store::load(&config)?;
-        let (handle, config, flag, identity, reports) = (
+        let (handle, config, flag, identity, reports, crossing) = (
             handle.clone(),
             config.clone(),
             flag.clone(),
             standing.clone(),
             reports.clone(),
+            crossing.clone(),
         );
         std::thread::spawn(move || {
             alerts::run(
                 &handle,
                 &config,
-                &a,
                 &flag,
                 identity.as_ref(),
                 &reports,
+                crossing.as_deref(),
                 state,
             );
         });
@@ -1273,6 +1300,7 @@ fn run(mut config: Config) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         let home = config.conversation.id.clone();
+        let crossing = crossing.clone();
         let switching = switch::Switching {
             home: home.clone(),
             harnesses,
@@ -1297,6 +1325,7 @@ fn run(mut config: Config) -> Result<(), String> {
                             standing.as_deref(),
                             &config,
                             app,
+                            crossing.as_deref(),
                             req,
                         )
                     })
@@ -1309,7 +1338,12 @@ fn run(mut config: Config) -> Result<(), String> {
         "{}",
         json!({ "status": addr.to_string(), "pid": std::process::id() })
     );
-    host.run(|| false).map_err(|e| e.to_string())
+    if let Some(c) = &crossing {
+        c.watch_serving(&handle, &config.conversation.id);
+    }
+    host.run(|| false).map_err(|e| e.to_string())?;
+    // Everything of it is in its stores; its other threads end with it.
+    std::process::exit(crossing::CROSSES);
 }
 
 /// The writer of the app's stream, for this conversation.
@@ -1336,6 +1370,7 @@ fn health(
     health
 }
 
+#[allow(clippy::too_many_arguments)]
 fn status(
     handle: &HostHandle,
     flag: &Flag,
@@ -1343,6 +1378,7 @@ fn status(
     standing: Option<&identity::Identity>,
     config: &Config,
     app: Option<&stream_point::Switch>,
+    crossing: Option<&crossing::Crossing>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
@@ -1359,6 +1395,11 @@ fn status(
             if let Some(app) = app {
                 h["app_stream"] = app.health();
             }
+            // Which release serves, and why not yet the one that is to.
+            h["release"] = crossing.map_or_else(
+                || json!({ "error": "not started by start-topic: it follows no release" }),
+                |c| c.health(handle),
+            );
             // The rollback gate (#1823): a binary without the wake class would
             // resume these goals earlier; hold or pause them before a
             // downgrade. Only an explicit `safe: true` clears one: a core

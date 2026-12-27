@@ -39,6 +39,10 @@ pub fn place_with(caps: Capabilities) -> Place {
 
 /// `stored`: its core can restart.
 pub fn place_in(caps: Capabilities, stored: bool) -> Place {
+    place_of(caps, stored, |_| ())
+}
+
+pub fn place_of(caps: Capabilities, stored: bool, set: impl FnOnce(&mut CoreConfig)) -> Place {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("ws")).unwrap();
     let store = if stored {
@@ -46,7 +50,9 @@ pub fn place_in(caps: Capabilities, stored: bool) -> Place {
     } else {
         Store::memory().unwrap()
     };
-    let mut s = Sim::with(settings(dir.path()), store, caps);
+    let mut config = settings(dir.path());
+    set(&mut config);
+    let mut s = Sim::with(config, store, caps);
     let t = s.t();
     let new = NewConversation {
         id: c("a"),

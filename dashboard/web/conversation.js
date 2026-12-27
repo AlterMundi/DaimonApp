@@ -1087,22 +1087,23 @@ window.Conversation = (() => {
       closed_by_move:"Saved · closed without being processed",
     })[phase]??"";
     const phaseText = value => ["blocked","pending"].includes(value.media_retention?.state) ? value.media_retention.message : value.origin_kind==="telegram" ? telegramText(value) ?? retainedText(value.phase) : value.retired ? "Saved from an earlier conversation binding."
-      : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit)
+      // Gateway may take it up again after the limit or not: say what holds in both.
+      : limitOf(value)&&value.subscription_limit ? subscriptionLimitText(value.subscription_limit,value.target==="claude"&&["claude_rejected","retained_unsent"].includes(value.phase))
       : (limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) ? routeText(value.routing)
-      : value.target==="claude" ? ({retained:"Saved for Claude Code.",sending:"Sending to Claude Code…",matrix_received:"Received by Claude Code. Waiting for a confirmed reply.",matrix_replied:"",claude_preparing:"Preparing Claude Code…",claude_running:"Waiting for Claude Code…",claude_replied:"",retained_unsent:"Saved. Claude Code did not receive this message.",uncertain:"Delivery to Claude Code is unconfirmed.",claude_rejected:"Claude Code could not start. Your message is saved.",claude_unconfirmed:"Claude Code’s reply could not be confirmed. Your message is saved."})[value.phase]??"Check this message’s status before sending again."
+      : value.target==="claude" ? ({retained:"Saved for Claude Code.",sending:"Sending to Claude Code…",matrix_received:"Received by Claude Code. Waiting for a confirmed reply.",matrix_replied:"",claude_preparing:"Preparing Claude Code…",claude_running:"Waiting for Claude Code…",claude_replied:"",retained_unsent:"Claude Code did not receive this message. Your message is saved, but it is not sent by itself. Send it again.",uncertain:"Delivery to Claude Code is unconfirmed.",claude_rejected:"Claude Code could not start. Your message is saved, but it is not sent by itself. Send it again.",claude_unconfirmed:"Claude Code’s reply could not be confirmed. Your message is saved."})[value.phase]??"Check this message’s status before sending again."
       : value.routing ? routeText(value.routing) : ({foreground:"Saved in the voice conversation; no work requested automatically.",foreground_captured:"Voice original saved; waiting for its interpretation.",awaiting_target:"Choose the session for this saved message.",preparing:"Confirming transcript…", preparation_unconfirmed:"Recording saved; transcription unconfirmed. No work was submitted automatically.", retained:"Saved · in queue", queued:"Saved · in queue",
           sending:"Sending to your conversation…", steering:"Sending to your conversation…",
           accepted:"Sent to your conversation. Work may continue.", matrix_requested:"Saved for the selected daimon; awaiting its authorized execution and reply.",
           reselection:"This attempt did not submit the message. Select the image again, then send.", not_submitted:`Not sent. ${value.refusal||"The Gateway refused this message."}`, answered:"Answer recorded for the selected question. Work may continue.",
           journaled:"Sent to your conversation. Its answer will appear here.", retained_unsent:"Saved; not sent.", uncertain:"Saved; delivery unconfirmed. Check status."})[value.phase]
         || "Submission unconfirmed. Check status before sending this message again.";
-    function subscriptionLimitText(limit) {
+    function subscriptionLimitText(limit,untaken=false) {
       const window=limit.window==="five_hour" ? "5-hour usage limit"
         : ["seven_day","seven_day_opus","seven_day_sonnet"].includes(limit.window) ? "weekly usage limit" : "usage limit";
       const reset=new Date(limit.resets_at*1000);
       const when=Number.isFinite(limit.resets_at)&&Number.isFinite(reset.getTime())
         ? " Resets "+reset.toLocaleString([], {dateStyle:"short",timeStyle:"short"})+"." : "";
-      return `Claude Code reached its ${window}. Your message is saved.${when}`;
+      return `Claude Code reached its ${window}. Your message is saved${untaken?", but it may not be sent by itself. Check for a reply here before sending it again":""}.${when}`;
     }
     function routeText(route) {
       if(toolDeclined(route))return `#${route.label}: ${nativeToolDeclinedText}`;

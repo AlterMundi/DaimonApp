@@ -808,9 +808,10 @@ impl Host {
         }
     }
 
-    /// Runs until `stop` returns true, checked between steps.
+    /// Runs until `stop` returns true or the core leaves for another release
+    /// ([`Core::leaves`]), both checked between steps.
     pub fn run(&mut self, stop: impl Fn() -> bool) -> Result<(), CoreError> {
-        while !stop() {
+        while !stop() && !self.core.leaves() {
             self.step(Duration::from_millis(25))?;
         }
         self.shutdown();

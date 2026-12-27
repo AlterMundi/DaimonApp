@@ -510,6 +510,14 @@ class Moves:
                   if r['goal'] and harness != 'claude']
         return harness, session, reads, found, g['sessions']
 
+    def clear(self, key):
+        """Takes its goals off, and gives the reads for the export. The clear says nothing of a goal that Claude keeps in its own transcript: that was read apart."""
+        cleared = self.continuity('goal-clear', key)['reads']
+        _, _, reads, left, _ = self.goals(key)
+        if left:
+            raise Stays('its goal is still there after its clear')
+        return {**reads, **cleared}
+
     def copies(self, session):
         return [p for root in self.known['transcripts'].get('claude', []) for p in pathlib.Path(root).glob(f'*/{session}.jsonl')]
 
@@ -520,10 +528,7 @@ class Moves:
             name = self.host.conf['model']  # one that never had a turn, as a new one opens
         if not name:
             raise Stays(f'no Topic is named as the model of one of {harness} (moves.models)')
-        model = self.t.Model(name)
-        if f'/{self.host.release}/' not in model.entry['adapter']['program']:
-            raise Stays(f'{name}, the model of one of {harness}, runs another release')
-        return model
+        return self.t.Model(name)
 
     def one_door(self, key, entry):
         """That the Gateway will look for its requests at the door that its entry opens: one named by hand in `doors` wins over `new_topic_door`."""
@@ -537,7 +542,7 @@ class Moves:
         own = self.conf.get('own', {}).get(key, [])
         copies = [p for s in sessions for p in self.copies(s)]
         logs = [a for d in self.conf.get('mcp_logs', ()) for a in ('--mcp-logs', d)]
-        done = self.host.report(key, entry, out, self.host.release, given_to, *own, *logs, *(['--session', *copies] if copies else []))
+        done = self.host.report(key, entry, out, given_to, *own, *logs, *(['--session', *copies] if copies else []))
         if done.returncode or not out.is_file():
             raise Stays(f'its acceptance report did not pass: {(done.stderr + done.stdout).strip()[-1500:]}')
         said = json.loads(done.stdout)
@@ -630,9 +635,9 @@ class Moves:
             # The same files that its move would have, and the same way to judge them.
             shutil.rmtree(at / 'staged', ignore_errors=True)
             (at / 'staged').mkdir(mode=0o700)
-            self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, self.host.release, model,
+            self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, model,
                             {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
-            v['class'] = self.report(key, at / f'staged/entry.json.next-{self.host.release}', at / 'acceptance.json', None, sessions).get('class')
+            v['class'] = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions).get('class')
             self.bundle(key, reads, at / 'probe.json.gz')
             v['left'] = self.closes(at)
             if (took := time.time() - v['at']) > MEASURES:
@@ -688,7 +693,7 @@ class Moves:
                         with self.slow(m, at) if not self.off else contextlib.nullcontext():
                             self.move(r, name, at, lock)
                 # Whatever happened, the store says how it is: one half way is ended here.
-                self.ends(r, name, at)
+                self.ends(r, name, at, lock)
             return True
         if self.conf is not None:
             self.leave()
@@ -743,8 +748,8 @@ class Moves:
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
             self.step(r, 'report')
-            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, h.release, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
-            r['class'] = self.report(key, at / f'entry.json.next-{h.release}', at / 'acceptance.json', id, sessions).get('class')
+            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
+            r['class'] = self.report(key, at / 'entry.json.next', at / 'acceptance.json', id, sessions).get('class')
             self.step(r, 'rest')
             h.flagged('at-rest', id)
             if not self.continuity('prepare-r2', key).get('crosses'):
@@ -767,9 +772,7 @@ class Moves:
             if goals:
                 r['cleared'] = True  # from here it may be: what is told is its text
                 self.keep(r)
-                reads = self.continuity('goal-clear', key)['reads']
-                if self.goals(key)[3]:
-                    raise Stays('its goal is still there after its clear')
+                reads = self.clear(key)
                 self.bundle(key, reads, bundle)
             self.step(r, 'export')
             said = json.loads(self.movable(bundle).stdout)
@@ -787,7 +790,7 @@ class Moves:
             self.step(r, 'entry')
             h.flagged('positioned', id)
             # The held entry imports, verifies, flips and releases by itself (crates/daimon-entry/src/handover.rs); this one only starts it.
-            done = h.deploy(h.release, '--open', name, lock=lock)
+            done = h.deploy('--open', name, lock=lock)
             r['why'] = f'deploy-topic.sh: {(done.stdout + done.stderr).strip()[-600:]}' if done.returncode else None
             self.step(r, 'deployed', up=done.returncode == 0)
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as e:
@@ -801,7 +804,7 @@ class Moves:
                 + (f'on the native {harness} session {session}, which is kept and nobody writes any more. ' if session else 'with no turn yet. ') + 'Its files, and what it left running outside its turns (a recording, a unit), are where they were: nothing of it was stopped or moved.\n'
                 + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again; they are told so with its text. Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
 
-    def ends(self, r, name, at):
+    def ends(self, r, name, at, lock):
         """How it ended is what the store says, never what a step returned."""
         h, key = self.host, r['conversation']
         now = next(m for m in h.flagged('moves') if m['id'] == r['id'])
@@ -815,7 +818,8 @@ class Moves:
             # Only what this move put there, and it never served.
             units = [f'daimon-{name}', f'daimon-{name}-relay']
             if r['steps'] and any((self.t.UNITS / f'{u}.service').exists() for u in units):
-                self.t.systemctl('stop', *units)
+                if (done := h.deploy('--halt', name, lock=lock)).returncode:  # the next tick ends it
+                    raise self.t.Broken(f'what the move of {name} opened did not stop: {done.stdout.strip()[-200:]}')
                 self.t.systemctl('disable', *units)
                 for u in units:
                     (self.t.UNITS / f'{u}.service').unlink(missing_ok=True)
@@ -831,7 +835,7 @@ class Moves:
                         undo()
                 except Exception as e:  # noqa: BLE001
                     h.troubles.append(f'{name} did not move, and {what} is not as it was: {type(e).__name__}: {e}'[:400])
-            for path in [at / 'core', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next-*'), *at.glob('handover-*')]:
+            for path in [at / 'core', at / 'release.json', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next'), *at.glob('handover-*')]:
                 if path.exists() and not path.name.endswith('.closed.json'):
                     path.rename(at / 'aborted' / path.name)
             r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or now['reason'] == 'human stop')

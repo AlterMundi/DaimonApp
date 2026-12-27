@@ -738,7 +738,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let config = config(
             directory.path(),
-            "import subprocess,pathlib,time; p=subprocess.Popen(['sleep','30']); pathlib.Path('child.pid').write_text(str(p.pid)); time.sleep(30)",
+            "import subprocess,pathlib,time; p=subprocess.Popen(['sleep','30']); f=pathlib.Path('child'); f.write_text(str(p.pid)); f.rename('child.pid'); time.sleep(30)",
         );
         let closed = CancellationToken::new();
         let task = execute(&config, b"{}", 2, &closed, OwnerActionPurpose::Projection);

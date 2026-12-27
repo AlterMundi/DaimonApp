@@ -2446,6 +2446,9 @@ pub struct Failures {
     /// When it is tried again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<Timestamp>,
+    /// The last one was of the harness's account.
+    #[serde(skip)]
+    pub account: bool,
 }
 
 impl Failures {

@@ -81,18 +81,18 @@ class Report(unittest.TestCase):
 
     def test_a_staged_entry_is_read_with_the_list_staged_beside_it(self):
         listing = lambda name: {'servers': [{'name': name}]}  # noqa: E731
-        final, at = self.dir / 'mcp-servers.json', self.dir / 'entry.json.next-core-new'
+        final, at = self.dir / 'mcp-servers.json', self.dir / 'entry.json.next'
         at.write_text(json.dumps({**self.entry, 'adapter': {'mcp_servers': str(final)}, 'adapters': {'claude': {'mcp_servers': str(final)}, 'muse': {}}}))
         read = lambda path=at: report.listed(report.read_entry(path))  # noqa: E731
         self.assertEqual(read(), [], 'neither')
-        (self.dir / 'mcp-servers.json.next-core-new').write_text(json.dumps(listing('staged')))
+        (self.dir / 'mcp-servers.json.next').write_text(json.dumps(listing('staged')))
         self.assertEqual(read(), ['staged'], 'a birth or a move: only the staged one')
         final.write_text(json.dumps(listing('installed')))
         self.assertEqual(read(), ['staged'], 'an upgrade: both')
         installed = self.dir / 'entry.json'
         installed.write_text(at.read_text())
         self.assertEqual(read(installed), ['installed'], 'an installed entry never takes a staged list')
-        (self.dir / 'mcp-servers.json.next-core-new').unlink()
+        (self.dir / 'mcp-servers.json.next').unlink()
         self.assertEqual(read(), ['installed'], 'only the installed one')
         self.assertEqual(set(report.read_entry(at)['adapters']), {'claude', 'muse'})
 

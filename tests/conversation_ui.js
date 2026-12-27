@@ -1668,6 +1668,22 @@ function boot(readOnly=false,standalone=false,options={}) {
   telegramChat.telegramOriginals.set('telegram:42',{...unrouted,phase:'undetermined',portable_phase:'accepted'});
   await telegramChat.ui.refresh();assert.equal(telegramBubble.children[2].textContent,'Received by the session');
   assert(telegramChat.requests.filter(r=>r.telegram).every(r=>r.body===undefined),'Cross-surface observation never resubmits an original');telegramChat.ui.stop();
+  // A message written here that Claude did not take, with Telegram out of it:
+  // its own card says what to do, also when its turn never began.
+  const untaken=boot(false,true,{telegramDenied:true,capture:true});await untaken.ui.refresh();
+  const untakenLane=untaken.nodes.get('#conversation-timeline');
+  const untakenStatus=(id,phase,subscription_limit=null)=>{
+    untaken.capturedInput({id,preview:'Work',phase,subscription_limit,target:'claude',local_turn:null,routing:null,retired:false,received_at:'2024-01-01T00:00:06Z'});
+    return untakenLane.children.find(card=>card.dataset.timelineKey==='input:'+id).children[2].textContent;
+  };
+  for(const phase of ['retained_unsent','claude_rejected']){
+    assert.match(untakenStatus('untaken-'+phase,phase),/Your message is saved, but it is not sent by itself\. Send it again\./);
+  }
+  const untakenLimit=untakenStatus('untaken-limit','claude_rejected',{window:null,resets_at:null});
+  assert.match(untakenLimit,/reached its usage limit\. Your message is saved, but it may not be sent by itself\. Check for a reply here before sending it again\./);
+  assert.doesNotMatch(untakenStatus('untaken-limit','claude_replied'),/before sending it again|Send it again/);
+  assert(untaken.requests.every(r=>r.body===undefined),'Showing it sends nothing');untaken.ui.stop();
+
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
   const retainedReplies=telegramDenied.nodes.get('#conversation-timeline').children.length;
