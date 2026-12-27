@@ -534,13 +534,14 @@ window.Conversation = (() => {
     function showWritten(items){
       written=items;
       if(!timeline)return;
+      // What an earlier read said of a card stays only while this one says it.
+      for(const card of inputs.values())if(card.value.origin_kind==="telegram"){delete card.box.dataset.receipt;card.status.textContent=phaseText(card.value);}
       const keep=new Set(),from=items.length-WRITTEN_SHOWN,replies=new Set([...cards.values()].map(card=>card.source.native_item));
       items.forEach((item,at)=>{
         const card=item.role==="user"&&inputs.get(item.input_id);
         let box=card?.box;
-        if(card)card.status.textContent=phaseText(card.value);
-        else if(at<from||item.native_item&&replies.has(item.native_item))return;
-        else {
+        if(!card&&(at<from||item.native_item&&replies.has(item.native_item)))return;
+        if(!card){
           keep.add(item.id);box=writtenBoxes.get(item.id);
           if(!box){
             box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
@@ -549,7 +550,9 @@ window.Conversation = (() => {
             box.append(node("h3",item.role==="user"?"You":"Conversation"),body,node("p","","reply-status"),actions);
             if(item.cut)box.append(node("p",`This ${item.role==="user"?"message":"answer"} is cut here. The rest cannot be read here yet.`,"note"));
             box.append(time);
-            writtenBoxes.set(item.id,box);placeInTimeline(box,item.id,item.timestamp);
+            box.dataset.event=item.id;writtenBoxes.set(item.id,box);
+            // Several can share their time: then their order is the stream's.
+            placeInTimeline(box,`stream:${item.id.slice(7).padStart(16,"0")}`,item.timestamp);
           }
           box.children[2].textContent=portableDeliveryText(item.portable_phase)??"";
         }

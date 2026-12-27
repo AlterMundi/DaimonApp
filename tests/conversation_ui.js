@@ -1692,18 +1692,18 @@ function boot(readOnly=false,standalone=false,options={}) {
     general.telegramOriginals.set('telegram:50',{id:'telegram:50',preview:'With its card',phase:'journaled',portable_phase:null,sequence:50,capture_order:600,received_at:at(2),origin_kind:'telegram',read_only:true});
     await general.ui.refresh();
     const drawn=()=>lane.children.filter(box=>/^(stream:|input:telegram:)/.test(box.dataset.timelineKey)).map(box=>
-      [box.dataset.timelineKey,box.children[1].className==='reply-text'?box.children[1].textContent:null,box.dataset.receipt,box.children.find(child=>child.className==='reply-status').textContent]);
+      [box.dataset.event??box.dataset.timelineKey,box.children[1].className==='reply-text'?box.children[1].textContent:null,box.dataset.receipt,box.children.find(child=>child.className==='reply-status').textContent]);
     const older={id:'stream:1',role:'user',input_id:'telegram:49',text:'Without its card',timestamp:at(1),receipt:'done'},
       asked={id:'stream:2',role:'user',input_id:'telegram:50',text:'With its card',timestamp:at(2),receipt:'working'},
       answer={id:'stream:3',role:'assistant',text:'Answered in Telegram',timestamp:at(3)},long={id:'stream:4',role:'assistant',text:'Long',timestamp:at(4),cut:true};
     options.workspace.hooks.onEntry([older,asked,answer,long]);
     assert.deepEqual(drawn().map(([key,,receipt,status])=>[key,receipt,status]),[['stream:1','done',''],['input:telegram:50','working',''],['stream:3',undefined,''],['stream:4',undefined,'']]);
-    const shown=key=>lane.children.find(box=>box.dataset.timelineKey===key);
+    const shown=key=>lane.children.find(box=>(box.dataset.event??box.dataset.timelineKey)===key);
     assert.deepEqual(['stream:1','stream:3'].map(key=>[shown(key).children[0].textContent,shown(key).children[1].textContent]),[['You','Without its card'],['Conversation','Answered in Telegram']]);
     assert(shown('stream:4').children.some(child=>child.textContent==='This answer is cut here. The rest cannot be read here yet.'));
     // Its own answer settles it, and a doubt of the new core is told on the card.
     options.workspace.hooks.onEntry([older,{...asked,receipt:'done'},answer,long]);
-    assert.equal(shown('input:telegram:50').dataset.receipt,'done');assert.equal(lane.children.filter(box=>box.dataset.timelineKey==='stream:3').length,1);
+    assert.equal(shown('input:telegram:50').dataset.receipt,'done');assert.equal(lane.children.filter(box=>box.dataset.event==='stream:3').length,1);
     options.workspace.hooks.onEntry([older,{...asked,receipt:undefined,portable_phase:'uncertain'},answer]);
     assert.deepEqual(drawn().find(row=>row[0]==='input:telegram:50').slice(2),[undefined,'Saved · delivery unconfirmed']);
     assert.equal(shown('stream:4'),undefined,'What leaves the window goes');
@@ -1720,6 +1720,15 @@ function boot(readOnly=false,standalone=false,options={}) {
     const note=()=>lane.children.find(box=>box.textContent==='Older Telegram messages are not shown here.');
     assert.equal(lane.children[lane.children.indexOf(note())+1],shown('stream:110'),'What is not drawn is told where it would be');
     options.workspace.hooks.onEntry(many.slice(0,60));assert.equal(note(),undefined);
+    // Of the same instant, in the order of the stream.
+    options.workspace.hooks.onEntry([9,10,11].map(n=>({id:`stream:${n}`,role:'assistant',text:`Said ${n}`,timestamp:at(5)})));
+    assert.deepEqual(drawn().filter(row=>row[0].startsWith('stream:')).map(row=>row[0]),['stream:9','stream:10','stream:11']);
+    // What was said of a card goes with what said it: out of the window, or without the grant.
+    for(const after of [many,[]])for(const state of [{receipt:'working'},{receipt:'failed'},{portable_phase:'uncertain'}]){
+      const card=()=>[shown('input:telegram:50').dataset.receipt,shown('input:telegram:50').children.find(child=>child.className==='reply-status').textContent];
+      options.workspace.hooks.onEntry([{...asked,receipt:undefined,...state}]);assert.notDeepEqual(card(),[undefined,'']);
+      options.workspace.hooks.onEntry(after);assert.deepEqual(card(),[undefined,'']);
+    }
     // One that arrives both ways is shown once, whichever comes first.
     const known=lane.children.findLast(box=>/^native:/.test(box.dataset.sourceId)).dataset.sourceId,reply=()=>lane.children.filter(box=>box.dataset.sourceId===known),both={id:'stream:300',role:'assistant',text:'Both ways',timestamp:at(6),native_item:'newcore:1:1:d-1'};
     assert.equal(reply().length,1);options.workspace.hooks.onEntry([both]);assert(shown('stream:300'));

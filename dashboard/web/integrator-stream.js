@@ -464,7 +464,8 @@
     }
     // The latest messages of the new core in one topic. It writes there what
     // was said in Telegram, which the integrating conversation's own reads do
-    // not have. Read back from the newest event, so a long history costs nothing.
+    // not have. Read back from the newest event, so a long history costs nothing,
+    // and in the order it was recorded: what still waits is not the newest.
     function core(topic, count) {
       const all = events(topic), found = [];
       let messages = 0;
@@ -473,7 +474,7 @@
         found.push(all[at]);
         if (all[at].kind !== "status") messages++;
       }
-      return thread(found.reverse());
+      return thread(found.reverse()).sort((a, b) => a.seq - b.seq);
     }
     function reset() {
       generation++;

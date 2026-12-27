@@ -634,8 +634,9 @@
     let entryTold;
     function tellEntry(changed){
       const id=[...inventory.values()].find(row=>row.is_entry)?.id;
-      if(!id||stream?.state!=='ready'||changed.size&&!changed.has(id))return;
-      const items=stream.core(id,STREAM_MAX),told=JSON.stringify(items);
+      // Without that conversation in the whole list, nothing of it stays.
+      if(id?stream?.state!=='ready'||changed.size&&!changed.has(id):!complete)return;
+      const items=id?stream.core(id,STREAM_MAX):[],told=JSON.stringify(items);
       if(told===entryTold)return;
       entryTold=told;onEntry(items);
     }

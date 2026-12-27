@@ -285,6 +285,15 @@ if(require.main===module)(async()=>{
     for(let n=0;n<250;n++)core('entry','reply','core_deliveries',`m-${n}`,`Said ${n}`,{delivery:`m-${n}`,kind:'answer',local_turn:`u-${n}`});
     await view.control.refresh('binding');await settle();
     assert.deepEqual([told.at(-1).length,told.at(-1)[0].text,told.at(-1).at(-1).text],[240,'Said 10','Said 249']);
+    // What still waits keeps its place: it hides nothing newer.
+    for(let n=0;n<240;n++)core('entry','original','core_originals',`w-${n}`,`Waits ${n}`,{role:'human',input_id:`w-${n}`,update_id:100+n}),
+      core('entry','status','core_originals',`w-${n}:queued`,null,{input_id:`w-${n}`,phase:'queued'});
+    core('entry','reply','core_deliveries','notice','Newer notice',{delivery:'notice',kind:'notice'});
+    await view.control.refresh('binding');await settle();
+    assert.equal(told.at(-1).at(-1).text,'Newer notice');assert([...told.at(-1)].every((item,at,all)=>!at||item.seq>all[at-1].seq));
+    // The whole list without that conversation, then without the grant.
+    const listed=view.getSessions();view.setSessions(listed.filter(row=>!row.is_entry));await view.control.refresh('binding');await settle();assert.equal(told.at(-1).length,0);
+    view.setSessions(listed);await view.control.refresh('binding');await settle();assert.equal(told.at(-1).length,240);
     view.deny();await view.control.refresh('binding');await settle();assert.equal(told.at(-1).length,0,'Without the grant nothing stays');
   }
   // 3. Switch latency with the live history size: about 50,000 events, 5,000
