@@ -314,6 +314,7 @@ fn a_session_that_its_account_does_not_open_is_told_apart() {
                 ended,
                 account,
                 gone: false,
+                waits: false,
             },
         );
         s.core.stands(&c("c1"))

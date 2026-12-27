@@ -495,6 +495,7 @@ impl World {
                 reason: "no such session".into(),
                 ended: true,
                 gone: true,
+                waits: false,
                 account: false,
             };
             self.s.event(&sid, failed);

@@ -844,6 +844,7 @@ fn a_history_that_is_gone_is_begun_again_once_and_told() {
                 reason: "no such session".into(),
                 ended: true,
                 gone: true,
+                waits: false,
                 account: false,
             },
         );
@@ -1298,6 +1299,7 @@ fn a_session_that_did_not_open_is_tried_with_the_next_request() {
                 reason: "no network".into(),
                 ended: true,
                 gone: false,
+                waits: false,
                 account: false,
             },
         );
@@ -1398,6 +1400,7 @@ fn a_history_that_is_gone_before_it_served_is_begun_again() {
             reason: "no such session".into(),
             ended: true,
             gone: true,
+            waits: false,
             account: false,
         },
     );
@@ -1789,6 +1792,7 @@ fn what_a_lost_session_was_asked_is_read_by_the_next() {
             ended: true,
             account: false,
             gone: true,
+            waits: false,
         },
     );
     ask(&mut s, 2, Some("alpha"), "and before?");

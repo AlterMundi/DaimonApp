@@ -700,6 +700,53 @@ class SeatProxyTest(unittest.TestCase):
         path.chmod(0o755)
         return str(path)
 
+    def test_restarted_resident_console_keeps_its_proxy_route(self):
+        """A console started again after a workspace change keeps the seat proxy route (#2052)."""
+        native = "11111111-2222-4333-8444-555555555555"
+
+        class Recorder:
+            def __init__(self, state):
+                self.state, self.env = state, None
+
+            def start(self, launch, workspace, env):
+                self.env = env
+
+            def ready(self, code_mode=False):
+                pass
+
+            def stop(self):
+                pass
+
+            def session_file(self):
+                return self.state / "session"
+
+        base = {"binary": "/bin/claude", "home": str(self.root), "workspace": str(self.root),
+                "topicId": "7", "configurationDirectory": str(self.root / "body")}
+        transcript = self.root / "transcript.jsonl"
+        transcript.write_text("")
+        proxied = {**base, "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
+        for profile, routed in ((proxied, True), (base, False)):
+            state = self.root / ("state-proxied" if routed else "state-plain")
+            state.mkdir()
+            recorder = Recorder(state)
+            with patch.object(console, "pinned_slot", return_value=(str(self.root / "body"), "/bin/claude")), \
+                    patch.object(console.cmw, "workspace_transcript", return_value=transcript), \
+                    patch.object(console, "session_code_mode", return_value=False), \
+                    patch.object(console, "trust_workspace"), \
+                    patch.object(console, "launch_command", return_value=["claude"]), \
+                    patch.object(console, "ensure_forwarder"):
+                console.restart_resident(profile, recorder, native, {})
+            self.assertEqual(recorder.env["HOME"], str(self.root))
+            if routed:
+                self.assertEqual({key: recorder.env.get(key) for key in console.seat_proxy_environment(proxied)},
+                                 console.seat_proxy_environment(proxied))
+                self.assertEqual(recorder.env["ANTHROPIC_UNIX_SOCKET"], str(self.socket))
+            else:
+                for key in ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+                            "CLAUDE_CODE_SUBSCRIPTION_TYPE"):
+                    self.assertNotIn(key, recorder.env)
+            self.assertEqual((state / "session").read_text(), native)
+
     def test_console_verifies_a_seat_proxied_login_by_its_proxy_route(self):
         cmw = console.cmw
         oauth = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}

@@ -158,7 +158,7 @@ impl<B: Backend> Driver<B> {
             // Said once; the session opens here as soon as nobody is in the way.
             if let Some(why) = blocked.filter(|_| !said && started.elapsed() > LEAVE) {
                 said = true;
-                self.open_failed(why);
+                self.tell_unopened(why, true);
             }
             if let Some(turn) = awaited {
                 self.alive(Some(turn));

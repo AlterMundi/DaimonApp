@@ -901,6 +901,7 @@ impl Fixture {
                 ended: true,
                 account: false,
                 gone: true,
+                waits: false,
             });
         }
         self.record = load(&path).unwrap_or_else(|| NativeRecord {

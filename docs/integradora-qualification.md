@@ -117,8 +117,10 @@ and the echo show, never the model's own claim.
 | L10 | the boot probes | `daimon_boot_qualification.py plan/grade --role integrator` passes |
 
 An `uncertain` delivery blocks the general's native session until the owner
-settles it with evidence (`general settle-uncertain`). Check for one before and
-after the switch.
+settles it with evidence (`general settle-uncertain`). A heartbeat delivery cut
+after its native start also leaves a heartbeat execution that this command does
+not clear ([interaction.md](interaction.md)). Check for both before and after
+the switch.
 
 The switch is configuration (`general_harness = "claude"` on the same
 `topic_id`) plus one restart. A rollback is the previous configuration: the

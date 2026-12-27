@@ -2166,12 +2166,24 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    fn open_failed(&self, reason: String) {
+    /// The session does not open here. A worker that has it to itself stays:
+    /// it answers a stop of what ran before (`settle_unopened`). Any other
+    /// waits for nobody and ends, as when its core leaves: the core starts the
+    /// next one, at its pace.
+    fn open_failed(&mut self, reason: String) {
+        self.tell_unopened(reason, false);
+        if !self.alone {
+            self.on_closed();
+        }
+    }
+
+    fn tell_unopened(&self, reason: String, waits: bool) {
         Kit::emit(&AdapterEvent::OpenFailed {
             reason,
             ended: self.alone,
             account: self.b.no_account(),
             gone: self.kit.history_gone,
+            waits,
         });
     }
 

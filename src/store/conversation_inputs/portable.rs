@@ -1151,6 +1151,7 @@ impl Store {
         input: &ConversationInput,
         local: i64,
         outcome: &Value,
+        spanish: bool,
     ) -> Result<Vec<crate::interaction::Delivery>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1216,6 +1217,11 @@ impl Store {
             "UPDATE conversation_inputs SET phase=?1 WHERE id=?2",
             params![phase, input.id],
         )?;
+        if phase == "claude_unconfirmed"
+            && let Some(cause) = crate::store::uncertain_notices::Cause::of_outcome(outcome)
+        {
+            crate::store::uncertain_notices::general_on(&tx, &current, local, cause, spanish)?;
+        }
         if proven_unsent {
             tx.execute(
                 "UPDATE conversation_inputs SET doc=json_set(doc,'$.native_submission_proven_unsent',json('true'))

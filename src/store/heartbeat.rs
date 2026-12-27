@@ -282,9 +282,12 @@ impl Store {
             // Same command after a lost ACK observes its retained effect.
             return Ok(());
         }
+        let continuous = resources::continuous_on(&tx, session, human)?;
         let now = chrono::Utc::now().timestamp_millis();
         anyhow::ensure!(
-            expected_expiry <= now && expiry > now && expiry <= now + 7 * 86400 * 1000,
+            (continuous || expected_expiry <= now)
+                && expiry > now
+                && expiry <= now + 7 * 86400 * 1000,
             "Select an expired predecessor and a new finite window within seven days"
         );
         resources::renew_window_on(&tx, session, human, expected_expiry, expiry)?;
@@ -519,7 +522,7 @@ impl Store {
             "controls":{"schema":"telecodex.heartbeat-controls/v1","conditional_global":true,"conditional_lane":true,"actions":["set_paused","set_lane_paused"],"configuration_activates":false},
             "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false});
         if let Some(lane) = resumed {
-            value["resume"] = json!({"ended":ended,"cursor_enlarged":granted,"still_held":producer::held_on(&conn, human, session, lane)?});
+            value["resume"] = json!({"ended":ended,"cursor_enlarged":granted,"still_held":producer::held_on(&conn, human, session, lane)?,"unsettled_delivery":producer::unsettled_on(&conn, session)?});
         }
         Ok(value)
     }

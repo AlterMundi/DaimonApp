@@ -163,6 +163,31 @@ pub(in crate::store) fn general_delivery_controller_record_on(
     Ok(Some(record))
 }
 
+/// Whether the general session has any unsettled uncertain delivery fencing
+/// continuation of its native session.
+pub(in crate::store) fn uncertain_on(conn: &Connection, session: i64) -> Result<bool> {
+    Ok(oldest_uncertain_on(conn, session)?.is_some())
+}
+/// The one that has waited longest for its settlement, and since when (ms).
+pub(in crate::store) fn oldest_uncertain_on(
+    conn: &Connection,
+    session: i64,
+) -> Result<Option<(String, i64)>> {
+    let oldest: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id,updated_at FROM general_deliveries
+             WHERE session_id=?1 AND phase='uncertain' ORDER BY updated_at,rowid LIMIT 1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    // An unreadable time is an old one: the delivery is told, not hidden.
+    Ok(oldest.map(|(id, at)| {
+        let since = chrono::DateTime::parse_from_rfc3339(&at).map_or(0, |at| at.timestamp_millis());
+        (id, since)
+    }))
+}
+
 /// The latest Claude continuation of the general: either a human original or
 /// a delivery turn. Only a completed turn of the same body is resumed, or an
 /// uncertain delivery the owner explicitly settled (its input is never sent
@@ -510,7 +535,7 @@ impl Store {
                 && !source.is_empty()
                 && source.len() <= 256
                 && !source.chars().any(char::is_control)
-                && (1..=3).contains(&attempt)
+                && attempt >= 1
                 && !body.trim().is_empty()
                 && body.len() <= MAX_GENERAL_DELIVERY_BYTES,
             "Invalid general delivery"
@@ -1210,7 +1235,12 @@ mod tests {
         let (first, local) = begin();
         exposed(&first, local);
         store
-            .finish_portable_turn(&first, local, &json!({"phase":"completed","text":"Done"}))
+            .finish_portable_turn(
+                &first,
+                local,
+                &json!({"phase":"completed","text":"Done"}),
+                false,
+            )
             .unwrap();
 
         let (unsent, local) = begin();
@@ -1218,7 +1248,7 @@ mod tests {
         store
             .finish_portable_turn(&unsent, local, &json!({
                 "phase":"not_submitted", "reason":"console_draft_not_submitted", "sessionId":native
-            }))
+            }), false)
             .unwrap();
         let (unknown, local) = begin();
         assert_eq!(
@@ -1233,7 +1263,7 @@ mod tests {
         store
             .finish_portable_turn(&unknown, local, &json!({
                 "phase":"uncertain", "reason":"console_original_write_unconfirmed", "sessionId":native
-            }))
+            }), false)
             .unwrap();
         let (next, local) = begin();
         assert!(
@@ -1247,6 +1277,7 @@ mod tests {
                 &next,
                 local,
                 &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+                false,
             )
             .unwrap();
         store
