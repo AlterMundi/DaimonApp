@@ -5,8 +5,13 @@
 //! kept or is being written down, gives up a document it finds downloaded
 //! with no receipt yet (only the journal names it then), and refuses the new
 //! settings, and has no operation for a durable publication hold (#1829).
-//! Nothing is written but what [`check`] says: the core store is read from a private copy,
-//! without outputs. What cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+//! What blocks is read from a private copy of the core store, without outputs.
+//! What cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+//!
+//! It is no read-only probe. Where nothing blocks and the earlier entry needs
+//! something of the requests of projects, it opens the core itself, whose
+//! recovery after a crash is written as at any start, before and apart from
+//! what is then left for that entry in one transaction ([`check`]).
 //!
 //! Between two releases that `current` may name ([`STATE`] 1 or later) the
 //! question has two halves, asked by `scripts/topic/start-topic` with the
