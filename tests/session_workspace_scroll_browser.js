@@ -30,8 +30,8 @@ async function api(route){
   window.reads.push(route);
   if(route==='interaction/sessions')return {schema:'daimon.session-workspace/v1',sessions:rows,truncated:false};
   const query=new URL(route,location.href).searchParams;
-  if(query.has('before')){const before=Number(query.get('before'));const older=before?events.filter(e=>e.seq<before):events;const items=older.slice(-256);
-    return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1).seq,more:items.at(-1).seq<seq,before:items[0].seq,earlier:older.length>items.length};}
+  if(query.has('before')){const before=Number(query.get('before'));const topic=query.get('topic'),older=events.filter(e=>(!before||e.seq<before)&&(!topic||e.topic===topic));const items=older.slice(-256);
+    return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??0,more:(items.at(-1)?.seq??0)<seq,before:items[0]?.seq??before,earlier:older.length>items.length,...(topic?{topic}:{})};}
   const after=Number(query.get('after')||0),items=events.filter(e=>e.seq>after).slice(0,256);
   return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??after,more:false};
 }
@@ -57,7 +57,7 @@ const server=http.createServer((request,response)=>{
   try{
     const tab=await browser.newPage({viewport:{width:390,height:844}});
     await tab.goto(`http://127.0.0.1:${server.address().port}/`);
-    await tab.waitForFunction(()=>window.store?.size===window.total,null,{timeout:60000});
+    await tab.waitForFunction(()=>window.store?.state==='ready',null,{timeout:60000});
     await tab.evaluate(()=>[...document.querySelectorAll('.session-name')].find(node=>node.textContent==='Busy work').click());
     await tab.waitForTimeout(300);
     const box=await tab.evaluate(()=>{const r=document.querySelector('.session-messages').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};});

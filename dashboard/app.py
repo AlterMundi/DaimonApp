@@ -826,14 +826,14 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.get('/api/gateway/v1/stream')
-    async def integrator_stream(request: Request, after: int = 0, before: int | None = None, instructions: str | None = None):
-        """stream.events: the paired owner's integrator stream after (or, additively, before) a sequence, or where named instructions stand."""
+    async def integrator_stream(request: Request, after: int = 0, before: int | None = None, topic: str | None = None, instructions: str | None = None):
+        """stream.events: the paired owner's integrator stream after (or, additively, before) a sequence, of one topic if named, or where named instructions stand."""
         await authorize_async(request)
         try:
             from starlette.concurrency import run_in_threadpool
             if instructions is None:
-                result = await run_in_threadpool(provider.integrator_stream, after, before=before)
-            elif after or before is not None:
+                result = await run_in_threadpool(provider.integrator_stream, after, before=before, topic=topic)
+            elif after or before is not None or topic is not None:
                 raise ValueError('Invalid stream cursor')
             else:
                 result = await run_in_threadpool(provider.stream_instructions, instructions.split(','))

@@ -515,6 +515,20 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             first = self.provider.integrator_stream(0, 2, before=earlier['before'])
         self.assertEqual([([i['seq'] for i in p['items']], p['before'], p['earlier'], p['after'], p['more']) for p in (latest, earlier, first)],
                          [([5, 6], 5, True, 6, False), ([3, 4], 3, True, 4, True), ([1], 1, False, 1, True)])
+        # Additive: before, only the events of one of the owner's topics.
+        only = lambda before: self.client.get(f'/api/gateway/v1/stream?before={before}&topic={topics[2]}', headers=self.owner)
+        one = valid('streamPage', only(0).json())
+        self.assertEqual(([i['seq'] for i in one['items']], one['topic'], one['before'], one['earlier']), ([1, 4, 5], topics[2], 1, False))
+        self.assertEqual(self.local.stream(before=0, topic=topics[2]), one)
+        self.assertEqual(one['items'], [i for i in newest['items'] if i['topic'] == topics[2]])
+        with patch.object(self.provider, 'STREAM_PAGE', 2):
+            late = self.provider.integrator_stream(0, 2, before=0, topic=topics[2])
+            early = self.provider.integrator_stream(0, 2, before=late['before'], topic=topics[2])
+        self.assertEqual([([i['seq'] for i in p['items']], p['before'], p['earlier']) for p in (late, early)], [([4, 5], 4, True), ([1], 1, False)])
+        self.assertNotIn('topic', newest)
+        for refused in ('before=0&topic=' + 'f' * 24, 'before=0&topic=', 'topic=' + topics[2], 'after=1&topic=' + topics[2],
+                        f'instructions={named["back"]}&topic={topics[2]}'):
+            self.assertEqual(self.client.get('/api/gateway/v1/stream?' + refused, headers=self.owner).status_code, 400, refused)
         self.assertEqual(self.client.get('/api/gateway/v1/stream?before=3&after=1', headers=self.owner).status_code, 400)
         self.assertEqual(self.client.get('/api/gateway/v1/stream?before=-1', headers=self.owner).status_code, 400)
         self.assertEqual(self.client.get('/api/gateway/v1/stream?after=-1', headers=self.owner).status_code, 400)

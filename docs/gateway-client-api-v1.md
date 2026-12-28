@@ -301,7 +301,11 @@ and `more`. Additively, `?before=SEQ` (`LocalClient.stream(before=SEQ)`,
 sequence (`before=0`: the newest events), still oldest first, with `before`
 (the page's first sequence) and `earlier` (older events exist); `after` and
 `more` keep their meaning, so a client follows from that page's `after`.
-`before` and a non-zero `after` together are refused. `instructions` tells where
+`before` and a non-zero `after` together are refused. With `before`,
+`topic=ID` (one of the owner's topics; also additive) keeps only the events of
+that topic: `before` and `earlier` are then its own, and the page names it in
+`topic`, so a client can tell it from a server that ignores the filter.
+`instructions` tells where
 the instructions a page names stand now, as `{ID: {status, local_turn}}`:
 the events are the history and record each phase once, so their last phase may
 be past. `status` is one word of a closed list (`instructionStatus` in the
@@ -328,15 +332,20 @@ socket also serves `input stream SEQ` (forward only).
 ### Topic view: a filter over the stream
 
 The topic-selected view of the web Conversation is a client-side filter over
-the integrating conversation's stream; selecting a topic makes no network read.
+the integrating conversation's stream; selecting a topic draws at once what is in
+memory, and reads only what is missing of what is seen.
 
-- **Delivered once, then incrementally.** `dashboard/web/integrator-stream.js`
+- **What is seen, then incrementally.** `dashboard/web/integrator-stream.js`
   (`window.IntegratorStream`) reads the newest page with `before=0` when the
-  Sessions workspace first loads, then earlier pages one at a time until the
-  start of the stream or a memory bound (131,072 events; older pages are read
-  when the reader scrolls past them). It follows with `after=` on the
+  Sessions workspace first loads, never the whole history. Of one topic it then
+  reads back, with `topic=`, until the 60 messages drawn are there: the
+  integrating conversation, whose timeline looks through its last 240, when the
+  page opens, and another when it is first opened (at most 8 pages, more only
+  while nothing of it can be shown). Earlier pages of a topic are read when the
+  reader scrolls past what is in memory. It follows with `after=` on the
   Conversation's existing refresh and after a submission to the selected topic.
-  No timer, poller or service is added. Events are kept in memory, indexed by
+  A topic's read that failed is asked again with the page's own retry. No timer,
+  poller or service is added. Events are kept in memory, indexed by
   `topic` (the workspace session identity).
 - **The topic view.** Selecting a topic renders synchronously from that index:
   human and peer originals and replies in capture order (`seq`), a turn's reply

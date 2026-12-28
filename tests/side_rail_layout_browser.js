@@ -41,8 +41,8 @@ const server=http.createServer(async(req,res)=>{
    if(route==='interaction/access')return json({csrf:'fixture-csrf',label:'Nicolás'});
    if(route==='interaction/sessions')return json({schema:'daimon.session-workspace/v1',sessions});
    if(route==='gateway/v1/stream'){
-    if(url.searchParams.has('before')){const before=Number(url.searchParams.get('before'));const older=before?events.filter(e=>e.seq<before):events;const items=older.slice(-256);
-     return json({schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??0,more:false,before:items[0]?.seq??0,earlier:false});}
+    if(url.searchParams.has('before')){const before=Number(url.searchParams.get('before'));const topic=url.searchParams.get('topic'),older=events.filter(e=>(!before||e.seq<before)&&(!topic||e.topic===topic));const items=older.slice(-256);
+     return json({schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??0,more:false,before:items[0]?.seq??0,earlier:false,...(topic?{topic}:{})});}
     const after=Number(url.searchParams.get('after')||0),items=events.filter(e=>e.seq>after);
     return json({schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??after,more:false});
    }
