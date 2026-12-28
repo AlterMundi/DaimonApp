@@ -142,6 +142,17 @@
               "description": "The harness said that the session's native history no longer\nexists (1.30): opening it again cannot work. Never guessed. An\nadapter that starts its harness with a turn says it then, after\nthat turn's outcome.",
               "type": "boolean"
             },
+            "holder": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Holder"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whoever still has the session, with `waits` (1.31). Absent: nobody\nhas it, or it is not known who."
+            },
             "reason": {
               "description": "Why.",
               "type": "string"
@@ -2274,6 +2285,33 @@
           "type": "object"
         }
       ]
+    },
+    "Holder": {
+      "description": "The exact process that keeps a session from opening (1.31).",
+      "properties": {
+        "pid": {
+          "description": "Its number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "description": "When it started, as the kernel says it: another process that has the\nnumber later has another.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stopped": {
+          "default": false,
+          "description": "It was stopped, by a signal or a debugger, when this was said.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pid",
+        "start"
+      ],
+      "type": "object"
     },
     "HumanId": {
       "description": "A human participant as known to the transport that admitted them.",

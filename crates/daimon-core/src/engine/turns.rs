@@ -165,6 +165,7 @@ impl Core {
                 account,
                 gone,
                 waits,
+                holder,
             } => {
                 let link = self.links.entry(sid.clone()).or_default();
                 if ended {
@@ -177,6 +178,7 @@ impl Core {
                     return;
                 }
                 self.links.entry(sid.clone()).or_default().gave_up = !waits;
+                self.failures.entry(sid.clone()).or_default().holder = holder;
                 self.did_not_open(sid, &reason);
                 if let Some(f) = self.failures.get_mut(sid) {
                     f.account = account;
@@ -1651,15 +1653,11 @@ impl Core {
             && let Some(s) = self.state.sessions.get(sid)
             && let Some(mut c) = self.state.conversations.get(&s.conversation).cloned()
             && !c.told_closed
-            && let ways = project(&c.id).map_or_else(
-                || "what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session.".into(),
-                |p| format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only."),
+            && let text = f.holder.as_ref().map_or_else(
+                || does_not_open(&reason, project(&c.id).as_deref()),
+                |h| held(h.pid, self.state.is_child(&c.id)),
             )
-            && self.notice_home(
-                &c.id,
-                Vec::new(),
-                format!("The session of this conversation does not open: {reason}. Nothing is lost: {ways}"),
-            )
+            && self.notice_home(&c.id, Vec::new(), text)
         {
             c.told_closed = true;
             self.put_conversation(c);
@@ -2166,4 +2164,33 @@ fn reason_name(r: crate::model::RefusalReason) -> &'static str {
         crate::model::RefusalReason::Busy => "harness busy",
         crate::model::RefusalReason::Unavailable => "harness unavailable",
     }
+}
+
+/// What the human reads once when a session does not open.
+fn does_not_open(reason: &str, project: Option<&str>) -> String {
+    let ways = project.map_or_else(
+        || "what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session.".into(),
+        |p| format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only."),
+    );
+    format!("The session of this conversation does not open: {reason}. Nothing is lost: {ways}")
+}
+
+/// The same where an earlier session's process has it: nothing here ends it,
+/// somebody does. How is said to whoever keeps this host, not here.
+fn held(pid: u32, project: bool) -> String {
+    let (es, en) = if project {
+        (
+            "Lo que se le pida queda sin respuesta por ahora",
+            "What is asked of it has no answer for now",
+        )
+    } else {
+        (
+            "Lo que escribas acá queda sin respuesta por ahora",
+            "What you write here has no answer for now",
+        )
+    };
+    format!(
+        "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), y alguien tiene que terminarla. No se pierde nada: espera, y se contesta cuando termine.\n\n\
+         {en}: an earlier session of this Topic still has it (process {pid}), and somebody must end it. Nothing is lost: it waits, and is answered once that ends."
+    )
 }

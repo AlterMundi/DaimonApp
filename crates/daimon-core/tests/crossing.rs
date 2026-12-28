@@ -343,6 +343,7 @@ fn a_session_that_its_account_does_not_open_is_told_apart() {
         s.event(
             &sid,
             AdapterEvent::OpenFailed {
+                holder: None,
                 reason,
                 ended,
                 account,

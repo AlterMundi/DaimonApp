@@ -83,6 +83,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         revision: 1,
         session_state: session_state.into(),
         failed_opens: 0,
+        held_by: None,
         serving: session_state == "open",
         stopped: false,
         stop_state: None,
@@ -340,6 +341,69 @@ fn a_session_that_does_not_open_is_an_episode_until_one_opens_it() {
             ("session_start", Stage::Open),
             ("session_start", Stage::Resolved)
         ]
+    );
+}
+
+/// #2080: somebody has to end the process that has it. The alert says which
+/// and how, once, and lasts until the session opens.
+#[test]
+fn a_session_that_a_process_has_is_its_own_episode() {
+    let config = Path::new("/etc/entry.json");
+    let mut state = State::default();
+    let at = |opens: u32, stopped: Option<bool>, serving: bool| {
+        let mut o = obs(S1, Vec::new());
+        let c = &mut o.conversations[0];
+        (c.failed_opens, c.serving) = (opens, serving);
+        c.held_by = stopped.map(|stopped| Holder {
+            pid: 42,
+            start: 7,
+            stopped,
+        });
+        o
+    };
+    let mut step = |o: &Observation| {
+        let mut found = failing(o, KEY, None, &mut state, 1, 600_000);
+        assert!(!found.contains_key(&Kind::SessionStart));
+        found.extend(held(o, KEY, config, &state).map(|why| (Kind::SessionHeld, why)));
+        decide(&alerts(), &topic(), &mut state, &found, None, 1);
+        found.contains_key(&Kind::SessionHeld)
+    };
+    assert!(!step(&at(1, Some(false), false)));
+    assert!(step(&at(2, Some(false), false)));
+    assert!(step(&at(9, Some(true), false)));
+    // The entry started again.
+    assert!(step(&at(0, None, false)));
+    assert!(!step(&at(0, None, true)));
+    assert!(!step(&at(0, None, false)));
+    let stages: Vec<_> = (state.outbox.iter())
+        .map(|p| (p.kind.as_str(), p.stage))
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            ("session_held", Stage::Open),
+            ("session_held", Stage::Resolved)
+        ]
+    );
+    let open = &state.outbox[0].payload;
+    let text = |key: &str| open[key].as_str().unwrap_or_default().to_string();
+    assert!(text("summary").contains("process 42 (start 7) still has it"));
+    let ends = format!(
+        " end-leftover /etc/entry.json --session {S1} --pid 42 --start 7 --by WHO --reason WHY"
+    );
+    assert!(text("action").ends_with(&ends), "{}", text("action"));
+    // One that was paused takes a person's word.
+    let why = held(&at(2, Some(true), false), KEY, config, &State::default());
+    let why = why.unwrap_or_default();
+    assert!(why.contains("with --stopped too") && why.ends_with(&ends));
+    // It does not open for another reason now.
+    assert!(held(&at(2, None, false), KEY, config, &state).is_none());
+    let [shown] = &holders(&at(1, Some(true), false), KEY, config)[..] else {
+        panic!("not shown")
+    };
+    assert_eq!(
+        (&shown["pid"], &shown["stopped"]),
+        (&json!(42), &json!(true))
     );
 }
 

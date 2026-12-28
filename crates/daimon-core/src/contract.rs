@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 30,
+    minor: 31,
 };
 
 impl ContractVersion {
@@ -1102,6 +1102,19 @@ pub enum Request {
     },
 }
 
+/// The exact process that keeps a session from opening (1.31).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Holder {
+    /// Its number.
+    pub pid: u32,
+    /// When it started, as the kernel says it: another process that has the
+    /// number later has another.
+    pub start: u64,
+    /// It was stopped, by a signal or a debugger, when this was said.
+    #[serde(default)]
+    pub stopped: bool,
+}
+
 /// Adapter → Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -1143,6 +1156,10 @@ pub enum AdapterEvent {
         /// that turn's outcome.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gone: bool,
+        /// Whoever still has the session, with `waits` (1.31). Absent: nobody
+        /// has it, or it is not known who.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<Holder>,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {

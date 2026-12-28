@@ -103,6 +103,9 @@ pub(crate) const LOCAL: &str = "daimon-entry";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
+    /// Where it was read from.
+    #[serde(skip)]
+    pub path: PathBuf,
     /// Core store, adapter state and the conversation's workspace.
     pub dir: PathBuf,
     /// The adapter executable and profile of `conversation.harness`.
@@ -293,14 +296,16 @@ impl Config {
     /// The configuration in a file, of the release that reads it: without the
     /// settings of projects, which only an entry that opens needs.
     pub fn read(path: &Path) -> Result<Self, String> {
-        std::fs::read(path)
+        let mut config: Self = std::fs::read(path)
             .map_err(|e| e.to_string())
             .and_then(daimon_core::release::resolved)
             .and_then(|b| {
                 project::Settings::elsewhere(&b)?;
                 serde_json::from_slice(&b).map_err(|e| e.to_string())
             })
-            .map_err(|e| format!("bad config: {e}"))
+            .map_err(|e| format!("bad config: {e}"))?;
+        config.path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        Ok(config)
     }
 
     /// Where the files of messages are, each named by its SHA-256.
@@ -978,7 +983,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N --by WHO --reason TEXT [--stopped] | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -1649,15 +1654,21 @@ fn status(
             };
             let home = ConversationId::new(&config.conversation.id);
             // The loop brake's automatic limit (#1886), of the harness it is on now.
-            let on = home.clone();
+            let (on, path) = (home.clone(), config.path.clone());
             let harness = call(handle, move |core, _| {
-                let mut all = core.observe().conversations.into_iter();
-                all.find(|c| c.id == on).and_then(|c| c.harness)
+                let obs = core.observe();
+                let held = alerts::holders(&obs, on.as_str(), &path);
+                let mut all = obs.conversations.into_iter();
+                let harness = all.find(|c| c.id == on).and_then(|c| c.harness);
+                (harness, held)
             });
+            let (harness, held) = harness.unwrap_or_default();
+            // The sessions a process still has, and how each is ended.
+            h["held"] = json!(held);
             h["automatic_limit"] = automatic_limit_health(
                 config,
                 view.limits,
-                &(harness.flatten()).unwrap_or_else(|| config.conversation.harness.clone()),
+                &harness.unwrap_or_else(|| config.conversation.harness.clone()),
             );
             h["projects"] = call(handle, move |core, _| projects_health(core, &home))
                 .unwrap_or_else(|| json!({ "error": "the core did not answer" }));

@@ -14,7 +14,7 @@
 //! not signalled, the session does not open beside it, and the health shows
 //! it. Gone: the session opens. A copy of a state directory, or one that was
 //! moved, has records that name the processes of somebody else. What is not
-//! proven ends by itself, or on an explicit request ([`end_left`]).
+//! proven ends by itself, or on an explicit request ([`left`]).
 //!
 //! A worker is stopped, with all below it, before it is killed. Whoever ends
 //! one writes first, in the state directory, that this exact process is being
@@ -298,36 +298,50 @@ pub fn reap(dir: &Path) {
     }
 }
 
-/// Ends exactly one process a worker left, with all below it, on an explicit
-/// request that names it (`daimon-entry end-leftover`): what nothing proves to
-/// be of `dir`, or a worker that no longer has its lock. False when no record
-/// in `dir` names it for that session, or it does not run.
+/// The one process with this number and start that a record in `dir` names for
+/// that session, for an explicit request to end it (`daimon-entry
+/// end-leftover`): what nothing proves to be of `dir`, or the worker itself,
+/// with the lock or without it. None when no record names it, or it does not
+/// run.
 ///
 /// # Errors
-/// It is at work for this very session, or it was not seen to end.
-pub fn end_left(dir: &Path, session: &str, pid: u32, start: u64) -> Result<bool, String> {
+/// It is of the worker that has the session, whose end ends it too.
+pub fn left(dir: &Path, session: &str, pid: u32, start: u64) -> Result<Option<ProcessId>, String> {
     for path in all(dir) {
-        let Ok(Some(lease)) = Lease::read(&path) else {
+        let Some(lease) = of_session(&path, session) else {
             continue;
         };
-        if lease.session.as_ref().is_none_or(|s| s.0 != session) {
-            continue;
-        }
         let Some(process) = lease.running().find(|p| p.pid == pid && p.start == start) else {
             continue;
         };
-        if lease.holds(dir, &path.with_extension("lock")) {
+        if let Some(worker) = &lease.worker
+            && worker != process
+            && lease.holds(dir, &path.with_extension("lock"))
+        {
             return Err(format!(
-                "process {pid} is of the worker that has this session now, not left by one: stop its turn instead"
+                "process {pid} is of the worker that has this session now: stop its turn, or name the worker, process {} (start {})",
+                worker.pid, worker.start
             ));
         }
-        return if process.terminate(END * 5) {
-            Ok(true)
-        } else {
-            Err(format!("process {pid} was not seen to end: ask again"))
-        };
+        return Ok(Some(process.clone()));
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// The worker that has that session in `dir` now.
+#[must_use]
+pub fn holder(dir: &Path, session: &str) -> Option<ProcessId> {
+    all(dir).find_map(|path| {
+        let lease = of_session(&path, session)?;
+        let holds = lease.holds(dir, &path.with_extension("lock"));
+        lease.worker.filter(|w| holds && w.runs())
+    })
+}
+
+fn of_session(path: &Path, session: &str) -> Option<Lease> {
+    let lease = Lease::read(path).ok().flatten()?;
+    let of = lease.session.as_ref().is_some_and(|s| s.0 == session);
+    of.then_some(lease)
 }
 
 /// The processes of a state directory that run now, for a health report, and

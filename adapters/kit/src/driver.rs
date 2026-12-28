@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, Holder, IdentityCheck,
     PersonMessage, ProbeResult, ProjectContext, RecoveredTurn, Request, SteerAck, TaskEnded,
     TopicGoalChange, TurnInput, WaitCondition,
 };
@@ -2184,19 +2184,20 @@ impl<B: Backend> Driver<B> {
     /// other waits for nobody and ends, as when its core leaves: the core
     /// starts the next one, at its pace.
     fn open_failed(&mut self, reason: String) {
-        self.tell_unopened(reason, false);
+        self.tell_unopened(reason, false, None);
         if !self.alone && self.lock.is_none() {
             self.on_closed();
         }
     }
 
-    fn tell_unopened(&self, reason: String, waits: bool) {
+    fn tell_unopened(&self, reason: String, waits: bool, holder: Option<Holder>) {
         Kit::emit(&AdapterEvent::OpenFailed {
             reason,
             ended: self.alone,
             account: self.b.no_account(),
             gone: self.kit.history_gone,
             waits,
+            holder,
         });
     }
 

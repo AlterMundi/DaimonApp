@@ -875,6 +875,7 @@ fn a_history_that_is_gone_is_begun_again_once_and_told() {
         s.event(
             sid,
             AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "no such session".into(),
                 ended: true,
                 gone: true,
@@ -1333,6 +1334,7 @@ fn a_session_that_did_not_open_is_tried_with_the_next_request() {
         s.event(
             &alpha,
             AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "no network".into(),
                 ended: true,
                 gone: false,
@@ -1434,6 +1436,7 @@ fn a_history_that_is_gone_before_it_served_is_begun_again() {
     s.event(
         &alpha,
         AdapterEvent::OpenFailed {
+            holder: None,
             reason: "no such session".into(),
             ended: true,
             gone: true,
@@ -1842,6 +1845,7 @@ fn what_a_lost_session_was_asked_is_read_by_the_next() {
     s.event(
         &alpha,
         AdapterEvent::OpenFailed {
+            holder: None,
             reason: "no such session".into(),
             ended: true,
             account: false,

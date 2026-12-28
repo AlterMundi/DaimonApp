@@ -72,9 +72,9 @@ K18 A Codex that runs no hook of ours is steered instead: it speaks, works
     on, and nothing is refused (#1687).
 K20 A thread still held by the app-server of a worker that died is waited for
     (Codex: "already has an active writer"); any other refusal fails the open.
-K21 The worker whose core died keeps its turn. A frozen one is ended, with its
-    harness, before the next worker opens, and the turn it ran never ends
-    later; one that still has a core is never ended, whatever the next asks.
+K21 The worker whose core died keeps its turn. A frozen one keeps
+    the session too, until it goes on and hears that it was stopped; one that
+    still has a core is never ended, whatever the next asks.
 K22 A harness that outlives its killed worker is ended before the next worker
     opens; so is a turn that the new core does not know.
 K23 Codex's requests to approve a command or a file change are declined.
@@ -317,6 +317,8 @@ K110 The subagents of a conversation are given its project, each time one
 K111 A turn that outlives its core is told the truth by its tools: of a call that
     was sent, that it may have been done; of one made later, that it was not, and
     that no other is answered in that turn.
+K113 A worker that has a session is never ended for its silence, nor by the
+    interrupt of a turn that it does not have; the next one says who it is.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -1856,10 +1858,12 @@ def k21():
             a.p.send_signal(signal.SIGSTOP)
             a.p.stdin.close()
             b = following(['t1'], stop=True)
-            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
-            got = b.wait('opened', 15)
-            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
-            assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
+            assert b.wait('opened', 5) is None, f'{route}: opened beside its owner'
+            assert a.p.poll() is None, f'{route}: the interrupt ended a frozen owner'
+            # It goes on, and hears of it.
+            a.p.send_signal(signal.SIGCONT)
+            got = b.wait('opened', 20)
+            assert got and got['recovered'][0]['outcome']['result'] == 'interrupted', f'{route}: {got}'
             assert not left(tree), f'{route}: opened beside {left(tree)}'
             time.sleep(7)
             assert not ends(state), f'{route}: the turn went on after its stop'
@@ -2045,11 +2049,23 @@ def k112_killed(route):
         time.sleep(1)
         tree = [tree[0], *below(a.p.pid)]
         a.p.stdin.close()
-        # It does not answer, so its turn's interrupt ends it.
-        asked_at(state, state / 'nowhere.sock')
-        b = following(['t2'])
-        b.send({'op': 'interrupt', 'turn': 't2'})
-        end = time.time() + 15
+        # It says that it has no core, and never hears that nobody waits for its
+        # turn: it does not leave, and is ended for that.
+        at, door = state.parent / 'q.sock', socket.socket(socket.AF_UNIX)
+        asked_at(state, at)
+        door.bind(str(at))
+        door.listen()
+
+        def answers():
+            with contextlib.suppress(OSError):
+                while True:
+                    who, _ = door.accept()
+                    with who:
+                        who.makefile().readline()
+                        who.sendall(b'{"ok": true, "attached": false, "working": true, "unsaved": false}\n')
+        threading.Thread(target=answers, daemon=True).start()
+        b = following()
+        end = time.time() + 20
         while time.time() < end:
             try:
                 now = in_state(a.p.pid)
@@ -2339,6 +2355,139 @@ def k112_life(route, states):
             except AssertionError as e:
                 failed.append(f'{life}, {point}: {e}')
     assert not failed, '; '.join(failed)
+
+
+def said_kept(b, pid, start, seen=(), within=15):
+    """The next worker says once who still has the session, and does not open it."""
+    why = next((m for m in seen if m.get('event') == 'open_failed'), None) or b.wait('open_failed', within)
+    assert why and why['waits'], f'nobody is told: {why}'
+    assert why['holder'] == {'pid': int(pid), 'start': int(start), 'stopped': why['holder']['stopped']}, why
+    assert f'process {pid} (start {start})' in why['reason'] and len(why['reason']) <= 200, why
+    return why['holder']
+
+
+def stopped(tree):
+    every(tree, signal.SIGSTOP)
+    end = time.time() + 5
+    while in_state(tree[0][0]) != 'T':
+        assert time.time() < end
+        time.sleep(0.01)
+
+
+def busy_with(state):
+    [path] = [p for p in state.glob('adapter-*.json')]
+    return json.loads(path.read_text()).get('busy')
+
+
+def k113_another_turn(route):
+    """An interrupt is of one turn. Whoever has the session with another one by
+    the time that it can be carried out is not ended for it: the same worker, or
+    the next one."""
+    def body(again):
+        def run(a, tree, following, state):
+            submit(a, 't2', 'Work [fixture:slow=5000]')
+            time.sleep(1)
+            b = following(['t2'])
+            b.send({'op': 'interrupt', 'turn': 't2'})
+            time.sleep(1)
+            b.p.send_signal(signal.SIGSTOP)
+            out = a.wait('outcome', 30)
+            assert out and out['turn'] == 't2' and out['result']['result'] == 'completed', out
+            c = a
+            if again:
+                a.p.stdin.close()
+                assert a.p.wait(15) == 0
+                c = following(['t2'])
+                assert c.wait('opened', 30), 'the next one did not open'
+            submit(c, 't3', 'More [fixture:slow=8000]')
+            end = time.time() + 10
+            while busy_with(state) != 't3':
+                assert time.time() < end, busy_with(state)
+                time.sleep(0.05)
+            time.sleep(1)
+            tree = [(str(c.p.pid), started_at(c.p.pid)), *below(c.p.pid)]
+            stopped(tree)
+            b.p.send_signal(signal.SIGCONT)
+            seen = []
+            assert b.wait('opened', 14, seen) is None, 'opened beside a paused worker'
+            assert c.p.poll() is None and len(left(tree)) == len(tree), f'it was ended: {c.p.poll()}'
+            assert not endings(state), endings(state)
+            assert said_kept(b, *tree[0], seen)['stopped']
+            every(reversed(tree), signal.SIGCONT)
+            out = c.wait('outcome', 30)
+            assert out and out['turn'] == 't3' and out['result']['result'] == 'completed', out
+            c.p.stdin.close()
+            assert b.wait('opened', 20) and c.p.wait(5) == 0, c.p.poll()
+        return run
+    for again in (False, True):
+        rested(route, body(again))
+
+
+def k113_unseen(route):
+    """One that said it has a core and rests is not ended for silence, however
+    long, also when for a moment nobody could read who it is."""
+    def body(a, tree, following, state):
+        at = state.parent / 'q.sock'
+        real, said, door = asked_at(state, at), [], socket.socket(socket.AF_UNIX)
+        door.bind(str(at))
+        door.listen()
+
+        def pass_on():
+            while len(said) < 3:
+                who, _ = door.accept()
+                with who, socket.socket(socket.AF_UNIX) as to:
+                    question = who.makefile().readline()
+                    to.settimeout(1)
+                    to.connect(real)
+                    to.sendall(question.encode())
+                    answer = to.makefile().readline()
+                    said.append(json.loads(answer)['attached'])
+                    who.sendall(answer.encode())
+            door.close()
+        asking = threading.Thread(target=pass_on, daemon=True)
+        asking.start()
+        b, seen = following(), []
+        asking.join(20)
+        assert said == [True] * 3, said
+        path, _ = said_of(state)
+        away = path.with_suffix('.away')
+        path.rename(away)
+        assert b.wait('open_failed', 15, seen), 'nobody is told'
+        away.rename(path)
+        # Longer than it took before.
+        assert b.wait('opened', 40) is None, 'opened beside a healthy worker'
+        assert a.p.poll() is None and len(left(tree)) == len(tree), f'it was ended: {a.p.poll()}'
+        assert not endings(state), endings(state)
+        a.p.stdin.close()
+        assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+    rested(route, body)
+
+
+def k113_silent(route):
+    """A worker that answers nothing keeps its session: paused or hung, with a
+    turn or at rest, with its core or without it. Who has it is said, and it
+    goes on when it can."""
+    def body(core, busy, hung):
+        def run(a, tree, following, state):
+            if busy:
+                submit(a, 't2', 'Work [fixture:slow=4000]')
+                time.sleep(1)
+                tree = [tree[0], *below(a.p.pid)]
+            stopped(tree if not hung else tree[:1])
+            if not core:
+                a.p.stdin.close()
+            b, seen = following(), []
+            assert b.wait('opened', 15, seen) is None, 'opened beside a silent worker'
+            assert a.p.poll() is None and not endings(state), f'it was ended: {a.p.poll()}'
+            assert said_kept(b, *tree[0], seen)['stopped']
+            every(reversed(tree), signal.SIGCONT)
+            if core:
+                a.p.stdin.close()
+            assert b.wait('opened', 25), 'did not open once it left'
+            assert a.p.wait(5) >= 0, f'it was ended: {a.p.poll()}'
+        return run
+    for case in ((True, False, False), (True, True, False), (False, False, False), (False, True, True)):
+        rested(route, body(*case))
 
 
 def k22_copy():
@@ -5591,7 +5740,7 @@ def main():
                      ('K18 a Codex without our hook is steered for its words', k18),
                      ('K20 a thread its last app-server still holds is waited for', k20),
                      ('K20 a thread refused to a new app-server gets no turn before it is resumed', k20_revived),
-                     ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
+                     ('K21 a frozen owner keeps its session until it hears of the stop, a live one too', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K22 a copy of a state directory waits for the processes of the original', k22_copy),
                      ('K22 the record of an earlier release: a proven harness is ended, another is waited for', k22_earlier),
@@ -5713,6 +5862,11 @@ def main():
                          ('the end of a worker that let its lock go is finished', lambda r: k112_life(r, ['lock let go, not gone yet'])))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
                      ('K112 codex: an end cut half way is finished in every state of a worker', lambda: k112_life('codex', None)),
+                     *((f'K113 {r}: {what}', lambda r=r, fn=fn: fn(r)) for what, fn in (
+                         ('an interrupt ends nobody who has another turn by then', k113_another_turn),
+                         ('a worker with a core is not ended when it could not be seen for a moment', k113_unseen),
+                         ('a silent worker keeps its session, and that is said', k113_silent))
+                       for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

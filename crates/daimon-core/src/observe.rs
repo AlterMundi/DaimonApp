@@ -58,6 +58,9 @@ pub struct ConversationView {
     pub session_state: String,
     /// How often in a row its session did not open, in this process.
     pub failed_opens: u32,
+    /// Who had it the last time it did not open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<crate::contract::Holder>,
     /// A worker has the session open now.
     pub serving: bool,
     /// Stopped by the human (durable from the request on).
@@ -719,6 +722,8 @@ impl Core {
                     failed_opens: (c.session.as_ref())
                         .and_then(|id| self.failures.get(id))
                         .map_or(0, |f| f.count),
+                    held_by: (c.session.as_ref())
+                        .and_then(|id| self.failures.get(id)?.holder.clone()),
                     serving: (c.session.as_ref())
                         .and_then(|id| self.links.get(id))
                         .is_some_and(|l| l.opened),

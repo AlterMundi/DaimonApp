@@ -8,7 +8,7 @@ use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use daimon_core::ids::SessionId;
-use daimon_core::lease::{Lease, Place, alive, being_ended, end, end_left, finish, reap};
+use daimon_core::lease::{Lease, Place, alive, being_ended, end, finish, holder, left, reap};
 use daimon_core::process::ProcessId;
 
 const WITHIN: Duration = Duration::from_secs(5);
@@ -236,37 +236,40 @@ fn a_process_that_writes_here_proves_the_record_of_an_earlier_release() {
     assert!(shown(&moved).is_empty());
 }
 
-/// The explicit way out ends the one process it names, and only that.
+/// The explicit way out names one process, and finds only that.
 #[test]
-fn a_leftover_is_ended_by_its_name_only() {
+fn a_leftover_is_found_by_its_name_only() {
     let dir = Dir::new("named");
     let (mut child, mut lease) = started(&dir.0);
-    let (mut other, more) = started(&dir.0);
-    lease.natives.extend(more.natives);
     lease.place = None;
     dir.lock();
     lease.write(&dir.record()).unwrap();
-    let (pid, start) = (lease.natives[0].pid, lease.natives[0].start);
-    assert_eq!(end_left(&dir.0, "other", pid, start), Ok(false));
-    assert_eq!(end_left(&dir.0, "gone", pid, start + 1), Ok(false));
-    assert!(runs(&mut child));
-    let reaper = std::thread::spawn(move || child.wait().unwrap());
-    assert_eq!(end_left(&dir.0, "gone", pid, start), Ok(true));
-    assert!(!reaper.join().unwrap().success() && runs(&mut other));
-    assert_eq!(end_left(&dir.0, "gone", pid, start), Ok(false));
+    let native = lease.natives[0].clone();
+    let found = |session, p: &ProcessId| left(&dir.0, session, p.pid, p.start);
+    let other = ProcessId {
+        start: native.start + 1,
+        ..native.clone()
+    };
+    assert_eq!(found("other", &native), Ok(None));
+    assert_eq!(found("gone", &other), Ok(None));
+    assert_eq!(found("gone", &native), Ok(Some(native.clone())));
+    assert_eq!(holder(&dir.0, "gone"), None);
 
-    // The worker that has the session now is no leftover, nor is its harness.
-    let lock = File::create(dir.0.join("adapter-x.lock")).unwrap();
-    let mut worker = spawned(Command::new("sleep").arg("60").stdout(lock));
+    // Of the worker that has the session now it is the worker that is named.
+    let mut worker = spawned(Command::new("sleep").arg("60").stdout(dir.lock()));
     lease.worker = ProcessId::of_child(&worker).unwrap();
     lease.place = Some(Place::of(&dir.0).unwrap());
     lease.write(&dir.record()).unwrap();
-    let (pid, start) = (lease.natives[1].pid, lease.natives[1].start);
-    assert!(end_left(&dir.0, "gone", pid, start).is_err() && runs(&mut other));
-    for c in [&mut other, &mut worker] {
+    let has = lease.worker.clone().unwrap();
+    assert!(found("gone", &native).is_err());
+    assert_eq!(found("gone", &has), Ok(Some(has.clone())));
+    assert_eq!(holder(&dir.0, "gone"), Some(has.clone()));
+    assert_eq!(holder(&dir.0, "other"), None);
+    for c in [&mut child, &mut worker] {
         c.kill().unwrap();
         c.wait().unwrap();
     }
+    assert_eq!(found("gone", &has), Ok(None));
 }
 
 /// A free lock does not say that the worker ended (its file may have been

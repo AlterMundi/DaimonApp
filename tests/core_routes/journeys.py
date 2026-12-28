@@ -780,6 +780,13 @@ def j14(route):
 
 
 # ---- J14: a session that may have another writer waits, with a way out ------
+def end_leftover(e, session, pid, start, *more, by='test-person', reason='It hangs'):
+    said = [x for flag, value in (('--by', by), ('--reason', reason)) if value for x in (flag, value)]
+    return subprocess.run([str(pathlib.Path(TARGET) / 'daimon-entry'), 'end-leftover', str(e.root / 'entry.json'),
+                           '--session', session, '--pid', str(pid), '--start', str(start), *said, *more],
+                          capture_output=True, text=True, timeout=30)
+
+
 def j14_leftover(route):
     """#1893: the record of a dead worker names a process that still runs (a
     `sleep`), and nothing proves it is of this state directory. It is left alone, no session opens beside it,
@@ -796,20 +803,18 @@ def j14_leftover(route):
         e.kill_worker()
 
         def notices():
-            return [m['text'] for m in list(e.bot.sent) if 'does not open' in m['text']]
+            return [m['text'] for m in list(e.bot.sent) if 'somebody must end it' in m['text']]
 
         def health():
             with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
                 return [p for p in json.loads(r.read())['processes'] if 'left' in p]
 
         def end(start):
-            entry = [str(pathlib.Path(TARGET) / 'daimon-entry'), 'end-leftover', str(e.root / 'entry.json')]
-            return subprocess.run([*entry, '--session', record['session'], '--pid', str(native['pid']), '--start', str(start)],
-                                  capture_output=True, text=True, timeout=30)
+            return end_leftover(e, record['session'], native['pid'], start)
         time.sleep(4)
         waits = e.say('Waits')
         e.wait('the notice', notices)
-        assert f'process {native["pid"]} (start {native["start"]})' in notices()[0], notices()
+        assert f'(process {native["pid"]})' in notices()[0] and e.root.name not in notices()[0], notices()
         [shown] = health()
         assert (shown['pid'], shown['start'], shown['session']) == (native['pid'], native['start'], record['session']), shown
         wrong = end(native['start'] + 1)
@@ -825,6 +830,88 @@ def j14_leftover(route):
         other.kill()
         other.wait()
         e.close()
+
+
+# ---- J30: a worker that hangs keeps its session until somebody ends it -------
+ALERTS = """
+import json, pathlib, sys
+p = json.loads(sys.stdin.read())
+with open(pathlib.Path(sys.argv[1]) / 'alerts.log', 'a') as f:
+    f.write(json.dumps(p) + chr(10))
+print(json.dumps({'schema': 'daimon-alerts/v1', 'producer_id': p['producer_id'], 'incident_id': p['incident_id'],
+                  'revision': p['revision'], 'accepted_at': 1, 'idempotent': False}), flush=True)
+"""
+
+
+def alerts(root):
+    (root / 'alerts.py').write_text(ALERTS)
+    return {'command': [sys.executable, '-I', str(root / 'alerts.py'), str(root)], 'producer_id': 'core-journey',
+            'receiving_scope': 'fictional-human', 'resource_ref': 'fictional-topics'}
+
+
+def j30_held(route, paused):
+    """#2080: the entry goes away and its worker hangs in a turn, or somebody
+    paused it. Nothing ends it for that. The person reads it once in the Topic,
+    the alert has the exact command, and that one opens the session."""
+    with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e:
+        answered(e, e.say('First'))
+        e.say('Work [fixture:slow=120000]')
+        time.sleep(3)
+        pid = e.worker()
+        [path] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        record = json.loads(path.read_text())
+        session, start = record['session'], record['worker']['start']
+        assert record['worker']['pid'] == pid, record
+        if paused:
+            os.kill(pid, signal.SIGSTOP)
+        else:
+            path.write_text(json.dumps({**record, 'socket': str(e.root / 'nowhere.sock')}))
+        e.restart()
+        waits = e.say('Waits')
+
+        def notices():
+            return [m['text'] for m in list(e.bot.sent) if 'somebody must end it' in m['text']]
+
+        def published():
+            log = e.root / 'alerts.log'
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        def health():
+            with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
+                return json.loads(r.read())['held']
+
+        def runs():
+            return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19] == str(start)
+        e.wait('the notice', notices, 60)
+        for inside in (e.root.name, '/', session, 'end-leftover', 'start'):
+            assert inside not in notices()[0], (inside, notices())
+        assert f'(proceso {pid})' in notices()[0] and f'(process {pid})' in notices()[0], notices()
+        [told] = e.wait('the alert', published, 30)
+        command = f'end-leftover {e.root / "entry.json"} --session {session} --pid {pid} --start {start} --by WHO --reason WHY'
+        assert told['phase'] == 'session_held' and command in told['action'], told
+        assert ('with --stopped too' in told['action']) == paused, told
+        [shown] = health()
+        assert (shown['pid'], shown['start'], shown['stopped']) == (pid, start, paused) and command in shown['ends_it'], shown
+        time.sleep(12)
+        assert runs() and len(notices()) == 1 and len(published()) == 1, (notices(), published())
+        assert not list(path.parent.glob(f'ending-{pid}-*'))
+        ends = e.root / 'entry' / 'end-leftover.jsonl'
+        assert end_leftover(e, session, pid, start + 1).returncode == 1 and end_leftover(e, session, pid, start, reason='').returncode == 2
+        if paused:
+            no = end_leftover(e, session, pid, start)
+            assert no.returncode == 1 and 'is stopped' in no.stderr, no
+        assert runs() and not ends.exists(), 'something was ended or written'
+        done = end_leftover(e, session, pid, start, *['--stopped'] * paused)
+        assert done.returncode == 0, done
+        rows = [json.loads(line) for line in ends.read_text().splitlines()]
+        assert [r['state'] for r in rows] == ['asked', 'ended'], rows
+        assert all((r['by'], r['reason'], r['pid'], r['stopped']) == ('test-person', 'It hangs', pid, paused) for r in rows), rows
+        e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+        e.wait('it is resolved', lambda: published()[-1]['processing_state'] == 'resolved', 30)
+        assert len(notices()) == 1 and len(published()) == 2 and not health(), (notices(), published(), health())
+        # Another has the session now.
+        late = end_leftover(e, session, pid, start)
+        assert late.returncode == 1 and f'Process {e.worker()} ' in late.stderr, late
 
 
 # ---- J15: the adapter reaches its services from what the contract gives -----
@@ -1253,6 +1340,8 @@ def main():
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
                   (f'J14 {r}: a session that may have another writer waits, with a way out', lambda r=r: j14_leftover(r)),
+                  (f'J30 {r}: a worker that hangs keeps its session until somebody ends it', lambda r=r: j30_held(r, False)),
+                  (f'J30 {r}: a paused worker is ended only on a person\'s word', lambda r=r: j30_held(r, True)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
                   (f'J18 {r}', lambda r=r: j18(r))]
     only = os.environ.get('CORE_JOURNEY_CASE')

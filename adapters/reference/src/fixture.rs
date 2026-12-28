@@ -897,6 +897,7 @@ impl Fixture {
         // Its history went away under it, as a harness's own cleanup does.
         if self.state_dir.join(format!("native-{safe}.gone")).exists() {
             return Self::emit(&AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "no such native session".into(),
                 ended: true,
                 account: false,

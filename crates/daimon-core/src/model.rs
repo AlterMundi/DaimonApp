@@ -2686,6 +2686,9 @@ pub struct Failures {
     /// The last one was of the harness's account.
     #[serde(skip)]
     pub account: bool,
+    /// Whoever had the session then.
+    #[serde(skip)]
+    pub holder: Option<crate::contract::Holder>,
 }
 
 impl Failures {

@@ -492,6 +492,7 @@ impl World {
         self.s.exit(&sid);
         if self.s.take_open(&sid) {
             let failed = AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "no such session".into(),
                 ended: true,
                 gone: true,

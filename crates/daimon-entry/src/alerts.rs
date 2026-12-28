@@ -12,6 +12,10 @@
 //!   tries on, later each time): its turns never begin, so none fails. A
 //!   worker that opens it ends the episode, nothing else: the count starts
 //!   again with the entry;
+//! - `session_held`: a process of an earlier session still has it, twice in a
+//!   row, and nothing here ends that process: somebody does, with the command
+//!   the alert gives ([`crate::leftover`]). The person was told in the topic.
+//!   It is no `session_start`, and ends when a worker opens the session;
 //! - `matrix_body`: the binding of the body the conversation signs as is not
 //!   verified for `body_after_seconds` (binding.rs); the conversation goes on;
 //! - `identity`: the session is fenced as `IdentityRefused`, or the owner's
@@ -72,11 +76,14 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use daimon_core::contract::Holder;
 use daimon_core::host::HostHandle;
+use daimon_core::ids::SessionId;
 use daimon_core::model::{GoalStatus, InterruptCause, TurnResult};
 use daimon_core::observe::{Observation, TurnView};
 use daimon_engine_flag::{ConversationKey, EntryPoint, FlagStore, IngressKind};
@@ -148,6 +155,7 @@ pub(crate) fn body_after() -> u64 {
 pub(crate) enum Kind {
     TopicTurns,
     SessionStart,
+    SessionHeld,
     HarnessVersion,
     Identity,
     LoopBrake,
@@ -165,6 +173,7 @@ impl Kind {
         match self {
             Kind::TopicTurns => "topic_turns",
             Kind::SessionStart => "session_start",
+            Kind::SessionHeld => "session_held",
             Kind::HarnessVersion => "harness_version",
             Kind::Identity => "identity",
             Kind::LoopBrake => "loop_brake",
@@ -355,9 +364,9 @@ pub(crate) fn failing(
         out.insert(Kind::TopicTurns, "automatic_turns_held".into());
     }
     if conv.is_some_and(|c| {
-        c.failed_opens as usize >= FAILURE_STREAK
+        (c.failed_opens as usize >= FAILURE_STREAK && c.held_by.is_none())
             || (state.active.contains_key(&Kind::SessionStart) && !c.serving)
-    }) || (kept.iter()).any(|p| p.failed_opens as usize >= FAILURE_STREAK)
+    }) || (kept.iter()).any(|p| p.failed_opens as usize >= FAILURE_STREAK && p.held_by.is_none())
     {
         out.insert(Kind::SessionStart, "session_does_not_open".into());
     }
@@ -434,6 +443,77 @@ pub(crate) fn failing(
         None => state.goal = None,
     }
     out
+}
+
+/// One session of the conversation, or of one it keeps for a project.
+struct Session<'a> {
+    id: &'a SessionId,
+    failed_opens: u32,
+    held_by: Option<&'a Holder>,
+    open: bool,
+}
+
+fn sessions<'a>(obs: &'a Observation, conversation: &str) -> Vec<Session<'a>> {
+    let home = obs.conversations.iter();
+    let home = home.filter(|c| c.id.as_str() == conversation);
+    let home = home.filter_map(|c| {
+        Some(Session {
+            id: c.session.as_ref()?,
+            failed_opens: c.failed_opens,
+            held_by: c.held_by.as_ref(),
+            open: c.serving,
+        })
+    });
+    let kept = obs.projects.iter();
+    let kept = kept.filter(|p| p.parent.as_str() == conversation);
+    let kept = kept.filter_map(|p| {
+        Some(Session {
+            id: p.session.as_ref()?,
+            failed_opens: p.failed_opens,
+            held_by: p.held_by.as_ref(),
+            open: p.session_state == "open",
+        })
+    });
+    home.chain(kept).collect()
+}
+
+/// The sessions that a process still has: for the health, each with the
+/// command that ends it.
+pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> Vec<Value> {
+    let held = sessions(obs, conversation).into_iter();
+    held.filter_map(|s| {
+        let by = s.held_by?;
+        Some(
+            json!({ "session": s.id, "pid": by.pid, "start": by.start, "stopped": by.stopped,
+            "ends_it": crate::leftover::command(config, s.id.as_str(), by) }),
+        )
+    })
+    .collect()
+}
+
+/// A session that a process still has when it was tried twice, as its person
+/// is told: which process, the command that ends it, and what to look at
+/// before. What was told goes on after a restart, until a worker opens that
+/// session or it does not open for another reason.
+fn held(obs: &Observation, conversation: &str, config: &Path, state: &State) -> Option<String> {
+    let all = sessions(obs, conversation);
+    let mut now = all.iter().filter(|s| s.failed_opens >= 2);
+    if let Some((s, by)) = now.find_map(|s| Some((s, s.held_by?))) {
+        let first = if by.stopped {
+            "It is stopped: somebody paused it. Only with a person's word, and with --stopped too:"
+        } else {
+            "See first whether it is at work. If it is hung, end it:"
+        };
+        let command = crate::leftover::command(config, s.id.as_str(), by);
+        return Some(format!(
+            "process {} (start {})\n{first} {command}",
+            by.pid, by.start
+        ));
+    }
+    let open = state.active.get(&Kind::SessionHeld)?;
+    let told = open.reason.as_deref().unwrap_or_default();
+    let still = |s: &Session<'_>| !s.open && s.failed_opens < 2 && told.contains(s.id.as_str());
+    all.iter().any(still).then(|| told.to_string())
 }
 
 /// How long the goal's failures have to go on before they are told. While the
@@ -554,6 +634,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::SessionStart => (
             format!("The session of the new-core topic {name} does not open ({FAILURE_STREAK} or more attempts in a row): it answers nothing."),
             "Inspect the entry's log and its harness (program, login, pool, workspace). The human was told in the topic; their messages wait and are answered once it opens. The entry keeps trying.".into(),
+        ),
+        Kind::SessionHeld => (
+            format!("The new-core topic {name} answers nothing: an earlier session's {} still has it, and nothing ends that by itself.", reason.lines().next().unwrap_or_default()),
+            reason.lines().skip(1).collect(),
         ),
         Kind::Identity => (
             format!("The new-core topic {name} cannot use its identity ({reason})."),
@@ -843,7 +927,7 @@ here short: what you found and did. Tell the human only if their own action is n
 notice when the episode ends.",
             p["summary"].as_str().unwrap_or_default(),
             p["action"].as_str().unwrap_or_default(),
-            if p["phase"] == Kind::TopicTurns.name() {
+            if p["phase"] == Kind::TopicTurns.name() || p["phase"] == Kind::SessionHeld.name() {
                 "The human reads one short notice of it in that topic, and another when it ends. "
             } else {
                 ""
@@ -1064,6 +1148,7 @@ pub(crate) fn run(
     loop {
         let invalid = identity.and_then(|i| i.invalid());
         let (conv, mut next) = (id.clone(), state.clone());
+        let path = config.path.clone();
         let goal_after_ms = a.goal_after_seconds * 1000;
         let goal_after_ms = flag
             .with(|s| told_after(&state, s, &id, now(), goal_after_ms))
@@ -1071,7 +1156,7 @@ pub(crate) fn run(
         let Some(observed) = call(handle, move |core, _| {
             let now = now();
             let obs = core.observe();
-            let found = failing(
+            let mut found = failing(
                 &obs,
                 &conv,
                 invalid.as_deref(),
@@ -1079,6 +1164,8 @@ pub(crate) fn run(
                 now,
                 goal_after_ms,
             );
+            let held = held(&obs, &conv, &path, &next);
+            found.extend(held.map(|why| (Kind::SessionHeld, why)));
             let newest = newest_failure(&obs, &conv);
             let on = obs.conversations.iter().find(|c| c.id.as_str() == conv);
             (found, newest, next, now, on.and_then(|c| c.harness.clone()))

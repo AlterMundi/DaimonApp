@@ -928,6 +928,11 @@ episodes are:
 - `session_start`: the session did not open three times in a row. Its turns
   never begin, so no failed turn tells it. Only a worker that opens the
   session ends it, also across restarts of the entry.
+- `session_held`: a process of an earlier session still has it, seen in two
+  tries in a row, as the person is told. The action is the exact
+  `end-leftover` command; how often this opens counts how often a session
+  waits for somebody. It ends as `session_start`, which is not opened for the
+  same.
 - `identity`: the session fenced as `IdentityRefused`, a standing identity
   file that is not valid (the last valid revision is served), or no valid
   revision at all. In the last case the entry still refuses to start; the
@@ -2212,6 +2217,20 @@ record above. The entry forgets, with the records, the files of processes that
 do not run. Only an empty regular file counts. Anything else with that name is
 left as it is: it ends nobody, and an end asked for goes on and says it.
 
+The next worker of a session ends the one that has its lock only for a fact,
+bound to what that fact names. Right before, it reads again who has the lock,
+their turn and whether they are stopped; what cannot be read ends nobody.
+
+| Fact | Bound to |
+|---|---|
+| Its end was begun (above) | That process |
+| It said that it has no core, and still has what it had then: a turn nobody waits for, or an outcome that is not written | That process and that turn: 7 s in which it runs and does not leave |
+
+The interrupt of a turn is passed on to whoever has it, and forces nothing.
+Silence is no fact, however long. A worker that hangs, or that somebody paused,
+keeps its session until somebody ends it (`end-leftover`, below). After 8 s its
+next worker says which process it is (`open_failed`, `holder`).
+
 One rule holds for what a record names, for the entry and for the next worker
 of the session:
 
@@ -2232,18 +2251,23 @@ stopped or ended only with that proof and with that very lock open. A process
 that no record of this directory names cannot be known here: do not run two
 copies of one state directory.
 
-A session that waits this way has three ways on:
+A session that waits, for either reason, has three ways on:
 
 - By itself: its worker looks at the process four times a second, with no
   model, and opens the session when it ends.
-- Meanwhile what is written waits, unsent. The conversation gets the notice of
-  any session that does not open, once, with the process and its start, and
-  `processes` shows it with `left`.
-- Whoever sees that the process may be ended does it by name, with the three
-  values of `processes`; the entry may be running or not:
-  `daimon-entry end-leftover <config.json> --session ID --pid N --start N`.
-  It ends that process, with all below it, and nothing else, and refuses the
-  worker that has the session now.
+- Meanwhile what is written waits, unsent. From the second try the person reads
+  once in the conversation that an earlier session still has it, in which
+  process, and that somebody must end it. `held` in the health and the alert
+  `session_held` have the exact command, and `processes` shows with `left` one
+  that is not proven.
+- Whoever sees that the process may be ended does it by name; the entry may be
+  running or not: `daimon-entry end-leftover <config.json> --session ID --pid N
+  --start N --by WHO --reason TEXT [--stopped]`. It ends that process, with all
+  below it, and nothing else; if another one has the session by then, it ends
+  nobody and says which. One that is stopped was paused by somebody: it is ended
+  only with `--stopped`, on a person's word. Who asked and why is written in
+  `DIR/end-leftover.jsonl` before the process is touched, and what came of it
+  after. Nothing calls it by itself.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and
