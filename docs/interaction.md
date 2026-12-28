@@ -1366,10 +1366,12 @@ Telegram goes in two queues, each in strict order of arrival:
 - Into the next turn: everything else, of both surfaces. Between turns no
   message passes an earlier one.
 
-A message that waits runs in a turn of its place, and is given with what the
-person wrote after it that was already read. In Telegram it shows 👀 while it
-waits and ✍ once a turn has it. `/stop` and the stop words never wait in either
-queue, from either surface.
+A message that waits is given in a turn of its place, with what came from the
+person after it and was given before it, each with whether it is known to have
+been read. In Telegram it shows 👀 while it
+waits and ✍ once a turn has it; the app does not show yet that it waits
+(#2077). `/stop` and the stop words never wait in either queue, from either
+surface.
 
 `#Name /interrupt` selects that listener-owned turn only. `/interaction` displays
 transport state and instruction IDs. `/interaction cancel ID` withdraws only

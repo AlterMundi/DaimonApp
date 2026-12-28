@@ -411,8 +411,8 @@ fn a_persons_messages_go_in_two_queues() {
     let (turn, given) = s.start(&sid);
     assert_eq!(inputs(&given), [declined]);
     assert!(given[0].text.ends_with("> app 6"), "{}", given[0].text);
-    // One retained is not in the queue: what is written after it goes on, with
-    // nothing to be told.
+    // One of which nobody knows is not in the queue: what is written after it
+    // goes on, with nothing to be told.
     s.outcome(
         &sid,
         &turn,

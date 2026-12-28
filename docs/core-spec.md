@@ -669,8 +669,12 @@ what is written where that turn answers (surface and audience), at once, also
 while an earlier message for another place waits. Into the next turn: everything
 else, of every surface, and between turns no message of a person passes an
 earlier one. Where the adapter declares no `steer` there is only the second. A
-message that waited is given with a note of what the person wrote after it and
-was read before it, so that the later word is known as such. A message whose
+message that waited is given, by whichever way it enters, with a note of what
+the person wrote after it and was given before it, quoted. Only one with the
+evidence of a read is said to have been read (its turn's `unread` and `heard`,
+#1795): of one taken unread, or by a turn that was cut, refused or lost, the note
+says that it is not known. A forward carries no note, for no word in it is to be
+followed. A message whose
 file is still read holds the later ones, of both queues, before they are
 admitted; one that is retained, uncertain, declined by the running turn, or given
 again after a pause of everything holds nothing, and what no person wrote neither holds nor is held. *Result*: `completed`,

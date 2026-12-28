@@ -65,7 +65,7 @@ U. one person writes in the app and in Telegram by turns, while no turn runs,
    is answered where it was written. What is written where the turn at work
    answers joins it at once and in order, also past an earlier one for the
    other place, which shows meanwhile that it waits; the rest goes in the order
-   received, and is told what came after it and was read before. Antigravity
+   received, and is told what came after it and was given before. Antigravity
    (ACP) takes nothing into a turn: there all goes in the order received.
 I. with a message for the other place waiting, /stop and a stop in words reach
    the turn at work at once, from Telegram and from the app; the one that
