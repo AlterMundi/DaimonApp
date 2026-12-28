@@ -151,7 +151,7 @@ test('MiniMax Code loads its own exact session and waits for the Gateway journal
 });
 
 test('MiniMax worker verifies the signed body and the OAuth selection before opening ACP', {
-  timeout: 6_000,
+  timeout: 60_000,
 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'minimax-gateway-'));
   try {

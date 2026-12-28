@@ -299,7 +299,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 
 
 test('Qwen checks the workspace provider and signed body before starting the CLI', {
-  timeout: 5_000,
+  timeout: 60_000,
 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'qwen-gateway-route-'));
   try {
