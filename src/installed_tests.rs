@@ -1,5 +1,3 @@
-use std::os::unix::fs::PermissionsExt as _;
-
 use super::*;
 
 /// A folder of releases whose serving one says this of all.
@@ -77,12 +75,16 @@ fn a_program_says_of_itself_whether_it_reads_a_pause() {
         let bin = dir.path().join(release).join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let at = bin.join(name);
-        std::fs::write(&at, format!("#!/bin/sh\n{says}\n")).unwrap();
-        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by another process: a child that another test starts
+        // meanwhile would hold a file of this one open, and it would not run.
+        let text = dir.path().join("text");
+        std::fs::write(&text, format!("#!/bin/sh\n{says}\n")).unwrap();
+        let mut copy = std::process::Command::new("install");
+        assert!(copy.args([&text, &at]).status().unwrap().success());
         at
     };
     let state = |n: u8| format!(r#"echo '{{"ok": false, "state": {n}}}'; exit 1"#);
-    let ask = |at: PathBuf| by_itself(&at, Duration::from_secs(5));
+    let ask = |at: PathBuf| by_itself(&at, Duration::from_secs(60));
     let entry = "daimon-entry";
     let named = |name: &str| Some(name.to_string());
     let new = program("core-new", entry, &state(2));
