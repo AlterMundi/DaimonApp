@@ -1887,11 +1887,30 @@ before the flip, the move ends there, nobody is told, and what came since begins
 Withdrawn after the flip, it is no failure of the class. A topic in which no turn ever ran has no
 name to be asked by: that commission is refused at once, and whoever asked reads it. When it cannot be opened, the one who
 asked reads why, and its commission is `blocked` with that; the topic itself reads nothing.
-One that never ran a turn opens with its history and the
-harness chosen for it. If whoever moves the topics does not run, the message waits and
+One that never ran a turn opens with its history and on the
+harness that the Gateway has for it, or, where no topic is named as the model of that one, on the one of new topics. If whoever moves the topics does not run, the message waits and
 the Gateway says so, as without `moves`. If it stops with messages already waiting (no look
 in twenty minutes), the Gateway says it once in each of those topics and raises one alert
 (`[goal_recovery.alerts]`), which ends when it looks again.
+
+A topic opens on the harness that the Gateway would use for its next turn, whatever its last
+one ran on. The Gateway says which, and with which model and effort: `telecodex continuity next`
+decides it with the functions of its turns (`next_harness_on` in `src/store/new_topic_harness.rs`,
+which `app::routing::portable_topic` uses; `next_turn_on`; `CodexRunner::next_model`): the general by
+`general_harness`; the worker the topic was created with; the harness of its configured target; the one
+recorded when it was first seen; else Codex. Where the last turn ran on the same one nothing
+else is done. Where it did not, its settings (`moves.models`), its servers and the roots of its transcripts in
+the memory are of the new one, with the model and effort that the Gateway has there, and its
+history crosses: its seed has the last turns, as in any move, what was prepared for the change if a
+continuity seed waits, and the path of `handover-ID.previous.md`, all that its last session was given and
+answered, word for word (`scripts/core_native_transcript.py`, as when an entry changes its harness). It
+does not move, and says why, when that last session is not of Codex or Claude, its transcript is not in
+`moves.transcripts` or does not read back whole, a model was chosen for some turns only
+(`/model keep` or `/model return`), or no topic of that harness is named in `moves.models`. A Gateway from before
+`continuity next` cannot say it: no topic moves until it is updated.
+
+What belongs to the release of the Gateway (`adapters/claude/goal-read.py`) is looked for beside its program:
+`gateway_program`, or without it the process that runs with this gateway.toml, wherever that file is.
 
 Each tick measures one topic of the old engine, last used first: its own
 acceptance report, which has to be of a class that is accepted, or be given to it

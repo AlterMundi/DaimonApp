@@ -113,18 +113,30 @@ V33. the move that a commission began fails: whoever asked reads that it is trie
 V34. the only commission that began a move is withdrawn while it is under way: the
     move ends before the flip, nobody is told, nobody is woken and its class goes
     on. The next commission opens the Topic, and only that one is done.
+V35. gateway.toml is not in the directory of the Gateway's release: one whose last
+    turn was in Claude does not move while that release lacks what reads its goal,
+    and the refusal says which file; with it there it moves, also where nobody
+    wrote which program the Gateway is.
+V36. its last turn was in Codex and the Gateway has it go on in Claude: it opens in
+    Claude, with the model chosen for it there, is told of its history, which is
+    beside it word for word, and the memory looks for it where Claude's are. One whose
+    transcript is not there does not move, and it says so. One that goes on
+    where it was opens as before.
+V37. the reverse: its last turn was in Claude, and the Gateway has it go on in Codex.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
 import contextlib
 import json
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 
-from j_topic_open import COMMIT, REPO, cli, host, posts, report, run_cases, validate, wait
+from j_topic_open import COMMIT, REPO, cli, host, host_entry, posts, report, run_cases, validate, wait
 
 OLD = str(pathlib.Path(sys.argv[3]).resolve())
 OLD_SAYS = 'Served by the old engine.'
@@ -1493,7 +1505,161 @@ def kept_whole(x, commission):
     return phase
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34}
+def in_claude(x, thread, root, said):
+    """Its last turn was in Claude, as the old engine and Claude keep it. The session."""
+    session = str(uuid.uuid4())
+    sql(x, "UPDATE turns SET execution_harness='claude', native_thread_id=? WHERE session_id=(SELECT id FROM sessions WHERE thread_id=?)", session, thread)
+    sql(x, 'UPDATE sessions SET codex_thread_id=NULL WHERE thread_id=?', thread)
+    path = root / f'-topic-{thread}/{session}.jsonl'
+    path.parent.mkdir(parents=True)
+    lines = [{'type': 'user', 'message': {'role': 'user', 'content': 'Remember the word tamarind'}}, {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': said}]}}]
+    path.write_text(''.join(json.dumps({**line, 'sessionId': session, 'timestamp': '2026-12-28T10:00:00Z'}) + '\n' for line in lines))
+    return session
+
+
+def in_codex(x, thread, root, said):
+    """The transcript of its session, as Codex keeps it."""
+    [(session,)] = x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=?', (thread,))
+    path = root / f'2026/12/28/rollout-2026-12-28T10-00-00-{session}.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [('user', 'Remember the word tamarind'), ('assistant', said)]
+    path.write_text(''.join(json.dumps({'type': 'response_item', 'timestamp': '2026-12-28T10:00:00Z', 'payload': {'type': 'message', 'role': role, 'content': [{'text': text}]}}) + '\n' for role, text in lines))
+    return session
+
+
+def both(x, h, *claude):
+    """This host has a Topic of each harness that others are made like, and the Gateway a worker of Claude, for the Topics that it `claude` names."""
+    def other(text):
+        for of, to in (('daimon-model', 'daimon-other'), ('18801', '18821'), ('18802', '18822'), ('77001', '77021')):
+            text = text.replace(of, to)
+        return text
+    at = h.state / 'daimon-other'
+    at.mkdir()
+    entry = {**h.entry, 'conversation': {**h.entry['conversation'], 'harness': host_entry.OTHER}}
+    host_entry.private(at / 'entry.json', other(json.dumps(entry)))
+    host_entry.servers(at / 'mcp-servers.json')
+    shutil.copy(h.state / 'daimon-model/seed.md', at / 'seed.md')
+    for unit in ('daimon-model', 'daimon-model-relay'):
+        (h.units / f'{other(unit)}.service').write_text(other((h.units / f'{unit}.service').read_text()))
+    h.moves['models'] = {host_entry.HARNESS: 'model', host_entry.OTHER: 'other'}
+    h.native = {n: h.home / f'native-{n}' for n in (host_entry.HARNESS, host_entry.OTHER)}
+    h.moves['transcripts'] = {n: [str(p)] for n, p in h.native.items()}
+    host_entry.private(h.home / '.config/dm-claude-console/topics.json', {})  # what consoles the sessions of Claude have: none
+    profile = host_entry.private(h.home / 'owner/worker.json', {'model': 'of-the-worker', 'effort': 'medium', 'mcpServers': {}})
+    x.j.stop()
+    x.j.config.write_text(host_entry.other_worker(x.j.config.read_text(), '--session-selection-v1', '--profile', profile)
+                          + ''.join(f'[[interaction.targets]]\nname="Of{t}"\ntopic_id={t}\nharness="claude"\n' for t in claude))
+    x.j.start()
+
+
+def why(x, h, thread, needle):
+    path = h.state / f'daimon-open-topic/moves/{thread}/verdict.json'
+
+    def said():
+        return path.exists() and (json.loads(path.read_text()).get('why') or '')
+    try:
+        wait('it says why it does not move', lambda: needle in (said() or ''), 90)
+    except AssertionError:
+        print(said(), h.said[-3:], file=sys.stderr)
+        raise
+    return json.loads(path.read_text())['why']
+
+
+def opened(x, h, thread):
+    """What it opened with: its harness, its model, what it was told, and where the memory looks for it."""
+    movable(x, h, thread)
+    x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=thread)
+    wait('the answer', lambda: posts(x, thread, 'the word is tamarind'), 150)
+    ended(h, thread, 'moved')
+    wait('its scenario', lambda: move_of(h, thread)['scenario'] == 'passed', 60)
+    at = h.state / f'daimon-t{thread}'
+    entry, [seed] = json.loads((at / 'entry.json').read_text()), [s for p in (at / 'core/adapter').glob('native-*.json') if (s := json.loads(p.read_text()).get('seed'))]
+    chosen = dict(a.split('=', 1) for a in entry['adapter']['args'] if '=' in a)
+    source = json.loads(h.profile.read_text())['inventory'][0]
+    before = next(iter(at.glob('handover-*.previous.md')), None)
+    return {'harness': entry['conversation']['harness'], 'model': [chosen['model'], chosen['effort']], 'answers': len(posts(x, thread, 'the word is tamarind')), 'old': old(x, thread),
+            'seeded': 'Remember the word tamarind' in seed, 'told_of_it': before is not None and str(before) in seed, 'word_for_word': before.read_text() if before else None, 'seed': seed,
+            'enrolled': str(at / 'entry.json') in [e['entry'] for e in source['entries']], 'roots': source.get('transcript_roots')}
+
+
+def v35():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        both(x, h, 60, 61)
+        for thread in (60, 61):
+            in_claude(x, thread, h.native['claude'], 'Kept.')
+        release = h.home / 'gateway/releases/one'
+        release.mkdir(parents=True)
+        shutil.copy(OLD, release / 'telecodex')
+        h.conf['gateway_program'] = str(release / 'telecodex')
+        h.configure(moves={**h.moves, 'only': [f'{x.chat}:60']})
+        reader = release / 'adapters/claude/goal-read.py'
+        lacks = str(reader) in why(x, h, 60, 'goal of its Claude session cannot be read')
+        shutil.copytree(REPO / 'adapters/claude', reader.parent)
+        # It is measured again at once with another configuration, and not before its next turn with the same.
+        h.configure(moves={**h.moves, 'only': [f'{x.chat}:60', 'again']})
+        first = opened(x, h, 60)
+        # And with nobody naming it: the Gateway that runs is started from its release.
+        x.j.stop()
+        x.j.binary = str(release / 'telecodex')
+        x.j.start()
+        del h.conf['gateway_program']
+        h.configure(moves={**h.moves, 'only': [f'{x.chat}:61']})
+        second = opened(x, h, 61)
+        counts = {'lacks': lacks, 'beside_its_toml': (x.j.config.parent / 'adapters').exists(), 'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it', 'model')] for o in (first, second)]}
+        same = ['claude', 1, 1, True, False, ['fixture-model', 'high']]
+        assert counts == {'lacks': True, 'beside_its_toml': False, 'opened': [same, same]}, counts
+        report('V35 what belongs to the release of the Gateway is found there, wherever gateway.toml is', counts)
+
+
+def elsewhere(claude, last, to, model, title):
+    """Garden goes on in another harness than its last turn, Meadow too and its transcript is not there, and Orchard where it was."""
+    said = 'I keep it: the word is written on the back of the third stone.'
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        topic(x, 62, 'Meadow')
+        both(x, h, *claude)
+        # The release of the Gateway, with its gateway.toml in it: where it is, is V35.
+        shutil.copytree(REPO / 'adapters/claude', h.home / 'gateway/adapters/claude')
+        (x.j.config.parent / 'adapters').symlink_to(h.home / 'gateway/adapters')
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        write = {'claude': in_claude, 'codex': in_codex}[last]
+        native = {t: write(x, t, h.native[last], said) for t in (60, 61, 62)}
+        next(h.native[last].rglob(f'*{native[62]}.jsonl')).rename(h.home / 'lost.jsonl')
+        if to == 'claude':
+            sql(x, "UPDATE sessions SET selection_harness='claude', selection_model='chosen-there' WHERE thread_id=60")
+        else:
+            sql(x, "UPDATE sessions SET model='chosen-there', reasoning_effort='low' WHERE thread_id=60")
+        h.configure(moves=h.moves)
+        garden = opened(x, h, 60)
+        first = {k: garden[k] for k in ('harness', 'model', 'answers', 'old', 'seeded', 'told_of_it', 'enrolled', 'roots')}
+        assert first == {'harness': to, 'model': model, 'answers': 1, 'old': 1, 'seeded': True, 'told_of_it': True, 'enrolled': True, 'roots': {to: [str(h.native[to])]}}, first
+        orchard = opened(x, h, 61)
+        lost = why(x, h, 62, 'last turn was on') if last == 'codex' else why(x, h, 62, 'the transcript of its Claude session is not there')
+        x.j.admit('Which word?', topic=62)
+        wait('it is answered where it was', lambda: x.j.row('SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=62')[0][0] == 2, 60)
+        counts = {**first, 'word_for_word': said in (garden['word_for_word'] or ''),
+                  'names_the_last': [f'native {last} session {native[60]}' in garden['seed'], f'go on in {to}' in garden['seed']],
+                  'orchard': [orchard[k] for k in ('harness', 'model', 'answers', 'old', 'seeded', 'told_of_it', 'enrolled')], 'both_roots': orchard['roots'],
+                  'lost': 'transcript' in lost, 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'], 'alerts': h.told()}
+        assert counts == {**first, 'word_for_word': True, 'names_the_last': [True, True],
+                          'orchard': [last, ['fixture-model', 'high'], 1, 1, True, False, True], 'both_roots': {n: [str(h.native[n])] for n in (to, last)},
+                          'lost': True, 'owner': 'old', 'alerts': []}, counts
+        report(title, counts)
+
+
+def v36():
+    elsewhere((60, 62), 'codex', 'claude', ['chosen-there', 'medium'], 'V36 its last turn was in Codex and the Gateway has it go on in Claude: it opens there with its history')
+
+
+def v37():
+    elsewhere((61,), 'claude', 'codex', ['chosen-there', 'low'], 'V37 its last turn was in Claude and the Gateway has it go on in Codex: it opens there with its history')
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)

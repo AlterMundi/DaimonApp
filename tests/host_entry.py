@@ -57,13 +57,18 @@ OTHER = 'claude'
 def new_topics_on_other(text):
     """A gateway.toml whose owner gives new Topics the OTHER harness. The Gateway takes it with a worker of that harness, which gets no turn here."""
     assert text.count('[interaction]\n') == 1
-    never = f'[{json.dumps(sys.executable)}, "-c", "raise SystemExit(1)"]'
-    return text.replace('[interaction]\n', f'[interaction]\nnew_topic_harness = "{OTHER}"\n') + f'''
+    return other_worker(text.replace('[interaction]\n', f'[interaction]\nnew_topic_harness = "{OTHER}"\n'))
+
+
+def other_worker(text, *more):
+    """A gateway.toml with a worker of the OTHER harness, which gets no turn here; `more` arguments of its command."""
+    never = [sys.executable, '-c', 'raise SystemExit(1)']
+    return text + f'''
 [interaction.claude_foreground]
-worker_command = {never}
+worker_command = {json.dumps([*never, *more])}
 interaction_direct = true
 [interaction.claude_foreground.transport]
-command = {never}
+command = {json.dumps(never)}
 source = {{kind="body",being_ref="{BEING}",embodiment_id="{"b" * 8}-0000-4000-8000-000000000000"}}
 timeout_seconds = 5
 '''

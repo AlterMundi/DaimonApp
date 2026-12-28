@@ -45,6 +45,52 @@ pub(crate) fn harness_effort(level: &str, efforts: &[&str]) -> Option<String> {
     efforts.contains(&level).then(|| level.to_owned())
 }
 
+/// The `(model, effort)` of a launch that are sent with a turn.
+fn sent(launch: &crate::store::model_activation::ModelLaunch) -> (Option<&str>, Option<&str>) {
+    let model = launch
+        .activation
+        .as_ref()
+        .filter(|a| a.remaining > 0)
+        .map(|a| a.model.as_str())
+        .or(launch.standing_model.as_deref());
+    (
+        model.filter(|model| valid_model_label(model)),
+        launch
+            .effort
+            .as_deref()
+            .filter(|effort| CLAUDE_EFFORTS.contains(effort)),
+    )
+}
+
+/// `(model, effort, turns left of a temporary model)` of the next turn of a
+/// topic of this worker, read with nothing running: what [`turn_selection`]
+/// would send, else what the worker's own profile says.
+pub(crate) fn next_turn_on(
+    conn: &rusqlite::Connection,
+    engine: ForegroundEngine,
+    config: &ForegroundConfig,
+    session: i64,
+) -> Result<(Option<String>, Option<String>, Option<i64>)> {
+    let own = execution_status::worker_runtime(engine, config)
+        .0
+        .for_topic(Some(session));
+    let own = |field: &str| own[field].as_str().map(str::to_owned);
+    if per_turn_efforts(engine, config).is_none() {
+        return Ok((own("model"), own("effort"), None));
+    }
+    let launch = crate::store::model_activation::launch_on(conn, session)?;
+    let (model, effort) = sent(&launch);
+    Ok((
+        model.map(str::to_owned).or_else(|| own("model")),
+        effort.map(str::to_owned).or_else(|| own("effort")),
+        launch
+            .activation
+            .as_ref()
+            .map(|a| a.remaining)
+            .filter(|left| *left > 0),
+    ))
+}
+
 /// The selection the Gateway sends with the next turn, as `{model?, effort?}`.
 pub(crate) fn turn_selection(
     shared: &AppShared,
@@ -59,21 +105,12 @@ pub(crate) fn turn_selection(
         return Ok((None, None));
     }
     let launch = shared.store.claude_model_launch(session)?;
-    let model = launch
-        .activation
-        .as_ref()
-        .filter(|a| a.remaining > 0)
-        .map(|a| a.model.as_str())
-        .or(launch.standing_model.as_deref());
+    let (model, effort) = sent(&launch);
     let mut selection = serde_json::Map::new();
-    if let Some(model) = model.filter(|model| valid_model_label(model)) {
+    if let Some(model) = model {
         selection.insert("model".into(), json!(model));
     }
-    if let Some(effort) = launch
-        .effort
-        .as_deref()
-        .filter(|effort| CLAUDE_EFFORTS.contains(effort))
-    {
+    if let Some(effort) = effort {
         selection.insert("effort".into(), json!(effort));
     }
     Ok((

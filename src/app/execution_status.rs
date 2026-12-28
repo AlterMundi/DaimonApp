@@ -1,6 +1,6 @@
 //! Shared read-only display contract for an owned session's selected execution.
 use super::*;
-use crate::interaction::{ForegroundEngine, InteractionConfig};
+use crate::interaction::{ForegroundConfig, ForegroundEngine, InteractionConfig};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -39,6 +39,13 @@ impl PortableRuntime {
                     .as_i64()
                     .is_some_and(|t| t > now)
         })
+    }
+
+    fn unknown(engine: ForegroundEngine) -> Self {
+        Self {
+            status: json!({"harness":engine.name(),"model":null,"effort":null}),
+            topic_models: Vec::new(),
+        }
     }
 
     pub(super) fn for_topic(&self, topic_id: Option<i64>) -> Value {
@@ -405,49 +412,58 @@ fn fingerprint(command: &[String], bytes: &[u8]) -> [u8; 32] {
     digest.finalize().into()
 }
 
-pub(super) async fn portable_runtime(
-    shared: &AppShared,
-    config: &InteractionConfig,
+/// What a worker's own profile file says of its model, with nothing started;
+/// and that profile: where its command names it, its bytes and its value.
+pub(super) fn worker_runtime(
     engine: ForegroundEngine,
-) -> PortableRuntime {
-    let mut runtime = PortableRuntime {
-        status: json!({"harness":engine.name(),"model":null,"effort":null}),
-        topic_models: Vec::new(),
-    };
-    let Some(selected) = config
-        .foreground(engine)
-        .filter(|profile| profile.interaction_direct)
-    else {
-        return runtime;
-    };
-    let command = &selected.worker_command;
+    worker: &ForegroundConfig,
+) -> (PortableRuntime, Option<(usize, Vec<u8>, Value)>) {
+    let mut runtime = PortableRuntime::unknown(engine);
+    let command = &worker.worker_command;
     let Some(index) = command
         .windows(2)
         .position(|args| args[0] == "--profile" && std::path::Path::new(&args[1]).is_absolute())
     else {
-        return runtime;
+        return (runtime, None);
     };
     let Some(bytes) = profile_bytes(&command[index + 1]) else {
-        return runtime;
+        return (runtime, None);
     };
     let Ok(profile) = serde_json::from_slice::<Value>(&bytes) else {
-        return runtime;
+        return (runtime, None);
     };
     for field in ["model", "effort"] {
         if let Some(value) = safe_label(&profile[field]) {
             runtime.status[field] = json!(value);
         }
     }
-    if engine != ForegroundEngine::Claude {
-        return runtime;
-    }
-    if command
-        .iter()
-        .any(|argument| argument == "--topic-models-v1")
+    if engine == ForegroundEngine::Claude
+        && command
+            .iter()
+            .any(|argument| argument == "--topic-models-v1")
     {
         runtime.read_topic_models(&profile);
     }
-    if profile["subscriptionEmail"].as_str().is_none() {
+    (runtime, Some((index, bytes, profile)))
+}
+
+pub(super) async fn portable_runtime(
+    shared: &AppShared,
+    config: &InteractionConfig,
+    engine: ForegroundEngine,
+) -> PortableRuntime {
+    let Some(selected) = config
+        .foreground(engine)
+        .filter(|profile| profile.interaction_direct)
+    else {
+        return PortableRuntime::unknown(engine);
+    };
+    let command = &selected.worker_command;
+    let (mut runtime, read) = worker_runtime(engine, selected);
+    let Some((index, bytes, profile)) = read else {
+        return runtime;
+    };
+    if engine != ForegroundEngine::Claude || profile["subscriptionEmail"].as_str().is_none() {
         return runtime;
     }
     let observed = observe_claude(shared, command, index, fingerprint(command, &bytes)).await;

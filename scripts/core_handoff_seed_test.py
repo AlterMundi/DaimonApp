@@ -128,6 +128,33 @@ class Tests(unittest.TestCase):
         self.assertLess(text.index('first ask'), text.index('the answer'))
         self.assertTrue(core_native_transcript.verify(str(source), str(out))['ok'])
 
+    def test_a_claude_transcript_exports_and_verifies(self):
+        source = self.x.root / 'session.jsonl'
+
+        def line(kind, content, **more):
+            return {'type': kind, 'sessionId': 's', 'timestamp': 'T', 'message': {'role': kind, 'content': content}, **more}
+        lines = [
+            {'type': 'mode', 'sessionId': 's'},
+            line('user', 'first ask'),
+            line('assistant', [{'type': 'thinking', 'thinking': 'to myself'}]),
+            line('assistant', [{'type': 'text', 'text': 'I look'}, {'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'ls'}}]),
+            line('user', [{'type': 'tool_result', 'content': 'a file'}]),
+            line('user', 'a caveat of the client', isMeta=True),
+            line('assistant', [{'type': 'text', 'text': 'of a subagent'}], isSidechain=True),
+            line('user', [{'type': 'image'}, {'type': 'text', 'text': 'second ask'}]),
+            line('assistant', [{'type': 'text', 'text': 'the answer'}]),
+        ]
+        source.write_text(''.join(json.dumps(r) + '\n' for r in lines))
+        out = self.x.root / 'claude.md'
+        counts = core_native_transcript.export(str(source), str(out))
+        self.assertEqual((counts['turn_inputs'], counts['answers'], counts['condensed_steps']), (2, 2, 4))
+        text = out.read_text()
+        order = [text.index(t) for t in ('first ask', 'I look', 'TOOL Bash', 'a file', 'a caveat', 'second ask', 'the answer')]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn('to myself', text)
+        self.assertNotIn('of a subagent', text)
+        self.assertTrue(core_native_transcript.verify(str(source), str(out))['ok'])
+
     def test_export_refuses_a_symlink(self):
         target = self.x.root / 'elsewhere.md'
         target.write_text('kept')

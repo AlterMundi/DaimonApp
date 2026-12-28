@@ -102,6 +102,21 @@ struct NativeModelProfile {
     config: serde_json::Map<String, Value>,
 }
 
+/// The `(model, effort)` that a turn starts with: the conversation's own native
+/// profile, else what its session has. Model families (and older lineage pins)
+/// resolve to the registry's current model.
+fn turn_model(
+    model: Option<&str>,
+    effort: Option<String>,
+    profile: Option<&NativeModelProfile>,
+) -> Result<(Option<String>, Option<String>)> {
+    let model = crate::model_registry::resolve_opt(model)?;
+    Ok(match profile {
+        Some(profile) => (Some(profile.model.clone()), profile.effort.clone()),
+        None => (model, effort),
+    })
+}
+
 impl NativeModelProfile {
     fn load(home: &Path, selected: &SessionModelProfile) -> Result<Self> {
         selected.validate()?;
@@ -1235,6 +1250,21 @@ impl CodexRunner {
             .find(|profile| profile.key() == key)
     }
 
+    /// The `(model, effort)` of the next turn of a conversation, with nothing
+    /// started.
+    pub(crate) fn next_model(
+        &self,
+        key: crate::models::SessionKey,
+        model: Option<&str>,
+        effort: Option<String>,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let profile = self
+            .session_profile(key)
+            .map(|p| NativeModelProfile::load(&default_codex_home(), p))
+            .transpose()?;
+        turn_model(model, effort, profile.as_ref())
+    }
+
     /// Read current serving support and the selected existing native thread.
     /// No resume, admission probe, input, reservation or provider call is sent.
     pub async fn bounded_idle_readiness(&self, session: &SessionRecord) -> Result<&'static str> {
@@ -1374,11 +1404,11 @@ impl CodexRunner {
             .map(|p| NativeModelProfile::load(&default_codex_home(), p))
             .transpose()?;
         let mut selected = session.clone();
-        selected.model = crate::model_registry::resolve_opt(session.model.as_deref())?;
-        if let Some(p) = &profile {
-            selected.model = Some(p.model.clone());
-            selected.reasoning_effort = p.effort.clone();
-        }
+        (selected.model, selected.reasoning_effort) = turn_model(
+            session.model.as_deref(),
+            session.reasoning_effort.clone(),
+            profile.as_ref(),
+        )?;
         let base = self.place_standing_identity(&mut selected)?;
         let publisher = self.home_publisher_config(session);
         let mut process = AppServerProcess::spawn(&self.binary, true).await?;
@@ -1855,19 +1885,17 @@ impl CodexRunner {
                 .map_err(|e| e.context(NativeInputNotSubmitted))?
         };
         let mut selected_session = session.clone();
-        // Model families (and older lineage pins) resolve to the registry's
-        // current model at turn start.
-        selected_session.model = crate::model_registry::resolve_opt(session.model.as_deref())
-            .map_err(|e| e.context(NativeInputNotSubmitted))?;
-        if let Some(profile) = &profile {
-            selected_session.model = Some(profile.model.clone());
-            selected_session.reasoning_effort = profile.effort.clone();
-            if request.review_mode.is_some() {
-                return Err(anyhow!(
-                    "Native profile selection requires the App Server conversation path"
-                )
-                .context(NativeInputNotSubmitted));
-            }
+        (selected_session.model, selected_session.reasoning_effort) = turn_model(
+            session.model.as_deref(),
+            session.reasoning_effort.clone(),
+            profile.as_ref(),
+        )
+        .map_err(|e| e.context(NativeInputNotSubmitted))?;
+        if profile.is_some() && request.review_mode.is_some() {
+            return Err(anyhow!(
+                "Native profile selection requires the App Server conversation path"
+            )
+            .context(NativeInputNotSubmitted));
         }
         let base_instructions = self
             .place_standing_identity(&mut selected_session)

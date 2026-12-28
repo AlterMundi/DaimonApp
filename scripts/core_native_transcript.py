@@ -10,7 +10,12 @@ Sources (the format is told from the lines):
   `content`;
 - a Codex rollout (`~/.codex/sessions/YYYY/MM/DD/rollout-*-<thread>.jsonl`):
   its user and assistant messages are the turn inputs and answers, its tool
-  calls and developer messages the condensed steps (reasoning is left out).
+  calls and developer messages the condensed steps (reasoning is left out);
+- a Claude Code transcript (`<config>/projects/<cwd>/<session>.jsonl`): the text
+  of its user and assistant messages the same way, its tool calls and results,
+  what Claude Code adds by itself (`isMeta`) and the summary of a compaction the
+  condensed steps. What its subagents said (`isSidechain`) and its thinking are
+  left out.
 
 In the export, in order:
 - every `USER_INPUT` (what the session was given: a person's message, another
@@ -55,6 +60,27 @@ def codex_step(i, r):
     return None
 
 
+def claude_steps(i, r):
+    """The steps of a Claude Code line: a message has several parts."""
+    message = r.get('message') or {}
+    if r.get('type') not in ('user', 'assistant') or r.get('isSidechain'):
+        return
+    parts, role = message.get('content') or [], r['type']
+    for part in [{'type': 'text', 'text': parts}] if isinstance(parts, str) else parts:
+        step = {'step_index': i, 'status': role, 'created_at': r.get('timestamp')}
+        if part.get('type') == 'text':
+            own = r.get('isMeta') or r.get('isCompactSummary')
+            kind = 'SYSTEM_MESSAGE' if own else 'USER_INPUT' if role == 'user' else 'PLANNER_RESPONSE'
+            yield {**step, 'type': kind, 'content': part.get('text') or ''}
+        elif part.get('type') == 'tool_use':
+            yield {**step, 'type': 'TOOL ' + str(part.get('name')), 'content': json.dumps(part.get('input'), ensure_ascii=False)}
+        elif part.get('type') == 'tool_result':
+            out = part.get('content')
+            yield {**step, 'type': 'TOOL OUTPUT', 'content': out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)}
+        elif part.get('type') not in ('thinking', 'redacted_thinking'):  # an image, a document: that it was there
+            yield {**step, 'type': str(part.get('type')).upper(), 'content': ''}
+
+
 def steps(source):
     rows = []
     with open(source, encoding='utf-8') as f:
@@ -65,6 +91,8 @@ def steps(source):
     if any('payload' in r for r in rows[:5]):
         found = (codex_step(i, r) for i, r in enumerate(rows))
         return [s for s in found if s]
+    if any('sessionId' in r for r in rows[:5]):
+        return [s for i, r in enumerate(rows) for s in claude_steps(i, r)]
     return sorted(rows, key=lambda r: r.get('step_index', 0))
 
 
