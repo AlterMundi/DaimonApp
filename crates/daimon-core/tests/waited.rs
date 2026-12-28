@@ -22,7 +22,10 @@ const AGAIN: &str = "[this one waits to be given again in its own turn: do nothi
 fn told(input: &TurnInput) -> Vec<&str> {
     let mut lines = input.text.lines();
     match lines.find(|l| l.starts_with("[core: ") && l.contains("quoted here")) {
-        Some(_) => lines.filter(|l| !l.is_empty()).collect(),
+        // What follows of a turn that was cut is not of the note.
+        Some(_) => (lines.take_while(|l| !l.starts_with("[The turn before")))
+            .filter(|l| !l.is_empty())
+            .collect(),
         None => Vec::new(),
     }
 }
