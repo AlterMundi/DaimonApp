@@ -288,7 +288,7 @@
     visible = () => typeof document === "undefined" || !document.hidden } = {}) {
     const topics = new Map(), listeners = new Set();
     let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
-    let loading, following, backfilling;
+    let loading, following, backfilling, failure;
     // One status per instruction, replaced by each read that names it unless
     // that read started before the one it has, and the topic that shows it. The unsettled ones are read again now and then, the
     // longest unread first.
@@ -375,12 +375,14 @@
         try {
           await earlierPage(owned);
           state = "ready";
+          failure = undefined;
           checkedAt = Date.now();
           for (const listener of listeners) listener(new Set());
         } catch (error) {
           if (owned === generation) {
             state = "unavailable";
             failedAt = Date.now();
+            failure = error;
             // A Gateway or dashboard without the stream, or a refused grant,
             // keeps the per-topic reads; a transient failure may be retried.
             permanent = [401, 403, 404, 405, 501].includes(error?.status) || error?.status === undefined && !!error?.message?.startsWith?.("Integrator stream");
@@ -440,7 +442,8 @@
             }
           } while (flight.again && owned === generation);
           for (const topic of await check(owned)) changed.add(topic);
-        } catch { /* The next follow reads again from the same cursor. */ }
+          if (owned === generation) failure = undefined;
+        } catch (error) { if (owned === generation) failure = error; /* The next follow reads again from the same cursor. */ }
         finally { if (following === flight) following = undefined; }
         return changed;
       })();
@@ -486,12 +489,15 @@
       first = last = total = 0;
       earlier = false;
       state = "idle";
-      loading = following = backfilling = undefined;
+      loading = following = backfilling = failure = undefined;
     }
     return {
       initial, backfill, follow, more, events, core, thread: topicThread, reset, ingest,
       subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
       get state() { return state; },
+      get reading() { return state === "loading" || !!following; },
+      // Why the last read did not end, unless it never will.
+      get failure() { return state === "unavailable" && permanent ? undefined : failure; },
       // A transient first-page failure may be read again after 30 s.
       get retryable() { return state === "unavailable" && !permanent && Date.now() - failedAt >= 30000; },
       get hasEarlier() { return earlier; },

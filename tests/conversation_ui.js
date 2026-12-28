@@ -16,6 +16,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     for(const [id,timer] of selected){gaps.delete(id);timer.fn();}
   }};
   const timeout=(fn,ms)=>{
+    if(options.reread && [1000,2000,4000,8000,10000].includes(ms)){const id={};gaps.set(id,{fn,ms});return id;}
     if(options.clock && [60,180,450,1200].includes(ms)){const id={};gaps.set(id,{fn,ms});return id;}
     return setTimeout(fn,ms);
   };
@@ -151,6 +152,8 @@ function boot(readOnly=false,standalone=false,options={}) {
       return originals.get(url.pathname.split("/").at(-1));
     }
     if (url.pathname === "/gateway/v1/originals") {
+      options.inputReads=(options.inputReads||0)+1;
+      if(options.failInputs>0){options.failInputs--;throw new TypeError("Synthetic lost read");}
       const before=Number(url.searchParams.get("before")), direction=url.searchParams.get("direction");
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
@@ -298,6 +301,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   }
   vm.runInContext(fs.readFileSync("dashboard/web/reply-listen.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/conversation.js", "utf8"), context);
+  if(options.reread)vm.runInContext(fs.readFileSync("dashboard/web/live.js", "utf8"), context);
   if(options.autoText)context.window.IntersectionObserver=class{
     constructor(callback){intersection=callback;}observe(){}unobserve(){}disconnect(){}
   };
@@ -2922,4 +2926,55 @@ function boot(readOnly=false,standalone=false,options={}) {
   assert.equal(f.audioCalls.length,calls+1,'Each topic view hears its own selected reply');
   f.ui.stop();
   console.log('Topic history Listen: explicit press, full canonical parts, pause/resume/cancel and shared labels passed.');
-})().catch(error=>{console.error(error);process.exitCode=1;});
+})().then(async()=>{
+  // The page reads again without a notice: after a read that failed, and while
+  // a message waits (live.js rereader). Before, the answer waited for another
+  // notice, for the channel's 45 s, or for the person to leave and come back.
+  const options={reread:true},f=boot(false,true,options);
+  const planned=()=>f.clock.pending(),settle=async()=>{for(let i=0;i<60;i++)await new Promise(setImmediate);};
+  const at=minutes=>new Date(Date.now()-minutes*60000).toISOString();
+  const say=(value={})=>f.originals.set('q',{id:'q',binding:'fixture',text:'Are you there?',target:'claude',sequence:1,received_at:at(0),phase:'claude_running',...value});
+  const answer=()=>say({phase:'claude_replied',claude_reply:{message_id:'22222222-2222-4333-8444-555555555555',text:'Here I am',next_offset:null}});
+  const words=node=>[node.textContent,...(node.children||[]).map(words)];
+  const seen=ui=>JSON.stringify(ui.nodes.get('#conversation-timeline').children.map(words)).includes('Here I am'),shown=()=>seen(f);
+  const notice=async()=>{await f.ui.refresh(true);await settle();};
+  await notice();assert.deepEqual(planned(),[],'With nothing waiting the page reads nothing by itself');
+  // A silent channel: the answer comes without a notice.
+  say();await notice();assert.deepEqual(planned(),[10000]);
+  f.clock.fire(10000);await settle();assert.deepEqual(planned(),[10000],'It still waits');assert.equal(shown(),false);
+  answer();f.clock.fire(10000);await settle();
+  assert.equal(shown(),true,'The answer is shown without a notice');assert.deepEqual(planned(),[],'And the page stops reading');
+  // The only read after the notice fails, twice.
+  f.ui.stop();const g=boot(false,true,options);
+  const again=async ms=>{g.clock.fire(ms);await settle();};
+  await g.ui.refresh(true);await settle();assert.deepEqual(g.clock.pending(),[]);
+  g.originals.set('q',{id:'q',binding:'fixture',text:'Are you there?',target:'claude',sequence:1,received_at:at(0),phase:'claude_replied',
+    claude_reply:{message_id:'22222222-2222-4333-8444-555555555555',text:'Here I am',next_offset:null}});
+  options.failInputs=2;await g.ui.refresh(true);await settle();assert.deepEqual(g.clock.pending(),[1000]);
+  await again(1000);assert.deepEqual(g.clock.pending(),[2000]);
+  await again(2000);assert.deepEqual(g.clock.pending(),[]);
+  assert(seen(g),'A lost read is read again');
+  g.ui.stop();
+  // In the background nothing is read; coming back reads at once.
+  const h=boot(false,true,options);
+  const put=value=>h.originals.set('q',{id:'q',binding:'fixture',text:'Are you there?',target:'claude',sequence:1,received_at:at(0),phase:'claude_running',...value});
+  put();await h.ui.refresh(true);await settle();assert.deepEqual(h.clock.pending(),[10000]);
+  h.hide();const before=options.inputReads;h.clock.fire(10000);await settle();assert.equal(options.inputReads,before,'A hidden page does not read');
+  put({phase:'claude_replied',claude_reply:{message_id:'22222222-2222-4333-8444-555555555555',text:'Here I am',next_offset:null}});
+  h.show();await settle();assert(seen(h),'Coming back shows it');
+  assert.deepEqual(h.clock.pending(),[]);h.ui.stop();
+  // It always ends: settled in any way, or after half an hour without it.
+  for(const [value,expected] of [[{phase:'claude_rejected'},[]],[{phase:'claude_unconfirmed'},[]],[{phase:'cancelled'},[]],[{phase:'retained_unsent'},[]],
+    [{retired:true},[]],[{received_at:at(31)},[]],[{received_at:undefined},[]],[{target:undefined,phase:'queued'},[10000]],[{target:undefined,phase:'accepted'},[10000]],[{target:undefined,phase:'answered'},[]]]){
+    const one=boot(false,true,options);
+    one.originals.set('q',{id:'q',binding:'fixture',text:'Are you there?',target:'claude',sequence:1,received_at:at(0),phase:'claude_running',...value});
+    await one.ui.refresh(true);await settle();assert.deepEqual(one.clock.pending(),expected,JSON.stringify(value));one.ui.stop();
+  }
+  // One read at a time: while one has not come back, none is planned.
+  const o=boot(false,true,options);await o.ui.refresh(true);await settle();
+  o.originals.set('q',{id:'q',binding:'fixture',text:'Are you there?',target:'claude',sequence:1,received_at:at(0),phase:'claude_running'});
+  const held=o.holdInputs(),refreshing=o.ui.refresh(true);await held.entered;await settle();
+  assert.deepEqual(o.clock.pending(),[],'Nothing is added to a read under way');
+  held.release();await refreshing;await settle();assert.deepEqual(o.clock.pending(),[10000]);o.ui.stop();
+  console.log('Reading again: lost read, silent channel, background and return, one at a time and always an end passed.');
+}).catch(error=>{console.error(error);process.exitCode=1;});

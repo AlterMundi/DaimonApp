@@ -9,12 +9,12 @@ function boot(){
     options.signal.addEventListener('abort',()=>rejectRead?.(new Error('Connection aborted')));
     connections.push(connection);return {ok:true,status:200,body:{getReader:()=>reader}};
   };
-  const context={window,AbortController,TextDecoder,fetch,setTimeout:(fn,ms)=>{const id={};timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id)};
+  const context={window,document:{hidden:false},AbortController,TextDecoder,fetch,setTimeout:(fn,ms)=>{const id={};timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id)};
   vm.runInNewContext(fs.readFileSync('dashboard/web/live.js','utf8'),context);
   const live=window.InteractionLive.mount({headers:()=>({Authorization:'Bearer fixture'}),refresh:async()=>{refreshes++;},
     alertsChanged:()=>{alertReads++;},expired:()=>{expired++;}});
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
-  return {live,mount:args=>window.InteractionLive.mount(args),connections,timers,settle,event:(name,value={})=>handlers.get(name)?.(value),refreshes:()=>refreshes,alertReads:()=>alertReads,expired:()=>expired,
+  return {live,api:window.InteractionLive,mount:args=>window.InteractionLive.mount(args),connections,timers,settle,event:(name,value={})=>handlers.get(name)?.(value),refreshes:()=>refreshes,alertReads:()=>alertReads,expired:()=>expired,
     async send(text){connections.at(-1).send(text);await settle();},
     async fire(ms){const selected=[...timers].filter(([,t])=>t.ms===ms);for(const [id,t]of selected){timers.delete(id);t.fn();}await settle();}};
 }
@@ -52,5 +52,25 @@ function boot(){
   selected.start();await stale.settle();stale.event('online');await stale.settle();assert.equal(pending.length,2);
   pending[0]({status:401});await stale.settle();assert.equal(staleExpiry,0,'An obsolete connection cannot expire current access');
   selected.stop();pending[1]({status:403});await stale.settle();assert.equal(staleExpiry,0);assert.equal(stale.timers.size,0);
+  // Reading again without a notice (rereader): one plan at a time.
+  {
+    const clock=boot(),{rereader,lost,waits}=clock.api;let now,reads=0,hidden=false;
+    const plan=rereader({read:()=>{reads++;},standing:()=>now,hidden:()=>hidden});
+    const delays=()=>[...clock.timers.values()].map(timer=>timer.ms);
+    const after=(state,expected,why)=>{now=state;plan.settled();assert.deepEqual(delays(),expected,why);};
+    after(undefined,[],'Nothing to read');after({},[],'Nothing failed and nothing waits');
+    for(const ms of [1000,2000,4000,8000,10000,10000]){after({failed:true,waiting:true},[ms]);await clock.fire(ms);}
+    assert.equal(reads,6);
+    after({waiting:true},[10000],'A read that ended well: only what waits');after({waiting:true},[10000],'Never two plans');
+    after({failed:true},[1000],'The wait starts again after a good read');
+    after({reading:true,failed:true,waiting:true},[],'Nothing is added to a read under way');
+    hidden=true;after({failed:true,waiting:true},[],'A hidden page plans nothing');hidden=false;
+    after({waiting:true},[10000]);hidden=true;await clock.fire(10000);assert.equal(reads,6,'Hidden since: coming back reads');hidden=false;
+    after({},[],'The end');
+    assert.deepEqual([undefined,{},{status:503},{status:429},{status:408},{status:501},{status:401},{status:404},{status:409}].map(lost),
+      [false,true,true,true,true,false,false,false,false]);
+    const minutes=n=>new Date(Date.now()-n*60000).toISOString();
+    assert.deepEqual([minutes(0),minutes(29),minutes(31),minutes(-31),undefined,'',Date.now()].map(waits),[true,true,false,false,false,false,true]);
+  }
   console.log('Live conversation: authenticated push, fragmented events, expiry, lifecycle/network recovery and bounded heartbeat reconnect passed; zero work submissions.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

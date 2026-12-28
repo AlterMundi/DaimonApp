@@ -1220,7 +1220,8 @@ window.Conversation = (() => {
       $("#conversation-focus-label").textContent=`Reply to ${label}`;$("#conversation-focus").hidden=false;
       draft.focus?.();compose.scrollIntoView?.({block:"nearest"});
     }
-    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,portableDeliveryText,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
+    let rereads;
+    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,onRead:()=>rereads?.settled(),portableDeliveryText,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
       onTarget:()=>{clearFocus();syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},
       focusComposer:()=>draft.focus?.({preventScroll:true}),onReply:selectFocus,
       audio:row=>{const key=workspaceAudioKey(row);return {muted:mutedSessions.has(key),solo:soloSessions.has(key),filtered:mutedSessions.size>0||soloSessions.size>0};},
@@ -1692,9 +1693,10 @@ window.Conversation = (() => {
           for(let n=0;n<4 && more;n++){const page=await telegramPage(telegramNewest,"after");more=!!page?.more;if(n===3 && more)refreshAgain=true;}
           if(owned===inputGeneration)await telegramPage();
         }
+        failures.telegram=false;
         if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order.";
-      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";if(e.status===401)failed(e);}
-      finally{telegramReading=false;}
+      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=owned===inputGeneration&&lost(e);if(e.status===401)failed(e);}
+      finally{telegramReading=false;rereads?.settled();}
     }
     $("#conversation-sent").addEventListener("toggle",()=>refreshTelegram());
     draft.addEventListener("keydown", event => {
@@ -2531,6 +2533,27 @@ window.Conversation = (() => {
       return value;
     }
     let refreshAgain = false, questionRefreshPending = false, inputRefresh;
+    // The page of a conversation has no poller: it reads after a notice. What
+    // failed or still waits is read again without one (live.js).
+    const lost=error=>window.InteractionLive?.lost(error)??false;
+    const failures={page:false,inputs:false,telegram:false};
+    const UNDER_WAY=new Set(["requested","retained","queued","preparing","sending","submitting","steering","received","matrix_received","claude_preparing","claude_running"]);
+    function unanswered({value}){
+      if(value.retired||!window.InteractionLive.waits(value.received_at))return false;
+      if(value.origin_kind==="telegram"){
+        const route={instruction:value.instruction,phase:value.portable_phase};
+        return UNDER_WAY.has(statusOf(route));
+      }
+      if(value.routing)return UNDER_WAY.has(statusOf(value.routing));
+      return UNDER_WAY.has(value.phase)||value.phase==="accepted";
+    }
+    if(standalone)rereads=window.InteractionLive?.rereader({read:()=>refresh(true),standing(){
+      if(!enabled||!ready)return;
+      const topics=workspace?.standing?.();
+      return {reading:reading||!!inputRefresh||telegramReading||!!topics?.reading,
+        failed:Object.values(failures).some(Boolean)||!!topics?.failed,
+        waiting:[...inputs.values()].some(unanswered)||!!topics?.waiting};
+    }});
     // Newer messages push a recording off the page read above: one still being
     // transcribed is read by its id until it settles, a few at a time.
     async function readPreparing(seen,owned) {
@@ -2563,10 +2586,12 @@ window.Conversation = (() => {
               await readPreparing(seen,owned);
             }
           }
+          failures.inputs=false;
         }catch(error){
+          failures.inputs=owned===inputGeneration&&lost(error);
           if(owned===inputGeneration && [401,403].includes(error.status))failed(error);
         }
-      })().finally(()=>{inputRefresh=undefined;});
+      })().finally(()=>{inputRefresh=undefined;rereads?.settled();});
       return inputRefresh;
     }
     async function refresh(force = false) {
@@ -2629,10 +2654,11 @@ window.Conversation = (() => {
         if(!readOnly){await taskControls?.refresh();await internalControls?.refresh();}
         await refreshTelegram();
         for(const card of inputs.values())if(card.trace.open)await readTrace(card);
-        drainVoice();
-      } catch (e) { failed(e); }
+        drainVoice();failures.page=false;
+      } catch (e) { failures.page=lost(e);failed(e); }
       finally { reading = false; $("#conversation-refresh").disabled = false;
         if(refreshAgain){refreshAgain=false;setTimeout(()=>refresh(true),0);}
+        rereads?.settled();
       }
       await saved;
     }
