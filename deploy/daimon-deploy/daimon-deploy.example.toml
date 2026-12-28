@@ -14,6 +14,7 @@ journal_db = "~/.local/state/compaii-telegram/telegram.sqlite3"
 consoles = "~/.local/state/dm-claude-console"
 # User units whose PIDs must not change during a roll (selector and watch).
 protected_units = ["compaii-teledaimon.service", "compaii-telegram-activity.service"]
+# paused_timers = ["daimon-open-topic.timer"]        # stopped during a change; what they started is waited for
 drain_minutes = 10
 watch_minutes = 10
 
@@ -31,7 +32,7 @@ unit = "compaii-teledaimon.service"
 dropin = "zzzzzzzzzzzzzzzz-daimon-deploy.conf"
 watch_minutes = 3
 
-[core]
+[core]                                               # none = true, alone, where there is no core: the Gateway asks before it goes down
 # The core (docs/daimon-deploy.md#the-core). repo, default_branch and toolchain_bin are those of [gateway].
 releases = "/srv/releases/daimon-core"              # core-COMMIT8/, current, deploy-log.txt
 packages = "/srv/build/daimon-core-packages"        # core-COMMIT8.tgz and .json, as every body receives it
@@ -57,7 +58,7 @@ app_unit = "telecodex-interaction"
 journal_db = "/home/agent/.local/state/daimon-onboarding/telegram/telegram.sqlite3"
 backups = "/home/agent/.local/state/daimon-onboarding/telegram/backups"
 user_units = true
-# automatic = true                                     # updated by `fleet update --automatic`, without being named; absent: no
+# hold = "reason"                                      # its Gateway is changed only with --force
 # core_releases = "/home/agent/releases/daimon-core"   # this body takes the core too, in the folder of its own user
 node = "/usr/bin/node"
 consoles = ["default-1.json"]

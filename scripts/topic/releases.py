@@ -29,6 +29,31 @@ TOLD = {False: 'The person was not told yet', True: 'The person was told', 'unkn
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
+def carried(gateway):
+    """The releases that a Gateway release carries, by name: of its own commit and of those before it. One built before it had the file `holds` is
+    known to carry only its own."""
+    commits = [json.loads((gateway / 'release.json').read_text())['commit']]
+    try:
+        commits += (gateway / 'holds').read_text().split()
+    except FileNotFoundError:
+        pass
+    return {f'core-{c[:8]}' for c in commits}
+
+
+def past_the_gateway(release):
+    """Why the Gateway here does not carry `release`, or None: a new core with an earlier Gateway is the one state that never is. RELEASES/gateway is the
+    folder of its releases: `current` is the one that worked last, and `next` the one that it goes to while it changes. Both have to."""
+    at = RELEASES / 'gateway'
+    if not at.is_symlink():
+        return None  # no Gateway of this tool here
+    if not (at / 'current').is_symlink():
+        return f'no Gateway is known to work here ({at}/current)'
+    for link in (at / 'current', at / 'next'):
+        if link.is_symlink() and release not in carried(link):
+            return f'the Gateway {link.resolve().name}{", which it is going to," if link.name == "next" else ""} is of before {release} or not known to carry it: the Gateway goes up first'
+    return None
+
+
 def current():
     """(the release that `current` names, when it was set)."""
     link = RELEASES / 'current'

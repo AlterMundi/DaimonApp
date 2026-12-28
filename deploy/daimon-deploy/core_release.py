@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """The package of the Daimon core: packing it, putting it beside the releases that serve, and going to one or back.
 
-  core_release.py install RELEASES NAME SHA256 < NAME.tgz   put it beside the others, whole and checked; what serves stays
-  core_release.py ready RELEASES NAME|none                  whether NAME could serve now; read only
-  core_release.py use RELEASES NAME|none                    `daimon-release use NAME`; the way back is the same with the one before.
-                                                            `none`: none serves again, as before the first one, while no Topic follows it
-  core_release.py status RELEASES                           what is there and what serves
+  core_release.py install RELEASES GATEWAYS NAME SHA256 < NAME.tgz   put it beside the others, whole and checked; what serves stays
+  core_release.py ready RELEASES GATEWAYS NAME|none     whether NAME could serve now; read only
+  core_release.py use RELEASES GATEWAYS NAME|none       `daimon-release use`; the way back is the same with the one before, or `none`
+  core_release.py under RELEASES GATEWAYS TAG           whether the Gateway TAG carries every release that a Topic here follows or runs
+  core_release.py status RELEASES GATEWAYS              what is there, what serves, and what each release still has
+
+GATEWAYS is the folder of the releases of the Gateway in this body. A new core with an earlier Gateway is the one state that never is: the
+core goes up after the Gateway, which `daimon-release use` asks for itself, and the Gateway goes down after the core, which `under` tells.
 
 One installer for every body: daimon_deploy.py runs it here and fleet_body.py runs it inside a fleet body, always as the user whose Topics
 follow RELEASES/current (scripts/topic/releases.py) and never as root. It moves no conversation, writes no entry and starts no unit: with
@@ -52,6 +55,7 @@ FILES = {"scripts/core/dmk_curate_mcp.py": "scripts/dmk_curate_mcp.py", "scripts
          **{f: f for f in ("scripts/core_handoff_seed.py", "scripts/core_native_transcript.py", "scripts/harness_identity_appendix.py",
                            "adapters/claude/account-pool.py", "adapters/claude-contract/agent-sdk-bridge.mjs")}}
 IDENTITIES = "adapters/*/identity-first/*"
+TOPIC = Path(__file__).resolve().parents[2] / "scripts/topic"  # of this very release of the tool
 
 
 class Refused(Exception):
@@ -150,12 +154,12 @@ def check(at, name):
     return built
 
 
-def topics_of(package, releases):
-    """releases.py of PACKAGE, which knows the Topics of this user, over RELEASES."""
+def topics_of(program, releases):
+    """PROGRAM, a releases.py, which knows the Topics of this user, over RELEASES."""
     releases, was_env = str(Path(releases).resolve()), os.environ.get("DAIMON_CORE_RELEASES")
     os.environ["DAIMON_CORE_RELEASES"] = releases
     try:
-        spec = importlib.util.spec_from_file_location("packaged_releases", Path(package) / "scripts/topic/releases.py")
+        spec = importlib.util.spec_from_file_location("releases_of", program)
         of = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(of)
         return of
@@ -166,7 +170,7 @@ def topics_of(package, releases):
 def named_files(package, releases):
     """Refuses PACKAGE when it lacks a file that a Topic of this user names (its entry, its lists of servers, its units, the opener's), as it
     will be named once the Topic follows `current`. Read only, with the package's own releases.py. How many live files were read."""
-    releases, of = str(Path(releases).resolve()), topics_of(package, releases)
+    releases, of = str(Path(releases).resolve()), topics_of(Path(package) / "scripts/topic/releases.py", releases)
     marked = re.compile(r"\{release\}/([^\s\"\\,:;']+)")
     here = re.compile(re.escape(releases) + r"/([^/\s\"]+)/([^\s\"\\,:;']+)")
     named, was, read, wrong = {}, {}, 0, []
@@ -264,8 +268,11 @@ def share(releases):
                 for path in sorted(p for p in at.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
                     if not os.path.lexists(missing := to / path.relative_to(at)):
                         missing.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(path, part := place / ".part")
-                        part.replace(missing)
+                        (part := place / ".part").unlink(missing_ok=True)
+                        shutil.copy2(path, part)
+                        with contextlib.suppress(FileExistsError):  # what somebody put there by now is newer, and stays
+                            os.link(part, missing)
+                        part.unlink()
                 to = place / "before" / at.parent.name / own
                 to.parent.mkdir(parents=True, exist_ok=True)
             if not to.is_symlink():
@@ -286,14 +293,25 @@ def _name(name):
         raise Refused(f"{name!r} is no name of a core release")
 
 
-def install(releases, name, digest, archive):
-    """Puts the package beside the releases of this user. Nothing that runs changes. Again, it checks what is there."""
+def beside(releases, gateways):
+    """RELEASES/gateway, by which `daimon-release use` finds the Gateway of this body."""
+    link = releases / "gateway"
+    if gateways and (not link.is_symlink() or os.readlink(link) != str(gateways)):
+        (new := releases / ".gateway.new").unlink(missing_ok=True)
+        new.symlink_to(gateways)
+        new.replace(link)
+
+
+def install(releases, gateways, name, digest, archive):
+    """Puts the package beside the releases of this user. Nothing that runs changes. Again, it checks what is there. It says why it could not
+    serve yet, which is no failure: the Gateway goes up first."""
     releases, archive = Path(releases), Path(archive)
     if os.geteuid() == 0:
         raise Refused("the core is installed by the user whose Topics follow it, not by root")
     _name(name)
     releases.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _one_at_a_time(releases), tempfile.TemporaryDirectory(prefix=".installing-", dir=releases) as tmp:
+        beside(releases, gateways)
         dest, was = releases / name, "already"
         at = None if dest.exists() else _extract(archive, name, digest, Path(tmp))
         took = share(releases)
@@ -303,58 +321,104 @@ def install(releases, name, digest, archive):
             was = "new"
             with open(releases / "deploy-log.txt", "a") as log:
                 log.write(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} installed {name}, not serving\n")
+        check(dest, name)
+        out = {"name": name, "installed": was, "own_moved": took, "waits": None}
         try:
-            read = ready(releases, name)["live_files"]
+            ready(releases, name)
         except Refused as why:
-            raise Refused(f"{name} is in {releases} and cannot serve: {why}") from None
-        return {"name": name, "installed": was, "own_moved": took, "live_files": read}
+            out["waits"] = str(why)
+        return out
 
 
 def ready(releases, name):
-    """Refuses what could not serve in this body now: a release that is not whole, or lacks a file that a Topic names; or that none serves,
-    where a Topic follows the one that does."""
-    releases = Path(releases)
+    """Refuses what could not serve in this body now: a release that is not whole, or lacks a file that a Topic names, or that the Gateway does
+    not carry; or that none serves, where there is a Topic."""
+    releases, of = Path(releases), topics_of(TOPIC / "releases.py", releases)
     if name == NONE:
-        before = serving(releases)
-        if before and (topics := [n for n, _ in topics_of(releases / before, releases).topics()]):
+        if topics := [n for n, _ in of.topics()]:
             raise Refused(f"{', '.join(topics)} would have no release to follow")
         return {"name": None, "live_files": 0}
     _name(name)
     if not (releases / name).is_dir():
         raise Refused(f"{name} is not installed in {releases}")
     check(releases / name, name)
-    return {"name": name, "live_files": named_files(releases / name, releases)}
+    files = named_files(releases / name, releases)
+    if why := of.past_the_gateway(name):
+        raise Refused(why)
+    return {"name": name, "live_files": files}
 
 
-def use(releases, name):
-    """`daimon-release use NAME`, by the release that serves, or by NAME itself where none does yet; or none, which that act does not know."""
+def _release(releases, *args):
+    """daimon-release of this release of the tool, and not of the one that serves, which can be from before a rule of now."""
+    return subprocess.run([sys.executable, "-B", str(TOPIC / "daimon-release"), *args], capture_output=True, text=True,
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "DAIMON_CORE_RELEASES": str(Path(releases).resolve())})
+
+
+def use(releases, gateways, name):
+    """`daimon-release use NAME`, once NAME is ready. What serves after it says whether it was done."""
     releases = Path(releases)
     if os.geteuid() == 0:
         raise Refused("what serves is chosen by the user whose Topics follow it, not by root")
+    beside(releases, gateways)
     before = serving(releases)
     if (before or NONE) == name:
         return {"name": before, "used": "already", "before": before}
-    if name == NONE:
-        with open(releases / "use.lock", "a") as lock:  # of daimon-release
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            ready(releases, name)
-            (releases / "current").unlink()
-            with open(releases / "deploy-log.txt", "a") as log:
-                log.write(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} current: {before} -> none\n")
-        return {"name": None, "used": "new", "before": before}
     ready(releases, name)
-    done = subprocess.run([sys.executable, "-B", str(releases / (before or name) / "scripts/topic/daimon-release"), "use", name],
-                          capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    done = _release(releases, "use", name)
     said = (done.stdout + done.stderr).strip()[-2000:]
-    if serving(releases) != name:
+    if (serving(releases) or NONE) != name:
         raise Refused(said or f"daimon-release ended with {done.returncode}")
-    return {"name": name, "used": "new", "before": before, "said": said, **({"exit": done.returncode} if done.returncode else {})}
+    return {"name": serving(releases), "used": "new", "before": before, "said": said}
+
+
+def runs(releases):
+    """{release: the Topics that run it, or that would when they start}, and `current` in its place. One of which that is not known is of None."""
+    now = serving(releases)
+    found = {now: []} if now else {}
+    of = topics_of(TOPIC / "releases.py", releases)
+    topics = dict(of.topics())
+    if not topics:
+        return found
+    done = _release(releases, "status", "--json")
+    try:
+        said = {t["topic"]: t for t in json.loads(done.stdout)["topics"]}
+    except (ValueError, KeyError):
+        raise Refused(f"what the Topics run is not known: {(done.stderr or done.stdout).strip()[-300:]}") from None
+    for name, at in topics.items():
+        topic = said.get(name, {})
+        release = topic.get("running")
+        if not release:  # it is down or closed: it starts with `current`, or with the last one that opened there
+            kept = of.record(at)
+            release = kept.get("opened") if kept.get("refused") or (now and of.not_taken(now, at)) else now
+        found.setdefault(release, []).append(name)
+    return found
+
+
+def under(releases, gateways, tag):
+    """Refuses while there is a release here that the Gateway TAG does not carry. Whoever asks wrote GATEWAYS/next before: a `use` that goes on now
+    is waited for, and a later one reads that link."""
+    releases = Path(releases)
+    if not releases.is_dir():
+        return {"under": tag}
+    beside(releases, gateways)
+    with open(releases / "use.lock", "a") as lock:  # of daimon-release
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    of = topics_of(TOPIC / "releases.py", releases)
+    carried, worked = of.carried(Path(gateways) / tag), Path(gateways) / "current"
+    if worked.is_symlink() and of.carried(worked) <= carried:
+        return {"under": tag}  # up: it carries all that the one that works does
+    found = runs(releases)
+    if past := {release: topics for release, topics in found.items() if release not in carried}:
+        raise Refused(f"{tag} is of before what is here, or not known to carry it: " + "; ".join(
+            f"{release or 'a release that is not known'}: {len(topics)} Topics{' (' + ', '.join(topics[:5]) + ')' if topics else ''}"
+            f"{', and it is the one that serves' if release and release == serving(releases) else ''}" for release, topics in past.items()))
+    return {"under": tag}
 
 
 def status(releases):
     releases = Path(releases)
     names = sorted(p.name for p in releases.iterdir() if NAME_RE.match(p.name) and p.is_dir()) if releases.is_dir() else []
-    return {"serving": serving(releases), "installed": names}
+    return {"serving": serving(releases), "installed": names, "runs": {str(k): len(v) for k, v in runs(releases).items()} if names else {}}
 
 
 def main(argv):
@@ -362,16 +426,18 @@ def main(argv):
     sys.dont_write_bytecode = True
     try:
         match argv:
-            case ["install", releases, name, digest]:
+            case ["install", releases, gateways, name, digest]:
                 with tempfile.NamedTemporaryFile(prefix="core-", suffix=".tgz") as archive:
                     shutil.copyfileobj(sys.stdin.buffer, archive)
                     archive.flush()
-                    out = install(releases, name, digest, archive.name)
-            case ["ready", releases, name]:
+                    out = install(releases, gateways, name, digest, archive.name)
+            case ["ready", releases, _, name]:
                 out = ready(releases, name)
-            case ["use", releases, name]:
-                out = use(releases, name)
-            case ["status", releases]:
+            case ["use", releases, gateways, name]:
+                out = use(releases, gateways, name)
+            case ["under", releases, gateways, tag]:
+                out = under(releases, gateways, tag)
+            case ["status", releases, _]:
                 out = status(releases)
             case _:
                 print(__doc__, file=sys.stderr)

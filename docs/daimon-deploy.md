@@ -20,9 +20,15 @@ standard library (the selector also imports the release's own `dashboard/` and
   `gateway.toml`/`teledaimon.toml`, the host's carried files, `release.json`
   (tag, commit, binary SHA-256, toolchain) and `receipts/`. A directory that does
   not match its `release.json` is refused, never repaired in place.
-- **`current` and `previous`** are symlinks in `<releases>`. They change only
-  after a deploy passes its watch window. systemd units name concrete release
-  paths, so `/proc/<pid>/exe` always shows the release that is serving.
+- **`current`, `previous` and `next`** are symlinks in `<releases>`, here and in every
+  body. `current` is the last release that worked: it changes only after its watch.
+  `previous` is the one before it, and `next` the one that a change goes to until it is
+  at its end. systemd units name concrete release paths, so `/proc/<pid>/exe` always
+  shows the release that is serving.
+- **Nothing is undone.** A new core with an earlier Gateway is the one state that never
+  is: up, the Gateway and then the core; down, the core and then the Gateway. A change that
+  is cut leaves an allowed state, and the same act again gets to its end
+  ([Two commands](#two-commands)).
 - **Host profile templates.** `~/.config/daimon-deploy/gateway/gateway.toml.in`
   is the Gateway profile with `@RELEASE@` where a release path goes. Files under
   `gateway/carry/` (for example `claude-owner-profile.json` and
@@ -54,6 +60,45 @@ standard library (the selector also imports the release's own `dashboard/` and
   are reused for every release. The build checks free space against the host floor
   (15 % or 100 GB, whichever is smaller) before it starts.
 
+## Two commands
+
+One for the Gateway and one for the core, each with its way back and each usable alone. They
+are the same for this host and, with `--body NAME`, for any body of the fleet.
+
+```sh
+daimon-deploy gateway deploy --tag TAG [--body NAME]     # it goes in, serves and is verified
+daimon-deploy gateway rollback [--body NAME]             # to the last one that worked
+daimon-deploy core install --commit COMMIT [--body NAME] # beside the others; what serves stays
+daimon-deploy core ready --commit COMMIT [--body NAME]   # whether it could serve now; read only
+daimon-deploy core use --commit COMMIT|--none [--body NAME]  # the way back is the same act
+daimon-deploy core status [--body NAME]                  # what serves, and how many Topics run each release
+```
+
+Up: `gateway deploy`, `core install`, `core use`. Down: `core use` of the one before (or
+`--none`), then `gateway rollback`. Each refuses by itself what would leave a new core with an
+earlier Gateway:
+
+- **The core does not go up past the Gateway.** A Gateway release has a list of the cores that
+  it carries, `holds`: the commits before its own. `daimon-release use` itself, also typed by
+  hand, refuses a core that is not carried by both `current` and `next` of the Gateway. A
+  release from before `holds` is known to carry only the core of its own commit.
+- **The Gateway does not go down while a core is here that the earlier one does not carry**: the
+  one that serves, or one that a Topic still runs, as each Topic crosses at its own rest. The
+  refusal says how many and which. It writes `next` first and then looks, holding the lock of
+  `daimon-release use`: a choice that goes on is waited for, and a later one reads `next` and
+  is refused.
+- **What comes back by itself** is only a Gateway in the place of one that does not serve, going
+  up or down. It carries every core here, as none is chosen past `current`, which it still is.
+
+A cut at any point needs no repair. The same act goes on, and `gateway rollback` goes to the
+one that worked. What was edited meanwhile stays: no file is ever put back from a copy.
+
+In this host a deploy renders a new configuration for each release and chooses it by the
+rolling selector. In a body, whose files are its own, only the tag is changed in the live files
+that name it, on what each has at that moment. The links, the two rules and the order are the
+same code or say the same. To know what is under the Gateway of this host, going down needs
+`[core] releases` in the host configuration, or `[core] none = true` where there is no core.
+
 ## Deploy
 
 ```sh
@@ -65,18 +110,28 @@ daimon-deploy teledaimon deploy --launch                # TeleDaimon onto the cu
 daimon-deploy status                                    # what serves, from which tag, what rolls back
 ```
 
+`--at-rest` never cuts a turn: it waits for rest however long it takes, counting also the turns
+of consoles and residents. What does not end during one pause of the admission goes on, and is
+waited for again. `gateway rollback` waits for nothing without it, as a Gateway that answers
+nothing never records that its turns ended. `[gateway] paused_timers` names user timers, such as
+that of the opener of Topics, that are stopped during a change of the Gateway, of TeleDaimon or
+of the core; what one of them started is waited for, and those that are enabled run again at the
+end. A deploy of what serves already changes nothing and says so.
+
 `--launch` re-runs the command as a transient user unit
 (`daimon-deploy-<component>-<action>-<time>`). Its restart then cannot kill the
 tool. The tool refuses to run inside the Gateway's own cgroup (exit 64).
 
 A Gateway deploy runs these steps in order:
 
-1. **Build or verify** the release. Preflight the candidate and the rollback with
+1. **Build or verify** the release, with the very toolchain of `rust-toolchain.toml`; while the
+   guard of the disk (exit 75) says that there is no room, the build waits. Preflight the candidate and the one that worked with
    `daimon-gateway --preflight` and print the selector's resident readiness.
 2. **Lock.** Take the component lock (`<releases>/.deploy.lock`, shared by Gateway and
    TeleDaimon on a host) and any configured `legacy_locks` (empty once the old
    scripts are retired). Write
-   `operator.json` with who deploys, the PID, the cgroup and the action. A second
+   `operator.json` with who deploys, the PID, the cgroup and the action. Write `next`, and refuse to
+   go below a core that is here. A second
    operator gets exit 73 and the holder's record.
 3. **Pause admission.** Arm the Gateway's timed rollout fence
    (`daimon-gateway --control PROFILE rollout begin ID SECONDS`, the drain plus five
@@ -111,28 +166,27 @@ A Gateway deploy runs these steps in order:
    stop time (`TimeoutStopSec`). Its receipt is
    `<release>/rolling-selection-receipt.json`. The tool then checks that
    `/proc/<pid>/exe` is the release binary.
-7. **Recover** cut work (`cut_recovery.py recover`). An instruction known to be
+7. **Ask it** every two seconds for 45 s. One that leaves two questions in a row without answer goes to
+   the canary at once. Then **recover** cut work (`cut_recovery.py recover`). An instruction known to be
    unsent is re-admitted to the same session. An uncertain instruction is
    recorded and never replayed. Each affected Claude session gets one attributed
    continuity note.
 8. **Canary and watch.** Right after selection the canary sends ONE synthetic
    original and waits for its visible reply (see [Canary](#canary)). Then the
-   watch runs for `watch_minutes` (default 10): every 30 s, same MainPID on the
+   watch runs for `watch_minutes` (default 10): every 10 s, same MainPID on the
    release binary, an owner-control reply (tried up to three times, two seconds
    apart, because the owner socket drops a fifth concurrent connection),
    unchanged protected PIDs and no repeated worker or console start failures in
    the journal. At the end of the
    watch the canary runs once more. PID, socket, owner control and login stay
    diagnostics; the canary is the end-to-end proof. If the canary or any probe
-   fails, the previous release is selected the same way, recovery runs again and
+   fails, the one that worked is selected the same way, recovery runs again and
    the canary is recorded on the rollback too (exit 71). A refused rollback
    selection is tried again up to three times, 20 s apart (the selector restores
    its predecessor after each failed attempt). If every attempt fails, the exit
-   is 72: `current` and `previous` are set to name the release that still
-   serves and the rollback target, so `daimon-deploy gateway rollback --launch`
-   can retry at once; inspect the selector receipt.
-9. **Switch links.** `previous` becomes the release that was serving and `current`
-   becomes the new one. Every Claude console adapter link (`<consoles>/<topic>/adapter`)
+   is 72, `next` stays, and `gateway deploy` of the one that worked can retry at once; inspect the
+   selector receipt. The use of the processor before and after goes to the history.
+9. **Switch links.** `previous` becomes the one that worked, `current` the new one, and `next` goes away. Every Claude console adapter link (`<consoles>/<topic>/adapter`)
    that names a release is pointed at the new release's `adapters/claude`, as the
    console worker does at a Gateway turn; a console idle since an earlier rollout
    otherwise keeps that release's hooks. A manual rollback points them at the
@@ -143,7 +197,7 @@ A Gateway deploy runs these steps in order:
    (`switch_ready`, `no_switch_target`, `failover_off` or `pool_code_failed`) goes to
    `receipts/account-switch-rehearsal.json` with slot names only, never accounts.
    No session moves.
-11. **GC.** Remove every release directory except `current`, `previous` and any
+11. **GC.** Remove every release directory except `current`, `previous`, `next` and any
     release something running still names: a process's exe, cwd, argv,
     environment, memory maps or open fds (for example a console forwarder); a
     small config file (regular, at most 1 MiB) named in a process's argv or
@@ -157,8 +211,9 @@ A Gateway deploy runs these steps in order:
 12. **History.** Append one line to `<releases>/history.jsonl`. A detached follow-up
     (`cut_recovery.py verify`) records each cut session's next turn.
 
-`daimon-deploy gateway rollback --launch` selects `previous` through the same
-selector, watches it and swaps the links.
+`daimon-deploy gateway rollback --launch` selects `previous` through the same selector and
+watches it; where a change was cut, it goes to the one that worked. It is one change back, and
+not one more each time that it is asked. If that one does not serve, the one that did comes back.
 
 It refuses, before it changes anything, when a DMK binding in use was converted
 by DMK v4 (which converts them in place) or it cannot be told: with a release
@@ -317,113 +372,84 @@ pool host and inside every fleet body. `[core]` in the host configuration names 
   whoever reads it finds it at every moment. Of the older releases it adds the files that
   were missing there and keeps their folders in `own/before/`. The digests of these files leave
   `release.sha256`, as they are not of the release.
-- `core install --commit COMMIT|TAG` checks the digest, every file, the record and the
-  commit of the programs, and puts the release beside the others. What serves stays. It says
-  when a file is missing that a live Topic, its units or its lists of servers name. In a fleet
-  body that is looked at again before the Gateway changes and when the core is chosen, in both
-  directions.
-- What serves is chosen as before: `daimon-release use core-COMMIT8`. The way back is the
-  same act with the release before.
+- `core install` checks the digest, every file, the record and the commit of the programs, and
+  puts the release beside the others. What serves stays. `waits` in its result says why it could
+  not serve yet: the Gateway goes up first, or a file is missing that a live Topic, its units or
+  its lists of servers name. `core ready` asks that again, and `core use` before it chooses.
+- What serves is chosen by `core use`, which is `daimon-release use core-COMMIT8` of the newest
+  release of this tool. The way back is the same act with the release before.
 
-Both are done by the user whose Topics follow the folder, and refuse root. They move no
+They are done by the user whose Topics follow the folder, and refuse root. They move no
 conversation, write no entry and start no unit.
 
 A release of the pool host is, in this order: `gateway tag`, `gateway build`, `core build`,
-`core install`, `gateway deploy`, `teledaimon deploy`, `daimon-release use`. The fleet
-follows when it is told to: `fleet update`.
+`core install`, `gateway deploy --at-rest`, `teledaimon deploy`, `core use`. The first that
+fails is where it stops. Then each body, when it is named.
 
 ## Fleet propagation
 
 Every release the pool host serves is for every fleet body (Nicolás, 2026-12-13). Looking and
-updating are different acts, and a body changes only when it is named, or when its own entry
-says that it need not be.
+updating are different acts: a body changes only by one of the [two commands](#two-commands)
+with its name. No timer updates a body, and there is no act for all of them.
 `daimon-deploy fleet` reads `[fleet]` and its `[[fleet.bodies]]` from the host
 configuration: one entry per body with its maintenance route (`command`, a prefix
 that runs a command as root inside the body, optionally through `ssh`), its units,
 journal, backups and per-body checks. Placement and routes come from the
 infrastructure capability map and resource records, never from a historical label.
 
-- `fleet status`: read-only; the tag each body serves (Gateway binary and App
-  working directory) against the pool host's serving tag.
-- `fleet check`: reads every body and publishes or resolves its alert. It updates none.
+- `fleet status`: read-only; what each body serves against what this host serves, the last one
+  that worked there, and whether a change was cut.
+- `fleet check`: reads every body and publishes or resolves its alert. It changes none.
   `daimon-deploy-fleet.service` (a oneshot of the current release's `daimon_deploy.py fleet
-  check`) runs it, started by a timer. `gateway deploy` starts nothing in the fleet.
-- `fleet update --body NAME [--force]`, `--all` or `--automatic`: the bodies that are behind
-  are updated in configuration order, each one verified. `--automatic` is those whose own
-  entry has `automatic = true`; without that key a body is never updated without being named.
-  To have it done by itself, a timer runs `fleet update --automatic`. Without one of the three
-  the act is refused, and so is a `--tag` that this host does not serve. Updates wait for a
-  verified pool-host canary of that tag (`require_canary`, default true). `--force` retries a
-  body whose update of this tag failed, or that went back.
-- `fleet rollback --body NAME`: the Gateway and the core that the body served before its
-  last update, again; also when it had no core selected. It takes the steps of an update with
-  the releases that are still in the body, so what was configured since stays. It changes
-  programs: the journal and what the Topics wrote stay as they are, and that the older version
-  reads it is not guaranteed. Outcome `went_back`, or `stayed` when the one before did not
-  serve and the body goes on in the one it had. Updates of that tag halt, as after a failure.
-- `--dry-run` with `update` or `rollback` reads the bodies and says what would be done; it
-  changes and publishes nothing. An act refuses every option that it does not use.
-- The exit code is 0 only when every body that was named is where it was asked to be. The
-  result says of each one the Gateway and the core that were seen in it after the act.
+  check`) runs it, started by a timer. The exit code is 1 when a body was cut, is down or does
+  not answer.
+- `gateway deploy --body NAME` takes a release that this host built and whose canary passed here
+  (`require_canary`, default true), and refuses a body with a `hold = "reason"`; `--force` is
+  for whoever knows of either. `--dry-run` reads the body and changes nothing.
+- The exit code of an act in a body is that of the body: 0 done, 2 refused with nothing changed,
+  71 it did not serve and the one that worked is back, 72 none serves, 75 it did not come to rest.
+  A lost answer is `unknown`, with what the body has now; nothing of it is kept here, and the
+  same act again goes on.
 - Drift: `fleet status` and `fleet check` also report what a fleet update does not
   carry: live configuration naming another release, hand-installed copies of files
   the serving release ships, and console adapter links off the serving release
   (`drift_ignore` lists deliberate pins). Each drifting body has one warning
   incident until it is cleared. Oliva drifted this way (2026-12-13): relocation-time
   hand installs that no update route ever touched.
-- `hold = "reason"` in a body's `[[fleet.bodies]]` entry keeps it from being updated
-  (for example during that body's own maintenance). It is still read and its
-  lag stays alerted (outcome `held`); `fleet update --body NAME --force` reaches
-  it explicitly.
 
-A body update (`fleet_body.py`, streamed with the release package through the
-route) is the 2026-12-10 receiving procedure made release-agnostic: stage the
-immutable release and `-conversation` directories (manifests verified in the
-body), wait for zero non-terminal turns (busy is a deferral with nothing
-changed), back up every live file naming the serving release plus the Gateway
-and console configuration, console adapter links and journal, rewrite only that
-tag in those files and repoint the adapter links, run the candidate's
-`--preflight`, worker and console profile checks (a failure restores before any
-restart), restart the Gateway once, then verify: serving tag and binary sha256,
-App working directory, units, health, owner-control status reads
-(`heartbeat status`, `input workspace`) and the body's `verify` checks
-(`workspace_harness`, `matrix_members`, `create_harness`). A failed
-verification restores the backup and restarts the previous release.
+A change of the Gateway in a body (`fleet_body.py`, streamed through the route) puts the immutable
+release and `-conversation` directories there, with their manifests verified in the body, and then:
 
-A body with `core_releases` in its entry takes the core too; without it nothing of the core
-is sent. The Gateway and the core are of one commit: while the package of that core is not
-on the pool host the body is not updated (`core_missing`). The package travels in the kit
-with its digest. The body's own user installs it before the Gateway is touched, and uses it
-once the new Gateway passed its checks. In a body with no Topic on the core, nothing reads
-what was installed.
+1. names it in `next`, and asks whether it carries every core there;
+2. waits for zero non-terminal turns (`gate_minutes`; busy is a deferral with nothing changed) and
+   runs the release's `--preflight`, worker and console profile checks on copies of the profiles;
+3. copies the journal for a person: the tool never puts it back;
+4. changes the tag, and nothing else, in every live file and adapter link that names the other one,
+   each file whole in one act and read again if somebody wrote it meanwhile;
+5. restarts the Gateway once, and verifies: serving tag and binary sha256, App working directory,
+   units, health, owner-control status reads (`heartbeat status`, `input workspace`) and the body's
+   `verify` checks (`workspace_harness`, `matrix_members`, `create_harness`);
+6. writes `current`. If it does not serve, the one that worked comes back by step 4.
 
-**The two halves go together.** An update and a rollback are one operation between two ends,
-each a Gateway and a core, or that no core is selected. `/root/fleet-operation.json` in the
-body says both ends, the direction and the step before anything changes. It is done when both
-halves are seen at the new end. If one refuses, the other is put back and the outcome says why
-(`core_failed`, `rolled_back`, `prep_failed`). If that cannot be, or if it is cut, the operation is `pending`
-and says what serves. The next `fleet update --body NAME` goes on with it, whatever serves by
-then; `fleet rollback --body NAME` takes both halves to what served before it. No store is deleted.
+It changes programs. The journal and what the Topics wrote stay, and that an earlier version reads
+what a later one wrote is not guaranteed.
 
-**What is asked is kept before it is sent.** While the fleet has no answer (`unknown`), it
-asks for nothing new: the next reading of the body tells how the operation ended. A
-body that went back is not updated again to that tag because its answer was lost.
+A `current` link in the files of each body, as the core has, would leave them untouched from then on.
+It would be a migration of each body, by hand once: its units and drop-ins, `gateway.toml`, the
+worker and console profiles, the adapter links and the App's folder. Every check that reads
+the serving tag from those paths would change too, and between the link and the restart the
+old Gateway would start adapters of the new release. Changing the tag in place is the smaller one.
 
-Profiles,
-identities, goals and journals are otherwise untouched; no input is sent or
-replayed and no global Stop is involved.
+`core_releases` in the entry of a body names the folder of its core; without it the core of that
+body is not asked for. In a body with no Topic on the core, nothing reads what is installed.
+Profiles, identities, goals and journals are otherwise untouched; no input is sent or replayed and
+no global Stop is involved.
 
-A body whose update of a tag failed (`rolled_back`, `prep_failed`, `core_failed`, `pending`),
-that went back or that did not answer halts the updates of that tag for the remaining bodies
-until an operator runs `fleet update --body NAME --force`. Each body behind or failing
-has one Daimon Alerts incident through the existing producer binding
-(`[fleet] alerts`, as `loop-guard-alerts.py`): `observation_stale` after
-`behind_grace_minutes`, `observation_unreadable` when the route fails,
-`service_unavailable` (error) after a rolled-back update and
-`worker_stopped` (critical) when it is pending and no Gateway serves. The incident is resolved
-when a later pass reads the serving tag on that body. Receipts:
-`<state_dir>/receipts/<tag>/<body>.json` and `/root/fleet-operation.json` in
-the body; history lines carry `"component": "fleet"`.
+Each body that is behind, cut, down or not reached has one Daimon Alerts incident through the
+existing producer binding (`[fleet] alerts`, as `loop-guard-alerts.py`) until it is updated:
+`observation_stale` after `behind_grace_minutes`, `observation_unreadable` when the route fails,
+`service_unavailable` (error) when a change was cut and `worker_stopped` (critical) when no Gateway
+runs. Receipts: `<state_dir>/receipts/<body>/`; history lines carry `"component": "fleet"`.
 
 ## Hot fixes and drift
 
@@ -445,9 +471,9 @@ restored. No service restarts.
 
 ## Exit codes
 
-0 success; 2 precondition refused; 64 inside the Gateway cgroup; 70 selection
+0 success; 1 `fleet check`: a body needs somebody; 2 precondition refused; 64 inside the Gateway cgroup; 70 selection
 failed and the predecessor was retained; 71 rolled back after a failed probe; 72
-every rollback selection attempt failed (links name what serves); 73 locked by another operator; 74 the serving binary
+the one that worked did not come back; 73 locked by another operator; 74 the serving binary
 changed while draining.
 
 ## Retired

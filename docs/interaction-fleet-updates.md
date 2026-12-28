@@ -20,10 +20,9 @@ convergence. Reuse actual outcomes after a failed verifier.
 
 ## Gateway harness updates
 
-Gateway releases reach a registered body through
-[daimon-deploy fleet propagation](daimon-deploy.md#fleet-propagation), when it is named
-or when its own entry has `automatic = true`, with a
-per-body verification and an alert while a body is behind or failing.
+Gateway releases reach a registered body by `daimon-deploy gateway deploy --tag TAG --body
+NAME` ([daimon-deploy](daimon-deploy.md#two-commands)), with a verification in the body and
+an alert while it is behind.
 
 Compose the candidate from the serving Gateway source and the qualified harness
 delta. Retain the serving profile's unrelated capabilities and the previous

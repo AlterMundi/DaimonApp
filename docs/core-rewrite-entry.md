@@ -1639,6 +1639,8 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   every Topic, the closed ones too (`daimon-entry takes-over`). A Topic is one that
   has served: a model, the files that new ones are made from, is none and needs
   neither secrets nor to run. One that fails changes nothing. Then the link moves, in one step.
+  A REL that the Gateway of this host does not carry is refused: the Gateway goes up first and down
+  last ([two commands](daimon-deploy.md#two-commands)). `use none` takes the link away where there is no Topic.
 - **The crossing.** Work is ended by the release that began it. The entry looks
   at the link at the end of a turn, before the next one and on its ordinary tick
   (`crates/daimon-core/src/engine/crossing.rs`). At rest is what lets a restart

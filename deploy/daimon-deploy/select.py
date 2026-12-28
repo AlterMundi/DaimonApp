@@ -674,7 +674,7 @@ def carry_unconfirmed_collectors(binary, live, native):
 
 # ------------------------------------------------------------------ rollout fence
 
-CONTROL_ATTEMPTS = 5
+CONTROL_ATTEMPTS = 15
 # As CANARY_CONTROL_BUSY in daimon_deploy.py: capacity, not a verdict.
 CONTROL_BUSY = re.compile(r'Broken pipe|Connection reset|early eof|unexpected ?end of file|UnexpectedEof|control busy',
                           re.IGNORECASE)
