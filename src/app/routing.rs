@@ -2226,7 +2226,12 @@ fn rollout_paused(shared: &AppShared, i: &Instruction) -> Result<bool> {
 fn reserve_run(shared: &AppShared, i: &Instruction) -> Option<Option<ActiveTurnSteerHandle>> {
     {
         let mut runs = shared.routing_runs.lock().expect("routing mutex poisoned");
-        if let Some(active) = steer_target(runs.get(&i.target), i) {
+        if runs.get(&i.target).is_some_and(|run| run.root == i.id) {
+            // Its own turn already serves it. Offered again while that turn
+            // prepares, it would steer into itself: the turn then fails and
+            // an input that was never sent is kept as uncertain.
+            None
+        } else if let Some(active) = steer_target(runs.get(&i.target), i) {
             Some(Some(active.clone()))
         } else if let Some(run) = runs.get_mut(&i.target) {
             if !run.pending.contains(&i.id) {
@@ -4988,6 +4993,44 @@ mod worker_refusal_tests {
         assert_eq!(phase(&app, &stale), P::RetainedUnsent);
         finish_execution(&app, target.key, &fresh.id, 100, None, &sender);
         assert!(receiver.try_recv().is_err(), "nothing is replayed");
+    }
+
+    #[tokio::test]
+    async fn an_input_offered_again_while_its_own_turn_prepares_does_not_steer_into_it() {
+        // Crosscheck 7d: a pass that repeats until the input left the queue
+        // dispatches it again before its turn submitted it.
+        let (mut app, _db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(
+                serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":9,"name":"Target"}]}),
+            )
+            .unwrap(),
+        );
+        let target = session(&app, 9);
+        let input = original(&app, &target, "Once.");
+        assert!(matches!(reserve_run(&app.shared, &input), Some(None)));
+        // Again before the turn opened its steering.
+        assert!(reserve_run(&app.shared, &input).is_none());
+        let (sender, mut steers) = mpsc::unbounded_channel();
+        let active = ActiveTurnSteerHandle {
+            harness: crate::execution::Harness::Codex,
+            turn_id: 1,
+            attributed_root: true,
+            claude_goal_clear: Default::default(),
+            physical_turn: Default::default(),
+            sender,
+            attachments: Default::default(),
+            controller_hint: None,
+            steer_gate: Default::default(),
+            steer_modes: Default::default(),
+        };
+        started(&app, target.key, &input.id, active).unwrap();
+        assert!(steers.try_recv().is_err(), "it steered into its own turn");
+        // And again while the native thread is resumed.
+        dispatch(&app, &input.id, 100).await.unwrap();
+        assert!(steers.try_recv().is_err(), "it steered into its own turn");
+        assert_eq!(phase(&app, &input), P::Queued);
     }
 
     /// Root A of topic 9 reserved and handed to its worker; a fresh session

@@ -1348,6 +1348,14 @@ use `turn/steer`. Acceptance is journaled before subsequent canonical output is
 processed. Unconfirmed acceptance is retained without automatic replay. An exact
 native rejection can queue the same instruction for a subsequent native turn.
 
+Two limits of this engine, as the person sees them:
+
+- With a Codex-served general, messages sent from the app and from Telegram at
+  the same moment may reach the turn in another order than they were sent.
+- A correction offered to a turn that fails before reading it stays as uncertain,
+  with its notice (the app can show it as retained, not sent). It is not run
+  again: whoever still wants it sends it again.
+
 `#Name /interrupt` selects that listener-owned turn only. `/interaction` displays
 transport state and instruction IDs. `/interaction cancel ID` withdraws only
 known-unsent input; `/interaction retry ID` selects retained known-unsent input
