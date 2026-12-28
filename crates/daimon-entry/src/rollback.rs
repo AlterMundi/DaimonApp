@@ -37,7 +37,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::ingress::{Item, item};
-use crate::{Config, alert_store, core_config, media, pause};
+use crate::{Config, alert_store, core_config, left, media, pause};
 
 /// Settings of this release that an earlier entry refuses.
 const NEW_SETTINGS: [&str; 14] = [
@@ -95,10 +95,6 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    if reads >= STATE {
-        println!("{}", json!({ "ok": true, "blockers": [] }));
-        return 0;
-    }
     let path = Path::new(path);
     // What is told besides is of the store and the alerts: a release that
     // serves projects is asked of the memory alone, which needs neither.
@@ -359,12 +355,22 @@ pub(crate) struct Found {
 /// entry may run. The pause is read once, for all that is said of it. A
 /// release that serves projects is asked of the memory bindings and of nothing
 /// else: the store is not opened.
+///
+/// A command that goes on with nobody to answer for it ([`left`]) is in the way
+/// of any release, whatever that one reads.
 pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, String> {
+    let left = left::here(None)?.into_iter();
+    let mut blockers: Vec<_> = left
+        .map(|l| format!("{l}; {GOES_BACK_BY_ITSELF}"))
+        .collect();
     if reads >= STATE {
-        return Ok(Found::default());
+        return Ok(Found {
+            blockers,
+            until: None,
+        });
     }
     let paused = paused(path, reads)?;
-    let mut blockers = Vec::from_iter(paused.map(|until| {
+    blockers.extend(paused.map(|until| {
         let until = daimon_core::engine::people_time(until);
         format!("{PAUSED}{until}: wait for it, or the person sends /resume all")
     }));

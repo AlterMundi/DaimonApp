@@ -74,6 +74,21 @@ fn stat(pid: u32) -> io::Result<Option<Stat>> {
         .ok_or_else(|| io::Error::other("a process that cannot be read"))
 }
 
+/// Whether this process has `above` over it, by the parents it has now, which
+/// a process that left its tree has not. None of one that ended.
+pub fn is_below(pid: u32, above: Option<u32>) -> io::Result<Option<bool>> {
+    let Some(mut at) = stat(pid)?.filter(|s| s.runs) else {
+        return Ok(None);
+    };
+    while Some(at.parent) != above {
+        match stat(at.parent)? {
+            Some(next) => at = next,
+            None => return Ok(Some(false)),
+        }
+    }
+    Ok(Some(true))
+}
+
 /// Every process there is now, with one file open at a time.
 fn all() -> io::Result<Vec<Stat>> {
     let numbers = std::fs::read_dir("/proc")?

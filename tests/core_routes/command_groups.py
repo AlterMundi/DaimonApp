@@ -11,6 +11,8 @@ release with its `work-scope`, and the harness is the stand-in of routes.py, whi
   G3 a close with a command in progress waits, the command goes on, and once it ended the Topic closes
   G5 the end of a worker was begun and cut half way, with a command of it at work in its group: a stop of the Topic lets nothing go on that was stopped before
      it, and its next worker ends the harness and the command, in its other group too, before it takes the conversation; then the Topic closes
+  G6 the same where that worker dies before what it began, so that nothing leads to the command any more: the conversation goes on, and no stop of the Topic is
+     done while the command runs, with its entry up or down. Which one it is and how a person ends it are told; nobody ends it for that. Then the Topic closes
 It kills units, so it runs on a systemd manager of its own.
 
 By hand, when a harness changes version, also over the real ones, with a stand-in model on a local port (nothing is billed, no account is used):
@@ -461,42 +463,97 @@ def is_now(pid):
     return None if fields[0] in 'ZX' else (fields[0], fields[19])
 
 
+def cut(e, deploy):
+    """The end of its worker was begun and cut half way, with a command of it at work: (its worker, what is above the command and it by PID, the mark)."""
+    e.asks(f'while [ ! -e {e.root}/go ]; do echo $$ >{e.root}/beats; sleep 0.1; done', 'works')
+    e.wait('the command', lambda: (e.root / 'beats').exists() and (e.root / 'beats').read_text().strip())
+    command, worker = int((e.root / 'beats').read_text()), e.worker()
+    assert command in e.running(), (command, e.running())
+    # As `lease::end` does it (crates/daimon-core/src/lease.rs), and no further: it is written, and what is above the command is stopped.
+    above, at = [], command
+    while at != e.proc.pid:
+        at = int(pathlib.Path(f'/proc/{at}/stat').read_text().rsplit(')', 1)[1].split()[1])
+        assert at > 1, f'the command {command} is not below the worker'
+        above.insert(0, at)
+    above = above[1:]
+    assert above[0] == worker, (above, worker)
+    mark = e.root / 'entry/adapter' / f'ending-{worker}-{is_now(worker)[1]}-{pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()}'
+    assert mark.parent.is_dir()
+    mark.touch()
+    for pid in above:
+        os.kill(pid, signal.SIGSTOP)
+    code, out = deploy('--halt')
+    assert code == 3 and mark.exists() and not (e.root / 'stopping').exists(), (code, out)
+    assert [is_now(p)[0] for p in above] == ['T'] * len(above) and is_now(command)[0] != 'T', [(p, is_now(p)) for p in (*above, command)]
+    return worker, command, {pid: is_now(pid)[1] for pid in above}, mark
+
+
+def starts_again(e, mark, old, act):
+    """Its entry ends by `act`, and the one that systemd starts has a worker that finished that end: nothing of `old` runs."""
+    (e.root / 'ready.json').unlink()
+    act()
+    e.wait('the end is finished', lambda: not mark.exists() and all((is_now(p) or ('', ''))[1] != start for p, start in old.items()))
+    e.status = 'http://' + e.wait('the entry', lambda: (e.root / 'ready.json').exists() and (e.root / 'ready.json').read_text().strip() and json.loads((e.root / 'ready.json').read_text())['status'])
+    e.proc = types.SimpleNamespace(pid=int(ctl('show', '-p', 'MainPID', '--value', e.unit)))
+
+
+def closed(e, deploy):
+    time.sleep(1)
+    code, out = deploy()
+    assert (code, ctl('show', '-p', 'MainPID', '--value', e.unit), e.running()) == (0, '0', []) and not list((e.root / 'entry/adapter').glob('ending-*')), (code, out)
+    return out.strip().splitlines()[-1]
+
+
 def g5(route):
     with deployed(route) as (e, deploy):
-        e.asks(f'while [ ! -e {e.root}/go ]; do echo $$ >{e.root}/beats; sleep 0.1; done', 'works')
-        e.wait('the command', lambda: (e.root / 'beats').exists() and (e.root / 'beats').read_text().strip())
-        command, worker = int((e.root / 'beats').read_text()), e.worker()
-        assert command in e.running(), (command, e.running())
-        # As `lease::end` does it (crates/daimon-core/src/lease.rs), and no further: it is written, and what is above the command is stopped.
-        above, at = [], command
-        while at != e.proc.pid:
-            at = int(pathlib.Path(f'/proc/{at}/stat').read_text().rsplit(')', 1)[1].split()[1])
-            assert at > 1, f'the command {command} is not below the worker'
-            above.insert(0, at)
-        above = above[1:]
-        assert above[0] == worker, (above, worker)
-        mark = e.root / 'entry/adapter' / f'ending-{worker}-{is_now(worker)[1]}-{pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()}'
-        assert mark.parent.is_dir()
-        mark.touch()
-        for pid in above:
-            os.kill(pid, signal.SIGSTOP)
-        old = {pid: is_now(pid)[1] for pid in (*above, command)}
-        code, out = deploy('--halt')
-        assert code == 3 and mark.exists() and not (e.root / 'stopping').exists(), (code, out)
-        assert [is_now(p)[0] for p in above] == ['T'] * len(above) and is_now(command)[0] != 'T', [(p, is_now(p)) for p in old]
-        os.kill(e.proc.pid, signal.SIGKILL)  # systemd starts it again
-        e.wait('the end is finished', lambda: not mark.exists() and all((is_now(p) or ('', ''))[1] != start for p, start in old.items()))
+        worker, command, above, mark = cut(e, deploy)
+        starts_again(e, mark, {**above, command: is_now(command)[1]}, lambda: os.kill(e.proc.pid, signal.SIGKILL))
         (e.root / 'go').touch()  # the turn may be given again, with its command
-        e.status = 'http://' + e.wait('the entry', lambda: (e.root / 'ready.json').read_text().strip() and json.loads((e.root / 'ready.json').read_text())['status'])
-        e.proc = types.SimpleNamespace(pid=int(ctl('show', '-p', 'MainPID', '--value', e.unit)))
         journeys.answered(e, e.say('And now [fixture:reply=it goes on]'))
         e.shown('it goes on')
         assert e.worker() != worker
         e.wait('no command is left', lambda: not e.running())
+        return closed(e, deploy)
+
+
+def g6(route):
+    with deployed(route) as (e, deploy):
+        worker, command, above, mark = cut(e, deploy)
+        begun, scope = is_now(command)[1], group(command).rsplit('/', 1)[1]
+
+        def dies():
+            os.kill(worker, signal.SIGKILL)
+            e.wait('its worker alone ended', lambda: (is_now(worker) or ('', ''))[1] != above[worker])
+            os.kill(e.proc.pid, signal.SIGKILL)
+        starts_again(e, mark, above, dies)
+        journeys.answered(e, e.say('And now [fixture:reply=it goes on]'))
+        e.shown('it goes on')
+        assert e.worker() != worker
+
+        def kept(act):
+            code, out = deploy(act)
+            assert (code, is_now(command)[1]) == (3, begun) and f'PID {command} goes on' in out and f'systemctl --user stop {scope}' in out, (code, out)
+            return out
         time.sleep(1)
-        code, last = deploy()
-        assert (code, ctl('show', '-p', 'MainPID', '--value', e.unit), e.running()) == (0, '0', []) and not list(mark.parent.glob('ending-*')), (code, last)
-        return out.strip().splitlines()[-1]
+        if route in REAL and (is_now(command) or ('', ''))[1] != begun:  # a harness that still was above it: the record of the session led to both
+            closed(e, deploy)
+            return 'the next worker ended the command with its harness'
+        said = kept('--close')
+        assert ctl('show', '-p', 'MainPID', '--value', e.unit) == str(e.proc.pid), said
+        ctl('stop', e.unit)
+        assert ctl('show', '-p', 'MainPID', '--value', e.unit) == '0'
+        for act in ('--halt', '--close'):  # the entry is down, and with it whoever would answer for the command
+            kept(act)
+        (e.root / 'ready.json').unlink()
+        e.start()
+        if route.startswith('claude'):
+            (e.root / 'go').touch()  # it ends by itself, or a person ends it as it says
+        else:
+            ctl('stop', scope)
+        e.wait('it ended', lambda: (is_now(command) or ('', ''))[1] != begun and not e.running())
+        journeys.answered(e, e.say('And then [fixture:reply=it is over]'))
+        closed(e, deploy)
+        return next(line for line in said.splitlines() if f'PID {command}' in line)
 
 
 CASES = [
@@ -505,11 +562,13 @@ CASES = [
     ('claude', 'G3 Claude: a close waits for the command in progress, which goes on', g3),
     ('claude', 'G4 Claude: one with no group is told though the next has it at once, in one alert that ends, also where the entry dies', g4),
     ('claude', 'G5 Claude: the end of a worker that was cut half way is finished with its command, in the other group, by the next one', g5),
+    ('claude', 'G6 Claude: a command whose worker died before it keeps the Topic from closing, with its entry up or down, until it ends', g6),
     ('agy', 'G1 Antigravity: a command is killed in its own group, its harness says what it says of it, and the conversation goes on', g1),
     ('agy', 'G2 Antigravity: with no group to be made the command works, and one alert says it until one is', g2),
     ('agy', 'G3 Antigravity: a close waits for the command in progress, which goes on', g3),
     ('agy', 'G4 Antigravity: one with no group is told though the next has it at once, in one alert that ends, also where the entry dies', g4),
     ('agy', 'G5 Antigravity: the end of a worker that was cut half way is finished with its command, in the other group, by the next one', g5),
+    ('agy', 'G6 Antigravity: a command whose worker died before it keeps the Topic from closing, with its entry up or down, until it ends', g6),
 ]
 
 

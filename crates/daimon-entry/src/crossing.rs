@@ -30,7 +30,7 @@ use daimon_core::{Core, Stands};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{Flag, media, pause, rollback};
+use crate::{Flag, left, media, pause, rollback};
 
 /// Where `start-topic` keeps the record.
 const RECORD: &str = "DAIMON_RELEASE_RECORD";
@@ -59,6 +59,8 @@ const HOUR_S: u64 = 3600;
 const LATE_MS: u64 = 24 * 3600 * 1000;
 /// How long after a release did not say which stores it reads it is asked again.
 const ASKED_AGAIN: Duration = Duration::from_secs(60);
+/// How often what goes on by itself is looked for again.
+const LOOKS: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
@@ -95,6 +97,9 @@ pub(crate) struct Crossing {
     paused: OnceLock<Arc<Flag>>,
     next: Arc<Mutex<Next>>,
     says_within: Duration,
+    /// What was last found to go on by itself ([`left`]), and when: that is
+    /// looked for again each [`LOOKS`], and what is not there each time.
+    left: Mutex<Option<(Instant, String)>>,
 }
 
 /// What the release that `current` names says of the stores it reads
@@ -234,7 +239,20 @@ impl Crossing {
             paused: OnceLock::new(),
             next: Arc::default(),
             says_within: SAYS_WITHIN,
+            left: Mutex::default(),
         }))
+    }
+
+    /// The commands of its model that go on with nothing to answer for them:
+    /// this entry waits for them as for any other work.
+    fn left(&self) -> Option<String> {
+        self.current().filter(|(to, _)| *to != self.own)?;
+        let mut last = lock(&self.left);
+        if last.as_ref().is_none_or(|(at, _)| at.elapsed() >= LOOKS) {
+            let found = left::here(Some(std::process::id())).unwrap_or_else(|e| vec![e]);
+            *last = (!found.is_empty()).then(|| (Instant::now(), found.join("; ")));
+        }
+        last.as_ref().map(|(_, found)| found.clone())
     }
 
     /// From here on a pause is read.
@@ -485,7 +503,9 @@ impl daimon_core::Successor for Crossing {
 
     fn waits(&self, resumed: Option<Order>) -> Option<String> {
         let reads = (intake().0 > 0).then(|| "a file that came is being read".into());
-        reads.or_else(|| self.paused(resumed))
+        reads
+            .or_else(|| self.paused(resumed))
+            .or_else(|| self.left())
     }
 
     fn closes(&self) -> bool {

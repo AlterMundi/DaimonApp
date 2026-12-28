@@ -104,6 +104,7 @@ fn between(dir: &Path, says: &str, record: &Value) -> Crossing {
         paused: OnceLock::new(),
         next: Arc::default(),
         says_within: Duration::from_secs(20),
+        left: Mutex::default(),
     };
     let mut record = record.clone();
     if record["refused"].is_object() {
@@ -218,6 +219,7 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
         paused: OnceLock::new(),
         next: Arc::default(),
         says_within: Duration::from_secs(20),
+        left: Mutex::default(),
     };
     crossing.reads_pause(read);
     points("core-old", r#"echo '{"ok": true, "state": 1}'"#);

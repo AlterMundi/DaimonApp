@@ -2,6 +2,8 @@
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
 tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
 (`starts`), and that nothing could start and why (`silent`), and what was said of that (`said`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+import contextlib
+import errno
 import http.client
 import json
 import os
@@ -105,6 +107,54 @@ def state(unit):
     if said.get('ActiveState') in ('inactive', 'failed') and not runs:
         return 'down'
     return 'up' if said.get('ActiveState') == 'active' and runs else 'between'
+
+
+def left(unit):
+    """[words] of each command that goes on in a group of its own (work-scope) of this Topic with nothing that runs now to answer for it: its worker died
+    first, or it left its parents. It is work in hand, whatever the entry does. Nobody ends it for that. An error where it cannot be read."""
+    def show(what, *of):
+        return subprocess.run(['systemctl', '--user', 'show', '-p', what, '--value', *of], capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+
+    def parent(pid):
+        """None of one that ended."""
+        try:
+            state, above = pathlib.Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].split()[:2]
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        return None if state in (b'Z', b'X') else int(above)
+
+    def ours(pid):
+        while pid and pid != main:
+            pid = parent(pid)
+        return bool(pid)
+    main, manager, said = int(show('MainPID', unit) or 0), show('ControlGroup'), []
+    if not manager:
+        raise OSError('systemd does not say its group')
+    try:
+        scopes = sorted(n for n in os.listdir(f'/sys/fs/cgroup{manager}/work.slice') if n.startswith(f'run-{unit}.') and n.endswith('.scope'))
+    except FileNotFoundError:
+        return []  # none was ever made
+    for scope in scopes:
+        pids = []
+        for at, _, _ in os.walk(f'/sys/fs/cgroup{manager}/work.slice/{scope}'):
+            try:
+                pids += map(int, pathlib.Path(at, 'cgroup.procs').read_text().split())
+            except OSError as e:
+                if e.errno not in (errno.ENOENT, errno.ENODEV):  # it ended
+                    raise
+        alone = []
+        for pid in pids:
+            if parent(pid) is None:
+                continue
+            if main and ours(pid):
+                break
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                line = pathlib.Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+                if pathlib.Path(f'/proc/{pid}/comm').read_text().strip() != 'sccache':  # a helper of builds, as for the gate of a stop
+                    alone.append(f'PID {pid} goes on unattended until it ends, or: systemctl --user stop {scope} (`{" ".join(line.split())[:60]}`)')
+        else:
+            said += alone[:1]
+    return said
 
 
 def names(what, now):
@@ -271,5 +321,5 @@ def follows(name, text):
     return text
 
 
-if __name__ == '__main__':  # releases.py state UNIT, for deploy-topic.sh
-    print(state(sys.argv[2]))
+if __name__ == '__main__':  # releases.py state|left UNIT, for deploy-topic.sh
+    print(state(sys.argv[2]) if sys.argv[1] == 'state' else ''.join(f'{line}\n' for line in left(sys.argv[2])), end='')

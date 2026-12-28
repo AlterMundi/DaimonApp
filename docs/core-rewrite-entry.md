@@ -1653,6 +1653,16 @@ has set on both while they live: `topic` is `avoid`, and `commands` has `none`.
   the next command gets its group at once, and while it is there the alert does not end. One
   that systemd moves later, while it runs, stays `not_made`: what it had started by then is not
   with it.
+- **One that nobody answers for** is work in hand all the same: a live process in a group
+  `run-daimon-N.UUID.scope` with none of its group below the entry of now. Its worker died first,
+  or it left its parents (`nohup`, `setsid`, a `tmux` server). No `--close` nor `--halt` ends well while it is there, no
+  release takes the Topic, forward or back, and it is all the same whether the entry is up; what
+  cannot be read is not none. Each says `PID N goes on unattended until it ends, or: systemctl
+  --user stop SCOPE (COMMAND)`: the text of a stop, `daimon-release status`, the alert of a day without
+  crossing, and `start-topic`, which leaves the Topic on the release that ran. Nobody ends one for
+  it: its group says whose it was, and not that it is to end. A stop of the unit
+  (`systemctl --user stop daimon-N`) ends the entry alone, and none of these. Only the server
+  of `sccache` does not count. `crates/daimon-entry/src/left.rs` and `left` of `scripts/topic/releases.py`.
 - **What the model reads** of a command that was killed is what its harness says. Nothing of
   ours says anything of it, as a status proves no cause. Antigravity says `The command exited
   with code 137.`, and Claude Code `Exit code 1` where the whole group is killed, as
@@ -1696,7 +1706,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   (`crates/daimon-core/src/engine/crossing.rs`). At rest is what lets a restart
   lose nothing (`restart.rs`), nothing half published, no file half read, and
   the word of the adapter that its harness runs nothing (contract 1.27, `rest`):
-  no turn, shell, task or subagent, and no process of theirs below it. While a file is
+  no turn, shell, task or subagent, and no process of theirs below it, nor any left in a group of the commands of the Topic. While a file is
   being sent it is not asked, and no message waits behind it. Then it takes no more from the queue
   and ends with 75, and its unit starts it again by the link. What came meanwhile is
   in the queue, a person's first; a goal goes on as after any restart. With

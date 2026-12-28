@@ -257,10 +257,13 @@ class Case(unittest.TestCase):
 
     def test_the_commands_in_their_own_group_are_stopped_with_it_and_go_on(self):
         # One that left its parent and its session, as Codex starts them: nothing but its group says whose it is.
-        code = f'import os, time\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\nopen({str(self.at / "command")!r}, "w").write(str(os.getpid()))\ntime.sleep(1000)\n'
-        subprocess.run(['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=work.slice', f'--unit=run-daimon-{self.name}.1', '--', sys.executable, '-c', code], check=True, timeout=30)
+        # It has the name of the helper of builds, the only one that keeps no Topic, until it is told to have another.
+        (self.at / 'sccache').symlink_to(sys.executable)
+        code = 'import os, signal, time\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\n' \
+               'signal.signal(signal.SIGUSR1, lambda *_: open("/proc/self/comm", "w").write("work"))\n' f'open({str(self.at / "command")!r}, "w").write(str(os.getpid()))\ntime.sleep(1000)\n'
+        subprocess.run(['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=work.slice', f'--unit=run-daimon-{self.name}.1', '--', self.at / 'sccache', '-c', code], check=True, timeout=30)
         pid = until(lambda: (self.at / 'command').exists() and (self.at / 'command').read_text())
-        self.addCleanup(os.kill, int(pid), signal.SIGKILL)
+        self.addCleanup(ctl, 'stop', f'run-daimon-{self.name}.1.scope')
 
         def state():
             return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1][0]
@@ -268,10 +271,30 @@ class Case(unittest.TestCase):
         (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + f'if stopped: (at / "seen").write_text(pathlib.Path("/proc/{pid}/stat").read_text())\n'
                                           'print(int(stopped and (at / "busy").exists()))\n')
         (self.at / 'busy').touch()
-        for want in (3, 0):  # kept, and then closed
-            code, said = self.deploy('--close')
-            self.assertEqual((code, (self.at / 'seen').read_text().rsplit(') ', 1)[1][0], until(lambda: state() == 'S')), (want, 'T', True), said)
-            (self.at / 'busy').unlink(missing_ok=True)
+        # The last look alone finds it: it is stopped with the rest and goes on, and so does the Topic.
+        before = self.pids()
+        code, said = self.deploy('--halt')
+        self.assertEqual((code, (self.at / 'seen').read_text().rsplit(') ', 1)[1][0], until(lambda: state() == 'S'), self.pids()), (3, 'T', True, before), said)
+        (self.at / 'busy').unlink()
+        # Told while it is stopped, it is found only once the entry has ended: that runs again, and nothing is owed.
+        (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + f'import os, signal\nif stopped: os.kill({pid}, signal.SIGUSR1)\nprint(0)\n')
+        code, said = self.deploy('--halt')
+        self.assertEqual((code, f'PID {pid} goes on' in said, state(), '0' in self.pids(), (self.at / 'stopping').exists()), (3, True, 'S', False, False), said)
+        self.assertNotEqual(self.pids()[0], before[0], said)
+        before = self.pids()
+        (self.at / 'looks.py').write_text('print(0)\n')
+        # Nothing that runs answers for it: that alone keeps the Topic, whoever closes it, and says which it is and how a person ends it.
+        for act in ('--close', '--halt'):
+            code, said = self.deploy(act)
+            self.assertEqual((code, self.pids(), state()), (3, before, 'S'), said)
+            self.assertIn(f'PID {pid} goes on', said)
+            self.assertIn(f'systemctl --user stop run-daimon-{self.name}.1.scope', said)
+        ctl('stop', self.unit)  # and with the entry down, or gone meanwhile
+        code, said = self.deploy('--halt')
+        self.assertEqual((code, f'PID {pid} goes on' in said, state()), (3, True, 'S'), said)
+        ctl('stop', f'run-daimon-{self.name}.1.scope')
+        self.start()
+        self.assertEqual(self.deploy('--close')[0], 0)
         self.down()
         self.nothing_is_left()
 

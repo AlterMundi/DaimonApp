@@ -146,6 +146,11 @@ unfinished() {
   echo "${n:-99}"
 }
 session() { python3 -I "$HERE/owed.py" $S/core/core.sqlite session "$CONV" 2>/dev/null; }
+# The commands of its model that go on in a group of their own with nothing that runs now to answer for them, one a line, each with its PID, its group and
+# how a person ends it. They are work in hand, whatever became of the worker that began them, and are never ended here.
+left() { python3 -I "$HERE/releases.py" left daimon-$N 2>/dev/null || seq 99; }
+tell_left() { local l; while read -r l; do case $l in PID*) log "$l";; 1) log "what goes on in the groups of its commands cannot be read";; esac; done < <(left); }
+left_behind() { left | wc -l; }
 down() { [ "$(is daimon-$N)" = down ] && [ "$(is daimon-$N-relay)" = down ]; }
 # Work under the native harness that is not its MCP servers or helpers: a shell command or a background terminal.
 native_busy() { # PID: below it; without one, below the entry
@@ -163,9 +168,9 @@ native_busy() { # PID: below it; without one, below the entry
   done
   echo $n
 }
-busy() { echo $(( $(turns_busy) + $(procs_busy) + $(native_busy) + $(unfinished) )); }
+busy() { echo $(( $(turns_busy) + $(procs_busy) + $(native_busy) + $(unfinished) + $(left_behind) )); }
 state() { obs | python3 -c "import json,sys;d=json.load(sys.stdin);print(next((c.get('session_state') for c in d['conversations'] if c['id']=='$CONV'),'missing'))" 2>/dev/null || echo unreachable; }
-[ "${BUSY_ONLY:-}" = 1 ] && { echo "turns+deliveries=$(turns_busy) processes=$(procs_busy) native=$(native_busy) unfinished=$(unfinished)"; exit 0; }
+[ "${BUSY_ONLY:-}" = 1 ] && { echo "turns+deliveries=$(turns_busy) processes=$(procs_busy) native=$(native_busy) left=$(left_behind) unfinished=$(unfinished)"; exit 0; }
 need=
 [ -n "$OPEN" ] && [ -z "$RUNS" ] && need="$S/entry.json.next $S/daimon-$N.service.next $S/daimon-$N-relay.service.next"
 for f in $need; do [ -f $f ] || { log "missing $f; nothing changed"; exit 2; }; done
@@ -202,7 +207,7 @@ in_hand() {
     n=$((n + $(native_busy "$a")))
     [[ "$(session)" = *" None" ]] || n=$((n + $(unfinished)))
   done
-  echo $((n + $(owed $what)))
+  echo $((n + $(owed $what) + $(left_behind)))
 }
 # And nothing waits in its queue.
 at_rest() { echo $(($(in_hand) + $(owed))); }
@@ -232,7 +237,8 @@ if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again sho
   done
   exit 1
 fi
-# quiet_stop LOOK TIMES: both units down, with nothing cut. 3: LOOK (at_rest, in_hand) always found something. 1: it could not be done, and it runs.
+# quiet_stop LOOK TIMES [OPENS]: both units down, with nothing cut. 3: LOOK (at_rest, in_hand) always found something, or it is down and a command of it
+# goes on, which is no matter where it is to be opened. 1: it could not be done, and it runs.
 # 5: it is not known, as what closes it did not end or left something: nothing is touched, and STATE/stopping
 # says what is owed. With 0 it is there too, until who called takes it away at its end.
 # (No SuccessExitStatus for that 3: systemd-run would say 0.)
@@ -254,15 +260,17 @@ quiet_stop() {
   done
   [ $code = 0 ] || return $code
   [ "$(is daimon-$N)" = down ] || return 5
+  # Found only now, or not to be read: what was stopped here for a stop runs again.
+  [ -n "${3:-}" ] || [ "$(left_behind)" = 0 ] || { [ -n "$OPEN" ] || [ ! -e "$OWED" ] || go_on; return 3; }
   systemctl --user stop daimon-$N-relay 2>/dev/null  # an opening that failed took its unit away
   down || return 5
 }
 if [ -n "$CLOSE" ]; then
   # What it keeps unsent (after a Stop, say) is no work of now, but it is not stopped with it: it would be started again at once, each time.
   [ "$(owed)" = 0 ] || { log "not closed: it has something that it did not finish"; exit 3; }
-  { [ "$(busy)" = 0 ] && sleep 3 && [ "$(busy)" = 0 ]; } || { log "not closed: it is not idle"; exit 3; }
+  { [ "$(busy)" = 0 ] && sleep 3 && [ "$(busy)" = 0 ]; } || { log "not closed: it is not idle"; tell_left; exit 3; }
   quiet_stop at_rest 1; code=$?
-  [ $code = 3 ] && { log "not closed: something came meanwhile, and goes on"; exit 3; }
+  [ $code = 3 ] && { log "not closed: something came meanwhile, and goes on"; tell_left; [ "$(is daimon-$N)" != down ] || go_on; exit 3; }
   [ $code = 5 ] && unknown "what closes it does not end, or left something"
   [ $code = 0 ] || { log "not closed: the entry could not be stopped"; exit 1; }
   # One that ended by itself meanwhile may have left something.
@@ -275,7 +283,7 @@ if [ -z "$OPEN" ]; then
   quiet_stop in_hand 10; code=$?
   case $code in
     0) nothing_owed || unknown "it stopped, and what it owed could not be taken away"; log "stopped, with nothing in hand";;
-    3) log "not stopped: it has work in hand";; 5) unknown "what closes it does not end, or left something";; *) log "the entry did not stop";;
+    3) log "not stopped: it has work in hand"; tell_left;; 5) unknown "what closes it does not end, or left something";; *) log "the entry did not stop";;
   esac
   exit $code
 fi
@@ -283,7 +291,7 @@ if [ -n "$RUNS" ]; then
   log "it runs already: only checked"
 else
   # Nothing is written under a running entry.
-  quiet_stop in_hand 1; code=$?
+  quiet_stop in_hand 1 opens; code=$?
   [ $code = 0 ] || { log "the entry did not stop; nothing written"; [ $code = 5 ] || code=1; exit $code; }
   nothing_owed || unknown "what it owed could not be taken away, and nothing was written"
   systemctl --user reset-failed daimon-$N daimon-$N-relay 2>/dev/null  # one that systemd gave up on starts again
@@ -319,7 +327,7 @@ if [ "$st" = open ]; then
 fi
 if [ "$st" != open ]; then
   quiet_stop in_hand 10; code=$?
-  [ $code = 0 ] || { log "FAIL: session=$st; not open, and left as it is: $([ $code = 3 ] && echo "it has work in hand" || { [ $code = 5 ] && echo "it is not known whether it stopped" || echo "it did not stop"; })"; exit $code; }
+  [ $code = 0 ] || { log "FAIL: session=$st; not open, and left as it is: $([ $code = 3 ] && echo "it has work in hand" || { [ $code = 5 ] && echo "it is not known whether it stopped" || echo "it did not stop"; })"; [ $code != 3 ] || tell_left; exit $code; }
   nothing_owed || unknown "session=$st; it stopped, and what it owed could not be taken away"
   systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null
   rm -f $U/daimon-$N.service $U/daimon-$N-relay.service; systemctl --user daemon-reload

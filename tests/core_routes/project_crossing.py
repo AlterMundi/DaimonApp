@@ -47,6 +47,10 @@ X10. with the entry down and requests of a project that the earlier release need
     `use` and `status` only tell: they write nothing in the store. What it needs is
     left when its launcher opens it, and not before.
 
+X11. a command of the Topic goes on in its own group with no worker to answer for it. Neither this release, nor the start of the entry that was killed, leaves
+    for the earlier one meanwhile: it says which it is and how it is ended, in `status` and by the alert of a day, and a message is answered. Once a
+    person ended it, by that line, the Topic crosses by itself.
+
 usage: project_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
 """
 import contextlib
@@ -433,6 +437,43 @@ def only_told(route):
         assert [len(kept.returns(alpha, n)) for n in ('One', 'After')] == [1] * 2
 
 
+def unattended(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, _alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        judge.say('First [fixture:reply=one]')
+        wait('its answer', lambda: 'one' in given(judge), 60)
+        config = json.loads((topic.at / 'entry.json').read_text())  # `status` asks where this says
+        (topic.at / 'entry.json').write_text(json.dumps({**config, 'status': judge.status.removeprefix('http://')}))
+        scope, at = 'run-daimon-judge.of-this-test.scope', pathlib.Path(root) / 'command'
+        code = f'import os, time\nif os.fork(): os._exit(0)\nopen({str(at)!r}, "w").write(str(os.getpid()))\ntime.sleep(1000)\n'
+        subprocess.run(['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=work.slice', f'--unit={scope}', sys.executable, '-c', code], check=True, timeout=30)
+        pid = wait('the command', lambda: at.exists() and at.read_text(), 20)
+        line = f'PID {pid} goes on unattended until it ends, or: systemctl --user stop {scope}'
+        try:
+            assert topic.use('earlier', by='later').returncode == 0
+            wait('it says what it waits for', lambda: line in (topic.health().get('waits') or ''), 60)
+            topic.kill()
+            wait('it is not left at its start either', lambda: 'did not open' in (topic.at / 'entry.log').read_text() and line in (topic.at / 'entry.log').read_text(), 60)
+            wait('it goes on here', lambda: line in (topic.health().get('waits') or ''), 120)
+            assert topic.record()['ran'] == 'later' and 'refused' not in topic.record(), topic.record()
+            [of] = [t for t in json.loads(topic.act('later', 'status', '--json').stdout)['topics'] if t['topic'] == 'judge']
+            assert of['state'] == 'has not crossed' and line in of['why'], of
+            judge.say('Second [fixture:reply=two]')
+            wait('its answer', lambda: 'two' in given(judge), 60)
+            link, day = topic.found / 'current', time.time() - 25 * 3600
+            os.utime(link, (day, day), follow_symlinks=False)
+            wait('it is alerted after a day', lambda: topic.alerts.exists() and any(
+                p['phase'] == 'release_behind' and line in p['summary'] for p in map(json.loads, topic.alerts.read_text().splitlines())), 60)
+            assert pathlib.Path(f'/proc/{pid}').exists() and topic.health()['running'] == 'later'
+        finally:
+            topic.ctl('stop', scope)
+        topic.serves('earlier')
+        judge.say('Third [fixture:reply=three]')
+        wait('its answer', lambda: 'three' in given(judge), 60)
+        assert [given(judge).count(w) for w in ('one', 'two', 'three')] == [1] * 3, given(judge)
+
+
 def not_left(route):
     with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
             Topic(judge, pathlib.Path(root)) as topic:
@@ -572,4 +613,5 @@ if __name__ == '__main__':
          ('X3 a project whose file is lost keeps the Topic from opening, and is still there', lambda: lost('codex')),
          *([] if KNOWS else from_before),
          ('X10 what is asked only to tell it writes nothing with the entry down', lambda: only_told('codex')),
+         ('X11 a command that nobody answers for keeps the Topic here, up or killed, until a person ends it', lambda: unattended('codex')),
          *([('X5 one that does not start and says nothing: the Topic is told once, and is not left stopped', lambda: silent('codex'))] if knows else [])])

@@ -198,7 +198,7 @@ print(*[p.pid for p in own], flush=True); sys.stdin.read(); [p.kill() for p in o
                 (tools / name).write_text(f"#!/bin/sh\necho '{says}'\n")
                 (tools / name).chmod(0o755)
             done = subprocess.run(['bash', HERE / 'deploy-topic.sh', '--close', 't60'], env=env, capture_output=True, text=True, timeout=60)
-            self.assertEqual(done.stdout.split(), ['turns+deliveries=0', f'processes={processes}', f'native={native}', 'unfinished=0'], done.stderr)
+            self.assertEqual(done.stdout.split(), ['turns+deliveries=0', f'processes={processes}', f'native={native}', 'left=0', 'unfinished=0'], done.stderr)
 
 
 if __name__ == '__main__':
