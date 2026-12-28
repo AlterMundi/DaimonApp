@@ -766,10 +766,13 @@ impl Core {
             out.push(self.waits_for(id));
         }
         for o in originals.into_iter().filter(|o| !but(o)) {
-            let stands = if o.phase.is_terminal() {
-                "answered, not reported as finished"
-            } else {
-                o.phase.name()
+            let stands = match o.phase {
+                Phase::Answered => "answered, not reported as finished",
+                Phase::Interrupted | Phase::Reconciliation { .. } => {
+                    "cut before its end, and part of it may be done"
+                }
+                Phase::Uncertain { .. } => "not known how it ended",
+                _ => o.phase.name(),
             };
             let what = match (o.consultation.as_ref().filter(|_| is_request(o)), &o.author) {
                 (Some(c), _) => {

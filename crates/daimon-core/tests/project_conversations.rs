@@ -512,6 +512,38 @@ fn what_is_open_is_named_without_the_words_of_a_private_request() {
     assert_eq!(open.matches("commission").count(), 2, "{open}");
 }
 
+/// One that had no answer is not named as answered.
+#[test]
+fn what_was_cut_is_not_named_as_answered() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "ask alpha");
+    let (turn, _, _) = begin(&mut s, &main);
+    let asks = consult("", "is it right?", Some("alpha"));
+    words(call(&mut s, &main, Some(&turn), asks)).unwrap();
+    s.complete(&main, &turn, "asked");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "half");
+    let answered = "(answered, not reported as finished)";
+    let open = view(&s, "alpha").open;
+    assert!(open.len() == 1 && open[0].ends_with(answered), "{open:?}");
+    let (turn, _, _) = begin(&mut s, &main);
+    let asks = consult("", "and this?", Some("alpha"));
+    words(call(&mut s, &main, Some(&turn), asks)).unwrap();
+    s.complete(&main, &turn, "asked again");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    let t = s.t();
+    s.core.stop(t, &c("s"), &human()).unwrap();
+    s.drain();
+    cut(&mut s, &alpha, &turn);
+    let t = s.t();
+    s.core.resume_as(t, &c("s"), human()).unwrap();
+    s.drain();
+    let open = view(&s, "alpha").open;
+    let ends = ["(cut before its end, and part of it may be done)", answered];
+    let named = ends.map(|end| open.iter().filter(|o| o.ends_with(end)).count());
+    assert_eq!(named, [1, 1], "{open:?}");
+}
+
 /// A Stop is of all of them, said once, when nothing of any runs; Resume too.
 #[test]
 fn a_stop_stops_the_projects_with_it() {
