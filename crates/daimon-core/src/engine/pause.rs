@@ -31,6 +31,9 @@ use crate::model::{
 /// How much earlier than the order a clock may read, corrected as it runs.
 const CLOCK_SLIPS_MS: u64 = 60_000;
 
+/// Of a harness that is held and has no way to say what it runs.
+const NOT_SAID: &str = "not known whether its harness runs something by itself";
+
 /// How long a conversation stood paused between two moments, in milliseconds;
 /// `None`: it cannot be known now.
 pub type PausedMs = Box<dyn Fn(&ConversationId, Timestamp, Timestamp) -> Option<u64> + Send>;
@@ -60,8 +63,10 @@ pub enum Paused {
     },
     /// It answers what the person wrote after the order.
     Answering {
-        /// What its harness runs in the background, subagents too, by name:
-        /// let go for the person, it is not asked to end that.
+        /// What goes on in the background, by name. Of one let go for the
+        /// person, all that its harness runs, subagents too: it is not asked to
+        /// end that. Of one still held (a project's), what its end left, and
+        /// where its harness cannot say it, that this is not known.
         background: Vec<String>,
     },
     /// The person took it out, by a Resume here.
@@ -416,8 +421,7 @@ impl Core {
         if let Some(id) = runs.find(|id| !freed(id)) {
             return Some(Paused::Stopping(self.of_project(id, self.waits_for(id))));
         }
-        let mut answers = family.iter().filter(freed).peekable();
-        if answers.peek().is_none() {
+        if !family.iter().any(|id| freed(&id)) {
             let (background, mute) = self.goes_on_after(conversation);
             return Some(Paused::Stopped { background, mute });
         }
@@ -427,7 +431,18 @@ impl Core {
             let tasks = link.background.iter().flatten().cloned();
             Some(tasks.map(|t| self.of_project(id, t)).collect::<Vec<_>>())
         };
-        let background = answers.filter_map(runs).flatten().collect();
+        // Each of its own source, once; nobody is let go to be asked.
+        let background = family.iter().flat_map(|id| {
+            if freed(&id) {
+                return runs(id).unwrap_or_default();
+            }
+            let (mut left, mute) = self.goes_on_in(id);
+            if mute {
+                left.push(self.of_project(id, NOT_SAID.into()));
+            }
+            left
+        });
+        let background = background.collect();
         Some(Paused::Answering { background })
     }
 

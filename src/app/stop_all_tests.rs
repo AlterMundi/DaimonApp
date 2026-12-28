@@ -441,6 +441,19 @@ fn what_goes_on_beside_an_answer_is_said() {
             && text.contains("/stop in that Topic"),
         "{text}"
     );
+    // What a project of the Topic left, beside that or alone, and what is not known of it.
+    let not_said = "project beta: not known whether its harness runs something by itself";
+    for detail in [
+        "project alpha: make",
+        "review the docs, project alpha: make",
+        not_said,
+    ] {
+        let text = told(&app.shared, &[answers(detail)], false);
+        let line = format!(
+            "\nTheir harness also goes on there with what it had in the background (/stop in that Topic ends its subagents; a background command goes on): #Topic ({detail})."
+        );
+        assert!(text.contains(&line), "{text}");
+    }
     let text = told(&app.shared, &[answers("")], false);
     assert!(!text.contains("in the background"), "{text}");
 }

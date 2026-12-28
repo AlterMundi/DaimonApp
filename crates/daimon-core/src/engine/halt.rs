@@ -277,18 +277,24 @@ impl Core {
         let mut left = Vec::new();
         let mut mute = false;
         for of in self.family(id) {
-            let conv = self.state.conversations.get(&of);
-            let sid = conv.and_then(|c| c.session.as_ref());
-            let Some(link) = sid.and_then(|s| self.links.get(s)).filter(|l| l.opened) else {
-                continue;
-            };
-            mute |= !link.caps().halt;
-            let halt = link.halt.as_ref().filter(|h| h.over);
-            for what in halt.map_or(&[][..], |h| &h.background) {
-                left.push(self.of_project(&of, what.clone()));
-            }
+            let (its, silent) = self.goes_on_in(&of);
+            left.extend(its);
+            mute |= silent;
         }
         (left, mute)
+    }
+
+    /// The same of one of them alone: what the end of its turns confirmed.
+    pub(crate) fn goes_on_in(&self, id: &ConversationId) -> (Vec<String>, bool) {
+        let conv = self.state.conversations.get(id);
+        let sid = conv.and_then(|c| c.session.as_ref());
+        let Some(link) = sid.and_then(|s| self.links.get(s)).filter(|l| l.opened) else {
+            return (Vec::new(), false);
+        };
+        let halt = link.halt.as_ref().filter(|h| h.over);
+        let left = halt.map_or(&[][..], |h| &h.background).iter();
+        let left = left.map(|what| self.of_project(id, what.clone()));
+        (left.collect(), !link.caps().halt)
     }
 
     /// What is known of a conversation that stopped, in words for a person.

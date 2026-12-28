@@ -2795,10 +2795,10 @@ fn a_pause_holds_the_projects_with_it() {
     s.say("s", "what were you doing?");
     let (turn, inputs) = s.start(&main);
     assert_eq!(inputs[0].text, "what were you doing?");
-    let answers = Some(Paused::Answering {
-        background: Vec::new(),
-    });
-    assert_eq!(s.core.pause_state(&c("s")), answers);
+    // The harness of the projects has no way to say it: that is not nothing.
+    let not_said = "not known whether its harness runs something by itself";
+    let background = ["alpha", "beta"].map(|p| format!("project {p}: {not_said}"));
+    assert_eq!(s.core.pause_state(&c("s")), Some(answering(&background)));
     s.complete(&main, &turn, "building");
     s.advance(MINUTE);
     assert!(waits(&s, &beta) && waits(&s, &alpha) && waits(&s, &main));
@@ -2820,6 +2820,87 @@ fn a_pause_holds_the_projects_with_it() {
     for sid in [&main, &alpha, &beta, &gamma] {
         assert!(waits(&s, sid), "once");
     }
+}
+
+fn answering<T: ToString>(background: &[T]) -> Paused {
+    let background = background.iter().map(ToString::to_string).collect();
+    Paused::Answering { background }
+}
+
+/// What a project's harness left running is named all the time that the pause
+/// lasts, also while the main conversation answers the person, who is told of
+/// both, each once; and nobody is let go to say it.
+#[test]
+fn what_a_project_left_running_is_named_beside_an_answer() {
+    let family = || {
+        let halts = daimon_core::contract::Capabilities {
+            halt: true,
+            ..caps()
+        };
+        let mut s = Sim::with(with(3), Store::memory().unwrap(), halts);
+        let main = s.conversation("s", "x");
+        s.say("s", "hello");
+        s.serve(&main, "hi");
+        ask(&mut s, 1, Some("alpha"), "one");
+        let alpha = up(&mut s, "alpha");
+        s.serve(&alpha, "ruled");
+        let tasks = |what: &str| AdapterEvent::Background {
+            tasks: vec![what.into()],
+            ids: Vec::new(),
+            ended: Vec::new(),
+            told: Vec::new(),
+            reading: Vec::new(),
+        };
+        s.event(&alpha, tasks("make"));
+        pause(&mut s, 15 * MINUTE);
+        (s, main, alpha, tasks)
+    };
+    let rests = |s: &mut Sim, sid: &SessionId, background: &[&str]| {
+        let event = AdapterEvent::Halted {
+            order: s.halts.get(sid).copied().expect("it was asked to stop"),
+            runs: None,
+            background: background.iter().map(ToString::to_string).collect(),
+        };
+        s.event(sid, event);
+    };
+    let state = |s: &Sim| s.core.pause_state(&c("s"));
+    let left = "project alpha: make";
+    let stopped = Some(Paused::Stopped {
+        background: vec![left.into()],
+        mute: false,
+    });
+
+    let (mut s, main, alpha, tasks) = family();
+    rests(&mut s, &main, &[]);
+    rests(&mut s, &alpha, &["make"]);
+    assert_eq!(state(&s), stopped);
+    s.say("s", "and this?");
+    let (turn, _) = s.start(&main);
+    assert_eq!(state(&s), Some(answering(&[left])));
+    // What the answer itself starts, beside it.
+    s.event(&main, tasks("review the docs"));
+    assert_eq!(state(&s), Some(answering(&["review the docs", left])));
+    s.complete(&main, &turn, "this");
+    assert_eq!(state(&s), Some(answering(&["review the docs", left])));
+    let let_go = |r: &Request| matches!(r, Request::Halt { on: false, .. });
+    assert!(s.take_request(&alpha, let_go).is_none(), "it was let go");
+    let t = s.t();
+    s.core.stop(t, &c("s"), &human()).unwrap();
+    s.drain();
+    rests(&mut s, &main, &[]);
+    assert_eq!(state(&s), stopped);
+
+    // The main one answers before the project's has confirmed its end.
+    let (mut s, main, alpha, _) = family();
+    rests(&mut s, &main, &["serve"]);
+    s.say("s", "and this?");
+    s.start(&main);
+    let Some(Paused::Stopping(why)) = state(&s) else {
+        panic!("{:?}", state(&s));
+    };
+    assert!(why.starts_with("project alpha: "), "{why}");
+    rests(&mut s, &alpha, &["make"]);
+    assert_eq!(state(&s), Some(answering(&[left])));
 }
 
 /// A Resume in the main conversation takes all of them out of the pause; a

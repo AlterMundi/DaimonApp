@@ -70,7 +70,8 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   was cut says so, once, also where a later pause holds what an earlier one cut. A harness that was
   let go to answer is not held again: what it left in the background may wake it, and a
   subagent that already ran beside such an answer goes on. The answer to the order
-  names both; `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
+  names both, and what the harness of a project, which is still held, left running; where that
+  harness cannot say it, that this is not known. `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
   other beings, services and the Gateway are not touched; the answer names the host
   it reached and claims no more.
 - **No clock runs against anybody:** no commission is checked or goes to `blocked`,
