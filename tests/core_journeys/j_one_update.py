@@ -25,21 +25,14 @@ U7. (k) whatever runs is killed at any moment of a crossing: it is whole again,
 U8. (l) a subagent of the harness that never ends: named, alerted after a day,
     and the Topic goes on.
 U9. what the new release wrote cannot be read by the one before, and the new
-    one does not open: the Topic stays stopped and alerted, never back in
-    silence.
-U10. the first crossing: a Topic whose files name a release is not moved by
-    `use`, and is by first-crossing.py, once; one that does not open there is
-    put back as it was.
-    A copy that fails, and a cut in the middle, leave it served; run again it
-    goes on from there. The unit that opens new Topics follows `current` first.
-    `--back` puts back one that crossed. One whose units name `current`
-    already, as #Rewrite's, is put back on the release that its entry.json
-    names, by the program that runs.
+    one does not open: the Topic does not attend, which is alerted and asked
+    again, never back in silence. After the pause the new one has its tries
+    again, with no second message nor alert, and once repaired it opens.
 U12. a release whose entry gets ready and ends some seconds later, each time,
     did not open: the one before goes on, with one alert.
 U13. `use` of the one before while a new one is still being tried: the new one,
     which wrote the store last, is asked; where it left what the other cannot
-    take, the Topic stays stopped and alerted.
+    take, the Topic does not attend, and is alerted.
 U14. a relay that does not come up: while a release is tried, it did not open;
     after, the entry serves without it, with one alert, until it is back.
 U15. a release whose adapter ends did not open: the one before goes on.
@@ -48,27 +41,26 @@ U17. a login that expired is not of the release: the Topic stays in the new
     one, with no try spent, and it has opened once the login is back.
 U18. a release that had opened and then keeps ending: one alert, until it has
     not for an hour.
-U19. one that the first crossing leaves stopped is counted and says why, and
-    crosses once there is a release that can take it.
 U20. it crosses while the opener looks whether it stays open: it is open, and
     keeps its units.
-U21. the first crossing cannot keep the files of before: nothing was stopped,
-    and the same entry goes on.
 U22. as U20, with a release that takes long to be prepared: it is open once
     its own entry has its adapter, not while a copy names one. One whose
     start never becomes an entry is noticed.
 U23. the count of the starts cannot be written, or its alert does not end: the
     Topic starts.
-U24. the first crossing is told to end, or its stop is killed, while it still looks
-    whether a Topic is at rest: nothing is stopped and nothing is changed.
-    Told once the Topic was stopped, it puts it back.
-U25. told to end when the new release has taken work: the work is not cut, the
-    Topic stays there, and run again it is done.
-U26. a unit that cannot be stopped: no file is put back under it, and run again
-    it is.
 U27. a Topic whose units name `current` and whose files name a release, started
     again between `use` and its crossing, runs the release of its files. A `use`
     that is refused, or that cannot tell systemd, leaves those units as they were.
+U28. a release that does not open, and the store is busy when the one before is
+    asked: it is not known, nothing stops it for good, there is one alert and
+    one message, and it opens in the one before once the store is free.
+U29. as U28, and the one before proves that it cannot take the Topic: one alert
+    says why, and one message that it does not attend; it is asked again, and with the file that it lacks
+    there again it opens by itself, in the same incident. A list of servers that is cut is not known,
+    and opens too once it is whole.
+U30. with the same old work, one whose unit was stopped by hand and one that
+    fell are opened again, and do it. One with a `/stop` starts, and runs no
+    turn until `/resume`; it cannot be closed. One that is closed stays down.
 U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
@@ -85,7 +77,7 @@ import urllib.request
 
 import j_rewrite_entry as rw
 from j_rewrite_entry import report, wait
-from j_topic_open import ask, crossed, host, person_opens, posts, run_cases
+from j_topic_open import ask, crossed, host, owed, person_opens, posts, run_cases
 
 FILES = ('entry.json', 'mcp-servers.json')
 OPENED_NOT = '[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && exit 1'
@@ -128,6 +120,25 @@ def topics(x, h, *threads):
         wait('it is served', lambda: posts(x, thread, f'open {thread}') and (h.record(f't{thread}') or {}).get('state') == 'served' and record(h, f't{thread}').get('opened'), 60 + 60 * len(threads))  # one after another
 
 
+def set_at(h):
+    return int((h.releases / 'current').lstat().st_mtime)
+
+
+def quick(h):
+    """The pauses of start-topic in seconds, not in minutes."""
+    for release in ('core-one', 'core-two'):
+        path = h.releases / release / 'scripts/topic/start-topic'
+        text = path.read_text()
+        assert text.count('SILENT, PAUSE, LONGEST = 5, 30, 600') == 1
+        path.write_text(text.replace('SILENT, PAUSE, LONGEST = 5, 30, 600', 'SILENT, PAUSE, LONGEST = 5, 2, 4'))
+        h.sums(release)
+
+
+def nobody(h, name, seconds=90):
+    """No release can take it, and that was said."""
+    return wait('no release can take it', lambda: (last := record(h, name).get('silent') or {}).get('no') and last['told'] and last, seconds)
+
+
 def pid(h, name):
     return int((h.home / f'units/daimon-{name}').read_text())
 
@@ -148,7 +159,7 @@ def u1():
         assert late == 'core-one' and crossed(h, 't63', 'core-two'), (late, h.release_of('t63'))
         wait('t62 crossed', lambda: crossed(h, 't62', 'core-two'), 120)
         _, counts = status(h)
-        assert counts == {'topics': 4, 'on_another_release': 0, 'did_not_open': 0, 'down': 0, 'stopped': 0, 'files_that_name_a_release': 0}, counts
+        assert counts == {'topics': 4, 'on_another_release': 0, 'did_not_open': 0, 'down': 0, 'files_that_name_a_release': 0}, counts
         h.used('core-one')
         for n in before:
             wait(f'{n} is back', lambda: crossed(h, n, 'core-one'), 60)
@@ -252,7 +263,7 @@ def u5():
         time.sleep(12)
         told, counts = status(h)
         assert h.release_of('t61') == ['core-one'] * 3 and pid(h, 't61') == ran and alerts(h, 'did not open') == [(1, 'open')], (h.release_of('t61'), alerts(h, 'did not open'))
-        assert 'did not open' in told['t61']['state'] and (counts['did_not_open'], counts['stopped'], counts['on_another_release']) == (1, 0, 1), (told, counts)
+        assert 'did not open' in told['t61']['state'] and (counts['did_not_open'], counts['down'], counts['on_another_release']) == (1, 0, 1), (told, counts)
         # The same one, right this time: only then it is tried again.
         (h.releases / 'core-two/bin/the-daimon-entry').replace(h.releases / 'core-two/bin/daimon-entry')
         h.sums('core-two')
@@ -344,25 +355,29 @@ def u8():
 
 def u9():
     with host() as (x, h):
+        quick(h)
         topics(x, h, 61)
-        h.instead('core-two', OPENED_NOT + '\n[ "$1" = rollback-check ] && { echo \'{"ok": false, "blockers": ["a store of later"], "notes": []}\'; exit 1; }')
+        # It gets ready, and lives long enough for a look of its alerts.
+        h.instead('core-two', '[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && { "$(dirname "$0")/the-daimon-entry" "$@" & p=$!; sleep 8; kill -9 $p; exit 1; }\n'
+                              '[ "$1" = rollback-check ] && { echo \'{"ok": false, "blockers": ["a store of later"], "notes": []}\'; exit 1; }')
         h.used('core-two')
-        wait('it is stopped', lambda: record(h, 't61').get('refused') and not h.running('t61'), 60)
+        nobody(h, 't61')
         wait('one alert', lambda: alerts(h, 'did not open'), 30)
         told, counts = status(h)
-        assert record(h, 't61')['refused']['stopped'] and 'a store of later' in told['t61']['why'] and counts['stopped'] == 1, (told, counts)
-        h.systemctl('start', 'daimon-t61')
-        time.sleep(3)
-        assert not h.running('t61') and alerts(h, 'did not open') == [(1, 'open')], alerts(h, 'did not open')
+        assert 'refused' not in record(h, 't61') and 'a store of later' in told['t61']['why'] and counts['down'] == 1, (told, counts)
+        wait('it is tried again', lambda: record(h, 't61').get('trying'), 30)
+        wait('and does not open again', lambda: record(h, 't61')['silent']['times'] >= 2, 120)
+        assert alerts(h, 'did not open') == [(1, 'open')], alerts(h, 'did not open')
+        # What is repaired is the release that did not open, and nobody sets `current` again.
         (h.releases / 'core-two/bin/the-daimon-entry').replace(h.releases / 'core-two/bin/daimon-entry')
         h.sums('core-two')
-        time.sleep(1.1)
-        h.used('core-two')
-        h.systemctl('start', 'daimon-t61')
-        wait('it opens there', lambda: crossed(h, 't61', 'core-two'), 60)
+        wait('it opens there', lambda: record(h, 't61').get('opened') == 'core-two', 120)
         x.j.admit('And now [fixture:reply=here again]', topic=61)
         wait('it answers', lambda: posts(x, 61, 'here again'), 30)
-        report('U9 with nobody who can take it, it stays stopped and alerted', {'why': told['t61']['why']})
+        wait('its alert ends', lambda: alerts(h, 'did not open')[-1] == (2, 'resolved'), 30)
+        after = {'told': len(posts(x, 61, 'I cannot attend')), 'alerts': len(alerts(h, 'did not open')), 'silent': bool({'silent', 'said'} & {*record(h, 't61')})}
+        assert after == {'told': 1, 'alerts': 2, 'silent': False}, after
+        report('U9 with nobody who can take it, it is alerted and asked again, and the release that is repaired opens', {'why': told['t61']['why'], **after})
 
 
 def named(h, name):
@@ -393,87 +408,6 @@ def runs_in(h, name):
     relay = pathlib.Path(f'/proc/{pid(h, name + "-relay")}/cmdline').read_text().split('\0')
     return (pathlib.Path(f'/proc/{pid(h, name)}/exe').readlink().parts[-3],
             next(pathlib.Path(a).parts[-3] for a in relay if a.endswith('telegram_relay.py')))
-
-
-def first_crossing(h, *args):
-    return subprocess.Popen([sys.executable, '-B', str(h.releases / 'core-two/scripts/topic/first-crossing.py'), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=h.env,
-                            start_new_session=True)
-
-
-def cross(h, *args):
-    p = first_crossing(h, *args)
-    said = p.communicate(timeout=400)[0]
-    return p.returncode, said
-
-
-def u10():
-    with host() as (x, h):
-        named(h, 'model')  # it stays so: what is made from it names none
-        topics(x, h, 60, 61, 62)
-        assert not any('core-one' in text for n in ('t60', 't61') for text in files(h, n))
-        pins(h, 't62', units=False)
-        old = {n: pins(h, n) for n in ('t60', 't61')}
-        h.instead('core-two', OPENED_NOT)
-        h.used('core-two')
-        time.sleep(8)
-        told, counts = status(h)
-        assert counts['files_that_name_a_release'] == 9 and told['t60']['state'] == 'follows no release' and old == {n: files(h, n) for n in old}, (told, counts)
-        timer = h.units / 'daimon-open-topic.service'
-        timer.write_text(f'[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -B {h.releases}/core-one/scripts/topic/open_topic.py tick\n')
-
-        x.j.admit('Long work [fixture:slow=12000,reply=the long work is done]', topic=60)
-        wait('at work', lambda: any(t['state'] == 'running' for t in seen(h, 't60')['turns']), 20)
-        busy = cross(h, 't60')
-        assert busy[0] == 3 and f'{h.releases}/current/scripts/topic/open_topic.py tick' in timer.read_text(), busy
-        wait('it ends', lambda: posts(x, 60, 'the long work is done'), 30)
-        time.sleep(2)
-        # No disk for the copy: it goes on as it was, and the next one of the list has its turn.
-        h.slow('cp', 'fail')
-        full = cross(h, 't60', 'model')
-        assert full[0] == 1 and 'No space left' in full[1] and 'model: a model' in full[1] and files(h, 't60') == old['t60'], full
-        wait('it runs as before', lambda: h.health('t60'), 30)
-        # Cut with the Topic stopped, as a host that goes down: run again it goes on.
-        h.slow('cp', '30')
-        cut = first_crossing(h, 't60')
-        wait('it copies', lambda: list((h.state / 'daimon-t60').glob('copying-*')), 60)
-        os.killpg(cut.pid, signal.SIGKILL)
-        cut.wait()
-        h.slow('cp', None)
-        assert not h.running('t60') and h.systemctl('is-enabled', 'daimon-t60').stdout.strip() == 'enabled' and status(h)[1]['down'] == 1, status(h)
-        done = cross(h, 't60')
-        assert done[0] == 0 and crossed(h, 't60', 'core-two'), done
-        again = cross(h, 't60')
-        assert again[0] == 0 and 'name no release' in again[1], again
-        fails = cross(h, 't61')
-        assert fails[0] == 1 and 'core-one runs' in fails[1] and runs_in(h, 't61') == ('core-one', 'core-one') and files(h, 't61') == old['t61'], fails
-        for thread in (60, 61):
-            x.j.admit(f'And now [fixture:reply=on {thread}]', topic=thread)
-            wait('it answers', lambda: posts(x, thread, f'on {thread}'), 40)
-        time.sleep(2)
-        # Those of #Rewrite named `current`, which is the new release by now: back is the one before.
-        named_by = h.releases / 'core-two/bin/daimon-entry'
-        works = named_by.read_text()
-        named_by.write_text(works.replace('t61', 't62'))
-        h.sums('core-two')
-        first = wait('it is idle', lambda: (said := cross(h, 't62'))[0] != 3 and said, 60)
-        assert first[0] == 1 and 'core-one runs' in first[1] and runs_in(h, 't62') == ('core-one', 'core-one'), (first, runs_in(h, 't62'))
-        named_by.write_text(works)
-        h.sums('core-two')
-        there = wait('it is idle', lambda: (said := cross(h, 't62'))[0] != 3 and said, 60)
-        assert there[0] == 0 and runs_in(h, 't62') == ('core-two', 'core-two'), there
-        there = wait('it is idle', lambda: (said := cross(h, '--back', 't62'))[0] != 3 and said, 60)
-        assert there[0] == 0 and runs_in(h, 't62') == ('core-one', 'core-one'), (there, runs_in(h, 't62'))
-        x.j.admit('And back [fixture:reply=on 62]', topic=62)
-        wait('it answers', lambda: posts(x, 62, 'on 62'), 40)
-        back = wait('it is idle', lambda: (said := cross(h, '--back', 't60'))[0] != 3 and said, 60)
-        assert back[0] == 0 and files(h, 't60') == old['t60'], back
-        wait('it runs as before', lambda: h.health('t60'), 30)
-        x.j.admit('And back [fixture:reply=back in the one before]', topic=60)
-        wait('it answers', lambda: posts(x, 60, 'back in the one before'), 40)
-        h.used('core-one')
-        assert cross(h, 't60')[0] == 0
-        wait('from then on it follows', lambda: crossed(h, 't60', 'core-one'), 60)
-        report('U10 the first crossing takes one whose files name a release, once, and puts back one that does not open', {'counts': counts, 'full': full[1].splitlines()[:1]})
 
 
 def goes_on_in_the_one_before(x, h, seconds):
@@ -513,10 +447,10 @@ def u13():
             wait(f'{name} is being tried', lambda: record(h, name).get('trying'), 60)
         h.used('core-one')
         wait('one is back', lambda: h.health('t60') and (record(h, 't60').get('ran'), record(h, 't60').get('opened')) == ('core-one', 'core-one') and 'trying' not in record(h, 't60'), 60)
-        wait('the other is stopped', lambda: record(h, 't61').get('refused') and not h.running('t61'), 60)
+        nobody(h, 't61')
         wait('one alert', lambda: alerts(h, 'did not open'), 30)
         told, counts = status(h)
-        assert 'a store of later' in told['t61']['why'] and (counts['stopped'], counts['on_another_release']) == (1, 0), (told, counts)
+        assert 'a store of later' in told['t61']['why'] and (counts['down'], counts['on_another_release']) == (1, 0), (told, counts)
         assert alerts(h, 'did not open') == [(1, 'open')], alerts(h, 'did not open')
         x.j.admit('And now [fixture:reply=here]', topic=60)
         wait('it answers', lambda: posts(x, 60, 'here'), 30)
@@ -596,21 +530,6 @@ def u20():
         report('U20 a crossing while the opener looks is no failure of it', {'code': look.returncode})
 
 
-def u21():
-    with host() as (x, h):
-        topics(x, h, 60)
-        old = pins(h, 't60')
-        h.used('core-two')
-        ran, way = pid(h, 't60'), h.state / 'daimon-t60/before-current.new'
-        way.write_text('in the way')
-        kept_not = cross(h, 't60')
-        assert kept_not[0] == 1 and 'FileExistsError' in kept_not[1] and pid(h, 't60') == ran and h.running('t60') and files(h, 't60') == old, kept_not
-        way.unlink()
-        done = wait('it is idle', lambda: (said := cross(h, 't60'))[0] != 3 and said, 60)
-        assert done[0] == 0 and runs_in(h, 't60') == ('core-two', 'core-two'), done
-        report('U21 the first crossing stops nothing before it has kept the files', {'said': kept_not[1].splitlines()[-1]})
-
-
 def u22():
     def opens():
         return subprocess.Popen(['/bin/bash', str(h.releases / 'current/scripts/topic/deploy-topic.sh'), '--open', 't60'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=h.env)
@@ -659,79 +578,6 @@ def u23():
         report('U23 what counts the starts keeps no Topic down', {'starts': len(record(h, 't60')['starts']['at'])})
 
 
-def told_to_end(p, whole=False):
-    (os.killpg if whole else os.kill)(p.pid, signal.SIGTERM)
-    said = p.communicate(timeout=200)[0]
-    return p.returncode, said
-
-
-def u24():
-    with host() as (x, h):
-        topics(x, h, 60)
-        old = pins(h, 't60')
-        h.used('core-two')
-        look, asked = x.root / 'tools/unfinished.py', h.home / 'asked'
-        ran, out = (pid(h, 't60'), pid(h, 't60-relay')), {}
-        for what, whole in (('who asked', False), ('its stop too', True)):
-            asked.unlink(missing_ok=True)
-            look.write_text(f'import pathlib, time\npathlib.Path({str(asked)!r}).touch()\ntime.sleep(4)\nprint(1)\n')
-            p = first_crossing(h, 't60')
-            wait('it looks', asked.exists, 30)
-            code, out[what] = told_to_end(p, whole)
-            time.sleep(5)
-            assert code and 'nothing was changed' in out[what] and files(h, 't60') == old and not (h.state / 'daimon-t60/before-current').exists(), (what, code, out)
-            assert ran == (pid(h, 't60'), pid(h, 't60-relay')) and h.running('t60'), (what, 'it was stopped', out)
-        look.write_text('print(0)\n')
-        h.slow('cp', '5')
-        p = first_crossing(h, 't60')
-        wait('it copies', lambda: list((h.state / 'daimon-t60').glob('copying-*')), 60)
-        code, out['after its stop'] = told_to_end(p)
-        h.slow('cp', None)
-        assert code == 1 and runs_in(h, 't60') == ('core-one', 'core-one') and files(h, 't60') == old, (code, out)
-        wait('it runs as before', lambda: h.health('t60'), 30)
-        x.j.admit('And now [fixture:reply=still here]', topic=60)
-        wait('it answers', lambda: posts(x, 60, 'still here'), 40)
-        report('U24 told to end before the stop it changes nothing, after it the Topic is put back', {k: v.splitlines()[-1] for k, v in out.items()})
-
-
-def u25():
-    with host() as (x, h):
-        h.entry['core']['turn_deadline_ms'] = 120000
-        h.model()
-        topics(x, h, 60)
-        pins(h, 't60')
-        h.used('core-two')
-        p = first_crossing(h, 't60')
-        wait('the new one runs', lambda: (h.health('t60') or {}).get('release', {}).get('running') == 'core-two', 60)
-        x.j.admit('Long work [fixture:slow=45000,reply=the long work is done]', topic=60)
-        wait('at work', lambda: any(t['state'] == 'running' for t in seen(h, 't60')['turns']), 20)
-        ran = pid(h, 't60')
-        code, said = told_to_end(p)
-        assert code == 3 and 'work in hand' in said and pid(h, 't60') == ran, (code, said)
-        wait('it ends', lambda: posts(x, 60, 'the long work is done'), 60)
-        again = cross(h, 't60')
-        assert again[0] == 0 and pid(h, 't60') == ran and runs_in(h, 't60') == ('core-two', 'core-two'), again
-        time.sleep(2)
-        assert len(posts(x, 60, 'the long work is done')) == 1 and not posts(x, 60, 'cannot confirm')
-        report('U25 what the new release has taken is not cut by whoever ends the crossing', {'said': said.splitlines()[-1]})
-
-
-def u26():
-    with host() as (x, h):
-        topics(x, h, 61)
-        old, fails = pins(h, 't61'), h.home / 'units/fails'
-        h.instead('core-two', f'[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && {{ echo stop >{fails}; exit 1; }}')
-        h.used('core-two')
-        left = cross(h, 't61')
-        now = files(h, 't61')
-        assert left[0] == 5 and 'not known' in left[1] and not {now[0], *now[2:]} & {*old}, left
-        (h.releases / 'core-two/bin/daimon-entry').write_text((h.releases / 'core-two/bin/daimon-entry').read_text().replace(f'echo stop >{fails};', ''))
-        fails.unlink()
-        done = cross(h, 't61')
-        assert done[0] == 1 and 'core-one runs' in done[1] and runs_in(h, 't61') == ('core-one', 'core-one') and files(h, 't61') == old, done
-        report('U26 no file is put back under a unit that did not stop, and run again it is', {'said': left[1].splitlines()[-1]})
-
-
 def u27():
     with host() as (x, h):
         topics(x, h, 62)
@@ -751,11 +597,9 @@ def u27():
         for unit in ('t62-relay', 't62'):
             os.kill(pid(h, unit), signal.SIGKILL)
         wait('it is started again', lambda: pid(h, 't62') != ran and h.health('t62'), 30)
-        assert runs_in(h, 't62') == ('core-one', 'core-one'), runs_in(h, 't62')
+        assert runs_in(h, 't62') == ('core-one', 'core-one') and status(h)[1]['files_that_name_a_release'] == 3, (runs_in(h, 't62'), status(h))
         x.j.admit('And now [fixture:reply=still here]', topic=62)
         wait('it answers', lambda: posts(x, 62, 'still here'), 40)
-        there = wait('it is idle', lambda: (said := cross(h, 't62'))[0] != 3 and said, 60)
-        assert there[0] == 0 and runs_in(h, 't62') == ('core-two', 'core-two'), there
         report('U27 started again before its crossing, one whose units named `current` runs the release of its files', {'units': 2})
 
 
@@ -828,29 +672,108 @@ def u18():
         report('U18 a release that had opened and keeps ending is alerted, once', {'starts': len(kept['starts']['at'])})
 
 
-def u19():
+def u28():
     with host() as (x, h):
         topics(x, h, 61)
-        pins(h, 't61')
-        h.instead('core-two', OPENED_NOT + '\n[ "$1" = rollback-check ] && { echo \'{"ok": false, "blockers": ["a store of later"], "notes": []}\'; exit 1; }')
+        h.instead('core-two', OPENED_NOT)
         h.used('core-two')
-        left = wait('it is idle', lambda: (said := cross(h, 't61'))[0] != 3 and said, 60)
-        assert left[0] == 1 and 'STOPPED' in left[1], left
+        wait('it is tried', lambda: (record(h, 't61').get('trying') or {}).get('tries'), 60)
+        x.j.admit('And now [fixture:reply=once it is free]', topic=61)
+        # No entry of it lives from here on: whoever asks finds its store held.
+        with contextlib.closing(rw.sqlite3.connect(h.state / 'daimon-t61/core/core.sqlite', timeout=30, isolation_level=None)) as held:
+            held.execute('PRAGMA locking_mode=EXCLUSIVE')
+            held.execute('BEGIN EXCLUSIVE')
+            wait('it is not known, five times in a row', lambda: (record(h, 't61').get('silent') or {}).get('times', 0) >= 5, 420)
+            wait('one alert', lambda: alerts(h, 'times in a row'), 60)
+            kept = record(h, 't61')
+            told, counts = status(h)
+            [post] = posts(x, 61, 'I cannot start')
+            [alert] = {v['summary'] for v in map(json.loads, h.alerts.read_text().splitlines()) if 'times in a row' in v['summary']}
+            assert 'The person was told' in alert and 'daimon-release use' in alert, alert
+            seen_ = {'down': counts['down'], 'refused': 'refused' in kept, 'why': 'locked' in kept['silent']['why'], 'told': kept['silent']['told'],
+                     'says': 'The person was told' in told['t61']['why'], 'alerts': alerts(h, 'times in a row'), 'answers': len(posts(x, 61, 'once it is free'))}
+            assert seen_ == {'down': 1, 'refused': False, 'why': True, 'told': True, 'says': True, 'alerts': [(1, 'open')], 'answers': 0}, (seen_, told, post)
+            held.execute('ROLLBACK')
+        wait('it goes on in the one before', lambda: (h.health('t61') or {}).get('release', {}).get('did_not_open'), 120)
+        wait('it answers', lambda: posts(x, 61, 'once it is free'), 40)
+        wait('what was said is over once it is seen open', lambda: 'said' not in record(h, 't61'), 60)
+        after = {'answers': len(posts(x, 61, 'once it is free')), 'told': len(posts(x, 61, 'I cannot start')), 'ran': record(h, 't61')['ran'], 'silent': 'silent' in record(h, 't61')}
+        assert after == {'answers': 1, 'told': 1, 'ran': 'core-one', 'silent': False}, after
+        report('U28 a busy store is not known: the Topic is told once, is not left stopped, and opens when it is free', {**seen_, **after})
+
+
+def u29():
+    with host() as (x, h):
+        quick(h)
+        topics(x, h, 61)
+        h.instead('core-two', OPENED_NOT)
+        adapter, away = (h.releases / 'core-one/bin' / n for n in ('daimon-reference-adapter', 'away'))
+        h.used('core-two')
+        wait('it is tried', lambda: (record(h, 't61').get('trying') or {}).get('tries'), 60)
+        x.j.admit('And now [fixture:reply=with its adapter]', topic=61)
+        adapter.rename(away)
+        nobody(h, 't61')
+        wait('one alert', lambda: alerts(h, 'did not open'), 30)
+        wait('it is asked again', lambda: record(h, 't61')['silent']['times'] >= 3, 120)
         told, counts = status(h)
-        assert (counts['topics'], counts['stopped']) == (1, 1) and 'did not open' in told['t61']['why'], (told, counts)
-        h.systemctl('start', 'daimon-t61')
-        time.sleep(3)
-        assert not h.running('t61'), 'it was started in silence'
-        (h.releases / 'core-two/bin/the-daimon-entry').replace(h.releases / 'core-two/bin/daimon-entry')
-        h.sums('core-two')
-        done = cross(h, 't61')
-        assert done[0] == 0 and crossed(h, 't61', 'core-two') and status(h)[1]['stopped'] == 0, done
-        x.j.admit('And now [fixture:reply=here again]', topic=61)
-        wait('it answers', lambda: posts(x, 61, 'here again'), 40)
-        report('U19 one that the first crossing leaves stopped is counted, and crosses when it can', {'why': told['t61']['why']})
+        [post] = posts(x, 61, 'I cannot attend')
+        assert 'which it does not have' in told['t61']['why'] and 'bin/' not in post, (told, post)
+        assert counts['down'] == 1 and alerts(h, 'did not open') == [(1, 'open')], (counts, alerts(h, 'did not open'))
+        away.rename(adapter)
+        wait('it opens by itself', lambda: (h.health('t61') or {}).get('release', {}).get('did_not_open'), 60)
+        wait('it answers', lambda: posts(x, 61, 'with its adapter'), 40)
+        time.sleep(8)  # a look of its alerts, and more: what it says is still so
+        assert alerts(h, 'did not open') == [(1, 'open')], alerts(h, 'did not open')
+        # The same with a list of servers that is cut: it cannot be judged, and nobody says a no of it.
+        listed = h.state / 'daimon-t61/mcp-servers.json'
+        whole = listed.read_text()
+        listed.write_text('{"mcpServers": {"x": {"command": "{release}/bin/daimon-en')
+        kept = record(h, 't61')
+        kept.pop('refused')
+        (h.state / 'daimon-t61/release.json').write_text(json.dumps({**kept, 'ran': 'core-two', 'trying': {'release': 'core-two', 'since': set_at(h), 'tries': 3}}))
+        os.kill(pid(h, 't61'), signal.SIGKILL)
+        cut = wait('it is not known', lambda: (last := record(h, 't61').get('silent') or {}).get('times', 0) >= 2 and last, 60)
+        assert cut['no'] is False and 'mcp-servers.json' in cut['why'], cut
+        listed.write_text(whole)
+        wait('it opens by itself again', lambda: 'silent' not in record(h, 't61') and h.health('t61'), 60)
+        x.j.admit('And after [fixture:reply=whole again]', topic=61)
+        wait('it answers again', lambda: posts(x, 61, 'whole again'), 40)
+        after = {'answers': len(posts(x, 61, 'with its adapter')), 'told': len(posts(x, 61, 'I cannot attend'))}
+        assert after == {'answers': 1, 'told': 1}, after
+        report('U29 a proved no is said once and asked again, and the Topic opens by itself', {'why': told['t61']['why'], **after, 'cut': cut['why']})
 
 
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23, 'U24': u24, 'U25': u25, 'U26': u26, 'U27': u27}
+def u30():
+    with host() as (x, h):
+        topics(x, h, 60, 61, 62, 63)
+        assert h.do('close', 't63').returncode == 0, h.said[-1]
+        # Each has one message that its harness was not given yet: it is queued.
+        ran = {n: pid(h, n) for n in ('t60', 't61', 't62')}
+        for n in (60, 61, 62):
+            x.j.admit(f'Old work [fixture:slow_prepare=12000,reply=old {n}]', topic=n)
+            wait('it is queued', lambda: owed(h.state / f'daimon-t{n}/core/core.sqlite')['not_taken'], 30)
+            if n == 61:
+                x.j.admit('/stop', topic=61)
+                time.sleep(3)
+                closes = h.do('close', 't61').returncode
+            if n == 62:  # it falls, with what would start it again
+                for unit in ('t62.main', 't62'):
+                    os.killpg(pid(h, unit), signal.SIGKILL)
+            else:
+                h.systemctl('stop', f'daimon-t{n}')
+        wait('all three are opened', lambda: all(h.health(n) and pid(h, n) != ran[n] for n in ran), 120)
+        for n in (60, 62):
+            wait('it does its old work', lambda: posts(x, n, f'old {n}'), 60)
+        time.sleep(15)  # longer than it takes to be given
+        stopped = [len(posts(x, 61, 'old 61')), owed(h.state / 'daimon-t61/core/core.sqlite')['not_taken']]
+        x.j.admit('/resume', topic=61)
+        wait('it does it then', lambda: posts(x, 61, 'old 61'), 60)
+        counts = {'stopped': stopped, 'closes': closes, 'closed_runs': h.running('t63'), 'answers': [len(posts(x, n, f'old {n}')) for n in (60, 61, 62)]}
+        assert counts == {'stopped': [0, 1], 'closes': 3, 'closed_runs': False, 'answers': [1, 1, 1]}, counts
+        report('U30 what is down with old work is opened again, and only a Stop holds its turns', counts)
+
+
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U20': u20, 'U22': u22, 'U23': u23, 'U27': u27, 'U28': u28, 'U29': u29, 'U30': u30}
 
 if __name__ == '__main__':
     run_cases(CASES, 4)

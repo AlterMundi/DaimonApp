@@ -1,4 +1,3 @@
-scripts/topic/first-crossing.py
 scripts/topic/start-topic
 scripts/topic/daimon-release
 scripts/topic/releases.py

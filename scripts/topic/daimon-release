@@ -148,8 +148,9 @@ def look(topic):
     refused = kept.get('refused') if releases.names(kept.get('refused'), now) else None
     active = ctl('show', '-p', 'ActiveState', '--value', at.name)
     if active in ('inactive', 'failed'):
-        if refused:
-            return {**value, 'state': 'did not open, and is stopped', 'why': refused['why']}
+        # `stopped` is of a launcher from before, which left the Topic so whatever `current` is since: nothing starts it.
+        if refused or (refused := kept.get('refused') or {}).get('stopped'):
+            return {**value, 'state': 'down: it did not open', 'why': refused['why']}
         if not (releases.UNITS / f'{at.name}.service').exists():
             return {**value, 'state': 'down: it has no units', 'why': 'whoever opens it could not (open_topic.py status)'}
         # One that is closed (deploy-topic.sh --close) does not start with the host either.
@@ -159,7 +160,10 @@ def look(topic):
         with urllib.request.urlopen(f'http://{address}/v1/health', timeout=10) as answer:
             of = json.load(answer).get('release') or {}
     except (OSError, ValueError, KeyError):
-        return {**value, 'state': 'down: it does not answer', 'trying': kept.get('trying')}
+        silent = kept.get('silent')
+        why = silent and (('' if silent['no'] else f'which release can take it is not known, {silent["times"]} times in a row: ') +
+                          f'{silent["why"]}. {releases.TOLD[silent["told"]]}')
+        return {**value, 'state': 'down: no release can take it, and it is asked again' if silent and silent['no'] else 'down: it does not answer', 'why': why, 'trying': kept.get('trying')}
     value['running'] = of.get('running')
     if refused or of.get('did_not_open'):
         refused = refused or of['did_not_open']
@@ -181,7 +185,6 @@ def status(as_json):
         'on_another_release': sum(t.get('running', release) != release for t in found),
         'did_not_open': sum('did not open' in t['state'] for t in found),
         'down': sum(t['state'].startswith('down') for t in found),
-        'stopped': sum('is stopped' in t['state'] for t in found),
         'files_that_name_a_release': sum(len(t.get('names_a_release', [])) for t in found)}
     if as_json:
         print(json.dumps({'current': release, 'since': since, 'counts': counts, 'topics': found}, ensure_ascii=False))
