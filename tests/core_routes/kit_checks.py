@@ -317,7 +317,7 @@ K110 The subagents of a conversation are given its project, each time one
 K111 A turn that outlives its core is told the truth by its tools: of a call that
     was sent, that it may have been done; of one made later, that it was not, and
     that no other is answered in that turn.
-K112 A move that the harness never confirms is said, on every route, and the
+K114 A move that the harness never confirms is said, on every route, and the
     session goes on where it was. Where it cannot open there either, that is said
     too and nothing is served until it can. A worker killed in the middle of one
     loses no history.
@@ -5166,7 +5166,7 @@ def unmoved(route, then):
         assert not any(e['event'] == 'relocated' for e in a.seen), a.seen
 
 
-def k112():
+def k114():
     cases = [(r, then) for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-goose', 'acp-antigravity', 'acp-muse')
              for then in ('there', 'nowhere', 'killed')]
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
@@ -5320,7 +5320,7 @@ def main():
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
-                     ('K112 a move that is not confirmed is said, and the session serves where it was', k112),
+                     ('K114 a move that is not confirmed is said, and the session serves where it was', k114),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
                      *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",
