@@ -26,6 +26,21 @@ accepted. A message relayed from another conversation (the general routing it
 to a topic) keeps its status where the human wrote it. The independent
 observer's projection still counts every message without a status.
 
+One that needs no status any more (superseded, or answered since) is settled by
+the owner, on the owner socket, with a reason:
+
+    daimon-gateway --control CONFIG input silent list
+    daimon-gateway --control CONFIG input silent settle INSTRUCTION REASON
+
+It stops counting; nothing is sent, its delivery stays as it is and no status is
+recorded as shown. `input delivery` gives the reason and the time under
+`silence_settled`. One that is unknown, on its way, served or already told is
+refused; a repeat keeps the first reason. Age never settles one.
+
+Until 28 December 2026 enough inputs between sessions hid the person's messages
+from the supervisor. What it had missed until a day before its first start with
+that repaired gets no line weeks late: it stays counted until it is settled.
+
 Each human message has at most one status line. The first notice for a
 message is a reply to it and its Telegram message is retained
 (`original_status_lines`); every later notice for the same message (a held

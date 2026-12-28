@@ -438,6 +438,7 @@ const RULES: &[(&str, Class, &str)] = &[
     ("topic_projection_turns", R, "local_turn IN @TURNS"),
     ("original_status_lines", R, ""),
     ("original_supervision_status", R, "instruction IN @INSTR"),
+    ("original_silence_settled", R, "instruction IN @INSTR"),
     ("telegram_acceptance_reactions", R, ""),
     ("telegram_reaction_lifecycle", R, ""),
     ("telegram_reaction_settlements", R, "local_turn IN @TURNS"),

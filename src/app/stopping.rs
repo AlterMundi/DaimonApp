@@ -36,6 +36,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input late-originals ")
         || args.starts_with("input retire-unsent ")
         || args.starts_with("input circuit ")
+        || args.starts_with("input silent ")
         || args.starts_with("input reconcile-claude-sdk-abort ")
         || args.starts_with("input reconcile-claude-sdk-quota ")
         || args.starts_with("input reconcile-claude-console-quota ")
@@ -779,6 +780,9 @@ pub(super) async fn command(
             return boxed(|| super::silence::check_command(app, topic)).await;
         }
         return super::silence::command(app, selected);
+    }
+    if let Some(selected) = args.strip_prefix("input silent ") {
+        return super::silence::silent_command(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("input retire-unsent ") {
         let id = Uuid::parse_str(selected)?.to_string();
