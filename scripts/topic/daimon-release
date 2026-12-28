@@ -6,7 +6,8 @@
                               before its crossing, it runs what it ran. One that the Gateway here does not carry is refused.
                               While the person has everything paused, a Topic does not cross to a
                               release that would go on: it does when that ends, and this says until when
-daimon-release use none        none serves, as before the first one. Refused while there is a Topic
+daimon-release use none        none serves, as before the first one. Refused while there is a Topic. Only one act that chooses a core or the Gateway
+                              goes on at a time: another one is refused
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 daimon-release close-projects TOPIC REASON  closes what is open for projects in one Topic, for what does not end or cannot be waited for, and starts it on the release
@@ -119,8 +120,10 @@ def reads_pause():
 
 
 def use(release):
-    lock = open(releases.RELEASES / 'use.lock', 'a')  # noqa: SIM115 - held until this process ends
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        lock = releases.alone()  # noqa: F841 - held until this process ends
+    except OSError as e:
+        sys.exit(f'{e}. Nothing changed')
     if release == 'none':
         return use_none()
     try:

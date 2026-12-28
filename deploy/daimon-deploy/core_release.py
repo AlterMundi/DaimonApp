@@ -5,10 +5,12 @@
   core_release.py ready RELEASES GATEWAYS NAME|none     whether NAME could serve now; read only
   core_release.py use RELEASES GATEWAYS NAME|none       `daimon-release use`; the way back is the same with the one before, or `none`
   core_release.py under RELEASES GATEWAYS TAG           whether the Gateway TAG carries every release that a Topic here follows or runs
+  core_release.py lock RELEASES GATEWAYS                the place of the lock of all of these is made
   core_release.py status RELEASES GATEWAYS              what is there, what serves, and what each release still has
 
 GATEWAYS is the folder of the releases of the Gateway in this body. A new core with an earlier Gateway is the one state that never is: the
 core goes up after the Gateway, which `daimon-release use` asks for itself, and the Gateway goes down after the core, which `under` tells.
+One act at a time chooses a core or the Gateway of a body, from its first look to its last effect (`choosing`).
 
 One installer for every body: daimon_deploy.py runs it here and fleet_body.py runs it inside a fleet body, always as the user whose Topics
 follow RELEASES/current (scripts/topic/releases.py) and never as root. It moves no conversation, writes no entry and starts no unit: with
@@ -60,6 +62,10 @@ TOPIC = Path(__file__).resolve().parents[2] / "scripts/topic"  # of this very re
 
 class Refused(Exception):
     """What was asked was not done, and why. What serves is what `serving` says."""
+
+
+class Busy(Refused):
+    code = 73  # EXIT_LOCKED of daimon_deploy.py
 
 
 def sha256(path):
@@ -293,6 +299,26 @@ def _name(name):
         raise Refused(f"{name!r} is no name of a core release")
 
 
+@contextlib.contextmanager
+def choosing(releases):
+    """The one lock of whoever chooses a core or the Gateway here (scripts/topic/releases.py `alone`), whose number is yielded. Within it, the same
+    asked again by this process or by a child that was given the file (`pass_fds`) is within it too."""
+    of = topics_of(TOPIC / "releases.py", releases)
+    try:
+        lock = of.alone()
+    except OSError as error:
+        raise (Busy if type(error) is of.Busy else Refused)(str(error)) from None
+    if os.environ.get(of.LOCK_FD):
+        yield lock.fileno()
+        return
+    os.environ[of.LOCK_FD] = str(lock.fileno())
+    try:
+        yield lock.fileno()
+    finally:
+        del os.environ[of.LOCK_FD]
+        lock.close()
+
+
 def beside(releases, gateways):
     """RELEASES/gateway, by which `daimon-release use` finds the Gateway of this body."""
     link = releases / "gateway"
@@ -303,9 +329,9 @@ def beside(releases, gateways):
 
 
 def install(releases, gateways, name, digest, archive):
-    """Puts the package beside the releases of this user. Nothing that runs changes. Again, it checks what is there. It says why it could not
+    """Puts the package beside the releases of this user. Nothing that runs changes. Again, it checks what is there, and reads no package. It says why it could not
     serve yet, which is no failure: the Gateway goes up first."""
-    releases, archive = Path(releases), Path(archive)
+    releases = Path(releases)
     if os.geteuid() == 0:
         raise Refused("the core is installed by the user whose Topics follow it, not by root")
     _name(name)
@@ -348,9 +374,9 @@ def ready(releases, name):
     return {"name": name, "live_files": files}
 
 
-def _release(releases, *args):
+def _release(releases, *args, lock=None):
     """daimon-release of this release of the tool, and not of the one that serves, which can be from before a rule of now."""
-    return subprocess.run([sys.executable, "-B", str(TOPIC / "daimon-release"), *args], capture_output=True, text=True,
+    return subprocess.run([sys.executable, "-B", str(TOPIC / "daimon-release"), *args], capture_output=True, text=True, pass_fds=(lock,) if lock else (),
                           env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "DAIMON_CORE_RELEASES": str(Path(releases).resolve())})
 
 
@@ -359,60 +385,75 @@ def use(releases, gateways, name):
     releases = Path(releases)
     if os.geteuid() == 0:
         raise Refused("what serves is chosen by the user whose Topics follow it, not by root")
-    beside(releases, gateways)
-    before = serving(releases)
-    if (before or NONE) == name:
-        return {"name": before, "used": "already", "before": before}
-    ready(releases, name)
-    done = _release(releases, "use", name)
-    said = (done.stdout + done.stderr).strip()[-2000:]
-    if (serving(releases) or NONE) != name:
-        raise Refused(said or f"daimon-release ended with {done.returncode}")
-    return {"name": serving(releases), "used": "new", "before": before, "said": said}
+    with choosing(releases) as lock:
+        beside(releases, gateways)
+        before = serving(releases)
+        if (before or NONE) == name:
+            return {"name": before, "used": "already", "before": before}
+        ready(releases, name)
+        done = _release(releases, "use", name, lock=lock)
+        said = (done.stdout + done.stderr).strip()[-2000:]
+        if (serving(releases) or NONE) != name:
+            raise Refused(said or f"daimon-release ended with {done.returncode}")
+        return {"name": serving(releases), "used": "new", "before": before, "said": said}
+
+
+UNKNOWN = "what it runs is not known"
 
 
 def runs(releases):
-    """{release: the Topics that run it, or that would when they start}, and `current` in its place. One of which that is not known is of None."""
-    now = serving(releases)
+    """{release: the Topics that run it, or that can start it by themselves}, and `current` in its place; under UNKNOWN those of which that cannot be
+    said now. A Topic runs one release and can go back to the one that opened there last, or try again the one that is being tried: all of them count.
+    One that is down starts by the start-topic of `current`: where that one asks what the Gateway carries, it starts none past it, and counts for
+    nothing."""
+    releases, now = Path(releases), serving(releases)
     found = {now: []} if now else {}
     of = topics_of(TOPIC / "releases.py", releases)
-    topics = dict(of.topics())
-    if not topics:
-        return found
-    done = _release(releases, "status", "--json")
-    try:
-        said = {t["topic"]: t for t in json.loads(done.stdout)["topics"]}
-    except (ValueError, KeyError):
-        raise Refused(f"what the Topics run is not known: {(done.stderr or done.stdout).strip()[-300:]}") from None
-    for name, at in topics.items():
-        topic = said.get(name, {})
-        release = topic.get("running")
-        if not release:  # it is down or closed: it starts with `current`, or with the last one that opened there
+    known = dict(of.topics())
+    # Also one that opens for the first time now, which no list has: its unit runs.
+    topics = [(at.name.removeprefix("daimon-"), at) for at in (p.parent for p in sorted(of.STATE.glob("daimon-*/entry.json")))]
+    asks = now and "past_the_gateway" in (releases / now / "scripts/topic/start-topic").read_text()
+    states = {name: of.state(at.name) for name, at in topics}  # first: one that starts after this reads GATEWAYS/next
+    topics, said = [(name, at) for name, at in topics if name in known or states[name] != "down"], {}
+    if set(states.values()) - {"down"}:
+        done = _release(releases, "status", "--json")
+        try:
+            said = {t["topic"]: t.get("running") for t in json.loads(done.stdout)["topics"]}
+        except (ValueError, KeyError):
+            raise Refused(f"what the Topics run is not known: {(done.stderr or done.stdout).strip()[-300:]}") from None
+    for name, at in topics:
+        if states[name] == "down" and asks and not any(of.pinned(p.read_text()) for p in of.files(name, at)):
+            continue
+        try:
             kept = of.record(at)
-            release = kept.get("opened") if kept.get("refused") or (now and of.not_taken(now, at)) else now
-        found.setdefault(release, []).append(name)
+            can = {said.get(name), kept.get("opened"), kept.get("ran"), (kept.get("trying") or {}).get("release")}
+            can |= {of.pinned(p.read_text()) for p in of.files(name, at)}
+        except (OSError, ValueError, AttributeError):
+            can = {UNKNOWN}
+        if states[name] != "down" and not said.get(name):
+            can.add(UNKNOWN)
+        for release in can - {None}:
+            found.setdefault(release, []).append(name)
     return found
 
 
 def under(releases, gateways, tag):
-    """Refuses while there is a release here that the Gateway TAG does not carry. Whoever asks wrote GATEWAYS/next before: a `use` that goes on now
-    is waited for, and a later one reads that link."""
+    """Refuses while there is a release here that the Gateway TAG does not carry. Whoever asks holds `choosing` until TAG serves, and wrote TAG in
+    GATEWAYS/next before."""
     releases = Path(releases)
     if not releases.is_dir():
         return {"under": tag}
-    beside(releases, gateways)
-    with open(releases / "use.lock", "a") as lock:  # of daimon-release
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    of = topics_of(TOPIC / "releases.py", releases)
-    carried, worked = of.carried(Path(gateways) / tag), Path(gateways) / "current"
-    if worked.is_symlink() and of.carried(worked) <= carried:
-        return {"under": tag}  # up: it carries all that the one that works does
-    found = runs(releases)
-    if past := {release: topics for release, topics in found.items() if release not in carried}:
-        raise Refused(f"{tag} is of before what is here, or not known to carry it: " + "; ".join(
-            f"{release or 'a release that is not known'}: {len(topics)} Topics{' (' + ', '.join(topics[:5]) + ')' if topics else ''}"
-            f"{', and it is the one that serves' if release and release == serving(releases) else ''}" for release, topics in past.items()))
-    return {"under": tag}
+    with choosing(releases):
+        beside(releases, gateways)
+        carried, worked = topics_of(TOPIC / "releases.py", releases).carried, Path(gateways) / "current"
+        carries = carried(Path(gateways) / tag)
+        if worked.is_symlink() and carried(worked) <= carries:
+            return {"under": tag}  # up: it carries all that the one that works does
+        if past := {release: topics for release, topics in runs(releases).items() if release not in carries}:
+            raise Refused(f"{tag} is of before what is here, or not known to carry it: " + "; ".join(
+                f"{release}: {len(topics)} Topics{' (' + ', '.join(topics[:5]) + ')' if topics else ''}"
+                f"{', and it is the one that serves' if release == serving(releases) else ''}" for release, topics in past.items()))
+        return {"under": tag}
 
 
 def status(releases):
@@ -437,6 +478,9 @@ def main(argv):
                 out = use(releases, gateways, name)
             case ["under", releases, gateways, tag]:
                 out = under(releases, gateways, tag)
+            case ["lock", releases, _]:
+                with choosing(releases):
+                    out = {}
             case ["status", releases, _]:
                 out = status(releases)
             case _:

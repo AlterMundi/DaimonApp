@@ -69,6 +69,45 @@ class Case(unittest.TestCase):
         with mock.patch.object(start, 'say'):
             return start.choose(self.at, releases.current())
 
+    def test_none_starts_that_the_gateway_does_not_carry(self):
+        """The Gateway went down since core-new opened here: it is not gone back to, whatever happens to the one that is tried."""
+        for tag, commits in (('g-1', ['old']), ('g-2', ['new', 'old'])):
+            (self.root / 'gateways' / tag).mkdir(parents=True)
+            (self.root / 'gateways' / tag / 'release.json').write_text(releases.json.dumps({'commit': commits[0]}))
+            (self.root / 'gateways' / tag / 'holds').write_text('\n'.join(commits))
+        (self.root / 'gateway').symlink_to(self.root / 'gateways')
+        up, going = self.root / 'gateways/current', self.root / 'gateways/next'
+        up.symlink_to('g-1')
+        opened = {'opened': 'core-new', 'ran': 'core-new'}
+        releases.keep(self.at, opened)
+        self.assertEqual([self.chosen() for _ in range(3)], ['core-old'] * 3)
+        for _ in range(2):
+            with self.assertRaisesRegex(start.Nobody, 'g-1 is of before core-new.*3 tries'):
+                self.chosen()
+        self.assertEqual(start.serving({**opened}, releases.current()), 'core-old')
+        releases.keep(self.at, {**opened, 'refused': {'release': 'core-old', 'since': 100, 'why': 'w'}})  # refused while the later Gateway served
+        self.assertEqual(self.chosen(), 'core-old')
+        # With the later Gateway it is gone back to, unless one that is on its way or could still be started does not carry it.
+        up.unlink()
+        up.symlink_to('g-2')
+        releases.keep(self.at, {**opened, 'refused': {'release': 'core-old', 'since': 100, 'why': 'w'}})
+        self.assertEqual(self.chosen(), 'core-new')
+        going.write_text('g-2\ng-1\n')
+        self.assertEqual(self.chosen(), 'core-old')
+        # `current` of a selector that did not ask: the one before goes on.
+        up.unlink()
+        up.symlink_to('g-1')
+        going.unlink()
+        self.points('core-new', 200)
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        self.assertEqual([self.chosen(), self.chosen()], ['core-old'] * 2)
+        releases.keep(self.at, opened)  # it runs it already: that is not of here to end
+        self.assertEqual(self.chosen(), 'core-new')
+        # What cannot be read is not known, and nothing is chosen by it.
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        (self.root / 'gateways/g-1/release.json').unlink()
+        self.assertRaises(releases.Silent, self.chosen)
+
     def test_a_file_names_no_release_and_is_not_changed_twice(self):
         entry = f'{{"adapter": {{"program": "{self.root}/core-old/bin/a", "args": ["{self.root}/current/x"]}}, "dir": "/s/core"}}'
         for text in (UNIT.format(r=self.root), RELAY.format(r=self.root), entry):

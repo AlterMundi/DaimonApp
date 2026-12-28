@@ -42,6 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core_release  # noqa: E402  (beside this file in every release)
 
 HERE = Path(__file__).resolve().parent
+UNITS = Path.home() / ".config/systemd/user"
+GATEWAY_DROPIN = "zzzzzzzzzzzzz-daimon-deploy-gateway.conf"
 CONFIG = Path(os.environ.get("DAIMON_DEPLOY_CONFIG", "~/.config/daimon-deploy/daimon-deploy.toml")).expanduser()
 TAG_RE = re.compile(r"^gateway-(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$")
 PLACEHOLDER = "@RELEASE@"
@@ -97,10 +99,10 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
-def run(argv, *, check=True, env=None, timeout=None, cwd=None, capture=True):
+def run(argv, *, check=True, env=None, timeout=None, cwd=None, capture=True, pass_fds=()):
     merged = dict(os.environ, **(env or {}))
     result = subprocess.run([str(a) for a in argv], capture_output=capture, text=True, env=merged,
-                            timeout=timeout, cwd=cwd)
+                            timeout=timeout, cwd=cwd, pass_fds=pass_fds)
     if check and result.returncode:
         tail = ((result.stderr or "") + (result.stdout or ""))[-1500:] if capture else ""
         raise Refused(f"{Path(str(argv[0])).name} {' '.join(map(str, argv[1:3]))} failed ({result.returncode}): {tail}")
@@ -193,6 +195,9 @@ def refuse_inside(unit):
 
 # ---------------------------------------------------------------- lock + operator record
 
+HELD = []  # the numbers of the locks of this act, which the selector gets too: a dead parent does not free what its child can still change
+
+
 @contextlib.contextmanager
 def component_lock(releases, component, action, extra_locks=()):
     """One lock per component and host; legacy coordinator locks are held too."""
@@ -200,7 +205,13 @@ def component_lock(releases, component, action, extra_locks=()):
     releases.mkdir(parents=True, exist_ok=True)
     handles = []
     try:
-        for path in [releases / ".deploy.lock", *map(Path, extra_locks)]:
+        of = core_release.topics_of(core_release.TOPIC / "releases.py", releases)
+        try:
+            before = of.lock_place(releases / ".deploy.lock")
+        except of.Busy as error:
+            raise Refused(f"{error} (operator record: {read_json(releases / 'operator.json')})", EXIT_LOCKED) from None
+        handles += [before] if before else []
+        for path in [releases / ".deploy.lock/held", *map(Path, extra_locks)]:
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = open(path, "a")
             try:
@@ -215,9 +226,12 @@ def component_lock(releases, component, action, extra_locks=()):
                   "cgroup": Path("/proc/self/cgroup").read_text().strip().split("::")[-1],
                   "started_at": now_iso()}
         write_json(releases / "operator.json", record)
+        HELD.extend(h.fileno() for h in handles)
         yield record
     finally:
         for handle in reversed(handles):
+            with contextlib.suppress(ValueError):
+                HELD.remove(handle.fileno())
             handle.close()
 
 
@@ -319,6 +333,14 @@ def set_link(releases, name, target):
     temporary.unlink(missing_ok=True)
     temporary.symlink_to(Path(target))
     os.replace(temporary, link)
+
+
+def going(releases):
+    """The tags of RELEASES/next: the one that a change goes to until it is at its end, and the others that could still be started then."""
+    try:
+        return (Path(releases) / "next").read_text().split()
+    except FileNotFoundError:
+        return []
 
 
 def render(text, release):
@@ -610,7 +632,7 @@ def repoint_console_adapters(consoles, releases, release):
 
 
 def gc_plan(releases, keep_extra=(), consoles=None):
-    keep = {p.name for p in (link_target(releases, name) for name in ("current", "previous", "next")) if p}
+    keep = {p.name for p in (link_target(releases, name) for name in ("current", "previous")) if p} | set(going(releases))
     keep |= set(keep_extra) | referenced_paths(releases)
     # A console adapter link still naming a release keeps it: its hooks run from there.
     keep |= {name for _, target in console_adapter_links(consoles)
@@ -1020,7 +1042,28 @@ class Gateway:
         # The key differs from the retired host 'selector' so an old entry is ignored.
         self.selector = Path(cfg.get("selector_override") or HERE / "select.py")
 
+        self.dropin = UNITS / f"{self.unit}.d" / cfg.get("selector_dropin", GATEWAY_DROPIN)
+
     # -- live
+    def running(self, sleep=time.sleep):
+        """`live`, or None where nothing runs for some seconds: that is what systemd says, and never that it did not answer."""
+        for _ in range(5):
+            if int(prop(self.unit, "MainPID")):
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):  # it ended meanwhile
+                    return self.live()
+            sleep(1)
+        return None
+
+    def selected(self):
+        """The releases here that the unit would start: by the drop-in of the selector, and by what systemd has read."""
+        written = self.dropin.read_text() if self.dropin.exists() else ""
+        found = re.findall(rf"(?:{re.escape(str(self.releases))}|{re.escape(str(self.releases.resolve()))})/([^/\s;]+)/daimon-gateway(?![\w.-])",
+                           f"{written}\n{prop(self.unit, 'ExecStart')}")
+        return [(self.releases / name).resolve() for name in dict.fromkeys(found)]
+
+    def going(self):
+        return [(self.releases / tag).resolve() for tag in going(self.releases)]
+
     def live(self):
         pid = main_pid(self.unit)
         if not pid:
@@ -1073,6 +1116,7 @@ class Gateway:
             meta = read_json(release / "release.json")
             if meta.get("commit") != commit or sha256(release / "daimon-gateway") != meta.get("sha256"):
                 raise Refused(f"{release} exists but does not match {tag}; releases are never edited")
+            self.holds(tag)
             return meta
         if release.exists():
             raise Refused(f"{release} exists without release.json (interrupted build); remove it first")
@@ -1115,13 +1159,39 @@ class Gateway:
                 "outside_release_copies": outside}
         write_json(staging / "release.json", meta)
         (staging / "source-head").write_text(commit + "\n")
-        # The cores that it carries (scripts/topic/releases.py carried): of its commit and of every one before.
-        (staging / "holds").write_text("".join(f"{c[:8]}\n" for c in git(self.repo, "rev-list", commit).stdout.split()))
+        (staging / "holds").write_text(self.carries(commit))
         (staging / "receipts").mkdir()
         os.replace(staging, release)
         self.preflight(release)
         shutil.rmtree(target_dir / "release" / "incremental", ignore_errors=True)
         return meta
+
+    def carries(self, commit):
+        """The cores that a release of COMMIT carries (scripts/topic/releases.py `carried`): of its commit, which is first, and of every one before."""
+        return "".join(f"{c[:8]}\n" for c in git(self.repo, "rev-list", commit).stdout.split())
+
+    def holds(self, tag):
+        """What the release TAG carries. One that was built before it had the file gets it: its commit is that of its tag, and the rest is of git."""
+        release = self.releases / tag
+        if (release / "holds").exists():
+            return (release / "holds").read_text()
+        commit = git(self.repo, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip()
+        meta = read_json(release / "release.json")
+        if meta and meta.get("commit") != commit:
+            raise Refused(f"{release} is of {meta.get('commit')}, and its tag is of {commit}")
+        text = self.carries(commit)
+        if meta:
+            part = release / ".holds.new"
+            part.write_text(text)
+            part.replace(release / "holds")
+        return text
+
+    def what_it_carries(self, tag):
+        """`holds`, or None where it is not known here."""
+        try:
+            return self.holds(tag)
+        except (Refused, OSError, subprocess.SubprocessError) as error:
+            log(f"what {tag} carries is not known here: {error}")
 
     def render_into(self, staging, final):
         template = self.config_dir / "gateway.toml.in"
@@ -1215,13 +1285,28 @@ class Gateway:
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             archive = Path(release) / "receipts" if (Path(release) / "receipts").is_dir() else Path(release)
             os.replace(receipt, archive / f"{stamp}-rolling-selection-receipt.json")
-        result = run([sys.executable, "-B", self.selector, "--roll", Path(release) / "daimon-gateway",
-                      Path(release) / "gateway.toml", sha, *(["--fence", fence] if fence else [])],
-                     env={"PYTHONPATH": str(release)}, timeout=600, check=False, capture=False)
-        return result.returncode == 0
+        live, binary, profile = self.running(), Path(release) / "daimon-gateway", Path(release) / "gateway.toml"
+        if not live:
+            return self.selector_does(release, "--settle", binary, profile, sha)
+        self.settle(live)
+        return self.selector_does(release, "--roll", binary, profile, sha, *(["--fence", fence] if fence else []))
+
+    def settle(self, live):
+        """The unit starts what runs now: a change that was cut may have left another there."""
+        binary = Path(live["binary"])
+        if self.selected() != [Path(live["exe"]).parent] and not self.selector_does(binary.parent, "--settle", binary, live["profile"], sha256(binary)):
+            raise Refused(f"{self.unit} would not start {binary} again, which is what it runs", EXIT_SELECTION_FAILED)
+
+    def selector_does(self, release, *how):
+        return run([sys.executable, "-B", self.selector, *how], env={"PYTHONPATH": str(release)}, timeout=600, check=False, capture=False,
+                   pass_fds=tuple(HELD)).returncode == 0
 
     def status(self):
-        live = self.live()
+        links = {"would_start": [str(r) for r in self.selected()], "current": str(link_target(self.releases, "current") or ""),
+                 "previous": str(link_target(self.releases, "previous") or ""), "next": going(self.releases),
+                 "operator": read_json(self.releases / "operator.json")}
+        if not (live := self.running()):
+            return {"unit": self.unit, "pid": None, **links}
         managed = live["exe"].startswith(str(self.releases) + "/")
         meta = read_json(Path(live["exe"]).parent / "release.json") if managed else None
         drift = None
@@ -1242,11 +1327,7 @@ class Gateway:
                 "binary_matches_release": bool(meta) and sha256(live["exe"]) == meta.get("sha256"),
                 "drift_from_tag": drift,
                 "outside_release_copies": outside,
-                "tag": meta and meta.get("tag"), "commit": meta and meta.get("commit"),
-                "current": str(link_target(self.releases, "current") or ""),
-                "previous": str(link_target(self.releases, "previous") or ""),
-                "next": str(link_target(self.releases, "next") or ""),
-                "operator": read_json(self.releases / "operator.json")}
+                "tag": meta and meta.get("tag"), "commit": meta and meta.get("commit"), **links}
 
     # -- one change, up or down
     def deploy(self, tag, drain_minutes, watch_minutes, dry_run=False, at_rest=False, force=False):
@@ -1259,42 +1340,46 @@ class Gateway:
             raise Refused(f"{tag} is not built, and a dry run does not build it: daimon-deploy gateway build --tag {tag}")
         if sha256(release / "daimon-gateway") != meta["sha256"]:
             raise Refused("release binary differs from its release.json")
-        now = Path(self.live()["exe"]).parent
-        worked = link_target(self.releases, "current") or now
-        if now == worked == release.resolve() and not link_target(self.releases, "next"):
-            return {"serving": tag, "commit": meta["commit"], "already": True}
-        if release_order(release) < release_order(worked):
-            self.refuse_bindings(release, force)
-        self.preflight(release)
-        self.preflight(worked)
-        readiness = run([sys.executable, "-B", self.selector, "--resident-readiness"],
-                        env={"PYTHONPATH": str(release)}, timeout=60, check=False)
-        log("resident readiness:", readiness.stdout.strip() or readiness.stderr.strip()[-300:])
-        if dry_run:
-            return {"dry_run": True, "release": str(release), "sha256": meta["sha256"], "serving": str(now), "worked": str(worked),
-                    "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"], at_rest),
-                    "canary": "configured" if (self.cfg.get("canary") or {}).get("target") else "not_configured"}
-        return self.change("deploy", release, drain_minutes, watch_minutes, at_rest)
+        with contextlib.nullcontext() if dry_run else self.alone(f"deploy {tag}"):
+            now = Path(live["exe"]).parent if (live := self.running()) else None
+            worked = link_target(self.releases, "current") or now
+            if now == link_target(self.releases, "current") == release.resolve() and self.selected() == [now] and not going(self.releases):
+                return {"serving": tag, "commit": meta["commit"], "already": True}
+            if not worked:
+                raise Refused(f"{self.unit} is not running, and no release that worked is known here")
+            if release_order(release) < release_order(worked):
+                self.refuse_bindings(release, force)
+            self.preflight(release)
+            self.preflight(worked)
+            readiness = run([sys.executable, "-B", self.selector, "--resident-readiness"],
+                            env={"PYTHONPATH": str(release)}, timeout=60, check=False)
+            log("resident readiness:", readiness.stdout.strip() or readiness.stderr.strip()[-300:])
+            if dry_run:
+                return {"dry_run": True, "release": str(release), "sha256": meta["sha256"], "serving": str(now), "worked": str(worked),
+                        "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"], at_rest),
+                        "canary": "configured" if (self.cfg.get("canary") or {}).get("target") else "not_configured"}
+            return self.change("deploy", release, drain_minutes, watch_minutes, at_rest)
 
     def way_back(self):
         """The release that `rollback` goes to: where a change going down was cut, the one that it goes to; where one going up was, the one that
         worked; or the one before that."""
-        going, worked = link_target(self.releases, "next"), link_target(self.releases, "current")
-        if going and worked and going != worked:
-            return min(going, worked, key=release_order)
-        return link_target(self.releases, "previous") or (going and worked)
+        to, worked = self.going()[:1], link_target(self.releases, "current")
+        if to and worked and to != [worked]:
+            return min(*to, worked, key=release_order)
+        return link_target(self.releases, "previous") or (worked if to else None)
 
     def rollback(self, watch_minutes, force=False, at_rest=False, drain_minutes=0):
         """To the last one that worked. It waits for nothing unless it is asked for rest: a Gateway that answers nothing never records that its turns ended."""
         refuse_inside(self.unit)
-        back = self.way_back()
-        if not back:
-            raise Refused("no previous release recorded")
-        live, current = self.live(), link_target(self.releases, "current")
-        if Path(live["exe"]).parent != current and not link_target(self.releases, "next"):
-            raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
-        self.refuse_bindings(back, force)
-        return self.change("rollback", back, drain_minutes, watch_minutes, at_rest)
+        with self.alone("rollback"):
+            back = self.way_back()
+            if not back:
+                raise Refused("no previous release recorded")
+            live, current = self.running(), link_target(self.releases, "current")
+            if live and Path(live["exe"]).parent != current and not going(self.releases):
+                raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
+            self.refuse_bindings(back, force)
+            return self.change("rollback", back, drain_minutes, watch_minutes, at_rest)
 
     @staticmethod
     def refuse_bindings(release, force):
@@ -1318,46 +1403,87 @@ class Gateway:
         else:
             (self.releases / name).unlink(missing_ok=True)
 
+    def go_to(self, releases):
+        """RELEASES/next has the tags of these, or is not there."""
+        if not releases:
+            (self.releases / "next").unlink(missing_ok=True)
+            return
+        with open(part := self.releases / ".next.new", "w") as out:
+            out.write("".join(f"{r.name}\n" for r in releases))
+            out.flush()
+            os.fsync(out.fileno())
+        part.replace(self.releases / "next")
+
+    @contextlib.contextmanager
+    def alone(self, action):
+        """One act at a time chooses the Gateway or the core of this host, from its first look to its last effect. What the selector does is of it, also
+        when this process has ended: it has the locks too."""
+        with component_lock(self.releases, self.name, action, self.cfg.get("legacy_locks", [])):
+            if not (cores := self.core.get("releases")):
+                yield
+                return
+            Path(cores).mkdir(mode=0o700, parents=True, exist_ok=True)
+            with core_release.choosing(cores) as lock:
+                HELD.append(lock)
+                try:
+                    yield
+                finally:
+                    HELD.remove(lock)
+
+    def could_start(self):
+        """[the release that runs and those that the unit would start], as this is now."""
+        live = self.running()
+        return list(dict.fromkeys([*([Path(live["exe"]).parent] if live else []), *self.selected()]))
+
     def change(self, action, release, drain_minutes, watch_minutes, at_rest):
-        """RELEASE serves, from whatever serves now. Nothing is undone. If RELEASE does not serve, the one that worked comes back, in both
-        directions; it carries every core here, as none was chosen past `current`, which it still is."""
+        """Within `alone`: RELEASE serves, from whatever serves now, or from nothing. Nothing is undone. If RELEASE does not serve, the one that worked comes back, in
+        both directions; it carries every core here, as none was chosen past `current`, which it still is."""
         release = Path(release).resolve()
-        with component_lock(self.releases, self.name, f"{action} {release.name}", self.cfg.get("legacy_locks", [])), contextlib.ExitStack() as held:
-            now = Path(self.live()["exe"]).parent
+        with contextlib.ExitStack() as held:
+            live, was, can = self.running(), self.going(), self.could_start()
+            now = Path(live["exe"]).parent if live else None
             if not link_target(self.releases, "current"):
-                self.link("current", now)
-            worked, going = link_target(self.releases, "current"), link_target(self.releases, "next")
+                if not can:
+                    raise Refused(f"which release {self.unit} starts is not known, and it runs none")
+                self.link("current", can[0])
+            worked = link_target(self.releases, "current")
             meta = read_json(release / "release.json") or {}
             entry = {"component": self.name, "tag": release.name, "commit": meta.get("commit"), "sha256": sha256(release / "daimon-gateway"),
                      "from": str(now), "worked": str(worked)}
-            # A core is chosen while both links carry it (daimon-release use). One below them that serves, of a change that was cut, stays named.
-            self.link("next", now if now != worked and release_order(now) < release_order(release) else release)
+            # A core is chosen while `current` and all of these carry it (daimon-release use).
+            others = [r for r in dict.fromkeys([*was, *can]) if r not in (release, worked)]
+            self.go_to([release, *others])
             timers, receipts = self.cfg.get("paused_timers", []), release / "receipts"
             receipts.mkdir(exist_ok=True)
             try:
+                for one in {release, worked, *others}:
+                    self.what_it_carries(one.name)
                 self.under(release, worked)
                 if now == release:  # cut after it was chosen
+                    self.settle(live)
                     held.enter_context(paused(timers))
                 else:
                     self.choose(action, release, entry, drain_minutes, at_rest, timers, held)
             except (Refused, core_release.Refused, subprocess.SubprocessError, OSError, sqlite3.Error):
                 with contextlib.suppress(Refused, OSError, subprocess.SubprocessError):
-                    if Path(self.live()["exe"]).parent == now:  # nothing was chosen, and nothing changed
-                        self.link("next", going)
+                    if release in was or release not in self.could_start():  # nothing was chosen, and nothing changed
+                        self.go_to([*was, *(r for r in others if r not in was)])
                 raise
             if action == "deploy":
                 self.recover_cut(release, receipts / "cut-recovery.json", receipts)
-            others = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
+            beside = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
             pid, since = main_pid(self.unit), time.monotonic()
             used = cpu_seconds(pid)
-            reason, entry["canary"] = self.verify_serving(release, receipts, others, watch_minutes)
+            reason, entry["canary"] = self.verify_serving(release, receipts, beside, watch_minutes)
+            if not reason and (can := self.could_start()) != [release]:
+                reason = f"{self.unit} runs or would start {', '.join(r.name for r in can)}"
             entry["cpu_after"] = percent(used, cpu_seconds(pid), time.monotonic() - since)
             if reason:
                 self.come_back(action, release, worked, reason, entry, receipts)
             if release != worked:
                 self.link("previous", worked if release_order(worked) < release_order(release) else None)
             self.link("current", release)
-            self.link("next", None)
+            self.go_to([])
             adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, release)
             log("console adapters repointed:", adapters)
             entry.update(console_adapters=adapters, previous=str(link_target(self.releases, "previous") or ""))
@@ -1379,7 +1505,7 @@ class Gateway:
 
     def choose(self, action, release, entry, drain_minutes, at_rest, timers, held):
         """RELEASE chosen by the selector at a moment that allows it. With AT_REST nothing is ever cut: what does not come to rest in the time of one
-        pause of the admission goes on, and is waited for again."""
+        pause of the admission goes on, and is waited for again. Where nothing runs there is nothing to wait for."""
         def sample():
             return quiet_sample(self.cfg["journal_db"], self.cfg["consoles"], at_rest)
 
@@ -1389,8 +1515,18 @@ class Gateway:
             except sqlite3.Error:  # what cannot be read counts as busy
                 return False
 
-        live, receipts = self.live(), release / "receipts"
+        live, receipts = self.running(), release / "receipts"
         for _ in itertools.count():
+            if not live:
+                held.enter_context(paused(timers))
+                systemctl("stop", self.unit, timeout=120, check=False)  # one that starts and ends again and again
+                for old in ("cut-snapshot.json", "cut-recovery.json", "cut-recovery-after-rollback.json"):
+                    (receipts / old).unlink(missing_ok=True)
+                if not self.select_rollback(release, entry["sha256"]):
+                    history(self.releases, {**entry, "outcome": "selection_failed"})
+                    raise Refused(f"{release.name} was not started, and nothing ran before; see the output of the selector", EXIT_SELECTION_FAILED)
+                self.ask_the_new(release)
+                return
             calm = 0
             while at_rest and calm < 2:
                 calm = calm + 1 if rested() else 0
@@ -1398,7 +1534,7 @@ class Gateway:
             with contextlib.ExitStack() as trying:
                 trying.enter_context(paused(timers))
                 used, since = cpu_seconds(live["pid"]), time.monotonic()
-                fence, mode, chosen = None, "none", False
+                fence, mode, chosen, asked = None, "none", False, live
                 try:
                     if action == "deploy" or at_rest:
                         fence = self.admission_pause(live["binary"], live["profile"], 60 * drain_minutes + PAUSE_SELECT_SECONDS)
@@ -1410,7 +1546,9 @@ class Gateway:
                             continue
                     entry.update(drain=mode, admission_pause=bool(fence),
                                  cpu_before=percent(used, cpu_seconds(live["pid"]), time.monotonic() - since))
-                    there = self.live()
+                    if not (there := self.running()):
+                        live = None
+                        continue
                     if there["exe"] != live["exe"] or there["profile"] != live["profile"]:
                         raise Refused("serving binary changed while draining; nothing selected", EXIT_LIVE_CHANGED)
                     if action == "deploy":
@@ -1426,7 +1564,7 @@ class Gateway:
                         raise Refused("selector failed and restored the predecessor; see rolling-selection-receipt.json", EXIT_SELECTION_FAILED)
                 finally:
                     if fence and not chosen:
-                        self.admission_resume(live["binary"], live["profile"], fence)
+                        self.admission_resume(asked["binary"], asked["profile"], fence)
                 if proc_exe(main_pid(self.unit)) != os.path.realpath(release / "daimon-gateway"):
                     raise Refused("selector reported success but another binary serves", EXIT_SELECTION_FAILED)
                 log("serving", release.name)
@@ -1471,7 +1609,7 @@ class Gateway:
             self.recover_cut(worked, receipts / "cut-recovery-after-rollback.json", receipts)
         # Recorded for the operator; that it comes back is already decided.
         canary_probe(worked / "daimon-gateway", worked / "gateway.toml", self.cfg.get("canary"), receipts, "after_rollback")
-        self.link("next", None)
+        self.go_to([r for r in self.could_start() if r != worked])
         history(self.releases, {**entry, "outcome": "rolled_back", "reason": reason, "rollback_attempts": attempt})
         raise Refused(f"rolled back: {reason}", EXIT_ROLLED_BACK)
 
@@ -1721,18 +1859,24 @@ class Core:
         return core_release.name_of(self.commit(value)) if value else core_release.NONE
 
     def install(self, value):
-        return core_release.install(self.releases, self.gateway.releases, *self.package(value))
+        """One that is here already needs no package: it is checked, with what is of this host in its one place."""
+        name = self.name(value)
+        of = (name, None, None) if (self.releases / name).is_dir() else self.package(value)
+        return core_release.install(self.releases, self.gateway.releases, *of)
 
     def ready(self, value):
         return core_release.ready(self.releases, self.name(value))
 
     def use(self, value):
-        """The Gateway that serves has to be the last one that worked: the rule of the core reads that link."""
-        serving, worked = Path(self.gateway.live()["exe"]).parent, link_target(self.gateway.releases, "current")
-        if serving != worked:
-            raise Refused(f"{serving.name} serves, and the last Gateway that worked is {worked and worked.name}: `gateway deploy` first")
-        with paused(self.gateway.cfg.get("paused_timers", [])):
-            return core_release.use(self.releases, self.gateway.releases, self.name(value))
+        """The rule of the core reads which Gateway worked last: nothing else is to serve or to start."""
+        name = self.name(value)
+        with core_release.choosing(self.releases), paused(self.gateway.cfg.get("paused_timers", [])):
+            worked = link_target(self.gateway.releases, "current")
+            if others := [r.name for r in self.gateway.could_start() if r != worked]:
+                raise Refused(f"{others[0]} serves or would start, and the last Gateway that worked is {worked and worked.name}: `gateway deploy` first")
+            for one in filter(None, [worked, *self.gateway.going()]):
+                self.gateway.what_it_carries(one.name)
+            return core_release.use(self.releases, self.gateway.releases, name)
 
     def status(self):
         return {**core_release.status(self.releases), "packages": sorted(p.stem for p in self.packages.glob("core-*.tgz"))}
@@ -1825,7 +1969,8 @@ def fleet_of(cfg, gateway, publish=None):
     section = cfg.get("fleet")
     if not section or not section.get("bodies"):
         raise Refused("no [[fleet.bodies]] in the host configuration")
-    return fleet_module.Fleet(section, gateway.releases, publish=publish, history=lambda entry: history(gateway.releases, entry))
+    return fleet_module.Fleet(section, gateway.releases, publish=publish, history=lambda entry: history(gateway.releases, entry),
+                              holds=gateway.what_it_carries)
 
 
 def fleet_command(cfg, gateway, args):
