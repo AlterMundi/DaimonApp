@@ -800,6 +800,8 @@ fn what_was_cut_is_given_in_its_own_turn_not_into_an_answer() {
     let (turn, inputs) = s.start(sid);
     assert_eq!(inputs.len(), 1);
     assert!(text(&inputs).contains("paused everything"), "{inputs:?}");
+    // It was read before that question: there is no order to tell.
+    assert!(!text(&inputs).contains("how far"), "{inputs:?}");
     s.complete(sid, &turn, "built");
     assert_eq!(phase(&s, &cut_one), Phase::Answered);
     s.advance(60_000);

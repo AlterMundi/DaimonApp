@@ -993,7 +993,8 @@ impl Core {
     /// it that the later one came first. `next`: the message this turn reads
     /// after this one, which is told of what came after it.
     fn read_before(&self, o: &Original, next: Option<&OriginalId>) -> Option<String> {
-        if o.again.is_some() || !self.human_authority(o) {
+        // One given again was read before those: its history says so already.
+        if self.gate(o) != Gate::Goes || !self.human_authority(o) {
             return None;
         }
         let next = next.and_then(|n| self.state.originals.get(n));
