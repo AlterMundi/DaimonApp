@@ -150,7 +150,7 @@ A Gateway deploy runs these steps in order:
 1. **Build or verify** the release, with the very toolchain of `rust-toolchain.toml`; while the
    guard of the disk (exit 75) says that there is no room, the build waits. Preflight the candidate and the one that worked with
    `daimon-gateway --preflight` and print the selector's resident readiness.
-2. **Lock.** Take the component lock (`<releases>/.deploy.lock`, shared by Gateway and
+2. **Lock.** Take the component lock (`<releases>/.deploy.lock/held`, shared by Gateway and
    TeleDaimon on a host) and any configured `legacy_locks` (empty once the old
    scripts are retired). Write
    `operator.json` with who deploys, the PID, the cgroup and the action. Write `next`, and refuse to
