@@ -1506,6 +1506,92 @@ fn a_project_follows_its_parent() {
     );
 }
 
+/// A project's conversation works where its parent is, or not at all: where
+/// its session did not follow, no turn runs in the old directory, and it is
+/// tried again as one that does not open. An adapter of an earlier release
+/// says nothing of a move that its harness did not confirm (`told`).
+#[test]
+fn a_project_that_did_not_follow_its_parent_serves_nothing() {
+    for told in [true, false] {
+        let (mut s, main) = arbiter(3);
+        s.say("s", "hello");
+        s.serve(&main, "hi");
+        ask(&mut s, 1, Some("alpha"), "one");
+        let alpha = up(&mut s, "alpha");
+        s.serve(&alpha, "ruled");
+        let there = || "/w/elsewhere".to_string();
+        let moves =
+            |r: &Request| matches!(r, Request::Relocate { workspace } if *workspace == there());
+        let t = s.t();
+        s.core.relocate(t, &c("s"), there()).unwrap();
+        s.drain();
+        s.event(&main, AdapterEvent::Relocated { workspace: there() });
+        s.exit(&alpha);
+        let asked = ask(&mut s, 2, Some("alpha"), "two");
+        for _ in 0..3 {
+            s.boot(&alpha);
+            assert!(s.take_request(&alpha, moves).is_some());
+            // The turn is asked for behind the move.
+            let (turn, _) = s.take_prepare(&alpha).expect("a prepare");
+            if told {
+                s.event(
+                    &alpha,
+                    AdapterEvent::RelocateFailed {
+                        reason: "the harness did not confirm the move".into(),
+                        workspace: Some(there()),
+                    },
+                );
+            }
+            s.event(&alpha, AdapterEvent::Prepared { turn });
+            let commits = |r: &Request| matches!(r, Request::Commit { .. });
+            assert!(s.take_request(&alpha, commits).is_none(), "told: {told}");
+            let drops = |r: &Request| matches!(r, Request::Interrupt { .. });
+            assert!(s.take_request(&alpha, drops).is_some());
+            assert_eq!(s.outcome_of(&asked), "queued");
+            assert_eq!(s.core.workspace(&c("s#alpha")).as_deref(), Some("/w/s"));
+            let ended = s.ended.len();
+            while s.ended.len() == ended {
+                s.advance(1_000);
+            }
+            s.exit(&alpha);
+        }
+        // Said once, with the way out that there is.
+        let notices = posts(&s, DeliveryKind::Notice);
+        let shut: Vec<_> = (notices.iter())
+            .filter(|n| {
+                n.contains("does not open") && n.contains("could not follow to /w/elsewhere")
+            })
+            .collect();
+        assert_eq!(shut.len(), 1, "{notices:?}");
+        s.boot(&alpha);
+        assert!(s.take_request(&alpha, moves).is_some());
+        s.event(&alpha, AdapterEvent::Relocated { workspace: there() });
+        assert_eq!(s.core.workspace(&c("s#alpha")), Some(there()));
+        s.serve(&alpha, "ruled again");
+        let again = posts(&s, DeliveryKind::Notice);
+        assert!(
+            again.iter().any(|n| n.contains("is open again")),
+            "{again:?}"
+        );
+    }
+}
+
+/// Nor does one that was being opened as its parent moved: it opened where
+/// that one was.
+#[test]
+fn a_project_opened_during_its_parents_move_follows_too() {
+    let (mut s, main) = arbiter(3);
+    let t = s.t();
+    s.core.relocate(t, &c("s"), "/w/elsewhere".into()).unwrap();
+    s.drain();
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = view(&s, "alpha").session.unwrap();
+    s.describe(&alpha);
+    let workspace = "/w/elsewhere".to_string();
+    s.event(&main, AdapterEvent::Relocated { workspace });
+    assert_eq!(s.core.workspace(&c("s#alpha")).as_deref(), Some("/w/s"));
+}
+
 /// A model or an effort that a person chose is the projects' too: each worker
 /// is replaced once it is at rest.
 #[test]

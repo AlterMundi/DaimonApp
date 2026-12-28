@@ -221,6 +221,11 @@ def first_work(native, d, text, say, start, finish, asked=None):
             return
 
 
+def silent(cwd):
+    """A workspace that is never confirmed: by its name, or while it has this file."""
+    return cwd.endswith('#silent') or (pathlib.Path(cwd) / '.silent').exists()
+
+
 class Native:
     """The fixture's native record and its one-time switches (shared by every
     session of the state directory)."""

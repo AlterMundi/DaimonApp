@@ -31,7 +31,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use daimon_adapter_kit::{
-    Args, Backend, Continues, Kit, Offer, OpenReq, Picture, Runs, Server, Transport,
+    Args, Backend, Continues, Kit, Offer, OpenReq, Picture, Runs, Server, Transport, Unmoved,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, CompactionSupport, InterruptSupport, NativeGoal,
@@ -354,7 +354,7 @@ impl Backend for Claude {
     ) -> daimon_adapter_kit::Handed {
         self.0.answer_restore(token, text)
     }
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         self.0.relocate(kit, workspace)
     }
     fn transcript(&self, _kit: &Kit) -> Option<String> {

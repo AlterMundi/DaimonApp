@@ -317,11 +317,16 @@ K110 The subagents of a conversation are given its project, each time one
 K111 A turn that outlives its core is told the truth by its tools: of a call that
     was sent, that it may have been done; of one made later, that it was not, and
     that no other is answered in that turn.
+K112 A move that the harness never confirms is said, on every route, and the
+    session goes on where it was. Where it cannot open there either, that is said
+    too and nothing is served until it can. A worker killed in the middle of one
+    loses no history.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
 usage: kit_checks.py TARGET_DIR
 """
+import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
@@ -5124,6 +5129,52 @@ def k109(route):
         assert len(starts()) == before + 1, f'{at}: {starts()}'
 
 
+def unmoved(route, then):
+    """A move that the harness never confirms is said; `then` is what is there
+    for the way back."""
+    with Agy(route=route) as a:
+        if route == 'acp-muse':
+            a.extra = ['--env', f'HOME={a.root}']
+        native = a.open()['native_session']
+        assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+        there, away = a.root / 'there#silent', a.root / 'away'
+        there.mkdir()
+        a.w.send({'op': 'relocate', 'workspace': str(there)})
+        if then == 'killed':
+            time.sleep(2)
+            a.w.p.kill()
+            a.w.p.wait(10)
+        else:
+            if then == 'nowhere':
+                time.sleep(1)
+                a.ws.rename(away)
+            failed = a.w.wait('relocate_failed', 200, a.seen)
+            assert failed and failed['workspace'] == str(there) and 'did not' in failed['reason'], (failed, a.seen)
+            # Muse opens with its next turn.
+            if then == 'nowhere' and route != 'acp-muse':
+                lost = a.w.wait('open_failed', 200, a.seen)
+                assert lost and str(there) in lost['reason'], (lost, a.seen)
+            if then == 'nowhere':
+                refused = a.run('t2', 'Nowhere')
+                assert (refused['result'], refused['reason']) == ('refused_before_work', 'unavailable'), refused
+        if then != 'there':
+            if then == 'nowhere':
+                away.rename(a.ws)
+            assert a.open(native).get('native_session') == native, a.seen
+        assert a.run('t3', 'Again')['result'] == 'completed', a.seen
+        assert a.record()['workspace'] == str(a.ws) and len(a.record()['history']) == 2, a.record()
+        assert not any(e['event'] == 'relocated' for e in a.seen), a.seen
+
+
+def k112():
+    cases = [(r, then) for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-goose', 'acp-antigravity', 'acp-muse')
+             for then in ('there', 'nowhere', 'killed')]
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        ran = [(case, pool.submit(unmoved, *case)) for case in cases]
+    failed = {case: f'{f.exception()!r:.600}' for case, f in ran if f.exception()}
+    assert not failed, failed
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -5269,6 +5320,7 @@ def main():
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
+                     ('K112 a move that is not confirmed is said, and the session serves where it was', k112),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
                      *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",

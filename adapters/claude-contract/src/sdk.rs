@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
     BackgroundTask, Continues, End, Handed, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, Server,
-    SteerAnswer, Waited, bridge,
+    SteerAnswer, Unmoved, Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -450,6 +450,8 @@ impl Sdk {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
         let record = transcript::find(&kit.args.env, &self.native)?;
+        // A worker that ended in the middle of a move left it elsewhere.
+        let record = record.map(|r| transcript::back(&r, workspace).unwrap_or(r));
         self.resuming = self.started || record.is_some();
         if self.resuming {
             transcript::resume(&mut extra);
@@ -472,17 +474,14 @@ impl Sdk {
         if !p.send(&init) {
             return Err("the harness does not read".into());
         }
-        let wait = kit
-            .args
-            .option("start-timeout-ms")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30_000);
+        let wait = kit.args.option("start-timeout-ms");
+        let wait = Duration::from_millis(wait.and_then(|v| v.parse().ok()).unwrap_or(30_000));
         let g = p.generation;
         // Claude's own words for a session it has no transcript of; it says
         // them before it answers anything.
         let missing = format!("No conversation found with session ID: {}", self.native);
         let mut gone = false;
-        let init = kit.wait_for_or_end(g, Duration::from_millis(wait), |v| {
+        let init = kit.wait_for_or_end(g, wait, |v| {
             let ours = v["type"] == "control_response" && v["response"]["request_id"] == "init";
             if ours || v["type"] == "result" {
                 gone |= v.to_string().contains(&missing);
@@ -499,11 +498,13 @@ impl Sdk {
                 let silent = !ended && p.alive();
                 p.kill();
                 return Err(if silent {
-                    "unconfirmed"
+                    format!(
+                        "the harness did not answer its start in {} s",
+                        wait.as_secs()
+                    )
                 } else {
-                    "the harness did not start in the workspace"
-                }
-                .into());
+                    "the harness did not start in the workspace".into()
+                });
             }
         };
         if init["response"]["subtype"] != "success" {
@@ -1623,10 +1624,10 @@ impl Sdk {
         out
     }
 
-    pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         let target = PathBuf::from(workspace);
         if !target.is_dir() {
-            return Err(format!("{workspace} is not a directory"));
+            return Err(format!("{workspace} is not a directory").into());
         }
         if self.proc.is_none() {
             self.sit(kit, false)?;
@@ -1642,16 +1643,9 @@ impl Sdk {
         if let Some(t) = moved {
             self.transcript = Some(t);
         }
-        let mut quick = kit.args.clone();
-        quick
-            .options
-            .push(("start-timeout-ms".into(), "1500".into()));
-        let saved = std::mem::replace(&mut kit.args, quick);
-        let r = self.start(kit, &target);
-        kit.args = saved;
-        match r {
+        match self.start(kit, &target) {
             Ok(()) => Ok(()),
-            Err(e) => {
+            Err(why) => {
                 if let Some(t) = self
                     .transcript
                     .as_deref()
@@ -1659,13 +1653,8 @@ impl Sdk {
                 {
                     self.transcript = Some(t);
                 }
-                let _ = self.start(kit, &old);
-                // Started but never confirmed: unsettled, not proven failed.
-                Err(if e == "unconfirmed" {
-                    "silent".into()
-                } else {
-                    e
-                })
+                let back = self.start(kit, &old);
+                Err(Unmoved { why, back })
             }
         }
     }

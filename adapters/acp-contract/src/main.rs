@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, Server, Transport, Waited,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, Server, Transport, Unmoved, Waited,
 };
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
@@ -1100,19 +1100,20 @@ impl Backend for Acp {
         out
     }
 
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
+        let refused = |why: &str| Err(why.to_string().into());
         if !PathBuf::from(workspace).is_dir() {
-            return Err(format!("{workspace} is not a directory"));
+            return refused(&format!("{workspace} is not a directory"));
         }
         if !self.can_load {
-            return Err("the agent cannot load its session in another workspace".into());
+            return refused("the agent cannot load its session in another workspace");
         }
         if self.outside.is_some() {
             // Its text would be lost among the replayed history.
-            return Err("the agent is at work on its own; try again when it is done".into());
+            return refused("the agent is at work on its own; try again when it is done");
         }
         self.check_own_servers(kit, Path::new(workspace))?;
-        match self.load(kit, workspace, Duration::from_millis(1_500)) {
+        match self.load(kit, workspace, START) {
             Ok(()) => {
                 self.workspace = PathBuf::from(workspace);
                 Ok(())
@@ -1122,9 +1123,12 @@ impl Backend for Acp {
                     .as_str()
                     .is_some_and(|m| m.starts_with("no answer")) =>
             {
-                Err("silent".into())
+                // It could still move later: another process has the session
+                // where it was.
+                self.kill(kit);
+                Err(Unmoved::unanswered(START, self.wake(kit)))
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.to_string().into()),
         }
     }
 

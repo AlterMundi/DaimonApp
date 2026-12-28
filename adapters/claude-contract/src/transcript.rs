@@ -74,16 +74,33 @@ pub fn resume(args: &mut [String]) {
     }
 }
 
+/// The name Claude Code gives the project directory of a workspace.
+fn project(workspace: &str) -> String {
+    workspace
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Moves a transcript that is not where Claude Code looks for it from this
+/// workspace, where it would find no session. `None`: it is there, or that
+/// is not known (Claude Code shortens a long name).
+pub fn back(path: &str, workspace: &Path) -> Option<String> {
+    let workspace = workspace.canonicalize().ok()?;
+    let workspace = workspace.to_str()?;
+    let there = project(workspace);
+    let here = Path::new(path).parent()?.file_name()?;
+    (there.len() <= 200 && here != there.as_str())
+        .then(|| relocate(path, workspace))
+        .flatten()
+}
+
 /// Moves a transcript into the project directory of another workspace
 /// (Claude Code keys sessions by working directory). Returns the new path.
 pub fn relocate(path: &str, workspace: &str) -> Option<String> {
     let old = std::path::Path::new(path);
     let projects = old.parent()?.parent()?;
-    let mangled: String = workspace
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let dir = projects.join(mangled);
+    let dir = projects.join(project(workspace));
     std::fs::create_dir_all(&dir).ok()?;
     let new = dir.join(old.file_name()?);
     std::fs::rename(old, &new).ok()?;

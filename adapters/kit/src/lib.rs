@@ -36,7 +36,7 @@ pub use agreements::WorkRecord;
 pub use args::{Args, Mode};
 pub use child::Proc;
 pub use driver::{
-    Backend, BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Runs, SteerAnswer,
+    Backend, BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Runs, SteerAnswer, Unmoved,
     UsageWindow, Waited, main_with,
 };
 pub use driver::{Handed, RESTORE_HOOK_S};

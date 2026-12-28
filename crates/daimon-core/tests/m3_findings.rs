@@ -95,6 +95,55 @@ fn f8_older_relocation_failure_keeps_the_newer() {
     assert_eq!(s.obs().conversations[0].workspace, "/w/b");
 }
 
+/// F9: a move that did not happen leaves the conversation where it was, and
+/// it serves there. One whose session is not there either serves nothing until
+/// it opens again.
+#[test]
+fn f9_a_failed_relocation_leaves_the_conversation_where_it_was() {
+    for lost in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        let t = s.t();
+        s.core.relocate(t, &c("c1"), "/w/a".into()).unwrap();
+        let hello = s.say("c1", "hello");
+        s.event(
+            &sid,
+            AdapterEvent::RelocateFailed {
+                reason: "the harness did not confirm the move".into(),
+                workspace: Some("/w/a".into()),
+            },
+        );
+        let seen = s.obs().conversations.remove(0);
+        assert_eq!(
+            (seen.workspace.as_str(), seen.relocating_to),
+            ("/w/c1", None)
+        );
+        if lost {
+            s.event(
+                &sid,
+                AdapterEvent::OpenFailed {
+                    reason: "nor open again where it was".into(),
+                    ended: false,
+                    account: false,
+                    gone: false,
+                    waits: false,
+                },
+            );
+            let (turn, _) = s.take_prepare(&sid).expect("a prepare");
+            s.event(&sid, AdapterEvent::Prepared { turn });
+            let commits = |r: &Request| matches!(r, Request::Commit { .. });
+            assert!(s.take_request(&sid, commits).is_none());
+            assert_eq!(s.outcome_of(&hello), "queued");
+            s.advance(1_000);
+            assert!(s.ended.contains(&sid));
+            s.exit(&sid);
+            s.boot(&sid);
+        }
+        s.serve(&sid, "here");
+        assert_eq!(s.outcome_of(&hello), "settled");
+    }
+}
+
 /// J2 `expired_permits` / F11: a refused identity binding fences the
 /// sessions served as that embodiment; a renewed binding lifts the fence
 /// and the original kept meanwhile is served.

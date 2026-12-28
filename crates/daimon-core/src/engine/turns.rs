@@ -132,13 +132,17 @@ impl Core {
                 }
                 self.follow_parent(&mut s);
                 let relocating = s.relocating_to.clone();
+                let conversation = s.conversation.clone();
                 self.put_session(s);
                 self.emit(EventKind::SessionState {
                     session: sid.clone(),
                     state: "open".into(),
                 });
-                self.failures.remove(sid);
-                self.open_again(sid);
+                // One that is to follow its parent serves only once it did.
+                if relocating.is_none() || !self.state.is_child(&conversation) {
+                    self.failures.remove(sid);
+                    self.open_again(sid);
+                }
                 // Before the session serves: what this worker reports as lost
                 // ran in an earlier one, and ends nothing here.
                 self.apply_recovered(sid, recovered);
@@ -273,13 +277,9 @@ impl Core {
             } => self.on_continuation_request(sid, request, goal_revision),
             AdapterEvent::GoalSynced { .. } => {}
             AdapterEvent::Relocated { workspace } => self.on_relocated(sid, workspace),
-            AdapterEvent::RelocateFailed { workspace, .. } => {
-                // Not settled: the conversation keeps its workspace (F9).
-                if let Some(mut s) = self.state.sessions.get(sid).cloned()
-                    && workspace.is_none_or(|w| s.relocating_to.as_ref() == Some(&w))
-                {
-                    s.relocating_to = None;
-                    self.put_session(s);
+            AdapterEvent::RelocateFailed { workspace, reason } => {
+                if workspace.is_none_or(|w| session.relocating_to.as_ref() == Some(&w)) {
+                    self.not_moved(session, &reason);
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
@@ -501,6 +501,17 @@ impl Core {
         if t.state != TurnState::Preparing || &t.session != sid {
             return;
         }
+        // An adapter takes its requests in order: whatever became of a move
+        // asked before this turn, it said it before this. An earlier one says
+        // nothing of a move that was not confirmed.
+        if self.state.is_child(&t.conversation)
+            && let Some(s) = self.state.sessions.get(sid)
+            && s.relocating_to.is_some()
+        {
+            self.not_moved(s.clone(), "the harness did not confirm the move");
+        }
+        let fenced = (self.state.sessions.get(sid))
+            .is_some_and(|s| matches!(s.state, SessionState::Fenced { .. }));
         // A stop, a hold or an interrupt requested before the adapter
         // prepared: nothing is committed. The turn is withdrawn (its originals
         // are proven unsent and wait) and the adapter drops what it prepared.
@@ -519,6 +530,7 @@ impl Core {
             crate::model::TurnKind::Originals => false,
         };
         if stopped
+            || fenced
             || stale_goal
             || t.interrupt_requested.is_some()
             || self.held(&t.conversation, sid)
@@ -1633,7 +1645,7 @@ impl Core {
     /// The session did not open, once more. It is tried again with a new
     /// worker, later each time, and its human is told once, from the second
     /// time on (#1665), until one opens ([`Self::open_again`]).
-    fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
+    pub(crate) fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
         self.did_not_open_told(sid, reason, 2);
     }
 
@@ -1668,7 +1680,7 @@ impl Core {
     }
 
     /// A session opened: whoever was told that it does not is told so, once.
-    fn open_again(&mut self, sid: &SessionId) {
+    pub(crate) fn open_again(&mut self, sid: &SessionId) {
         let Some(s) = self.state.sessions.get(sid) else {
             return;
         };

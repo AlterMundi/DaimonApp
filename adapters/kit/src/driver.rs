@@ -498,8 +498,10 @@ pub trait Backend {
     fn answer_restore(&mut self, _kit: &mut Kit, _token: &str, _text: Option<&str>) -> Handed {
         Handed::Nothing("this harness does not wait for it")
     }
-    /// Moves the session to another workspace; `Ok` once it serves there.
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
+    /// Moves the session to another workspace; `Ok` once it serves there. The
+    /// harness has as long to say so as for any other start. Where it does
+    /// not, the session is where it was again before this returns.
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved>;
     /// Ends the native process (orderly).
     fn shutdown(&mut self, kit: &mut Kit);
     /// Kills the native session (a crash of the whole worker).
@@ -513,6 +515,36 @@ pub trait Backend {
     /// Called about every 100 ms (harnesses observed by polling).
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
         Vec::new()
+    }
+}
+
+/// Why a session did not move, which its core is always told.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unmoved {
+    /// In plain words.
+    pub why: String,
+    /// Whether the session serves again where it was, or why it does not.
+    pub back: Result<(), String>,
+}
+
+impl Unmoved {
+    /// The harness did not answer in this time.
+    #[must_use]
+    pub fn unanswered(within: Duration, back: Result<(), String>) -> Self {
+        Self {
+            why: format!(
+                "the harness did not confirm the move in {} s",
+                within.as_secs()
+            ),
+            back,
+        }
+    }
+}
+
+/// Refused with the session still where it was.
+impl From<String> for Unmoved {
+    fn from(why: String) -> Self {
+        Self { why, back: Ok(()) }
     }
 }
 
@@ -1929,11 +1961,20 @@ impl<B: Backend> Driver<B> {
                     self.save();
                     Kit::emit(&AdapterEvent::Relocated { workspace });
                 }
-                Err(reason) if reason == "silent" => {}
-                Err(reason) => Kit::emit(&AdapterEvent::RelocateFailed {
-                    reason,
-                    workspace: Some(workspace),
-                }),
+                Err(Unmoved { why, back }) => {
+                    let lost = back.err().map(|e| {
+                        format!("it did not move to {workspace} ({why}), nor open again where it was: {e}")
+                    });
+                    Kit::emit(&AdapterEvent::RelocateFailed {
+                        reason: why,
+                        workspace: Some(workspace),
+                    });
+                    // As for any session that does not open: nothing is
+                    // served, and the core tries it again where it was.
+                    if let Some(reason) = lost {
+                        self.open_failed(reason);
+                    }
+                }
             },
             Request::Probe => Kit::emit(&AdapterEvent::Probed {
                 result: ProbeResult {
@@ -3007,7 +3048,7 @@ impl<B: Backend> Driver<B> {
         });
     }
 
-    fn relocated(&mut self, workspace: &str) -> Result<(), String> {
+    fn relocated(&mut self, workspace: &str) -> Result<(), Unmoved> {
         let moved = self.b.relocate(&mut self.kit, workspace);
         self.read_by_nobody();
         moved

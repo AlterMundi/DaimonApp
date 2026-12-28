@@ -20,11 +20,11 @@ use crate::ids::{
 };
 use crate::model::{
     Author, AuthorEvidence, BindingState, BoundAfter, ConsultScope, Consultation,
-    ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment, Goal,
-    GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason, Obligation,
-    ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts, RefusalReason,
-    ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface, Turn,
-    TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment,
+    FenceReason, Goal, GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason,
+    Obligation, ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts,
+    RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
+    Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -2854,6 +2854,21 @@ impl Core {
         })
     }
 
+    /// The session stays where it was: its conversation keeps its workspace
+    /// (F9). A project's is its parent's, so its session serves nothing from
+    /// another: as one that does not open, it is tried again later each time,
+    /// from where it is, and its human is told.
+    pub(crate) fn not_moved(&mut self, mut s: Session, reason: &str) {
+        let (sid, to) = (s.id.clone(), s.relocating_to.take());
+        let child = to.filter(|_| self.state.is_child(&s.conversation));
+        self.put_session(s);
+        if let Some(to) = child {
+            let reason = format!("it could not follow to {to}: {reason}");
+            self.did_not_open(&sid, &reason);
+            self.fence(&sid, FenceReason::OpenFailed { reason });
+        }
+    }
+
     pub(crate) fn on_relocated(&mut self, sid: &SessionId, workspace: String) {
         let Some(mut s) = self.state.sessions.get(sid).cloned() else {
             return;
@@ -2868,6 +2883,8 @@ impl Core {
             let there = self.workspace(&self.address_of(&conversation));
             s.workspace = Some(workspace.clone()).filter(|w| Some(w) != there.as_ref());
             self.put_session(s);
+            self.failures.remove(sid);
+            self.open_again(sid);
             self.emit(EventKind::Relocated {
                 conversation,
                 workspace,

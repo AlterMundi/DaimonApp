@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
     Args, Backend, BackgroundTask, CONTROLLER, End, Handed, Kit, Native, Offer, OpenReq, Picture,
-    Proc, RESTORE_HOOK_S, Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
+    Proc, RESTORE_HOOK_S, Runs, Server, SteerAnswer, Transport, Unmoved, UsageWindow, bridge,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, CompactionSupport, ControllerOp, GoalView, InterruptSupport,
@@ -1495,12 +1495,12 @@ impl Backend for Codex {
         self.process_ended(generation)
     }
 
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         if !PathBuf::from(workspace).is_dir() {
-            return Err(format!("{workspace} is not a directory"));
+            return Err(format!("{workspace} is not a directory").into());
         }
         let req = self.reopen_req();
-        match self.resume(kit, &req, workspace, Duration::from_millis(1_500)) {
+        match self.resume(kit, &req, workspace, START) {
             Ok(()) => {
                 self.workspace = PathBuf::from(workspace);
                 Ok(())
@@ -1510,9 +1510,12 @@ impl Backend for Codex {
                     .as_str()
                     .is_some_and(|m| m.starts_with("no answer")) =>
             {
-                Err("silent".into())
+                // It could still move later: another process has the thread
+                // where it was.
+                self.kill(kit);
+                Err(Unmoved::unanswered(START, self.revive(kit)))
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.to_string().into()),
         }
     }
 

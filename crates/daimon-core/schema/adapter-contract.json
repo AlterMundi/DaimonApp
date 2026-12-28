@@ -573,7 +573,7 @@
           "type": "object"
         },
         {
-          "description": "The relocation failed; nothing moved.",
+          "description": "The relocation was refused, or not confirmed in time; nothing moved.",
           "properties": {
             "event": {
               "const": "relocate_failed",
@@ -3021,7 +3021,7 @@
           "type": "object"
         },
         {
-          "description": "Move working state.",
+          "description": "Move working state. Always answered, within the adapter's limit for a\nstart: [`AdapterEvent::Relocated`], or [`AdapterEvent::RelocateFailed`]\nwhere the harness refused or did not confirm. What is asked after it is\ntaken after that answer.",
           "properties": {
             "op": {
               "const": "relocate",

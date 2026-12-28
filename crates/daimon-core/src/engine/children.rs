@@ -595,7 +595,9 @@ impl Core {
             let here = self.workspace(&id);
             let conv = self.state.conversations.get(&id);
             let session = conv.and_then(|c| self.state.sessions.get(c.session.as_ref()?));
-            if let Some(mut s) = session.filter(|s| s.native_session.is_some()).cloned() {
+            // Also one that is being opened there now.
+            let there = |s: &&Session| s.native_session.is_some() || self.link(&s.id).open_sent;
+            if let Some(mut s) = session.filter(there).cloned() {
                 s.workspace = here;
                 self.put_session(s);
             }

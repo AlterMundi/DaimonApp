@@ -30,6 +30,9 @@ C11. `rollback-check` names the commission that keeps an earlier release from
     taking over. A person closes it with the entry down (`close-projects`):
     whoever asked reads the reason, once, nothing holds the way back any more,
     and the next request goes on in the same session.
+C12. `cd` moves the main conversation, and a project's goes after it.
+C13. a project's whose harness does not confirm that it follows makes no ruling
+    in the old directory: it is tried again, and answers from the new one.
 
 usage: project_conversations.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -458,7 +461,7 @@ def moved(route):
                 judge.restart()
                 assert health(judge)['resident'] == 0, health(judge)
             done = subprocess.run([str(BIN / 'daimon-entry'), 'cd', str(judge.root / 'entry.json'), str(there)],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, timeout=300)
             assert done.returncode == 0, done
             assert main(judge)['workspace'] == str(there)
             ask(alpha, 'Judge', 'alpha-net', f'reply={name}')
@@ -472,6 +475,34 @@ def moved(route):
 def moved_on_each():
     for route in BOTH:
         moved(route)
+
+
+def followed(route):
+    """The main conversation moved and the project's harness does not confirm
+    that it follows: no ruling is made in the old directory, and it follows
+    once it can."""
+    with entries(('Judge*', route), ('Alpha', BOTH[1])) as (_, judge, alpha):
+        ask(alpha, 'Judge', 'alpha-net', 'reply=First')
+        back(alpha, 'First')
+        rest(judge)
+        session, there = of(judge, 'alpha-net')['id'], judge.root / 'there'
+        there.mkdir()
+        done = subprocess.run([str(BIN / 'daimon-entry'), 'cd', str(judge.root / 'entry.json'), str(there)],
+                              capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, done
+        (there / '.silent').touch()
+        ask(alpha, 'Judge', 'alpha-net', 'reply=Second')
+        wait('the move given up', lambda: views(judge)['alpha-net']['failed_opens'], 200)
+        assert not returns(alpha, 'Second') and 'reply=Second' not in '\n'.join(texts(of(judge, 'alpha-net')))
+        (there / '.silent').unlink()
+        wait('the answer', lambda: returns(alpha, 'Second'), 200)
+        r = of(judge, 'alpha-net')
+        assert r['id'] == session and r['workspace'] == str(there) and 'reply=First' in '\n'.join(texts(r)), r
+
+
+def followed_on_each():
+    for route in BOTH:
+        followed(route)
 
 
 def stopped_on_each():
@@ -526,4 +557,5 @@ if __name__ == '__main__':
          ('C9 a history that is gone is begun again once and told', gone_on_each),
          ('C10 a first project waits for what is open, and is for good', configured_on_each),
          ('C11 a person closes what holds the way back, and who asked reads why', closed_on_each),
-         ("C12 the main conversation moves and the projects' go after it", moved_on_each)])
+         ("C12 the main conversation moves and the projects' go after it", moved_on_each),
+         ("C13 a project's that does not follow serves nothing from the old directory", followed_on_each)])
