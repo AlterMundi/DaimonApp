@@ -1,5 +1,5 @@
-"""Fleet propagation for daimon-deploy: every Gateway release the pool host serves
-reaches every fleet body through that body's own maintenance route, with a
+"""Fleet propagation for daimon-deploy: every Gateway release the pool host serves, with
+the core of the same commit where the body takes it, reaches every fleet body through that body's own maintenance route, with a
 per-body verification and an alert while a body is behind or failing.
 
 Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
@@ -17,6 +17,7 @@ Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
     command = ["sudo", "-n", "incus", "exec", "dm-oliva", "--"]   # run as root in the body
     # ssh = ["-o", "BatchMode=yes", ..., "root@host"]            # optional: through ssh first
     gateway_unit = "daimon-onboarding-telegram"
+    core_releases = "/home/agent/releases/daimon-core"            # optional: this body takes the core too
     ...                                                           # see fleet_body.py load_spec
 
 'fleet check' (the timer and the post-deploy trigger) reads every body, updates
@@ -25,6 +26,14 @@ publishes or resolves its alert. A body whose update failed for a tag (rolled
 back, rollback failed, preparation failed) halts automatic updates of that tag
 for the rest of the fleet until an operator runs 'fleet update --body NAME';
 a busy body (non-terminal turns) is deferred to the next run.
+
+A body with core_releases gets the Gateway and the core of one commit, or neither: it
+waits while the package of that core ([core] packages, 'daimon-deploy core build') is
+not there. Without core_releases nothing of the core is sent.
+
+'fleet rollback --body NAME' puts back the Gateway and the core that the body served
+before its last update (outcome went_back; "stayed" when that did not serve). Automatic
+updates of that tag halt, as after a failure.
 """
 from __future__ import annotations
 
@@ -46,7 +55,7 @@ HERE = Path(__file__).resolve().parent
 BODY_SCRIPT = HERE / "fleet_body.py"
 PACKAGE_TREES = ("adapters", "dashboard", "deploy", "scripts")
 CONVERSATION_TREES = ("dashboard", "scripts")
-FAILED = {"rolled_back", "rollback_failed", "prep_failed", "verify_failed"}
+FAILED = {"rolled_back", "rollback_failed", "prep_failed", "verify_failed", "core_failed", "went_back"}
 REMOTE_KIT = "/root/fleet-{tag}"
 
 
@@ -80,10 +89,12 @@ def route_argv(body, argv):
     return inner
 
 
-def body_spec(body, tag=None):
+def body_spec(body, tag=None, core=None):
     spec = {k: v for k, v in body.items() if k not in ("command", "ssh", "hold")}
     if tag:
         spec["tag"] = tag
+    if core:
+        spec["core"] = {k: core[k] for k in ("name", "sha256")}
     return spec
 
 
@@ -183,13 +194,15 @@ def _append(data, staging, lines):
     return buffer.getvalue()
 
 
-def kit_tar(package_dir, body, tag):
+def kit_tar(package_dir, body, tag, core=None):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name in ("rel.tgz", "conv.tgz", "rel.manifest", "conv.manifest"):
             archive.add(str(Path(package_dir) / name), name)
         archive.add(str(BODY_SCRIPT), "fleet_body.py")
-        spec = json.dumps(body_spec(body, tag), indent=1).encode()
+        if core:
+            archive.add(core["archive"], "core.tgz")
+        spec = json.dumps(body_spec(body, tag, core), indent=1).encode()
         info = tarfile.TarInfo("body.json")
         info.size, info.mode = len(spec), 0o600
         archive.addfile(info, io.BytesIO(spec))
@@ -199,7 +212,8 @@ def kit_tar(package_dir, body, tag):
 # ---------------------------------------------------------------- the fleet
 
 class Fleet:
-    def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now):
+    def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now,
+                 core_packages=None):
         # A body with hold = "reason" (or true) is observed and alerted but never updated
         # automatically; 'fleet update --body NAME --force' still reaches it explicitly.
         self.cfg = cfg
@@ -213,6 +227,7 @@ class Fleet:
         self.publish = publish
         self.history = history or (lambda entry: None)
         self.clock = clock
+        self.core_packages = core_packages
 
     # -- target
     def target(self):
@@ -231,6 +246,17 @@ class Fleet:
             pass
         return {"tag": tag, "release": str(current), "commit": meta.get("commit"),
                 "canary": (served or {}).get("canary"), "serving_at": (served or {}).get("at")}
+
+    def core(self, body, target):
+        """The package of the core of the target's commit for a body that takes it: (package or None, why there is none)."""
+        if not body.get("core_releases"):
+            return None, None
+        name = f"core-{(target['commit'] or '')[:8]}"
+        meta = _read_json(Path(self.core_packages or "/nonexistent") / f"{name}.json") or {}
+        archive = Path(self.core_packages or "/nonexistent") / f"{name}.tgz"
+        if meta.get("commit") != target["commit"] or meta.get("name") != name or not archive.is_file():
+            return None, f"no package of the core of {target['tag']} on the pool host: daimon-deploy core build --commit {target['tag']}"
+        return {**meta, "archive": str(archive)}, None
 
     def state(self):
         return _read_json(self.state_dir / "state.json", {"bodies": {}, "incidents": {}})
@@ -256,10 +282,16 @@ class Fleet:
             seen = self.observe(body)
             last = state["bodies"].get(body["name"], {})
             out["bodies"][body["name"]] = {"serving": seen.get("tag"), "app": seen.get("app_tag"),
+                                           **({"core": seen["core"]} if "core" in seen else {}),
                                            "drift": seen.get("drift") or {},
-                                           "reachable": seen["reachable"], "current": seen.get("tag") == target["tag"],
+                                           "reachable": seen["reachable"], "current": not self.behind(body, seen, target),
                                            "last": last, **({"error": seen["error"]} if "error" in seen else {})}
         return out
+
+    def behind(self, body, seen, target):
+        core = (seen.get("core") or {}).get("serving")
+        return seen.get("tag") != target["tag"] or \
+            bool(body.get("core_releases")) and core != f"core-{(target['commit'] or '')[:8]}"
 
     # -- updates
     def update_body(self, body, target):
@@ -269,71 +301,134 @@ class Fleet:
         if meta.get("tag") != tag:
             raise ValueError(f"package of {target['release']} is {meta.get('tag')}, not {tag}")
         remote = REMOTE_KIT.format(tag=tag)
-        kit = kit_tar(package_dir, body, tag)
+        core, why = self.core(body, target)
+        if why:
+            raise ValueError(why)
+        kit = kit_tar(package_dir, body, tag, core)
         steps = [(["mkdir", "-p", "-m", "700", remote], None), (["dd", f"of={remote}/kit.tar", "status=none"], kit),
                  (["tar", "-xf", f"{remote}/kit.tar", "-C", remote], None), (["rm", "-f", f"{remote}/kit.tar"], None)]
         for argv, data in steps:
             code, out, err = self.route(body, argv, stdin=data, timeout=600)
             if code:
                 return {"outcome": "unreachable", "reason": f"{argv[0]}: {(err or '').strip()[-300:]}"}
-        code, out, err = self.route(body, ["python3", "-I", f"{remote}/fleet_body.py", "update", remote])
+        return self.in_body(body, "update", tag, f"{body['name']}.json")
+
+    def in_body(self, body, act, tag, receipt_name):
+        remote = REMOTE_KIT.format(tag=tag)
+        # by this release's own script, also over a kit that an earlier one left
+        code, out, err = self.route(body, ["python3", "-I", "-", act, remote], stdin=BODY_SCRIPT.read_bytes())
         try:
             receipt = json.loads(out[out.index("{"):])
         except ValueError:
             receipt = {"outcome": "unknown", "reason": f"exit {code}: {(err or out).strip()[-400:]}"}
         receipt["exit"] = code
-        _write_json(self.state_dir / "receipts" / tag / f"{body['name']}.json", receipt)
+        _write_json(self.state_dir / "receipts" / tag / receipt_name, receipt)
         return receipt
 
-    def run(self, only=None, force=False, update=True):
+    def rollback(self, only):
+        """Each body of ONLY back to what it served before its last update, by the kit of that update, which stays in the body."""
+        state, result = self.state(), {"bodies": {}}
+        for body in self.bodies:
+            name = body["name"]
+            if name not in only:
+                continue
+            seen = self.observe(body)
+            tag = seen.get("tag")
+            if not seen["reachable"] or not tag:
+                result["bodies"][name] = {"outcome": "unreachable", "reason": seen.get("error")}
+                continue
+            receipt = self.in_body(body, "rollback", tag, f"{name}.rollback.json")
+            entry = {k: receipt.get(k) for k in ("outcome", "reason", "core", "checks")}
+            result["bodies"][name] = {**entry, "from": tag, "serving": (receipt.get("after") or {}).get("tag")}
+            if receipt.get("outcome") in FAILED:  # any other changed nothing
+                state["bodies"][name] = {"tag": tag, "outcome": receipt.get("outcome"), "at": self.clock(), "from": tag,
+                                         "reason": receipt.get("reason") or "by the operator"}
+            self.history({"component": "fleet", "body": name, "tag": result["bodies"][name]["serving"], "from": tag,
+                          "outcome": receipt.get("outcome"), "reason": receipt.get("reason") or "by the operator"})
+        self.save(state)
+        return result
+
+    def plan(self, action, only=None, force=False):
+        """What `run` or `rollback` would do now. It reads the bodies; it writes, sends and publishes nothing."""
+        target, state = self.target(), self.state()
+        result = {"dry_run": True, "target": target, "bodies": {}}
+        for body in self.bodies:
+            if only and body["name"] not in only:
+                continue
+            seen = self.observe(body)
+            entry = {"serving": seen.get("tag"), "reachable": seen["reachable"], **({"core": seen["core"]} if "core" in seen else {})}
+            if action == "rollback":
+                before = seen.get("before")
+                entry.update({"outcome": "would_go_back", "to": before} if before else
+                             {"outcome": "refused", "reason": seen.get("error") or "its last update left no way back"})
+            else:
+                outcome, why = self.decide(body, seen, target, state, only, force)
+                if outcome is None:
+                    core = self.core(body, target)[0]
+                    entry["to"] = {"tag": target["tag"], **({"core": core["name"]} if core else {})}
+                entry.update(outcome=outcome or "would_update", reason=why)
+            result["bodies"][body["name"]] = entry
+        return result
+
+    def held(self, target):
+        """Why no body is updated now, or None."""
+        if self.cfg.get("require_canary", True) and target["canary"] != "verified":
+            return f"canary of {target['tag']} on the pool host is {target['canary']}, not verified"
+        return None
+
+    def decide(self, body, seen, target, state, only, force):
+        """(outcome, reason) of a body that is not updated now; (None, None) of one that is."""
+        last = state["bodies"].get(body["name"], {})
+        halted = next((name for name, was in state["bodies"].items()
+                       if was.get("tag") == target["tag"] and was.get("outcome") in FAILED), None)
+        if not seen["reachable"]:
+            return "unreachable", seen.get("error")
+        if not self.behind(body, seen, target):
+            return "current", None
+        if self.held(target):
+            return "behind", None
+        if body.get("hold") and not (force and only):
+            # Operator hold: never updated automatically; its lag stays alerted.
+            return "held", "hold: " + (body["hold"] if isinstance(body["hold"], str) else "set in [fleet.bodies]")
+        if last.get("tag") == target["tag"] and last.get("outcome") in FAILED and not force:
+            return last["outcome"], last.get("reason")  # needs an operator
+        if halted and not (force and only):
+            return "halted", f"automatic updates of {target['tag']} halted after {halted} failed"
+        if lacks := self.core(body, target)[1]:
+            return "core_missing", lacks
+        return None, None
+
+    def run(self, only=None, force=False):
         """One pass: update behind bodies in order, then alerts. Returns the per-body result."""
         target = self.target()
         state = self.state()
         result = {"target": target, "bodies": {}}
         if not target["tag"]:
             return {**result, "error": "the pool host serves no release"}
-        if self.cfg.get("require_canary", True) and target["canary"] != "verified" and update:
-            update = False
-            result["held"] = f"canary of {target['tag']} on the pool host is {target['canary']}, not verified"
-        halted = next((name for name, last in state["bodies"].items()
-                       if last.get("tag") == target["tag"] and last.get("outcome") in FAILED), None)
+        if why := self.held(target):
+            result["held"] = why
         for body in self.bodies:
             name = body["name"]
             if only and name not in only:
                 continue
             seen = self.observe(body)
-            last = state["bodies"].get(name, {})
             entry = {"serving": seen.get("tag"), "reachable": seen["reachable"]}
             if any((seen.get("drift") or {}).values()):
                 entry["drift"] = seen["drift"]
-            behind = seen["reachable"] and seen.get("tag") != target["tag"]
-            if not seen["reachable"]:
-                entry["outcome"] = "unreachable"
-                entry["reason"] = seen.get("error")
-            elif not behind:
-                entry["outcome"] = "current"
-            elif not update:
-                entry["outcome"] = "behind"
-            elif body.get("hold") and not (force and only):
-                # Operator hold: never updated automatically; its lag stays alerted.
-                entry["outcome"] = "held"
-                entry["reason"] = "hold: " + (body["hold"] if isinstance(body["hold"], str) else "set in [fleet.bodies]")
-            elif last.get("tag") == target["tag"] and last.get("outcome") in FAILED and not force:
-                entry.update(outcome=last["outcome"], reason=last.get("reason"))  # needs an operator
-            elif halted and not (force and only):
-                entry["outcome"] = "halted"
-                entry["reason"] = f"automatic updates of {target['tag']} halted after {halted} failed"
+            outcome, why = self.decide(body, seen, target, state, only, force)
+            if outcome:
+                entry["outcome"] = outcome
+                if why or outcome == "unreachable":
+                    entry["reason"] = why
             else:
                 receipt = self.update_body(body, target)
                 entry.update(outcome=receipt.get("outcome"), reason=receipt.get("reason"),
                              serving=(receipt.get("after") or {}).get("tag") or seen.get("tag"),
-                             checks=receipt.get("checks"))
+                             checks=receipt.get("checks"), **({"core": receipt["core"]} if "core" in receipt else {}))
                 state["bodies"][name] = {"tag": target["tag"], "outcome": receipt.get("outcome"), "at": self.clock(),
                                          "from": seen.get("tag"), "reason": receipt.get("reason")}
                 self.history({"component": "fleet", "body": name, "tag": target["tag"], "from": seen.get("tag"),
                               "outcome": receipt.get("outcome"), "reason": receipt.get("reason")})
-                if receipt.get("outcome") in FAILED:
-                    halted = name
                 after = self.observe(body)
                 entry.pop("drift", None)
                 if any((after.get("drift") or {}).values()):

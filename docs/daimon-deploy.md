@@ -290,6 +290,38 @@ serving Gateway. TeleDaimon deploys run it after their watch too.
 `scripts/parity_soak.py` checks this canary end to end against an isolated
 Gateway on every smoke run (see [docs/parity-soak.md](parity-soak.md)).
 
+## The core
+
+The Daimon core has releases of its own (`core-COMMIT8`) in a folder where `current` names
+the one that serves ([One pointer](core-rewrite-entry.md)). One module,
+`deploy/daimon-deploy/core_release.py`, packs them, checks them and puts them there, on the
+pool host and inside every fleet body. `[core]` in the host configuration names the folder
+(`releases`), where the packages are kept (`packages`), and the build's worktree and output.
+
+- `core build --commit COMMIT|TAG [--reviewed HEAD]` makes `<packages>/core-COMMIT8.tgz` and
+  its digest. It refuses a commit that is not on the default branch, does not hold what
+  serves here, or has no whole green run (`scripts/v1_acceptance.py --release`), and programs
+  that do not say that commit. With `--reviewed` the tree has to be that of the reviewed
+  head; `--force` goes on after the difference was read. `--only-build` builds while the
+  commit's run goes on, and packs nothing.
+- The package has only what comes of the commit: the programs, the files of
+  `scripts/topic/release-files.txt`, those that `core_release.py` names, the acceptance
+  record and `release.sha256`. What a body has of its own (`seed/`, `runtime/`) is never
+  packed. An install carries it over from the release that serves in that body; the first
+  time it is put there by hand.
+- `core install --commit COMMIT|TAG` checks the digest, every file, the record and the
+  commit of the programs, and that no file which a live Topic, its units or its lists of
+  servers name is missing. Then it puts the release beside the others. What serves stays.
+- What serves is chosen as before: `daimon-release use core-COMMIT8`. The way back is the
+  same act with the release before.
+
+Both are done by the user whose Topics follow the folder, and refuse root. They move no
+conversation, write no entry and start no unit.
+
+A release of the pool host is, in this order: `gateway tag`, `gateway build`, `core build`,
+`core install`, `gateway deploy`, `teledaimon deploy`, `daimon-release use`. With
+`[fleet] auto`, `gateway deploy` starts the fleet, so the core of that commit is built first.
+
 ## Fleet propagation
 
 Every release the pool host serves reaches every fleet body (Nicolás, 2026-12-13).
@@ -307,8 +339,17 @@ infrastructure capability map and resource records, never from a historical labe
   timer starts periodically and `gateway deploy` starts right after `serving`
   when `[fleet] auto = true`. Updates wait for a verified pool-host canary of
   that tag (`require_canary`, default true).
-- `fleet update [--body NAME] [--force]`: the same pass, limited to bodies;
-  `--force` retries a body whose update of this tag failed.
+- `fleet update --body NAME|--all [--force]`: the same pass for the bodies that are named.
+  Without either it is refused, and so is a `--tag` that this host does not serve.
+  `--force` retries a body whose update of this tag failed, or that went back.
+- `fleet rollback --body NAME`: the Gateway and the core that the body served before its
+  last update, again. It takes the steps of an update with the releases that are still in
+  the body, so what was configured since stays; the core goes back by `daimon-release use`.
+  The journal and what the Topics wrote stay as they are. Outcome `went_back`, or `stayed`
+  when the one before did not serve and the body goes on in the one it had. Automatic
+  updates of that tag halt, as after a failure.
+- `--dry-run` with `check`, `update` or `rollback` reads the bodies and says what would be
+  done; it changes and publishes nothing. An act that has no dry run refuses the option.
 - Drift: `fleet status` and `fleet check` also report what a fleet update does not
   carry: live configuration naming another release, hand-installed copies of files
   the serving release ships, and console adapter links off the serving release
@@ -332,13 +373,24 @@ restart), restart the Gateway once, then verify: serving tag and binary sha256,
 App working directory, units, health, owner-control status reads
 (`heartbeat status`, `input workspace`) and the body's `verify` checks
 (`workspace_harness`, `matrix_members`, `create_harness`). A failed
-verification restores the backup and restarts the previous release. Profiles,
+verification restores the backup and restarts the previous release.
+
+A body with `core_releases` in its entry takes the core too; without it nothing of the core
+is sent. The Gateway and the core are of one commit: while the package of that core is not
+on the pool host the body is not updated (`core_missing`). The package travels in the kit
+with its digest. The body's own user installs it before the Gateway is touched, and uses it
+once the new Gateway passed its checks. If the Gateway fails, the core stays as it was. If
+only the core refuses, the Gateway stays on the new release and the outcome is
+`core_failed`: `fleet rollback` puts both back, `fleet update --force` tries again. In a
+body with no Topic on the core, nothing reads what was installed.
+
+Profiles,
 identities, goals and journals are otherwise untouched; no input is sent or
 replayed and no global Stop is involved.
 
 A body whose update of a tag failed (`rolled_back`, `rollback_failed`,
-`prep_failed`) halts automatic updates of that tag for the remaining bodies
-until an operator runs `fleet update --body NAME`. Each body behind or failing
+`prep_failed`, `core_failed`) or that went back halts automatic updates of that tag for the remaining bodies
+until an operator runs `fleet update --body NAME --force`. Each body behind or failing
 has one Daimon Alerts incident through the existing producer binding
 (`[fleet] alerts`, as `loop-guard-alerts.py`): `observation_stale` after
 `behind_grace_minutes`, `observation_unreadable` when the route fails,

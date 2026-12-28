@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""daimon-deploy: one deploy tool for DaimonApp components (Gateway, TeleDaimon).
+"""daimon-deploy: one deploy tool for DaimonApp components (Gateway, TeleDaimon, the core) and for the fleet.
 
 Releases are built only from tags on the default branch into
 RELEASES/<tag>/ (never edited after the build), with RELEASES/current and
@@ -32,6 +32,9 @@ import time
 import tomllib
 import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_release  # noqa: E402  (beside this file in every release)
 
 HERE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("DAIMON_DEPLOY_CONFIG", "~/.config/daimon-deploy/daimon-deploy.toml")).expanduser()
@@ -1447,6 +1450,118 @@ class TeleDaimon:
 
 # ---------------------------------------------------------------- drop-in tidy
 
+# ---------------------------------------------------------------- the core
+
+CORE_BUILDS = (("daimon-entry", "daimon-engine-flag", "daimon-adapter-claude", "daimon-adapter-codex", "daimon-adapter-acp",
+                "daimon-adapter-agy-sdk"),
+               ("daimon-adapter-reference",))  # apart: its features are not to reach the others
+
+
+class Core:
+    """The package of the core of a commit of the default branch, and the releases of the core on this host (core_release.py).
+
+    build makes PACKAGES/core-COMMIT8.tgz with its digest beside it, once the commit's whole run passed; install puts that very file beside
+    the releases that serve, here and in every fleet body; what serves is chosen by the act of before, `daimon-release use NAME`, and the way back is the same with the one before."""
+
+    def __init__(self, cfg, gateway_cfg):
+        if not cfg or not cfg.get("releases") or not cfg.get("packages"):
+            raise Refused("no [core] with releases and packages in the host configuration")
+        self.cfg = cfg
+        self.releases, self.packages = Path(cfg["releases"]), Path(cfg["packages"])
+        self.repo, self.branch = gateway_cfg["repo"], gateway_cfg.get("default_branch", "master")
+        self.toolchain = cfg.get("toolchain_bin", gateway_cfg.get("toolchain_bin"))
+
+    def commit(self, value):
+        git(self.repo, "fetch", "-q", "origin", self.branch, "--tags", "--force")
+        commit = git(self.repo, "rev-parse", "--verify", f"{value}^{{commit}}").stdout.strip()
+        if git(self.repo, "merge-base", "--is-ancestor", commit, f"origin/{self.branch}", check=False).returncode:
+            raise Refused(f"{commit[:8]} is not on origin/{self.branch}; releases come only from the default branch")
+        return commit
+
+    def served(self):
+        """The commit of the release that serves here, or None."""
+        name = core_release.serving(self.releases)
+        return (read_json(self.releases / name / core_release.RECORD) or {}).get("commit") if name else None
+
+    def build(self, value, reviewed=None, force=False, only_build=False):
+        commit = self.commit(value)
+        name = core_release.name_of(commit)
+        archive, meta = self.packages / f"{name}.tgz", self.packages / f"{name}.json"
+        if (done := read_json(meta)) and not only_build:
+            if done.get("commit") != commit or not archive.is_file() or sha256(archive) != done.get("sha256"):
+                raise Refused(f"{archive} is not what {meta} says; packages are never edited")
+            return done
+        if reviewed:
+            if git(self.repo, "merge-base", "--is-ancestor", reviewed, commit, check=False).returncode:
+                raise Refused(f"{commit[:8]} does not hold the reviewed {reviewed[:8]}")
+            if differs := git(self.repo, "diff", "--stat", reviewed, commit).stdout.strip():
+                if not force:
+                    raise Refused(f"{commit[:8]} is not the tree that was reviewed; read the difference, then --force:\n{differs[-3000:]}")
+        before = self.served()
+        if before and git(self.repo, "merge-base", "--is-ancestor", before, commit, check=False).returncode:
+            raise Refused(f"{commit[:8]} does not hold what serves ({before[:8]})")
+        tree, target = Path(self.cfg["build_worktree"]), Path(self.cfg["cargo_target"])
+        ok, free, floor = free_enough(target.parent if target.parent.exists() else "/")
+        if not ok:
+            raise Refused(f"free space {free >> 30} GiB is under the floor {floor >> 30} GiB; free space first")
+        if not tree.exists():
+            git(self.repo, "worktree", "add", "-q", "--detach", str(tree), commit)
+        if git(str(tree), "status", "--porcelain").stdout.strip():
+            raise Refused(f"build worktree {tree} has local changes")
+        git(str(tree), "checkout", "-q", "--detach", commit)
+        gate = [sys.executable, "-B", str(tree / "scripts/v1_acceptance.py"), "--release", commit]
+        # The record of a whole green run comes first; a build ahead of it packs nothing.
+        record = None if only_build else json.loads(run(gate, cwd=str(tree), timeout=600).stdout)
+        env = {"CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0"}
+        if self.toolchain:
+            env["PATH"] = self.toolchain + os.pathsep + os.environ.get("PATH", "")
+        if self.cfg.get("jobs"):
+            env["CARGO_BUILD_JOBS"] = str(self.cfg["jobs"])
+        cargo = self.cfg.get("cargo", ["cargo"])
+        os.umask(0o022)
+        for packages in CORE_BUILDS:
+            argv = [*cargo, "build", "--release", "--locked", *(a for p in packages for a in ("-p", p))]
+            run(argv, cwd=str(tree), env=env, timeout=7200, capture=False)
+        if git(str(tree), "status", "--porcelain").stdout.strip():
+            raise Refused(f"the build changed {tree}")
+        if only_build:
+            return {"built": commit, "packed": False}
+        run([*gate, "--bin", str(target / "release")], cwd=str(tree), timeout=600)  # its programs say this commit
+        rustc = run(["rustc", "--version"], cwd=str(tree), env=env, check=False).stdout.strip()
+        when = int(git(self.repo, "show", "-s", "--format=%ct", commit).stdout)
+        version = (f"{name}\n\nSource: {commit}, tree {git(self.repo, 'rev-parse', commit + '^{tree}').stdout.strip()}\n"
+                   f"{rustc}, cargo build --release --locked\nTopics follow `current`: scripts/topic/daimon-release\n")
+        try:
+            digest = core_release.pack(tree, target / "release", record, version, archive, when)
+        except core_release.Refused as error:
+            raise Refused(str(error)) from None
+        out = {"name": name, "commit": commit, "sha256": digest, "size": archive.stat().st_size, "built_at": now_iso(), "rustc": rustc}
+        if before:  # a script or an adapter may need one of these
+            packed = {str(p.relative_to(tree)) for p in core_release.tree_files(tree).values()}
+            added = git(self.repo, "diff", "--name-only", "--diff-filter=A", before, commit, "--", "adapters", "scripts").stdout.split()
+            out["new_and_not_packed"] = [f for f in added if f not in packed and not re.search(r"(^|/)tests?/|test|\.rs$", f)]
+        write_json(meta, out)
+        return out
+
+    def locked_build(self, *args):
+        with component_lock(self.packages, "core", f"build {args[0]}"):
+            return self.build(*args)
+
+    def install(self, value):
+        meta = package_of(self.packages, self.commit(value))
+        return core_release.install(self.releases, meta["name"], meta["sha256"], self.packages / f"{meta['name']}.tgz")
+
+    def status(self):
+        return {**core_release.status(self.releases), "packages": sorted(p.stem for p in self.packages.glob("core-*.tgz"))}
+
+
+def package_of(packages, commit):
+    meta = read_json(Path(packages) / f"{core_release.name_of(commit)}.json") or {}
+    if meta.get("commit") != commit:
+        raise Refused(f"no package of the core of {commit[:8]} in {packages}: daimon-deploy core build --commit {commit}")
+    return meta
+
+
 def parse_dropin(text):
     """Directives of a drop-in as (section, key, value) triples, comments dropped."""
     section, out = None, []
@@ -1523,27 +1638,42 @@ def launch(argv, unit_name):
 
 
 def fleet_command(cfg, gateway, args):
-    """fleet status | check | update [--body NAME --force]; see fleet.py."""
+    """fleet status | check | update | rollback, the last two with --body NAME or --all; see fleet.py."""
     import fleet as fleet_module  # beside this file in every release
     section = cfg.get("fleet")
     if not section or not section.get("bodies"):
         raise Refused("no [[fleet.bodies]] in the host configuration")
-    if args.action not in ("status", "check", "update"):
+    if args.action not in ("status", "check", "update", "rollback"):
         raise Refused(f"fleet has no {args.action}")
     publish = None
-    if section.get("alerts") and args.action != "status":
+    if section.get("alerts") and args.action != "status" and not args.dry_run:
         try:
             publish = fleet_module.alerts_publisher(section["alerts"], HERE.parent.parent)
         except Exception as error:  # noqa: BLE001 - updates still run; the missing alert route is reported
             log("fleet alerts unavailable:", type(error).__name__)
     fleet = fleet_module.Fleet(section, gateway.releases, publish=publish,
-                               history=lambda entry: history(gateway.releases, entry))
+                               history=lambda entry: history(gateway.releases, entry),
+                               core_packages=(cfg.get("core") or {}).get("packages"))
     if args.action == "status":
         return fleet.status()
+    names = [b["name"] for b in fleet.bodies]
+    if args.action != "check":
+        if bool(args.body) == args.all:
+            raise Refused(f"fleet {args.action} takes either --body NAME or --all, which is {', '.join(names)}")
+        if unknown := sorted(set(args.body) - set(names)):
+            raise Refused(f"no fleet body {', '.join(unknown)}: there are {', '.join(names)}")
+        if args.action == "rollback" and args.all:
+            raise Refused("fleet rollback takes --body NAME: each goes back to its own release before")
+        if args.tag and args.tag != fleet.target()["tag"]:
+            raise Refused(f"the fleet follows what this host serves, {fleet.target()['tag']}, and not {args.tag}")
+    elif args.body or args.all:
+        raise Refused("fleet check looks at every body; fleet update --body NAME updates one")
+    if args.dry_run:
+        return fleet.plan(args.action, args.body or None, args.force)
     try:
         with fleet_module.fleet_lock(fleet.state_dir):
-            if args.action == "check":
-                return fleet.run()
+            if args.action == "rollback":
+                return fleet.rollback(args.body)
             return fleet.run(only=args.body or None, force=args.force)
     except RuntimeError as error:
         raise Refused(str(error), EXIT_LOCKED) from None
@@ -1560,28 +1690,39 @@ def trigger_fleet(cfg, out):
     return out
 
 
+DRY_RUNS = {("gateway", "deploy"), ("teledaimon", "deploy"), ("fleet", "check"), ("fleet", "update"), ("fleet", "rollback")}
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(prog="daimon-deploy", description=__doc__.splitlines()[0])
-    parser.add_argument("component", choices=("gateway", "teledaimon", "fleet", "status"))
+    parser.add_argument("component", choices=("gateway", "teledaimon", "core", "fleet", "status"))
     parser.add_argument("action", nargs="?", default="status",
                         choices=("status", "tag", "adopt", "build", "deploy", "rollback", "gc", "tidy", "rehearse",
-                                 "canary", "update", "check"))
+                                 "canary", "update", "check", "install"))
     parser.add_argument("--tag")
     parser.add_argument("--push", action="store_true", help="tag: push the new tag to origin")
     parser.add_argument("--apply", action="store_true", help="adopt/gc/tidy: change files (default: plan only)")
     parser.add_argument("--rebase-from", action="append", default=[], metavar="DIR")
     parser.add_argument("--drain-minutes", type=float)
     parser.add_argument("--watch-minutes", type=float)
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="say what would be done and change nothing; refused where that is not possible")
     parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
-    parser.add_argument("--body", action="append", default=[], help="fleet update: only these bodies")
+    parser.add_argument("--body", action="append", default=[], help="fleet update, rollback: only these bodies")
+    parser.add_argument("--all", action="store_true", help="fleet update: every body")
+    parser.add_argument("--commit", help="core build, install: the commit, or a tag")
+    parser.add_argument("--reviewed", help="core build: the reviewed head, whose tree the commit must have")
+    parser.add_argument("--only-build", action="store_true", help="core build: ahead of the commit's run; it packs nothing")
     parser.add_argument("--force", action="store_true",
-                        help="fleet update --body: retry a body whose update of this tag failed; "
+                        help="fleet update --body: retry a body whose update of this tag failed, or that went back; "
+                             "core build --reviewed: also with another tree; "
                              "gateway rollback: also with DMK bindings that DMK v4 converted, or that could not be read")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
+        if args.dry_run and (args.component, args.action) not in DRY_RUNS:
+            raise Refused(f"{args.component} {args.action} has no --dry-run")
         cfg = load_config()
         gateway = Gateway(cfg["gateway"])
         if args.component == "status":
@@ -1590,6 +1731,13 @@ def main(argv=None):
                 out["teledaimon"] = TeleDaimon(cfg["teledaimon"], cfg["gateway"]).status()
         elif args.component == "fleet":
             out = fleet_command(cfg, gateway, args)
+        elif args.component == "core":
+            core = Core(cfg.get("core"), cfg["gateway"])
+            if args.action != "status" and not args.commit:
+                raise Refused("--commit is required")
+            out = {"status": core.status, "install": lambda: core.install(args.commit),
+                   "build": lambda: core.locked_build(args.commit, args.reviewed, args.force, args.only_build),
+                   }.get(args.action, lambda: (_ for _ in ()).throw(Refused(f"core has no {args.action}")))()
         elif args.launch and args.action in ("deploy", "rollback"):
             out = launch(argv, f"daimon-deploy-{args.component}-{args.action}-{int(time.time())}")
         elif args.component == "gateway":
@@ -1606,16 +1754,16 @@ def main(argv=None):
                                                                 or Path(gateway.live()["binary"]).parent),
                    "canary": lambda: canary(gateway.live()["binary"], gateway.live()["profile"],
                                             cfg["gateway"].get("canary")),
-                   }[args.action]()
+                   }.get(args.action, lambda: (_ for _ in ()).throw(Refused(f"gateway has no {args.action}")))()
         else:
             td = TeleDaimon(cfg.get("teledaimon", {}), cfg["gateway"])
             watch_m = args.watch_minutes if args.watch_minutes is not None else cfg.get("teledaimon", {}).get("watch_minutes", 3)
             out = {"status": td.status, "deploy": lambda: td.deploy(args.tag, watch_m, args.dry_run),
                    "tidy": lambda: tidy(td.unit, args.apply)}.get(args.action, lambda: (_ for _ in ()).throw(
                        Refused(f"teledaimon has no {args.action}")))()
-    except Refused as refusal:
+    except (Refused, core_release.Refused) as refusal:
         log("REFUSED:", refusal)
-        return refusal.code
+        return getattr(refusal, "code", EXIT_PRECONDITION)
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
     return EXIT_OK
 

@@ -28,23 +28,14 @@ FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
 ## 1. Package
 
 ```sh
-W=/srv/development/debian/worktrees/core-rewrite-entry   # or a fresh worktree of master after the merge
-C=$(git -C $W rev-parse --short=8 HEAD)
-python3 -B $W/scripts/v1_acceptance.py --release HEAD || exit 1    # the commit's whole run passed on master
-(cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
-  cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
-PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
-# The binaries say which commit they are of (git gives it to the build). One of a changed tree, or of
-# another commit, is not a release: no acceptance report can be made for it.
-python3 -B $W/scripts/v1_acceptance.py --release HEAD --bin /srv/development/debian/build/rewrite-entry-target/release || exit 1
-mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
-cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
-cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
-cp $W/docs/rewrite-seed.md $PKG/seed/
-cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
-(cd $W && cp --parents $(cat scripts/topic/release-files.txt) $PKG/)   # v1-acceptance-record.json: fetched before with scripts/v1_acceptance.py
-(cd $PKG && find . -type f ! -name release.sha256 -printf '%P\0' | sort -z | xargs -0 sha256sum > release.sha256)
+C=...                                    # the whole merge commit
+daimon-deploy core build --commit $C      # refused without a whole green run of master on it
+daimon-deploy core install --commit $C    # beside the releases that serve; docs/daimon-deploy.md, The core
+PKG=/srv/development/debian/releases/daimon-core/core-${C:0:8}
 ```
+
+The seed of a Topic is of this host and not of the package: put it in `$PKG/seed/` by hand
+once. The next installs carry it over.
 
 ## 2. Create the topic (the human's original is required)
 

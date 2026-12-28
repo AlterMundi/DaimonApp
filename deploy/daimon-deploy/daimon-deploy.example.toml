@@ -31,6 +31,15 @@ unit = "compaii-teledaimon.service"
 dropin = "zzzzzzzzzzzzzzzz-daimon-deploy.conf"
 watch_minutes = 3
 
+[core]
+# The core (docs/daimon-deploy.md#the-core). repo, default_branch and toolchain_bin are those of [gateway].
+releases = "/srv/releases/daimon-core"              # core-COMMIT8/, current, deploy-log.txt
+packages = "/srv/build/daimon-core-packages"        # core-COMMIT8.tgz and .json, as every body receives it
+build_worktree = "/srv/worktrees/daimon-core-build"
+cargo_target = "/srv/build/daimon-core-target"
+# cargo = ["flock", "/srv/cargo-build.lock", "cargo"]   # the command, for a host with a queue of builds
+# jobs = 4
+
 [fleet]
 # Fleet propagation (docs/daimon-deploy.md#fleet-propagation)
 auto = true                                   # gateway deploy starts the fleet unit after "serving"
@@ -50,6 +59,7 @@ app_unit = "telecodex-interaction"
 journal_db = "/home/agent/.local/state/daimon-onboarding/telegram/telegram.sqlite3"
 backups = "/home/agent/.local/state/daimon-onboarding/telegram/backups"
 user_units = true
+# core_releases = "/home/agent/releases/daimon-core"   # this body takes the core too, in the folder of its own user
 node = "/usr/bin/node"
 consoles = ["default-1.json"]
 health = "http://127.0.0.1:8798/health"

@@ -4,6 +4,8 @@
   fleet_body.py status SPEC_JSON          read-only: serving tags, units, disk
   fleet_body.py update KIT_DIR            stage, back up, select, restart, verify;
                                           roll back this body on a failed verification
+  fleet_body.py rollback KIT_DIR          back to what the body served before the update of KIT_DIR,
+                                          by the same steps from 2 on
   fleet_body.py verify SPEC_JSON          read-only verification of the serving release
 
 daimon-deploy (fleet.py) builds KIT_DIR on the pool host from the release that
@@ -25,6 +27,11 @@ the procedure of the 2026-12-10 fleet updates (up17.sh) made release-agnostic:
    TAG-conversation, health 200, owner control reads (heartbeat status, input
    workspace) and the per-body checks of body.json; the Gateway stays up for a
    short watch. A failure restores the backup and restarts the previous release.
+
+The core of the same commit (core.tgz, for a body with core_releases) is put beside the
+releases of the core by the body's own user before step 2, and serves from after step 6
+by `daimon-release use` (core_release.py of the staged release). A failed Gateway leaves
+the core as it was. Going back puts both back; the journal and what the Topics wrote stay.
 
 Never sends input, replays work, pauses goals or triggers a global Stop.
 Standard library only.
@@ -48,6 +55,7 @@ from pathlib import Path
 SCHEMA = "daimon-deploy.fleet-body/v1"
 REL_ROOT = Path("/opt/daimon-gateway/releases")
 CONV_ROOT = Path("/var/lib/daimon-app")
+KIT = "/root/fleet-{tag}"  # REMOTE_KIT of fleet.py
 TAG_RE = re.compile(r"^gateway-\d{4}\.\d{2}\.\d{2}\.\d+$")
 TERMINAL = {"completed", "failed", "cancelled", "canceled", "interrupted", "aborted", "superseded", "rejected",
             "expired", "abandoned", "not_submitted", "refused"}
@@ -288,6 +296,48 @@ def stage(kit, spec, new):
         steps.append({"path": str(dest), "staged": "new",
                       "files": sum(1 for _ in Path(dest).rglob("*") if _.is_file())})
     return steps
+
+
+# ---------------------------------------------------------------- the core
+
+def core_serving(spec):
+    """The release of the core that serves in this body, or None."""
+    link = Path(spec["core_releases"]) / "current"
+    return link.resolve().name if link.exists() else None
+
+
+def core_act(spec, tag, act, *args, archive=None):
+    """core_release.py of the staged TAG, as the body's user and never as root."""
+    script = REL_ROOT / tag / "deploy/daimon-deploy/core_release.py"
+    with open(archive or os.devnull, "rb") as stdin:
+        result = subprocess.run([str(a) for a in as_user(spec, ["python3", "-I", "-B", script, act, spec["core_releases"], *args])],
+                                stdin=stdin, capture_output=True, text=True, timeout=1200, cwd="/")
+    try:
+        value = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        value = {"error": (result.stderr or result.stdout).strip()[-500:] or f"exit {result.returncode}"}
+    if result.returncode or "error" in value:
+        raise Failed(f"core {act}: {value.get('error')}")
+    return value
+
+
+def way_back(kit):
+    """{"tag", "core"} that the update of KIT replaced; what it did not replace is not there."""
+    kit = Path(kit)
+    try:
+        return json.loads((kit / "way-back.json").read_text())
+    except FileNotFoundError:
+        pass
+    try:  # a kit from before way-back.json
+        last = json.loads((kit / "receipt.json").read_text())
+        old = (last.get("before") or {}).get("tag")
+        return {"tag": old} if last.get("outcome") == "serving" and old and old != last.get("tag") else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def replaced(kit, **what):
+    (Path(kit) / "way-back.json").write_text(json.dumps({**way_back(kit), **what}))
 
 
 def free_gb(path="/"):
@@ -612,6 +662,8 @@ def status(spec):
     state = serving(spec)
     return {"schema": SCHEMA, "at": now_iso(), **state, "drift": drift(spec, state["tag"]),
             "units": {u: show(u, "ActiveState") for u in [spec["gateway_unit"], *spec["watch_units"]]},
+            **({"core": {"serving": core_serving(spec)}} if spec.get("core_releases") else {}),
+            "before": way_back(KIT.format(tag=state["tag"])) or None,
             "free_gb": free_gb(), "staged": sorted(p.name for p in REL_ROOT.iterdir() if TAG_RE.match(p.name))
             if REL_ROOT.is_dir() else []}
 
@@ -636,20 +688,25 @@ def rollback(spec, backup_root, old):
     return state["tag"] == old and healthy and readable, {**state, "config_readable": readable}
 
 
-def update(kit):
-    kit = Path(kit)
-    spec = load_spec(str(kit / "body.json"))
-    new = spec["tag"]
-    if not TAG_RE.match(new):
-        raise Failed(f"invalid tag {new}")
-    receipt = {"schema": SCHEMA, "body": spec.get("name"), "tag": new, "started_at": now_iso()}
+def begin(kit, spec, name):
+    """The receipt of an act, and how it ends: written in KIT/NAME and printed."""
+    receipt = {"schema": SCHEMA, "body": spec.get("name"), "tag": spec["tag"], "started_at": now_iso()}
 
     def finish(outcome, code, **extra):
         receipt.update(outcome=outcome, finished_at=now_iso(), **extra)
-        (kit / "receipt.json").write_text(json.dumps(receipt, indent=1))
+        (kit / name).write_text(json.dumps(receipt, indent=1))
         print(json.dumps(receipt, indent=1))
         return code
+    return receipt, finish
 
+
+def update(kit):
+    kit = Path(kit)
+    spec = load_spec(str(kit / "body.json"))
+    new, core = spec["tag"], spec.get("core")
+    if not TAG_RE.match(new):
+        raise Failed(f"invalid tag {new}")
+    receipt, finish = begin(kit, spec, "receipt.json")
     before = serving(spec)
     old = before["tag"]
     receipt["before"] = before
@@ -658,14 +715,67 @@ def update(kit):
     if free_gb() < spec["min_free_gb"]:
         return finish("refused", EXIT_USAGE, reason=f"only {free_gb()} GB free")
     receipt["stage"] = stage(kit, spec, new)
+    if core:
+        receipt["core"] = {"before": core_serving(spec)}
+        try:
+            receipt["core"].update(core_act(spec, new, "install", core["name"], core["sha256"], archive=kit / "core.tgz"))
+        except (Failed, OSError, subprocess.SubprocessError) as error:
+            return finish("prep_failed", EXIT_RESTORED, reason=str(error)[:500], serving=before)
     if old == new:
         ok, checks = verify(spec, new)
-        return finish("serving" if ok else "verify_failed", EXIT_OK if ok else EXIT_RESTORED, checks=checks,
-                      note="already serving; verified only")
+        receipt.update(checks=checks, note="already serving; verified only")
+        if not ok:
+            return finish("verify_failed", EXIT_RESTORED)
+        receipt["after"] = serving(spec)
+        replaced(kit)
+    elif ended := switch(spec, old, new, receipt):
+        outcome, code, reason, more = ended
+        return finish(outcome, code, reason=reason, **more)
+    else:
+        replaced(kit, tag=old)
+    if core:
+        try:
+            receipt["core"].update(core_act(spec, new, "use", core["name"]))
+        except (Failed, OSError, subprocess.SubprocessError) as error:
+            return finish("core_failed", EXIT_RESTORED, reason=f"the Gateway serves {new}, and the core stays as it was: {error}"[:500])
+        if receipt["core"]["used"] == "new":
+            replaced(kit, core=receipt["core"]["before"])
+        (kit / "core.tgz").unlink(missing_ok=True)
+    return finish("serving", EXIT_OK)
+
+
+def go_back(kit):
+    """What the update of KIT replaced, back: the Gateway by the steps of an update, then the core by `daimon-release use`."""
+    kit = Path(kit)
+    spec = load_spec(str(kit / "body.json"))
+    receipt, finish = begin(kit, spec, "rollback.json")
+    now, back = serving(spec), way_back(kit)
+    receipt.update(before=now, to=back)
+    if now["tag"] != spec["tag"] or not back:
+        return finish("refused", EXIT_USAGE, reason=f"the body serves {now['tag']}; the last update of {spec['tag']} left {back or 'no way back'}")
+    if old := back.get("tag"):
+        if gone := [str(p) for p in (REL_ROOT / old, CONV_ROOT / f"{old}-conversation") if not p.is_dir()]:
+            return finish("refused", EXIT_USAGE, reason=f"not in the body any more: {', '.join(gone)}")
+        if ended := switch(spec, spec["tag"], old, receipt):
+            outcome, code, reason, more = ended
+            # what the switch put back is what the body serves now
+            return finish({"rolled_back": "stayed", "prep_failed": "stayed"}.get(outcome, outcome), code, reason=reason, **more)
+    if back.get("core"):
+        try:
+            receipt["core"] = core_act(spec, spec["tag"], "use", back["core"])
+        except (Failed, OSError, subprocess.SubprocessError) as error:
+            return finish("core_failed", EXIT_RESTORED, reason=f"the Gateway serves {serving(spec)['tag']}, and the core stays as it was: {error}"[:500])
+    elif "core" in back:
+        receipt["core"] = {"name": core_serving(spec), "used": "stays: this body had none before"}
+    return finish("went_back", EXIT_OK, after=serving(spec))
+
+
+def switch(spec, old, new, receipt):
+    """From OLD to NEW, both staged: None when NEW serves, or (outcome, exit code, reason, more of the receipt), with OLD back."""
     quiet = wait_quiet(spec, spec["gate_minutes"])
     receipt["gate_before"] = quiet
     if quiet["nonterminal"]:
-        return finish("deferred_busy", EXIT_BUSY, reason=f"{quiet['nonterminal']} non-terminal turns; nothing changed")
+        return "deferred_busy", EXIT_BUSY, f"{quiet['nonterminal']} non-terminal turns; nothing changed", {}
     files = live_files(spec, old)
     links = adapter_links(spec)
     root, journal = backup(spec, files, new, links)
@@ -689,8 +799,8 @@ def update(kit):
         restore_files(spec, root)
         daemon_reload(spec)
         busy = str(error).startswith("busy")
-        return finish("deferred_busy" if busy else "prep_failed", EXIT_BUSY if busy else EXIT_RESTORED,
-                      reason=str(error)[:500], restored=True, serving=serving(spec))
+        return ("deferred_busy" if busy else "prep_failed", EXIT_BUSY if busy else EXIT_RESTORED, str(error)[:500],
+                {"restored": True, "serving": serving(spec)})
     receipt["restart_at"] = now_iso()
     run(["systemctl", "restart", spec["gateway_unit"]], timeout=300)
     time.sleep(8)
@@ -698,22 +808,24 @@ def update(kit):
     receipt["checks"] = checks
     if ok:
         receipt["after"] = serving(spec)
-        return finish("serving", EXIT_OK)
+        return None
     reason = ", ".join(f"{c['check']} ({c.get('detail', '')})" for c in checks if not c["ok"])[:500]
     restored, state = rollback(spec, root, old)
-    return finish("rolled_back" if restored else "rollback_failed",
-                  EXIT_ROLLED_BACK if restored else EXIT_ROLLBACK_FAILED, reason=reason, after=state)
+    return ("rolled_back" if restored else "rollback_failed",
+            EXIT_ROLLED_BACK if restored else EXIT_ROLLBACK_FAILED, reason, {"after": state})
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     os.umask(0o022)
-    if len(argv) != 2 or argv[0] not in ("status", "update", "verify"):
+    if len(argv) != 2 or argv[0] not in ("status", "update", "rollback", "verify"):
         print(__doc__, file=sys.stderr)
         return EXIT_USAGE
     try:
         if argv[0] == "update":
             return update(argv[1])
+        if argv[0] == "rollback":
+            return go_back(argv[1])
         spec = load_spec(argv[1])
         if argv[0] == "status":
             print(json.dumps(status(spec)))
