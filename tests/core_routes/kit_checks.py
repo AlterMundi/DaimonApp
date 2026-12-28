@@ -323,6 +323,7 @@ K97 A goal continuation gives the objective in full on the first one, after a
 usage: kit_checks.py TARGET_DIR
 """
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -335,6 +336,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2158,6 +2160,185 @@ def k112_not_a_mark(route):
             a.p.stdin.close()
             assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
         rested(route, body)
+
+
+PTRACE = ctypes.CDLL(None, use_errno=True).ptrace
+PTRACE.argtypes, PTRACE.restype = (ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p), ctypes.c_long
+TRACEME, SYSCALL, DETACH, OPTIONS, SEIZE, INTERRUPT, SYSCALL_INFO = 0, 24, 17, 0x4200, 0x4206, 0x4207, 0x420e
+SYSGOOD, EXITKILL, PIDFD_SEND_SIGNAL = 1, 0x100000, 424
+
+
+def syscalls(pid):
+    """Each stop of this traced process at a system call, until it ends."""
+    sig = 0
+    while True:
+        assert PTRACE(SYSCALL, pid, None, sig) == 0, os.strerror(ctypes.get_errno())
+        _, status = os.waitpid(pid, 0x40000000)
+        if not os.WIFSTOPPED(status):
+            return
+        # Its own signals are given to it; the stops of the trace are not signals.
+        sig = 0 if status >> 16 or os.WSTOPSIG(status) in (signal.SIGTRAP, signal.SIGTRAP | 0x80) else os.WSTOPSIG(status)
+        if os.WSTOPSIG(status) == signal.SIGTRAP | 0x80:
+            yield
+
+
+# Where whoever ends a worker is killed: before the signal that comes after these.
+POINTS = {'after the mark': lambda sent: not sent, 'after the first STOP': lambda sent: len(sent) == 1,
+          'among the KILLs': lambda sent: signal.SIGKILL in sent}
+
+
+def closer(state, pid, start, point):
+    """The real end of a worker (`lease::end`), itself killed at that point.
+    False when it never came to it and carried the end out."""
+    p = subprocess.Popen([str(pathlib.Path(TARGET) / 'daimon-conformance'), '--end-worker', str(state), str(pid), str(start), BOOT],
+                         preexec_fn=lambda: PTRACE(TRACEME, 0, None, None))
+    sent = []
+    try:
+        os.waitpid(p.pid, 0)
+        assert PTRACE(OPTIONS, p.pid, None, SYSGOOD | EXITKILL) == 0
+        for _ in syscalls(p.pid):
+            info = ctypes.create_string_buffer(88)
+            PTRACE(SYSCALL_INFO, p.pid, 88, ctypes.addressof(info))
+            number, _, sig = struct.unpack_from('QQQ', info.raw, 24)
+            if info.raw[0] == 1 and number == PIDFD_SEND_SIGNAL:
+                if POINTS[point](sent):
+                    os.kill(p.pid, signal.SIGKILL)
+                    os.waitpid(p.pid, 0)
+                    return True
+                sent.append(sig)
+        return False
+    finally:
+        p.returncode = 0
+
+
+def stopped_without_its_lock(w, lock):
+    """This worker leaves in order, and is stopped right as it lets its lock go."""
+    pid = w.p.pid
+    assert PTRACE(SEIZE, pid, None, SYSGOOD) == 0, os.strerror(ctypes.get_errno())
+    PTRACE(INTERRUPT, pid, None, None)
+    os.waitpid(pid, 0x40000000)
+    w.p.stdin.close()
+    with open(lock, 'rb') as f:
+        for _ in syscalls(pid):
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            fcntl.flock(f, fcntl.LOCK_UN)
+            os.kill(pid, signal.SIGSTOP)
+            assert PTRACE(DETACH, pid, None, None) == 0
+            while in_state(pid) != 'T':
+                time.sleep(0.001)
+            return
+    raise AssertionError('it ended with its lock')
+
+
+def k112_life(route, states):
+    """Whoever ends a worker is killed half way, with the worker in each state of
+    its life. The next one opens the session in its usual time. Nobody unmarked
+    is ended, and what the record named before is.
+
+    `among the KILLs` cannot be where the worker has nothing below it: before it
+    has the lock it starts no harness, and it ends its harness before it lets the
+    lock go. There the only KILL is its own, and it is ended wherever the closer
+    dies after it, which the test shows.
+
+    One that has not asked for the lock has nothing of any session. It is not
+    looked for, so it stays as it was left, in nobody's way."""
+    alone = ('started, without the lock', 'waiting for the lock', 'lock taken, record not written', 'lock let go, not gone yet')
+
+    def cell(life, point):
+        def body(a, tree, following, state):
+            path, _ = said_of(state)
+            lock, door = path.with_suffix('.lock'), path.with_suffix('.owner-tmp')
+            before = subprocess.Popen(['sleep', '300'])
+            nobody, bare, b = Worker(route, str(state), 'h'), None, a
+
+            def left_before():
+                """The record names one more harness of the worker it is of."""
+                _, record = said_of(state)
+                native = {**record['worker'], 'pid': before.pid, 'start': int(started_at(before.pid))}
+                tmp = path.with_suffix('.test-tmp')
+                tmp.write_text(json.dumps({**record, 'natives': [*record['natives'], native]}))
+                tmp.replace(path)
+
+            def has_it_open():
+                return any(os.path.realpath(p) == str(lock) for p in pathlib.Path(f'/proc/{b.p.pid}/fd').iterdir())
+            try:
+                recovering = ()
+                if life == alone[0]:
+                    a.p.stdin.close()
+                    assert a.p.wait(15) == 0
+                    left_before()
+                    b = bare = Worker(route, str(state), 'h')
+                    assert b.wait('descriptor', 10)
+                elif life == alone[1]:
+                    left_before()
+                    b, end = following(), time.time() + 10
+                    while not has_it_open():
+                        assert time.time() < end, 'it never asked for the lock'
+                        time.sleep(0.05)
+                elif life == alone[2]:
+                    a.p.stdin.close()
+                    assert a.p.wait(15) == 0
+                    # Whoever writes its record waits here for a reader.
+                    os.mkfifo(door)
+                    b, end = following(), time.time() + 10
+                    while pathlib.Path(f'/proc/{b.p.pid}/wchan').read_text() != 'wait_for_partner':
+                        assert time.time() < end, 'it does not write its record'
+                        time.sleep(0.05)
+                    left_before()
+                elif life == alone[3]:
+                    left_before()
+                    # The closer finds it stopped: it would be gone otherwise.
+                    stopped_without_its_lock(a, lock)
+                    assert said_of(state)[1]['worker']['pid'] == a.p.pid
+                else:
+                    recovering = ['t2']
+                    submit(a, 't2', 'Work [fixture:slow=60000]')
+                    time.sleep(1)
+                    left_before()
+                assert has_it_open() == (life not in (alone[0], alone[3]))
+                pid, start = b.p.pid, started_at(b.p.pid)
+                died = closer(state, pid, start, point)
+                over = life in alone and point == 'among the KILLs'
+                assert over or died, 'the end was carried out'
+                assert over or endings(state) == [f'ending-{pid}-{start}-{BOOT}'], endings(state)
+                if life == 'harness left, worker gone':
+                    b.p.kill()
+                    b.p.wait()
+                door.unlink(missing_ok=True)
+                c, asked = following(recovering), time.time()
+                if life == alone[1]:
+                    assert c.wait('opened', 3) is None and a.p.poll() is None, 'the one that has the lock was ended'
+                    a.p.stdin.close()
+                    assert a.p.wait(15) == 0, a.p.poll()
+                    asked = time.time()
+                assert c.wait('opened', 10), 'did not open'
+                print(f'     {life}, {point}: opened after {time.time() - asked:.1f} s', flush=True)
+                if life == alone[0] and not over:
+                    assert b.p.poll() is None
+                else:
+                    assert b.p.wait(1) == -signal.SIGKILL, b.p.poll()
+                assert not left(tree if b is a else []), 'its harness was left'
+                assert before.wait(1) == -signal.SIGKILL, 'the harness of the record before was left'
+                assert nobody.p.poll() is None and c.p.poll() is None, 'one that nobody marked was ended'
+            finally:
+                for w in (nobody, bare):
+                    if w and w.p.poll() is None:
+                        w.p.kill()
+                        w.p.wait()
+                before.kill()
+                before.wait()
+        rested(route, body)
+    failed = []
+    for life in states or (*alone, 'record written, serving', 'harness left, worker gone'):
+        for point in POINTS:
+            try:
+                cell(life, point)
+            except AssertionError as e:
+                failed.append(f'{life}, {point}: {e}')
+    assert not failed, '; '.join(failed)
 
 
 def k22_copy():
@@ -5528,8 +5709,10 @@ def main():
                          ('a worker whose end was begun is ended by the next one, and no other is', k112),
                          ('a session opens after the one that ended its worker was killed in between', k112_killed),
                          ('the end of a worker its record does not name yet is finished too', k112_unpublished),
-                         ('what is no mark of an end ends nobody and is left as it is', k112_not_a_mark))
+                         ('what is no mark of an end ends nobody and is left as it is', k112_not_a_mark),
+                         ('the end of a worker that let its lock go is finished', lambda r: k112_life(r, ['lock let go, not gone yet'])))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
+                     ('K112 codex: an end cut half way is finished in every state of a worker', lambda: k112_life('codex', None)),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

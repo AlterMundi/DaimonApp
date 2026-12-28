@@ -381,7 +381,7 @@ fn what_is_not_a_mark_of_an_end_is_left_as_it_is() {
         let at = mark(&worker);
         take(&dir.0, &at);
         assert!(!being_ended(&dir.0, &worker));
-        assert!(!finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN));
+        finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN);
         assert!(runs(&mut child));
         assert!(end(Some(&dir.0), &worker, WITHIN));
         assert!(!child.wait().unwrap().success());
@@ -397,9 +397,39 @@ fn what_is_not_a_mark_of_an_end_is_left_as_it_is() {
     let copied = copy.0.join(mark(&worker).file_name().unwrap());
     std::fs::hard_link(mark(&worker), &copied).unwrap();
     std::fs::hard_link(dir.0.join("adapter-x.lock"), copy.0.join("adapter-x.lock")).unwrap();
-    assert!(!finish(&copy.0, &copy.0.join("adapter-x.lock"), WITHIN));
-    assert!(!finish(&dir.0, &dir.0.join("adapter-y.lock"), WITHIN));
+    finish(&copy.0, &copy.0.join("adapter-x.lock"), WITHIN);
+    finish(&dir.0, &dir.0.join("adapter-y.lock"), WITHIN);
     assert!(runs(&mut child) && being_ended(&dir.0, &worker));
-    assert!(finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN));
+    finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN);
     assert!(!child.wait().unwrap().success() && !being_ended(&dir.0, &worker));
+}
+
+/// A worker lets its lock go before it is gone. The one that the record names
+/// is ended with its harness once its end was begun, and waited for otherwise.
+#[test]
+fn a_worker_without_its_lock_is_ended_only_once_its_end_was_begun() {
+    let dir = Dir::new("ending-unlocked");
+    let copy = Dir::new("ending-unlocked-copy");
+    let (mut native, mut lease) = started(&dir.0);
+    let mut child = spawned(Command::new("sleep").arg("60"));
+    let worker = ProcessId::of_child(&child).unwrap().unwrap();
+    lease.worker = Some(worker.clone());
+    let name = format!("ending-{}-{}-{}", worker.pid, worker.start, worker.boot);
+    for d in [&dir, &copy] {
+        d.lock();
+        lease.write(&d.record()).unwrap();
+        pass(&d.0);
+        assert!(runs(&mut child) && runs(&mut native));
+    }
+    // What a copy has names a process of the original.
+    std::fs::write(copy.0.join(&name), "").unwrap();
+    pass(&copy.0);
+    assert!(runs(&mut child) && runs(&mut native));
+    std::fs::write(dir.0.join(&name), "").unwrap();
+    let reapers = [child, native].map(|mut c| std::thread::spawn(move || c.wait().unwrap()));
+    pass(&dir.0);
+    for r in reapers {
+        assert!(!r.join().unwrap().success());
+    }
+    assert!(!dir.record().exists() && !dir.0.join(&name).exists());
 }

@@ -2201,11 +2201,12 @@ empty file `DIR/adapter/ending-PID-START-BOOT`, and removes it once the end was
 seen. That file is the decision to end exactly that process, and the reason to
 finish it, whoever began it and why: they may have gone away before the first
 stop, and then the process still runs. One that was stopped does nothing more,
-and nobody lets it go on. While somebody has the lock of its session, the next
-worker ends at once each process that such a file names and that has that lock
-file open, in this directory: the one that has the lock, also before its record
-says so, or one that waits for it. Then the record tells what else is to end.
-Until the session is opened again, the process and the file stay there. If
+and nobody lets it go on. The next worker of its session ends at once each
+process that such a file names and that has that lock file open, in this
+directory: the one that has the lock, also before its record says so, or one
+that waits for it. A worker lets the lock go before it is gone; then the record
+names it, and it is ended by that. Then its harness, and what else the record
+names. Until the session is opened again, the process and the file stay there. If
 somebody else kills only that worker, the harness it leaves is ended by the
 record above. The entry forgets, with the records, the files of processes that
 do not run. Only an empty regular file counts. Anything else with that name is

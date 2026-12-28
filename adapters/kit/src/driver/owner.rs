@@ -97,6 +97,8 @@ impl<B: Backend> Driver<B> {
         let taken = loop {
             // Who may still write this session, and is not followed or ended.
             let blocked;
+            // Their end was begun: whoever did it is gone, or not done yet.
+            lease::finish(&state, &lock, END);
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
                 // writer anyone can follow. It ends, or it is waited for.
@@ -110,11 +112,6 @@ impl<B: Backend> Driver<B> {
                     // The lock file may be linked from the directory this one
                     // was copied from, whose next worker needs it.
                     file.unlock()?;
-                }
-                // Its end was begun: whoever did it is gone, or not done yet.
-                // What it left is found by the record, once the lock is free.
-                Err(TryLockError::WouldBlock) if lease::finish(&state, &lock, END) => {
-                    blocked = None;
                 }
                 Err(TryLockError::WouldBlock) => {
                     // One that cannot be asked is waited for, and so is one

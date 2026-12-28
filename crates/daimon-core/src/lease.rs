@@ -139,8 +139,16 @@ impl Lease {
 
     /// Ends the harness processes proven to be of `dir`, once the worker is
     /// gone, and returns what runs after that: while there is any, it may
-    /// write the session. Its lock is held by the caller.
+    /// write the session. Its lock is held by the caller. The worker itself,
+    /// which lets the lock go before it is gone, is waited for, unless its end
+    /// was begun ([`end`]): that is finished first.
     pub fn settle(&self, dir: &Path) -> Vec<&ProcessId> {
+        if let Some(worker) = &self.worker
+            && self.proves(dir, worker)
+            && being_ended(dir, worker)
+        {
+            finished(dir, worker, END);
+        }
         let mut runs: Vec<&ProcessId> = self.running().collect();
         if runs.first().copied() != self.worker.as_ref() {
             runs.retain(|p| !(self.proves(dir, p) && p.terminate(END)));
@@ -227,25 +235,24 @@ pub fn being_ended(dir: &Path, worker: &ProcessId) -> bool {
 /// Finishes the ends begun in `dir` of whoever has this very lock file of it
 /// open: the one that holds it, also before it says so in the record, or one
 /// that waits for it. That each is to end was decided, so which of the two it
-/// is does not matter. True when there were any and all were seen to end.
-#[must_use]
-pub fn finish(dir: &Path, lock: &Path, within: Duration) -> bool {
+/// is does not matter. One that let the lock go is found by the record
+/// ([`Lease::settle`]).
+pub fn finish(dir: &Path, lock: &Path, within: Duration) {
     let has = |p: &ProcessId| {
         let mut open = p.writes_in(dir).into_iter();
         open.any(|at| at.file_name() == lock.file_name())
     };
-    let begun = ends(dir).into_iter().map(|(_, p)| p);
-    let ended: Vec<bool> = begun
-        .filter(|p| p.pid != std::process::id() && p.runs() && has(p))
-        .map(|p| {
-            let ended = end(Some(dir), &p, within);
-            if !ended {
-                eprintln!("process {} does not end", p.pid);
-            }
-            ended
-        })
-        .collect();
-    !ended.is_empty() && ended.into_iter().all(|ended| ended)
+    for (_, p) in ends(dir) {
+        if p.runs() && has(&p) {
+            finished(dir, &p, within);
+        }
+    }
+}
+
+fn finished(dir: &Path, p: &ProcessId, within: Duration) {
+    if p.pid != std::process::id() && !end(Some(dir), p, within) {
+        eprintln!("process {} does not end", p.pid);
+    }
 }
 
 /// Forgets the ends that nobody was there to see.
