@@ -608,6 +608,8 @@ pub(crate) struct Link {
     pub alone: bool,
     /// It did not open, and does not say that it waits to (1.29).
     pub gave_up: bool,
+    /// It said that it did not open. What it says after is what it knows now.
+    pub failed: bool,
     /// Its process, once the host tried to end it and could not see that it
     /// and all it started have ended, and since when.
     pub unended: Option<(u32, Listened)>,

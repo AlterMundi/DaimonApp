@@ -14,6 +14,7 @@ import os
 import pathlib
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -983,8 +984,11 @@ def j30_unwritten(route):
         e.start()
         waits = e.say('Waits')
         e.wait('it is known', lambda: [h for h in e.health() if h['unwritten']], 60)
+        e.wait('the alert says so', lambda: 'and with --unwritten too' in last_alert(e)['action'], 60)
         os.kill(pid, signal.SIGSTOP)
         e.wait('the notice', lambda: e.told('an answer that it cannot write down'), 60)
+        e.wait('the alert says that it is stopped',
+               lambda: 'and with --stopped and --unwritten too' in last_alert(e)['action'], 60)
         assert not e.told('Nothing is lost'), list(e.bot.sent)
         told = last_alert(e)
         assert 'its end loses it' in told['action'] and '--unwritten too' in told['action'], told
@@ -1052,6 +1056,88 @@ def j30_late(route):
         e.writes()
         e.wait('its answer', lambda: e.told('The kept answer'), 60)
         e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+
+
+def j30_restarted(route, told):
+    """The loss is known, with no warning beside the worker, and the entry starts
+    again, before or after anybody was told, with nobody to ask. Health, alert,
+    notice and command say the same, and nobody but a person may accept it."""
+    with cannot_write(route, True) as (e, session, pid, start):
+        def asked_at(socket):
+            # Its directory takes nothing: the record itself does.
+            e.owner.write_text(json.dumps({**e.record, 'socket': str(socket)}))
+        e.start()
+        waits = e.say('Waits')
+        e.wait('it is known', lambda: [h for h in e.health() if h['unwritten']], 60)
+        if told:
+            e.wait('the alert says so', lambda: 'its end loses it' in last_alert(e)['action'], 60)
+            e.wait('the notice', lambda: e.told('Ending it loses that answer'), 60)
+        e.proc.kill()
+        e.proc.wait(10)
+        asked_at(e.root / 'nowhere.sock')
+        e.start()
+        [shown] = e.wait('it is seen again', e.health, 60)
+        e.wait('the notice', lambda: e.told('somebody must'), 60)
+        action = last_alert(e)['action']
+        no = end_leftover(e, session, pid, start)
+        time.sleep(12)
+        needs = "only with a person's word, and with --unwritten too"
+        assert not list(e.owner.parent.glob('unwritten-*'))
+        for held in (shown, *e.health()):
+            assert (held['unwritten'], held['needs']) == (True, needs), held
+        assert needs in action and 'its end loses it' in action and needs in last_alert(e)['action'], (action, last_alert(e))
+        said = e.told('Ending it loses that answer'), e.told('It is not known')
+        assert [len(s) for s in said] == [1, 0], said
+        assert no.returncode == 1 and 'its end loses it' in no.stderr and "Only with a person's word" in no.stderr, no
+        assert no.stderr.rstrip().endswith('with --unwritten') and not (e.root / 'entry' / 'end-leftover.jsonl').exists(), no
+        asked_at(e.record['socket'])
+        e.writes()
+        e.wait('its answer', lambda: e.told('The kept answer'), 60)
+        e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+
+
+def j30_full(route):
+    """The worker that hangs takes no connection and its queue is full, for good.
+    Nobody waits for it: the command says in its time that nothing is known, the
+    health and the notice come, and the command with its flag ends it."""
+    with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e, socket.socket(socket.AF_UNIX) as full:
+        answered(e, e.say('First'))
+        e.say('Work [fixture:slow=120000]')
+        time.sleep(3)
+        pid = e.worker()
+        [path] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        record = json.loads(path.read_text())
+        session, start, at = record['session'], record['worker']['start'], str(e.root / 'full.sock')
+        full.bind(at)
+        full.listen(0)
+        queue = []
+        try:
+            while True:
+                queue.append(socket.socket(socket.AF_UNIX))
+                queue[-1].setblocking(False)
+                try:
+                    queue[-1].connect(at)
+                except BlockingIOError:
+                    break
+            path.write_text(json.dumps({**record, 'socket': at}))
+            e.restart()
+            waits = e.say('Waits')
+            asked = time.time()
+            no = end_leftover(e, session, pid, start)
+            assert time.time() - asked < 10, 'the refusal does not come'
+            assert no.returncode == 1 and 'is not known' in no.stderr and 'Whoever keeps the host' in no.stderr, no
+            assert no.stderr.rstrip().endswith('with --unwritten') and e.outcome(waits) != 'settled', no
+            e.wait('the notice', lambda: any('It is not known' in m['text'] for m in list(e.bot.sent)), 60)
+            asked = time.time()
+            with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
+                [held] = json.loads(r.read())['held']
+            assert time.time() - asked < 2 and held['pid'] == pid and held['unwritten'] is None, held
+            done = end_leftover(e, session, pid, start, '--unwritten')
+            assert done.returncode == 0 and json.loads(done.stdout)['ended']['pid'] == pid, done
+            e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+        finally:
+            for one in queue:
+                one.close()
 
 
 # ---- J15: the adapter reaches its services from what the contract gives -----
@@ -1486,6 +1572,9 @@ def main():
                   (f'J30 {r}: nor where not even the warning can be written', lambda r=r: j30_folder(r, False)),
                   (f'J30 {r}: nor once it is paused and that directory can be written again', lambda r=r: j30_folder(r, True)),
                   (f'J30 {r}: a loss known after the notice is told once more', lambda r=r: j30_late(r)),
+                  (f'J30 {r}: a known loss stays known after a restart, told before', lambda r=r: j30_restarted(r, True)),
+                  (f'J30 {r}: a known loss stays known after a restart, not told yet', lambda r=r: j30_restarted(r, False)),
+                  (f'J30 {r}: a full queue holds nobody', lambda r=r: j30_full(r)),
                   (f'J30 {r}: the same with a Stop, which ends no paused worker', lambda r=r: j30_held(r, True, True)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
                   (f'J18 {r}', lambda r=r: j18(r))]

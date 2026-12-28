@@ -22,11 +22,11 @@
 //! session reads that and finishes the end ([`finish`]).
 
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Error, ErrorKind, Write as _};
+use std::io::{Error, ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -167,26 +167,64 @@ impl Lease {
     }
 }
 
-/// A question to the worker that said it is asked at that socket, answered
-/// within `wait` or not at all. One that is stopped is not asked: it does not
-/// answer, and a full queue of questions would hold whoever asks.
+/// Connects to a socket of this host within that time. Where nobody takes
+/// connections and the queue is full, connecting waits, and a timeout set on the
+/// connected stream comes too late.
+///
+/// # Errors
+/// Nobody listens there, or the time is over (`WouldBlock`).
+pub fn connect(socket: &Path, within: Duration) -> std::io::Result<UnixStream> {
+    use rustix::net::{self, AddressFamily, SocketFlags, SocketType, sockopt};
+    let of = net::SocketAddrUnix::new(socket)?;
+    let (unix, stream) = (AddressFamily::UNIX, SocketType::STREAM);
+    let fd = net::socket_with(unix, stream, SocketFlags::CLOEXEC, None)?;
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(within))?;
+    net::connect(&fd, &of)?;
+    Ok(fd.into())
+}
+
+/// A question to the worker that said it is asked at that socket, connected,
+/// written and answered within `wait` in all, or not at all. One that is
+/// stopped is not asked: it does not answer.
 #[must_use]
 pub fn ask(worker: &ProcessId, socket: &Path, request: &Value, wait: Duration) -> Option<Value> {
     if !worker.goes_on() {
         return None;
     }
-    let mut stream = UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(Some(wait)).ok()?;
-    stream.set_write_timeout(Some(wait)).ok()?;
-    writeln!(stream, "{request}").ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    serde_json::from_str(&line).ok()
+    let started = Instant::now();
+    let left = || (wait.checked_sub(started.elapsed())).filter(|left| !left.is_zero());
+    let mut stream = connect(socket, left()?).ok()?;
+    stream.set_write_timeout(left()).ok()?;
+    stream.write_all(format!("{request}\n").as_bytes()).ok()?;
+    let (mut said, mut part) = (Vec::new(), [0; 4096]);
+    while said.last() != Some(&b'\n') {
+        stream.set_read_timeout(Some(left()?)).ok()?;
+        let read = stream.read(&mut part).ok().filter(|read| *read > 0)?;
+        said.extend_from_slice(part.get(..read)?);
+    }
+    serde_json::from_slice(&said).ok()
 }
 
-/// Whether the worker that has that session in `dir` says now, asked for it,
-/// that it has something it could not write. No only if it runs no turn
-/// either, as that may come to it. None where it does not say.
+/// What a worker's answer says of an answer that it could not write: that it
+/// has one; or that it has none, only if it runs no turn either, as that may
+/// come to it. None where it does not say.
+#[must_use]
+pub fn unwritten_now(said: &Value) -> Option<bool> {
+    let has = said["unsaved"].as_bool()?;
+    (has || said["rests"] == true).then_some(has)
+}
+
+/// What is known of an answer that a process could not write, for whoever tells
+/// it or decides on it: what it says now; else that it was known `before`, by
+/// the file beside its record ([`unwritten`]) or by what the core keeps of it
+/// (`Conversation::unwritten`). Only its own answer takes that back: silence is
+/// not known, never no.
+#[must_use]
+pub fn known_unwritten(now: Option<bool>, before: bool) -> Option<bool> {
+    now.or(before.then_some(true))
+}
+
+/// [`unwritten_now`] of the worker that has that session in `dir`, asked for it.
 #[must_use]
 pub fn says_unwritten(dir: &Path, session: &str, p: &ProcessId, wait: Duration) -> Option<bool> {
     let lease = all(dir).find_map(|path| {
@@ -195,9 +233,7 @@ pub fn says_unwritten(dir: &Path, session: &str, p: &ProcessId, wait: Duration) 
         (has && lease.holds(dir, &path.with_extension("lock"))).then_some(lease)
     })?;
     let request = json!({ "kind": "writer", "stop": false });
-    let said = ask(p, &lease.socket, &request, wait)?;
-    let has = said["unsaved"].as_bool()?;
-    (has || said["rests"] == true).then_some(has)
+    unwritten_now(&ask(p, &lease.socket, &request, wait)?)
 }
 
 const ENDING: &str = "ending-";

@@ -2612,6 +2612,12 @@ pub struct Conversation {
     /// end loses an answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told_unwritten: Option<(u32, u64)>,
+    /// The processes that had a session of it and said that they have an answer
+    /// they could not write, by number and start. Each is kept until it says
+    /// otherwise itself: also where it answers no more, after a restart, and
+    /// once another session opened. One that is gone is never asked for again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwritten: Vec<(u32, u64)>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

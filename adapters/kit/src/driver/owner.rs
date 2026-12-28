@@ -110,7 +110,7 @@ fn in_the_way(state: &Path, p: &ProcessId, of: &Lease, why: &str) -> (String, Op
         start: p.start,
         stopped: !p.goes_on(),
         session: of.session.clone(),
-        unwritten: lease::unwritten(state, p).then_some(true),
+        unwritten: lease::known_unwritten(None, lease::unwritten(state, p)),
     };
     let why = format!(
         "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
@@ -155,7 +155,7 @@ impl<B: Backend> Driver<B> {
         // Of the state directory, before it can be moved or replaced.
         let place = Place::of(&state)?;
         let started = Instant::now();
-        // Whether what was said has that something is not written.
+        // Whom it was said of, and what was known of them.
         let mut said = None;
         let taken = loop {
             // Who may still write this session, and is not followed or ended.
@@ -199,14 +199,13 @@ impl<B: Backend> Driver<B> {
                 }
                 Err(TryLockError::Error(e)) => return Err(e),
             }
-            // Said once, and again if something turns out not to be written; the
-            // session opens here as soon as nobody is in the way.
-            if let Some((why, holder)) = blocked.filter(|_| started.elapsed() > LEAVE) {
-                let unwritten = holder.as_ref().is_some_and(|h| h.unwritten == Some(true));
-                if said.is_none_or(|had: bool| unwritten && !had) {
-                    said = Some(unwritten);
-                    self.tell_unopened(why, true, holder);
-                }
+            // Said once, and again where that changes; the session opens here as
+            // soon as nobody is in the way.
+            if let Some((why, holder)) = blocked.filter(|_| started.elapsed() > LEAVE)
+                && said.as_ref() != Some(&holder)
+            {
+                said = Some(holder.clone());
+                self.tell_unopened(why, true, holder);
             }
             if let Some(turn) = awaited {
                 self.alive(Some(turn));
@@ -287,13 +286,13 @@ impl<B: Backend> Driver<B> {
         if !same.is_some_and(|s| s.worker == owner.worker && s.holds(&state, lock)) {
             return None;
         }
-        let (alone, unwritten) = (says("attached") == Some(false), says("unsaved"));
+        let unwritten = said.as_ref().and_then(lease::unwritten_now);
         if let Some(has) = unwritten {
             lease::say_unwritten(&state, worker, has);
         }
         let ours = awaited.is_some() && work.as_ref() == awaited;
         let sight = Look {
-            follows: alone
+            follows: says("attached") == Some(false)
                 && ours
                 && !interrupted
                 && unwritten != Some(true)
@@ -303,13 +302,13 @@ impl<B: Backend> Driver<B> {
         if !known.seen(&sight, Instant::now()) {
             return None;
         }
-        // That nothing is lost is known only while it says so, and does nothing
-        // more that it may come to lose.
-        let nothing = alone && says("rests") == Some(true) && unwritten == Some(false);
-        let unwritten = known.unwritten.then_some(true);
-        let why = unwritten.map_or("keeps it", |_| "has an answer it cannot write yet");
+        let unwritten = lease::known_unwritten(unwritten, known.unwritten);
+        let why = if unwritten == Some(true) {
+            "has an answer it cannot write yet"
+        } else {
+            "keeps it"
+        };
         let (why, holder) = in_the_way(&state, worker, owner, why);
-        let unwritten = unwritten.or(nothing.then_some(false));
         Some((why, holder.map(|h| Holder { unwritten, ..h })))
     }
 

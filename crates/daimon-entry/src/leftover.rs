@@ -25,11 +25,11 @@ use std::time::Duration;
 
 use daimon_core::contract::Holder;
 use daimon_core::ids::HarnessName;
-use daimon_core::lease;
 use daimon_core::process::ProcessId;
+use daimon_core::{Store, lease};
 use serde_json::{Value, json};
 
-use crate::{Config, EntryLauncher, alert_store, alerts, now, state_dir};
+use crate::{Config, EntryLauncher, now, state_dir};
 
 const USAGE: &str = "usage: daimon-entry end-leftover <config.json> --session ID --pid N --start N --by WHO --reason TEXT [--stopped] [--unwritten]";
 const WITHIN: Duration = Duration::from_secs(10);
@@ -57,20 +57,12 @@ pub(crate) fn command(config: &Path, holder: &Holder) -> Option<String> {
 
 /// What the end of this holder takes besides, if anything.
 pub(crate) fn needs(holder: &Holder) -> Option<String> {
-    let known = Known {
+    Known {
         stopped: holder.stopped,
         unwritten: holder.unwritten,
-    };
-    let flags = known.flags().join(" and ");
-    if flags.is_empty() {
-        None
-    } else if known.takes_a_person() {
-        Some(format!("only with a person's word, and with {flags} too"))
-    } else {
-        Some(format!(
-            "with {flags} too, by whoever keeps the host, once seen that it is hung: an answer may be lost"
-        ))
+        unread: false,
     }
+    .needs()
 }
 
 /// Why there is none.
@@ -105,20 +97,42 @@ struct Known {
     stopped: bool,
     /// Whether it has an answer that it could not write, if that is known.
     unwritten: Option<bool>,
+    /// What the entry keeps of that cannot be read: it may be known.
+    unread: bool,
 }
 
 impl Known {
-    /// The worker knows; what it said before is on the disk beside it, or in
-    /// the alert of the entry where that one could not be written.
+    /// As the health, the alert and the notice have it from the core
+    /// ([`lease::known_unwritten`]), and the worker is asked now.
     fn of(config: &Config, dir: &Path, session: &str, p: &ProcessId) -> Self {
         let now = lease::says_unwritten(dir, session, p, ASK);
-        let before = || {
-            let told = alert_store::load(config);
-            lease::unwritten(dir, p) || told.is_ok_and(|s| alerts::loses(&s, p.pid, p.start))
-        };
+        let kept = Store::keeps_unwritten(&config.dir.join("core.sqlite"), p.pid, p.start);
+        if let Err(e) = &kept {
+            eprintln!(
+                "what the entry keeps of process {} cannot be read: {e}",
+                p.pid
+            );
+        }
+        let before = lease::unwritten(dir, p) || kept.as_ref().is_ok_and(|kept| *kept);
+        let unwritten = lease::known_unwritten(now, before);
         Self {
             stopped: !p.goes_on(),
-            unwritten: now.or_else(|| before().then_some(true)),
+            unwritten,
+            unread: unwritten.is_none() && kept.is_err(),
+        }
+    }
+
+    /// What its end takes, in words.
+    fn needs(self) -> Option<String> {
+        let flags = self.flags().join(" and ");
+        if flags.is_empty() {
+            None
+        } else if self.takes_a_person() {
+            Some(format!("only with a person's word, and with {flags} too"))
+        } else {
+            Some(format!(
+                "with {flags} too, by whoever keeps the host, once seen that it is hung: an answer may be lost"
+            ))
         }
     }
 
@@ -132,7 +146,7 @@ impl Known {
     /// Somebody paused it, or an answer is known to be lost. That it is not known
     /// is no dead end: whoever keeps the host looks, and decides.
     fn takes_a_person(self) -> bool {
-        self.stopped || self.unwritten == Some(true)
+        self.stopped || self.unwritten == Some(true) || self.unread
     }
 
     fn text(self) -> String {
@@ -282,3 +296,7 @@ fn end(args: &[String]) -> Result<Value, (i32, String)> {
     let ended = json!({ "session": asked.session, "pid": asked.pid, "start": asked.start });
     Ok(json!({ "ok": true, "ended": ended }))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/leftover.rs"]
+mod tests;

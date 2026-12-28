@@ -94,7 +94,9 @@ pub(crate) fn open(path: &Path) -> Result<UnixListener, String> {
         if !old.file_type().is_socket() || old.uid() != me {
             return Err(format!("door {}: not a socket of ours", path.display()));
         }
-        if UnixStream::connect(path).is_ok() {
+        // One whose queue is full is served too, if by somebody who hangs.
+        let served = daimon_core::lease::connect(path, Duration::from_secs(2));
+        if served.map_or_else(|e| e.kind() == std::io::ErrorKind::WouldBlock, |_| true) {
             return Err(format!("door {}: already served", path.display()));
         }
         std::fs::remove_file(path).map_err(failed)?;

@@ -153,6 +153,7 @@ impl Core {
                 home_surface: None,
                 told_closed: false,
                 told_unwritten: None,
+                unwritten: Vec::new(),
             });
             Ok(())
         })

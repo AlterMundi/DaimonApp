@@ -931,7 +931,8 @@ episodes are:
 - `session_held`: a process of an earlier session still has it, seen in two
   tries in a row, as the person is told. The action is the exact
   `end-leftover` command; how often this opens counts how often a session
-  waits for somebody. It ends as `session_start`, which is not opened for the
+  waits for somebody. It is told again when what is known of that process
+  changes, also only that it was paused or goes on, as its action does. It ends as `session_start`, which is not opened for the
   same.
 - `identity`: the session fenced as `IdentityRefused`, a standing identity
   file that is not valid (the last valid revision is served), or no valid
@@ -2238,7 +2239,11 @@ and `unwritten`. Once it said that it has an answer it could not write, that is
 kept in the empty file `DIR/adapter/unwritten-PID-START-BOOT` until it says
 otherwise or is gone, whoever asks and whatever it answers meanwhile. Without
 that word nobody knows, and that is what is told: that nothing is lost is said
-only of one that answers so and does nothing.
+only of one that answers so and does nothing. One function has that rule
+(`lease::known_unwritten`): what it says now, else what was known of it, else
+nothing. The core applies it to each report and keeps a known loss in its store,
+also over a restart, so the health, the alert and the notice in the topic say the
+same as the command. None of them asks the worker itself: its next one does.
 
 One rule holds for what a record names, for the entry and for the next worker
 of the session:
@@ -2288,8 +2293,11 @@ A session that waits, for either reason, has three ways on:
   alert say which of these it is. The command asks the worker itself first. Only
   its answer that it has nothing unwritten and runs no turn takes the second need
   away. If it does not say, a warning from before stands: the file beside its
-  record, or the alert that the entry keeps in its own directory, as a disk that
-  takes no answer may not take that file. It says before what is known. Who asked and why is written in
+  record, or what the core keeps of that process in its own store
+  (`Conversation.unwritten`), as a disk that takes no answer may not take that
+  file. If that store cannot be read, a person's word is needed too. Asking has
+  2 s for all of it, connecting too: a worker that takes no connection has said
+  nothing. It says before what is known. Who asked and why is written in
   `DIR/end-leftover.jsonl` before the process is touched, and what came of it
   after. Nothing calls it by itself.
 

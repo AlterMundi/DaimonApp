@@ -8,7 +8,7 @@ use super::control::{ResumeEnd, delivery_state, settle_progress};
 use super::door::{Stage, To};
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
-    AdapterEvent, CONTRACT_VERSION, ControllerOp, InterruptSupport, RecoveredTurn, Request,
+    AdapterEvent, CONTRACT_VERSION, ControllerOp, Holder, InterruptSupport, RecoveredTurn, Request,
     SteerAck,
 };
 use crate::error::CoreError;
@@ -18,9 +18,9 @@ use crate::ids::{
 };
 use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
-    DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
-    ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart, ReturnAddress,
-    SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    DeliveryState, EarlyStop, Evidence, EvidenceKind, Failures, FenceReason, InterruptCause,
+    InterruptReason, ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart,
+    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 use crate::provenance::{Born, Provenance, Statement};
 
@@ -177,9 +177,18 @@ impl Core {
                 if gone && (self.history_gone(sid) || opened) {
                     return;
                 }
-                self.links.entry(sid.clone()).or_default().gave_up = !waits;
+                let link = self.links.entry(sid.clone()).or_default();
+                link.gave_up = !waits;
+                let again = std::mem::replace(&mut link.failed, true) && holder.is_some();
+                let holder = holder.map(|h| self.known_of(sid, h));
                 self.failures.entry(sid.clone()).or_default().holder = holder;
-                self.did_not_open(sid, &reason);
+                if again {
+                    // The same worker waits on: no other try failed.
+                    let f = self.failures.get(sid).cloned().unwrap_or_default();
+                    self.tell_closed(sid, &reason, &f, 2);
+                } else {
+                    self.did_not_open(sid, &reason);
+                }
                 if let Some(f) = self.failures.get_mut(sid) {
                     f.account = account;
                 }
@@ -1647,6 +1656,35 @@ impl Core {
         f.account = false;
         let wait = self.backoff(f.count);
         f.retry_at = Some(self.now.plus(wait));
+        self.tell_closed(sid, reason, &f, tell_from);
+        self.failures.insert(sid.clone(), f);
+    }
+
+    /// That process with what is known of it, which is kept with the
+    /// conversation ([`crate::lease::known_unwritten`]).
+    fn known_of(&mut self, sid: &SessionId, mut by: Holder) -> Holder {
+        let of = self.state.sessions.get(sid);
+        let Some(c) = of.and_then(|s| self.state.conversations.get(&s.conversation)) else {
+            return by;
+        };
+        let this = (by.pid, by.start);
+        let had = c.unwritten.contains(&this);
+        by.unwritten = crate::lease::known_unwritten(by.unwritten, had);
+        if (by.unwritten == Some(true)) != had {
+            let mut c = c.clone();
+            if had {
+                c.unwritten.retain(|p| *p != this);
+            } else {
+                c.unwritten.push(this);
+            }
+            self.put_conversation(c);
+        }
+        by
+    }
+
+    /// Tells its human, from failure `tell_from` on, that the session does not
+    /// open: once, and once more when it turns out that an end loses an answer.
+    fn tell_closed(&mut self, sid: &SessionId, reason: &str, f: &Failures, tell_from: u32) {
         let reason: String = reason.chars().take(200).collect();
         let project = |id| self.project_of(id).filter(|_| self.state.is_child(id));
         // Told before to end it, its person is told once more when that turns
@@ -1667,7 +1705,6 @@ impl Core {
             c.told_unwritten = loses.or(c.told_unwritten);
             self.put_conversation(c);
         }
-        self.failures.insert(sid.clone(), f);
     }
 
     /// A session opened: whoever was told that it does not is told so, once.
@@ -1719,7 +1756,7 @@ impl Core {
     /// would have been.
     fn held_under_a_stop(&mut self) {
         let now = self.now;
-        let due = |f: &crate::model::Failures| {
+        let due = |f: &Failures| {
             f.count == 1 && f.holder.is_some() && f.retry_at.is_some_and(|at| at <= now)
         };
         let due: Vec<SessionId> = (self.failures.iter())
@@ -2201,7 +2238,7 @@ fn does_not_open(reason: &str, project: Option<&str>) -> String {
 
 /// The same where an earlier session's process has it: nothing here ends it,
 /// somebody does. How is said to whoever keeps this host, not here.
-fn held(by: &crate::contract::Holder, project: bool) -> String {
+fn held(by: &Holder, project: bool) -> String {
     let pid = by.pid;
     let (es, en) = if project {
         (

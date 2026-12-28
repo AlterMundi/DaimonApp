@@ -385,6 +385,9 @@ fn a_session_that_a_process_has_is_its_own_episode() {
         stages,
         [
             ("session_held", Stage::Open),
+            ("session_held", Stage::Resolved),
+            // Paused, its end takes something else.
+            ("session_held", Stage::Open),
             ("session_held", Stage::Resolved)
         ]
     );
@@ -477,13 +480,12 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     ];
     assert_eq!(open(&o), all);
     assert_eq!(open(&o), all);
-    // It turns out that its end loses an answer; that is not taken back.
+    // It turns out that its end loses an answer, or it is paused: the action
+    // of before is not right.
     by(&mut o, |h| h.unwritten = Some(true));
     assert_eq!(open(&o).len(), 5);
-    by(&mut o, |h| h.unwritten = None);
-    assert_eq!(open(&o).len(), 5);
-    // The entry has it for that very process.
-    assert!(loses(&state, 43, 7) && !loses(&state, 43, 8) && !loses(&state, 42, 7));
+    by(&mut o, |h| h.stopped = true);
+    assert_eq!((open(&o).len(), open(&o).len()), (7, 7));
     // It does not open for another reason now.
     assert!(held(&at(2, None, false), KEY, config, &state).is_none());
     let [shown] = &holders(&at(1, Some(true), false), KEY, config)[..] else {

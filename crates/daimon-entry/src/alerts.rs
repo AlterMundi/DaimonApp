@@ -494,8 +494,6 @@ pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> V
     .collect()
 }
 
-const LOSES: &str = "It has an answer that it could not write, and its end loses it";
-
 /// What is known of a holder before anybody ends it. Short: with what its end
 /// takes and the command, the alert's action has 500 characters ([`within`]),
 /// and the command comes last.
@@ -504,9 +502,7 @@ fn known(by: &Holder) -> String {
         .stopped
         .then_some("It is stopped: somebody paused it.".to_string());
     let answer = match by.unwritten {
-        Some(true) => Some(format!(
-            "{LOSES}; it leaves by itself once its disk takes it."
-        )),
+        Some(true) => Some("It has an answer that it could not write, and its end loses it; it leaves by itself once its disk takes it.".into()),
         Some(false) => None,
         None => Some("Whether it has an answer that it could not write is not known.".into()),
     };
@@ -518,19 +514,16 @@ fn process(pid: u32, start: u64) -> String {
     format!("process {pid} (start {start})")
 }
 
-/// Whether the alert in progress says of that process that its end loses an
-/// answer: the entry keeps that in its own directory.
-pub(crate) fn loses(state: &State, pid: u32, start: u64) -> bool {
-    let told = state.active.get(&Kind::SessionHeld);
-    let told = told.and_then(|a| a.reason.as_deref()).unwrap_or_default();
-    told.lines().next() == Some(&process(pid, start)) && told.contains(LOSES)
-}
-
 /// A session that a process still has when it was tried twice, as its person
 /// is told: which process, the command that ends it, and what to look at
 /// before. What was told goes on after a restart, until a worker opens that
 /// session or it does not open for another reason.
-fn held(obs: &Observation, conversation: &str, config: &Path, state: &State) -> Option<String> {
+pub(crate) fn held(
+    obs: &Observation,
+    conversation: &str,
+    config: &Path,
+    state: &State,
+) -> Option<String> {
     let all = sessions(obs, conversation);
     let mut now = all.iter().filter(|s| s.failed_opens >= 2);
     if let Some((s, by)) = now.find_map(|s| Some((s, s.held_by?))) {
@@ -862,14 +855,11 @@ pub(crate) fn decide(
     changed
 }
 
-/// Another process has the session, or it turns out that its end loses an
-/// answer: the episode of before is over, as its action is not right now.
+/// Another process has the session, or something else is known of it: the
+/// episode of before is over, as its action is not right now.
 fn replaced(state: &State, now: &Failing, kind: Kind) -> bool {
     let had = state.active.get(&kind).and_then(|a| a.reason.as_ref());
-    let has = now.get(&kind);
-    let process = |why: Option<&String>| why?.lines().next().map(str::to_string);
-    let loses = |why: Option<&String>| why.is_some_and(|why| why.contains(LOSES));
-    kind == Kind::SessionHeld && (process(had) != process(has) || loses(has) && !loses(had))
+    kind == Kind::SessionHeld && had != now.get(&kind)
 }
 
 /// A stage owed: to the service, and to `general` (the incident's).

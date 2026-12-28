@@ -648,6 +648,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             home_surface: None,
             told_closed: false,
             told_unwritten: None,
+            unwritten: Vec::new(),
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a

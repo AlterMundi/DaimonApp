@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use daimon_core::ids::SessionId;
 use daimon_core::lease::{
-    Lease, Place, alive, being_ended, end, finish, holder, left, reap, say_unwritten, unwritten,
+    Lease, Place, alive, ask, being_ended, connect, end, finish, holder, left, reap, say_unwritten,
+    unwritten,
 };
 use daimon_core::process::ProcessId;
 
@@ -348,6 +349,46 @@ fn an_end_is_written_before_the_first_stop_and_until_it_was_seen() {
     std::fs::write(dir.0.join(name), "").unwrap();
     pass(&dir.0);
     assert!(!being_ended(&dir.0, &worker));
+}
+
+/// A question has one time for all of it: where nobody takes the connection and
+/// the queue is full, and where the answer comes a letter at a time.
+#[test]
+fn a_question_is_over_in_its_time() {
+    use rustix::net::{self, AddressFamily, SocketType};
+    use std::io::Write as _;
+    let dir = Dir::new("asked");
+    let own = ProcessId::own().unwrap().unwrap();
+    let wait = Duration::from_millis(400);
+    let asked = |socket: &Path| {
+        let from = std::time::Instant::now();
+        let said = ask(&own, socket, &serde_json::json!({}), wait);
+        (said, from.elapsed())
+    };
+    let full = dir.0.join("full");
+    let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    net::bind(&fd, &net::SocketAddrUnix::new(&full).unwrap()).unwrap();
+    net::listen(&fd, 0).unwrap();
+    let mut queue = Vec::new();
+    while let Ok(one) = connect(&full, Duration::from_millis(50)) {
+        queue.push(one);
+        assert!(queue.len() < 10);
+    }
+    let slow = dir.0.join("slow");
+    let listener = std::os::unix::net::UnixListener::bind(&slow).unwrap();
+    std::thread::spawn(move || {
+        let (mut to, _) = listener.accept().unwrap();
+        while to.write_all(b" ").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    for socket in [&full, &slow] {
+        let (said, took) = asked(socket);
+        assert!(said.is_none() && took >= wait / 2, "{socket:?}: {took:?}");
+        assert!(took < wait * 5, "{socket:?}: {took:?}");
+    }
+    let (said, took) = asked(&dir.0.join("nobody"));
+    assert!(said.is_none() && took < wait);
 }
 
 /// What a process said that it could not write is known until it says that it

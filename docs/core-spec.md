@@ -887,7 +887,10 @@ what they can do, once until it opens, and then that it is open again
 (`Conversation.told_closed`, stored: a renewed session, or the next start of the
 entry, may be what ends it). Where a process has the session, they are told once
 more when it turns out that its end loses an answer
-(`Conversation.told_unwritten`, that process, stored too).
+(`Conversation.told_unwritten`, that process, stored too). That its end loses one
+is kept from the first report (`Conversation.unwritten`) until that process
+itself says otherwise, also once a new session opened; a worker that waits and reports again
+is not another failure.
 *Late text* (#1680): what a native session writes outside any turn, after an
 interrupt or woken by its own background work, is published as its own text
 (`late_text {id, turn?, text}`), once per id, where the request that started the
