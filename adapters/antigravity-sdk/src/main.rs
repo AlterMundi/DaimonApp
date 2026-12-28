@@ -33,6 +33,7 @@ mod ua;
 
 use std::sync::Arc;
 
+use daimon_adapter_kit::commands::WorkScope;
 use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture, Runs};
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, CompactionSupport, InterruptSupport, NativeGoal,
@@ -72,6 +73,18 @@ impl Backend for AgySdk {
     }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         capabilities(profile)
+    }
+    /// localharness runs each command by the `bash` of its `PATH`.
+    fn through(
+        &self,
+        scope: &WorkScope,
+        args: &daimon_adapter_kit::Args,
+    ) -> Option<(String, String)> {
+        let path = args.env.iter().rev().find(|(k, _)| k == "PATH");
+        let path = path.map_or("/usr/local/bin:/usr/bin:/bin", |(_, v)| v.as_str());
+        let bash = format!("{}:", scope.bash.display());
+        let path = path.strip_prefix(&bash).unwrap_or(path);
+        Some(("PATH".into(), format!("{bash}{path}")))
     }
     /// localharness starts only the servers of its configuration: it reads
     /// no `mcp_config.json` of the account or the workspace (checked with

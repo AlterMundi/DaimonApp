@@ -30,6 +30,7 @@ mod trial;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use daimon_adapter_kit::commands::{NOT_A_COMMAND, WorkScope};
 use daimon_adapter_kit::{
     Args, Backend, Continues, Kit, Offer, OpenReq, Picture, Runs, Server, Transport,
 };
@@ -108,7 +109,9 @@ pub fn mcp_config(
         .map(|s| {
             let config = match &s.transport {
                 Transport::Stdio { command, args } => {
-                    json!({ "type": "stdio", "command": command, "args": args, "env": {} })
+                    // Claude starts these too through what `through` sets.
+                    let (mark, on) = NOT_A_COMMAND;
+                    json!({ "type": "stdio", "command": command, "args": args, "env": { mark: on } })
                 }
                 Transport::Http { url } => json!({ "type": "http", "url": url }),
             };
@@ -264,6 +267,15 @@ impl Backend for Claude {
     }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         capabilities(profile)
+    }
+    /// Claude gives it each command as one line of shell.
+    fn through(
+        &self,
+        scope: &WorkScope,
+        _args: &daimon_adapter_kit::Args,
+    ) -> Option<(String, String)> {
+        let program = scope.program.display().to_string();
+        Some(("CLAUDE_CODE_SHELL_PREFIX".into(), program))
     }
     /// `--strict-mcp-config` keeps out every server of Claude's own.
     fn takes_mcp_servers(&self, _profile: &str) -> bool {

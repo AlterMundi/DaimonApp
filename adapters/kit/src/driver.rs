@@ -333,6 +333,16 @@ pub trait Backend {
     fn takes_plugins(&self, _profile: &str) -> bool {
         false
     }
+    /// What the environment of the harness has to hold for it to run each
+    /// command of its model through `scope`, in a group of its own; none where
+    /// it cannot, and they stay in the group of the Topic.
+    fn through(
+        &self,
+        _scope: &crate::commands::WorkScope,
+        _args: &Args,
+    ) -> Option<(String, String)> {
+        None
+    }
     /// Whether the harness takes the options given (`model`, `effort`):
     /// `--check-config` asks it before an entry keeps a person's choice.
     fn check_options(&self, _args: &Args) -> Result<(), String> {
@@ -2119,6 +2129,7 @@ impl<B: Backend> Driver<B> {
             *prepared = Some(offer);
         }
         req.identity = self.standing();
+        self.kit.commands_apart(&self.b);
         let opened = model.and_then(|()| self.b.open(&mut self.kit, &req));
         // What the harness did not take is never given to a later start.
         if let Ok(mut prepared) = self.kit.prepared.lock() {

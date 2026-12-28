@@ -1,0 +1,7 @@
+#!/bin/sh
+# The `bash` that localharness finds first (its adapter puts this folder in its PATH): it runs each command of the model as `bash -c COMMAND`.
+# What runs from here on has the PATH without this folder: work-scope, and the command.
+_ws_here=${0%/*}
+case $PATH in "$_ws_here":*) PATH=${PATH#"$_ws_here":} ;; esac
+export PATH
+exec "$_ws_here/../work-scope" /bin/bash "$@"

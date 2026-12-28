@@ -22,7 +22,7 @@
       "key": "signature"
     },
     {
-      "match": "(?:^| )(?:topic_turns|session_start|entry_ends|release_refused)(?: |$)",
+      "match": "(?:^| )(?:topic_turns|session_start|entry_ends|release_refused|commands_group)(?: |$)",
       "key": "conversation"
     },
     {

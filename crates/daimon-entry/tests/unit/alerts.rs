@@ -1099,6 +1099,59 @@ fn a_hold_for_slow_failures_is_an_incident_until_a_turn_completes() {
     assert!(step(&mut state, &o, now + 603 * MIN).is_empty());
 }
 
+/// The report of the adapter opens one episode, and the first command that
+/// gets its group ends it.
+#[test]
+fn a_group_that_is_not_made_is_one_episode_until_one_is() {
+    let not_made = json!({ "state": "not_made", "reason": "no user bus" });
+    let mut state = State::default();
+    let mut at = 1_000;
+    let mut look = |state: &mut State, r: Option<Value>| {
+        at += 1_000;
+        let found = commands_group(r.as_ref(), None, state).map(|why| (Kind::CommandsGroup, why));
+        let found = found.into_iter().collect();
+        decide(&alerts(), &topic(), state, &found, None, at);
+        state.outbox.len()
+    };
+    // A harness that has no way yet is told in the health, and is no failure.
+    assert_eq!(look(&mut state, Some(json!({ "state": "with_topic" }))), 0);
+    assert_eq!(look(&mut state, Some(not_made.clone())), 1);
+    assert_eq!(look(&mut state, Some(not_made)), 1);
+    assert_eq!(look(&mut state, None), 1, "the adapter starts again");
+    let open = &state.outbox[0].payload;
+    let said = open["summary"].as_str().unwrap_or_default();
+    assert!(said.contains("no user bus"), "{open}");
+    assert_eq!(look(&mut state, Some(json!({ "state": "own_group" }))), 2);
+}
+
+/// What a command left is told whatever the next one reports, once: while it is
+/// there its episode does not end, so one that a dead entry left opens nothing.
+#[test]
+fn a_command_that_had_no_group_is_told_though_the_next_one_has_it() {
+    let mut state = State::default();
+    let mut at = 1_000;
+    let mut look = |state: &mut State, left: Option<&str>| {
+        at += 1_000;
+        let own = json!({ "state": "own_group" });
+        let why = commands_group(Some(&own), left.map(str::to_string), state);
+        let found = why.map(|why| (Kind::CommandsGroup, why));
+        let found = found.into_iter().collect();
+        decide(&alerts(), &topic(), state, &found, None, at);
+        let told = state.outbox.iter().map(|p| (p.stage, p.incident.clone()));
+        told.collect::<Vec<_>>()
+    };
+    let first = look(&mut state, Some("no user bus"));
+    let [(Stage::Open, incident)] = &first[..] else {
+        panic!("{first:?}");
+    };
+    // The entry died before it took it, or it could not: the same one.
+    state = serde_json::from_value(json!(state)).expect("as it is read again");
+    assert_eq!(look(&mut state, Some("no user bus")), first);
+    let ended = [first[0].clone(), (Stage::Resolved, incident.clone())];
+    assert_eq!(look(&mut state, None), ended);
+    assert_eq!(look(&mut state, None), ended);
+}
+
 /// Another version opens one episode, says what to do to operations and ends
 /// when they match; with no report since a restart it stays as it is.
 #[test]

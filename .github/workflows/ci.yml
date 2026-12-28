@@ -1242,6 +1242,8 @@ jobs:
           command -v pstree >/dev/null || sudo apt-get install -y psmisc
           python3 -B scripts/topic/quiet_stop_test.py
           python3 -B scripts/topic/stop_matrix_test.py
+          python3 -B scripts/topic/work_scope_test.py
+          python3 -B tests/core_routes/command_groups.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" command_groups
       - name: The units a Topic's harness starts have an owner, a purpose and an expiry, on each harness's adapter
         timeout-minutes: 20
         run: |
@@ -1310,7 +1312,7 @@ jobs:
       matrix:
         part: [journeys-old, journeys-new, parity-old, parity-new, kit, stop-pool, agent-sdk, soak, rollback]
     env:
-      EARLIER_RELEASE: ac2ec0ee47a7b291f3ada6ad6c2b5b6ae6a00747
+      EARLIER_RELEASE: ae21eedbb8fd8253a194e364ecfc3a2922496c2a
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
       # condition holds, so this only lengthens a real failure.

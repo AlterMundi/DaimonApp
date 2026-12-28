@@ -19,6 +19,7 @@ mod agreements;
 pub mod args;
 pub mod bridge;
 pub mod child;
+pub mod commands;
 pub mod context;
 pub mod custody;
 pub mod driver;

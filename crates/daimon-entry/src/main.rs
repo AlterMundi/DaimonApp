@@ -714,6 +714,39 @@ pub(crate) struct Reports {
     pub body: Mutex<binding::Known>,
 }
 
+/// Whether the commands of the model go each to a group of its own
+/// (`adapters/kit/src/commands.rs`).
+pub(crate) const COMMANDS: &str = "commands.json";
+/// What a command that got none leaves beside it, whatever the next ones do.
+const NOT_MADE: &str = "commands-not-made.json";
+
+/// What systemd has set for systemd-oomd (`ManagedOOMPreference=`) on the live
+/// group of this entry, and on those of the commands of its model that run now
+/// (none where none does): `avoid` here and `none` there, it takes a command
+/// first. It is read where systemd-oomd reads it.
+fn oomd(root: &Path, own: &str) -> serde_json::Value {
+    let mark = |group: &Path| {
+        let has = |name: &str| {
+            let mut value = [0; 8];
+            let read = rustix::fs::getxattr(group, name, &mut value[..]);
+            read.is_ok_and(|n| value.get(..n) == Some(b"1"))
+        };
+        let set = [("user.oomd_omit", "omit"), ("user.oomd_avoid", "avoid")];
+        set.into_iter()
+            .find(|(name, _)| has(name))
+            .map_or("none", |(_, mark)| mark)
+    };
+    let own = root.join(own.trim().trim_start_matches("0::/"));
+    let unit = own.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let of_it = format!("run-{}.", unit.trim_end_matches(".service"));
+    let beside = own.parent().and_then(|at| std::fs::read_dir(at).ok());
+    let marks: std::collections::BTreeSet<_> = (beside.into_iter().flatten().flatten())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&of_it))
+        .map(|e| mark(&e.path()))
+        .collect();
+    json!({ "topic": mark(&own), "commands": marks })
+}
+
 impl Reports {
     /// The adapter started last, its harness and when it was started.
     fn running(&self) -> Option<(String, SystemTime, &Reporter)> {
@@ -758,6 +791,22 @@ impl Reports {
         Self::read(&adapter.state.join(file), &harness, since)
     }
 
+    /// What commands with no group of their own left, and why, until it is
+    /// taken: of whatever harness, and from before its adapter started too.
+    pub fn not_made(&self) -> Vec<(PathBuf, String)> {
+        let at: std::collections::BTreeSet<_> =
+            (self.adapters.values().map(|a| a.state.join(NOT_MADE))).collect();
+        let why = |path: &Path| {
+            let said = std::fs::read(path).ok()?;
+            let said: serde_json::Value = serde_json::from_slice(&said).unwrap_or_default();
+            let why = said["reason"].as_str().unwrap_or("no reason given");
+            Some(why.to_string())
+        };
+        at.into_iter()
+            .filter_map(|path| why(&path).map(|why| (path, why)))
+            .collect()
+    }
+
     /// Whether the adapter started last, or any before one is, has the
     /// owner's list of servers: it reports what it gave of it.
     pub fn lists_servers(&self) -> bool {
@@ -781,6 +830,8 @@ impl Reports {
             ("skills", "skills.json", false),
             // Only one whose harness says it: its version and the qualified one.
             ("harness", "harness.json", false),
+            // Whether the commands of its model go to their own group.
+            ("commands", COMMANDS, running.is_some()),
         ] {
             if let Some(report) = self.latest(file) {
                 health[field] = report;
@@ -1617,6 +1668,9 @@ fn status(
             if let Some(app) = view.app {
                 h["app_stream"] = app.health();
             }
+            let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            let root = Path::new("/sys/fs/cgroup");
+            h["oomd"] = oomd(root, &own);
             // The person's last pause of everything on this host.
             h["pause"] = json!(flag.with(|s| s.pause()).and_then(Result::ok).flatten());
             // Which release serves, and why not yet the one that is to.
@@ -1854,13 +1908,26 @@ mod tests {
         launcher.started(&other);
         assert_eq!(
             health(),
-            json!({"mcp_servers": unknown}),
+            json!({"mcp_servers": unknown, "commands": unknown}),
             "an earlier entry's"
         );
         assert!(own.join("mcp-servers.json").exists());
         write(&own, "mcp-servers.json", theirs.clone(), SystemTime::now());
         write(&own, "skills.json", skills.clone(), SystemTime::now());
-        assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        let apart = json!({"harness": "other", "state": "own_group"});
+        write(&own, COMMANDS, apart.clone(), SystemTime::now());
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": theirs, "skills": skills, "commands": apart})
+        );
+        // What a command left is there whatever the adapter, until it is taken.
+        assert!(reports.not_made().is_empty());
+        let before = SystemTime::now() - Duration::from_hours(1);
+        write(&own, NOT_MADE, json!({"reason": "no bus"}), before);
+        let left = own.join(NOT_MADE);
+        assert_eq!(reports.not_made(), [(left.clone(), "no bus".to_string())]);
+        alert_store::taken(&left).unwrap_or_else(|e| panic!("{e}"));
+        assert!(reports.not_made().is_empty());
         // In one directory, what another harness wrote is not this one's.
         let mine = json!({"harness": "h", "servers": []});
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
@@ -1871,16 +1938,19 @@ mod tests {
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),
-            json!({"mcp_servers": unknown, "plugins": unknown})
+            json!({"mcp_servers": unknown, "plugins": unknown, "commands": unknown})
         );
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
-        assert_eq!(health(), json!({"mcp_servers": mine, "plugins": unknown}));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": mine, "plugins": unknown, "commands": unknown})
+        );
         // The same harness started again, and wrote nothing yet.
         std::thread::sleep(Duration::from_millis(50));
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),
-            json!({"mcp_servers": unknown, "plugins": unknown})
+            json!({"mcp_servers": unknown, "plugins": unknown, "commands": unknown})
         );
     }
 

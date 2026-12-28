@@ -11,6 +11,7 @@ import os
 import pathlib
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -62,6 +63,16 @@ def opts(argv):
     return o
 
 
+def through_prefix(spec):
+    """Claude Code (seen in 2.1.354) starts a stdio server as it starts a
+    command: by CLAUDE_CODE_SHELL_PREFIX, with the environment it is given."""
+    prefix = os.environ.get('CLAUDE_CODE_SHELL_PREFIX')
+    if not prefix or 'command' not in spec:
+        return spec
+    env = [f'{k}={v}' for k, v in spec.get('env', {}).items()]
+    return {**spec, 'command': '/usr/bin/env', 'args': [*env, prefix, shlex.join([spec['command'], *spec.get('args', [])])]}
+
+
 class Harness:
     """The session, its record and transcript, and the turn logic driven by the
     directives; `Sdk` speaks the protocol."""
@@ -104,7 +115,7 @@ class Harness:
             # A path, or the JSON itself (as the Agent SDK passes it).
             raw = self.o['mcp']
             raw = raw if raw.lstrip().startswith('{') else pathlib.Path(raw).read_text()
-            self.servers = json.loads(raw)['mcpServers']
+            self.servers = {name: through_prefix(spec) for name, spec in json.loads(raw)['mcpServers'].items()}
             spec = self.servers.get('daimon')
             if spec:
                 self.mcp = (spec['command'], spec.get('args', []))

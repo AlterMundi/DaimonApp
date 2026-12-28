@@ -933,6 +933,9 @@ episodes are:
   revision at all. In the last case the entry still refuses to start; the
   incident is opened, written and offered first, and the next start that
   serves resolves it.
+- `commands_group`: the commands of the model run in the group of the topic,
+  because one of their own could not be made; it ends with the first that gets
+  its group ("The commands of its model, each in its own group").
 - `matrix_body`: the body the topic signs as is not verified for
   `body_after_seconds`. It needs no act of the person (`service_unavailable`).
 - `loop_brake`: the loop brake paused the conversation or its active goal. It
@@ -1581,6 +1584,7 @@ ConditionPathExists=%h/.local/state/daimon-N/entry.json
 
 [Service]
 Slice=work.slice
+ManagedOOMPreference=avoid
 WorkingDirectory=%h
 ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/topic/start-topic N
 Restart=on-failure
@@ -1602,6 +1606,7 @@ ConditionPathExists=%h/.local/state/daimon-N/relay.env
 
 [Service]
 Slice=work.slice
+ManagedOOMPreference=avoid
 EnvironmentFile=%h/.local/state/daimon-N/relay.env
 ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/topic/start-topic N relay --token-file TOKEN_FILE --listen 127.0.0.1:PORT --chat CHAT --thread ${THREAD} --journal FLAG --human CHAT --secret-file %h/.local/state/daimon-N/relay.secret --log %h/.local/state/daimon-N/relay.log
 Restart=on-failure
@@ -1611,13 +1616,60 @@ RestartSec=2
 WantedBy=default.target
 ```
 
-Neither unit sets a memory limit: no `MemoryHigh` and no `MemoryMax` per
-topic. The harness and every command of its turns (builds, tests, media
-rendering with ffmpeg) run inside the entry unit's cgroup, and a cap there
-makes systemd-oomd kill the whole unit under pressure: the entry, the
-harness and every turn of the conversation, not only the command that grew.
-That is what happened to BrainStorm on 2026-12-20: its unit had
-`MemoryHigh=2G`, one ffmpeg render went over it and three turns were cut.
+### The commands of its model, each in its own group
+
+A command that takes the memory of the machine has to die alone. So each one runs in a
+scope (a cgroup) of its own, `work.slice/run-daimon-N.UUID.scope`:
+`scripts/topic/work-scope`, of the release that serves the Topic, puts itself there and
+becomes the command, so it is one start and one process, with its own status, signals and
+terminal; `N` is read from the group that it is started in. The Topic is in `work.slice` too,
+whatever its harness and its release, and no unit changes its slice: what is apart is the
+command. `scripts/topic/releases.py` (`follows`) marks the units of every Topic that is opened
+with `ManagedOOMPreference=avoid`, and a command has no mark.
+It marks the units that it makes and does not migrate those that are there: they keep what
+the owner set by hand (`systemctl --user set-property`), or have none.
+
+systemd-oomd watches `work.slice`. What it may take (257, `src/oom`) are the groups with no other
+inside. It sorts them by that mark first, and only among equals by how much each was reclaimed
+lately and then by what it holds. So it takes a command, and the Topic only when no unmarked
+group is left. No slice of ours is between: an empty one is such a group too, and as long as it
+is there nothing marked is ever taken. The turn goes on. `/v1/health` says in `oomd` what systemd
+has set on both while they live: `topic` is `avoid`, and `commands` has `none`.
+
+- **How the commands get there** is the harness's own way (`Backend::through` of
+  `adapters/kit`): `CLAUDE_CODE_SHELL_PREFIX` for Claude; for Antigravity, whose
+  localharness runs the `bash` it finds first, the folder `scripts/topic/commands` before its
+  `PATH`. Codex has none yet, nor have Muse and Antigravity over ACP.
+- **MCP servers are not commands**: they stay in the group of the Topic, with the harness.
+  Claude starts them as it starts a command, so the one place that writes its servers marks
+  each (`DAIMON_NO_WORK_SCOPE`).
+- **A group that cannot be made** never blocks work: the command runs in the group of the
+  Topic, at the latest after 40 seconds with no answer of systemd. Which of the two it was is
+  read by the command of its own cgroup, and nothing else says it: in `commands` of
+  `/v1/health` (`own_group`, `not_made` with the reason, or `with_topic` where the harness has
+  no way), and in `commands_group`, an alert until a command gets its group. That report is of
+  the last command; one that had no group leaves its reason too (`commands-not-made.json`, the
+  first stays), which the entry takes away only once the alert is written: so it is told though
+  the next command gets its group at once, and while it is there the alert does not end. One
+  that systemd moves later, while it runs, stays `not_made`: what it had started by then is not
+  with it.
+- **What the model reads** of a command that was killed is what its harness says. Nothing of
+  ours says anything of it, as a status proves no cause. Antigravity says `The command exited
+  with code 137.`, and Claude Code `Exit code 1` where the whole group is killed, as
+  systemd-oomd does: what it says of any command that failed, with or without `work-scope`.
+  Both give the output so far. Where only a child is killed, its shell says `Killed`.
+- **Limits.** Who grew is not looked at. Where it is the Topic itself, or a command that has no
+  group of its own, systemd-oomd takes first whatever has no mark in `work.slice`, one each time
+  while the pressure goes on: commands of this Topic and of others, that did nothing. The Topic
+  goes when none is left. Among commands, one that is still may go before the one that grows. It
+  acts only while the kernel reclaims pages: with no swap, a command that holds only its own
+  memory leaves nothing to reclaim, and the kernel's OOM killer ends it, the command first
+  (`oom_score_adj` 900). A release without `work-scope` is as before: its commands are in the
+  group of the Topic, which has the same mark in the same place.
+
+Nothing here sets a memory limit: no `MemoryHigh` and no `MemoryMax` per topic, nor for a
+command. A cap on a Topic's unit made systemd-oomd kill the whole of it on 2026-12-20:
+BrainStorm had `MemoryHigh=2G`, one ffmpeg render went over it and three turns were cut.
 Protecting the host is a separate concern, not a per-topic setting.
 
 ## One pointer
@@ -1721,7 +1773,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   is made to name that one, so a restart runs what ran. They are put back only where `current` is proven to be what it was, under the lock of `use`:
   ended or failing after the switch, or with a `current` that cannot be read, they stay, and it says which of these it is.
 - **A stop from outside** (`deploy-topic.sh --close`, `--halt`), which asks nothing of the entry that an earlier release does not have: after the readings
-  of the gate every process of its cgroup is stopped (SIGSTOP), its store, its processes and its transcripts are read once more, and it is ended without running again, or they all go on.
+  of the gate every process of its cgroup and of the group of its commands is stopped (SIGSTOP), its store, its processes and its transcripts are read once more, and it is ended without running again, or they all go on.
   The processes and never the cgroup: systemd starts what it starts of a unit inside it and waits for that, so a frozen one hangs the manager of all.
   A turn, a send or a continuation that began before is seen in the store, which the entry writes first; after it none can begin. The
   relay is stopped last. A unit of its own does it (`closing-daimon-N`) and is the only one that lets go what it stopped, however it ends; nobody starts
