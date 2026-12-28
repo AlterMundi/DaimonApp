@@ -124,10 +124,12 @@ class Model(http.server.BaseHTTPRequestHandler):
     @staticmethod
     def does(results, text):
         """(a line of shell or None, its words). A tool waits until the person had some words (the hook of the core), so there are always some."""
-        if results:  # Claude Code gives the end of what went on in the background with a result, when that is first
+        found = re.findall(r'\[fixture:(command|reply)=([^\]]+)\]', text)
+        # The result of a command that was cut comes with the next message, which is answered.
+        if results and not (found and found[-1][0] == 'reply'):  # Claude Code gives the end of what went on in the background with a result, when that is first
             ended = re.findall('(?s)<task-notification>.*?</task-notification>', text)
             return None, 'the harness said: ' + ' '.join([r if isinstance(r, str) else ' '.join(map(str, r.values())) if isinstance(r, dict) else json.dumps(r) for r in results] + ended)
-        if found := re.findall(r'\[fixture:(command|reply)=([^\]]+)\]', text):
+        if found:
             return (pathlib.Path(found[-1][1]).read_text(), 'I will run it.') if found[-1][0] == 'command' else (None, found[-1][1])
         return None, f'I am here, and read: {text[-1500:]}'
 
