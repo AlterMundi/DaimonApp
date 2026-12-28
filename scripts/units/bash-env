@@ -1,6 +1,6 @@
 # BASH_ENV of a Topic's harness: a login shell sets PATH anew, and a command may
-# put another folder first. Either way systemd-run is still the one beside this.
-case "$PATH" in "${BASH_ENV%/*}":*) ;; *) PATH=${BASH_ENV%/*}:$PATH ;; esac
+# put another folder first. In bash systemd-run is still the one beside this.
+# PATH is never changed here: it may be what somebody set for that command.
 systemd-run() {
     # Without BASH_ENV, which a command may unset, the one of PATH.
     if [ -x "${BASH_ENV:+${BASH_ENV%/*}/systemd-run}" ]; then "${BASH_ENV%/*}/systemd-run" "$@"; else command systemd-run "$@"; fi

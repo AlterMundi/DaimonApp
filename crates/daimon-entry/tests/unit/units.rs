@@ -91,6 +91,24 @@ fn what_is_not_a_unit_of_the_user_here_has_no_lease() {
     assert_eq!(l.length_ms, USUAL);
 }
 
+/// Its unit could not name it as it is written, and would be taken for another.
+#[test]
+fn a_record_that_a_unit_cannot_name_is_not_made() {
+    for file in ["/r/a b.json", "/r/%h.json", "/r/ñ.json"] {
+        let asked = asked(&words("--user true")).unwrap();
+        assert_eq!(made(asked, "1", None, "a", Path::new(file), NOW), None);
+    }
+}
+
+/// `ExecSearchPath` sets the PATH of the unit, and Environment wins over it.
+#[test]
+fn a_path_of_the_callers_is_seen() {
+    let path = |text: &str| asked(&words(text)).unwrap().search_path;
+    assert!(path("--user -p ExecSearchPath=/venv true"));
+    assert!(path("--user --property=ExecSearchPath=/venv true"));
+    assert!(!path("--user -p Environment=A=ExecSearchPath=/v true"));
+}
+
 #[test]
 fn no_value_is_in_the_purpose_whatever_its_option() {
     for text in [
@@ -101,6 +119,11 @@ fn no_value_is_in_the_purpose_whatever_its_option() {
         "--user --setenv=TOKEN=secret -- /bin/x --token=secret",
         "--user TOKEN=secret /bin/x",
         "--user https://me:secret@there/?a=secret",
+        "--user --scope TOKEN=prefix/secret /bin/true",
+        "--user TOKEN=/a/secret /bin/true",
+        "--user https://there/secret",
+        "--user me@there:a/secret",
+        "--user a?b/secret",
     ] {
         let (l, args) = lease(text, None).unwrap();
         let said = format!("{l:?}{args:?}{}{}", l.notice(NOW), l.unit);
@@ -128,9 +151,22 @@ fn only_a_run_that_names_the_record_is_one_of_its_unit() {
     assert_eq!(said("active", "file:/r/a-2.json", "aa"), Ok(None));
     assert_eq!(said("active", "", "aa"), Ok(None));
     assert_eq!(said("failed", mine, "aa"), Ok(None));
-    // What systemd does not say is not taken for an end.
+    // What systemd does not say is not taken for an end, nor for another's.
     assert!(said("active", mine, "").is_err());
     assert!(run_said("b.timer", "", mine).is_err());
+    let all = [
+        "ActiveState=inactive",
+        "Documentation=file:/r/a-2.json",
+        "InvocationID=",
+    ];
+    assert_eq!(run_said("b.timer", &all.join("\n"), mine), Ok(None));
+    for unsaid in all {
+        for state in ["active", "inactive"] {
+            let rest: Vec<_> = all.into_iter().filter(|l| *l != unsaid).collect();
+            let out = rest.join("\n").replace("inactive", state);
+            assert!(run_said("b.timer", &out, mine).is_err(), "{out}");
+        }
+    }
 }
 
 /// Whole between two looks, ended early or replaced: the time that the person

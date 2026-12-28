@@ -162,6 +162,8 @@ struct Asked {
     /// The kind of unit that starts the service later (`--on-calendar`).
     trigger: Option<&'static str>,
     program: Option<String>,
+    /// It says `ExecSearchPath`, which is the PATH of its unit too.
+    search_path: bool,
 }
 
 /// The options of `systemd-run`, with their letter, and whether each has a
@@ -260,6 +262,7 @@ fn asked(args: &[String]) -> Option<Asked> {
                 "unit" => asked.unit = value.map(Into::into),
                 "description" => asked.description = value.map(Into::into),
                 "property" => {
+                    asked.search_path |= value.is_some_and(|v| v.starts_with("ExecSearchPath="));
                     let said = value.and_then(|v| v.strip_prefix("Description="));
                     asked.description = said.map(Into::into).or(asked.description);
                 }
@@ -275,7 +278,8 @@ fn asked(args: &[String]) -> Option<Asked> {
 }
 
 /// The record of a unit about to start, and the arguments that go before the
-/// caller's own.
+/// caller's own. What the record takes from the caller: the unit's name and
+/// description as they are, and the file name of the program.
 fn made(
     asked: Asked,
     owner: &str,
@@ -294,7 +298,10 @@ fn made(
         name
     });
     let plain = |c: char| c.is_ascii_alphanumeric() || ":-_.@".contains(c);
-    if named.is_empty() || !named.chars().all(plain) {
+    // systemd would write any other file in its own way, or cut it in two: its
+    // unit would be taken for one that names another.
+    let known = file.to_str()?.chars().all(|c| c == '/' || plain(c));
+    if named.is_empty() || !named.chars().all(plain) || !known {
         return None;
     }
     // `--unit=x.service` with a timer gives x.timer: the kind says which.
@@ -306,14 +313,14 @@ fn made(
         .description
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| {
-            let program = asked.program.unwrap_or_default();
-            let name = Path::new(&program).file_name().unwrap_or_default();
-            let name = name.to_string_lossy();
-            // `TOKEN=x` in the place of a program is none.
-            if name.is_empty() || !name.chars().all(plain) {
-                "no purpose was given".into()
-            } else {
-                format!("runs {name}; no purpose was given")
+            // `TOKEN=a/b` or an address in the place of a program is none, so
+            // all of it is looked at before its last part.
+            let path = |c: char| c.is_ascii_alphanumeric() || "/-_.@+".contains(c);
+            let program = asked.program.filter(|p| p.chars().all(path));
+            let program = program.unwrap_or_default();
+            match Path::new(&program).file_name().and_then(|n| n.to_str()) {
+                Some(name) => format!("runs {name}; no purpose was given"),
+                None => "no purpose was given".into(),
             }
         });
     let length_ms = want.and_then(length).unwrap_or(USUAL);
@@ -346,7 +353,7 @@ pub(crate) fn lease_cli(args: &[String]) -> i32 {
         let dir = PathBuf::from(env("DAIMON_LEASES")?);
         let owner = env("DAIMON_CONVERSATION")?;
         let asked = asked(args)?;
-        let scope = asked.scope;
+        let (scope, search_path) = (asked.scope, asked.search_path);
         let id = format!("{:x}-{:x}", Timestamp::now().0, std::process::id());
         let file = dir.join(format!("{id}.json"));
         let want = env("DAIMON_LEASE");
@@ -369,7 +376,10 @@ pub(crate) fn lease_cli(args: &[String]) -> i32 {
                     give(name, &value);
                 }
             }
-            if let Some((shims, path)) = env("BASH_ENV").zip(manager_path()) {
+            // Its own PATH comes later and wins, but for this one.
+            if let Some((shims, path)) = env("BASH_ENV").zip(manager_path())
+                && !search_path
+            {
                 let shims = Path::new(&shims).parent()?.display();
                 give("PATH", &format!("{shims}:{path}"));
             }
@@ -388,7 +398,7 @@ pub(crate) fn lease_cli(args: &[String]) -> i32 {
 fn manager_path() -> Option<String> {
     let (out, _) = ask("systemctl", &["show-environment"], Duration::from_secs(2)).ok()?;
     let path = out.lines().find_map(|l| l.strip_prefix("PATH="))?;
-    (!path.starts_with('$')).then(|| path.to_owned())
+    (!path.starts_with(['$', '"'])).then(|| path.to_owned())
 }
 
 /// `daimon-entry leases list | renew UNIT [LENGTH] | stop UNIT`, for the daimon
@@ -401,9 +411,10 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     let owner = owner.as_deref().filter(|o| !o.is_empty());
     let done = match args.as_slice() {
         ["list"] => files(&dir).map(|files| {
-            let each = files.iter().map(|file| match read(file) {
-                Ok(lease) => json!(lease),
-                Err(e) => json!({ "unreadable": e }),
+            let each = files.iter().filter_map(|file| match read(file) {
+                Ok(lease) => Some(json!(lease)),
+                Err(_) if gone(file) => None,
+                Err(e) => Some(json!({ "unreadable": e })),
             });
             json!(each.collect::<Vec<_>>())
         }),
@@ -435,10 +446,16 @@ fn of_one_that_runs(
     owner: Option<&str>,
     unit: &str,
 ) -> Result<(PathBuf, Lease), String> {
-    let mut found = Vec::new();
+    let (mut found, mut unread) = (Vec::new(), String::new());
     for file in files(dir)? {
-        // One that cannot be read is shown by the list.
-        let lease = read(&file).ok();
+        let lease = match read(&file) {
+            Ok(lease) => Some(lease),
+            Err(_) if gone(&file) => None,
+            Err(e) => {
+                unread = format!("; {e}");
+                None
+            }
+        };
         let theirs = |l: &Lease| l.is(unit) && owner.is_none_or(|o| l.owner.0 == o);
         if let Some(lease) = lease.filter(theirs)
             && runs(&lease, &file)?
@@ -449,7 +466,7 @@ fn of_one_that_runs(
     let one = found.pop();
     if found.is_empty() {
         let whose = owner.map_or("there is", |_| "this conversation has");
-        return one.ok_or_else(|| format!("{whose} no lease of a unit {unit} that runs"));
+        return one.ok_or_else(|| format!("{whose} no lease of a unit {unit} that runs{unread}"));
     }
     Err(format!(
         "several units are called {unit}: give the whole name, as {unit}.service"
@@ -523,10 +540,19 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// Known not to be there: a record goes when its unit ended.
+fn gone(file: &Path) -> bool {
+    matches!(file.try_exists(), Ok(false))
+}
+
 fn read(file: &Path) -> Result<Lease, String> {
     let why = |e: String| format!("{} cannot be read: {e}", file.display());
     let said = std::fs::read(file).map_err(|e| why(e.to_string()))?;
-    serde_json::from_slice(&said).map_err(|e| why(e.to_string()))
+    // An object, as `reaper_health` (scripts/live_probes.py) reads it: the two
+    // take and refuse the same (Z14 of tests/core_routes/unit_leases.py).
+    let object: serde_json::Map<_, _> =
+        serde_json::from_slice(&said).map_err(|e| why(e.to_string()))?;
+    serde_json::from_value(object.into()).map_err(|e| why(e.to_string()))
 }
 
 fn write(file: &Path, lease: &Lease) -> std::io::Result<()> {
@@ -565,12 +591,12 @@ fn ask(program: &str, args: &[&str], limit: Duration) -> Result<(String, bool), 
 }
 
 /// Which run of that unit goes on and names this record; none where it does
-/// not run, or is another's.
+/// not run, or is another's. `--all`: also what is empty is said.
 fn run_of(unit: &str, file: &Path) -> Result<Option<String>, String> {
     let what = "--property=ActiveState,Documentation,InvocationID";
     let (out, done) = ask(
         "systemctl",
-        &["show", what, "--", unit],
+        &["show", "--all", what, "--", unit],
         Duration::from_secs(10),
     )?;
     let out = Some(out).filter(|_| done);
@@ -578,18 +604,32 @@ fn run_of(unit: &str, file: &Path) -> Result<Option<String>, String> {
     run_said(unit, &out, &format!("file:{}", file.display()))
 }
 
-/// The same, from what `systemctl show` says.
+/// The same, from what `systemctl show` says. Only an answer with the three
+/// says that it is none: what is not said is not known.
 fn run_said(unit: &str, out: &str, record: &str) -> Result<Option<String>, String> {
-    let of = |name: &str| {
+    let of = |name: &'static str| {
         let value = |l: &'_ str| Some(l.strip_prefix(name)?.strip_prefix('=')?.to_owned());
-        let value = out.lines().find_map(value).filter(|v| !v.is_empty());
-        value.ok_or_else(|| format!("systemd does not say the {name} of {unit}"))
+        out.lines().find_map(value).ok_or(name)
     };
-    let named = of("Documentation").is_ok_and(|d| d.split(' ').any(|d| d == record));
-    if matches!(&*of("ActiveState")?, "inactive" | "failed") || !named {
+    let said = || {
+        Ok((
+            of("ActiveState")?,
+            of("Documentation")?,
+            of("InvocationID")?,
+        ))
+    };
+    let unsaid = |name| format!("systemd does not say the {name} of {unit}");
+    let (state, named, run) = said().map_err(unsaid)?;
+    if state.is_empty() {
+        return Err(unsaid("ActiveState"));
+    }
+    if matches!(&*state, "inactive" | "failed") || !named.split(' ').any(|d| d == record) {
         return Ok(None);
     }
-    of("InvocationID").map(Some)
+    if run.is_empty() {
+        return Err(unsaid("InvocationID"));
+    }
+    Ok(Some(run))
 }
 
 fn runs(lease: &Lease, file: &Path) -> Result<bool, String> {
@@ -603,9 +643,12 @@ fn runs(lease: &Lease, file: &Path) -> Result<bool, String> {
 
 /// One look at the records of what this entry serves.
 pub(crate) fn sweep(handle: &HostHandle, config: &Config, flag: &Flag) {
-    let Some(Shims { records, .. }) = Shims::of(config).filter(|s| s.records.is_dir()) else {
+    let Some(Shims { records, .. }) = Shims::of(config) else {
         return;
     };
+    if gone(&records) {
+        return;
+    }
     let key = ConversationKey::new(&config.conversation.id);
     let one = |file: &Path| -> Result<(), String> {
         let lease = read(file)?;

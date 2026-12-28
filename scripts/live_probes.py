@@ -12,8 +12,8 @@ Runbook: docs/runbooks/rewrite-live-probes.md. Nothing installs a timer.
 """
 import importlib.util
 import json
+import os
 import pathlib
-import re
 import subprocess
 import sys
 import time
@@ -92,27 +92,54 @@ def alerts_delivery(cfg):
 def reaper_health(cfg):
     """The units whose lease is over and that still run (docs/process-leases.md):
     a list, since each has an owner who was told, and no service is broken. A
-    record that cannot be read is a failure: nobody is told of its unit."""
-    expired, unread = [], []
-    at = pathlib.Path(cfg.get('dir') or pathlib.Path.home() / '.local/state/daimon-lease')
-    for path in at.iterdir() if at.exists() else ():
+    record that cannot be read is a failure, since nobody is told of its unit,
+    and so is a unit of which systemd did not say whether it runs."""
+    state = pathlib.Path(os.environ.get('XDG_STATE_HOME') or pathlib.Path.home() / '.local/state')
+    at = pathlib.Path(cfg.get('dir') or state / 'daimon-lease')
+    expired, unread, unknown = [], [], []
+    for path in sorted(at.iterdir()) if at.exists() else ():
+        if path.suffix != '.json':
+            continue
         try:
-            lease = json.loads(path.read_text()) if path.suffix == '.json' else None
-            if lease is None or lease['expires_at'] / 1000 > time.time():
-                continue
-            said = f"{lease['unit']} of {lease['owner']}, {(time.time() - lease['expires_at'] / 1000) / 3600:.0f} h over"
-            unit = lease['unit']
+            lease = _lease(path.read_bytes())
         except FileNotFoundError:
             continue  # its unit ended meanwhile
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, RecursionError):
             unread.append(path.name)
             continue
-        names = [unit, unit.rpartition('.')[0] + '.service']
-        shown = subprocess.run(['systemctl', '--user', 'show', '--property=ActiveState,Documentation', '--', *names],
-                               capture_output=True, text=True, timeout=30, check=False).stdout
-        if any(f'file:{path}' in one and not re.search('^ActiveState=(inactive|failed)$', one, re.M) for one in shown.split('\n\n')):
-            expired.append(said)
-    return not unread, f'expired={sorted(expired)} unreadable={unread}'
+        hours = (time.time() - lease['expires_at'] / 1000) / 3600
+        if hours < 0:
+            continue
+        try:
+            if _runs(lease['unit'], f'file:{path}'):
+                expired.append(f"{lease['unit']} of {lease['owner']}, {hours:.0f} h over")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            unknown.append(path.name)
+    return not unread and not unknown, f'expired={expired} unreadable={unread} unknown={unknown}'
+
+
+def _lease(raw):
+    """The record, whole, or ValueError: as `read` of the entry (units.rs)."""
+    lease = json.loads(raw.decode())
+    json.dumps(lease, ensure_ascii=False, allow_nan=False).encode()  # what is no JSON for the entry
+    texts, numbers = ('unit', 'owner', 'purpose'), ('made_at', 'length_ms', 'began_at', 'expires_at')
+    if not (isinstance(lease, dict) and all(type(lease.get(k)) is str for k in texts)
+            and all(type(lease.get(k)) is int and 0 <= lease[k] < 2 ** 64 for k in numbers)):
+        raise ValueError('not a lease')
+    return lease
+
+
+def _runs(unit, record):
+    """Whether a unit of that lease runs, or ValueError where systemd does not
+    say all of it. What starts a service later has the service too."""
+    stem, _, kind = unit.rpartition('.')
+    names = [unit, f'{stem}.service'] if kind in ('timer', 'path', 'socket') else [unit]
+    r = subprocess.run(['systemctl', '--user', 'show', '--all', '--property=ActiveState,Documentation', '--', *names],
+                       capture_output=True, text=True, timeout=TIMEOUT, check=False)
+    said = [dict(line.split('=', 1) for line in one.splitlines()) for one in r.stdout.strip().split('\n\n')]
+    if r.returncode or len(said) != len(names) or not all(one.get('ActiveState') and 'Documentation' in one for one in said):
+        raise ValueError('an incomplete answer')
+    return any(one['ActiveState'] not in ('inactive', 'failed') and record in one['Documentation'].split(' ') for one in said)
 
 
 def signin_reachability(cfg):

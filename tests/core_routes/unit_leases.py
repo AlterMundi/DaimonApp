@@ -6,7 +6,8 @@ runs a script in a login shell, as a model does. The units are real ones, of a
 manager of these tests alone (own_manager.py).
 
 Z1. a unit started with nothing special has this Topic as its owner, a purpose
-    and 24 h, also when a program started it, and when a unit did.
+    and 24 h, also when a program started it, and when a unit did. In a login
+    shell, which sets PATH anew, a program that is not bash starts one with none.
 Z2. one that says 6 s is told to the session once when they are over, with the
     commands, and goes on. Renewed it is told once more when that is over.
     `daimon-lease stop` ends it, and the file it wrote stays.
@@ -19,13 +20,18 @@ Z5. a stop is of the owner or of a person of the host, by the whole name or a
 Z6. a timer put on a service that was there: the stop ends the timer, never the
     service; with a service of its own, both.
 Z7. another unit takes the name while a stop is on its way: it goes on.
-Z8. the PATH and the variables that the caller gives its unit are what it has.
+Z8. the PATH and the variables that the caller gives its unit, or a command,
+    are what it has, also in bash.
 Z9. with the folders of several releases in PATH the real one runs, once.
 Z10. everything is paused (`/stop all`) as a lease ends, with a start of the
     entry in it: the owner is told later by as long as that stood.
 Z11. a stopped Topic begins no turn for it, and is told once it goes on.
 Z12. a second start with a name that is taken fails, and a renewal is of the
     unit that runs; with none, it fails.
+Z13. an answer of systemd with no Documentation is no proof that a unit ended:
+    its record stays, the probe says that it does not know, and the owner is
+    told once the answer is whole.
+Z14. the entry and the probe refuse the same records.
 
 usage: unit_leases.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -41,6 +47,7 @@ import sys
 import tempfile
 import time
 import uuid
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
@@ -127,7 +134,8 @@ def owned(route):
         name = f'{h.tag}-program'
         nested = f"systemd-run --user --collect --unit={h.tag}-nested sleep 300"
         said = h.shell(x, f"""
-python3 -c 'import subprocess; subprocess.run(["systemd-run", "--user", "--collect", "--unit={name}", "--description=A bench", "sleep", "300"])'
+PATH=$HARNESS_PATH python3 -c 'import subprocess; subprocess.run(["systemd-run", "--user", "--collect", "--unit={name}", "--description=A bench", "sleep", "300"])'
+python3 -c 'import subprocess; subprocess.run(["systemd-run", "--user", "--collect", "--unit={h.tag}-login", "sleep", "300"])'
 export PATH=$HOME/.local/bin:/usr/bin:$PATH
 systemd-run --user --collect sh -c 'exec sleep 300' --token=hidden
 systemd-run --user --collect --unit={h.tag}-outer sh -c '{nested}; exec sleep 300'
@@ -138,6 +146,7 @@ systemd-run --user --collect --unit={h.tag}-outer sh -c '{nested}; exec sleep 30
         for lease in (plain, *others):
             assert lease['owner'] == x.key and lease['expires_at'] - lease['made_at'] == 86_400_000, (lease, said)
             assert active(lease['unit']), (lease, said)
+        assert active(f'{h.tag}-login.service') and h.lease(f'{h.tag}-login.service') is None, h.leases()
         assert plain['purpose'] == 'runs sh; no purpose was given' and others[0]['purpose'] == 'A bench', (plain, others)
 
 
@@ -284,6 +293,18 @@ systemd-run --user --collect {show} none
         got = wait('ours', lambda: (h.root / 'none').exists() and (h.root / 'none').read_text())
         assert got.startswith(f'{SHIMS}:') and got.endswith(f' {SHIMS}/bash-env\n'), got
         assert len(h.leases()) == 3
+        # What it has with no wrapper: only the PATH that somebody set.
+        ours, run = '/usr/bin:/bin', "--user --wait --pipe --collect --quiet"
+        test = f"""/bin/bash -c 'test "$PATH" = {ours}'"""
+        said = h.shell(x, f"""
+systemd-run {run} -E PATH={ours} {test}; echo setenv $?
+PATH={ours} systemd-run {run} --setenv=PATH {test}; echo name $?
+systemd-run {run} -p Environment=PATH={ours} {test}; echo property $?
+systemd-run {run} -p ExecSearchPath=/usr/bin -p ExecSearchPath=/bin {test}; echo search $?
+systemd-run {run.replace("--wait --pipe", "--scope")} -E PATH={ours} {test}; echo scope $?
+PATH={ours} {test}; echo command $?
+""")
+        assert said.splitlines()[-7:] == [*(f'{n} 0' for n in ('setenv', 'name', 'property', 'search', 'scope', 'command')), 'DONE'], said
 
 
 def several_releases():
@@ -355,6 +376,60 @@ daimon-lease renew {h.tag}-none 3d || echo NONE
         assert 'NOT RENEWED' in h.shell(x, f'daimon-lease renew {name} 3d || echo NOT RENEWED')
 
 
+UNSAID = '''#!/bin/sh
+out=$(/usr/bin/systemctl "$@")
+code=$?
+printf '%s\\n' "$out" | grep -v '^Documentation='
+exit $code
+'''
+
+
+def not_said():
+    with Host() as h, h.topic('codex') as x:
+        unit, less = f'{h.tag}-unsaid.service', h.root / 'bin' / 'systemctl'
+        h.shell(x, f'systemd-run --user --collect --unit={unit} sleep 300')
+        less.parent.mkdir()
+        less.write_text(UNSAID)
+        less.chmod(0o755)
+        x.entry.terminate()
+        x.entry.wait(60)
+        [path] = h.records.glob('*.json')
+        lease = json.loads(path.read_text())
+        path.write_text(json.dumps({**lease, **{k: lease[k] - 2 * 86_400_000 for k in ('made_at', 'began_at', 'expires_at')}}))
+        with mock.patch.dict(os.environ, PATH=f'{less.parent}:{os.environ["PATH"]}'):
+            x.start()
+            time.sleep(3)
+            ok, detail = probe(h)
+        assert path.exists() and active(unit) and told(x, unit) == 0, 'its only record is gone'
+        assert not ok and path.name in detail, detail
+        x.restart()
+        wait('its notice', lambda: told(x, unit) == 1, 40)
+        assert probe(h)[0] and unit in probe(h)[1], probe(h)
+
+
+def same_records():
+    now = int(time.time() * 1000)
+    good = {'unit': 'daimon-lease-test-none.service', 'owner': '-1001:8', 'purpose': 'x', 'made_at': 1, 'length_ms': 1, 'began_at': 1, 'expires_at': now + 9_000_000}
+    text = json.dumps(good)
+    taken = [good, {**good, 'later': {'a': [1.5, None]}}, {**good, 'expires_at': 2}]
+    taken = [*map(json.dumps, taken), text[:-1] + ', "expires_at": 2}', text[:-1] + ', "unit": "b.service"}']
+    refused = [None, [], 1, 'x', {}, {'expires_at': good['expires_at']}, list(good.values())]
+    refused += [{k: v for k, v in good.items() if k != name} for name in good]
+    refused += [{**good, name: wrong} for name in good for wrong in (None, True, 1.0, -1, 2 ** 64, [], {})]
+    refused += [{**good, name: 1 if isinstance(good[name], str) else '1'} for name in good]
+    refused = [*map(json.dumps, refused), '', '{', text + 'x', '\ufeff' + text, text[:-1] + ', "later": NaN}', text[:-1] + ', "later": 1e999}',
+               text.replace('"x"', '"\\ud800"'), text.encode().replace(b'"x"', b'"\xff"'), text.encode('utf-16')]
+    with Host() as h:
+        h.records.mkdir()
+        path = h.records / 'a.json'
+        for raw, reads in [(t, True) for t in taken] + [(t, False) for t in refused]:
+            path.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+            [entry] = json.loads(person(h, 'list')[1])
+            ok, detail = probe(h)
+            assert ('unreadable' not in entry, ok) == (reads, reads), (raw, entry, detail)
+            assert reads or path.name in detail, (raw, detail)
+
+
 if __name__ == '__main__':
     own_manager.own()
     run([
@@ -381,4 +456,6 @@ if __name__ == '__main__':
         ('Z9 with the folders of several releases in PATH a unit starts once, with one lease', several_releases),
         ('Z10 the time that everything is paused is no part of a lease, also over a start of the entry', paused_as_it_ends),
         ('Z11 a stopped Topic begins no turn for its lease, and is told when it goes on', stopped_topic),
-        ('Z12 a renewal is of the unit that runs, never of a start that failed', renewed_by_name)])
+        ('Z12 a renewal is of the unit that runs, never of a start that failed', renewed_by_name),
+        ('Z13 a unit of which systemd does not say all keeps its record, and is told when it does', not_said),
+        ('Z14 the entry and the probe refuse the same records', same_records)])
