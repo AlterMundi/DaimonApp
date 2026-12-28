@@ -743,3 +743,18 @@ fn the_project_and_revision_come_from_the_workspace_checkout() {
     assert!(!text.contains("MARK"), "{text}");
     assert!(!text.contains("token"), "{text}");
 }
+
+/// Only a refusal is told, with what is known of how often.
+#[test]
+fn a_refused_prompt_is_told_as_nobodys_repetition() {
+    assert_eq!(refused(0, 0), None);
+    let said = |now, before| refused(now, before).unwrap();
+    assert!(said(1, 0).contains("just before this, once, for quota"));
+    assert!(said(2, 0).contains("just before this, 2 times, for quota"));
+    assert!(said(0, 1).contains("just before this, at least once, for quota"));
+    assert!(said(1, 2).contains("just before this, at least 3 times, for quota"));
+    for text in [said(1, 0), said(0, 2)] {
+        assert!(text.contains("not from the person"), "{text}");
+        assert!(text.ends_with("]\n\n"), "{text}");
+    }
+}

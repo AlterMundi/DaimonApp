@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use daimon_core::contract::{RecoveredTurn, SteerAck};
 use daimon_core::ids::{AttemptId, TurnId};
-use daimon_core::model::{EarlyStop, TurnResult};
+use daimon_core::model::{EarlyStop, RefusalReason, TurnResult};
 use serde::{Deserialize, Serialize};
 
 /// One attempt handed to the harness.
@@ -139,6 +139,20 @@ impl Journal {
     /// been given to it shows nothing.
     pub fn taken(&self) -> bool {
         self.turns.iter().any(JTurn::taken)
+    }
+
+    /// How many turns just before this one were refused, for quota or by a busy
+    /// provider, once their prompt may have reached the harness.
+    pub fn refused_before(&self, turn: &TurnId) -> usize {
+        let refused = |t: &&JTurn| {
+            let reason = match &t.outcome {
+                Some(TurnResult::RefusedBeforeWork { reason, .. }) => *reason,
+                _ => return false,
+            };
+            t.given && matches!(reason, RefusalReason::Quota | RefusalReason::Busy)
+        };
+        let before = self.turns.iter().rev().skip_while(|t| &t.turn == turn);
+        before.take_while(refused).count()
     }
 
     /// Adds a turn. The oldest goes, unless it is the only one that the

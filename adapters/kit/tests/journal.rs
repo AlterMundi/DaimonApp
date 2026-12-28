@@ -73,3 +73,47 @@ fn the_turn_that_shows_that_the_session_was_used_is_kept() {
     journal.push(turn(101, None));
     assert_eq!((of(&journal).len(), of(&journal)[0].as_str()), (64, "t38"));
 }
+
+/// The refusals just before a turn, and no older ones.
+#[test]
+fn the_refusals_before_a_turn_are_counted() {
+    use daimon_core::model::{RefusalReason, TurnResult};
+    let refused = |reason| {
+        Some(TurnResult::RefusedBeforeWork {
+            reason,
+            reset: None,
+        })
+    };
+    let now = TurnId::new("now");
+    let count = |turns: &[(Option<TurnResult>, bool)]| {
+        let mut journal = Journal::default();
+        let own = (None, true);
+        for (n, (outcome, given)) in turns.iter().chain([&own]).enumerate() {
+            let turn = if n == turns.len() {
+                now.clone()
+            } else {
+                TurnId::new(format!("t{n}"))
+            };
+            journal.push(JTurn {
+                turn,
+                attempts: Vec::new(),
+                outcome: outcome.clone(),
+                given: *given,
+                unreported: false,
+                stopped_early: None,
+            });
+        }
+        journal.refused_before(&now)
+    };
+    let quota = || (refused(RefusalReason::Quota), true);
+    let busy = || (refused(RefusalReason::Busy), true);
+    let done = || (Some(TurnResult::completed(Vec::new())), true);
+    assert_eq!(count(&[]), 0);
+    assert_eq!(count(&[done()]), 0);
+    assert_eq!(count(&[done(), quota(), busy()]), 2);
+    assert_eq!(count(&[quota(), done()]), 0);
+    // Never given, or refused by nobody of the provider's.
+    assert_eq!(count(&[(refused(RefusalReason::Quota), false)]), 0);
+    assert_eq!(count(&[(refused(RefusalReason::Unavailable), true)]), 0);
+    assert_eq!(count(&[quota(), (Some(TurnResult::Uncertain), true)]), 0);
+}

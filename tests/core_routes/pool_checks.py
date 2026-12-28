@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import resource
 import shutil
 import signal
@@ -320,6 +321,38 @@ def worker_dies(p):
         for pid in left:
             if runs(pid):
                 os.kill(pid, signal.SIGKILL)
+
+
+def told(w, message):
+    """How each prompt that carried it began: how often it was refused, or None."""
+    given = [json.loads(p.read_text())['history'] for p in w.state.glob('native-*.json')]
+    found = [re.match(r"\[Refusal context: the model's provider refused .*? this, (.*?), for", h['text']) for g in given for h in g if message in h['text']]
+    return [f and f[1] for f in found]
+
+
+def refusals_told(p):
+    """Each prompt after a refusal says how often it was refused and that a
+    copy above is not the person's: in the turn that changes seat, in the one
+    that comes after no seat had quota, and over a restart. No other does."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    last = 's3' if p.pin(native) != 's3' else 's2'
+    for s in {'s1', 's2', 's3'} - {last}:
+        p.limit(s, 600)
+    texts(w.run('t2', 'Second'))
+    assert (told(w, 'First'), told(w, 'Second')) == ([None], [None, 'once', '2 times']), w.history()
+    p.limit(last, 600)
+    assert w.run('t3', 'Third')['reason'] == 'quota'
+    (p.seat(last) / 'limit.json').unlink()
+    with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+        db.execute('DELETE FROM limits WHERE email LIKE ?', (f'{last}@%',))
+    w.close()
+    w = p.worker(native=native)
+    w.opened()
+    texts(w.run('t4', 'Third again'))
+    texts(w.run('t5', 'Fourth'))
+    assert (told(w, 'Third again'), told(w, 'Fourth')) == (['at least once'], [None]), w.history()
 
 
 def every_seat(p):
@@ -1376,6 +1409,7 @@ CHECKS = [
     ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),
+    ('a prompt after a refusal says so, and no other does', refusals_told),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
     ('a session keeps its seat, also across a restart', stays),

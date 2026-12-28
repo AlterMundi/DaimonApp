@@ -317,6 +317,8 @@ K110 The subagents of a conversation are given its project, each time one
 K111 A turn that outlives its core is told the truth by its tools: of a call that
     was sent, that it may have been done; of one made later, that it was not, and
     that no other is answered in that turn.
+K112 The prompt after a refusal says whose the copy above is, on the harnesses
+    that keep one, and nothing on the others or without a refusal.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -997,7 +999,9 @@ def k73b():
                 f'{route}, the replacement was told the label it lost: {second}'
             now = [re.search(r'\[Now: (.*?)\.( Place:| This body:)', h).group(1) for h in (first, second)]
             assert now[0] == now[1], f'{route}: the turn time changed: {now}'
-            assert first.split(']\n\n', 1)[1] == second.split(']\n\n', 1)[1], (first, second)
+            body = [re.split(r'This body: .*?\]\n\n', h, maxsplit=1)[1] for h in (first, second)]
+            assert body[0] == body[1], (first, second)
+            assert REFUSED not in first and second.startswith(f'{REFUSED}, once,'), (first, second)
             shown = [i for r in w.state.glob('native-*.json') for i in json.loads(r.read_text())['images'].values()]
             assert shown == [[['image/jpeg', picture]]] * 2, f'{route}: a send lost the picture: {shown}'
             # The servers given again; no seat takes the next turn, which is
@@ -1490,6 +1494,41 @@ def submit(w, tid, text):
     w.send(prepare)
     assert w.wait('prepared', 10), 'not prepared'
     w.send(commit)
+
+
+# What leads a prompt after a refusal that the harness keeps in its history.
+REFUSED = "[Refusal context: the model's provider refused what this session was given just before this"
+
+
+def k112(route, kept):
+    """How the prompt begins that follows a refusal, and the ones that follow none."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k112-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker(route, state, route)
+
+    def ends(tid, text, result):
+        submit(w, tid, text)
+        out = w.wait('outcome', 20)
+        assert out and out['result']['result'] == result, out
+        time.sleep(max(0, (out['result'].get('reset') or 0) / 1000 - time.time()) + 0.1)
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), f'{route}: did not open'
+        ends('t1', 'First', 'completed')
+        for n, how in enumerate(('quota_once', 'busy_once') if route == 'codex' else ('quota_once',)):
+            ends(f'r{n}', f'Second [fixture:{how}]', 'refused_before_work')
+        ends('t2', 'Third', 'completed')
+        ends('t3', 'Fourth', 'completed')
+        given = [h['text'] for r in pathlib.Path(state).glob('native-*.json') for h in json.loads(r.read_text())['history']]
+        third = next(t for t in given if 'Third' in t)
+        times = 'at least 2 times' if route == 'codex' else 'at least once'
+        assert third.startswith(f'{REFUSED}, {times}, ') if kept else 'Refusal context' not in third, third
+        assert sum('Refusal context' in t for t in given) == (2 if route == 'codex' else kept), given
+    finally:
+        w.close()
+        own_processes.end(state)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def k14():
@@ -5267,6 +5306,8 @@ def main():
                        for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      *((f'K111 {r}: a turn that outlives its core is told what became of its calls', lambda r=r: k111(r))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
+                     *((f'K112 {r}: a refused prompt is told next only where the harness keeps it', lambda r=r, k=k: k112(r, k))
+                       for r, k in (('claude-sdk', True), ('claude-agent-sdk', True), ('codex', True), ('acp-muse', False))),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
