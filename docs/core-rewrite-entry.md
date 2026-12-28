@@ -76,7 +76,10 @@ for the new owner and it takes nothing.
 What carries over: the conversation's originals with their outcomes,
 history, goal, consultations, stop and workspace path. The old native
 session is carried archived, read-only: a native session of another engine
-(and, for the Integradora, another harness) is not resumed here (C3). The new
+(and, for the Integradora, another harness) is not resumed here (C3). Its
+harness and its id are those of the export's effective session
+(`contract.native.effective`), never the harness of the last turn with an id of
+another place; where the export gives none, none is carried or named. The new
 native session starts from the bridge's continuity seed, built from the
 conversation's history (its latest turns), given once. With `handover.seed_file` (a
 seed file the operator prepared, read as `/v1/renew-file` reads one:

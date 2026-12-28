@@ -140,6 +140,9 @@ V41. two copies of its last session are under one directory, the same or one the
 V42. its only turn failed at its delivery, so the Gateway has the answer and no completed turn,
     and the transcript ends before that answer: it does not go on in the other harness, and
     says why.
+V43. its last session is of one harness and a newer turn failed on the other before it had
+    one: it opens on that other, and the new core has the session with the harness it ran on,
+    which is not one to go on with there.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1770,7 +1773,35 @@ def v42():
         report('V42 an answer that only the Gateway has holds the Topic: it does not go on elsewhere without it', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42}
+def v43():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        x.j.admit('And the pond?', topic=60)
+        wait('the old engine answers again', lambda: old(x, 60) == 2 and not x.j.row('SELECT busy FROM sessions WHERE thread_id=60')[0][0], 60)
+        both(x, h, 60)
+        session = last_turn(x, h, 60, host_entry.HARNESS, 'I keep it.')
+        # An earlier one of the other harness, whose transcript the acceptance report reads: else what it used there is not known.
+        [(first,)] = x.j.row('SELECT min(t.id) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=60')
+        earlier, _ = host_entry.last_turn(h.native[host_entry.OTHER], host_entry.OTHER, session, 60, 'Kept.')
+        sql(x, 'UPDATE turns SET execution_harness=?, native_thread_id=? WHERE id=?', host_entry.OTHER, earlier, first)
+        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        sql(x, "INSERT INTO turns(session_id, from_user_id, prompt, status, started_at, completed_at, execution_harness)"
+               " SELECT session_id, from_user_id, 'And the hedge?', 'failed', completed_at, completed_at, ? FROM turns WHERE id=?", host_entry.OTHER, first)
+        h.configure(moves=h.moves)
+        garden = opened(x, h, 60)
+        at = h.state / 'daimon-t60'
+        done = subprocess.run([str(h.releases / 'current/bin/daimon-entry'), 'sessions', str(at / 'entry.json')], capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        earlier = [[s['harness'], s['native_session'], s['bindable']] for s in json.loads(done.stdout)['sessions'] if not s['current']]
+        counts = {'harness': garden['harness'], 'answers': garden['answers'], 'earlier': earlier, 'seed': [f'its native session {session} is archived' in garden['seed'], f'native {host_entry.HARNESS} session {session}' in garden['seed']],
+                  'failed_is_told': 'And the hedge?' in garden['seed']}
+        assert counts == {'harness': host_entry.OTHER, 'answers': 1, 'earlier': [[host_entry.HARNESS, session, False]], 'seed': [True, True], 'failed_is_told': True}, counts
+        report('V43 the session that it had keeps the harness it ran on, whatever a newer turn failed on, and is not offered to the other', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)

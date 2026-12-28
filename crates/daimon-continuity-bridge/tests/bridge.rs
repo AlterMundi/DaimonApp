@@ -63,6 +63,7 @@ fn m1() -> Value {
             "gateway_goals": {"columns": ["chat_id", "thread_id", "human_id", "id", "objective", "status", "parent_instruction", "rounds", "updated_at"],
                 "rows": [[100, 7, 100, "g", "Keep the report current", "active", "", 0, "t"]]}
         },
+        "contract": {"native": {"effective": {"harness": "previous", "session": "native-7"}}},
         "files": {}
     });
     stamp(&mut b);
@@ -97,36 +98,100 @@ fn a_forward_keeps_its_origin_across_the_move() {
 #[test]
 fn the_seed_has_the_last_turns_by_their_number() {
     let mut b = m1();
-    let row = |n: i64| {
-        json!([
-            n,
-            1,
-            format!("message {n}."),
-            null,
-            "failed",
-            if n == 11 { "last" } else { "previous" }
-        ])
-    };
+    let row = |n: i64| json!([n, 1, format!("message {n}."), null, "failed", "previous"]);
     b["tables"]["turns"]["rows"] = json!([10, 11, 4, 5, 6, 7, 8, 9].map(row));
     stamp(&mut b);
     let got = old_to_core(&b, &target()).unwrap();
-    let sessions = got.docs["session"].values();
-    let seed = sessions
-        .clone()
-        .find_map(|s| s["seed"].as_str())
-        .unwrap()
-        .to_owned();
+    let seed = seed_of(&got);
     let said: Vec<i64> = seed
         .split("message ")
         .skip(1)
         .map(|s| s.split('.').next().unwrap().parse().unwrap())
         .collect();
     assert_eq!(said, [6, 7, 8, 9, 10, 11]);
-    let archived = sessions
-        .clone()
-        .find(|s| s["state"]["state"] == "archived")
-        .unwrap();
-    assert_eq!(archived["harness"], "last", "the harness of the last turn");
+}
+
+fn seed_of(b: &daimon_core::engine::ConversationBundle) -> String {
+    let mut sessions = b.docs["session"].values();
+    let seed = sessions.find_map(|s| s["seed"].as_str()).unwrap();
+    seed.to_owned()
+}
+
+/// What the new core lists of the earlier engine's sessions once it has the
+/// conversation: `(harness, native session, whether it can be bound)`.
+fn earlier(b: &daimon_core::engine::ConversationBundle) -> Vec<(String, Option<String>, bool)> {
+    let store = Store::memory().unwrap();
+    let mut core = Core::open(store, CoreConfig::default(), Timestamp(1)).unwrap();
+    core.import_conversation(Timestamp(3), b).unwrap();
+    assert!(core.verify_conversation(b).unwrap().is_empty());
+    let all = core.sessions(&ConversationId::new("100:7")).unwrap();
+    let earlier = all.into_iter().filter(|s| !s.current);
+    earlier
+        .map(|s| (s.harness, s.native_session, s.bindable))
+        .collect()
+}
+
+/// The last session that ran is of one harness, and a newer attempt failed on
+/// another before it had one: the harness and the id of the archived session
+/// are of the same one, and it can be bound only where that harness serves.
+#[test]
+fn the_archived_session_keeps_the_harness_it_ran_on() {
+    for (ran, failed, session, codex) in [
+        ("codex", "claude", "codex-9", "codex-9"),
+        // An older session of Codex is still in its own column.
+        ("claude", "codex", "claude-9", "codex-old"),
+    ] {
+        let mut b = m1();
+        b["tables"]["sessions"]["rows"][0][1] = json!(codex);
+        b["tables"]["turns"]["rows"] = json!([
+            [10, 1, "do it", null, "failed", failed],
+            [9, 1, "remember it", "ok", "completed", ran]
+        ]);
+        b["contract"]["native"]["effective"] = json!({"harness": ran, "session": session});
+        stamp(&mut b);
+        for to in [ran, failed] {
+            let target = Target {
+                harness: to.into(),
+                ..target()
+            };
+            let got = old_to_core(&b, &target).unwrap();
+            assert_eq!(
+                earlier(&got),
+                [(ran.to_owned(), Some(session.to_owned()), to == ran)],
+                "{ran}, then {failed} failed, and it goes on in {to}"
+            );
+            let seed = seed_of(&got);
+            assert!(
+                seed.contains(&format!("its native session {session} is archived")),
+                "{seed}"
+            );
+        }
+    }
+}
+
+/// With no session that the export gives as the effective one, or one that
+/// does not say its harness, none is named: not even one in Codex's column.
+#[test]
+fn without_an_effective_session_none_is_archived() {
+    for contract in [
+        json!({"native": {"effective": null}}),
+        json!({"native": {"effective": {"harness": null, "session": "native-7"}}}),
+        json!({"native": {"effective": {"harness": "codex", "session": null}}}),
+        json!({}),
+        Value::Null,
+    ] {
+        let mut b = m1();
+        b["contract"] = contract.clone();
+        stamp(&mut b);
+        let got = old_to_core(&b, &target()).unwrap();
+        assert_eq!(earlier(&got), [], "{contract}");
+        let seed = seed_of(&got);
+        assert!(
+            !seed.contains("native-7") && !seed.contains("archived"),
+            "{seed}"
+        );
+        assert!(seed.contains("answered before"), "{seed}");
+    }
 }
 
 fn target() -> Target {
