@@ -10,8 +10,9 @@ costs about FOURTEEN turns, and never repeats.
    once, each in a session of its own with its own guide.
 2  in the middle of both turns the guide of the first changes, and the entry is
    killed and started again. Each answer comes back once, with the rule of its
-   own project and not the other's; the first says that its guide changed. Both
-   commissions are reported done.
+   own project and not the other's; the first says that its guide changed. A turn
+   that outlives its entry has no tools of the core until its end, so a commission
+   of these is closed by the conversation that gave it, not reported.
 3  a second commission to each, in the same sessions, which have the new guide.
    Everything is paused in the middle of both: both are cut, the person is
    answered, and at the end each is given its own again and reports it, once.
@@ -39,21 +40,21 @@ fixture = args == ['--fixture']
 os.environ.setdefault('CORE_JOURNEY_WAIT_SCALE', '1' if fixture else '6')
 sys.argv[1:] = [str(target / 'daimon-test-entry'), str(target / 'daimon-reference-adapter')]
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from project_conversations import entries, given, live, main, rest, returns, views, wait  # noqa: E402
+from project_conversations import entries, given, live, main, rest, views, wait  # noqa: E402
 from project_checks import CRITERION, OTHER  # noqa: E402
 from routes import entry_adapter  # noqa: E402
 
 RULES = {'alpha-net': CRITERION, 'beta-net': OTHER}
 CHANGED = 'Judge the second way.'
-WINDOW = int(os.environ.get('PROJECTS_REAL_WINDOW') or (14 if fixture else 120))
-WORKS = 6 if fixture else 45  # seconds of each commission
+WINDOW = int(os.environ.get('PROJECTS_REAL_WINDOW') or (25 if fixture else 120))
+WORKS = 12 if fixture else 45  # seconds of each commission
 steps = []
 
 
 def record(x, step):
     """Kept at once: the run is not made again."""
     seen = x.observe()
-    steps.append({
+    steps.append({'deliveries': seen['deliveries'],
         'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': step, 'given': given(x), 'notices': given(x, 'notice'),
         'projects': views(x), 'main': {k: main(x).get(k) for k in ('native_session', 'stopped')},
         'originals': [{k: o.get(k) for k in ('conversation', 'text', 'outcome', 'attempts')} for o in seen['originals']],
@@ -61,16 +62,24 @@ def record(x, step):
     print(f'-- {step}', flush=True)
 
 
+def free(x):
+    """The conversation's own rest: its projects go on."""
+    wait('the conversation is free', lambda: x.key not in live(x) and not any(
+        o['phase']['phase'] in ('queued', 'submitting') and o['conversation'] == x.key for o in x.observe()['originals']), 60)
+
+
 def pass_on(x, project, word):
     """The person has it passed on: a commission to the project's own conversation."""
-    rest(x)
-    if fixture:
-        return x.say(f'Pass it on [fixture:consult=own,about={project},reply=PASSED,consulted_do='
-                     f'slow={WORKS * 1000}+report=done:closed+reply={word} {RULES[project]}]')
-    x.say(f'Call the tool `consult` of the daimon server once, with `project` {project}, without `to`, and with this `question`, word for word: '
+    free(x)
+    x.say(f'Pass it on [fixture:consult=own,about={project},reply=PASSED,consulted_do='
+          f'slow={WORKS * 1000}+report=done:closed+reply={word} {RULES[project]}]' if fixture else
+          f'Call the tool `consult` of the daimon server once, with `project` {project}, without `to`, and with this `question`, word for word: '
           f'"Run `sleep {WORKS}` in the shell, in the foreground, and wait for its end. Then report this commission done with the tool `report`, and '
           f'answer with the word {word} and, after it, the one sentence of your project\'s guide that begins with Judge, as it is written there. '
           'Change no file." Then end your turn with this one word and nothing else: PASSED')
+    # In a turn of its own: the next one is not said into it.
+    wait(f'{word} passed on', lambda: any(o['conversation'] == x.key and word in o['text'] and o['attempts'] for o in x.observe()['originals']), 60)
+    free(x)
 
 
 def both_work(x):
@@ -89,8 +98,10 @@ def asked(x, project, word):
 def came_back(x, project, word, attempts):
     """Its answer came back to the conversation, once, and it was reported."""
     def there():
-        return [t for t in returns(x, '') if word in t and 'Pass it on' not in t]
-    text = '\n'.join(wait(f'{word} back', there, 90))
+        # Without what the person wrote since, which comes after it.
+        its = [o['text'].split('Since the question')[0] for o in x.observe()['originals'] if o['conversation'] == x.key and o['author']['kind'] != 'human']
+        return [t for t in its if word in t]
+    [text] = wait(f'{word} back', there, 90)
     o = asked(x, project, word)
     assert len(o['attempts']) == attempts, f'{word}: given to the harness {len(o["attempts"])} times'
     assert o['outcome'] == 'settled', o
@@ -149,6 +160,7 @@ def trial(project, x):
         assert not live(x) - {x.key}, 'a project began in the pause'
         time.sleep(0.3)
     one, two = came_back(x, 'alpha-net', 'ALPHATWO', 2), came_back(x, 'beta-net', 'BETATWO', 2)
+    assert '[report: done]' in one and '[report: done]' in two, (one, two)
     assert CHANGED in one and OTHER not in one, one
     assert OTHER in two and CHANGED not in two, two
     assert sessions(x) == before, (sessions(x), before)
