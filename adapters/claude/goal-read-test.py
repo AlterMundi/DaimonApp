@@ -3,7 +3,9 @@
 
 Run: python3 -B adapters/claude/goal-read-test.py
 """
+import contextlib
 import importlib.util
+import io
 import json
 import unittest
 from pathlib import Path
@@ -62,6 +64,31 @@ class GoalRead(unittest.TestCase):
         self.write([{"type": "user", "sessionId": "another"}])
         with self.assertRaises(goal_read.Unreadable):
             self.read()
+
+    def test_of_several_transcripts_the_one_named_is_read_with_the_same_checks(self):
+        path = self.write([status("a", met=False, sentinel=True), status("b", met=True, sentinel=True)])
+        copy = self.projects / "another" / path.name
+        copy.parent.mkdir()
+        copy.write_bytes(path.read_bytes().splitlines(keepends=True)[0])
+
+        def main(*more):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                return goal_read.main(["--projects", str(self.projects), *more, SESSION]), json.loads(out.getvalue())
+        self.assertEqual(main(), (1, {}))
+        code, reads = main("--transcript", f"{SESSION}={path}")
+        self.assertEqual((code, reads[SESSION]["goal"]["status"]), (0, "cleared"))
+        # One of another place or session is not taken, and the one named has to be readable like any.
+        apart = Path(self.tmp.name) / path.name
+        apart.write_bytes(path.read_bytes())
+        foreign = copy.with_name("another.jsonl")
+        foreign.write_bytes(path.read_bytes())
+        for other in (apart, foreign, path.with_name("missing.jsonl")):
+            self.assertEqual(main("--transcript", f"{SESSION}={other}"), (1, {}), other)
+        path.write_bytes(path.read_bytes() + b'{"type": "attach')
+        self.assertEqual(main("--transcript", f"{SESSION}={path}"), (1, {}))
+        path.write_text(json.dumps({"type": "user", "sessionId": "another"}) + "\n")
+        self.assertEqual(main("--transcript", f"{SESSION}={path}"), (1, {}))
 
     def test_set_evaluated_and_completed(self):
         self.console()

@@ -1888,7 +1888,10 @@ Withdrawn after the flip, it is no failure of the class. A topic in which no tur
 name to be asked by: that commission is refused at once, and whoever asked reads it. When it cannot be opened, the one who
 asked reads why, and its commission is `blocked` with that; the topic itself reads nothing.
 One that never ran a turn opens with its history and on the
-harness that the Gateway has for it, or, where no topic is named as the model of that one, on the one of new topics. If whoever moves the topics does not run, the message waits and
+harness that the Gateway has for it, or, where no topic is named as the model of that one, on the one of new topics.
+That no turn left a native session is something else: one can fail before it has it, or never begin. Such a topic opens too, on
+what the Gateway has for its next turn, but only where a topic is named as the model of that harness, and else it stays and
+says so. Its seed names `handover-ID.previous.md`, what the Gateway keeps of those turns word for word. If whoever moves the topics does not run, the message waits and
 the Gateway says so, as without `moves`. If it stops with messages already waiting (no look
 in twenty minutes), the Gateway says it once in each of those topics and raises one alert
 (`[goal_recovery.alerts]`), which ends when it looks again.
@@ -1909,7 +1912,15 @@ does not move, and says why, when that last session is not of Codex or Claude, i
 (`/model keep` or `/model return`), or no topic of that harness is named in `moves.models`.
 Of several copies of a session (one in each account or directory it went through) the one that has
 the others whole is read, for the goal and for the history, whatever their dates; where none has, the topic
-does not move. A model or effort that the Gateway does not set is not set in the entry either: it is the
+does not move. Copies in several directories of one root need the `--transcript` of `goal-read.py`, in the release of the Gateway; one from
+before it refuses them. **A single copy that ends between two records cannot be told from a whole one**: a line that is cut is seen,
+lines that are not there are not. So where a history crosses, the verdict has the time and the kind (`message` or `answer`) of the last exchange of the
+transcript beside the times of the last completed turn that the Gateway has for that session (`last_exchange`, also in `move_dry.py`). It
+decides nothing, because the Gateway's rows are no proof of what ran there: it has completed ones, under the name of the session, for
+answers of the new core, which never were in the transcript, and others that it noted after they ran. Whoever tries the move first
+looks at it by hand: where the Gateway's last completed turn began after the last exchange, its answer has to be found in the
+transcript before that topic moves. A session with messages and no answer is whole where the Gateway has no completed turn of it.
+A model or effort that the Gateway does not set is not set in the entry either: it is the
 harness's default, not the one of the model topic. A Gateway from before
 `continuity next` cannot say it: no topic moves until it is updated.
 

@@ -135,8 +135,10 @@ def export(source, out):
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         f.write(text)
     os.chmod(out, 0o600)
+    last = next((r for r in reversed(rows) if r.get('type') in KEPT), None)
     return {'out': str(out), 'bytes': len(text.encode()), 'turn_inputs': counts['USER_INPUT'],
-            'answers': counts['PLANNER_RESPONSE'], 'condensed_steps': tools}
+            'answers': counts['PLANNER_RESPONSE'], 'condensed_steps': tools,
+            'last': last and {'at': last.get('created_at'), 'kind': 'message' if last['type'] == 'USER_INPUT' else 'answer'}}
 
 
 def blocks(out):

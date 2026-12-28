@@ -2,7 +2,7 @@
 """Read a Claude session's native goal from its local records, read-only.
 
   goal-read.py --projects CLAUDE_CONFIG_DIR/projects [--consoles CONSOLE_STATE_ROOT]
-               [--state SESSION=STATE_DIR ...] SESSION...
+               [--state SESSION=STATE_DIR ...] [--transcript SESSION=FILE ...] SESSION...
 
 Claude Code keeps a native /goal in the session transcript: every change is
 a goal_status attachment on the main thread. A sentinel row with met=false
@@ -20,6 +20,9 @@ The output is the continuity read for 'continuity export --native-goals' and
 'continuity verify --destination-goals', by session:
   {"SESSION": {"goal": null}}            the transcript positively shows no goal
   {"SESSION": {"goal": {"status": ...}}} active | paused | complete | failed | cleared
+A session can have several transcripts there, one in each directory it went
+through: --transcript names the one to read, which whoever asks has compared
+with the others. It has to be one of them, and is checked like any.
 A session whose transcript is missing, ambiguous, not fully readable or not
 attributed to it is left out and named on stderr (exit 1): unknown, never
 "no goal". Nothing is written, no turn is started, no hook is run.
@@ -48,8 +51,12 @@ class Unreadable(Exception):
     pass
 
 
-def transcript_of(projects, session):
+def transcript_of(projects, session, chosen=None):
     found = sorted(Path(projects).glob(f"*/{session}.jsonl"))
+    if chosen is not None:
+        if Path(chosen) not in found:
+            raise Unreadable("the transcript named is not one of the session under these projects")
+        return Path(chosen)
     if len(found) != 1:
         raise Unreadable(f"{len(found)} transcripts for the session")
     return found[0]
@@ -156,8 +163,8 @@ def hold_of(state_dir):
         raise Unreadable(f"own goal hold unreadable: {error}") from None
 
 
-def read(projects, session, state_dir=None, consoles=CONSOLES):
-    path = transcript_of(projects, session)
+def read(projects, session, state_dir=None, consoles=CONSOLES, chosen=None):
+    path = transcript_of(projects, session, chosen)
     goal = goal_of(rows_of(path, session), session)
     if goal is not None and goal["status"] == "active":
         if state_dir is not None:
@@ -173,7 +180,7 @@ def read(projects, session, state_dir=None, consoles=CONSOLES):
 
 
 def main(argv):
-    projects, states, sessions, consoles = None, {}, [], CONSOLES
+    projects, states, chosen, sessions, consoles = None, {}, {}, [], CONSOLES
     args = iter(argv)
     for arg in args:
         if arg == "--projects":
@@ -183,6 +190,9 @@ def main(argv):
         elif arg == "--state":
             session, _, directory = next(args).partition("=")
             states[session] = directory
+        elif arg == "--transcript":
+            session, _, path = next(args).partition("=")
+            chosen[session] = path
         else:
             sessions.append(arg)
     if projects is None or not sessions:
@@ -191,7 +201,7 @@ def main(argv):
     reads, failed = {}, {}
     for session in sessions:
         try:
-            reads[session] = read(projects, session, states.get(session), consoles)
+            reads[session] = read(projects, session, states.get(session), consoles, chosen.get(session))
         except (Unreadable, OSError) as error:
             failed[session] = str(error)
     json.dump(reads, sys.stdout, sort_keys=True)

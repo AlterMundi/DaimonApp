@@ -131,6 +131,12 @@ V39. its last session has two copies, and the newest lacks its end: what is hand
     is the whole one. A goal that only that one has holds the Topic. With copies that
     say different things it does not move. An effort that the Gateway does not set
     is not set.
+V40. with the old engine off, one whose only turn failed before it had a native session,
+    and that the Gateway has in the other harness: with no model named of that one it does
+    not open, and says so; with one it opens there, and is told what the Gateway keeps of
+    that turn, never that it had none. V38 is the same with no turn.
+V41. two copies of its last session are under one directory, the same or one the beginning
+    of the other: it opens, and the whole one is what is handed over.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1691,7 +1697,56 @@ def v39():
         report('V39 of the copies of its last session the whole one is read, for its goal and for its history', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39}
+def v40():
+    with moving() as (x, h):
+        topic(x, 62, 'Meadow')
+        both(x, h, 62)
+        sql(x, "UPDATE turns SET status='failed', native_thread_id=NULL, assistant_text=NULL WHERE session_id=(SELECT id FROM sessions WHERE thread_id=62)")
+        sql(x, 'UPDATE sessions SET codex_thread_id=NULL, last_assistant_text=NULL WHERE thread_id=62')
+        sleeps(x)
+        h.conf['model'] = 'model'  # new Topics are made like one that the gate would take for it too
+        h.configure(moves={**h.moves, 'models': {host_entry.HARNESS: 'model'}})
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=62)
+        refused = why(x, h, 62, f'is named as the model of one of {host_entry.OTHER}')
+        kept = [cli(x.store, 'owner', f'{x.chat}:62')['engine'], json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), (h.state / 'daimon-t62/core').exists()]
+        h.configure(moves=h.moves)
+        wait('it answers', lambda: posts(x, 62, 'the word is tamarind'), 300)
+        ended(h, 62, 'moved')
+        at = h.state / 'daimon-t62'
+        entry, [seed] = json.loads((at / 'entry.json').read_text()), [s for p in (at / 'core/adapter').glob('native-*.json') if (s := json.loads(p.read_text()).get('seed'))]
+        chosen = dict(a.split('=', 1) for a in entry['adapter']['args'] if '=' in a)
+        before = next(iter(at.glob('handover-*.previous.md')), None)
+        counts = {'refused': 'none left a native session' in refused, 'kept': kept, 'harness': entry['conversation']['harness'], 'model': [chosen.get('model'), chosen.get('effort')],
+                  'roots': json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), 'answers': len(posts(x, 62, 'the word is tamarind')),
+                  'its_message': ['Remember the word tamarind' in seed, before is not None and str(before) in seed and 'Remember the word tamarind' in before.read_text()],
+                  'told_that_it_had_none': 'no turn yet' in seed}
+        assert counts == {'refused': True, 'kept': ['old', None, False], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
+                          'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1, 'its_message': [True, True], 'told_that_it_had_none': False}, counts
+        report('V40 one whose only turn left no native session is not taken for one that never had a turn, and its message is not lost', counts)
+
+
+def v41():
+    with moving() as (x, h):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard')):
+            topic(x, thread, name)
+        both(x, h)
+        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        root = h.native[host_entry.OTHER]
+        for thread in (60, 61):
+            path = next(root.rglob(f'{last_turn(x, h, thread, host_entry.OTHER, "I keep it.")}.jsonl'))
+            host_entry.went_on(path, h.home / 'before', 'And where is the well?', 'Behind the barn.')
+            shutil.copytree(path.parent if thread == 60 else h.home / 'before' / path.parent.name, path.parent.with_name(f'{path.parent.name}-moved'))
+        copies = [len(list(root.glob(f'-topic-{t}*/*.jsonl'))) for t in (60, 61)]
+        h.configure(moves=h.moves)
+        both_open = [opened(x, h, t) for t in (60, 61)]
+        counts = {'copies': copies, 'opened': [[o['harness'], o['answers'], 'Behind the barn.' in (o['word_for_word'] or '')] for o in both_open]}
+        assert counts == {'copies': [2, 2], 'opened': [[host_entry.HARNESS, 1, True]] * 2}, counts
+        report('V41 two copies of its last session under one directory are read as one, and it opens', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)
