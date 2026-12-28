@@ -407,9 +407,10 @@ class Provider:
                 destinations[item['audio_key']]=item['destination']
                 runtimes[item['audio_key']]=item.get('runtime')
             entry_runtime=selected.get('entry_runtime')
-            portable_status=selected.get('portable_status',{})
-            if not isinstance(portable_status,dict) or len(portable_status)>128:
-                raise ProviderUnavailable('Invalid portable session observations')
+            # What is running is secondary: however many there are, and whatever is
+            # wrong with them, the list loads. control() bounds the reply's bytes.
+            portable_status=selected.get('portable_status')
+            if not isinstance(portable_status,dict):portable_status={}
             entry_latest=selected.get('entry_latest_reply')
             if entry_latest is not None:
                 self.check_reply(entry_latest)
@@ -480,12 +481,14 @@ class Provider:
                         execution=observation.get('execution')
                         sampled=observation.get('observed_at')
                         selected_runtime=runtime_view(observation.get('runtime'))
-                        if execution not in ('working','idle','queued') or type(sampled) not in (int,float) or not math.isfinite(sampled) or not selected_runtime:
-                            raise ProviderUnavailable('Invalid portable session observation')
-                        runtime=selected_runtime
-                        row={**row,'execution':execution,'observed_at':sampled,'fresh':True,
+                        runtime=selected_runtime or runtime
+                        told_now=(execution in ('working','idle','queued') and type(sampled) in (int,float)
+                                  and math.isfinite(sampled) and bool(selected_runtime))
+                        # One that does not say it well leaves its own row unknown, never the list.
+                        row={**row,'execution':execution if told_now else 'unknown',
+                             'observed_at':sampled if told_now else None,'fresh':told_now,
                              'goal_state':'unknown','waiting_for_human':None,'tools_running':None,
-                             'error':None,'marker':'⚙' if execution=='working' else ''}
+                             'error':None,'marker':'⚙' if told_now and execution=='working' else ''}
                     sleeping=bool(row.get('sleeping'))
                     waiting_count=row.get('waiting_count')
                     if sleeping and portable_view and row['execution']=='queued':

@@ -767,6 +767,56 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                 self.assertIsNone(fail_by_key[k]['latest_reply'])
                 self.assertIsNone(fail_by_key[k]['human_action_pending'])
 
+    def workspace_with(self, portable_status):
+        """The session list, with this portable_status in the Gateway's answer."""
+        def presentation(command):
+            if command == 'input workspace':
+                return {'schema': 'daimon.session-destinations/v1', 'items': [], 'portable_status': portable_status}
+            return self.presentation(command)
+        self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1}
+        with patch.object(self.provider, 'presentation', side_effect=presentation):
+            answer = self.client.get('/api/interaction/sessions', headers=self.owner)
+        self.assertEqual(answer.status_code, 200, answer.text)
+        return {row['audio_key']: row for row in answer.json()['sessions']}
+
+    def test_the_number_of_portable_sessions_never_refuses_the_list(self):
+        import time
+        now = time.time()
+        plain = set(self.workspace_with({}))
+        state = {'execution': 'working', 'observed_at': now, 'runtime': {'harness': 'claude', 'model': 'claude-opus-5-6'}}
+        for count in (128, 129, 138, 600):
+            with self.subTest(count=count):
+                many = {f'100:{1000 + n}': {'session': 1000 + n, **state} for n in range(count - 1)}
+                rows = self.workspace_with({**many, '100:7': {'session': 2, **state}})
+                self.assertEqual(set(rows), plain)
+                self.assertEqual((rows['100:7']['execution'], rows['100:7']['fresh']), ('working', True))
+                self.assertEqual(rows['100:7']['runtime']['harness'], 'claude')
+
+    def test_a_malformed_portable_status_leaves_its_rows_without_state_and_the_list_whole(self):
+        import time
+        now = time.time()
+        plain = self.workspace_with({})
+        for broken in (None, [], 'text', 7):
+            with self.subTest(whole=broken):
+                self.assertEqual(self.states(self.workspace_with(broken)), self.states(plain))
+        good = {'session': 2, 'execution': 'working', 'observed_at': now, 'runtime': {'harness': 'claude'}}
+        for part in ({'execution': 'dancing'}, {'execution': None}, {'execution': ['idle']}, {'observed_at': 'now'},
+                     {'observed_at': None}, {'runtime': None}, {'runtime': {}}):
+            with self.subTest(row=part):
+                rows = self.workspace_with({'100:7': {**good, **part}, '100:1': {'session': 1, **{
+                    k: v for k, v in good.items() if k != 'session'}}})
+                self.assertEqual(set(rows), set(plain))
+                self.assertEqual((rows['100:7']['execution'], rows['100:7']['fresh'], rows['100:7']['observed_at'],
+                                  rows['100:7']['goal_state'], rows['100:7']['marker']),
+                                 ('unknown', False, None, 'unknown', ''))
+                # The conversation can still be opened, and the others keep their state.
+                self.assertTrue(rows['100:7']['view_available'])
+                self.assertEqual((rows['100:1']['execution'], rows['100:1']['fresh']), ('working', True))
+
+    @staticmethod
+    def states(rows):
+        return {key: (row['execution'], row['goal_state'], row['fresh'], row['runtime']) for key, row in rows.items()}
+
     def test_core_waiting_for_human_open_resolved_and_unknown_through_workspace(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
