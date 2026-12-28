@@ -8,7 +8,7 @@ use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use daimon_core::ids::SessionId;
-use daimon_core::lease::{Lease, Place, alive, end_left, reap};
+use daimon_core::lease::{Lease, Place, alive, being_ended, end, end_left, reap};
 use daimon_core::process::ProcessId;
 
 struct Dir(PathBuf);
@@ -284,4 +284,74 @@ fn what_a_running_worker_names_is_not_ended() {
     let reaper = std::thread::spawn(move || child.wait().unwrap());
     pass(&dir.0);
     assert!(!reaper.join().unwrap().success() && !dir.record().exists());
+}
+
+fn state_of(pid: u32) -> Option<char> {
+    let line = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    line.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// Whoever ends a worker may go away at any moment. It is written which one
+/// is being ended before it is stopped, and until its end was seen.
+#[test]
+fn an_end_is_written_before_the_first_stop_and_until_it_was_seen() {
+    let dir = Dir::new("ending");
+    // Each level waits for the next one.
+    let shells = (0..5).fold("sleep 60".to_owned(), |below, _| {
+        format!("({below}) & wait")
+    });
+    let mut child = spawned(Command::new("sh").args(["-c", &shells]));
+    let worker = ProcessId::of_child(&child).unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!being_ended(&dir.0, &worker));
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                if state_of(worker.pid) == Some('T') {
+                    return being_ended(&dir.0, &worker);
+                }
+            }
+            true
+        });
+        // No time at all: stopped, and not ended.
+        let ended = end(Some(&dir.0), &worker, Duration::ZERO);
+        over.store(true, Ordering::Relaxed);
+        assert!(!ended);
+        assert!(watch.join().unwrap(), "stopped before it was written");
+    });
+    assert_eq!(state_of(worker.pid), Some('T'));
+    assert!(being_ended(&dir.0, &worker));
+    // It names that process, and nobody who has its number later, or had it.
+    for (pid, start, boot) in [(0, 1, ""), (1, 0, ""), (0, 0, "another")] {
+        let other = ProcessId {
+            pid: worker.pid + pid,
+            start: worker.start + start,
+            boot: format!("{}{boot}", worker.boot),
+        };
+        assert!(!being_ended(&dir.0, &other), "{other:?}");
+    }
+    // The entry forgets only what does not run.
+    pass(&dir.0);
+    assert!(being_ended(&dir.0, &worker));
+    assert!(end(Some(&dir.0), &worker, Duration::from_secs(10)));
+    assert!(!being_ended(&dir.0, &worker) && !child.wait().unwrap().success());
+    // The one that ended it went away before it forgot it.
+    let name = format!("ending-{}-{}-{}", worker.pid, worker.start, worker.boot);
+    std::fs::write(dir.0.join(name), "").unwrap();
+    pass(&dir.0);
+    assert!(!being_ended(&dir.0, &worker));
+}
+
+/// Without a place to write it, a Stop still ends the worker.
+#[test]
+fn an_end_that_cannot_be_written_is_carried_out() {
+    let dir = Dir::new("ending-unwritten");
+    std::fs::write(dir.0.join("file"), "").unwrap();
+    for state in [None, Some(dir.0.join("none")), Some(dir.0.join("file"))] {
+        let mut child = spawned(Command::new("sleep").arg("60"));
+        let worker = ProcessId::of_child(&child).unwrap().unwrap();
+        assert!(end(state.as_deref(), &worker, Duration::from_secs(5)));
+        assert!(!child.wait().unwrap().success());
+    }
 }

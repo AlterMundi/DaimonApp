@@ -2195,6 +2195,16 @@ else can have its number, and one that ended before it was written down never
 is: whoever has its number later is not taken for it. `GET /v1/health` lists
 in `processes` what is alive: conversation, session, number, start and worker.
 
+A worker is stopped with all below it before it is killed, so that none starts
+another meanwhile. Whoever ends one, the host or the next worker, first makes an
+empty file `DIR/adapter/ending-PID-START-BOOT`, and removes it once the end was
+seen. If they go away in between, or give up, the worker stays stopped and does
+nothing more; nobody lets it go on. The next worker of its session finds the
+file of exactly the process that is proven to have the lock, and ends it at once.
+Until the session is opened again, it stays there. If somebody else kills only
+that worker, the harness it leaves is ended by the record above. The entry
+forgets, with the records, the files of processes that do not run.
+
 One rule holds for what a record names, for the entry and for the next worker
 of the session:
 

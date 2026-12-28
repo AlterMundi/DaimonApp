@@ -11,7 +11,7 @@
 
 use std::fs::{File, TryLockError};
 
-use daimon_core::lease::{Lease, Place};
+use daimon_core::lease::{self, Lease, Place};
 use daimon_core::process::ProcessId;
 
 use super::{
@@ -127,6 +127,13 @@ impl<B: Backend> Driver<B> {
                         )),
                         Err(e) => Some(e.to_string()),
                     };
+                    // Its end was begun: whoever did it is gone, or not done yet.
+                    if let Some(worker) = &owner.worker
+                        && lease::being_ended(&state, worker)
+                        && !lease::end(Some(&state), worker, END)
+                    {
+                        eprintln!("the previous worker does not end");
+                    }
                     let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
                     let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
@@ -148,7 +155,7 @@ impl<B: Backend> Driver<B> {
                             > answered
                                 .filter(|at| *at > since)
                                 .map_or(UNANSWERED, |_| STOP_WAIT + LEAVE)
-                        && !worker.terminate(END)
+                        && !lease::end(Some(&state), worker, END)
                     {
                         eprintln!("the previous worker does not end");
                     }
