@@ -198,7 +198,8 @@ def send(ask, relay=False):
 
 
 def held_until(release, at, tmp=None):
-    """Until when, in seconds, this Topic does not cross to `release` because the person paused everything and that one would go on; or None."""
+    """Until when, in seconds, this Topic does not cross to `release` because the person paused everything and that one would go on; or None.
+    `Silent` where that is not known."""
     try:
         kept = record(at)
         ran = kept.get('ran') or kept.get('opened')
@@ -207,8 +208,8 @@ def held_until(release, at, tmp=None):
         state = says(release, 'takes-over', at, tmp=tmp)[1]['state']
         left = says(ran, 'rollback-check', at, '--for', state, tmp=tmp)[1]
         return left['until'] / 1000 if 'until' in left else None
-    except (OSError, ValueError, Silent):
-        return None  # `status` says what each one waits for
+    except (OSError, ValueError) as e:
+        raise Silent(f'what the Topic waits for is not known: {type(e).__name__}') from e
 
 
 def lists(value):

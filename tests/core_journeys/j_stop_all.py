@@ -269,8 +269,14 @@ def releases(root):
     """It is on where the release that serves says that all of them read a pause."""
     scripts = root / 'releases/core-now/scripts/topic'
     scripts.mkdir(parents=True)
-    for name in ('daimon-release', 'releases.py'):
+    for name in ('daimon-release', 'releases.py', 'start-topic'):
         shutil.copy(pathlib.Path(__file__).resolve().parents[2] / 'scripts/topic' / name, scripts)
+    package = scripts.parents[1]
+    (package / 'bin').mkdir()
+    for program in (sys.argv[1], sys.argv[4]):
+        (package / 'bin' / pathlib.Path(program).name).symlink_to(pathlib.Path(program).resolve())
+    (package / 'v1-acceptance-record.json').write_text('{}')  # one that says that it reads a pause is asked no more
+    (package / 'release.sha256').write_text('bin/daimon-entry')
     (root / 'releases/current').symlink_to('core-now')
     return f'global_stop = "{root}/releases"\n'
 

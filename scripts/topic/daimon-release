@@ -8,8 +8,8 @@
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 
-daimon-release reads-pause    which of the releases that `use` would accept do not read the person's pause of everything, and of which that is not known.
-                              By the Gateway, which leaves /stop all off while there is one ([engine_flag] global_stop)
+daimon-release reads-pause    of each release here, whether it reads the person's pause of everything, does not, cannot serve (and why), or that is not known.
+                              By the Gateway, which leaves /stop all off unless each one that could serve does ([engine_flag] global_stop)
 
 What serves is named by one link, `current`; there is no list, request nor other release for one Topic."""
 import concurrent.futures
@@ -20,6 +20,7 @@ import os
 import pathlib
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,51 +33,93 @@ RECORD = 'v1-acceptance-record.json'
 READS_PAUSE = 2  # STATE of crates/daimon-entry/src/rollback.rs since a release does
 
 
-def whole(release):
-    """Why this package is not one to serve, or None."""
-    at = releases.RELEASES / release
-    if not re.fullmatch(r'[\w.-]+', release) or at.is_symlink() or not (at / 'bin/daimon-entry').is_file():
-        return f'{release} is no release in {releases.RELEASES}'
-    listed = (at / 'release.sha256').read_text() if (at / 'release.sha256').is_file() else ''
-    done = subprocess.run(['sha256sum', '--check', '--strict', '--quiet', 'release.sha256'], cwd=at, capture_output=True, text=True, timeout=600)
-    if done.returncode or 'bin/daimon-entry' not in listed:
-        return f'{release} is not whole: {(done.stdout + done.stderr).strip()[:500] or "release.sha256 does not list its programs"}'
+def there(path):
+    """Whether this file is there. That it cannot be looked at is an error, and not that it is missing."""
     try:
-        accepted = json.loads((at / RECORD).read_text())
-        built = json.loads(subprocess.run([str(at / 'bin/daimon-engine-flag'), 'acceptance'], capture_output=True, text=True, timeout=30).stdout)['commit']
-        if accepted['complete'] is not True or accepted['commit'] != built:
-            return f'{release} is not accepted: its {RECORD} is not whole, or of another commit'
-    except (OSError, ValueError, KeyError) as e:
-        return f'{release} is not accepted: {RECORD}: {type(e).__name__}'
-    if not (at / 'scripts/topic/start-topic').is_file():
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def lacks(release):
+    """What this package does not have, without which none serves, or None."""
+    at = releases.RELEASES / release
+    if not re.fullmatch(r'[\w.-]+', release) or at.is_symlink() or not there(at / 'bin/daimon-entry'):
+        return f'{release} is no release in {releases.RELEASES}'
+    if not there(at / 'release.sha256') or 'bin/daimon-entry' not in (at / 'release.sha256').read_text():
+        return f'{release} is not whole: release.sha256 does not list its programs'
+    for name in (RECORD, 'bin/daimon-engine-flag'):
+        if not there(at / name):
+            return f'{release} is not accepted: it has no {name}'
+    if not there(at / 'scripts/topic/start-topic'):
         return f'{release} is from before Topics followed `current`: it cannot serve them'
     return None
 
 
+def whole(release):
+    """Why this package is not one to serve, or None. `releases.Silent` where that could not be looked at: as with a Topic, only what was read and
+    proved says no."""
+    at = releases.RELEASES / release
+    try:
+        if why := lacks(release):
+            return why
+        done = subprocess.run(['sha256sum', '--check', '--strict', '--quiet', 'release.sha256'], cwd=at, capture_output=True, text=True, timeout=600,
+                              env={**os.environ, 'LC_ALL': 'C'})
+        if done.returncode:
+            said = (done.stdout + done.stderr).strip()[:500]
+            differ = [line for line in done.stdout.splitlines() if line.endswith(': FAILED')]
+            gone = [name for name in re.findall(r'(?m)^(.*): FAILED open or read$', done.stdout) if not there(at / name)]
+            if done.returncode == 1 and (differ or gone):
+                return f'{release} is not whole: {said}'
+            raise releases.Silent(f'whether {release} is whole is not known: {said or f"sha256sum ended with {done.returncode}"}')
+        accepted = json.loads((at / RECORD).read_text())
+        flag = subprocess.run([str(at / 'bin/daimon-engine-flag'), 'acceptance'], capture_output=True, text=True, timeout=30)
+        built = json.loads(flag.stdout)['commit']
+        if flag.returncode or type(built) is not str or not built:
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+        raise releases.Silent(f'whether {release} is whole and accepted is not known: {type(e).__name__}') from e
+    if type(accepted) is not dict or accepted.get('complete') is not True or accepted.get('commit') != built:
+        return f'{release} is not accepted: its {RECORD} is not whole, or of another commit'
+    return None
+
+
 def reads_pause():
-    """By their own word: a release that does not know the question is one of which it is not known."""
+    """Of each release in the folder one answer, by name. `read` and `do_not_read` are its own word (`STATE`), `cannot_serve` is what was proved, with
+    the reason, and all the rest is not known."""
     def of(release):
-        at = releases.RELEASES / release
-        if at.is_symlink() or not all((at / f).is_file() for f in ('bin/daimon-entry', RECORD, 'scripts/topic/start-topic')):
-            return None  # `use` takes none of these
-        try:  # of a configuration that is nowhere it says what it is, and no more
+        try:
+            if why := lacks(release):
+                return 'cannot_serve', why
+            # Of a configuration that is nowhere it says what it is, and no more.
             state = json.loads(releases.entry(release, 'takes-over', '/dev/null/entry.json', seconds=20).stdout)['state']
-            state = state if isinstance(state, int) else None
+            known = type(state) is int
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            state = None
-        if state is not None and state >= READS_PAUSE or whole(release):
-            return None
-        return 'not_known' if state is None else 'do_not_read'
-    names = sorted(p.name for p in releases.RELEASES.iterdir() if p.is_dir())
+            known = False
+        if known and state >= READS_PAUSE:
+            return 'read', None
+        try:
+            if why := whole(release):
+                return 'cannot_serve', why
+        except releases.Silent:
+            return 'not_known', None
+        return 'do_not_read' if known else 'not_known', None
+    with os.scandir(releases.RELEASES) as all_there:
+        names = sorted(e.name for e in all_there if e.is_dir(follow_symlinks=False))
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         said = dict(zip(names, pool.map(of, names), strict=True))
-    print(json.dumps({what: [n for n in names if said[n] == what] for what in ('do_not_read', 'not_known')}))
+    print(json.dumps({**{what: [n for n in names if said[n][0] == what] for what in ('read', 'do_not_read', 'not_known')},
+                      'cannot_serve': {n: said[n][1] for n in names if said[n][0] == 'cannot_serve'}}))
 
 
 def use(release):
     lock = open(releases.RELEASES / 'use.lock', 'a')  # noqa: SIM115 - held until this process ends
     fcntl.flock(lock, fcntl.LOCK_EX)
-    if why := whole(release):
+    try:
+        why = whole(release)
+    except releases.Silent as e:
+        why = e
+    if why:
         sys.exit(f'{why}. Nothing changed')
     all_of_them = releases.topics()
     with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -121,7 +164,10 @@ def use(release):
         print(f'{", ".join(u.stem for u in stays)}: named `current`, and until their crossing name the release of their configuration')
     print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
     with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
-        held = {t[0]: until for t, until in zip(all_of_them, pool.map(lambda t: releases.held_until(release, t[1], tmp), all_of_them), strict=True) if until}
+        held = {name: pool.submit(releases.held_until, release, at, tmp) for name, at in all_of_them}
+    if silent := [name for name, until in held.items() if isinstance(until.exception(), releases.Silent)]:
+        print(f'Whether a pause of everything holds these where they are is not known; daimon-release status says what each one waits for: {", ".join(silent)}')
+    held = {name: until.result() for name, until in held.items() if name not in silent and until.result()}
     if held:
         until = datetime.datetime.fromtimestamp(max(held.values()), datetime.UTC)
         print(f'Everything is paused until {until:%FT%TZ}, which {release} does not read: until then, or until the person sends /resume all, '

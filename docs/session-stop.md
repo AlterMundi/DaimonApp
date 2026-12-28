@@ -19,9 +19,11 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   own topic, and says so. It is not to be switched on before every release that could
   serve reads the pause, the way back too. The Gateway asks that itself, once at its start
   and for 30 seconds at most (`RELEASES/current/scripts/topic/daimon-release reads-pause`):
-  while a release that `use` would accept does not read a pause, or that is not known, the
-  Gateway serves and the order stays off, and the answer to `/stop all` names those
-  releases. Take them out of the folder and start the Gateway again. Where `current` is itself
+  it is on only where each release of the folder has its answer by name, and that is that it
+  reads a pause, or that it was proved to serve no Topic (`use` would refuse it). While one
+  that could serve does not read a pause, or that is not known (a check that could not be
+  made is not a no), the Gateway serves and the order stays off, and the answer to
+  `/stop all` names those releases. Take them out of the folder and start the Gateway again. Where `current` is itself
   a release from before that question, it cannot answer: the order stays off, and is told as
   not known, with no names. An earlier release that is installed after that start is not seen
   until the next one; a Topic that runs it is told as not reached.

@@ -22,14 +22,36 @@ fn it_is_on_only_where_every_release_is_known_to_read_a_pause() {
     };
     assert_eq!(GlobalStop::asked(None), GlobalStop::Off);
     let all = r#"import sys; assert sys.argv[1:] == ["reads-pause"]
-print('{"do_not_read": [], "not_known": []}')"#;
+print('{"read": ["core-now"], "do_not_read": [], "not_known": [], "cannot_serve": {"core-x": "why"}}')"#;
     assert_eq!(of(all, 20_000), GlobalStop::On);
-    let one = r#"print('{"do_not_read": ["core-old"], "not_known": ["core-mute"]}')"#;
+    let one = r#"print('{"read": ["core-now"], "do_not_read": ["core-old"], "not_known": ["core-mute"], "cannot_serve": {}}')"#;
     let kept = GlobalStop::Kept {
         unread: vec!["core-old".into()],
         unknown: vec!["core-mute".into()],
     };
     assert_eq!(of(one, 20_000), kept);
+    // No complaint is no answer: each one is named, and the one that serves
+    // reads it.
+    let unnamed = |names: &[&str]| GlobalStop::Kept {
+        unread: Vec::new(),
+        unknown: names.iter().map(|n| n.to_string()).collect(),
+    };
+    for (read, cannot, left) in [
+        ("[]", "{}", &["core-now", "core-old"][..]),
+        (r#"["core-now"]"#, "{}", &["core-old"]),
+        (r#"["core-old"]"#, "{}", &["core-now"]),
+        (r#"["core-old"]"#, r#"{"core-now": "why"}"#, &["core-now"]),
+    ] {
+        let says = format!(
+            r#"print('{{"read": {read}, "do_not_read": [], "not_known": [], "cannot_serve": {cannot}}}')"#
+        );
+        let dir = releases(&says);
+        std::fs::create_dir(dir.path().join("core-old")).unwrap();
+        let said = GlobalStop::of(dir.path(), Duration::from_secs(20));
+        assert_eq!(said, unnamed(left), "{says}");
+    }
+    let silent = r#"print('{"do_not_read": [], "not_known": []}')"#;
+    assert_eq!(of(silent, 20_000), none());
     // One that fails, that says something else, that is not there.
     assert_eq!(of("raise SystemExit(1)", 20_000), none());
     let badly = format!("{all}\nraise SystemExit(1)");

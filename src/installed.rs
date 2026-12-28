@@ -2,7 +2,7 @@
 //! everything (`app::stop_all`). An earlier one goes on in a pause, so the
 //! pause is not switched on while one could serve, and a Topic that runs one
 //! is told apart in a pause as not reached.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -36,34 +36,75 @@ pub(crate) enum GlobalStop {
     },
 }
 
-/// What `daimon-release reads-pause` prints.
+/// What `daimon-release reads-pause` prints: each release of the folder, by its
+/// answer. One that was proved to serve no Topic comes with the reason.
 #[derive(Deserialize)]
 struct Reads {
+    read: BTreeSet<String>,
     do_not_read: Vec<String>,
     not_known: Vec<String>,
+    cannot_serve: BTreeMap<String, String>,
+}
+
+impl Reads {
+    /// Those of `there` that no answer names, and the one that serves unless
+    /// it reads a pause itself: a release that is not named was not asked.
+    fn unnamed(&self, there: BTreeSet<String>, serves: String) -> Vec<String> {
+        let (no, unknown) = (&self.do_not_read, &self.not_known);
+        let bad = |n: &String| no.contains(n) || unknown.contains(n);
+        let named = |n: &String| self.read.contains(n) || self.cannot_serve.contains_key(n);
+        let mut left: BTreeSet<_> = there.into_iter().filter(|n| !named(n)).collect();
+        if !self.read.contains(&serves) {
+            left.insert(serves);
+        }
+        left.into_iter().filter(|n| !bad(n)).collect()
+    }
+}
+
+/// The releases of the folder, and the one that `current` names.
+fn there(releases: &Path) -> std::io::Result<(BTreeSet<String>, String)> {
+    let name = |n: &std::ffi::OsStr| n.to_string_lossy().into_owned();
+    let mut all = BTreeSet::new();
+    for one in std::fs::read_dir(releases)? {
+        let one = one?;
+        if one.file_type()?.is_dir() {
+            all.insert(name(&one.file_name()));
+        }
+    }
+    let current = releases.join("current").canonicalize()?;
+    let current = current.file_name().map(name);
+    Ok((all, current.ok_or(std::io::ErrorKind::NotFound)?))
 }
 
 impl GlobalStop {
-    /// Asks the one that serves which releases of that folder `use` would
-    /// accept and do not read a pause. Once, at the start of the Gateway,
-    /// which starts whatever comes of it.
+    /// Asks the one that serves whether each release of that folder reads a
+    /// pause. It is on only where each one has its answer, and that is that it
+    /// does or that it cannot serve. Once, at the start of the Gateway, which
+    /// starts whatever comes of it.
     pub(crate) fn asked(releases: Option<&Path>) -> Self {
         releases.map_or(Self::Off, |at| Self::of(at, ALL_WITHIN))
     }
 
     fn of(releases: &Path, within: Duration) -> Self {
+        // Before they are asked: one that is not named is seen.
+        let there = there(releases);
         let mut ask = Command::new("/usr/bin/python3");
         ask.args(["-I", "-B"]);
         ask.arg(releases.join("current/scripts/topic/daimon-release"));
         ask.arg("reads-pause").env("DAIMON_CORE_RELEASES", releases);
         let said = said(ask, within).filter(|(_, well)| *well);
         let said = said.and_then(|(out, _)| serde_json::from_slice::<Reads>(&out).ok());
-        let (unread, unknown) = match said {
-            Some(all) if all.do_not_read.is_empty() && all.not_known.is_empty() => {
-                return Self::On;
+        let (unread, unknown) = match (said, there) {
+            (Some(all), Ok((there, serves))) => {
+                let unnamed = all.unnamed(there, serves);
+                let unknown = [all.not_known, unnamed].concat();
+                if all.do_not_read.is_empty() && unknown.is_empty() {
+                    tracing::info!(read = ?all.read, cannot_serve = ?all.cannot_serve, "The pause of everything is on");
+                    return Self::On;
+                }
+                (all.do_not_read, unknown)
             }
-            Some(all) => (all.do_not_read, all.not_known),
-            None => Default::default(),
+            _ => Default::default(),
         };
         tracing::error!(
             ?unread,
