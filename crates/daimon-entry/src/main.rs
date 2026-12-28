@@ -75,6 +75,7 @@ mod stream;
 mod stream_point;
 mod switch;
 mod telegram;
+mod units;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -137,6 +138,14 @@ pub(crate) struct Config {
     /// How often what the workers left running is looked at.
     #[serde(default = "lease_check")]
     pub lease_check_ms: u64,
+    /// The leases of the units that harnesses start (units.rs), shared by every
+    /// entry of the host. Default `daimon-lease` in the user's state directory.
+    #[serde(default)]
+    pub unit_leases: Option<PathBuf>,
+    /// The folder of the `systemd-run` that harnesses find first. Default the
+    /// `scripts/units` of the release this binary is of.
+    #[serde(default)]
+    pub unit_shims: Option<PathBuf>,
     /// Telegram writes per chat at most once per this many milliseconds.
     #[serde(default = "pacing")]
     pub telegram_pacing_ms: u64,
@@ -342,10 +351,12 @@ fn adapter_state(config: &Config) -> PathBuf {
     config.dir.join("adapter")
 }
 
-/// Ends, now and then, what the workers left.
-fn reap(handle: &HostHandle, config: &Config) {
+/// Ends, now and then, what the workers left, and tells of the units whose
+/// lease is over.
+fn reap(handle: &HostHandle, config: &Config, flag: &Flag) {
     while call(handle, |_, _| ()).is_some() {
         daimon_core::lease::reap(&adapter_state(config));
+        units::sweep(handle, config, flag);
         std::thread::sleep(Duration::from_millis(config.lease_check_ms));
     }
 }
@@ -465,6 +476,8 @@ pub(crate) struct EntryLauncher {
     /// a session runs the adapter of its own harness, so a harness switch
     /// starts the other adapter with no restart.
     adapters: BTreeMap<String, AdapterFile>,
+    /// What gives a lease to the units a harness starts.
+    units: Option<units::Shims>,
     state_dir: PathBuf,
     attachments: PathBuf,
     /// The harness whose adapter was started last, and when.
@@ -507,6 +520,7 @@ impl EntryLauncher {
     fn of(config: &Config, settings: &Arc<settings::Settings>) -> Result<Self, String> {
         Ok(Self {
             adapters: config.harness_adapters()?,
+            units: units::Shims::of(config),
             state_dir: adapter_state(config),
             attachments: config.attachments(),
             running: Arc::default(),
@@ -527,7 +541,10 @@ impl EntryLauncher {
             .arg(&self.state_dir)
             .arg("--option")
             .arg(format!("attachments={}", self.attachments.display()))
-            .args(&adapter.args)
+            .args(match &self.units {
+                Some(units) => units.given(&adapter.args),
+                None => adapter.args.clone(),
+            })
             .args(chosen.options())
             .env_clear();
         if let Some(list) = &adapter.mcp_servers {
@@ -970,6 +987,12 @@ fn main() {
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("lease") {
+        std::process::exit(units::lease_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("leases") {
+        std::process::exit(units::cli(&args[1..]));
+    }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
             "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
@@ -1381,8 +1404,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &known));
     }
     {
-        let (handle, config) = (handle.clone(), config.clone());
-        std::thread::spawn(move || reap(&handle, &config));
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        std::thread::spawn(move || reap(&handle, &config, &flag));
     }
     {
         let (handle, config, flag, gate) =
@@ -1753,6 +1776,7 @@ mod tests {
             attachments: "/a".into(),
             running: Arc::default(),
             settings: Arc::default(),
+            units: None,
         };
         assert_eq!(launcher.harnesses(), ["h", "other"]);
         let argv = |harness: &str| {
@@ -1821,6 +1845,7 @@ mod tests {
             attachments: "/a".into(),
             running: Arc::default(),
             settings: Arc::default(),
+            units: None,
         };
         let reports = launcher.reports();
         let health = || {

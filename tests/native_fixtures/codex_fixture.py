@@ -587,6 +587,7 @@ class AppServer:
             self.ok(late[0], {'turn': {'id': late[1], 'status': 'inProgress', 'items': []}})
         for kind, info in (('quota_once', 'usageLimitExceeded'), ('busy_once', 'serverOverloaded')):
             if d.get(kind) and self.native.once(kind, text):
+                time.sleep(float(d.get('slow') or 0) / 1000.0)  # a steer meanwhile is not read
                 err = {'message': 'refused', 'codexErrorInfo': info}
                 self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
                 return self.finish(turn, 'failed', err)

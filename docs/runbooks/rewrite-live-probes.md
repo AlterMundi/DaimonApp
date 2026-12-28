@@ -17,7 +17,7 @@ not a failure. Tests: `python3 -B scripts/live_probes_test.py` (in CI).
 | `entry_health` | the new core's entry answers `/v1/health` with every MCP server and plugin `configured` and its standing identity `valid` | `status` (the entry's `host:port`) |
 | `heartbeat_mailbox` | `heartbeat status` is `healthy` (no lane breaks its liveness invariant) and Messaging reads the configured inbox | `gateway`, `profile` |
 | `alerts_delivery` | Daimon Alerts reports `healthy` and no notice is `pending` or `uncertain` for longer than the bound | `url`, `token_file` (a credential with the `status` and `read` grants), optional `max_age_minutes` (15) |
-| `reaper_health` | the process-lease reaper decides every lease (no `failed` or `unknown`) and none is overdue past its grace | optional `script`, `grace` (`10m`), `overdue_minutes` (15) |
+| `reaper_health` | every lease of a unit can be read, and systemd says of each that is over whether its unit runs. It lists the units whose lease is over and that still run, which is no failure | optional `dir` (`daimon-lease` in the user's state directory) |
 | `signin_reachability` | the shared sign-in page answers with its sign-in and its recovery path | `url`, `markers` |
 
 Example (ITACA):
@@ -78,14 +78,17 @@ of the installation. The probes do not publish incidents themselves.
 - `alerts_delivery`: the service is degraded or unobserved, or a notice was
   not delivered (its delivery id is in the detail). A claimed notice is never
   sent twice: reconcile it, do not retry it.
-- `reaper_health`: the reaper could not decide a lease, or a lease past its
-  grace still runs, which means the reaper itself is not running.
+- `reaper_health`: a lease cannot be read, so nobody is told of its unit
+  (`systemctl --user status` of the unit shows the file). `unknown`: systemd
+  did not say whether the unit of that file runs. Those under
+  `expired` ran past their time: their owner was told, or is down. Renew or
+  stop them with `daimon-lease` ([process leases](../process-leases.md)).
 - `signin_reachability`: auth.dmn.homes is down or its page lost the
   sign-in or the recovery link. People may be locked out: tell Clúster.
 
 ## Checked on ITACA, 2026-12-18 (read-only)
 
 `entry_health` (#Rewrite's entry), `heartbeat_mailbox`, `reaper_health`
-(no lease exists yet: the reaper's timer is not installed) and
+(no lease existed yet) and
 `signin_reachability` passed. `canary_turn` and `alerts_delivery` were not
 run: the first sends an original, the second needs a read credential.

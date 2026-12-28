@@ -65,6 +65,10 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         'leaves',
         # own_command: the turn waits for a command of its own (Claude).
         'own_command',
+        # shell=FILE: the model runs that script in a login shell, as Codex
+        # does; what it says goes to FILE.out. HARNESS_PATH is the PATH that a
+        # shell which is not a login one has.
+        'shell',
         # sub_command: that subagent left a command of its own, for MS (#1951);
         # sub_fails: it fails as it ends, instead of waiting for it.
         'sub_command', 'sub_fails',
@@ -165,6 +169,11 @@ def parse(text):
                 d[key] = value.strip() if value else True
     if 'leaves' in d and text not in LEFT:
         LEFT[text] = subprocess.Popen(['sleep', d['leaves']], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if 'shell' in d and text not in LEFT:
+        LEFT[text] = True
+        with open(d['shell'] + '.out', 'w') as out:
+            subprocess.run(['bash', '-lc', '. ' + d['shell']], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                           env={**os.environ, 'HARNESS_PATH': os.environ.get('PATH', '')})
     return d
 
 

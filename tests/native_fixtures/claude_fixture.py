@@ -194,7 +194,19 @@ class Harness:
         if self.seat_out(False) or (d.get('quota_once') and self.native.once('quota', text)):
             self.accepted(text)
             time.sleep(float(d.get('slow') or 0) / 1000.0)
-            return self.refused('quota', False)
+            self.refused('quota', False)
+            # What waited is read at once in the same process, whose account is
+            # still out: refused too. So it was with the real Claude (2.1.325 to
+            # 2.1.354, 387 refusals seen on 2026-12-28): the model answered none of
+            # the 13 prompts that the same process read next.
+            while (ev := self.get(0.05)) is not None:
+                if (s := self.is_steer(ev)) is None:
+                    self.deferred.append(ev)
+                    break
+                self.entry('user', s)
+                self.accepted(s)
+                self.refused('quota', False)
+            return None
         if d.get('busy_once') and self.native.once('busy', text):
             self.accepted(text)
             return self.refused('busy', False)

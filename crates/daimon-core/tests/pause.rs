@@ -13,8 +13,8 @@ use daimon_core::contract::{
 use daimon_core::engine::Paused;
 use daimon_core::ids::{Order, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Author, CommissionState, ConsultScope, GoalStatus, InterruptCause, Phase, RefusalReason,
-    ResultPart, TurnResult, Visibility,
+    Audience, Author, CommissionState, ConsultScope, GoalStatus, InputKind, InterruptCause, Phase,
+    RefusalReason, ResultPart, Surface, TurnResult, Visibility,
 };
 use serde_json::json;
 
@@ -801,6 +801,8 @@ fn what_was_cut_is_given_in_its_own_turn_not_into_an_answer() {
     let (turn, inputs) = s.start(sid);
     assert_eq!(inputs.len(), 1);
     assert!(text(&inputs).contains("paused everything"), "{inputs:?}");
+    // It was read before that question: there is no order to tell.
+    assert!(!text(&inputs).contains("how far"), "{inputs:?}");
     s.complete(sid, &turn, "built");
     assert_eq!(phase(&s, &cut_one), Phase::Answered);
     s.advance(60_000);
@@ -890,6 +892,38 @@ fn a_new_message_never_shares_the_answer_of_what_was_cut() {
         s.complete(&sid, &own, "sunny");
         assert_eq!(phase(&s, &new), Phase::Answered, "{case:?}");
     }
+}
+
+/// A pause cuts a turn that took in a correction past a message for another
+/// place: at the end both are given again together, as they were, and then the
+/// one that waited, told of the correction.
+#[test]
+fn a_cut_turn_keeps_its_correction_past_one_that_waits() {
+    let (mut s, ids) = sim(halts(), &["c1"]);
+    let sid = &ids[0];
+    let app = |s: &mut Sim, text: &str| {
+        let (kind, everyone) = (InputKind::Text, Audience::Everyone);
+        s.say_as("c1", text, Surface::Web, kind, human(), everyone)
+    };
+    let asked = app(&mut s, "paint it");
+    let (turn, _) = s.start(sid);
+    let waits = s.say("c1", "how far is it?");
+    let correction = app(&mut s, "in blue");
+    let given = steer(&mut s, sid).expect("it passes the one that waits");
+    assert_eq!(given.original, correction);
+    steered(&mut s, sid, &given);
+    let end = pause(&mut s, &["c1"]);
+    cut(&mut s, sid, &turn);
+    rests(&mut s, sid, None, &[]);
+    until(&mut s, end);
+    let_go(&mut s, sid);
+    let (turn, inputs) = s.start(sid);
+    let read: Vec<_> = inputs.iter().map(|i| i.original.clone()).collect();
+    assert_eq!(read, [asked, correction]);
+    s.complete(sid, &turn, "painted");
+    let (_, inputs) = s.start(sid);
+    assert_eq!((inputs.len(), &inputs[0].original), (1, &waits));
+    assert!(text(&inputs).ends_with("\n> in blue"), "{inputs:?}");
 }
 
 /// The goal's step after one that a pause cut gives no message again: whoever

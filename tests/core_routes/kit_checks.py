@@ -3331,6 +3331,9 @@ def k51_restart():
     """Work in the background ends with its process. What Muse still tells of
     it, or of a schedule, goes to nobody, and then there is no doubt left."""
     def die(a):
+        # Muse is held first: with its adapter dead it would read the end of its
+        # input and could end in order before it is killed.
+        own_processes.end(a.state, pair='muse', sig=signal.SIGSTOP)
         a.w.p.kill()
         a.w.p.wait()
         own_processes.end(a.state, pair='muse', sig=signal.SIGKILL)

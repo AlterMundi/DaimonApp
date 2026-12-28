@@ -117,8 +117,44 @@ const AGAIN: &str = "\n[core: you already had this message, in a turn that read 
 /// What the model reads after an input whose turn the pause of everything cut.
 const PAUSED_BEFORE: &str = "\n[core: you already had this, in a turn that was cut when the person paused everything for some minutes. Go on from where it was, and check before you repeat anything that has effects.]";
 
-/// How much of what a person wrote after a message given again goes with it.
+/// How much of what a person wrote after a message goes with it.
 const SINCE: usize = 16 * 1024;
+
+/// Said of a quoted message the harness was given, with no evidence of a read.
+const NOT_KNOWN_READ: &str = "[it is not known whether this one was read]\n";
+
+/// Said of a quoted one that the harness had and is to be given again.
+const COMES_AGAIN: &str =
+    "[this one waits to be given again in its own turn: do nothing of it now]\n";
+
+/// These messages, oldest first, as far as [`SINCE`] goes, each after what is
+/// said of it. Whatever may pass for the end of a line is one: nothing of a
+/// quote leaves it.
+fn quoted(messages: &mut [(&Original, &str)]) -> Option<String> {
+    const ENDS: [char; 7] = [
+        '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+    ];
+    messages.sort_by_key(|(o, _)| std::cmp::Reverse(admission(o)));
+    let (mut said, mut size) = (Vec::new(), 0);
+    for (o, of_it) in messages {
+        size += o.text.len();
+        if size > SINCE {
+            said.push("> [earlier or longer ones are left out here]".into());
+            break;
+        }
+        let words = if o.text.trim().is_empty() {
+            let files: Vec<&str> = o.attachments.iter().map(|a| a.name.as_str()).collect();
+            let files = files.join(", ").replace(ENDS, " ");
+            format!("[a message with no words, only files: {files}]")
+        } else {
+            let text = o.text.replace("\r\n", "\n").replace(ENDS, "\n> ");
+            format!("> {text}")
+        };
+        said.push(format!("{of_it}{words}"));
+    }
+    said.reverse();
+    (!said.is_empty()).then(|| said.join("\n\n"))
+}
 
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
@@ -460,8 +496,7 @@ impl Core {
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
             self.pause_spent(id);
         }
-        let separate = !self.link(&sid).caps().part_audiences;
-        let batch = self.next_batch(&conv.id, separate);
+        let batch = self.next_batch(&conv.id);
         if batch.is_empty() {
             if self.trial_due(&conv) && !self.resume.contains_key(id) {
                 self.arm_resume(id);
@@ -585,9 +620,9 @@ impl Core {
                     .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
-    /// The next turn's originals. `separate`: the adapter cannot mark parts
-    /// by audience, so only originals of the first one's audience go together.
-    fn next_batch(&self, conv: &ConversationId, separate: bool) -> Vec<OriginalId> {
+    /// The next turn's originals: everything the running turn did not take, of
+    /// every surface, in the order admitted.
+    fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
         let mut queued: Vec<&Original> = self
             .queued_of(conv)
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
@@ -602,22 +637,12 @@ impl Core {
             let due = (self.state.conversations.get(conv)).is_some_and(|c| self.trial_due(c));
             return trial.filter(|_| due).into_iter().collect();
         }
-        if separate {
-            let lead = queued
-                .iter()
-                .find(|o| first_class(o))
-                .or_else(|| queued.first())
-                .map(|o| o.audience.clone());
-            queued.retain(|o| Some(&o.audience) == lead.as_ref());
-        }
         // A consultation makes only the obligation it was made for wait
         // (AwaitingConsultation); every other human original progresses.
-        let first: Vec<&&Original> = queued.iter().filter(|o| first_class(o)).collect();
-        let class: Vec<&&Original> = if first.is_empty() {
-            queued.iter().filter(|o| !first_class(o)).collect()
-        } else {
-            first
-        };
+        let first: Vec<&Original> = (queued.iter().copied())
+            .filter(|o| first_class(o))
+            .collect();
+        let class = if first.is_empty() { queued } else { first };
         // One audience per turn: the harness answers a turn as a whole, so
         // originals meant for different audiences never share one (a private
         // message is never mixed into a public answer). The others wait for
@@ -629,14 +654,13 @@ impl Core {
             return vec![lead.id.clone()];
         }
         let mut fits = files_fit();
-        class
-            .iter()
-            .filter(|o| {
+        (class.iter().copied())
+            .filter(self.in_order(|o| {
                 o.audience == lead.audience
                     && destination(o) == destination(lead)
                     && !alone(o)
                     && self.gate(o) == self.gate(lead)
-            })
+            }))
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
@@ -654,6 +678,23 @@ impl Core {
     pub(crate) fn human_authority(&self, o: &Original) -> bool {
         // What they forward is somebody else's words.
         o.forwarded().is_none() && self.wrote_paired(o)
+    }
+
+    /// What of the queue, in admission order, joins the next turn: what `joins`
+    /// lets, but no message of a person after one of a person that has to wait
+    /// for another turn, whatever surface they came by. Only a queued one that
+    /// may go holds. One retained or uncertain is not in the queue, one given
+    /// again was read in its place already, and what no person wrote neither
+    /// holds nor is held. The turn that runs has a queue of its own
+    /// (`offer_steers`).
+    fn in_order(&self, joins: impl Fn(&Original) -> bool) -> impl FnMut(&&Original) -> bool {
+        let mut held = false;
+        move |o| {
+            let person = o.author.is_human() && self.gate(o) == Gate::Goes;
+            let joins = joins(o) && !(person && held);
+            held |= person && !joins;
+            joins
+        }
     }
 
     /// Who wrote a person's original, where the owner described the paired
@@ -768,7 +809,7 @@ impl Core {
         let turn_id = TurnId::new(self.next_id("t"));
         let (of, project) = self.project_for_turn(sid, conv, work);
         let mut inputs = Vec::new();
-        for oid in batch {
+        for (n, oid) in batch.iter().enumerate() {
             let Some(mut o) = self.state.originals.get(oid).cloned() else {
                 continue;
             };
@@ -794,6 +835,9 @@ impl Core {
                 input.text.push_str(PAUSED_BEFORE);
             }
             if let Some(note) = self.commission_note(&o) {
+                input.text.push_str(&note);
+            }
+            if let Some(note) = self.given_before(&o, sid, &batch[n + 1..]) {
                 input.text.push_str(&note);
             }
             inputs.push(input);
@@ -899,6 +943,8 @@ impl Core {
     /// The one steer rule (F13): a first-class original for a session with a
     /// running turn is offered through `steer` when the adapter declares it,
     /// whatever its kind or surface. Exposure is recorded before the offer.
+    /// What is written where the turn answers is a queue of its own, in order:
+    /// one that waits for a turn at another place does not hold it.
     fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
         if !self.link(sid).caps().steer {
             return;
@@ -999,6 +1045,9 @@ impl Core {
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
             }
+            if let Some(note) = self.given_before(&o, sid, &[]) {
+                input.text.push_str(&note);
+            }
             o.attempts.push(aid);
             let oid = o.id.clone();
             self.put_original(o);
@@ -1033,28 +1082,92 @@ impl Core {
             })
             .collect();
         let first = given.iter().copied().min_by_key(|o| admission(o))?;
-        let mut since: Vec<&Original> = (self.state.originals.values())
+        let mut since: Vec<(&Original, &str)> = (self.state.originals.values())
             .filter(|o| o.conversation == first.conversation && o.again.is_none())
             .filter(|o| admission(o) > admission(first) && self.human_authority(o))
             .filter(|o| given.iter().all(|g| g.id != o.id))
+            .map(|o| (o, ""))
             .collect();
-        since.sort_by_key(|o| std::cmp::Reverse(admission(o)));
-        let (mut said, mut size) = (Vec::new(), 0);
-        for o in &since {
-            size += o.text.len();
-            if size > SINCE {
-                said.push("> [earlier or longer ones are left out here]".into());
-                break;
-            }
-            said.push(format!("> {}", o.text.replace('\n', "\n> ")));
-        }
-        said.reverse();
-        (!said.is_empty()).then(|| {
+        quoted(&mut since).map(|said| {
             format!(
-                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{}",
-                said.join("\n\n")
+                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{said}"
             )
         })
+    }
+
+    /// What a person's message that waited is told, by whichever way it is given
+    /// to this session: what came from them after it and was given before it,
+    /// in the running turn too. The harness's own history shows those first, or
+    /// lacks them. `with`: what the same turn gives after it; from the first
+    /// of these that can be told the same, that one is.
+    fn given_before(&self, o: &Original, sid: &SessionId, with: &[OriginalId]) -> Option<String> {
+        if !self.takes_note(o, sid) {
+            return None;
+        }
+        // Where nobody described the paired human, a person is one identifier.
+        let context = self.config.adapter.base_context.as_ref();
+        let described = context.is_some_and(|b| b.human.is_some());
+        let theirs = |l: &Original| self.human_authority(l) && (described || l.author == o.author);
+        let next = (with.iter())
+            .filter_map(|n| self.state.originals.get(n))
+            .find(|n| theirs(n) && self.takes_note(n, sid));
+        let mut later: Vec<(&Original, &str)> = (self.state.originals.values())
+            .filter(|l| l.conversation == o.conversation && l.audience == o.audience)
+            .filter(|l| l.again.is_none() && admission(l) > admission(o) && theirs(l))
+            .filter(|l| next.is_none_or(|n| admission(l) < admission(n)))
+            .filter_map(|l| Some((l, self.was_given(l)?)))
+            .collect();
+        quoted(&mut later).map(|said| {
+            format!(
+                "\n[core: what is quoted here, oldest first, came from the same person after this message and was given before it. It was read then, except where it says otherwise. It is here so that you know the order, and is no new request. Where it changes what this message asks, follow what came later.]\n{said}"
+            )
+        })
+    }
+
+    /// Whether this message can carry that note. What they forward cannot: it
+    /// is quoted data, where no word is to be followed. One that a pause cut
+    /// was given before those, in the session that has it so.
+    fn takes_note(&self, o: &Original, sid: &SessionId) -> bool {
+        self.human_authority(o)
+            && match self.gate(o) {
+                Gate::Goes => true,
+                Gate::Again(Some(cut)) => {
+                    (self.state.turns.get(&cut)).is_some_and(|t| &t.session != sid)
+                }
+                _ => false,
+            }
+    }
+
+    /// Whether the harness was given this message, and what is to be said of
+    /// it. That it took one is no evidence that its model read it: a steer may
+    /// have been taken unread (#1795), and how a turn that was cut, refused or
+    /// lost stood is not known.
+    fn was_given(&self, o: &Original) -> Option<&'static str> {
+        let (mut given, mut read) = (false, false);
+        for a in o.attempts.iter().filter_map(|a| self.state.attempts.get(a)) {
+            if matches!(a.state, AttemptState::Pending | AttemptState::NotSent) {
+                continue;
+            }
+            given = true;
+            let Some(turn) = self.state.turns.get(&a.turn) else {
+                continue;
+            };
+            let took = a.state == AttemptState::Incorporated && !turn.unread.contains(&o.id);
+            let whole = match &turn.state {
+                TurnState::Running => true,
+                TurnState::Finished { result, .. } => {
+                    matches!(result, TurnResult::Completed { .. })
+                }
+                _ => false,
+            };
+            read |= took && whole || turn.heard.iter().any(|(h, _)| h == &o.id);
+        }
+        match &o.phase {
+            _ if !given => None,
+            Phase::Queued | Phase::RetainedUnsent { .. } => Some(COMES_AGAIN),
+            _ if read => Some(""),
+            _ => Some(NOT_KNOWN_READ),
+        }
     }
 
     /// Whether a running turn serves an internal item answered elsewhere
