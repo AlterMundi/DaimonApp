@@ -2117,6 +2117,61 @@ Claude never starts on a default login. Claude
 now starts with the first turn and not when the session opens, so a Claude that
 cannot start shows as a refused turn.
 
+## Claude through the seat proxy
+
+A body that holds no Claude login goes out through the
+[seat proxy](claude-credential-pool.md) of the pool's host, instead of the
+pool above:
+
+```
+--option seat-proxy=on
+--env ANTHROPIC_UNIX_SOCKET=SOCKET
+--env ANTHROPIC_BASE_URL=http://localhost
+--env CLAUDE_CODE_SUBSCRIPTION_TYPE=pro|max|team|enterprise
+```
+
+These are the variables of the old engine; the fourth, the placeholder, is put
+by the adapter (`adapters/claude-contract/src/proxy.rs`), which takes every
+other way to pay away from Claude. `seat-proxy` with `account-pool` is refused
+as the entry starts, and so is the socket without `seat-proxy=on`.
+
+- **Who began each turn.** Before each message goes to Claude the adapter
+  tells the proxy (`POST /daimon/turn-origin`: session, hash of the text and
+  origin). A turn that has a message of a person is `human`. One that has none
+  is `automatic`: a goal, the heartbeat, a consultation or its return, the end
+  of a worker, a reminder. A message that joins a running turn is told with
+  the origin of that turn, whoever wrote it, as in the old engine: a person's
+  message that joins an automatic turn does not count as theirs. The proxy's
+  `"humanSignal": "heuristic"` is not needed, and is not to be used.
+- **When the proxy does not confirm it.** It would count the turn as
+  automatic. A person's message is then not given to Claude: it is refused
+  before any work, so the core keeps it, tells the person that it was not
+  started and when it is sent again, and gives it again. One that would join a
+  turn waits for the next. An automatic turn goes on after any answer, since
+  it counts the same; with nobody behind the socket it is refused before work
+  too.
+- **No seat has quota** (429). Claude asks again for three minutes before it
+  says so, as 2.1.354 was seen to do, since the proxy names no window of the
+  plan. The adapter stops the turn at the first refusal, and it ends as with
+  the local pool: "Not started (quota limit)", kept and given again. The reset
+  is not known there, so it is given again after the core's own backoff.
+- **No login serves now, or the provider is not reached** (529). Claude's own
+  retries run, about three minutes; then "Not started (harness busy)", kept and
+  given again. Where the provider refused the login of every seat, the proxy
+  answers 429 from the second time on, as for no quota, and it is shown so.
+- **The breaker holds the session** (403). Only what no person began meets it,
+  since a person's message ends the hold. It is refused before work, as the
+  pool does.
+- **The line breaks after Claude asked.** Claude asks again for about three
+  minutes, so a proxy that is started again meanwhile serves the turn. After
+  them the turn is uncertain, as when the provider is lost with the local
+  pool: told once, and never given again by itself.
+
+Checks: the rows "P Claude through the seat proxy" of
+`tests/core_routes/topic_rows.py`, on the production entry, and "through the
+seat proxy" of `tests/core_routes/pool_checks.py`. By hand, with a real Claude
+Code and no account: `tests/core_routes/seat_proxy_real.py`.
+
 ## The Google accounts of Antigravity (#1691)
 
 The owner may name several accounts, in order:

@@ -4,11 +4,16 @@
 (adapters/claude/account-pool.py) over a pool file, a state directory and
 seats made here; Claude is the native fixture. No account, no network.
 
+The checks of a body with no login go through the seat proxy itself
+(adapters/claude/seat-proxy.py) over such a pool, in front of the false
+provider of its own tests (adapters/claude/seat-proxy-test.py).
+
 usage: pool_checks.py TARGET_DIR [claude-agent-sdk|claude-sdk]...
 """
 import contextlib
 import functools
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -20,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -147,6 +153,114 @@ class Pool:
                 pass
             w.close()
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+@functools.cache
+def far():
+    """The seat proxy's own tests: its program, a false provider and a client."""
+    spec = importlib.util.spec_from_file_location('seat_proxy_test', pathlib.Path(BROKER).with_name('seat-proxy-test.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Proxied(Pool):
+    """A body with no login: its Claude goes out by a socket to the seat proxy
+    of this pool, in front of the false provider."""
+
+    def __init__(self, target, route, provider=None, **more):
+        super().__init__(target, route, **more)
+        self.sock, self.p = self.root / 'body' / 'claude.sock', None
+        for s in ('s1', 's2', 's3'):
+            path = self.seat(s) / '.credentials.json'
+            path.write_text(json.dumps({'claudeAiOauth': {'accessToken': f'token-{s}', 'expiresAt': int((time.time() + 7200) * 1000)}}))
+            path.chmod(0o600)
+        self.provider = far().http.server.ThreadingHTTPServer(('127.0.0.1', 0), provider or far().Provider)
+        threading.Thread(target=self.provider.serve_forever, daemon=True).start()
+        for kept in (far().Provider.seen, far().Provider.limited, far().Provider.unauthorized):
+            kept.clear()
+        self.up()
+
+    def up(self):
+        path = self.root / 'seat-proxy.json'
+        path.write_text(json.dumps({
+            'pool': str(self.file), 'state': str(self.root / 'seat-proxy-state'),
+            'upstream': {'host': '127.0.0.1', 'port': self.provider.server_address[1], 'tls': False},
+            'bodies': {'far': {'socket': str(self.sock), 'dailyRequests': 500}}}))
+        path.chmod(0o600)
+        self.sock.unlink(missing_ok=True)
+        self.p = subprocess.Popen([sys.executable, '-B', str(pathlib.Path(BROKER).with_name('seat-proxy.py')), 'serve', str(path)],
+                                  stdout=subprocess.DEVNULL)
+
+        def serves():
+            try:
+                far().UnixHTTPConnection(str(self.sock)).connect()
+            except OSError:
+                return False
+            return True
+        until('the seat proxy does not serve', serves, 20)
+
+    def down(self):
+        """It ends, and leaves its socket with nobody behind it."""
+        if self.p:
+            self.p.kill()
+            self.p.wait(10)
+            self.p = None
+
+    @contextlib.contextmanager
+    def instead(self, handler):
+        """Another server on the body's socket."""
+        self.down()
+        self.sock.unlink(missing_ok=True)
+        server = far().proxy.UnixServer(str(self.sock), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def options(self):
+        return ['seat-proxy=on']
+
+    def way(self):
+        """Where the proxy is, in the adapter's `--env`."""
+        return [f'ANTHROPIC_UNIX_SOCKET={self.sock}', 'ANTHROPIC_BASE_URL=http://localhost', 'CLAUDE_CODE_SUBSCRIPTION_TYPE=team']
+
+    def worker(self, *args, env=(), **more):
+        return super().worker(*args, env=[*self.way(), *env], **more)
+
+    def refuse(self, how, seats=('s1', 's2', 's3')):
+        """The provider refuses these seats: `limited` or `unauthorized`."""
+        getattr(far().Provider, how).update(f'Bearer token-{s}' for s in seats)
+
+    def serve_again(self):
+        """The seats serve, and the pool knows."""
+        far().Provider.limited.clear()
+        with contextlib.closing(sqlite3.connect(self.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('DELETE FROM limits')
+            db.execute('DELETE FROM usage')
+
+    def asked(self, needle):
+        """How many requests with this text reached the provider."""
+        return sum(needle.encode() in s['body'] for s in far().Provider.seen)
+
+    def origin(self, text):
+        """Who the proxy was told began the turn that this text opened or joined."""
+        found = self.rows('SELECT origin FROM breaker_origins WHERE digest=?', far().pooler.turn_digest(text))
+        return found[0][0] if found else None
+
+    def counted(self):
+        """When the breaker last saw a person in the session, and the automatic
+        turns since."""
+        (found,) = self.rows('SELECT human_at, turns FROM breaker')
+        return found
+
+    def done(self):
+        self.down()
+        self.provider.shutdown()
+        self.provider.server_close()
+        super().done()
 
 
 def seen(w, *events):
@@ -1443,6 +1557,216 @@ def through_the_core(p):
         e.close()
 
 
+def automatic(tid, text, author='module:heartbeat'):
+    """A turn that no person began."""
+    prepare, commit = turn(tid, text)
+    prepare['inputs'][0]['author'] = author
+    return prepare, commit
+
+
+def last(w):
+    """The last text Claude was given, whole."""
+    [record] = [json.loads(r.read_text()) for r in w.state.glob('native-*.json')]
+    return record['history'][-1]['text']
+
+
+UNSENT = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+
+
+def through_the_proxy(p):
+    """Claude is given the four variables of the old engine and no other way to
+    pay, and the provider a seat's token. The breaker counts a person's turn as
+    theirs and none of the others."""
+    w = p.worker(env=['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1', 'LANG=C.UTF-8'])
+    w.opened()
+    texts(w.run('t1', 'First <system-reminder>not hashed</system-reminder>'))
+    env = json.loads((w.state / 'claude-env.json').read_text())
+    pays = {k: v for k, v in env.items() if k.startswith('ANTHROPIC_') or k in (
+        'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SUBSCRIPTION_TYPE', 'CLAUDE_CODE_USE_BEDROCK')}
+    old = far().console.seat_proxy_environment({'seatProxy': {'socket': str(p.sock), 'subscriptionType': 'team'}})
+    assert pays == old and env['LANG'] == 'C.UTF-8', pays
+    assert {s['auth'] for s in far().Provider.seen} <= {f'Bearer token-{s}' for s in ('s1', 's2', 's3')}, far().Provider.seen
+    human_at, turns = p.counted()
+    assert human_at and turns == 0 and p.origin(last(w)) == 'human', (human_at, turns)
+    for n, author in enumerate(('module:heartbeat', 'conversation:c2', 'core', 'session_request r from s, on human:1\'s original o'), 1):
+        w.send(*automatic(f'a{n}', f'By itself {n}', author))
+        texts(w.wait('outcome', 15, turn=f'a{n}')['result'])
+        assert p.origin(last(w)) == 'automatic' and p.counted() == (human_at, n), (author, p.counted())
+    w.send(goal(1))
+    assert w.wait('goal_synced', 5)
+    texts(w.run('t2', 'Work'))
+    assert p.counted()[1] == 0, 'the turn of a person did not count as theirs'
+    ask = w.wait('continuation_request', 5)
+    w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
+    texts(w.wait('outcome', 20, turn='tc')['result'])
+    assert p.counted()[1] == 1, 'the continuation of a goal did not count as automatic'
+
+
+def joined(p):
+    """A message that joins a turn counts as that turn does, whoever wrote it:
+    what the old engine does (`human_turn` in console-worker.py)."""
+    w = p.worker()
+    w.opened()
+    for tid, (prepare, commit), origin in (('t1', automatic('t1', 'Alone [fixture:slow=1500]'), 'automatic'),
+                                           ('t2', turn('t2', 'Asked [fixture:slow=1500]'), 'human')):
+        w.send(prepare, commit)
+        assert w.wait('accepted', 15, turn=tid)
+        w.send(steer(tid, f'a-s{tid}', f'And this {tid}'))
+        ack = w.wait('steered', 10, attempt=f'a-s{tid}')
+        assert ack and ack['ack'] == 'incorporated', ack
+        assert f'And this {tid}' in last(w) and p.origin(last(w)) == origin, p.origin(last(w))
+        assert w.wait('outcome', 15, turn=tid)
+
+
+def without_quota(p):
+    """No seat has quota: Claude would ask for minutes; the turn is refused at
+    once, as with the local pool. Nothing of it runs later, and given again
+    it runs once."""
+    w = p.worker()
+    w.opened()
+    texts(w.run('t1', 'First'))
+    (w.state / 'retries').write_text('60')
+    p.refuse('limited')
+    began = time.time()
+    result = w.run('t2', 'Second')
+    assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': None}, result
+    assert time.time() - began < 8, 'Claude went on asking'
+    asked = len(far().Provider.seen)
+    p.serve_again()
+    time.sleep(1.5)
+    assert len(far().Provider.seen) == asked, 'Claude asked again for a turn that was refused'
+    assert texts(w.run('t3', 'Second [fixture:reply=Served]')) == ['Served']
+    assert p.counted()[1] == 0
+
+
+def stopped_without_quota(p):
+    """A person's Stop is what that turn ends by, not the quota."""
+    w = p.worker()
+    w.opened()
+    p.refuse('limited')
+    w.send(*turn('t1', 'First'), {'op': 'interrupt', 'turn': 't1'})
+    out = w.wait('outcome', 10, turn='t1')
+    assert out and out['result']['result'] == 'interrupted', out
+    p.serve_again()
+    texts(w.run('t2', 'Second'))
+
+
+def seats_logged_out(p):
+    """No seat's login serves now: the proxy says it is overloaded (529), and
+    the turn is refused before work as a busy harness. Where the provider
+    refused them all, the proxy says 429 from the second time on, in the words
+    of a pool with no quota: it is refused as that."""
+    w = p.worker()
+    w.opened()
+    p.refuse('unauthorized')
+    refused = {'result': 'refused_before_work', 'reason': 'quota', 'reset': None}
+    assert w.run('t1', 'First') == refused
+    for s in ('s1', 's2', 's3'):  # and logins that are about to be renewed
+        path = p.seat(s) / '.credentials.json'
+        path.write_text(path.read_text().replace('token-', 'late-').replace('"expiresAt": ', '"expiresAt": 1, "was": '))
+    p.down()
+    p.up()
+    assert w.run('t2', 'Second') == {**refused, 'reason': 'busy'}
+    assert times(w, 'First') == times(w, 'Second') == 1, w.history()
+
+
+def session_held(p):
+    """The breaker holds the session: an automatic turn is refused before any
+    work and can be given again; a person's message ends the hold."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    pooler = far().pooler
+    pool = pooler.load_pool(str(p.file))
+    with pooler.Transaction(pool) as db:
+        pooler.hold_on(db, f'far:{native}', 'velocity', int(time.time()), pooler.breaker_settings(pool))
+    asked = len(far().Provider.seen)
+    w.send(*automatic('t2', 'By itself'))
+    assert w.wait('outcome', 10, turn='t2')['result'] == UNSENT
+    assert len(far().Provider.seen) == asked, 'a held session reached the provider'
+    texts(w.run('t3', 'Third'))
+    assert p.rows('SELECT held_at FROM breaker') == [(None,)]
+
+
+def broken_socket(p):
+    """Nobody behind the socket: no turn is given to Claude, and each can be
+    given again; once the proxy is back the same Claude serves them once."""
+    w = p.worker()
+    w.opened()
+    texts(w.run('t1', 'First'))
+    claude = (w.state / 'claude.pid').read_text()
+    for gone in (False, True):
+        p.down()
+        if gone:
+            p.sock.unlink()
+        assert w.run('t2', 'Second') == UNSENT
+        w.send(*automatic('a2', 'By itself'))
+        assert w.wait('outcome', 10, turn='a2')['result'] == UNSENT
+    assert times(w, 'Second') == times(w, 'By itself') == 0, w.history()
+    p.up()
+    texts(w.run('t3', 'Second'))
+    assert times(w, 'Second') == 1 and p.origin(last(w)) == 'human' and p.counted()[1] == 0
+    assert (w.state / 'claude.pid').read_text() == claude, 'another Claude'
+
+
+def origin_unconfirmed(p):
+    """A proxy that does not take the word of who began a turn: a person's
+    message is not sent, since it would count as automatic, and it does not
+    join a turn either; what no person began is sent."""
+    w = p.worker()
+    w.opened()
+    with p.instead(far().Provider):  # it answers 200 to anything
+        assert w.run('t1', 'First') == UNSENT
+        w.send(*automatic('t2', 'By itself'))
+        texts(w.wait('outcome', 15, turn='t2')['result'])
+    assert (times(w, 'First'), times(w, 'By itself')) == (0, 1), w.history()
+    p.up()
+    w.send(*turn('t3', 'Third [fixture:slow=1500]'))
+    assert w.wait('accepted', 15, turn='t3')
+    p.down()
+    w.send(steer('t3', 'a-s', 'And this'))
+    assert w.wait('steered', 10, attempt='a-s')['ack'] == 'declined'
+    texts(w.wait('outcome', 15, turn='t3')['result'])
+    assert times(w, 'And this') == 0, w.history()
+
+
+def cut_line(p):
+    """The proxy takes the word and then breaks each request: nobody knows how
+    far it went, and the turn is not given again."""
+    class Breaks(far().Provider):
+        def do_POST(self):
+            if self.path != '/daimon/turn-origin':
+                self.close_connection = True
+                return
+            self.rfile.read(int(self.headers['content-length']))
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+    w = p.worker()
+    w.opened()
+    with p.instead(Breaks):
+        assert w.run('t1', 'First', 20)['result'] == 'uncertain'
+    p.up()
+    texts(w.run('t2', 'Second'))
+    assert times(w, 'First') == 1, w.history()
+
+
+def one_way_to_pay(p):
+    """The proxy and the local pool together are refused, by the check of the
+    entry's start and by the worker, in words that repeat nothing given."""
+    both = [*p.options(), *Pool.options(p)]
+    args = [a.replace('{state_dir}', str(p.root / 'check')) for a in adapter_args(p.route)]
+    said = subprocess.run([program(p.target, p.route), '--harness', 'claude', '--profile', 'sdk' if p.route == 'claude-sdk' else 'agent-sdk',
+                           '--state-dir', str(p.root / 'check'), *args, *[a for o in both for a in ('--option', o)],
+                           *[a for e in p.way() for a in ('--env', e)], '--check-config'],
+                          capture_output=True, text=True, timeout=30)
+    assert said.returncode == 2 and 'seat-proxy and account-pool exclude each other' in said.stderr, said
+    assert str(p.root) not in said.stderr and not said.stdout, said
+    w = p.worker(options=both)
+    refused = w.wait('open_failed', 20)
+    assert refused and 'exclude each other' in json.dumps(refused), w.seen
+
+
 CHECKS = [
     ('a turn refused before work runs once on another seat', moves),
     ('a moved turn waits for its MCP servers, and is told the missing', moves_with_servers),
@@ -1506,7 +1830,20 @@ CHECKS = [
     ('without the pool there is no seat', pool_gone),
     ('both engines share one round robin', both_engines),
     ('the person hears once and the message waits', through_the_core),
+    ('through the seat proxy: a seat pays, and only a person\'s turn counts as theirs', through_the_proxy),
+    ('through the seat proxy: a message that joins a turn counts as that turn', joined),
+    ('through the seat proxy: with no quota the turn is refused at once, and runs once given again', without_quota),
+    ('through the seat proxy: a Stop with no quota is a Stop', stopped_without_quota),
+    ('through the seat proxy: with no login that serves the turn is refused before work', seats_logged_out),
+    ('through the seat proxy: a held session refuses what comes by itself, and a person ends the hold', session_held),
+    ('through the seat proxy: with a broken socket nothing is given, and the same Claude goes on after', broken_socket),
+    ('through the seat proxy: a person\'s message waits where its origin is not confirmed', origin_unconfirmed),
+    ('through the seat proxy: a request cut half way is uncertain, and is not given again', cut_line),
+    ('the seat proxy and the local pool exclude each other', one_way_to_pay),
 ]
+
+PROXIED = (through_the_proxy, joined, without_quota, stopped_without_quota, seats_logged_out, session_held, broken_socket,
+           origin_unconfirmed, cut_line, one_way_to_pay)
 
 # With the pool's early moves on, as the owner's pool has them (Refactor).
 EARLY = (early_move, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
@@ -1517,7 +1854,9 @@ def main():
     failed = 0
     for route in routes:
         for name, fn in CHECKS:
-            p = Pool(target, route, proactive=fn in EARLY)
+            if os.environ.get('POOL_CHECKS_ONLY', '') not in name:
+                continue
+            p = (Proxied if fn in PROXIED else Pool)(target, route, proactive=fn in EARLY)
             try:
                 fn(p)
                 print('PASS', route, name, flush=True)

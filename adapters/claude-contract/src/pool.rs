@@ -156,7 +156,7 @@ fn usage(windows: &Value) -> Vec<UsageWindow> {
 
 /// Variables that would take Claude off the seat's own login, to a key, a
 /// token or another provider.
-fn pays_elsewhere(name: &str) -> bool {
+pub fn pays_elsewhere(name: &str) -> bool {
     name.starts_with("ANTHROPIC_")
         || name.starts_with("CLAUDE_CODE_USE_")
         || name == "CLAUDE_CODE_OAUTH_TOKEN"

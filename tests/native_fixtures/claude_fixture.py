@@ -6,11 +6,13 @@ interrupts, Stop and UserPromptSubmit hooks, the --mcp-config servers, Claude's 
 session transcript."""
 import base64
 import hashlib
+import http.client
 import json
 import os
 import pathlib
 import queue
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -179,6 +181,10 @@ class Harness:
     def before_answer(self, d, parts):
         return parts
 
+    def unanswered(self, text, continuation):
+        """The provider did not answer the prompt, and the turn ended so."""
+        return False
+
     # The turn ---------------------------------------------------------
     def turn(self, text, continuation=None):
         d = parse(text)
@@ -191,6 +197,8 @@ class Harness:
         earlier = len(self.native.record['history'])
         self.native.received('continuation' if continuation else 'submit', text)
         self.entry('user', text, **({'isMeta': True} if continuation else {}))
+        if self.unanswered(text, continuation):
+            return None
         if self.seat_out(False) or (d.get('quota_once') and self.native.once('quota', text)):
             self.accepted(text)
             time.sleep(float(d.get('slow') or 0) / 1000.0)
@@ -868,6 +876,59 @@ class Sdk(Harness):
             self.result(subtype='success', is_error=True, api_error_status=429, result='limit')
         else:
             self.result(subtype='success', is_error=True, api_error_status=529, result='Overloaded')
+
+    def ask_model(self, text):
+        """The first request of a turn, by the socket Claude is given for all of
+        them: the status, None where nobody answers, and what was said."""
+        line = http.client.HTTPConnection('localhost', timeout=30)
+        try:
+            line.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            line.sock.connect(os.environ['ANTHROPIC_UNIX_SOCKET'])
+            line.request('POST', '/v1/messages?beta=true', headers={
+                'Authorization': 'Bearer ' + os.environ['CLAUDE_CODE_OAUTH_TOKEN'], 'Content-Type': 'application/json',
+                'x-claude-code-session-id': self.session}, body=json.dumps({'model': 'fixture', 'messages': [
+                    {'role': 'user', 'content': [{'type': 'text', 'text': text}]},
+                    # Its own, after the prompt: no part of what was typed.
+                    {'role': 'system', 'content': [{'type': 'text', 'text': '# Environment'}]}]}))
+            answer = line.getresponse()
+            return answer.status, json.loads(answer.read()).get('error', {}).get('message', '')
+        except (OSError, http.client.HTTPException) as e:
+            return None, type(e).__name__
+        finally:
+            line.close()
+
+    def unanswered(self, text, continuation):
+        """Through a seat proxy (`ANTHROPIC_UNIX_SOCKET`), as 2.1.354 was seen
+        with the real one: any answer but a 403 it asks for again, says so each
+        time (`api_retry`), and shows the prompt only at the end. The real one
+        does it ten times in three minutes; this one, `retries` (a file in the
+        state directory) or three times."""
+        if 'ANTHROPIC_UNIX_SOCKET' not in os.environ:
+            return False
+        kept = self.state / 'retries'
+        most = int(kept.read_text()) if kept.exists() else 3
+        sent = f'Stop hook feedback:\n{text}' if continuation else text
+        status, said = self.ask_model(sent)
+        for n in range(1, most + 1):
+            if status in (200, 403):
+                break
+            self.emit({'type': 'system', 'subtype': 'api_retry', 'attempt': n, 'max_retries': most, 'retry_delay_ms': 500,
+                       'error_status': status, 'error': {429: 'rate_limit', 529: 'overloaded'}.get(status, 'unknown'),
+                       'session_id': self.session})
+            if self.nap(500):
+                self.accepted(text)
+                self.interrupted()
+                return True
+            status, said = self.ask_model(sent)
+        if status == 200:
+            return False
+        self.accepted(text)
+        said = f'API Error: {status or ""} {said}'
+        self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session,
+                   'error': {403: 'authentication_failed', 429: 'rate_limit', 529: 'server_error'}.get(status, 'unknown'),
+                   'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': said}]}})
+        self.result(subtype='success', is_error=True, api_error_status=status, terminal_reason='api_error', result=said)
+        return True
 
     def nap(self, ms, deaf=False):
         """Its own turn works for this long; true once it is interrupted. A
