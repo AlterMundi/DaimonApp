@@ -2269,6 +2269,7 @@ impl FailedClip {
             doors,
             old_engine_off: false,
             new_topic_door: None,
+            global_stop: None,
         }))
         .unwrap()
         .into();
