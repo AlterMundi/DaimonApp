@@ -773,7 +773,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             if command == 'input workspace':
                 return {'schema': 'daimon.session-destinations/v1', 'items': [], 'portable_status': portable_status}
             return self.presentation(command)
-        self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1}
+        self.provider.receiver['interaction'] = {'human_id': 100, 'chat_id': 100, 'topic_id': 1,
+                                                 'targets': [{'topic_id': 7, 'harness': 'claude'}]}
         with patch.object(self.provider, 'presentation', side_effect=presentation):
             answer = self.client.get('/api/interaction/sessions', headers=self.owner)
         self.assertEqual(answer.status_code, 200, answer.text)
@@ -812,6 +813,34 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                 # The conversation can still be opened, and the others keep their state.
                 self.assertTrue(rows['100:7']['view_available'])
                 self.assertEqual((rows['100:1']['execution'], rows['100:1']['fresh']), ('working', True))
+
+    def test_a_broken_portable_status_never_shows_the_previous_thread_as_current(self):
+        import time
+        from scripts.activity_indicator import atomic_json, inventory_source, readonly
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO sessions VALUES(4,100,9,100,'native-9',0,'Codex topic',0,'')")
+        now = time.time()
+        directory = self.root / 'activity-broken'
+        directory.mkdir(mode=0o700)
+        with closing(readonly(self.db)) as db:
+            source = inventory_source(db)
+        # 100:7 is served by Claude now; 'worker' is its earlier Codex thread. 100:9 is Codex.
+        atomic_json(directory / 'topics.json', {
+            'schema': 'telecodex.topic-observations/v1', 'source': source, 'connected': True,
+            'observations': {key: {'native': native, 'human': 100, 'execution': 'working', 'goal_state': 'active',
+                                   'observed_at': now} for key, native in (('100:7', 'worker'), ('100:9', 'native-9'))}})
+        self.config['activity_state_dir'] = str(directory)
+        def state(rows, key):
+            return tuple(rows[key][name] for name in ('execution', 'goal_state', 'fresh', 'marker'))
+        observed, unknown = ('working', 'active', True, '🎯'), ('unknown', 'unknown', False, '')
+        self.assertEqual(state(self.workspace_with({}), '100:7'), observed)  # Not told of: the observer's.
+        for broken in (None, [], 'text', 7, {'100:7': None}, {'100:7': []}, {'100:7': 'text'}, {'100:7': {}},
+                       {'100:7': {'session': None, 'execution': 'idle'}}):
+            with self.subTest(broken=broken):
+                rows = self.workspace_with(broken)
+                self.assertEqual(state(rows, '100:7'), unknown)
+                self.assertFalse(rows['100:7']['view_available'])  # Broken data opens nothing.
+                self.assertEqual(state(rows, '100:9'), observed)  # An unrelated row keeps its own.
 
     @staticmethod
     def states(rows):

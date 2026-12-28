@@ -217,6 +217,8 @@ def observed_codex_weekly(db, directory):
             'resets_at':reset if type(reset) in (int,float) and math.isfinite(reset) and reset>0 else None}
     return {'state':'unavailable'}
 
+PORTABLE_HARNESSES=('claude','antigravity','goose','muse','qwen','minimax')
+
 class Provider:
     def __init__(self, config):
         self.config = config
@@ -385,7 +387,7 @@ class Provider:
         self.assert_binding()
         if not self.authorized(self.human):raise ProviderUnavailable('Session audience unavailable')
         destinations={};latest_replies={};results_available={};runtimes={};entry_latest=None;entry_runtime=None;destinations_state='unavailable'
-        portable_status={}
+        portable_status={};portable_unread=False
         try:
             selected=self.presentation('input workspace')
         except (ProviderUnavailable, TimeoutError, OSError):
@@ -409,8 +411,10 @@ class Provider:
             entry_runtime=selected.get('entry_runtime')
             # What is running is secondary: however many there are, and whatever is
             # wrong with them, the list loads. control() bounds the reply's bytes.
-            portable_status=selected.get('portable_status')
-            if not isinstance(portable_status,dict):portable_status={}
+            portable_status=selected.get('portable_status',{})
+            # Broken is not absent: what it would have said is unknown.
+            portable_unread=not isinstance(portable_status,dict)
+            if portable_unread:portable_status={}
             entry_latest=selected.get('entry_latest_reply')
             if entry_latest is not None:
                 self.check_reply(entry_latest)
@@ -476,8 +480,14 @@ class Provider:
                 if is_old:
                     runtime=runtime_view(entry_runtime if is_entry else runtimes.get(row['key']))
                     observation=portable_status.get(row['key'])
-                    portable_view=isinstance(observation,dict) and observation.get('session')==row['session']
-                    if portable_view:
+                    named=isinstance(observation,dict) and type(observation.get('session')) is int
+                    portable_view=named and observation['session']==row['session']
+                    # The observer only knows this topic's native thread, which may be a
+                    # previous one: it does not stand in for a broken portable status.
+                    broken=(row['key'] in portable_status and not named
+                            or portable_unread and self.configured_harness(chat,topic) in PORTABLE_HARNESSES)
+                    if portable_view or broken:
+                        observation=observation if portable_view else {}
                         execution=observation.get('execution')
                         sampled=observation.get('observed_at')
                         selected_runtime=runtime_view(observation.get('runtime'))
@@ -575,12 +585,14 @@ class Provider:
             rooms.append(selected)
         return {'schema':'daimon.topic-rooms/v1','rooms':rooms}
 
-    def portable_session_runtime(self, selected):
+    def configured_harness(self, chat, topic):
         profile=self.receiver.get('interaction',{})
-        portable_harnesses=('claude','antigravity','goose','muse','qwen','minimax')
-        expected=next((row.get('harness') for row in profile.get('targets',[])
-                       if profile.get('chat_id')==selected['chat_id']
-                       and row.get('topic_id')==selected['thread_id']),None)
+        return next((row.get('harness') for row in profile.get('targets',[])
+                     if profile.get('chat_id')==chat and row.get('topic_id')==topic),None)
+
+    def portable_session_runtime(self, selected):
+        portable_harnesses=PORTABLE_HARNESSES
+        expected=self.configured_harness(selected['chat_id'],selected['thread_id'])
         key=f"{selected['chat_id']}:{selected['thread_id']}"
         core_states=self._core_states()
         if not core_states.get('ownership_unknown') and key in core_states['new_owners']:
