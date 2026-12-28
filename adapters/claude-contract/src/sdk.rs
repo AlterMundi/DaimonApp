@@ -449,9 +449,7 @@ impl Sdk {
         if !bridged {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
-        let record = transcript::find(&kit.args.env, &self.native)?;
-        // A worker that ended in the middle of a move left it elsewhere.
-        let record = record.map(|r| transcript::back(&r, workspace).unwrap_or(r));
+        let record = transcript::find(&kit.args.env, &self.native, workspace)?;
         self.resuming = self.started || record.is_some();
         if self.resuming {
             transcript::resume(&mut extra);
@@ -688,6 +686,10 @@ impl Sdk {
             "wake-ups-{}.json",
             daimon_adapter_kit::journal::safe(&native)
         )));
+        // Before the pool looks for it: a worker that ended in the middle of
+        // a move left it elsewhere.
+        let moving = Self::moving(kit, &native);
+        transcript::back(&moving, Path::new(&req.workspace))?;
         if self.pool.is_some() {
             // Claude starts with the turn that needs it: a session opens
             // also while no seat has quota. Work a move cut before this
@@ -1636,27 +1638,28 @@ impl Sdk {
         if let Some(mut p) = self.proc.take() {
             p.finish(2_000);
         }
-        let moved = self
-            .transcript
-            .as_deref()
-            .and_then(|t| transcript::relocate(t, workspace));
-        if let Some(t) = moved {
-            self.transcript = Some(t);
-        }
-        match self.start(kit, &target) {
-            Ok(()) => Ok(()),
-            Err(why) => {
-                if let Some(t) = self
-                    .transcript
-                    .as_deref()
-                    .and_then(|t| transcript::relocate(t, &old.display().to_string()))
-                {
-                    self.transcript = Some(t);
-                }
-                let back = self.start(kit, &old);
-                Err(Unmoved { why, back })
-            }
-        }
+        let moving = Self::moving(kit, &self.native);
+        let record = self.transcript.clone();
+        // Claude writes one with its first turn.
+        let written = record.as_deref().filter(|r| Path::new(r).exists());
+        let moved = written.map_or(Ok(None), |record| {
+            transcript::relocate(record, &old, &target, &moving).map(Some)
+        });
+        let started = moved.and_then(|moved| {
+            self.transcript = moved.or(self.transcript.take());
+            self.start(kit, &target)
+        });
+        started.map_err(|why| {
+            self.transcript = record;
+            let back = transcript::back(&moving, &old).and_then(|()| self.start(kit, &old));
+            Unmoved { why, back }
+        })
+    }
+
+    /// Where a move of the session's transcript is written down.
+    fn moving(kit: &Kit, native: &str) -> PathBuf {
+        let native = daimon_adapter_kit::journal::safe(native);
+        kit.args.state_dir.join(format!("moving-{native}.json"))
     }
 
     /// Where Claude Code keeps this session's transcript, once it is there.
