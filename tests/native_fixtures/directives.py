@@ -265,8 +265,10 @@ class Native:
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
-        # Sent again, it can carry the core's note of what came after it.
+        # Sent again, it can carry the core's note of what came after it, and
+        # with it the line that says how a message of several lines is given.
         said = re.split(r'\n *\[core: what is quoted here,', unruled(blocks[0]))[0]
+        said = re.sub(r'^\[Each message below begins [^\]]*\]\n', '', said)
         tag = key + '@' + hashlib.sha256(said.encode()).hexdigest()[:16]
         lock = self.state / 'fixture-once.lock'
         with open(lock, 'a') as f:
