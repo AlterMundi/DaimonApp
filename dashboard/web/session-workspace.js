@@ -199,7 +199,7 @@
         window.ReplyListen?.apply(button,(source&&listen.state?.(source))||'listen',text=>`${text} ${source?.label||label}`);
       }
     }
-    let streamTopic,streamFrom,streamTo,streamPaging=false;
+    let streamTopic,streamFrom,streamTo,streamPaging=false,streamOwed;
     let activeHistory,retryDirection,historyBusy=false,refreshAfterRead=false,historyEpoch=0,observedAt=0,lastHistoryAttempt=0;
     function selected(){return expanded||pin;}
     const canOpen=row=>!!(row&&(row.is_entry||row.destination||row.view_available===true));
@@ -234,7 +234,7 @@
     }
     function pinSource(source){return setPin(sourceRow(source));}
     function leave(){historyEpoch++;historyBusy=false;view.hidden=true;timeline.hidden=false;clearHistory();renderSelection();}
-    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;followLatest=true;historyStatus.textContent='';retryHistory.hidden=true;historyFailed=false;tell();}
+    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=streamOwed=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;followLatest=true;historyStatus.textContent='';retryHistory.hidden=true;historyFailed=false;tell();}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
@@ -307,7 +307,7 @@
       renderSelection();syncAudio();
     }
     function resetBinding(next){
-      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;loadReviewed();restoreChecked=false;
+      clearStatusFailure();epoch++;loading=false;binding=next;resetStream();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;loadReviewed();restoreChecked=false;
       // A saved selection holds the input until the sessions are read, or until
       // the person picks another destination. It is read only here: after that
       // the choices of this view count, whatever the storage says.
@@ -327,13 +327,13 @@
       if(telling)return;telling=true;
       Promise.resolve().then(()=>{telling=false;onRead();});
     }
-    const follow=()=>stream.follow().then(tell);
+    const follow=()=>stream.follow().then(()=>{fillSeen();if(streamOwed&&!streamPaging)void readEarlier(streamOwed);tell();});
     const unanswered=item=>item.role==='user'&&(item.receipt==='working'||item.receipt==='received')
       &&item.phase!=='taken'&&item.phase!=='carried'&&waits(item.timestamp);
     function standing(){
       const topic=allowed&&expanded&&!expanded.is_entry&&!technical?expanded:undefined,streamed=!!topic&&streamTopic===topic.id;
       return {reading:loading||historyBusy||!!stream?.reading,
-        failed:listFailed||lost(stream?.failure)||!!topic&&!streamed&&historyFailed,
+        failed:listFailed||lost(stream?.failure)||[entryId(),streamed?topic.id:undefined].some(owes)||!!topic&&!streamed&&historyFailed,
         waiting:allowed&&(entryItems.some(unanswered)||!!topic&&([...localSubmissions.values()].some(item=>waits(item.at))
           ||(streamed?stream.thread(topic.id).some(unanswered)
             :[...entries.children].some(box=>box.dataset.pending&&box.dataset.role==='user'&&waits(box.dataset.timestamp)))))};
@@ -429,7 +429,7 @@
       }};
     }
     function revoke(){
-      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
+      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;resetStream();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
       shell.hidden=false;rail.hidden=true;toolbar.hidden=hosted||!selected();
       status.textContent=selected()?'Session workspace access is unavailable. Return the input to the conversation, or restore access.':'';
       onReady(false);
@@ -639,24 +639,71 @@
       return box;
     }
     // The selected topic is a filter over the integrating conversation's
-    // stream, already in memory: selecting it renders at once, without a read.
-    const STREAM_WINDOW=60,STREAM_STEP=40,STREAM_MAX=240;
+    // stream: selecting it renders at once what is in memory, and reads of its
+    // own events what is missing of the messages drawn.
+    const STREAM_WINDOW=60,STREAM_STEP=40,STREAM_MAX=240,STREAM_READS=8;
     function syncStream(){
       if(!stream)return;
-      if(stream.retryable)stream.reset();
+      if(stream.retryable)resetStream();
       if(stream.state==='idle'){
+        const own=fills;
         void stream.initial().then(ready=>{
-          if(ready)void stream.backfill();
+          if(own!==fills)return;
+          if(ready)fillSeen();
           else if(expanded&&!expanded.is_entry&&!view.hidden&&!technical&&!activeHistory&&!historyBusy){streamTopic=undefined;void history();}
           tell();
         });
       }else if(stream.state==='ready')void follow();
     }
+    const entryId=()=>[...inventory.values()].find(row=>row.is_entry)?.id;
+    // Reads back one topic until what is seen of it is there: once, and bounded
+    // unless nothing of it can be shown yet. A read that failed leaves it to be
+    // asked again. More than that is read as the person scrolls (streamPage).
+    // They belong to one reading of the stream: what ends after a reset neither
+    // holds nor repaints what is read since.
+    const noFills=()=>({done:new Set(),busy:new Set()});
+    let fills=noFills();
+    function resetStream(){stream?.reset();fills=noFills();}
+    // Whether an earlier read that failed will be asked again without the person.
+    const owes=id=>!!id&&lost(stream?.failureIn(id))&&(!fills.done.has(id)||streamOwed?.topic===id);
+    // A provider that cannot read one topic: its history is read instead, as
+    // without the stream.
+    const unfiltered=topic=>stream.failureIn(topic)?.status===501;
+    async function fill(topic,seen,enough,shown=()=>true){
+      const own=fills;
+      if(own.done.has(topic)||own.busy.has(topic)||stream.state!=='ready'||unfiltered(topic))return;
+      own.busy.add(topic);
+      try{
+        for(let n=0;stream.hasEarlier(topic)&&(n<STREAM_READS||!shown())&&!enough(n);n++)
+          if(!await stream.more(topic)||own!==fills||!seen())return;
+        own.done.add(topic);
+      }finally{
+        own.busy.delete(topic);
+        if(own!==fills)tell();
+        else if(streamTopic!==topic||!seen())tell();
+        else if(unfiltered(topic)){clearHistory();void history();}
+        else renderStream();
+      }
+    }
+    function fillSeen(){
+      if(stream?.state!=='ready')return;
+      const entry=entryId();
+      if(entry){
+        // A page of the new core may hold only statuses, which this timeline does
+        // not draw: its messages are further back. Where a whole page has what an
+        // older engine answered and nothing of the new core, there are none.
+        const core=()=>stream.events(entry).filter(event=>event.source.startsWith('core_'));
+        const older=()=>!core().length&&stream.events(entry).some(event=>event.kind==='reply'&&event.source==='interaction_native_messages');
+        void fill(entry,()=>entryId()===entry,n=>core().filter(event=>event.kind!=='status').length>=STREAM_MAX||n>0&&older());
+      }
+      const topic=streamTopic,seen=()=>!!topic&&!!expanded&&expanded.id===topic&&streamTopic===topic&&!view.hidden&&!technical;
+      if(seen())void fill(topic,seen,()=>stream.thread(topic).length>=STREAM_WINDOW,()=>stream.thread(topic).length>0);
+    }
     // The integrating conversation keeps its own timeline: it is told what the
     // new core wrote there, when the newest of it or how far back it goes changes.
     let entryTold;
     function tellEntry(changed){
-      const id=[...inventory.values()].find(row=>row.is_entry)?.id;
+      const id=entryId();
       // Without that conversation in the whole list, nothing of it stays.
       if(id?stream?.state!=='ready'||changed.size&&!changed.has(id):!complete)return;
       const items=id?stream.core(id,STREAM_MAX):[],told=JSON.stringify(items);
@@ -672,7 +719,7 @@
       Promise.resolve().then(()=>{streamQueued=false;if(!view.hidden&&expanded&&!expanded.is_entry&&!technical)renderStream(streamTopic!==expanded.id);});
     });
     function show(opening=false){
-      if(!technical&&stream&&stream.state!=='unavailable')renderStream(opening);
+      if(!technical&&stream&&stream.state!=='unavailable'&&!unfiltered(expanded.id))renderStream(opening);
       else void history();
     }
     function streamItems(topic){
@@ -689,8 +736,8 @@
         else {historyStatus.textContent='Reading…';if(stream.state==='idle')syncStream();}
         return;
       }
-      const topic=expanded.id;
-      if(streamTopic!==topic){streamTopic=topic;streamFrom=streamTo=undefined;opening=true;}
+      const topic=expanded.id,first=streamTopic!==topic;
+      if(first){streamTopic=topic;streamFrom=streamTo=undefined;opening=true;}
       const items=streamItems(topic);
       let end=streamTo===undefined?items.length:items.findIndex(item=>item.id===streamTo)+1;
       if(end<=0){end=items.length;streamTo=undefined;}
@@ -717,13 +764,13 @@
         for(const [button,owner] of listenButtons)if(owner.box===box)listenButtons.delete(button);
         box.remove();
       }
-      historyStatus.textContent=shown.length?'':stream.hasEarlier?'Reading earlier messages…':'No messages yet.';
+      historyStatus.textContent=shown.length?'':stream.hasEarlier(topic)?'Reading earlier messages…':'No messages yet.';
       retryHistory.hidden=true;
       if(opening)openAtLatest();
       else if(followLatest&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
       else if(anchor&&anchor.parentNode===entries)entries.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
       historyScrollTop=entries.scrollTop;
-      onReady(true);tell();
+      onReady(true);if(first)fillSeen();tell();
     }
     // Earlier and later windows come from memory; only a topic whose earlier
     // events are not in this page yet reads earlier stream pages.
@@ -745,17 +792,26 @@
         if(end-from>STREAM_MAX)streamTo=items[from+STREAM_MAX-1].id;
         renderStream();return;
       }
-      if(!stream.hasEarlier)return;
-      streamPaging=true;const owned=historyEpoch,topic=streamTopic,before=items.length;
+      if(stream.hasEarlier(streamTopic))await readEarlier({topic:streamTopic,from:streamFrom});
+    }
+    // Reads the page before what is held of the open topic and moves the window
+    // up to it. One that failed is owed: it is read again with the page's other
+    // failed reads, and the window moves then if it still begins where it did.
+    async function readEarlier({topic,from}){
+      streamPaging=true;const owned=historyEpoch,before=streamItems(topic).length;let failed=false;
       // A status line above the messages would move them while the reader
       // scrolls; it is shown only while there is nothing to read yet.
       if(!entries.children.length)historyStatus.textContent='Reading earlier messages…';
-      try{
-        for(let n=0;n<8&&stream.hasEarlier&&streamItems(topic).length===before;n++)await stream.more();
-      }finally{if(owned===historyEpoch)streamPaging=false;}
+      for(let n=0;n<STREAM_READS&&stream.hasEarlier(topic)&&streamItems(topic).length===before;n++)
+        if(!await stream.more(topic)){failed=true;break;}
+        else if(owned!==historyEpoch)break;
+      tell();
       if(owned!==historyEpoch||streamTopic!==topic)return;
-      const after=streamItems(topic),at=after.findIndex(item=>item.id===streamFrom);
-      if(at>0)streamFrom=after[Math.max(0,at-STREAM_STEP)].id;
+      streamPaging=false;
+      streamOwed=failed&&lost(stream.failureIn(topic))?{topic,from}:undefined;
+      if(unfiltered(topic)){clearHistory();void history();return;}
+      const after=streamItems(topic),at=after.findIndex(item=>item.id===from);
+      if(at>0&&streamFrom===from)streamFrom=after[Math.max(0,at-STREAM_STEP)].id;
       renderStream();
     }
     function openAtLatest(){
@@ -883,7 +939,7 @@
       if(row?.destination?.revision===current.destination?.revision &&
           row?.destination?.source===current.destination?.source)return row?.runtime;
     }
-    return {refresh,standing,syncListen,selectHostedTopic,hostedRoom,readHostedResult,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
+    return {refresh,follow:()=>{if(['loading','ready'].includes(stream?.state))void follow();},standing,syncListen,selectHostedTopic,hostedRoom,readHostedResult,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
       canSend(){const value=selected();if(!value||value.is_entry)return true;const row=inventory.get(value.id);return !!(allowed&&value.destination&&row?.destination?.source===value.destination.source&&row.destination.revision===value.destination.revision);}};
   }
   window.SessionWorkspace={mount};

@@ -881,10 +881,12 @@ pub(super) async fn command(
         return Ok(public_status(app, &op));
     }
     if args == "status" {
-        return match app.shared.store.stop_latest(human)? {
-            Some(id) => Ok(public_status(app, &app.shared.store.stop_read(human, &id)?)),
-            None => Ok(json!({"state":"no_operation"})),
+        let mut told = match app.shared.store.stop_latest(human)? {
+            Some(id) => public_status(app, &app.shared.store.stop_read(human, &id)?),
+            None => json!({"state":"no_operation"}),
         };
+        told["global_stop"] = json!(super::stop_all::is_on(&app.shared));
+        return Ok(told);
     }
     if args == "resume" {
         let id = app

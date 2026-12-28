@@ -3239,7 +3239,10 @@ window.Conversation = (() => {
       }
     });
     setMode(initialMode(), true, false);
-    return {refresh, pause, identity:value=>hostSurface?.identity(value), stop:disableVoice,
+    return {refresh, pause,
+      // What was just said, at its notice; the round reads everything else.
+      follow(){if(enabled&&ready&&readsTopics())workspace?.follow();},
+      identity:value=>hostSurface?.identity(value), stop:disableVoice,
       unauthenticated() { hostSurface?.disconnect();ready=false; failed({status:401,message:document.documentElement.dataset.sharedAuth==='true'?"Sign in again to reconnect.":"Open your conversation access file to reconnect."}); },
       authenticated() { ready = true; $("#conversation-open").disabled = false; }};
   }

@@ -52,6 +52,16 @@ function boot(){
   selected.start();await stale.settle();stale.event('online');await stale.settle();assert.equal(pending.length,2);
   pending[0]({status:401});await stale.settle();assert.equal(staleExpiry,0,'An obsolete connection cannot expire current access');
   selected.stop();pending[1]({status:403});await stale.settle();assert.equal(staleExpiry,0);assert.equal(stale.timers.size,0);
+  // What was said is read at its notice, whatever the page's round is reading.
+  {
+    const v=boot();let streams=0,rounds=0,end;
+    const live=v.mount({headers:()=>({}),refresh:()=>{rounds++;return new Promise(done=>{end=done;});},streamChanged:()=>{streams++;},expired(){}});
+    live.start();await v.settle();
+    await v.send('data: {"changes":["conversation"]}\n\n');assert.deepEqual([rounds,streams],[1,0],'Nothing new in the stream');
+    await v.send('data: {"changes":["conversation","stream"]}\n\n');await v.send('data: {"changes":["conversation","stream"]}\n\n');
+    assert.deepEqual([rounds,streams],[1,2],'The round under way holds the next one, not the stream');
+    end();await v.settle();assert.equal(rounds,2);live.stop();
+  }
   // Reading again without a notice (rereader): one plan at a time.
   {
     const clock=boot(),{rereader,lost,waits}=clock.api;let now,reads=0,hidden=false;
