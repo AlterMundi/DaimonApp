@@ -1060,6 +1060,10 @@ row(type="assistant", requestId="req_2", message={"content": [{"type": "tool_use
                                                               "input": {}}], "stop_reason": "tool_use"})
 # The tool result waits for the published reply: nothing here depends on it.
 wait_for("release")
+# The worker takes the debt away just after it sends the reply.
+deadline = time.monotonic() + 3
+while (state / "steers-owed.json").exists() and time.monotonic() < deadline:
+    time.sleep(.05)
 (state / "owed-after-reply").write_text(str((state / "steers-owed.json").exists()))
 row(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "ok"}]})
 row(type="assistant", requestId="req_3", message={"content": [{"type": "text", "text": "Done: PR open."}],
