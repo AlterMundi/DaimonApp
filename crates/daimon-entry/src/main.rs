@@ -87,7 +87,7 @@ use std::time::{Duration, SystemTime};
 
 use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::{ArbiterQuota, NewConversation};
-use daimon_core::host::{Host, HostHandle, Launcher};
+use daimon_core::host::{Host, HostHandle, Launcher, state_dir};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
 use daimon_core::model::{Author, Embodiment, Surface};
 use daimon_core::report::{PendingReports, Report};
@@ -497,23 +497,6 @@ impl Launcher for EntryLauncher {
             *running = Some((harness.as_str().to_string(), SystemTime::now()));
         }
     }
-}
-
-/// The state directory an adapter started with this command takes: the last
-/// it is given, as the adapter reads its arguments (`adapters/kit`, `args`).
-fn state_dir(cmd: &Command) -> Option<PathBuf> {
-    let mut args = cmd.get_args();
-    let mut dir = None;
-    while let Some(arg) = args.next() {
-        if arg == "--test-faults" || arg == "--check-config" {
-            continue;
-        }
-        let value = args.next();
-        if arg == "--state-dir" {
-            dir = value.map(PathBuf::from);
-        }
-    }
-    dir
 }
 
 impl EntryLauncher {
