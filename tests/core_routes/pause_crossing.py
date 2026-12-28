@@ -88,7 +88,7 @@ def set_back(h, until):
 
 def answered(x, word):
     for t in THREADS:
-        x.j.admit(f'And now [fixture:reply={word} {t}]', topic=t)
+        x.j.admit(f'And now [fixture:reply={word} {t}]', topic=t, message_fields={'date': int(time.time())})  # without it, one of the second of the pause counts as from before
     for t in THREADS:
         wait('it answers', lambda: posts(x, t, f'{word} {t}'), 40)
 
