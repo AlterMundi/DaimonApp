@@ -578,9 +578,33 @@ if(require.main===module)(async()=>{
     fail=new TypeError('Synthetic lost read');await y.control.refresh('binding');await settle();assert.equal(said(),false);
     fail=undefined;y.advance(1000);await settle();assert.equal(said(),true,engine+': a lost read of a Topic is read again');
     const quiet=y.reads.length;y.advance(60000);await settle();assert.equal(y.reads.length,quiet,'And nothing more once answered');
+    // What the person looks at decides, also when nothing is read for it:
+    // opening a waiting Topic plans, leaving it plans nothing.
+    c.events.length=kept;let views;
+    const z=boot({portableDeliveryText:label,onRead:()=>views?.settled(),streamPages:serve});
+    views=z.live.rereader({read:()=>z.control.refresh('binding'),standing:()=>z.control.standing(),hidden:()=>false});
+    await z.control.refresh('binding');await settle();
+    let reads=z.reads.length;const later=async()=>{z.advance(10000);await settle();const more=z.reads.length-reads;reads=z.reads.length;return more;};
+    assert.equal(await later(),0,engine+': the general conversation does not wait for a Topic');
+    z.byText('Busy work').click();await settle();assert.equal(z.reads.length,reads,'Opened from memory');
+    assert(await later()>0,engine+': an opened Topic that waits is read again');
+    z.byLabel('Back to the conversation').click();await settle();assert.equal(await later(),0,engine+': one left is not');
     // The list of sessions failing is a lost read too; a refusal is an answer.
     x.failWorkspace(true);await x.control.refresh('binding');await settle();assert.equal(x.control.standing().failed,true);
     x.failWorkspace(false);await x.control.refresh('binding');await settle();assert.equal(x.control.standing().failed,false);
+  }
+  // A list that failed while a history was under way is read again although
+  // the person leaves before that history comes.
+  {
+    let plan;const v=boot({onRead:()=>plan?.settled()});
+    plan=v.live.rereader({read:()=>v.control.refresh('binding'),standing:()=>v.control.standing(),hidden:()=>false});
+    await v.control.refresh('binding');await settle();
+    const release=v.holdHistory();v.byText('Busy work').click();await settle();
+    v.failWorkspace(true);await v.control.refresh('binding');await settle();
+    assert.deepEqual([v.control.standing().reading,v.control.standing().failed],[true,true]);
+    v.byLabel('Back to the conversation').click();await settle();release({});await settle();
+    v.failWorkspace(false);const reads=v.reads.length;v.advance(1000);await settle();
+    assert(v.reads.length>reads,'The lost list is read again after Back');assert.equal(v.control.standing().failed,false);
   }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});

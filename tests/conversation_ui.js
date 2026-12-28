@@ -282,7 +282,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   }
   if(options.workspace)context.window.SessionWorkspace={mount(hooks){options.workspace.hooks=hooks;return options.workspace;}};
   if(options.filesCapture)context.window.FileInput={mount(){return {capture:options.filesCapture,consumed(){},reset(){},hasFiles:()=>true};}};
-  if(options.surface)context.window.ConversationSurface={create:()=>options.surface};
+  if(options.surface)context.window.ConversationSurface={create:hooks=>{options.surface.hooks=hooks;return options.surface;}};
   if(options.visualCapture)context.window.VisualInput={mount(){return {capture:options.visualCapture,consumed(){},reset(){}};}};
   if(options.webRtcDriver){
     const driver=options.webRtcDriver,name=driver.engine==='codex'?'CodexConversation':'PublicLiveConversation';
@@ -2969,6 +2969,22 @@ function boot(readOnly=false,standalone=false,options={}) {
     const one=boot(false,true,options);
     one.originals.set('q',{id:'q',binding:'fixture',text:'Are you there?',target:'claude',sequence:1,received_at:at(0),phase:'claude_running',...value});
     await one.ui.refresh(true);await settle();assert.deepEqual(one.clock.pending(),expected,JSON.stringify(value));one.ui.stop();
+  }
+  // Every status of the contract is either under way or not: a new one is decided here.
+  {
+    const {STATUSES,UNDER_WAY}=require('../dashboard/web/gateway-client.js');
+    const over=['taken','carried','retained_unsent','accepted','uncertain','rejected','cancelled'];
+    assert.deepEqual([...STATUSES].sort(),[...UNDER_WAY,...over].sort());
+  }
+  // A hosted page reads the Topics only with one selected: only then does what they failed to read count.
+  {
+    const known={standing:()=>({failed:true}),selectHostedTopic:async room=>({room}),active:true};
+    const workspace=new Proxy(known,{get:(value,key)=>key in value?value[key]:()=>undefined});
+    const surface={bind(){},identity(){},status(){},disconnect(){}},hosted=boot(false,true,{reread:true,workspace,surface});
+    await hosted.ui.refresh(true);await settle();assert.deepEqual(hosted.clock.pending(),[],'Without a Topic');
+    await surface.hooks.selectTopic('a'.repeat(64),()=>true);assert.deepEqual(hosted.clock.pending(),[1000],'With one');
+    await surface.hooks.selectTopic(null,()=>true);assert.deepEqual(hosted.clock.pending(),[],'Left');
+    hosted.ui.stop();
   }
   // One read at a time: while one has not come back, none is planned.
   const o=boot(false,true,options);await o.ui.refresh(true);await settle();

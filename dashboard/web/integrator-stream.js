@@ -10,7 +10,7 @@
   const value = factory(node ? require("./gateway-client.js") : root.GatewayClientV1);
   if (node) module.exports = value;
   else root.IntegratorStream = value;
-})(typeof window !== "undefined" ? window : globalThis, ({ status: standing }) => {
+})(typeof window !== "undefined" ? window : globalThis, ({ status: standing, UNDER_WAY }) => {
   const SCHEMA = "daimon.gateway-stream/v1";
   const PAGE = 256;
   // The stream keeps at most 4000 characters of an event's text. The history
@@ -22,7 +22,7 @@
   // How often instructions that can still change are read again, and how many.
   const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
-  const WAITING = new Set(["queued", "submitting", "received", "steering", "retained_unsent"]);
+  const WAITING = new Set([...UNDER_WAY, "retained_unsent"]);
   // Phases that stay labelled after the original stopped waiting.
   const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled", "unknown"]);
   // An original retained unsent until capacity or a usage window allows it.

@@ -15,8 +15,9 @@ window.InteractionLive = (() => {
       if(!active || suspended)return;
       const owned=++generation, selected=new AbortController();controller=selected;
       const current=()=>active && !suspended && generation===owned && controller===selected;
-      // The server sends a heartbeat every15s. Bound a stalled fetch/read without
-      // adding a second poller; a reconnect only invalidates the retained view.
+      // The server sends a heartbeat every15s. Bound a stalled fetch/read;
+      // a reconnect only invalidates the retained view. The page's one poller
+      // is rereader below, and only while a read failed or a message waits.
       const touch=()=>{if(!current())return;clearTimeout(heartbeat);heartbeat=setTimeout(()=>{if(current())selected.abort();},45000);};
       touch();
       try{
@@ -68,8 +69,9 @@ window.InteractionLive = (() => {
   // One whose state never settles is not waited for beyond this.
   const waits=at=>Math.abs(Date.now()-(typeof at==='number'?at:Date.parse(at)))<WAITING_FOR_MS;
   // standing() says how the page's reads are now: {reading, failed, waiting},
-  // or nothing when it has none. Whoever ends a read calls settled(); while
-  // one is under way nothing is added to it, and its own end calls again.
+  // or nothing when it has none. Whoever ends a read, or changes which reads
+  // matter, calls settled(); while one is under way nothing is added to it,
+  // and its own end calls again.
   // A hidden page plans nothing: coming back to it reads by itself.
   function rereader({read,standing,hidden=()=>document.hidden===true}){
     let timer,attempt=0;
@@ -80,8 +82,11 @@ window.InteractionLive = (() => {
       if(!now?.failed)attempt=0;
       if(!now?.failed && !now?.waiting || hidden())return;
       timer=setTimeout(()=>{
-        timer=undefined;if(hidden())return;
-        if(now.failed)attempt++;
+        timer=undefined;
+        // What was planned may be over, or have aged, without any read.
+        const then=standing();
+        if(hidden() || !then || then.reading || !then.failed && !then.waiting)return;
+        if(then.failed)attempt++;
         void read();
       },now.failed?Math.min(RETRY_MS*2**attempt,RETRY_MAX_MS):WAITING_MS);
     }

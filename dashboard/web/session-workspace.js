@@ -234,7 +234,7 @@
     }
     function pinSource(source){return setPin(sourceRow(source));}
     function leave(){historyEpoch++;historyBusy=false;view.hidden=true;timeline.hidden=false;clearHistory();renderSelection();}
-    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;followLatest=true;historyStatus.textContent='';retryHistory.hidden=true;}
+    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;followLatest=true;historyStatus.textContent='';retryHistory.hidden=true;historyFailed=false;tell();}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
@@ -320,7 +320,14 @@
     // (InteractionLive.rereader); onRead says that one ended.
     let listFailed=false,historyFailed=false,entryItems=[];
     const lost=error=>window.InteractionLive?.lost(error)??false,waits=at=>window.InteractionLive?.waits(at)??false;
-    const follow=()=>stream.follow().then(onRead);
+    let telling=false;
+    // Also what the person looks at decides which reads matter: said once the
+    // change is whole, whether or not anything is read for it.
+    function tell(){
+      if(telling)return;telling=true;
+      Promise.resolve().then(()=>{telling=false;onRead();});
+    }
+    const follow=()=>stream.follow().then(tell);
     const unanswered=item=>item.role==='user'&&(item.receipt==='working'||item.receipt==='received')
       &&item.phase!=='taken'&&item.phase!=='carried'&&waits(item.timestamp);
     function standing(){
@@ -374,7 +381,7 @@
         if(error.status===403||error.status===401){
           revoke();
         }else {observeStatusFailure();listFailed=lost(error);}
-      }finally{if(owned===epoch){loading=false;onRead();}}
+      }finally{if(owned===epoch){loading=false;tell();}}
     }
     async function selectHostedTopic(room,nextBinding,maySelect=()=>true){
       if(!hosted||!nextBinding||!maySelect())return null;
@@ -641,7 +648,7 @@
         void stream.initial().then(ready=>{
           if(ready)void stream.backfill();
           else if(expanded&&!expanded.is_entry&&!view.hidden&&!technical&&!activeHistory&&!historyBusy){streamTopic=undefined;void history();}
-          onRead();
+          tell();
         });
       }else if(stream.state==='ready')void follow();
     }
@@ -716,7 +723,7 @@
       else if(followLatest&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
       else if(anchor&&anchor.parentNode===entries)entries.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
       historyScrollTop=entries.scrollTop;
-      onReady(true);
+      onReady(true);tell();
     }
     // Earlier and later windows come from memory; only a topic whose earlier
     // events are not in this page yet reads earlier stream pages.
@@ -853,7 +860,7 @@
         if(owned===historyEpoch){
           historyBusy=false;
           if(refreshAfterRead){refreshAfterRead=false;void history(activeHistory?'after':undefined);}
-          onRead();
+          tell();
         }
       }
     }
