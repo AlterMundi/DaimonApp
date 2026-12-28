@@ -247,7 +247,9 @@ class Native:
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
-        tag = key + '@' + hashlib.sha256(unruled(blocks[0]).encode()).hexdigest()[:16]
+        # Sent again, it can carry the core's note of what came after it.
+        said = re.split(r'\n *\[core: what is quoted here,', unruled(blocks[0]))[0]
+        tag = key + '@' + hashlib.sha256(said.encode()).hexdigest()[:16]
         lock = self.state / 'fixture-once.lock'
         with open(lock, 'a') as f:
             fcntl.flock(f, fcntl.LOCK_EX)
