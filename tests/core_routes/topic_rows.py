@@ -74,7 +74,8 @@ J. a correction is offered to a turn that fails before the harness reads it.
    Proven not read (Codex refuses it, Antigravity was never given it), it runs
    once afterwards. Where nobody can say, because the harness died with it, or
    a Claude out of quota took it and refused it too, it is uncertain: told
-   once, never given again by itself. Nothing ever says it was attended. That
+   once, never given again by itself; where the message before it is, that one
+   quotes it as not known to be read. Nothing ever says it was attended. That
    the Antigravity SDK refuses it as Claude does is assumed, not seen.
 
 usage: topic_rows.py <daimon-test-entry> <daimon-reference-adapter>
@@ -1761,8 +1762,14 @@ def failed_before_reading(route, how, runs):
             return original()['outcome'] in ('settled', 'uncertain')
         wait('its outcome', over, 60)
         time.sleep(2)
-        got = {'outcome': original()['outcome'], 'read': given(x, 'In blue'),
-               'answers': sum(t.startswith('Reply') for t in x.texts('In blue')),
+        if how == 'quota' and not runs:
+            # The message whose turn was refused is given again: it is told of
+            # the correction, and that nobody knows whether that was read.
+            told = re.compile(r'Paint the hull.*\[it is not known whether this one was read\]\n *> In blue, please', re.S)
+            wait('the first message again, told of it', lambda: any(told.search(t) for t in history(x)), 40)
+        whole = '\n'.join(history(x))
+        got = {'outcome': original()['outcome'], 'read': QUOTED.sub('', whole).count('In blue'),
+               'answers': sum(t.startswith('Reply') and 'In blue' in QUOTED.sub('', t) for t in x.texts('In blue')),
                'told unsure': sum('cannot confirm' in t for t in x.texts('In blue')),
                'shown before it was read': sorted(early & {'✍', '👌'})}
         expected = ('settled', 1, 1, 0, []) if runs else ('uncertain', 0, 0, 1, [])
