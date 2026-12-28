@@ -519,6 +519,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            project: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: oid,

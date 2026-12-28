@@ -267,6 +267,7 @@ def crash_after_acceptance():
         wait('the entry died after the receipt', lambda: x.entry.poll() is not None, 30)
         x.restart()
         wait('the open again', lambda: len(published(x)) >= 2, 30)
+        recorded(x)
         (x.root / 'crash').write_text('')
         x.say('Healed')
         wait('the answer', lambda: x.texts('Healed'))

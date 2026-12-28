@@ -164,6 +164,7 @@ fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) {
         question: "is it ready?".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Shared,
+        project: None,
     };
     let reply = call(s, sid, turn, op);
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");

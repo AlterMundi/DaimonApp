@@ -5,15 +5,22 @@
 //! kept or is being written down, gives up a document it finds downloaded
 //! with no receipt yet (only the journal names it then), and refuses the new
 //! settings, and has no operation for a durable publication hold (#1829).
-//! Nothing is written: the core store is read from a private copy, without outputs. What
-//! cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+//! What blocks is read from a private copy of the core store, without outputs.
+//! What cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+//!
+//! It is no read-only probe. Where nothing blocks and the earlier entry needs
+//! something of the requests of projects, it opens the core itself, whose
+//! recovery after a crash is written as at any start, before and apart from
+//! what is then left for that entry in one transaction ([`check`]). Whoever
+//! asks only to tell it adds `--look`, which writes nothing.
 //!
 //! Between two releases that `current` may name ([`STATE`] 1 or later) the
 //! question has two halves, asked by `scripts/topic/start-topic` with the
 //! entry stopped: whether the next one reads this conversation, which it
 //! tries itself (`takes-over`), and whether the one that wrote it left what
 //! the next one would read wrong without an error (`rollback-check --for N`,
-//! N being what the next one says of itself).
+//! N being what the next one says of itself). No launcher opens an earlier one
+//! without a yes to the last: so what is left for it is written here.
 
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
@@ -56,19 +63,33 @@ const NEW_SETTINGS: [&str; 14] = [
 /// without an error. A change that adds to it takes the next number, and its
 /// blocker in [`check`] counts for the ones below that number:
 /// 1. every blocker of [`check`] that names no number;
-/// 2. the pause of everything, which it does not know: it would go on.
-pub(crate) const STATE: u32 = 2;
+/// 2. the pause of everything (#1831), which it does not know: it would go on;
+/// 3. the conversations kept for projects (#1784), whose open work it does not
+///    see.
+pub(crate) const STATE: u32 = PROJECTS;
+/// The first number whose release reads the pause.
+pub(crate) const PAUSES: u32 = 2;
+/// The first number whose release serves the conversations kept for projects.
+pub(crate) const PROJECTS: u32 = 3;
 /// How the blocker of a pause begins.
 const PAUSED: &str = "everything is paused until ";
+/// Ends every other blocker that is over by itself: with one, the entry that
+/// was kept from leaving goes on, and leaves once nothing is open (crossing.rs).
+/// It is in the reason that `start-topic` of whatever release records.
+pub(crate) const GOES_BACK_BY_ITSELF: &str = "it goes back by itself once nothing of that is open";
 
 pub(crate) fn cli(args: &[String]) -> i32 {
+    let (args, only_looks) = match args {
+        [rest @ .., last] if last == "--look" => (rest, true),
+        _ => (args, false),
+    };
     let (path, reads) = match args {
         [path] => (path, 0),
         [path, flag, n] if flag == "--for" && n.parse::<u32>().is_ok() => {
             (path, n.parse().unwrap_or(0))
         }
         _ => {
-            eprintln!("usage: daimon-entry rollback-check <config.json> [--for N]");
+            eprintln!("usage: daimon-entry rollback-check <config.json> [--for N] [--look]");
             return 2;
         }
     };
@@ -76,7 +97,8 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found = check(Path::new(path), reads).and_then(|f| Ok((f, notes(Path::new(path))?)));
+    let found =
+        check(Path::new(path), reads, only_looks).and_then(|f| Ok((f, notes(Path::new(path))?)));
     match found {
         Ok((Found { blockers, until }, notes)) => {
             let ok = blockers.is_empty();
@@ -210,6 +232,8 @@ fn chosen_reads(config: &Config) -> Result<(), Unfit> {
 fn takes_over(path: &Path) -> Result<(), Unfit> {
     let config = read_config(path)?;
     chosen_reads(&config)?;
+    // One whose file is lost is asked again: it opens once that is back.
+    keeps_project(&config, &crate::project::Settings::beside(path)?)?;
     let settings = std::sync::Arc::new(crate::settings::Settings::open(&config.dir)?);
     let launcher = crate::EntryLauncher::of(&config, &settings).map_err(Unfit::Proved)?;
     let release = daimon_core::release::dir();
@@ -275,8 +299,12 @@ fn refused_settings(raw: &Value) -> Vec<String> {
         .filter(|k| raw.get(**k).is_some())
         .map(|key| (*key).to_string())
         .chain((NEW_CORE_SETTINGS.iter().filter(|k| core(k))).map(|key| format!("core.{key}")))
-        .map(|key| format!("remove `{key}` from the configuration"))
+        .map(|key| remove(&key))
         .collect()
+}
+
+fn remove(key: &str) -> String {
+    format!("remove `{key}` from the configuration")
 }
 
 fn configuration(path: &Path) -> Result<(Value, Config), String> {
@@ -317,18 +345,64 @@ pub(crate) struct Found {
 }
 
 /// What keeps an earlier entry, of a release that says `reads` of itself,
-/// from taking over now. The pause is read once, for all that is said of it.
-pub(crate) fn check(path: &Path, reads: u32) -> Result<Found, String> {
+/// from taking over now. With nothing that does, what it needs of the requests
+/// of projects is left for it ([`Core::leave_for_earlier`]): an error where this
+/// entry is not down, or that fails. With `only_looks` nothing is left, and the
+/// entry may run. The pause is read once, for all that is said of it.
+pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, String> {
+    if reads >= STATE {
+        return Ok(Found::default());
+    }
     let paused = paused(path, reads)?;
     let mut blockers = Vec::from_iter(paused.map(|until| {
         let until = daimon_core::engine::people_time(until);
         format!("{PAUSED}{until}: wait for it, or the person sends /resume all")
     }));
+    let (_, config) = configuration(path)?;
+    let view = core_view(&config, &[])?;
+    let owes = view.owes_earlier;
+    blockers.extend(projects(view));
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
+    if owes && blockers.is_empty() && !only_looks {
+        crate::sessions::with_it_down(&config, Duration::ZERO, |core, now, _| {
+            core.leave_for_earlier(now).map_err(|e| e.to_string())
+        })?;
+    }
     let until = paused.filter(|_| blockers.len() == 1);
     Ok(Found { blockers, until })
+}
+
+/// What is open in the conversations kept for projects (#1784): it would
+/// neither run nor answer it. It stays in the store, for the release that
+/// knows it.
+fn projects(view: CoreView) -> Vec<String> {
+    let open = view.projects.into_iter().map(|(id, open)| {
+        format!(
+            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)",
+            open.join("; ")
+        )
+    });
+    let mut said: Vec<String> = open.collect();
+    if !view.told {
+        said.push(format!(
+            "what a conversation kept for a project answered is not given to whoever asked yet, and an earlier entry would not give it; {GOES_BACK_BY_ITSELF}"
+        ));
+    }
+    said
+}
+
+/// Whether these settings are of the project that the conversation has in its
+/// store, which a start would refuse otherwise
+/// ([`daimon_core::Core::set_project`]).
+pub(crate) fn keeps_project(config: &Config, of: &crate::project::Settings) -> Result<(), String> {
+    let has = core_view(config, &[])?.project;
+    daimon_core::project::stays(
+        &config.conversation.id,
+        has.as_deref(),
+        of.project.as_deref(),
+    )
 }
 
 /// Whether `why`, by which the `start-topic` of an earlier release gave one
@@ -343,7 +417,7 @@ pub(crate) fn only_paused(why: &str) -> bool {
 /// nobody serving here: the row says it, and the core only when they last
 /// resumed this conversation.
 fn paused(path: &Path, reads: u32) -> Result<Option<Timestamp>, String> {
-    if reads >= 2 {
+    if reads >= PAUSES {
         return Ok(None);
     }
     let (_, config) = configuration(path)?;
@@ -663,6 +737,14 @@ struct CoreView {
     after_a_cut: Vec<String>,
     /// The person's last Resume here, which a pause from before does not hold.
     resumed: Option<Order>,
+    /// The project it has, or waits for.
+    project: Option<String>,
+    /// What is open in the conversations kept for projects.
+    projects: Vec<(String, Vec<String>)>,
+    /// An earlier entry needs what was not left for it of their requests.
+    owes_earlier: bool,
+    /// Whoever asked them has what they answered.
+    told: bool,
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
@@ -673,6 +755,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
             return Err(format!("{}: a log without its store", store.display()).into());
         }
         return Ok(CoreView {
+            told: true,
             applied: vec![false; keys.len()],
             ..CoreView::default()
         });
@@ -740,7 +823,32 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
             held,
             after_a_cut: after_a_cut.collect(),
             resumed: core.resumed_last(&home),
+            project: {
+                let stands = core.project_stands(&home);
+                stands.project.or(stands.wanted)
+            },
+            projects: (core.projects_begun().into_iter())
+                .map(|(id, open)| (id.0, open))
+                .collect(),
+            owes_earlier: core.owes_earlier(),
+            told: told(config, &core)?,
         })
+    })
+}
+
+/// Whether whoever asked the conversations kept for projects has the answers,
+/// found in a copy of the ledger. Only where there is such a conversation.
+fn told(config: &Config, core: &Core) -> Result<bool, String> {
+    let home = daimon_core::ids::ConversationId::new(&config.conversation.id);
+    if core.projects_of(&home).is_empty() {
+        return Ok(true);
+    }
+    let ledger = &config.flag_store;
+    snapshot(ledger, JOURNAL, false, |copy| {
+        let copy = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        let copy = crate::Flag(std::sync::Mutex::new(copy));
+        crate::ledger::projects_told(core, home.as_str(), &copy)
+            .ok_or_else(|| format!("{}: what was answered cannot be read", ledger.display()))
     })
 }
 

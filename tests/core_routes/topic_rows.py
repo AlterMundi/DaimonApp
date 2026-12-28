@@ -551,6 +551,9 @@ def controller(route):
             assert (o['author']['id'], o['author']['name']) == (alpha.key, 'Alpha'), o
             wait('the return', lambda: returned(alpha), 30)
             assert len(answers(alpha, 'Beta')) == 1, answers(alpha, 'Beta')
+            # Said during the turn of the return, it is steered into that one,
+            # where the fixture calls no tool.
+            wait('the end of the turn of the return', lambda: answers(alpha, 'Beta')[0]['outcome'] == 'settled', 30)
             alpha.say('Keep at it [fixture:goal=Finish the plan]')
             goal = wait('its own goal', lambda: next(
                 (g for g in alpha.observe()['goals'] if g['objective'] == 'Finish the plan'), None))

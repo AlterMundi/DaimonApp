@@ -24,6 +24,8 @@ def guard():
     at = os.environ.get('OWN_MANAGER')
     if not at or os.environ.get('XDG_RUNTIME_DIR') != f'{at}/run':
         sys.exit('refused: this test needs a systemd manager of its own (tests/own_manager.py)')
+    if f'XDG_RUNTIME_DIR={at}/run' not in ctl('show-environment').stdout.splitlines():
+        sys.exit('refused: the units of this manager would speak with another one')
     group, said = ctl('show', '-p', 'ControlGroup', '--value'), ctl('list-units', '--all', '--plain', '--no-legend', '*daimon-*')
     if group.returncode or said.returncode or not group.stdout.strip().endswith('/manager') or said.stdout.strip():
         sys.exit(f'refused: the systemd manager here is not one of the tests, or has units of Topics: {group.stdout}{said.stdout}{said.stderr}')
@@ -55,6 +57,8 @@ def inside(command):
         home.mkdir()
         (run / 'systemd/user/basic.target').write_text('[Unit]\nDescription=Its bus, and nothing else of the host\nRequires=dbus.socket\nAfter=dbus.socket\n')
         env = {**{k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'SYSTEMD_', 'NOTIFY_', 'LISTEN_', 'MEMORY_PRESSURE_'))},
+               # Its units get this environment and not the one of the host (/etc/environment), whose XDG_RUNTIME_DIR takes them to its manager.
+               'SYSTEMD_ENVIRONMENT_GENERATOR_PATH': f'{at}/none',
                'OWN_MANAGER': at, 'HOME': str(home), 'XDG_RUNTIME_DIR': str(run), 'DBUS_SESSION_BUS_ADDRESS': f'unix:path={run}/bus'}
         with open(pathlib.Path(at, 'manager.log'), 'w+') as log:
             manager = subprocess.Popen(['/bin/sh', '-c', f'echo $$ >{scope}/manager/cgroup.procs && exec /usr/lib/systemd/systemd --user --unit=basic.target'],

@@ -18,6 +18,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::de::DeserializeOwned;
 
 use crate::contract::{HistoryAsk, PairedHuman};
+use crate::engine::{APART, STANDS};
 use crate::events::{CoreEvent, EventKind};
 use crate::ids::{ConversationId, HumanId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::margin;
@@ -58,6 +59,8 @@ pub struct Reader {
     pub named: bool,
     /// The turn that runs: a search leaves its own messages out.
     pub live: Option<TurnId>,
+    /// It is kept for a project, so its documents are stored apart.
+    pub apart: bool,
 }
 
 /// One read, ready to be done off the core's thread.
@@ -168,6 +171,8 @@ struct Ran {
     cut: Option<&'static str>,
     parts: Vec<(String, Option<Audience>)>,
     originals: Vec<OriginalId>,
+    /// The project it worked for, if any.
+    project: Option<String>,
 }
 
 /// Who may read a fragment.
@@ -273,7 +278,15 @@ impl<'a> Record<'a> {
         Ok(r)
     }
 
-    /// Every document of a kind, the newest first, while there is time.
+    /// The other kind its documents of this one are under. A project's
+    /// conversation has both: what it sends outside is with everybody's.
+    fn apart(&self, kind: &str) -> Option<&'static str> {
+        let of = APART.iter().find(|(k, _)| self.reader.apart && *k == kind);
+        of.map(|(_, apart)| *apart)
+    }
+
+    /// Every document of a kind, the newest first, while there is time. What
+    /// only stands for a request of a project is of nobody's record.
     fn each<T: DeserializeOwned>(
         &mut self,
         kind: &str,
@@ -281,8 +294,8 @@ impl<'a> Record<'a> {
     ) -> Result<(), rusqlite::Error> {
         let mut all = self
             .conn
-            .prepare("SELECT body FROM docs WHERE kind = ?1 ORDER BY id DESC")?;
-        let mut rows = all.query(params![kind])?;
+            .prepare("SELECT body FROM docs WHERE kind IN (?1, ?2) AND id NOT LIKE '%' || ?3 ORDER BY id DESC")?;
+        let mut rows = all.query(params![kind, self.apart(kind), STANDS])?;
         while let Some(row) = rows.next()? {
             if Instant::now() >= self.until {
                 self.cut = true;
@@ -508,9 +521,9 @@ impl<'a> Record<'a> {
 
     fn head_of(&self, f: &Fragment) -> String {
         let turn = f.turn.as_ref();
-        let session = turn.and_then(|t| self.turns.get(t)).map(|t| &t.session);
-        let place = match (session, turn) {
-            (Some(s), Some(t)) => format!(" [session {s}, turn {t}]"),
+        let ran = turn.and_then(|t| self.turns.get(t));
+        let place = match (ran, turn) {
+            (Some(r), Some(t)) => format!(" [session {}, turn {t}{}]", r.session, r.of_project()),
             _ => " [in no turn]".into(),
         };
         let at = when(f.at);
@@ -572,6 +585,11 @@ impl<'a> Record<'a> {
                     let _ = write!(out, ", {n} turns, from {} to {}", when(*a), when(*b));
                 }
                 None => out.push_str(", no turn"),
+            }
+            // A session is of the project of its turns (ADR 0013).
+            let mut of = self.turns.values().filter(|t| t.session == s.id);
+            if let Some(ran) = of.find(|t| t.project.is_some()) {
+                out.push_str(&ran.of_project());
             }
             out.push_str(".\n");
             let previous = all.iter().find(|p| p.revision < s.revision);
@@ -672,9 +690,13 @@ impl<'a> Record<'a> {
     fn told(&self, since: Option<Timestamp>, until: Option<Timestamp>) -> Option<String> {
         let mut all = self
             .conn
-            .prepare("SELECT body FROM docs WHERE kind = 'delivery' AND body LIKE '%Reason: %' ORDER BY id DESC")
+            .prepare("SELECT body FROM docs WHERE kind IN ('delivery', ?1) AND body LIKE '%Reason: %' ORDER BY id DESC")
             .ok()?;
-        let rows = all.query_map([], |row| row.get::<_, String>(0)).ok()?;
+        let rows = all
+            .query_map(params![self.apart("delivery")], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok()?;
         rows.flatten()
             .filter_map(|b| serde_json::from_str::<Delivery>(&b).ok())
             .filter(|d| d.kind == DeliveryKind::Notice)
@@ -759,7 +781,17 @@ impl Ran {
             cut,
             parts: parts.into_iter().map(|p| (p.text, p.audience)).collect(),
             originals: t.originals,
+            project: t.project.map(|p| p.id),
         }
+    }
+
+    /// Whose work it was, to go on a line. A conversation can be given
+    /// another project, and what it did for the one before is still read.
+    fn of_project(&self) -> String {
+        let of = self.project.as_deref();
+        of.map_or_else(String::new, |p| {
+            format!(", for project {}", margin::name(p))
+        })
     }
 
     /// What it wrote, where nothing of it went out as an answer. A part that

@@ -70,6 +70,7 @@ fn directed() -> (Sim, Arc<Files>, SessionId, TurnId) {
         call: RequestId::new("k1"),
         turn: Some(turn.clone()),
         op: ControllerOp::Consult {
+            project: None,
             to: c("c2"),
             question: "judge it".into(),
             scope: ConsultScope::Conversation,

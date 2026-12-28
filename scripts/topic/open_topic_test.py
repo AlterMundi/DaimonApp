@@ -186,6 +186,20 @@ class Case(unittest.TestCase):
                                                     '--env', f'HOME={self.model}/login/home', '--env', f'GONE={at}/gone'])
         self.assertEqual((entry['dir'], entry['conversation']['id']), (f'{at}/core', '100:60'))
 
+    def test_the_settings_of_projects_go_in_their_own_file_as_the_model_has_them(self):
+        theirs, at = self.model / 'projects.json', self.at()
+        theirs.write_text('{"projects_registry": "/p.json", "project": "a"}')
+        host = self.host()
+        host.conf['drop'] = ['project']
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertEqual(json.loads((at / 'projects.json.next').read_text()), {'projects_registry': '/p.json'})
+        self.assertNotIn('projects_registry', (at / 'entry.json.next').read_text())
+        # It did not open, and the model has none now.
+        (at / 'projects.json').write_text('{}')
+        theirs.unlink()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertFalse(list(at.glob('projects.json*')))
+
     def test_a_model_whose_files_name_it_in_another_way_opens_nothing(self):
         (self.model / 'mcp-servers.codex.json').write_text('{"mcpServers": {"x": {"env": {"TOPIC": "77001"}}}}')
         with self.assertRaises(open_topic.Refused):

@@ -1,7 +1,9 @@
 //! The person pauses everything for a time. The order is one, at the door of
 //! the host; each entry reads it and gives it here to the conversation it
 //! serves. It is no Stop: it ends by its date, also where nobody is there to
-//! end it, and it takes nothing back.
+//! end it, and it takes nothing back. The conversations it keeps for projects
+//! have no order of their own: each reads the one of the main conversation,
+//! and is cut, rested and let go by itself.
 //!
 //! Until then the turn that runs is cut, and so is what the harness runs by
 //! itself (`super::halt`), and nothing begins or goes on by itself. What the
@@ -28,6 +30,9 @@ use crate::model::{
 
 /// How much earlier than the order a clock may read, corrected as it runs.
 const CLOCK_SLIPS_MS: u64 = 60_000;
+
+/// Of a harness that is held and has no way to say what it runs.
+const NOT_SAID: &str = "not known whether its harness runs something by itself";
 
 /// How long a conversation stood paused between two moments, in milliseconds;
 /// `None`: it cannot be known now.
@@ -58,8 +63,10 @@ pub enum Paused {
     },
     /// It answers what the person wrote after the order.
     Answering {
-        /// What its harness runs in the background, subagents too, by name:
-        /// let go for the person, it is not asked to end that.
+        /// What goes on in the background, by name. Of one let go for the
+        /// person, all that its harness runs, subagents too: it is not asked to
+        /// end that. Of one still held (a project's), what its end left, and
+        /// where its harness cannot say it, that this is not known.
         background: Vec<String>,
     },
     /// The person took it out, by a Resume here.
@@ -88,7 +95,7 @@ impl Core {
     /// How long a clock of this conversation that began at `since` stood still.
     pub(crate) fn stood(&self, id: &ConversationId, since: Timestamp) -> Option<u64> {
         let ask = self.paused_ms.as_ref();
-        ask.map_or(Some(0), |ask| ask(id, since, self.now))
+        ask.map_or(Some(0), |ask| ask(&self.address_of(id), since, self.now))
     }
 
     /// Whether a date that was set at `since` came, without the time that the
@@ -139,24 +146,27 @@ impl Core {
         if !self.paused(conversation) {
             return; // They resumed it after they ordered this.
         }
-        self.cancel_checks(conversation);
-        if let Some(t) = self.live_turn_of(conversation) {
+        for id in self.family(conversation) {
+            self.cancel_checks(&id);
+            let Some(t) = self.live_turn_of(&id) else {
+                continue;
+            };
             // The order was read late, and this answers what came after it.
             let mut given = t.originals.iter().filter_map(|o| self.original(o).ok());
             if t.kind == TurnKind::Originals
                 && !t.originals.is_empty()
                 && given.all(|o| self.after_order(&o, order))
             {
-                self.freed(conversation);
-            } else {
-                self.request_interrupt(&t, InterruptReason::Hold);
-                // One that a Stop or its deadline ends keeps that end.
-                let live = self.state.turns.get(&t.id).filter(|t| t.is_live());
-                if let Some(mut t) = live.cloned() {
-                    t.for_pause = true;
-                    told |= t.cut_by_pause() && t.state != TurnState::Preparing;
-                    self.put_turn(t);
-                }
+                self.freed(&id);
+                continue;
+            }
+            self.request_interrupt(&t, InterruptReason::Hold);
+            // One that a Stop or its deadline ends keeps that end.
+            let live = self.state.turns.get(&t.id).filter(|t| t.is_live());
+            if let Some(mut t) = live.cloned() {
+                t.for_pause = true;
+                told |= t.cut_by_pause() && t.state != TurnState::Preparing;
+                self.put_turn(t);
             }
         }
         if told {
@@ -194,10 +204,11 @@ impl Core {
     }
 
     fn change_pause(&mut self, id: &ConversationId, change: impl FnOnce(&mut PauseRecord)) {
-        let pause = self.state.conversations.get(id);
+        let main = self.address_of(id);
+        let pause = self.state.conversations.get(&main);
         if let Some(mut pause) = pause.and_then(|c| c.pause.clone()) {
             change(&mut pause);
-            self.put_pause(id, Some(pause));
+            self.put_pause(&main, Some(pause));
         }
     }
 
@@ -205,9 +216,9 @@ impl Core {
     /// over, nor one ordered before the person resumed it here.
     #[must_use]
     pub fn pause_of(&self, conversation: &ConversationId) -> Option<&PauseRecord> {
-        let conv = self.state.conversations.get(conversation)?;
-        let pause = conv.pause.as_ref()?;
-        let held = !over(pause.since, pause.until, self.now) && conv.resumed < Some(pause.order);
+        let main = self.main_of(conversation)?;
+        let pause = main.pause.as_ref()?;
+        let held = !over(pause.since, pause.until, self.now) && main.resumed < Some(pause.order);
         held.then_some(pause)
     }
 
@@ -220,7 +231,7 @@ impl Core {
     /// The person's last Resume here.
     #[must_use]
     pub fn resumed_last(&self, conversation: &ConversationId) -> Option<Order> {
-        self.state.conversations.get(conversation)?.resumed
+        self.main_of(conversation)?.resumed
     }
 
     /// The person resumes the conversation, by a message of `asked`, or now.
@@ -264,8 +275,7 @@ impl Core {
     /// each time it is to be, also after its turn was withdrawn or refused.
     pub(crate) fn gate(&self, o: &Original) -> Gate {
         let cut = self.cut_of(o);
-        let conv = self.state.conversations.get(&o.conversation);
-        let fence = conv.and_then(|c| c.fence);
+        let fence = self.main_of(&o.conversation).and_then(|c| c.fence);
         let waits = |p: &PauseRecord| cut.is_some() || !self.after_order(o, p.order);
         if cut.is_some_and(|t| made_as(t.id.as_str()) <= fence) {
             Gate::Over
@@ -328,11 +338,24 @@ impl Core {
         self.change_pause(id, |p| p.freed.push(id.clone()));
     }
 
-    /// A worker that ended for a Stop or a pause begins again; whether it had.
-    pub(crate) fn worker_again(&mut self, id: &ConversationId) -> bool {
+    /// The workers that ended for a Stop or a pause begin again, a project's
+    /// once it has work; whether the one of this conversation did.
+    pub(crate) fn workers_again(&mut self, conversation: &ConversationId) -> bool {
+        for child in self.children_of(conversation) {
+            let child = self.state.conversations.get(&child);
+            if let Some(sid) = child.and_then(|c| c.session.clone()) {
+                self.ended_by_stop.remove(&sid);
+            }
+        }
+        self.worker_again(conversation)
+    }
+
+    /// The same for one of them.
+    fn worker_again(&mut self, id: &ConversationId) -> bool {
         let conv = self.state.conversations.get(id);
         let ended = conv.and_then(|c| c.session.clone());
         let again = ended.is_some_and(|sid| self.ended_by_stop.remove(&sid));
+        let again = again && !self.state.is_child(id);
         if again {
             self.restart_worker(id);
         }
@@ -365,12 +388,14 @@ impl Core {
 
     /// Out of the pause: the conversation goes on, unless it is stopped.
     fn out_of_pause(&mut self, conversation: &ConversationId) {
-        if self.live_turn_of(conversation).is_none() {
-            // No stop hook asks for a step that was cut or refused.
-            self.arm_resume(conversation);
+        for id in self.family(conversation) {
+            if self.live_turn_of(&id).is_none() {
+                // No stop hook asks for a step that was cut or refused.
+                self.arm_resume(&id);
+            }
         }
         if !self.stopped(conversation) {
-            self.worker_again(conversation);
+            self.workers_again(conversation);
         }
     }
 
@@ -384,25 +409,41 @@ impl Core {
     /// How the conversation stands in the pause; `None`: there is none.
     #[must_use]
     pub fn pause_state(&self, conversation: &ConversationId) -> Option<Paused> {
-        let conv = self.state.conversations.get(conversation)?;
         let Some(pause) = self.pause_of(conversation) else {
-            let order = conv.pause.as_ref()?.order;
-            return (conv.resumed >= Some(order)).then_some(Paused::Lifted);
+            let main = self.main_of(conversation)?;
+            let order = main.pause.as_ref()?.order;
+            return (main.resumed >= Some(order)).then_some(Paused::Lifted);
         };
         // A Stop here holds also what was let go.
-        let freed = pause.freed.contains(conversation) && !self.must_rest(conversation);
-        if !freed && self.may_run(conversation) {
-            return Some(Paused::Stopping(self.waits_for(conversation)));
+        let freed = |id: &&ConversationId| !self.must_rest(id) && pause.freed.contains(id);
+        let family = self.family(conversation);
+        let mut runs = family.iter().filter(|id| self.may_run(id));
+        if let Some(id) = runs.find(|id| !freed(id)) {
+            return Some(Paused::Stopping(self.of_project(id, self.waits_for(id))));
         }
-        if !freed {
+        if !family.iter().any(|id| freed(&id)) {
             let (background, mute) = self.goes_on_after(conversation);
             return Some(Paused::Stopped { background, mute });
         }
-        let link = conv.session.as_ref().and_then(|s| self.links.get(s));
-        let tasks = link.and_then(|l| l.background.as_ref());
-        Some(Paused::Answering {
-            background: tasks.cloned().unwrap_or_default(),
-        })
+        let runs = |id: &ConversationId| {
+            let conv = self.state.conversations.get(id)?;
+            let link = self.links.get(conv.session.as_ref()?)?;
+            let tasks = link.background.iter().flatten().cloned();
+            Some(tasks.map(|t| self.of_project(id, t)).collect::<Vec<_>>())
+        };
+        // Each of its own source, once; nobody is let go to be asked.
+        let background = family.iter().flat_map(|id| {
+            if freed(&id) {
+                return runs(id).unwrap_or_default();
+            }
+            let (mut left, mute) = self.goes_on_in(id);
+            if mute {
+                left.push(self.of_project(id, NOT_SAID.into()));
+            }
+            left
+        });
+        let background = background.collect();
+        Some(Paused::Answering { background })
     }
 
     fn pause_event(&mut self, change: &str) {

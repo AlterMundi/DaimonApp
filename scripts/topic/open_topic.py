@@ -34,7 +34,7 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
   old_store    its store, read only: the requests it keeps for a Topic, and what scripts/topic_acceptance.py reads
                A new Topic is on the harness of that model, which has to be the one that the owner gives new Topics (`new_topic_harness` of
                the gateway.toml, codex without it): with another they open all the same, and there is an alert until both say the same
-  drop         settings of the model that a new Topic does not get (entry.json keys), [] by default
+  drop         settings of the model that a new Topic does not get (keys of entry.json and projects.json), [] by default
   memory_gb    memory that has to stay available for the rest of the machine (10), and
   disk_gb      free disk (55)
   topic_gb     memory that one Topic is taken to need (2): more than those at rest use, and never what a heavy job of one of them uses
@@ -374,6 +374,11 @@ class Host:
                 for i, v in enumerate(shared):
                     t = t.replace(f'\0{i}\0', v)
                 text[f] = t
+            # The settings of projects (entry.json would be refused by a release before them): of the model too, and none where it has none.
+            for f in at.glob('projects.json*'):
+                f.unlink()
+            if (theirs := like.at / 'projects.json').exists():
+                text['projects.json'] = json.dumps({k: v for k, v in json.loads(theirs.read_text()).items() if k not in self.conf['drop']}, indent=2) + '\n'
             for secret in ('relay.secret', 'control.secret'):
                 if not (at / secret).exists():
                     private(at / secret, secrets.token_urlsafe(32) + '\n')

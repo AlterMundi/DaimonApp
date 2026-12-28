@@ -585,6 +585,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             bound_after: None,
             restorations: Vec::new(),
             not_restored: None,
+            guide: None,
+            lost: false,
         },
     )?;
     put(
@@ -609,6 +611,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             bound_after: None,
             restorations: Vec::new(),
             not_restored: None,
+            guide: None,
+            lost: false,
         },
     )?;
     let workspace = session_row
@@ -755,6 +759,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             envelope: Some(SurfaceEnvelope::telegram(&payload)),
             again: None,
             commission: None,
+            project: None,
         };
         put(&mut docs, "original", &id.0, &o)?;
     }
@@ -1518,6 +1523,7 @@ fn original(
         envelope: None,
         again: None,
         commission: None,
+        project: None,
     })
 }
 
@@ -1712,6 +1718,8 @@ fn carry_more(
             depth: 0,
             stopped_early: None,
             commission: None,
+            project: None,
+            left_at: None,
             withdrawn: false,
             goal_change: None,
             goal_ask: None,

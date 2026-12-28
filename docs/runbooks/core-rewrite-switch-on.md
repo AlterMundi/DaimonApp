@@ -188,7 +188,7 @@ Going back to a release earlier than #1844 (entry and relay together):
 2. Remove `max_file_bytes` and `incoming_max_bytes` from entry.json (the earlier
    entry refuses them), keeping a copy of the file.
 3. Run `daimon-entry rollback-check $ST/entry.json` from this release. It
-   writes nothing (it reads a private copy of the store) and must answer
+   reads what blocks from a private copy of the store and must answer
    `{"ok":true,...}`: no original that waits (an uncertain one included)
    carries a kept file, no receipt of this release waits (a file downloaded
    and not yet decided, being written down, or kept), and no media item of
@@ -197,7 +197,12 @@ Going back to a release earlier than #1844 (entry and relay together):
    first receipt only the journal names a downloaded file. Each store (the
    journal, then the core) is opened read-only and snapshotted through SQLite
    in one read transaction, its log included, so a checkpoint meanwhile hides
-   nothing; it is never initialized, and nothing is claimed or confirmed. What
+   nothing; it is never initialized, and nothing is claimed or confirmed. It is
+   no read-only probe, though: where nothing blocks and the earlier entry needs
+   something of the requests of projects, it opens the core itself, which first
+   writes its normal recovery after a crash, as at any start, and then leaves
+   that for the earlier entry in a transaction of its own. With `--look` it
+   only answers, and writes nothing. What
    it cannot inspect (an empty, unrelated or incomplete store, or a core log
    without its store) is an error, never a pass. A durable publication hold
    in `publications.sqlite` (#1829) also blocks: an earlier entry neither
