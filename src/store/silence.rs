@@ -11,6 +11,17 @@ pub(crate) fn human_channel(channel: &str) -> bool {
     channel == "conversation" || channel == "telegram" || channel.starts_with("telegram:")
 }
 
+/// The instruction `i` of the source `s` that the owner may settle: a
+/// person's, that ended without being taken and without a status.
+fn settleable() -> String {
+    format!(
+        "{HUMAN_CHANNEL} AND i.phase IN ('retained_unsent','uncertain','rejected')
+           AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
+           AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
+           AND NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=i.id)"
+    )
+}
+
 fn settled_on(conn: &Connection, instruction: &str, human: i64) -> Result<Option<(String, i64)>> {
     Ok(conn
         .query_row(
@@ -645,7 +656,9 @@ impl Store {
     /// silent: its reactions there (👀, then ✍) already show it, so the topic
     /// gets no text notice quoting it. It is listed again if it is retained,
     /// uncertain or rejected. An original relayed from another conversation
-    /// keeps its notice where the human wrote it.
+    /// keeps its notice where the human wrote it. Nor does one that the crossing
+    /// to the new core found begun get a line: the crossing tells the person of
+    /// it. That it did is not known here, so it stays counted until settled.
     pub(crate) fn silent_originals(
         &self,
         human: i64,
@@ -665,6 +678,7 @@ impl Store {
                AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
                AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
                AND NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=i.id)
+               AND NOT (?5 AND json_type(i.doc,'$.moved') IS NOT NULL)
                AND NOT (?5 AND i.phase IN ('queued','submitting','steering')
                  AND json_extract(i.doc,'$.origin.chat_id')=json_extract(i.doc,'$.target.chat_id')
                  AND COALESCE(json_extract(i.doc,'$.origin.thread_id'),0)
@@ -807,10 +821,8 @@ impl Store {
                 "INSERT OR IGNORE INTO original_silence_settled(instruction,human_id,reason,at)
                  SELECT i.id,s.human_id,?3,?4
                  FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
-                 WHERE i.id=?1 AND s.human_id=?2 AND {HUMAN_CHANNEL}
-                   AND i.phase IN ('retained_unsent','uncertain','rejected')
-                   AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
-                   AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)"
+                 WHERE i.id=?1 AND s.human_id=?2 AND {}",
+                settleable()
             ),
             params![instruction, human, reason, now],
         )? == 1;
@@ -820,6 +832,36 @@ impl Store {
             json!({"instruction": instruction, "settled": settled, "reason": reason,
             "settled_at": at, "resent": false}),
         )
+    }
+
+    /// The oldest originals the owner may settle, without their text. `crossing`
+    /// names the move that took one: its own record says whether the person was
+    /// told. Settling some shows the next.
+    pub(crate) fn silent_settleable(&self, human: i64, limit: usize) -> Result<Vec<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let cutoff = conn
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [CUTOFF_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let mut q = conn.prepare(&format!(
+            "SELECT i.id,json_extract(i.doc,'$.target.thread_id'),i.phase,s.created_at,
+                    json_extract(i.doc,'$.moved.act')
+             FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
+             WHERE s.human_id=?1 AND julianday(s.created_at)>=julianday(?2) AND {}
+             ORDER BY s.created_at,i.rowid LIMIT ?3",
+            settleable()
+        ))?;
+        let rows = q.query_map(params![human, cutoff, limit as i64], |r| {
+            Ok(
+                json!({"instruction": r.get::<_, String>(0)?, "topic": r.get::<_, Option<i64>>(1)?,
+                "phase": r.get::<_, String>(2)?, "captured_at": r.get::<_, String>(3)?,
+                "crossing": r.get::<_, Option<String>>(4)?}),
+            )
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Why the owner settled one original without a status, and when.
@@ -832,7 +874,9 @@ impl Store {
         settled_on(&conn, instruction, human)
     }
 
-    /// Durable claim that one original's status is (being) made visible.
+    /// Durable claim that one original's status is (being) made visible. Lost
+    /// for one that the owner settled, or that a crossing took, since it was
+    /// found silent.
     pub(crate) fn original_status_claim(
         &self,
         instruction: &str,
@@ -842,7 +886,11 @@ impl Store {
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
-            "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at) VALUES(?1,?2,?3,?4)",
+            "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
+             SELECT ?1,?2,?3,?4
+             WHERE NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=?1)
+               AND NOT EXISTS(SELECT 1 FROM interaction_instructions i
+                 WHERE i.id=?1 AND json_type(i.doc,'$.moved') IS NOT NULL)",
             params![instruction, human, kind, now],
         )? == 1)
     }
@@ -1236,6 +1284,46 @@ mod tests {
         assert!(status.get("supervision").is_none());
         assert_eq!(status["silence_settled"]["at"], 5);
         assert_eq!(status["incorporation"]["phase"], "rejected");
+        // Found silent, then settled: its claim is lost, and no line goes out.
+        assert_eq!(lines(&since)?, ["recent"]);
+        add("raced", "telegram:123", "retained_unsent", ago(1))?;
+        assert_eq!(lines(&since)?, ["recent", "raced"]);
+        store.silent_settle(100, "raced", "read", 5)?;
+        assert!(!store.original_status_claim("raced", 100, "retained", 6)?);
+        assert_eq!(store.original_status("raced")?, None);
+        // One that a crossing found begun: the crossing tells the person, and
+        // whether it did is for the owner to say. Its move undone, it is like any other.
+        add("cut", "telegram:123", "uncertain", ago(1))?;
+        let cut = |set: &str| -> Result<()> {
+            store.conn.lock().unwrap().execute(
+                &format!("UPDATE interaction_instructions SET doc={set} WHERE id='cut'"),
+                [],
+            )?;
+            Ok(())
+        };
+        cut("json_set(doc,'$.moved',json_object('act','m1','at',1,'as','cut'))")?;
+        assert_eq!(lines(&since)?, ["recent"]);
+        assert!(!store.original_status_claim("cut", 100, "uncertain", 6)?);
+        assert_eq!(counted()?, 34);
+        cut("json_remove(doc,'$.moved')")?;
+        assert_eq!(lines(&since)?, ["recent", "cut"]);
+        cut("json_set(doc,'$.moved',json_object('act','m1','at',1,'as','cut'))")?;
+        // What waits to be sent does not hide what can be settled.
+        for n in 0..70 {
+            add(&format!("waits-{n}"), "telegram:123", "queued", ago(600))?;
+        }
+        store.supervision_cutoff()?;
+        store.conn.lock().unwrap().execute(
+            "UPDATE bot_state SET value=?2 WHERE key=?1",
+            params![CUTOFF_KEY, cutoff],
+        )?;
+        let all = store.silent_settleable(100, 64)?;
+        assert_eq!(all.len(), 33);
+        assert_eq!(all[0]["instruction"], "old-1");
+        assert_eq!(all[32]["instruction"], "cut");
+        assert_eq!(all[32]["crossing"], "m1");
+        store.silent_settle(100, "cut", "Told by the crossing m1", 7)?;
+        assert_eq!(store.silent_settleable(100, 64)?.len(), 32);
         // One already told needs no settling.
         assert!(store.original_status_claim("recent", 100, "retained", 7)?);
         assert!(store.silent_settle(100, "recent", "read", 8).is_err());

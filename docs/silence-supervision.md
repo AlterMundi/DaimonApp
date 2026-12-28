@@ -35,7 +35,14 @@ the owner, on the owner socket, with a reason:
 It stops counting; nothing is sent, its delivery stays as it is and no status is
 recorded as shown. `input delivery` gives the reason and the time under
 `silence_settled`. One that is unknown, on its way, served or already told is
-refused; a repeat keeps the first reason. Age never settles one.
+refused; a repeat keeps the first reason. Age never settles one. The list gives
+the oldest 64 that can be settled.
+
+One that the crossing of its topic to the new core found begun gets no line
+here: the crossing tells the person of it. The Gateway does not know whether
+that text arrived, so it stays counted, and the list names its `crossing`. The
+owner reads `said.left` in that move's `move.json` and settles it: told, or
+answered by hand when it says `unknown`.
 
 Until 28 December 2026 enough inputs between sessions hid the person's messages
 from the supervisor. What it had missed until a day before its first start with
