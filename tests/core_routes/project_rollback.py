@@ -101,7 +101,7 @@ def kept_there_and_back(old, route):
         kept.holds(judge)
         kept.close(judge, 'for the earlier one')
         configure(judge, old, route)
-        assert not [b for b in kept.check(judge) if 'project' in b], kept.check(judge)
+        assert kept.check(judge, 1) == [] and kept.left(judge)
         start(judge, old)
         judge.say('Third [fixture:reply=three]')
         wait('its own answer', lambda: 'three' in given(judge), 60)
@@ -132,7 +132,7 @@ def stopped_there_and_back(old, route):
         def release(program_dir):
             stop(judge)
             if program_dir is old:
-                assert not [b for b in kept.check(judge) if 'kept for one project' in b], kept.check(judge)
+                assert kept.check(judge, 1) == [] and kept.left(judge)
             configure(judge, program_dir, route)
             start(judge, program_dir)
 
