@@ -2608,16 +2608,6 @@ pub struct Conversation {
     /// the entry: a renewed session, or the next start, may be what ends it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told_closed: bool,
-    /// The process, by its number and start, that it was told of too that its
-    /// end loses an answer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub told_unwritten: Option<(u32, u64)>,
-    /// The processes that had a session of it and said that they have an answer
-    /// they could not write, by number and start. Each is kept until it says
-    /// otherwise itself: also where it answers no more, after a restart, and
-    /// once another session opened. One that is gone is never asked for again.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unwritten: Vec<(u32, u64)>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

@@ -180,13 +180,9 @@ impl Core {
                 let link = self.links.entry(sid.clone()).or_default();
                 link.gave_up = !waits;
                 let again = std::mem::replace(&mut link.failed, true) && holder.is_some();
-                let holder = holder.map(|h| self.known_of(sid, h));
                 self.failures.entry(sid.clone()).or_default().holder = holder;
-                if again {
-                    // The same worker waits on: no other try failed.
-                    let f = self.failures.get(sid).cloned().unwrap_or_default();
-                    self.tell_closed(sid, &reason, &f, 2);
-                } else {
+                // The same worker waits on: no other try failed.
+                if !again {
                     self.did_not_open(sid, &reason);
                 }
                 if let Some(f) = self.failures.get_mut(sid) {
@@ -1656,45 +1652,12 @@ impl Core {
         f.account = false;
         let wait = self.backoff(f.count);
         f.retry_at = Some(self.now.plus(wait));
-        self.tell_closed(sid, reason, &f, tell_from);
-        self.failures.insert(sid.clone(), f);
-    }
-
-    /// That process with what is known of it, which is kept with the
-    /// conversation ([`crate::lease::known_unwritten`]).
-    fn known_of(&mut self, sid: &SessionId, mut by: Holder) -> Holder {
-        let of = self.state.sessions.get(sid);
-        let Some(c) = of.and_then(|s| self.state.conversations.get(&s.conversation)) else {
-            return by;
-        };
-        let this = (by.pid, by.start);
-        let had = c.unwritten.contains(&this);
-        by.unwritten = crate::lease::known_unwritten(by.unwritten, had);
-        if (by.unwritten == Some(true)) != had {
-            let mut c = c.clone();
-            if had {
-                c.unwritten.retain(|p| *p != this);
-            } else {
-                c.unwritten.push(this);
-            }
-            self.put_conversation(c);
-        }
-        by
-    }
-
-    /// Tells its human, from failure `tell_from` on, that the session does not
-    /// open: once, and once more when it turns out that an end loses an answer.
-    fn tell_closed(&mut self, sid: &SessionId, reason: &str, f: &Failures, tell_from: u32) {
         let reason: String = reason.chars().take(200).collect();
         let project = |id| self.project_of(id).filter(|_| self.state.is_child(id));
-        // Told before to end it, its person is told once more when that turns
-        // out to lose an answer.
-        let loses = f.holder.as_ref().filter(|h| h.unwritten == Some(true));
-        let loses = loses.map(|h| (h.pid, h.start));
         if f.count >= tell_from
             && let Some(s) = self.state.sessions.get(sid)
             && let Some(mut c) = self.state.conversations.get(&s.conversation).cloned()
-            && (!c.told_closed || loses.is_some() && loses != c.told_unwritten)
+            && !c.told_closed
             && let text = f.holder.as_ref().map_or_else(
                 || does_not_open(&reason, project(&c.id).as_deref()),
                 |h| held(h, self.state.is_child(&c.id)),
@@ -1702,9 +1665,9 @@ impl Core {
             && self.notice_home(&c.id, Vec::new(), text)
         {
             c.told_closed = true;
-            c.told_unwritten = loses.or(c.told_unwritten);
             self.put_conversation(c);
         }
+        self.failures.insert(sid.clone(), f);
     }
 
     /// A session opened: whoever was told that it does not is told so, once.
@@ -1719,7 +1682,6 @@ impl Core {
             return;
         };
         c.told_closed = false;
-        c.told_unwritten = None;
         let id = c.id.clone();
         self.put_conversation(c);
         self.notice_home(
@@ -2251,22 +2213,9 @@ fn held(by: &Holder, project: bool) -> String {
             "What you write here has no answer for now",
         )
     };
-    if by.unwritten == Some(true) {
-        return format!(
-            "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), con una respuesta que no puede guardar, y alguien tiene que ver por qué. Si se la termina, esa respuesta se pierde. Lo que se escriba espera, y se contesta cuando termine.\n\n\
-             {en}: an earlier session of this Topic still has it (process {pid}), with an answer that it cannot write down, and somebody must see why. Ending it loses that answer. What is written waits, and is answered once that ends."
-        );
-    }
-    let (espera, waits) = if by.unwritten == Some(false) {
-        ("No se pierde nada: espera", "Nothing is lost: it waits")
-    } else {
-        (
-            "No se sabe si tiene una respuesta sin guardar. Lo que se escriba espera",
-            "It is not known whether it has an answer that is not saved. What is written waits",
-        )
-    };
+    let (dicho, told) = by.told();
     format!(
-        "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), y alguien tiene que terminarla. {espera}, y se contesta cuando termine.\n\n\
-         {en}: an earlier session of this Topic still has it (process {pid}), and somebody must end it. {waits}, and is answered once that ends."
+        "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}). {dicho} Lo que se escriba espera, y se contesta cuando termine.\n\n\
+         {en}: an earlier session of this Topic still has it (process {pid}). {told} What is written waits, and is answered once that ends."
     )
 }

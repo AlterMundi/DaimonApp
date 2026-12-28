@@ -488,26 +488,10 @@ pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> V
         Some(
             json!({ "session": s.id, "pid": by.pid, "start": by.start, "stopped": by.stopped,
             "unwritten": by.unwritten, "of_session": by.session, "ends_it": command,
-            "needs": crate::leftover::needs(by), "no_command": why }),
+            "needs": by.told().1, "no_command": why }),
         )
     })
     .collect()
-}
-
-/// What is known of a holder before anybody ends it. Short: with what its end
-/// takes and the command, the alert's action has 500 characters ([`within`]),
-/// and the command comes last.
-fn known(by: &Holder) -> String {
-    let stopped = by
-        .stopped
-        .then_some("It is stopped: somebody paused it.".to_string());
-    let answer = match by.unwritten {
-        Some(true) => Some("It has an answer that it could not write, and its end loses it; it leaves by itself once its disk takes it.".into()),
-        Some(false) => None,
-        None => Some("Whether it has an answer that it could not write is not known.".into()),
-    };
-    let said: Vec<String> = stopped.into_iter().chain(answer).collect();
-    said.join(" ")
 }
 
 fn process(pid: u32, start: u64) -> String {
@@ -534,16 +518,10 @@ pub(crate) fn held(
                     crate::leftover::NO_COMMAND
                 )
             },
-            |command| {
-                let how = crate::leftover::needs(by).map_or_else(
-                    || "See first whether it is at work. If it is hung, end it:".into(),
-                    |needs| format!("It is ended {needs}. The command:"),
-                );
-                format!("{how} {command}")
-            },
+            |command| format!("If it is hung: {command}"),
         );
-        let end = format!("{} {end}", known(by));
-        let end = end.trim();
+        // Short: the action has 500 characters ([`within`]), the command last.
+        let end = format!("{} {end}", by.told().1);
         // Of which session of the topic, for its end to be known.
         return Some(format!("{}\n{end}\n{}", process(by.pid, by.start), s.id));
     }

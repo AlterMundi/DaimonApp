@@ -1117,11 +1117,40 @@ pub struct Holder {
     /// native session. Absent: the record names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
-    /// Whether it has something it could not write yet, which its end would
-    /// lose. Yes since it said so, also while it answers no more. No only while
-    /// it says so and does nothing. Absent: not known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unwritten: Option<bool>,
+    /// It says now that it has an answer that is not saved, which its end would
+    /// lose. No: nobody knows.
+    #[serde(default)]
+    pub unwritten: bool,
+}
+
+impl Holder {
+    /// What is known of it and who may end it, in Spanish and English: what is
+    /// told of it anywhere is this. What it says informs whoever decides, and
+    /// changes nothing of who that is: one without a core that has nothing to
+    /// save leaves by itself.
+    #[must_use]
+    pub fn told(&self) -> (String, String) {
+        let (pausado, paused) = if self.stopped {
+            ("El proceso está pausado. ", "The process is paused. ")
+        } else {
+            ("", "")
+        };
+        let (respuesta, answer) = if self.unwritten {
+            (
+                "Tiene una respuesta que no está guardada, y su fin la pierde",
+                "It has an answer that is not saved, and its end loses it",
+            )
+        } else {
+            (
+                "No se sabe si tiene una respuesta que no está guardada",
+                "It is not known whether it has an answer that is not saved",
+            )
+        };
+        (
+            format!("{pausado}{respuesta}. Se lo termina solo con la palabra de una persona."),
+            format!("{paused}{answer}. It is ended only with a person's word."),
+        )
+    }
 }
 
 /// Adapter → Gateway.

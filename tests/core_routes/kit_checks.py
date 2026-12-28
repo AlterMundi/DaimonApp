@@ -1864,7 +1864,7 @@ def k21():
             assert b.wait('opened', 14, seen) is None, f'{route}: opened beside its owner'
             assert a.p.poll() is None, f'{route}: the interrupt ended a frozen owner'
             start = started_at(a.p.pid)
-            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True, 'session': 's~1'}
+            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True, 'session': 's~1', 'unwritten': False}
             # Somebody ends it, as `end-leftover` does.
             subprocess.run([str(pathlib.Path(TARGET) / 'daimon-conformance'), '--end-worker', state, str(a.p.pid), start, BOOT],
                            check=True, timeout=20)
@@ -2814,8 +2814,8 @@ def k25_another(route):
 def k25_unheard(route):
     """Whoever waits heard the worker say that it has no core, and hears nothing
     more: before its answer could not be written, or after. It keeps the only copy
-    of that answer and is not ended for its silence. What it said against its end
-    is known all the same, also to the worker after that one."""
+    of that answer and is not ended for its silence. That it has one is told while
+    it says so."""""
     def body(when):
         def run(a, following, state):
             state = pathlib.Path(state)
@@ -2841,15 +2841,15 @@ def k25_unheard(route):
                 door.rename(door.with_suffix('.away'))
             assert b.wait('opened', 14, seen) is None and a.p.poll() is None, f'the answer was given up: {a.p.poll()}'
             assert not endings(state), endings(state)
-            heard = True if when != 'before' else None
-            assert said_kept(b, a.p.pid, started_at(a.p.pid), seen).get('unwritten') is heard, seen
+            told = [m['holder']['unwritten'] for m in seen if m.get('event') == 'open_failed']
+            assert said_kept(b, a.p.pid, started_at(a.p.pid), seen) and told[-1] is (when == 'never'), seen
             if when == 'after':
                 b.p.kill()
                 b.p.wait()
                 every([(a.p.pid, None)], signal.SIGSTOP)
                 b = following([])
                 holder = said_kept(b, a.p.pid, started_at(a.p.pid))
-                assert holder['stopped'] and holder.get('unwritten') is True, holder
+                assert holder['stopped'] and not holder['unwritten'], holder
                 every([(a.p.pid, None)], signal.SIGCONT)
             tmp.rmdir()
             assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()

@@ -96,33 +96,6 @@ impl Store {
         &self.conn
     }
 
-    /// Whether the core whose store is at `path` keeps of that process that it
-    /// has an answer it could not write ([`crate::model::Conversation`]), for
-    /// whoever ends it by hand, with the core at work or not.
-    ///
-    /// # Errors
-    /// The store is there and cannot be read.
-    pub fn keeps_unwritten(path: &Path, pid: u32, start: u64) -> Result<bool, CoreError> {
-        if !path.try_exists().map_err(|e| {
-            let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN);
-            rusqlite::Error::SqliteFailure(code, Some(e.to_string()))
-        })? {
-            return Ok(false);
-        }
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
-        let conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let mut all = conn.prepare("SELECT body FROM docs WHERE kind = 'conversation'")?;
-        let all = all.query_map([], |row| row.get::<_, String>(0))?;
-        for body in all {
-            let c: crate::model::Conversation = serde_json::from_str(&body?)?;
-            if c.unwritten.contains(&(pid, start)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Every document of one kind, as stored JSON.
     pub(crate) fn load(&self, kind: &str) -> Result<Vec<String>, CoreError> {
         let mut stmt = self

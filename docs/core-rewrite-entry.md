@@ -932,7 +932,7 @@ episodes are:
   tries in a row, as the person is told. The action is the exact
   `end-leftover` command; how often this opens counts how often a session
   waits for somebody. It is told again when what is known of that process
-  changes, also only that it was paused or goes on, as its action does. It ends as `session_start`, which is not opened for the
+  changes. It ends as `session_start`, which is not opened for the
   same.
 - `identity`: the session fenced as `IdentityRefused`, a standing identity
   file that is not valid (the last valid revision is served), or no valid
@@ -2231,19 +2231,15 @@ that turn, running or ended and not written yet, and `leave` never gives up an
 answer that is not written. It looks again when the time it gave itself is over:
 if its end would then lose anything but the outcome of that very turn, it stays
 until the disk writes again, and is said meanwhile (`holder.unwritten`).
-What an owner said of itself holds for that moment only: it is no reason to end
-it later. A worker that hangs, or that somebody paused, keeps its session, also
-where it said that it has no core. After 8 s its next worker says which process
-it is and what is known of it (`open_failed`, `holder`): whether it is stopped,
-and `unwritten`. Once it said that it has an answer it could not write, that is
-kept in the empty file `DIR/adapter/unwritten-PID-START-BOOT` until it says
-otherwise or is gone, whoever asks and whatever it answers meanwhile. Without
-that word nobody knows, and that is what is told: that nothing is lost is said
-only of one that answers so and does nothing. One function has that rule
-(`lease::known_unwritten`): what it says now, else what was known of it, else
-nothing. The core applies it to each report and keeps a known loss in its store,
-also over a restart, so the health, the alert and the notice in the topic say the
-same as the command. None of them asks the worker itself: its next one does.
+What an owner said of itself holds for that moment only, and nothing keeps it. A
+worker that hangs, or that somebody paused, keeps its session, also where it said
+that it has no core. After 8 s its next worker says which process it is
+(`open_failed`, `holder`), whether it is stopped, and whether it answers now that
+it has something it could not write (`unwritten`); it says so again when that
+changes. If it does not say so, it is not known, and that is what is told.
+The health, the alert, the notice in the topic and the command have it in the
+same words (`Holder::told`), which always end the same: only with a person's
+word. Silence allows no more than an answer does.
 
 One rule holds for what a record names, for the entry and for the next worker
 of the session:
@@ -2271,35 +2267,24 @@ A session that waits, for either reason, has three ways on:
   model, and opens the session when it ends.
 - Meanwhile what is written waits, unsent. From the second try the person reads
   once in the conversation that an earlier session still has it, in which
-  process, what is known of an answer it has not saved, and that somebody must
-  end it. `held` in the health and the alert
+  process, whether it has an answer that is not saved, and that it is ended only
+  with a person's word. `held` in the health and the alert
   `session_held` have the exact command, and `processes` shows with `left` one
   that is not proven. The command names the session that the process's record is
   of, also where another one waits for it; without that there is none, and it
-  says why. When another process has the session, or it turns out that its end
-  loses an answer, that alert is resolved and opened again, with the action that
-  is right now.
-  The person is told in the conversation then too, once for that process.
-- Whoever sees that the process may be ended does it by name; the entry may be
+  says why. When another process has the session, or what is known of it
+  changes, that alert is resolved and opened again.
+- On the word of a person it is ended by name; the entry may be
   running or not: `daimon-entry end-leftover <config.json> --session ID --pid N
-  --start N --by WHO --reason TEXT [--stopped] [--unwritten]`. It ends that process, with all
+  --start N --word-of PERSON --reason TEXT`. It ends that process, with all
   below it, and nothing else; if another one has the session by then, it ends
-  nobody and says which. One that is stopped was paused by somebody: it is ended
-  only with `--stopped`. `--unwritten` accepts that an answer that is not
-  written is lost: it is needed where there is one, and also where that is not
-  known. One that is stopped, or known to have such an answer, is ended only on a
-  person's word. Where that is not known, whoever keeps the host may give the
-  flag, once they saw that it is hung. `needs` in the health and the action of the
-  alert say which of these it is. The command asks the worker itself first. Only
-  its answer that it has nothing unwritten and runs no turn takes the second need
-  away. If it does not say, a warning from before stands: the file beside its
-  record, or what the core keeps of that process in its own store
-  (`Conversation.unwritten`), as a disk that takes no answer may not take that
-  file. If that store cannot be read, a person's word is needed too. Asking has
-  2 s for all of it, connecting too: a worker that takes no connection has said
-  nothing. It says before what is known. Who asked and why is written in
-  `DIR/end-leftover.jsonl` before the process is touched, and what came of it
-  after. Nothing calls it by itself.
+  nobody and says which. Without `--word-of` it ends nobody and says what the
+  process answers now. No answer changes what the end takes: a worker without a
+  core that has nothing to save leaves by itself, so one that stays is hung,
+  paused, at work or has something to lose. Asking has 2 s for all of it,
+  connecting too: a worker that takes no connection has said nothing. Whose word
+  it was and why is written in `DIR/end-leftover.jsonl` before the process is
+  touched, and what came of it after. Nothing calls it by itself.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and

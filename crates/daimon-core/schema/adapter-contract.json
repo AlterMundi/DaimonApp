@@ -2318,11 +2318,9 @@
           "type": "boolean"
         },
         "unwritten": {
-          "description": "Whether it has something it could not write yet, which its end would\nlose. Yes since it said so, also while it answers no more. No only while\nit says so and does nothing. Absent: not known.",
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "default": false,
+          "description": "It says now that it has an answer that is not saved, which its end would\nlose. No: nobody knows.",
+          "type": "boolean"
         }
       },
       "required": [

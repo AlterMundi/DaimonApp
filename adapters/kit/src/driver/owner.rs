@@ -71,46 +71,15 @@ pub(super) enum Stop {
     Leave,
 }
 
-/// What the next worker of a session sees in one look at who has it.
-struct Look {
-    /// It says that it is at the turn this core waits for, has no core of its
-    /// own and nothing that it could not write.
-    follows: bool,
-    /// Whether it has something it could not write, if it answered.
-    unwritten: Option<bool>,
-}
-
-/// What is known of one exact process that has the session.
-struct Owner {
-    process: ProcessId,
-    /// It said that it has something it could not write, and never since that it
-    /// has not. Silence does not take that back.
-    unwritten: bool,
-    /// The last time that it was at the turn the core waits for.
-    expected: Instant,
-}
-
-impl Owner {
-    /// Whether it is to be said now that it keeps the session. Nothing that is
-    /// seen of it, nor its silence, is a reason to end it.
-    fn seen(&mut self, look: &Look, now: Instant) -> bool {
-        self.unwritten = look.unwritten.unwrap_or(self.unwritten);
-        if look.follows {
-            self.expected = now;
-        }
-        now.duration_since(self.expected) > KEPT
-    }
-}
-
 /// Why a session does not open beside a process that this record names, and
 /// which it is.
-fn in_the_way(state: &Path, p: &ProcessId, of: &Lease, why: &str) -> (String, Option<Holder>) {
+fn in_the_way(p: &ProcessId, of: &Lease, why: &str) -> (String, Option<Holder>) {
     let holder = Holder {
         pid: p.pid,
         start: p.start,
         stopped: !p.goes_on(),
         session: of.session.clone(),
-        unwritten: lease::known_unwritten(None, lease::unwritten(state, p)),
+        unwritten: false,
     };
     let why = format!(
         "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
@@ -150,12 +119,13 @@ impl<B: Backend> Driver<B> {
         // This turn's interrupt came: a person stopped it, or the core did as
         // its time was over.
         let mut interrupted = false;
-        let mut known = None;
+        // The last time that the owner was at the awaited turn.
+        let mut expected = None;
         let mut kept = VecDeque::new();
         // Of the state directory, before it can be moved or replaced.
         let place = Place::of(&state)?;
         let started = Instant::now();
-        // Whom it was said of, and what was known of them.
+        // Whom it was said of, and what they said.
         let mut said = None;
         let taken = loop {
             // Who may still write this session, and is not followed or ended.
@@ -168,8 +138,8 @@ impl<B: Backend> Driver<B> {
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
                     let runs = left.settle(&state).into_iter().next();
-                    blocked = runs
-                        .map(|p| in_the_way(&state, p, &left, self::left(left.proves(&state, p))));
+                    blocked =
+                        runs.map(|p| in_the_way(p, &left, self::left(left.proves(&state, p))));
                     if blocked.is_none() {
                         break true;
                     }
@@ -182,16 +152,22 @@ impl<B: Backend> Driver<B> {
                     // very lock is not asked, stopped or ended.
                     let owner = Lease::read(&path).map(Option::unwrap_or_default);
                     blocked = match owner {
-                        Ok(owner) if owner.holds(&state, &lock) => {
-                            self.look(&owner, &lock, native, req, awaited, interrupted, &mut known)
-                        }
+                        Ok(owner) if owner.holds(&state, &lock) => self.look(
+                            &owner,
+                            &lock,
+                            native,
+                            req,
+                            awaited,
+                            interrupted,
+                            &mut expected,
+                        ),
                         other => Some(match other {
                             Ok(other) => other.running().next().map_or_else(
                                 || {
                                     let why = "a process its record does not name has its lock";
                                     (why.into(), None)
                                 },
-                                |p| in_the_way(&state, p, &other, left(other.proves(&state, p))),
+                                |p| in_the_way(p, &other, left(other.proves(&state, p))),
                             ),
                             Err(e) => (e.to_string(), None),
                         }),
@@ -258,26 +234,16 @@ impl<B: Backend> Driver<B> {
         req: &OpenReq,
         awaited: Option<&TurnId>,
         interrupted: bool,
-        known: &mut Option<Owner>,
+        expected: &mut Option<(ProcessId, Instant)>,
     ) -> Option<(String, Option<Holder>)> {
         let state = self.kit.args.state_dir.clone();
         let worker = owner.worker.as_ref()?;
-        let known = match known {
-            Some(known) if known.process == *worker => known,
-            other => other.insert(Owner {
-                process: worker.clone(),
-                unwritten: lease::unwritten(&state, worker),
-                expected: Instant::now(),
-            }),
-        };
         let journal = Journal::load(&Journal::path(&state, native));
         let work = journal.ok().flatten().and_then(|j| j.busy);
-        // Nobody waits for the turn it runs, or ran.
-        let stop = interrupted || awaited.is_none() && (work.is_some() || known.unwritten);
         // `leave` tells the interrupt of that turn from a worker nobody waits
         // for: whoever gets it does not stop another turn's work for either.
         let ask = json!({ "kind": "writer", "session": req.session,
-            "turn": awaited.or(work.as_ref()), "stop": stop, "leave": awaited.is_none() });
+            "turn": awaited.or(work.as_ref()), "stop": interrupted || awaited.is_none(), "leave": awaited.is_none() });
         let said = lease::ask(worker, &owner.socket, &ask, ASK);
         let says = |what: &str| said.as_ref().and_then(|said| said[what].as_bool());
         self.busy |= says("working") == Some(true);
@@ -286,29 +252,23 @@ impl<B: Backend> Driver<B> {
         if !same.is_some_and(|s| s.worker == owner.worker && s.holds(&state, lock)) {
             return None;
         }
-        let unwritten = said.as_ref().and_then(lease::unwritten_now);
-        if let Some(has) = unwritten {
-            lease::say_unwritten(&state, worker, has);
-        }
-        let ours = awaited.is_some() && work.as_ref() == awaited;
-        let sight = Look {
-            follows: says("attached") == Some(false)
-                && ours
-                && !interrupted
-                && unwritten != Some(true)
-                && owner.session.as_ref() == Some(&req.session),
-            unwritten,
+        let unwritten = says("unsaved") == Some(true);
+        let follows = says("attached") == Some(false)
+            && awaited.is_some()
+            && work.as_ref() == awaited
+            && !interrupted
+            && !unwritten
+            && owner.session.as_ref() == Some(&req.session);
+        let now = Instant::now();
+        let since = match expected {
+            Some((of, since)) if of == worker && !follows => *since,
+            other => other.insert((worker.clone(), now)).1,
         };
-        if !known.seen(&sight, Instant::now()) {
+        // Neither what is seen of it nor its silence is a reason to end it.
+        if now.duration_since(since) <= KEPT {
             return None;
         }
-        let unwritten = lease::known_unwritten(unwritten, known.unwritten);
-        let why = if unwritten == Some(true) {
-            "has an answer it cannot write yet"
-        } else {
-            "keeps it"
-        };
-        let (why, holder) = in_the_way(&state, worker, owner, why);
+        let (why, holder) = in_the_way(worker, owner, "keeps it");
         Some((why, holder.map(|h| Holder { unwritten, ..h })))
     }
 
@@ -359,7 +319,7 @@ impl<B: Backend> Driver<B> {
             }
         }
         let _ = reply.send(json!({ "ok": ours, "attached": !orphan, "working": working,
-            "unsaved": unsaved, "rests": self.turn.is_none() }));
+            "unsaved": unsaved }));
     }
 
     /// Whether this worker may end for that, with what it has right now: a turn
@@ -465,7 +425,3 @@ impl<B: Backend> Driver<B> {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/owner.rs"]
-mod tests;

@@ -9,8 +9,7 @@ use std::time::Duration;
 
 use daimon_core::ids::SessionId;
 use daimon_core::lease::{
-    Lease, Place, alive, ask, being_ended, connect, end, finish, holder, left, reap, say_unwritten,
-    unwritten,
+    Lease, Place, alive, ask, being_ended, connect, end, finish, holder, left, reap, says_unwritten,
 };
 use daimon_core::process::ProcessId;
 
@@ -391,27 +390,23 @@ fn a_question_is_over_in_its_time() {
     assert!(said.is_none() && took < wait);
 }
 
-/// What a process said that it could not write is known until it says that it
-/// did, or is gone.
+/// What an unreleased version kept beside the records is not read, nor touched.
 #[test]
-fn an_answer_not_written_is_known_of_that_process_only() {
-    let dir = Dir::new("unwritten-of");
-    let mut child = spawned(Command::new("sleep").arg("60"));
-    let worker = ProcessId::of_child(&child).unwrap().unwrap();
-    let before = ProcessId {
-        start: worker.start - 1,
-        ..worker.clone()
-    };
-    for has in [true, true, false, false, true] {
-        say_unwritten(&dir.0, &worker, has);
-        assert_eq!(unwritten(&dir.0, &worker), has);
-        assert!(!unwritten(&dir.0, &before) && !being_ended(&dir.0, &worker));
-    }
+fn a_past_answer_beside_the_records_is_nothing() {
+    let dir = Dir::new("past-answer");
+    let mut child = spawned(Command::new("sleep").arg("60").stdout(dir.lock()));
+    let p = ProcessId::of_child(&child).unwrap().unwrap();
+    let file = dir
+        .0
+        .join(format!("unwritten-{}-{}-{}", p.pid, p.start, p.boot));
+    std::fs::write(&file, "").unwrap();
+    finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN);
     pass(&dir.0);
-    assert!(unwritten(&dir.0, &worker));
-    assert!(end(None, &worker, WITHIN) && !child.wait().unwrap().success());
+    assert!(runs(&mut child) && !being_ended(&dir.0, &p));
+    assert!(!says_unwritten(&dir.0, "s1", &p, WITHIN));
+    assert!(end(Some(&dir.0), &p, WITHIN) && !child.wait().unwrap().success());
     pass(&dir.0);
-    assert!(!unwritten(&dir.0, &worker));
+    assert!(file.exists());
 }
 
 /// Without a place to write it, a Stop still ends the worker.

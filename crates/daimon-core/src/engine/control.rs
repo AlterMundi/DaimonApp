@@ -152,8 +152,6 @@ impl Core {
                 untold_cuts: Vec::new(),
                 home_surface: None,
                 told_closed: false,
-                told_unwritten: None,
-                unwritten: Vec::new(),
             });
             Ok(())
         })

@@ -188,7 +188,7 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
         start: 99,
         stopped: true,
         session: Some(sid.clone()),
-        unwritten: None,
+        unwritten: false,
     };
     let fails = |s: &mut Sim| {
         up(s, &sid);
@@ -220,13 +220,19 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     }
     let told = notices(&s);
     assert_eq!(told.len(), 1, "{told:?}");
-    for words in ["(proceso 4242)", "(process 4242)", "somebody must end it"] {
+    for words in [
+        "(proceso 4242)",
+        "(process 4242)",
+        "only with a person's word",
+    ] {
         assert!(told[0].contains(words), "{told:?}");
     }
+    let (es, en) = by.told();
+    assert!(told[0].contains(&es) && told[0].contains(&en), "{told:?}");
     for inside in ["/", "start", "stopped", "end-leftover", sid.as_str()] {
         assert!(!told[0].contains(inside), "{inside}: {told:?}");
     }
-    assert!(told[0].contains("It is not known") && !told[0].contains("Nothing is lost"));
+    assert!(told[0].contains("It is not known"));
     let held = |s: &Sim| s.obs().conversations[0].held_by.clone();
     assert_eq!(held(&s), Some(by.clone()));
     s.event(
@@ -245,17 +251,24 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     assert_eq!(s.outcome_of(&waits), "settled");
 }
 
-/// Told to end a process, the person is told once more when its end turns out to
-/// lose an answer: not at each report. That is known of it from then on, also
-/// where nobody hears of it any more and the core starts again.
+/// A worker that waits says it again when the process answers something else:
+/// that is what is known of it then, no other try and no other notice. A store
+/// that has what an unreleased core kept of it is read all the same.
 #[test]
-fn a_loss_known_after_the_notice_is_told_once_and_kept() {
+fn what_the_process_says_now_is_all_that_is_known_of_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.sqlite");
     let mut s = Sim::with(config(), daimon_core::Store::open(&path).unwrap(), caps());
     let sid = s.conversation("c1", "x");
     s.say("c1", "Work");
-    let says = |s: &mut Sim, pid: u32, unwritten: Option<bool>| {
+    let says = |s: &mut Sim, unwritten: bool| {
+        let holder = Holder {
+            pid: 42,
+            start: 99,
+            stopped: false,
+            session: Some(sid.clone()),
+            unwritten,
+        };
         s.event(
             &sid,
             AdapterEvent::OpenFailed {
@@ -264,69 +277,32 @@ fn a_loss_known_after_the_notice_is_told_once_and_kept() {
                 account: false,
                 gone: false,
                 waits: true,
-                holder: Some(Holder {
-                    pid,
-                    start: 99,
-                    stopped: false,
-                    session: Some(sid.clone()),
-                    unwritten,
-                }),
+                holder: Some(holder.clone()),
             },
         );
+        let c = &s.obs().conversations[0];
+        assert_eq!(c.held_by, Some(holder));
         let all = s.core.pending_deliveries(Surface::Telegram);
-        let of = |text: &str| all.iter().filter(|d| d.text.contains(text)).count();
-        let known = s.obs().conversations[0].held_by.clone();
-        (
-            of("somebody must end it"),
-            of("Ending it loses that answer"),
-            known.and_then(|h| h.unwritten),
-        )
+        let told = all.iter().filter(|d| d.text.contains("(process 42)"));
+        (told.count(), c.failed_opens)
     };
-    let next = |s: &mut Sim| {
-        let ended = s.ended.len();
-        while s.ended.len() == ended {
-            s.advance(60_000);
-        }
-        s.exit(&sid);
-    };
-    let opens = |s: &Sim| s.obs().conversations[0].failed_opens;
-    let keeps = |pid| daimon_core::Store::keeps_unwritten(&path, pid, 99).unwrap();
-    // The same worker that says it again is no other try.
-    assert_eq!(says(&mut s, 42, None), (0, 0, None));
-    assert_eq!((says(&mut s, 42, None), opens(&s)), ((0, 0, None), 1));
-    next(&mut s);
-    assert_eq!((says(&mut s, 42, None), opens(&s)), ((1, 0, None), 2));
-    assert!(!keeps(42));
-    for _ in 0..3 {
-        assert_eq!(says(&mut s, 42, Some(true)), (1, 1, Some(true)));
-        assert_eq!(says(&mut s, 42, None), (1, 1, Some(true)));
+    assert_eq!([says(&mut s, false), says(&mut s, true)], [(0, 1); 2]);
+    let ended = s.ended.len();
+    while s.ended.len() == ended {
+        s.advance(60_000);
     }
-    assert!(keeps(42) && !keeps(43) && opens(&s) == 2);
+    s.exit(&sid);
+    let all = [false, true, false].map(|unwritten| says(&mut s, unwritten));
+    assert_eq!(all, [(1, 2); 3]);
     let now = s.now + 1_000;
     drop(s);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    let set = "UPDATE docs SET body = json_set(body, '$.told_unwritten', json('[42,99]'), \
+               '$.unwritten', json('[[42,99]]')) WHERE kind = 'conversation'";
+    assert_eq!(old.execute(set, []).unwrap(), 1);
+    drop(old);
     let mut s = Sim::reopen(&path, config(), caps(), now);
-    assert_eq!(says(&mut s, 42, None), (1, 1, Some(true)));
-    next(&mut s);
-    assert_eq!(says(&mut s, 42, None), (1, 1, Some(true)));
-    // Another process, another answer.
-    assert_eq!(says(&mut s, 43, None), (1, 1, None));
-    assert_eq!(says(&mut s, 43, Some(true)), (1, 2, Some(true)));
-    // Its own word takes it back.
-    assert_eq!(says(&mut s, 43, Some(false)), (1, 2, Some(false)));
-    assert_eq!(says(&mut s, 43, None), (1, 2, None));
-    assert!(!keeps(43) && keeps(42));
-    // That a session opens, also a new one, is no word of the other's.
-    next(&mut s);
-    up(&mut s, &sid);
-    let opens = AdapterEvent::Opened {
-        native_session: format!("native-{sid}"),
-        identity: IdentityCheck::Attestation {
-            identity: "b@e".into(),
-        },
-        recovered: Vec::new(),
-    };
-    s.event(&sid, opens);
-    assert!(s.obs().conversations[0].held_by.is_none() && keeps(42));
+    assert_eq!(says(&mut s, false).0, 1);
 }
 
 /// Under a Stop the worker that waits is not replaced: the person is told when
@@ -345,7 +321,7 @@ fn a_person_who_stopped_it_is_told_too_who_has_the_session() {
         start: 99,
         stopped: true,
         session: Some(sid.clone()),
-        unwritten: None,
+        unwritten: false,
     });
     s.event(
         &sid,

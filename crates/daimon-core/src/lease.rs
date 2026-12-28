@@ -205,69 +205,28 @@ pub fn ask(worker: &ProcessId, socket: &Path, request: &Value, wait: Duration) -
     serde_json::from_slice(&said).ok()
 }
 
-/// What a worker's answer says of an answer that it could not write: that it
-/// has one; or that it has none, only if it runs no turn either, as that may
-/// come to it. None where it does not say.
+/// Whether the worker that has that session in `dir` says now, asked for it,
+/// that it has an answer that is not saved. No is that nobody knows: it does
+/// not answer, or may come to have one.
 #[must_use]
-pub fn unwritten_now(said: &Value) -> Option<bool> {
-    let has = said["unsaved"].as_bool()?;
-    (has || said["rests"] == true).then_some(has)
-}
-
-/// What is known of an answer that a process could not write, for whoever tells
-/// it or decides on it: what it says now; else that it was known `before`, by
-/// the file beside its record ([`unwritten`]) or by what the core keeps of it
-/// (`Conversation::unwritten`). Only its own answer takes that back: silence is
-/// not known, never no.
-#[must_use]
-pub fn known_unwritten(now: Option<bool>, before: bool) -> Option<bool> {
-    now.or(before.then_some(true))
-}
-
-/// [`unwritten_now`] of the worker that has that session in `dir`, asked for it.
-#[must_use]
-pub fn says_unwritten(dir: &Path, session: &str, p: &ProcessId, wait: Duration) -> Option<bool> {
+pub fn says_unwritten(dir: &Path, session: &str, p: &ProcessId, wait: Duration) -> bool {
     let lease = all(dir).find_map(|path| {
         let lease = of_session(&path, session)?;
         let has = lease.worker.as_ref() == Some(p);
         (has && lease.holds(dir, &path.with_extension("lock"))).then_some(lease)
-    })?;
+    });
     let request = json!({ "kind": "writer", "stop": false });
-    unwritten_now(&ask(p, &lease.socket, &request, wait)?)
+    let said = lease.and_then(|lease| ask(p, &lease.socket, &request, wait));
+    said.is_some_and(|said| said["unsaved"] == true)
 }
 
 const ENDING: &str = "ending-";
-const UNWRITTEN: &str = "unwritten-";
 
 /// Where it is said that this exact process is being ended. The name says all
 /// of it, so there is no half-written one, and none for whoever has the number
 /// next. It need not reach the disk: a boot ends the process too.
 fn ending(dir: &Path, p: &ProcessId) -> PathBuf {
-    named(dir, ENDING, p)
-}
-
-fn named(dir: &Path, what: &str, p: &ProcessId) -> PathBuf {
-    dir.join(format!("{what}{}-{}-{}", p.pid, p.start, p.boot))
-}
-
-/// Whether this very process said that it has an answer it could not write, and
-/// not since that it has none. No is not known, not that nothing would be lost.
-#[must_use]
-pub fn unwritten(dir: &Path, p: &ProcessId) -> bool {
-    says(&named(dir, UNWRITTEN, p))
-}
-
-/// Keeps what that process said of it ([`unwritten`]) for whoever comes when it
-/// answers no more.
-pub fn say_unwritten(dir: &Path, p: &ProcessId, has: bool) {
-    let file = named(dir, UNWRITTEN, p);
-    if !has {
-        unsaid(&file);
-    } else if !says(&file)
-        && let Err(e) = File::options().write(true).create_new(true).open(&file)
-    {
-        eprintln!("{}: {e}", file.display());
-    }
+    dir.join(format!("{ENDING}{}-{}-{}", p.pid, p.start, p.boot))
 }
 
 /// Only an empty file of its own says so: anything else that has the name was
@@ -307,19 +266,15 @@ pub fn end(dir: Option<&Path>, worker: &ProcessId, within: Duration) -> bool {
 
 /// The ends begun in `dir`: where each is said, and of whom.
 fn ends(dir: &Path) -> Vec<(PathBuf, ProcessId)> {
-    all_named(dir, ENDING)
-}
-
-fn all_named(dir: &Path, what: &str) -> Vec<(PathBuf, ProcessId)> {
     let of = |file: PathBuf| {
-        let name = file.file_name()?.to_str()?.strip_prefix(what)?;
+        let name = file.file_name()?.to_str()?.strip_prefix(ENDING)?;
         let mut parts = name.splitn(3, '-');
         let p = ProcessId {
             pid: parts.next()?.parse().ok()?,
             start: parts.next()?.parse().ok()?,
             boot: parts.next()?.to_owned(),
         };
-        (named(dir, what, &p) == file && says(&file)).then_some((file, p))
+        (ending(dir, &p) == file && says(&file)).then_some((file, p))
     };
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     files.filter_map(|f| of(f.path())).collect()
@@ -354,11 +309,9 @@ fn finished(dir: &Path, p: &ProcessId, within: Duration) {
     }
 }
 
-/// Forgets what was said of processes that do not run: the ends that nobody was
-/// there to see, and what they had not written.
+/// Forgets the ends that nobody was there to see.
 fn forget_ended(dir: &Path) {
-    let all = [ENDING, UNWRITTEN].map(|what| all_named(dir, what));
-    for (file, p) in all.into_iter().flatten() {
+    for (file, p) in ends(dir) {
         if !p.runs() {
             unsaid(&file);
         }

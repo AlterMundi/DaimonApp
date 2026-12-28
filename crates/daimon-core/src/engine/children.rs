@@ -216,8 +216,6 @@ impl Core {
                 kept_texts: Vec::new(),
                 untold_cuts: Vec::new(),
                 told_closed: false,
-                told_unwritten: None,
-                unwritten: Vec::new(),
                 // The parent's are its own.
                 stop: None,
                 pause: None,

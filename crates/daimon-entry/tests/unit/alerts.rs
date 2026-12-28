@@ -360,7 +360,7 @@ fn a_session_that_a_process_has_is_its_own_episode() {
             stopped,
             // Of another session with the same native one.
             session: Some(SessionId::new("held")),
-            unwritten: None,
+            unwritten: false,
         });
         o
     };
@@ -386,7 +386,7 @@ fn a_session_that_a_process_has_is_its_own_episode() {
         [
             ("session_held", Stage::Open),
             ("session_held", Stage::Resolved),
-            // Paused, its end takes something else.
+            // Paused, it says something else.
             ("session_held", Stage::Open),
             ("session_held", Stage::Resolved)
         ]
@@ -394,41 +394,43 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     let open = &state.outbox[0].payload;
     let text = |key: &str| open[key].as_str().unwrap_or_default().to_string();
     assert!(text("summary").contains("process 42 (start 7) still has it"));
-    let ends =
-        " end-leftover /etc/entry.json --session held --pid 42 --start 7 --by WHO --reason WHY";
+    let ends = " end-leftover /etc/entry.json --session held --pid 42 --start 7 --word-of PERSON --reason WHY";
     assert!(text("action").ends_with(ends), "{}", text("action"));
-    // One that was paused takes a person's word.
-    let why = held(&at(2, Some(true), false), KEY, config, &State::default());
-    let why = why.unwrap_or_default();
-    assert!(why.contains("with --stopped and --unwritten too") && why.contains(ends));
-    assert!(why.contains("not known") && !why.contains("loses it"));
-    // Its answer would be lost, and a record without its session has no command.
-    let mut o = at(2, Some(false), false);
+    // Whatever is known of it, the alert and the health have the same words, and
+    // a record without its session has no command.
     let by = |o: &mut Observation, change: fn(&mut Holder)| {
         o.conversations[0].held_by.as_mut().map(change);
     };
-    by(&mut o, |h| h.unwritten = Some(true));
-    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
-    assert!(why.contains("loses it") && why.contains("with --unwritten too") && why.contains(ends));
-    // That it is stopped does not hide it.
-    by(&mut o, |h| h.stopped = true);
-    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
-    assert!(why.contains("somebody paused it") && why.contains("loses it"));
-    assert!(why.contains("--stopped and --unwritten too"));
-    by(&mut o, |h| h.session = None);
-    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
-    assert!(why.contains("no command") && !why.contains("end-leftover"));
-    assert!(why.contains("loses it"));
-    assert_eq!(holders(&o, KEY, config)[0]["ends_it"], json!(null));
-    // Only its own word that it has none takes no flag.
-    let needs = |o: &Observation| holders(o, KEY, config)[0]["needs"].clone();
-    let word = |flags: &str| json!(format!("only with a person's word, and with {flags} too"));
-    let mut o = at(2, Some(false), false);
+    for unwritten in [false, true] {
+        let mut o = at(2, Some(false), false);
+        let changes: [fn(&mut Holder); 3] = [|_| {}, |h| h.stopped = true, |h| h.session = None];
+        for change in changes {
+            by(&mut o, change);
+            let by = o.conversations[0].held_by.as_mut();
+            let by = by.map(|h| {
+                h.unwritten = unwritten;
+                h.clone()
+            });
+            let (by, shown) = (
+                by.unwrap_or_else(|| panic!("nobody")),
+                holders(&o, KEY, config),
+            );
+            let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
+            let says = by.told().1;
+            assert!(says.ends_with("only with a person's word."), "{says}");
+            assert!(
+                why.contains(&says) && shown[0]["needs"] == json!(says),
+                "{why}"
+            );
+            assert_eq!(why.contains(ends), by.session.is_some(), "{why}");
+            assert_eq!(shown[0]["ends_it"].is_null(), by.session.is_none());
+        }
+    }
     // With paths as long as the ones in use, the command is not cut.
     let exe = std::env::current_exe().map_or(0, |e| e.display().to_string().len());
     let long = format!("/{}", "x".repeat(150usize.saturating_sub(exe)));
     for stopped in [false, true] {
-        for unwritten in [None, Some(true)] {
+        for unwritten in [false, true] {
             let mut o = at(2, Some(stopped), false);
             if let Some(h) = o.conversations[0].held_by.as_mut() {
                 h.unwritten = unwritten;
@@ -438,17 +440,6 @@ fn a_session_that_a_process_has_is_its_own_episode() {
             assert!(within(&action, 470).ends_with("--reason WHY"), "{action}");
         }
     }
-    // Where it is not known, whoever keeps the host decides, once they looked.
-    let host = "with --unwritten too, by whoever keeps the host, once seen that it is hung: an answer may be lost";
-    assert_eq!(needs(&o), json!(host));
-    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
-    assert!(why.contains(host) && !why.contains("a person's word"));
-    by(&mut o, |h| h.stopped = true);
-    assert_eq!(needs(&o), word("--stopped and --unwritten"));
-    by(&mut o, |h| (h.stopped, h.unwritten) = (false, Some(true)));
-    assert_eq!(needs(&o), word("--unwritten"));
-    by(&mut o, |h| h.unwritten = Some(false));
-    assert_eq!(needs(&o), json!(null));
     // Another process has it: the first command is worth nothing.
     let mut state = State::default();
     let mut open = |o: &Observation| {
@@ -480,9 +471,8 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     ];
     assert_eq!(open(&o), all);
     assert_eq!(open(&o), all);
-    // It turns out that its end loses an answer, or it is paused: the action
-    // of before is not right.
-    by(&mut o, |h| h.unwritten = Some(true));
+    // What it says changed.
+    by(&mut o, |h| h.unwritten = true);
     assert_eq!(open(&o).len(), 5);
     by(&mut o, |h| h.stopped = true);
     assert_eq!((open(&o).len(), open(&o).len()), (7, 7));
