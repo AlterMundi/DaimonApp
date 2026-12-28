@@ -13,9 +13,9 @@ V1. `use` is accepted and says until when the Topics wait, and so does
 V2. The same pause, ended by the person: they cross at once.
 V3. The release that serves is itself still tried, and its entry is killed
     after `use` of the one before, in the pause: that one's `start-topic` finds
-    nobody who can take the Topic, which stays stopped, with its alert. The end
-    of the pause does not start it, nor does a start, nor another `use` alone.
-    That `use` and then a start of its unit do, and what came is answered once.
+    nobody who can take the Topic, with its alert, and asks again: within ten
+    minutes by itself, and at once with another `use`. In the pause that opens
+    nothing. After its end it does, and what came is answered once.
 V4. `/stop all` with every release reading a pause: it is on. The earlier one
     is installed afterwards and serves a Topic: that one is told as not
     reached, with its release, at once and in the summary. The Gateway starts
@@ -149,35 +149,30 @@ def v3():
             with contextlib.suppress(OSError, TypeError, ValueError):  # between two of its processes
                 return h.release_of('t60') == ['core-one'] * 3 and h.health('t60').get('release')
         wait('the new one is tried', tried, 60)
-        until = paused(x, 60)
+        until = paused(x, 120)
         time.sleep(1.1)
         h.used('core-one', 'use', 'core-two')
         kept = one.record(h, 't60')
         assert (kept['opened'], kept['ran']) == ('core-two', 'core-one'), f'too late, it had opened: {kept}'
         os.killpg(one.pid(h, 't60'), signal.SIGKILL)
-        wait('nobody can take it', lambda: (one.record(h, 't60').get('refused') or {}).get('stopped'), 40)
+        wait('nobody can take it', lambda: (one.record(h, 't60').get('silent') or {}).get('no'), 40)
         assert time.time() < until - 3, 'the pause ended before the test looked'
         x.j.admit('Meanwhile [fixture:reply=it was kept]', topic=60)
-        time.sleep(max(0, until - time.time()) + 5)
-
-        def down(when):
-            time.sleep(5)
-            assert not h.running('t60'), f'it runs {when}'
-        down('after the pause')
-        h.systemctl('start', 'daimon-t60')
-        down('after a start alone')
         said = one.status(h)[0]['t60']
+        asked = one.record(h, 't60')['silent']['at']
+        time.sleep(1.1)
         h.used('core-one', 'use', 'core-two')
-        down('after another `use` alone')
-        started = h.systemctl('start', 'daimon-t60')
-        assert started.returncode == 0, started.stderr
+        wait('it is asked again', lambda: one.record(h, 't60')['silent']['at'] > asked, 50)
+        assert time.time() < until and one.record(h, 't60')['opened'] == 'core-two' and not posts(x, 60, 'it was kept'), one.record(h, 't60')
+        time.sleep(max(0, until - time.time()) + 1.1)
+        h.used('core-one', 'use', 'core-two')
         wait('it is back', lambda: crossed(h, 't60', 'core-two'), 60)
         wait('what came is answered', lambda: posts(x, 60, 'it was kept'), 40)
         time.sleep(5)
         assert len(posts(x, 60, 'it was kept')) == 1, posts(x, 60)
         told = one.alerts(h, 'did not open')
         assert told and told[0] == (1, 'open'), told
-        report('V3 the entry of a release that is still tried ends in the pause: `use` and a start of its unit bring the Topic back', {'status': said['state'], 'why': said['why']})
+        report('V3 the entry of a release that is still tried ends in the pause: nobody takes the Topic until its end, and then `use` brings it back at once', {'status': said['state'], 'why': said['why']})
 
 
 def v4():
