@@ -11,14 +11,20 @@ pub(crate) fn human_channel(channel: &str) -> bool {
     channel == "conversation" || channel == "telegram" || channel.starts_with("telegram:")
 }
 
+/// The instruction `i` was not taken, nobody was told of it and the owner did
+/// not settle it.
+const UNTOLD: &str = "COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
+    AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
+    AND NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=i.id)";
+
+/// No crossing to the new core has it: one that has tells the person of it.
+const NOT_CROSSING: &str = "json_type(i.doc,'$.moved') IS NULL";
+
 /// The instruction `i` of the source `s` that the owner may settle: a
 /// person's, that ended without being taken and without a status.
 fn settleable() -> String {
     format!(
-        "{HUMAN_CHANNEL} AND i.phase IN ('retained_unsent','uncertain','rejected')
-           AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
-           AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
-           AND NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=i.id)"
+        "{HUMAN_CHANNEL} AND i.phase IN ('retained_unsent','uncertain','rejected') AND {UNTOLD}"
     )
 }
 
@@ -675,10 +681,7 @@ impl Store {
              WHERE s.human_id=?1 AND {HUMAN_CHANNEL} AND julianday(s.created_at)>=julianday(?2)
                AND julianday(s.created_at)<=julianday(?3)
                AND i.phase IN ('queued','submitting','steering','retained_unsent','uncertain','rejected')
-               AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
-               AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
-               AND NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=i.id)
-               AND NOT (?5 AND json_type(i.doc,'$.moved') IS NOT NULL)
+               AND {UNTOLD} AND (NOT ?5 OR {NOT_CROSSING})
                AND NOT (?5 AND i.phase IN ('queued','submitting','steering')
                  AND json_extract(i.doc,'$.origin.chat_id')=json_extract(i.doc,'$.target.chat_id')
                  AND COALESCE(json_extract(i.doc,'$.origin.thread_id'),0)
@@ -875,23 +878,25 @@ impl Store {
     }
 
     /// Durable claim that one original's status is (being) made visible. Lost
-    /// for one that the owner settled, or that a crossing took, since it was
-    /// found silent.
+    /// for one that is not as it was found, in the `phase` its line would speak
+    /// of: taken, ended, settled by the owner, or closed or taken over by a
+    /// crossing. The next pass looks at it again.
     pub(crate) fn original_status_claim(
         &self,
         instruction: &str,
         human: i64,
+        phase: &str,
         kind: &str,
         now: i64,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
-            "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
-             SELECT ?1,?2,?3,?4
-             WHERE NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=?1)
-               AND NOT EXISTS(SELECT 1 FROM interaction_instructions i
-                 WHERE i.id=?1 AND json_type(i.doc,'$.moved') IS NOT NULL)",
-            params![instruction, human, kind, now],
+            &format!(
+                "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
+                 SELECT i.id,?2,?3,?4 FROM interaction_instructions i
+                 WHERE i.id=?1 AND i.phase=?5 AND {UNTOLD} AND {NOT_CROSSING}"
+            ),
+            params![instruction, human, kind, now, phase],
         )? == 1)
     }
 
@@ -1206,6 +1211,14 @@ mod tests {
         Ok(())
     }
 
+    fn original_phase(store: &Store, id: &str) -> Result<String> {
+        Ok(store.conn.lock().unwrap().query_row(
+            "SELECT phase FROM interaction_instructions WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// 2026-12-28: some 250 retained inputs between sessions came before each
     /// message of the person, so the limit was reached without one of theirs.
     /// Those missed until then get no line weeks late: they stay counted until
@@ -1289,8 +1302,37 @@ mod tests {
         add("raced", "telegram:123", "retained_unsent", ago(1))?;
         assert_eq!(lines(&since)?, ["recent", "raced"]);
         store.silent_settle(100, "raced", "read", 5)?;
-        assert!(!store.original_status_claim("raced", 100, "retained", 6)?);
+        assert!(!store.original_status_claim("raced", 100, "retained_unsent", "retained", 6)?);
         assert_eq!(store.original_status("raced")?, None);
+        // Found silent, then closed or taken: nothing is said of a retry.
+        for (set, id) in [
+            ("phase='cancelled'", "closed"),
+            ("phase='accepted'", "taken"),
+            ("phase='uncertain'", "changed"),
+            ("doc=json_set(doc,'$.native_input_accepted',1)", "reached"),
+        ] {
+            add(id, "telegram:123", "retained_unsent", ago(1))?;
+            assert_eq!(lines(&since)?, ["recent", id]);
+            store.conn.lock().unwrap().execute(
+                &format!("UPDATE interaction_instructions SET {set} WHERE id=?1"),
+                [id],
+            )?;
+            let claimed = store.original_status_claim(id, 100, "retained_unsent", "retained", 6)?;
+            assert!(!claimed, "{id}");
+            assert_eq!(store.original_status(id)?, None);
+            let phase = |phase: &str| {
+                store.conn.lock().unwrap().execute(
+                    "UPDATE interaction_instructions SET phase=?2 WHERE id=?1",
+                    [id, phase],
+                )
+            };
+            // As it was before a move that is undone: eligible again.
+            if id == "closed" {
+                phase("retained_unsent")?;
+                assert_eq!(lines(&since)?, ["recent", id]);
+            }
+            phase("cancelled")?;
+        }
         // One that a crossing found begun: the crossing tells the person, and
         // whether it did is for the owner to say. Its move undone, it is like any other.
         add("cut", "telegram:123", "uncertain", ago(1))?;
@@ -1303,7 +1345,7 @@ mod tests {
         };
         cut("json_set(doc,'$.moved',json_object('act','m1','at',1,'as','cut'))")?;
         assert_eq!(lines(&since)?, ["recent"]);
-        assert!(!store.original_status_claim("cut", 100, "uncertain", 6)?);
+        assert!(!store.original_status_claim("cut", 100, "uncertain", "uncertain", 6)?);
         assert_eq!(counted()?, 34);
         cut("json_remove(doc,'$.moved')")?;
         assert_eq!(lines(&since)?, ["recent", "cut"]);
@@ -1325,7 +1367,7 @@ mod tests {
         store.silent_settle(100, "cut", "Told by the crossing m1", 7)?;
         assert_eq!(store.silent_settleable(100, 64)?.len(), 32);
         // One already told needs no settling.
-        assert!(store.original_status_claim("recent", 100, "retained", 7)?);
+        assert!(store.original_status_claim("recent", 100, "retained_unsent", "retained", 7)?);
         assert!(store.silent_settle(100, "recent", "read", 8).is_err());
         Ok(())
     }
@@ -1797,8 +1839,20 @@ mod tests {
                 )?;
                 assert_eq!(silent.len(), 2, "{silent:?}");
                 for original in [&first, &second] {
-                    assert!(s.original_status_claim(&original.id, 100, "circuit_open", at)?);
-                    assert!(!s.original_status_claim(&original.id, 100, "circuit_open", at)?);
+                    assert!(s.original_status_claim(
+                        &original.id,
+                        100,
+                        &original_phase(s, &original.id)?,
+                        "circuit_open",
+                        at
+                    )?);
+                    assert!(!s.original_status_claim(
+                        &original.id,
+                        100,
+                        &original_phase(s, &original.id)?,
+                        "circuit_open",
+                        at
+                    )?);
                 }
             }
         }

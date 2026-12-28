@@ -40,9 +40,12 @@ the oldest 64 that can be settled.
 
 One that the crossing of its topic to the new core found begun gets no line
 here: the crossing tells the person of it. The Gateway does not know whether
-that text arrived, so it stays counted, and the list names its `crossing`. The
-owner reads `said.left` in that move's `move.json` and settles it: told, or
-answered by hand when it says `unknown`.
+that text arrived, so it stays counted, and the list names its `crossing`: the
+id of the closing act, not of the move. In the Topic's state directory, the
+`handover-MOVE.closed.json` with that act lists the instruction, and
+`core/handover/MOVE.left-person.txt` is the text. The person was told when
+`said.left` in `move.json` counts every part of it (`n`), none `unknown` or
+still to be sent. The owner settles it then; otherwise once it was answered by hand.
 
 Until 28 December 2026 enough inputs between sessions hid the person's messages
 from the supervisor. What it had missed until a day before its first start with

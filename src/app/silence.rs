@@ -379,7 +379,13 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
             circuit.as_ref(),
             running,
         );
-        if !store.original_status_claim(&original.id, human, kind, now.timestamp())? {
+        if !store.original_status_claim(
+            &original.id,
+            human,
+            &original.phase,
+            kind,
+            now.timestamp(),
+        )? {
             continue;
         }
         if age > after + 5 {
