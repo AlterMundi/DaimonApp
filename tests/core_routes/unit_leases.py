@@ -32,6 +32,8 @@ Z13. an answer of systemd with no Documentation is no proof that a unit ended:
     its record stays, the probe says that it does not know, and the owner is
     told once the answer is whole.
 Z14. the entry and the probe refuse the same records.
+Z15. in a shell that has only the copy Claude Code makes of the functions of
+     another, without those that begin with `_`, both commands do the same.
 
 usage: unit_leases.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -321,6 +323,18 @@ timeout 20 python3 -c 'import subprocess; subprocess.run(["systemd-run", "--user
         assert active(unit) and [lease['unit'] for lease in h.leases()] == [unit], h.leases()
 
 
+def copied_functions():
+    with Host() as h, h.topic('claude-agent-sdk') as x:
+        unit, copy = f'{h.tag}-copied.service', h.root / 'copy.sh'
+        said = h.shell(x, f"""
+for f in $(declare -F | cut -d' ' -f3 | grep -v '^_'); do declare -f $f; done > {copy}
+export PATH={SHIMS}:$PATH
+env -u BASH_ENV bash -c '. {copy}; type -t systemd-run daimon-lease; systemd-run --user --collect --unit={unit} sleep 300; daimon-lease list'
+""")
+        assert said.count('function') == 2 and said.count(unit) >= 1, said
+        assert active(unit) and [lease['unit'] for lease in h.leases()] == [unit], h.leases()
+
+
 def pause_all(x, seconds):
     """The person's `/stop all`, as the Gateway writes it; its end."""
     now = int(time.time() * 1000)
@@ -461,4 +475,5 @@ if __name__ == '__main__':
         ('Z11 a stopped Topic begins no turn for its lease, and is told when it goes on', stopped_topic),
         ('Z12 a renewal is of the unit that runs, never of a start that failed', renewed_by_name),
         ('Z13 a unit of which systemd does not say all keeps its record, and is told when it does', not_said),
-        ('Z14 the entry and the probe refuse the same records', same_records)])
+        ('Z14 the entry and the probe refuse the same records', same_records),
+        ('Z15 a shell with the functions that Claude Code copies has both commands', copied_functions)])

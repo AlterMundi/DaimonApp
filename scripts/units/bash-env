@@ -1,9 +1,12 @@
 # BASH_ENV of a Topic's harness: a login shell sets PATH anew, and a command may
 # put another folder first. In bash these two are still the ones beside this.
 # PATH is never changed here: it may be what somebody set for that command.
-_daimon_unit() {
+# Each stands alone: Claude Code copies the functions of a shell to those of its
+# commands, except the ones whose name begins with `_`.
+systemd-run() {
     # Without BASH_ENV, which a command may unset, the one of PATH.
-    if [ -x "${BASH_ENV:+${BASH_ENV%/*}/$1}" ]; then "${BASH_ENV%/*}/$@"; else command "$@"; fi
+    if [ -x "${BASH_ENV:+${BASH_ENV%/*}/systemd-run}" ]; then "${BASH_ENV%/*}/systemd-run" "$@"; else command systemd-run "$@"; fi
 }
-systemd-run() { _daimon_unit systemd-run "$@"; }
-daimon-lease() { _daimon_unit daimon-lease "$@"; }
+daimon-lease() {
+    if [ -x "${BASH_ENV:+${BASH_ENV%/*}/daimon-lease}" ]; then "${BASH_ENV%/*}/daimon-lease" "$@"; else command daimon-lease "$@"; fi
+}
