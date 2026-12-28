@@ -15,7 +15,9 @@ fn releases(at: &std::path::Path, says: &str) -> PathBuf {
 }
 
 fn app(global_stop: bool) -> (App, NamedTempFile, TempDir, FlagStore) {
-    app_where(global_stop.then_some(r#"{"do_not_read": [], "not_known": []}"#))
+    app_where(global_stop.then_some(
+        r#"{"read": ["core-now"], "do_not_read": [], "not_known": [], "cannot_serve": {}}"#,
+    ))
 }
 
 fn app_where(says: Option<&str>) -> (App, NamedTempFile, TempDir, FlagStore) {
@@ -357,11 +359,11 @@ fn an_order_that_stands_says_so_though_nothing_could_be_counted() {
 fn it_stays_off_while_a_release_that_could_serve_does_not_read_it() {
     for (says, words) in [
         (
-            r#"{"do_not_read": ["core-old"], "not_known": []}"#,
+            r#"{"read": ["core-now"], "do_not_read": ["core-old"], "not_known": [], "cannot_serve": {}}"#,
             "do not understand this order: core-old.",
         ),
         (
-            r#"{"do_not_read": [], "not_known": ["core-mute"]}"#,
+            r#"{"read": ["core-now"], "do_not_read": [], "not_known": ["core-mute"], "cannot_serve": {}}"#,
             "it is not known whether they understand it: core-mute.",
         ),
         ("usage", "I could not find out whether every release"),

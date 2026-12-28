@@ -201,7 +201,8 @@ Going back to a release earlier than #1844 (entry and relay together):
    no read-only probe, though: where nothing blocks and the earlier entry needs
    something of the requests of projects, it opens the core itself, which first
    writes its normal recovery after a crash, as at any start, and then leaves
-   that for the earlier entry in a transaction of its own. What
+   that for the earlier entry in a transaction of its own. With `--look` it
+   only answers, and writes nothing. What
    it cannot inspect (an empty, unrelated or incomplete store, or a core log
    without its store) is an error, never a pass. A durable publication hold
    in `publications.sqlite` (#1829) also blocks: an earlier entry neither

@@ -11,7 +11,8 @@
 //! It is no read-only probe. Where nothing blocks and the earlier entry needs
 //! something of the requests of projects, it opens the core itself, whose
 //! recovery after a crash is written as at any start, before and apart from
-//! what is then left for that entry in one transaction ([`check`]).
+//! what is then left for that entry in one transaction ([`check`]). Whoever
+//! asks only to tell it adds `--look`, which writes nothing.
 //!
 //! Between two releases that `current` may name ([`STATE`] 1 or later) the
 //! question has two halves, asked by `scripts/topic/start-topic` with the
@@ -78,13 +79,17 @@ const PAUSED: &str = "everything is paused until ";
 pub(crate) const GOES_BACK_BY_ITSELF: &str = "it goes back by itself once nothing of that is open";
 
 pub(crate) fn cli(args: &[String]) -> i32 {
+    let (args, only_looks) = match args {
+        [rest @ .., last] if last == "--look" => (rest, true),
+        _ => (args, false),
+    };
     let (path, reads) = match args {
         [path] => (path, 0),
         [path, flag, n] if flag == "--for" && n.parse::<u32>().is_ok() => {
             (path, n.parse().unwrap_or(0))
         }
         _ => {
-            eprintln!("usage: daimon-entry rollback-check <config.json> [--for N]");
+            eprintln!("usage: daimon-entry rollback-check <config.json> [--for N] [--look]");
             return 2;
         }
     };
@@ -92,7 +97,8 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found = check(Path::new(path), reads).and_then(|f| Ok((f, notes(Path::new(path))?)));
+    let found =
+        check(Path::new(path), reads, only_looks).and_then(|f| Ok((f, notes(Path::new(path))?)));
     match found {
         Ok((Found { blockers, until }, notes)) => {
             let ok = blockers.is_empty();
@@ -341,9 +347,9 @@ pub(crate) struct Found {
 /// What keeps an earlier entry, of a release that says `reads` of itself,
 /// from taking over now. With nothing that does, what it needs of the requests
 /// of projects is left for it ([`Core::leave_for_earlier`]): an error where this
-/// entry is not down, or that fails. The pause is read once, for all that is
-/// said of it.
-pub(crate) fn check(path: &Path, reads: u32) -> Result<Found, String> {
+/// entry is not down, or that fails. With `only_looks` nothing is left, and the
+/// entry may run. The pause is read once, for all that is said of it.
+pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, String> {
     if reads >= STATE {
         return Ok(Found::default());
     }
@@ -359,7 +365,7 @@ pub(crate) fn check(path: &Path, reads: u32) -> Result<Found, String> {
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
-    if owes && blockers.is_empty() {
+    if owes && blockers.is_empty() && !only_looks {
         crate::sessions::with_it_down(&config, |core, now, _| {
             core.leave_for_earlier(now).map_err(|e| e.to_string())
         })?;

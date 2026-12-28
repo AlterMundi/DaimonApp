@@ -236,8 +236,8 @@ fn a_release_that_reads_the_pause_is_not_kept_by_it() {
     let nothing = Path::new("/nonexistent/entry.json");
     assert_eq!(paused(nothing, PAUSES), Ok(None));
     assert!(paused(nothing, 1).is_err());
-    assert_eq!(check(nothing, PROJECTS), Ok(Found::default()));
-    assert!(check(nothing, PAUSES).is_err());
+    assert_eq!(check(nothing, PROJECTS, false), Ok(Found::default()));
+    assert!(check(nothing, PAUSES, false).is_err());
 }
 
 /// The order came while nobody served the Topic: the core never saw it.
@@ -278,7 +278,7 @@ fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
     flag.decide_pause((now, 3), &stand, now + 1).unwrap();
     assert_eq!(paused(&path, 1), until);
     // The reason and its end are of one reading.
-    let found = check(&path, 1).unwrap();
+    let found = check(&path, 1, true).unwrap();
     assert_eq!(Ok(found.until), until);
     let [why] = &found.blockers[..] else {
         panic!("{found:?}");

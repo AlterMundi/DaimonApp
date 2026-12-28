@@ -403,6 +403,14 @@ def closed(route):
         running = subprocess.run([str(BIN / 'daimon-entry'), 'close-projects', str(judge.root / 'entry.json'), '--reason', 'x'], capture_output=True, text=True, timeout=60)
         assert running.returncode == 1 and 'stop its entry first' in running.stderr, running
         stop(judge)
+        # A pause of everything besides (#1831), which a release that says 2 reads. No end by itself is said: the project's work has none.
+        with contextlib.closing(sqlite3.connect(judge.flag_path, timeout=30)) as db, db:
+            now = int(time.time() * 1000)
+            db.execute("INSERT INTO pauses(id, person, at, number, until, since) VALUES('here', '100', ?, 0, ?, ?)", (now, now + 600_000, now))
+        both = asked_back(judge, 1)
+        assert [b.split()[0] for b in both['blockers']] == ['everything', 'conversation'] and 'until' not in both and len(check(judge, 2)) == 1, both
+        with contextlib.closing(sqlite3.connect(judge.flag_path, timeout=30)) as db, db:
+            db.execute("DELETE FROM pauses WHERE id = 'here'")
         assert list(close(judge, 'it does not end')) == [f'{judge.key}#alpha-net']
         assert check(judge, 1) == [] and close(judge, 'again') == {}
         [told] = wait('who asked is told', lambda: returns(alpha, 'Closed before its end') or [

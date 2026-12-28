@@ -864,7 +864,8 @@ answered there, from the conversation's own queue. For each request that was
 served here, the earlier release finds a finished one with its name and does not
 work it twice. Both are left for it by this release's `rollback-check --for N`,
 which every launcher asks, with the entry down, before it opens an earlier
-release, also after a kill or a reboot; nothing else writes them. It refuses with
+release, also after a kill or a reboot; nothing else writes them: whoever asks only
+to tell it, as `use` does after it moved `current`, adds `--look`. It refuses with
 a live entry, and done twice is as once. Where it fails or gives no answer the
 earlier release is not opened: after its tries this one goes on, and says why.
 This release takes them away before it serves, and dispatches nothing until then. Whether the

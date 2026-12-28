@@ -40,6 +40,9 @@ X8. a person's message is passed on to a project while this release is tried,
 X9. what the earlier release needs cannot be written when it is to open: it is
     not opened, this one goes on and says so, and a request of a project is its
     own. Once it can, `use` again crosses.
+X10. with the entry down and requests of a project that the earlier release needs,
+    `use` and `status` only tell: they write nothing in the store. What it needs is
+    left when its launcher opens it, and not before.
 
 usage: project_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
 """
@@ -396,6 +399,30 @@ def killed_before_it_is_written(route):
         assert len(kept.returns(alpha, 'One')) == 1 and len(given_) == 1, given_
 
 
+def only_told(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=One')
+        kept.back(alpha, 'One')
+        kept.rest(judge)
+        topic.ctl('stop', topic.unit.name)
+
+        def store():
+            return [p.read_bytes() for p in (topic.at / 'entry/core.sqlite', topic.at / 'entry/core.sqlite-wal') if p.exists()]
+        before = store()
+        for args in (('use', 'earlier'), ('status',), ('status', '--json')):
+            done = topic.act('later', *args)
+            assert 'judge' in done.stdout or args[0] == 'use' and done.returncode == 0, done
+            assert store() == before and not kept.left(judge), f'{args} wrote in the store'
+        topic.ctl('start', '--no-block', topic.unit.name)
+        topic.serves('earlier')
+        assert kept.left(judge), 'it needed nothing: this shows nothing'
+        kept.ask(alpha, 'Judge', None, 'report=done:closed+reply=After')
+        kept.back(alpha, 'After')
+        assert [len(kept.returns(alpha, n)) for n in ('One', 'After')] == [1] * 2
+
+
 def not_left(route):
     with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
             Topic(judge, pathlib.Path(root)) as topic:
@@ -527,4 +554,5 @@ if __name__ == '__main__':
          ('X7 killed before the answer of a project is written: it is written once before the earlier one serves', lambda: killed_before_it_is_written('claude-agent-sdk')),
          ('X8 work of a project that a release began while it was tried is not lost in silence, nor done again', lambda: tried_with_a_project('codex')),
          ('X9 what the earlier one needs cannot be written: it is not opened, and this one goes on', lambda: not_left('claude-agent-sdk')),
+         ('X10 what is asked only to tell it writes nothing with the entry down', lambda: only_told('codex')),
          *([('X5 one that does not start and says nothing: the Topic is told once, and is not left stopped', lambda: silent('codex'))] if knows else [])])
