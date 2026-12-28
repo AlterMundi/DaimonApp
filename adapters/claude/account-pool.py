@@ -27,6 +27,9 @@ import time
 from uuid import UUID
 
 WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+# The same windows in the provider's unified rate-limit headers.
+UNIFIED = "anthropic-ratelimit-unified-"
+HEADER_WINDOWS = {"5h": "five_hour", "7d": "seven_day", "7d_opus": "seven_day_opus", "7d_sonnet": "seven_day_sonnet"}
 SLOT = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 ACCOUNT_FIELDS = {"email", "configurationDirectory", "expiresAt", "drainingAt", "slot"}
 # The account-independent profile every slot receives. A slot's login
@@ -252,6 +255,8 @@ def database(pool, read_only=False):
             CREATE TABLE IF NOT EXISTS cursor(singleton INTEGER PRIMARY KEY CHECK(singleton=1), email TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pins(native TEXT PRIMARY KEY, email TEXT NOT NULL, config TEXT, binary TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS limits(email TEXT PRIMARY KEY, resets INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS exclusions(id INTEGER PRIMARY KEY, email TEXT NOT NULL, cause TEXT NOT NULL,
+                until INTEGER NOT NULL, at INTEGER NOT NULL, facts TEXT NOT NULL, corrected INTEGER);
             CREATE TABLE IF NOT EXISTS usage(email TEXT NOT NULL, window TEXT NOT NULL, utilization REAL,
                 resets INTEGER, status TEXT NOT NULL, observed INTEGER NOT NULL, PRIMARY KEY(email, window));
             CREATE TABLE IF NOT EXISTS activity(native TEXT PRIMARY KEY, email TEXT NOT NULL, last INTEGER NOT NULL,
@@ -319,10 +324,9 @@ class Transaction:
             self.db.close()
 
 
-# A slot on paid use (the provider charges beyond the plan) is out until the
-# reported plan window resets. Where none is named (`overage` is no window of
-# the plan and its reset says nothing of the plan's quota) every window of the
-# plan has to pass. The core's Claude adapter counts the same (PLAN, pool.rs).
+# A slot whose paid use was consumed is out until the plan window of that reading
+# resets. Where it names none (`overage` is no window of the plan, and its reset
+# says nothing of the plan's quota) every window of the plan has to pass.
 PAID_USE_SECONDS = 7 * 86400
 # A refusal Claude reported without a reset time counts this long after it was
 # observed. Then the slot is offered again: held originals are redelivered on
@@ -501,6 +505,20 @@ def ranked(db, pool, now, exclude=(), fresh=True):
         candidates.append((-round(score, 2), load(db, email, now), order[email], account))
     candidates.sort(key=lambda item: item[:3])
     return [item[3] for item in candidates], resets
+
+
+def keep_seat(pool, native, current, now=None):
+    """The session stays on the slot it is on, if it is in at this moment: an
+    early move that waits or did not commit. One that is out since is not
+    handed back; nothing is moved or counted for it."""
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        account = next((a for a in pool["accounts"] if a["email"] == current["email"]), None)
+        limited = db.execute("SELECT resets FROM limits WHERE email=? AND resets>?", (current["email"], now)).fetchone()
+        if account is None or limited or account.get("expiresAt", float("inf")) <= now:
+            return {"reason": "claude_pinned_subscription_unavailable", **({"resetsAt": limited[0]} if limited else {})}
+        touch(db, native, current["email"], now)
+    return current
 
 
 def touch(db, native, email, now):
@@ -1978,6 +1996,7 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
             if not others:
                 return {"reason": "claude_subscription_pool_unavailable"}
             return {"slot": others[0]["slot"], "configurationDirectory": others[0]["configurationDirectory"],
+                    "account": account_id(others[0]["email"]),
                     "moved": False, "temporary": True}
         candidates = [a for a in candidates if a["email"] not in passing]
         account = next((a for a in candidates if pinned and a["email"] == pinned[0]), None)
@@ -2032,9 +2051,9 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
                        ("lease:" + key, origin, account["slot"], "lease" if kind == "limit" else kind, now))
             journal(db, kind, now, key=key, origin=origin, target=account["slot"], **detail)
             return {"slot": account["slot"], "configurationDirectory": account["configurationDirectory"],
-                    "moved": True, "move": kind}
+                    "account": account_id(account["email"]), "moved": True, "move": kind}
         return {"slot": account["slot"], "configurationDirectory": account["configurationDirectory"],
-                "moved": False}
+                "account": account_id(account["email"]), "moved": False}
 
 
 # How long a quota move may stay refused by a busy console before Integradora/Alerts hears of it.
@@ -2235,15 +2254,80 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         return account_result(account, pool["binary"], handedOff=True)
 
 
+def account_id(email):
+    """The opaque name of an account. It stays with it where a slot is renamed or
+    its directory moves; a caller takes it with the slot, before it sends."""
+    return hashlib.sha256(email.encode()).hexdigest()
+
+
+def account_email(pool, account):
+    return next((a["email"] for a in pool["accounts"] if account_id(a["email"]) == account), None)
+
+
+def exclude(db, pool, email, cause, until, at, now, **facts):
+    """Keep an account out until then, with its cause: the one writer of `limits`.
+
+    `plan`: the plan refused. `paid`: paid use was consumed. What the provider
+    goes on saying of one cause extends its open notice. A reading from before a
+    correction of that cause is the one that was corrected: it brings nothing back.
+    """
+    if type(until) is not int or until <= now:
+        return
+    corrected = db.execute("SELECT max(corrected) FROM exclusions WHERE email=? AND cause=?", (email, cause)).fetchone()[0]
+    if corrected is not None and at <= corrected:
+        return
+    db.execute("DELETE FROM exclusions WHERE until<?", (now - 30 * 86400,))
+    limit = db.execute("SELECT resets FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
+    known = db.execute("SELECT max(until) FROM exclusions WHERE email=? AND corrected IS NULL", (email,)).fetchone()[0]
+    if limit and limit[0] > (known or 0):
+        # An earlier release wrote it, without a cause: a correction leaves it.
+        db.execute("INSERT INTO exclusions(email,cause,until,at,facts) VALUES(?,'unknown',?,?,'{}')", (email, limit[0], now))
+    row = db.execute("""SELECT id FROM exclusions WHERE email=? AND cause=? AND corrected IS NULL AND until>?""",
+                     (email, cause, now)).fetchone()
+    if row:
+        db.execute("UPDATE exclusions SET until=max(until,?) WHERE id=?", (until, row[0]))
+    else:
+        notice = db.execute("INSERT INTO exclusions(email,cause,until,at,facts) VALUES(?,?,?,?,?)",
+                            (email, cause, until, at, json.dumps(facts, sort_keys=True))).lastrowid
+        journal(db, "excluded", now, key=owner_slot_name(pool, email), notice=notice, cause=cause, until=until, **facts)
+    db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
+                  DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, until))
+
+
+def correct(pool, notice, *, by, why, now=None):
+    """The owner takes back one wrong notice of paid use, of one account.
+
+    A refusal of the plan, any other notice and whatever is read from now on
+    stay: an account that is still on paid use is out again with its next answer.
+    """
+    now = int(time.time()) if now is None else now
+    if not all(isinstance(text, str) and text.strip() and len(text) <= 300 for text in (by, why)):
+        raise ValueError("A correction says who made it and why")
+    with Transaction(pool) as db:
+        row = db.execute("""SELECT email, until FROM exclusions WHERE id=? AND cause='paid' AND corrected IS NULL
+                            AND until>?""", (notice, now)).fetchone()
+        if row is None:
+            raise ValueError("No open notice of paid use has that number")
+        email, until = row
+        db.execute("UPDATE exclusions SET corrected=? WHERE id=?", (now, notice))
+        left = db.execute("SELECT max(until) FROM exclusions WHERE email=? AND corrected IS NULL AND until>?",
+                          (email, now)).fetchone()[0]
+        db.execute("UPDATE limits SET resets=? WHERE email=? AND resets<=?", (left or now, email, until))
+        limit = db.execute("SELECT resets FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
+        slot = owner_slot_name(pool, email)
+        journal(db, "exclusion_corrected", now, key=slot, notice=notice, by=by, why=why)
+        return {"notice": notice, "slot": slot, "limitedUntil": limit[0] if limit else None}
+
+
 def record_limit(pool, native, resets_at):
     # A rejection without a proven reset cannot invent one.
-    if type(resets_at) is not int or resets_at <= int(time.time()):
+    now = int(time.time())
+    if type(resets_at) is not int or resets_at <= now:
         return
     with Transaction(pool) as db:
-        db.execute("""
-            INSERT INTO limits SELECT email, ? FROM pins WHERE native=?
-            ON CONFLICT(email) DO UPDATE SET resets=MAX(limits.resets, excluded.resets)
-        """, (resets_at, native))
+        pin = db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is not None:
+            exclude(db, pool, pin[0], "plan", resets_at, now, now, refused=True)
 
 
 def slot_for_directory(pool, directory):
@@ -2256,49 +2340,133 @@ def slot_for_directory(pool, directory):
                  and os.path.realpath(account["configurationDirectory"]) == wanted), None)
 
 
-def paid_use(info):
-    """Whether a provider reading says its slot is on paid use, past its plan.
+def fraction(value):
+    return value if type(value) in (int, float) and 0 <= value <= 10 else None
 
-    Claude Code (2.1) says it in three ways: the plan's refusal was served by
-    paid use (`isUsingOverage`), paid use served it (`overageInUse`, also with
-    `isUsingOverage` false), or it is what the reading is about (`overage`).
+
+def moment(value):
+    return value if type(value) is int and value > 0 else None
+
+
+def record_window(db, email, window, utilization, resets, status, at, now):
+    """What the provider said of one window of the plan, as it said it."""
+    db.execute("""INSERT INTO usage VALUES(?,?,?,?,?,?) ON CONFLICT(email, window) DO UPDATE SET
+                  utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
+                  observed=excluded.observed WHERE excluded.observed>=usage.observed""",
+               (email, window, utilization, resets, status, at))
+    # One burn sample a minute at most: the seat proxy observes every
+    # request, and samples seconds apart would crowd out the rate. A
+    # reading within the minute updates that sample's value (a rate
+    # read from it errs high, never low).
+    recent = None if utilization is None else db.execute(
+        """SELECT rowid FROM usage_history WHERE email=? AND window=? AND observed>? AND observed<=?
+           AND resets IS ? ORDER BY observed DESC LIMIT 1""",
+        (email, window, at - BURN_SAMPLE_SECONDS, at, resets)).fetchone()
+    if recent is not None:
+        db.execute("UPDATE usage_history SET utilization=max(utilization, ?) WHERE rowid=?", (utilization, recent[0]))
+    elif utilization is not None:
+        db.execute("INSERT INTO usage_history VALUES(?,?,?,?,?)", (email, window, utilization, resets, at))
+        db.execute("""DELETE FROM usage_history WHERE email=? AND window=? AND observed NOT IN
+                      (SELECT observed FROM usage_history WHERE email=? AND window=?
+                       ORDER BY observed DESC LIMIT ?)""", (email, window, email, window, BURN_SAMPLES))
+    if status == "rejected" and resets is not None and resets > now:
+        note_hit(db, email, window, resets, now)
+
+
+def provider_reading(reading, at):
+    """What one reading of the provider says, as it came: Claude's `rate_limit_info`,
+    or `{"status": HTTP status, "headers": [[name, value], ...]}` of an answer.
+
+    Three facts are kept apart: the plan `refused`, paid use is `permitted`, and
+    paid use was `consumed`. Only the first and the last take an account out.
+    Claude Code 2.1 says that it was consumed in three ways: it served what the
+    plan refused (`isUsingOverage`), it is in use (`overageInUse`, also where the
+    first is false), or it is what the reading is about (`overage`).
     """
-    return (info.get("isUsingOverage") is True or info.get("overageInUse") is True
-            or info.get("window", info.get("rateLimitType")) == "overage")
+    windows = {}
+    if "headers" in reading:
+        headers = {str(k).lower(): v for k, v in reading["headers"]}
+        said = {k[len(UNIFIED):]: v for k, v in headers.items() if k.startswith(UNIFIED)}
+        for prefix, window in HEADER_WINDOWS.items():
+            if said.get(prefix + "-status") in STATUSES:
+                windows[window] = (fraction(number(said.get(prefix + "-utilization"), float)),
+                                   moment(number(said.get(prefix + "-reset"), int)), said[prefix + "-status"])
+        resets = moment(number(said.get("reset"), int))
+        if resets is None and reading.get("status") == 429:
+            after = number(headers.get("retry-after"), int)
+            resets = at + after if after and after > 0 else None
+        permitted = said.get("overage-status") in ("allowed", "allowed_warning")
+        info = {"status": said.get("status"), "rateLimitType": said.get("representative-claim"), "resetsAt": resets,
+                "overageInUse": said.get("overage-in-use") == "true",
+                "isUsingOverage": said.get("status") == "rejected" and permitted and reading.get("status") != 429}
+    else:
+        info = reading
+        permitted = info.get("overageStatus") in ("allowed", "allowed_warning")
+        if info.get("rateLimitType") in WINDOWS and info.get("status") in STATUSES:
+            windows[info["rateLimitType"]] = (fraction(info.get("utilization")), moment(info.get("resetsAt")), info["status"])
+    window, resets = info.get("rateLimitType"), moment(info.get("resetsAt"))
+    consumed = info.get("isUsingOverage") is True or info.get("overageInUse") is True or window == "overage"
+    refused = info.get("status") == "rejected" or any(status == "rejected" for *_, status in windows.values())
+    dated = resets if resets is not None and resets > at else None
+    ends = [until for _, until, status in windows.values() if status == "rejected" and until is not None]
+    if info.get("status") == "rejected" and window != "overage" and dated:
+        ends.append(dated)
+    return {"windows": windows, "facts": {"refused": refused, "permitted": permitted, "consumed": consumed},
+            "plan": max(ends, default=None),
+            "paid": None if not consumed else dated if window in WINDOWS and dated else at + PAID_USE_SECONDS}
 
 
-def exclude_paid(db, email, resets, now):
-    """Take a slot on paid use out for every session and call, at once."""
-    until = resets if type(resets) is int and resets > now else now + PAID_USE_SECONDS
-    db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
-                  DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, until))
+STATUSES = ("allowed", "allowed_warning", "rejected")
+
+
+def number(value, kind):
+    try:
+        return kind(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def observe(pool, account, reading, *, at=None, now=None):
+    """Record one reading of the provider for the account that was asked.
+
+    The caller hands it as it came, when it reads it, with the `account_id` it
+    took with the slot. What it means is decided here alone: the plan's windows
+    as reported, whether the account is out and until when, in one transaction
+    with the journal. Telling it twice (same `at`) changes nothing.
+    `recorded` is False where the pool has no such account now.
+    """
+    now = int(time.time()) if now is None else now
+    at = min(at, now) if type(at) is int and at > 0 else now
+    said = provider_reading(reading if isinstance(reading, dict) else {}, at)
+    until = max((end for end in (said["plan"], said["paid"]) if end is not None and end > now), default=None)
+    result = {"recorded": True, **said["facts"], "until": until}
+    email = account_email(pool, account)
+    if email is None:
+        return {**result, "recorded": False}
+    with Transaction(pool) as db:
+        for window, (utilization, resets, status) in said["windows"].items():
+            record_window(db, email, window, utilization, resets, status, at, now)
+        exclude(db, pool, email, "plan", said["plan"], at, now, **said["facts"])
+        exclude(db, pool, email, "paid", said["paid"], at, now, **said["facts"])
+        if said["windows"] or until:
+            floor_watch(db, pool, now)
+    return result
 
 
 def record_usage(pool, native, observations, now=None, directory=None):
     """Store provider-reported window usage for the slot bound to this session.
 
-    A reading of paid use (`paid_use`) takes the slot out (`exclude_paid`); the
-    plan's windows keep what the provider said of them.
-
     A console names its own configuration directory: the slot it actually runs
     on, which can differ from the pin while a move is being committed.
     """
     now = int(time.time()) if now is None else now
-    rows, paid = [], []
+    rows = []
     for item in observations if isinstance(observations, list) else []:
-        if isinstance(item, dict) and paid_use(item):
-            paid.append(item.get("resetsAt") if item.get("window") in WINDOWS else None)
         if not isinstance(item, dict) or item.get("window") not in WINDOWS \
                 or item.get("status") not in ("allowed", "allowed_warning", "rejected"):
             continue
-        utilization = item.get("utilization")
-        if utilization is not None and (type(utilization) not in (int, float) or not 0 <= utilization <= 10):
-            utilization = None
-        resets = item.get("resetsAt")
-        if resets is not None and (type(resets) is not int or resets <= 0):
-            resets = None
-        rows.append((item["window"], utilization, resets, item["status"]))
-    if not rows and not paid:
+        rows.append((item["window"], fraction(item.get("utilization")), moment(item.get("resetsAt")), item["status"]))
+    if not rows:
         return
     if directory:
         account = slot_for_directory(pool, directory)
@@ -2312,34 +2480,10 @@ def record_usage(pool, native, observations, now=None, directory=None):
             pin = db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()
         if pin is None:
             return
-        for window, utilization, resets, status in rows[-32:]:
-            db.execute("""INSERT INTO usage VALUES(?,?,?,?,?,?) ON CONFLICT(email, window) DO UPDATE SET
-                          utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
-                          observed=excluded.observed""", (pin[0], window, utilization, resets, status, now))
-            # One burn sample a minute at most: the seat proxy observes every
-            # request, and samples seconds apart would crowd out the rate. A
-            # reading within the minute updates that sample's value (a rate
-            # read from it errs high, never low).
-            recent = None if utilization is None else db.execute(
-                """SELECT rowid FROM usage_history WHERE email=? AND window=? AND observed>? AND observed<=?
-                   AND resets IS ? ORDER BY observed DESC LIMIT 1""",
-                (pin[0], window, now - BURN_SAMPLE_SECONDS, now, resets)).fetchone()
-            if recent is not None:
-                db.execute("UPDATE usage_history SET utilization=max(utilization, ?) WHERE rowid=?",
-                           (utilization, recent[0]))
-            elif utilization is not None:
-                db.execute("INSERT INTO usage_history VALUES(?,?,?,?,?)", (pin[0], window, utilization, resets, now))
-                db.execute("""DELETE FROM usage_history WHERE email=? AND window=? AND observed NOT IN
-                              (SELECT observed FROM usage_history WHERE email=? AND window=?
-                               ORDER BY observed DESC LIMIT ?)""", (pin[0], window, pin[0], window, BURN_SAMPLES))
-            if status == "rejected" and resets is not None and resets > now:
-                db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
-                              DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
-                note_hit(db, pin[0], window, resets, now)
-        for resets in paid:
-            exclude_paid(db, pin[0], resets, now)
-        if paid:
-            journal_once(db, "paid_use", now, key=owner_slot_name(pool, pin[0]))
+        for row in rows[-32:]:
+            record_window(db, pin[0], *row, now, now)
+            if row[3] == "rejected":
+                exclude(db, pool, pin[0], "plan", row[2], now, now, refused=True)
         floor_watch(db, pool, now)
     return True
 
@@ -2584,8 +2728,8 @@ def refresh_idle(pool, *, due=REFRESH_DUE, now=None, run=subprocess.run, home=No
     return {"slots": results}
 
 
-def transcript_limit(row):
-    """(window or None, until) of a typed provider refusal in a Claude transcript row, or None.
+def transcript_reading(row):
+    """(the provider's reading, when) of a typed refusal in a Claude transcript row, or None.
 
     Only the structured limit Claude records with its refusal counts; prompt or
     reply text never does. A subagent's refusal limits the same account.
@@ -2598,49 +2742,37 @@ def transcript_limit(row):
         info = params.get("rate_limit_info") if isinstance(params, dict) else None
     if not isinstance(info, dict) or info.get("status") != "rejected":
         return None
-    resets = info.get("resetsAt")
-    window = info.get("rateLimitType")
-    if window == "overage":
-        # Paid use ended too. Its reset is not the plan's (PAID_USE_SECONDS), and
-        # a row read again later does not count from then.
-        try:
-            at = datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
-        except (KeyError, AttributeError, ValueError):
-            at = time.time()
-        resets = int(at) + PAID_USE_SECONDS
-    if type(resets) is not int or resets <= 0:
-        return None
-    return (window if window in WINDOWS else None), resets
+    try:
+        at = int(datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp())
+    except (KeyError, AttributeError, ValueError):
+        at = None
+    return info, at
 
 
-def record_transcript_limit(pool, row, *, directory=None, now=None):
-    """Record a typed refusal for its slot, also when no Gateway turn is collecting it."""
-    found = transcript_limit(row)
-    now = int(time.time()) if now is None else now
-    if found is None or found[1] <= now:
+def record_transcript_limit(pool, row, *, directory=None, account=None, now=None):
+    """Record a typed refusal, also when no Gateway turn is collecting it.
+
+    It is of the `account` its turn was given; else of the one the session was
+    pinned to in that directory; else of the one whose directory it is now.
+    """
+    found = transcript_reading(row)
+    if found is None:
         return False
-    window, resets = found
-    if directory:
-        account = slot_for_directory(pool, directory)
-        if account is None:
-            return False
-        email = account["email"]
-    with Transaction(pool) as db:
-        if not directory:
-            native = row.get("sessionId")
-            pin = db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone() \
+    if account is None:
+        native = row.get("sessionId")
+        with closing(database(pool)) as db:
+            pin = db.execute("SELECT email, config FROM pins WHERE native=?", (native,)).fetchone() \
                 if isinstance(native, str) else None
-            if pin is None:
+        if pin and (not directory or pin[1] and os.path.realpath(pin[1]) == os.path.realpath(directory)):
+            account = account_id(pin[0])
+        else:
+            slot = slot_for_directory(pool, directory) if directory else None
+            if slot is None:
                 return False
-            email = pin[0]
-        db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
-                      DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, resets))
-        note_hit(db, email, window, resets, now)
-        if window is not None:
-            db.execute("""INSERT INTO usage VALUES(?,?,1.0,?,'rejected',?) ON CONFLICT(email, window) DO UPDATE SET
-                          utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
-                          observed=excluded.observed""", (email, window, resets, now))
-    return True
+            account = account_id(slot["email"])
+    reading, at = found
+    told = observe(pool, account, reading, at=at, now=now)
+    return told["recorded"] and told["until"] is not None
 
 
 def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status, profile=None):
@@ -2681,6 +2813,11 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
             }
             if email in limits:
                 entry["limitedUntil"] = limits[email]
+                # Each cause with its number; one of paid use can be corrected (`correct`).
+                entry["limitedBy"] = [{"notice": notice, "cause": cause, "at": at, "until": until, **json.loads(facts)}
+                                      for notice, cause, at, until, facts in db.execute(
+                    """SELECT id, cause, at, until, facts FROM exclusions WHERE email=? AND corrected IS NULL
+                       AND until>? ORDER BY id""", (email, now))]
             for field in ("drainingAt", "expiresAt"):
                 if field in account:
                     entry[field] = account[field]
@@ -3085,7 +3222,7 @@ def session_plugins(pool_path, directory):
 def main(argv):
     if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
                                        "refresh-idle", "release", "breaker-alerts", "breaker-drain", "journal",
-                                       "adopt-proxy", "loop-verdict", "remove-copies"}:
+                                       "adopt-proxy", "loop-verdict", "remove-copies", "correct"}:
         operation, path = argv[1], argv[2]
         if operation == "journal":
             # Floor moves, reserve changes and limit moves, oldest first.
@@ -3113,6 +3250,16 @@ def main(argv):
         if operation == "release":
             # Owner command: end a breaker hold on one session (native UUID or body:session).
             print(json.dumps(release(load_pool(path), argv[3])))
+            return
+        if operation == "correct":
+            # Owner command: take back one wrong notice of paid use (its number is in `report`).
+            import argparse
+            parser = argparse.ArgumentParser(prog="account-pool.py correct POOL")
+            parser.add_argument("notice", type=int)
+            parser.add_argument("--by", required=True)
+            parser.add_argument("--why", required=True)
+            parsed = parser.parse_args(argv[3:])
+            print(json.dumps(correct(load_pool(path), parsed.notice, by=parsed.by, why=parsed.why)))
             return
         if operation == "remove-copies":
             result = remove_copies(load_pool(path), dry_run="--dry-run" in argv[3:])
@@ -3180,6 +3327,8 @@ def main(argv):
         print(json.dumps(hand_off(pool, **request)))
     elif operation == "limit":
         record_limit(pool, request["native"], request["resetsAt"])
+    elif operation == "observe" and "reading" in request:
+        print(json.dumps(observe(pool, request["account"], request["reading"], at=request.get("at"))))
     elif operation == "observe":
         record_usage(pool, request.get("native"), request.get("observations"),
                      directory=request.get("configurationDirectory"))
@@ -3197,7 +3346,8 @@ def main(argv):
         print(json.dumps(session_status(pool, request["native"], request.get("email"))))
     elif operation == "select-call":
         selected = select_call(pool, exclude=request.get("exclude", ()))
-        print(json.dumps({k: v for k, v in selected.items() if k != "email"}))
+        named_by = {"account": account_id(selected["email"])} if "email" in selected else {}
+        print(json.dumps({**{k: v for k, v in selected.items() if k != "email"}, **named_by}))
     elif operation == "lease":
         print(json.dumps(lease(pool, key=request["key"], exclude=request.get("exclude", ()),
                                skip=request.get("skip", ()), agents=request.get("agents", 0))))

@@ -7,7 +7,6 @@ request on standard input. BROKER is the old engine's own
 only puts its steps in order for a session of the new core. The answer names a
 slot, its directory and an opaque name of its account, never the account.
 """
-import hashlib
 import importlib.util
 import json
 import stat
@@ -22,24 +21,19 @@ def load(path):
     return broker
 
 
-def opaque(account):
-    """The pool knows an account by its address alone: a slot without a name
-    changes with the order of the list, and a directory can move."""
-    return hashlib.sha256(account["email"].encode()).hexdigest()
-
-
-def exclude(broker, pool, *, account, until):
-    """Keeps both engines off an account until then. It is the broker's own
-    limit, which each release of it reads; its functions take one only for a
-    window of the plan or for the seat a session is pinned to now. False when
-    the pool has no such account: nobody can run on it, and the adapter keeps
-    the limit."""
-    email = next((a["email"] for a in pool["accounts"] if opaque(a) == account), None)
+def record(broker, pool, kept):
+    """Gives the broker what the provider said, as it came. False: the pool has
+    no such account and the account is out, so the adapter keeps it."""
+    if "reading" in kept:
+        told = broker.observe(pool, kept["account"], kept["reading"], at=kept.get("at"))
+        return told["recorded"] or told["until"] is None
+    # An earlier release of the adapter kept only until when.
+    email = broker.account_email(pool, kept["account"])
     if email is None:
         return False
+    now = int(time.time())
     with broker.Transaction(pool) as db:
-        db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
-                      DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, until))
+        broker.exclude(db, pool, email, "unknown", kept["until"], now, now)
     return True
 
 
@@ -56,14 +50,6 @@ def unblock(broker, pool, native):
     does this with the scope of a completed turn, which this one has not."""
     with broker.Transaction(pool) as db:
         broker.clear_move_block(db, native, "served", int(time.time()))
-
-
-def stay(broker, pool, native, current):
-    """The session keeps the seat it is on, which has quota: an early move
-    waits for the next turn boundary, or did not commit."""
-    with broker.Transaction(pool) as db:
-        broker.touch(db, native, current["email"], int(time.time()))
-    return current
 
 
 def take(broker, pool, *, native, home, workspace, started, idle, human, busy=False):
@@ -107,14 +93,14 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
     offer = chosen.get("handoff")
     early = bool(offer) and offer.get("reason") == "headroom"
     if offer and not idle and early and busy:
-        chosen, offer = stay(broker, pool, native, offer["from"]), None
+        chosen, offer = broker.keep_seat(pool, native, offer["from"]), None
     elif offer and not idle:
         return {"cut": "headroom" if early else "quota", "from": offer["from"].get("slot"),
                 "to": offer["to"]["slot"]}
     elif early:
         moved = broker.hand_off(pool, **session, origin=offer["from"]["email"], target=offer["to"]["email"],
                                 reason="headroom")
-        chosen = stay(broker, pool, native, offer["from"]) if "reason" in moved else moved
+        chosen = broker.keep_seat(pool, native, offer["from"]) if "reason" in moved else moved
     elif offer:
         transfer = broker.begin_transfer(
             pool, native=native, decision=offer["decision"], origin=offer["from"]["slot"], target=offer["to"]["slot"])
@@ -127,7 +113,7 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
     tell(lambda: unblock(broker, pool, native))
     path = history(chosen)
     account = next(a for a in pool["accounts"] if a["slot"] == chosen["slot"])
-    return {"slot": chosen["slot"], "account": opaque(account), "directory": chosen["configurationDirectory"],
+    return {"slot": chosen["slot"], "account": broker.account_id(account["email"]), "directory": chosen["configurationDirectory"],
             "transcript": str(path) if path.is_file() else None}
 
 
@@ -146,9 +132,7 @@ def main():
     pool = broker.load_pool(sys.argv[2])
     request = json.load(sys.stdin)
     # What the provider said of a seat counts for both engines, before any choice.
-    if request["windows"]:
-        broker.record_usage(pool, None, request["windows"], directory=request["directory"])
-    recorded = [out["account"] for out in request["out"] if exclude(broker, pool, **out)]
+    recorded = [kept["id"] for kept in request["readings"] if record(broker, pool, kept)]
     taken = take(broker, pool, **request["take"]) if request["take"] else {}
     print(json.dumps({**taken, "windows": windows(broker, pool, taken), "recorded": recorded}))
 

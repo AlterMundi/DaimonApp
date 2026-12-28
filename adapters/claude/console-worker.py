@@ -4384,6 +4384,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             published_steers.add(sid)
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
                     limit = subscription_limit(row, native)
+                    if limit is not None and profile.get("accountPoolFile"):
+                        try:  # as it came, for the account this turn was given
+                            account_pool.record_transcript_limit(
+                                account_pool.load_pool(profile["accountPoolFile"]), row,
+                                account=account_pool.account_id(profile["subscriptionEmail"]))
+                        except (OSError, ValueError, sqlite3.Error):
+                            pass  # Quota accounting must not suppress the native outcome.
                     if limit is not None:
                         throttled = (limit, time.monotonic())
                         if not quota_noticed:

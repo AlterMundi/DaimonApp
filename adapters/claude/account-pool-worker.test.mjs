@@ -180,6 +180,114 @@ test('a pooled topic balances, records window usage and resumes its native sessi
     }
   });
 
+test('paid use takes its account out while the turn works, past any number of readings before it',
+  { timeout: 60_000 }, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'claude-pool-worker-'));
+    try {
+      const slots = ['ai001', 'ai002'].map(slot => join(root, slot, 'config'));
+      for (const directory of slots) {
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await chmod(join(directory, '..'), 0o700);
+        await chmod(directory, 0o700);
+      }
+      await mkdir(join(root, 'state'), { mode: 0o700 });
+      await chmod(join(root, 'state'), 0o700);
+      const cli = join(root, 'claude-fixture');
+      const sdk = join(root, 'fixture.mjs');
+      const exposure = join(root, 'exposure.jsonl');
+      const emailOf = 'const emailOf = dir => dir?.includes("/ai001/") ? "a@example.test"'
+        + ' : dir?.includes("/ai002/") ? "b@example.test" : "home@example.test";';
+      await writeFile(cli, '#!' + process.execPath + '\n' + emailOf + '\n'
+        + 'if (process.argv.slice(2).join(" ") !== "auth status") process.exit(2);\n'
+        + 'console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty",'
+        + ' email: emailOf(process.env.CLAUDE_CONFIG_DIR), apiKeySource: null }));\n', { mode: 0o700 });
+      await writeFile(sdk, emailOf + '\n' + [
+        "import { appendFile } from 'node:fs/promises';", "import { existsSync } from 'node:fs';",
+        'export const tool = (name) => ({ name });',
+        'export const createSdkMcpServer = (description) => description;',
+        'export function query({ prompt, options }) {',
+        '  return {',
+        '    async initializationResult() {',
+        "      return { claude_code_version: 'fixture-version', account: {",
+        "        email: emailOf(options.env.CLAUDE_CONFIG_DIR), apiProvider: 'firstParty', subscriptionType: 'max' } };",
+        '    },',
+        '    async supportedCommands() { return []; },',
+        "    async mcpServerStatus() { return [{ name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools }]; },",
+        '    async *[Symbol.asyncIterator]() {',
+        '      for await (const request of prompt) {',
+        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null }) + "\\n");',
+        "        yield { type: 'system', subtype: 'status', session_id: request.session_id, user_message_uuids: [request.uuid] };",
+        '        const info = { rateLimitType: "five_hour", status: "allowed", resetsAt: Math.floor(Date.now() / 1000) + 3600 };',
+        "        for (let n = 1; n <= 64; n++) yield { type: 'rate_limit_event', session_id: request.session_id, rate_limit_info: { ...info, utilization: n / 1000 } };",
+        "        yield { type: 'rate_limit_event', session_id: request.session_id, rate_limit_info: { rateLimitType: 'overage', status: 'allowed' } };",
+        "        while (!existsSync(" + JSON.stringify(join(root, 'go')) + ")) await new Promise(done => setTimeout(done, 50));",
+        "        yield { type: 'result', subtype: 'success', is_error: false, session_id: request.session_id, result: 'Pooled fixture reply.' };",
+        '      }',
+        '    },',
+        '    close() {},',
+        '  };',
+        '}',
+      ].join('\n'));
+      const accounts = [
+        { slot: 'ai001', email: 'a@example.test', configurationDirectory: slots[0] },
+        { slot: 'ai002', email: 'b@example.test', configurationDirectory: slots[1] },
+      ];
+      await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
+        accounts, failover: true }), { mode: 0o600 });
+      await chmod(join(root, 'pool.json'), 0o600);
+      const body = { beingRef: 'being-test', embodimentId: 'body-test',
+        incarnationId: 'incarnation-test', manifestHash: 'manifest-test' };
+      const status = { schema: 'dm.runtime.status/v1', integrity: 'ok', manifest_hash: body.manifestHash,
+        being_ref: body.beingRef, local_origin: { embodiment_id: body.embodimentId, incarnation_id: body.incarnationId } };
+      const selection = join(root, 'profile.json');
+      await writeFile(selection, JSON.stringify({
+        sdk, cwd: root, home: root, binary: cli, subscriptionEmail: 'home@example.test',
+        accountPoolFile: join(root, 'pool.json'), cliVersion: 'fixture-version', model: 'fixture-model',
+        matrixStatusCommand: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(status), '--'],
+        body,
+      }), { mode: 0o600 });
+
+      async function turn(start) {
+        const worker = spawn(process.execPath, [executable, '--profile', selection],
+          { env: { HOME: root }, stdio: ['pipe', 'pipe', 'ignore'] });
+        const exited = once(worker, 'close');
+        const lines = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
+        try {
+          worker.stdin.write(JSON.stringify({ ...correlation, type: 'start', humanOriginal: false,
+            text: 'Synthetic pooled original.', body, ...start }) + '\n');
+          const first = JSON.parse((await lines.next()).value);
+          if (first.type !== 'prepare_submission') {
+            worker.stdin.end();
+            return { first };
+          }
+          worker.stdin.write(JSON.stringify({ ...correlation, type: 'submission_decision',
+            sessionId: correlation.sessionId, committed: true }) + '\n');
+          const last = JSON.parse((await lines.next()).value);
+          assert.equal((await exited)[0], 0);
+          return { first, last };
+        } finally {
+          worker.kill();
+          await exited;
+        }
+      }
+      const working = turn({ freshNativeSessionId: native, resume: null });
+      let slot;
+      for (const end = Date.now() + 20_000; Date.now() < end; await new Promise(done => setTimeout(done, 200))) {
+        slot = (await pool(root, 'report')).slots[0];
+        if (slot.state === 'limited') break;
+      }
+      const chosen = await pool(root, 'select-call', {});
+      await writeFile(join(root, 'go'), '');
+      const { last } = await working;
+      assert.equal(slot.state, 'limited', 'not told while the turn worked');
+      assert.equal(chosen.slot, 'ai002');
+      assert.equal(last.outcome.phase, 'completed');
+      assert.equal(slot.windows.five_hour.status, 'allowed');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
 test('quota capacity is read for the pinned pool slot and the failover slot, not the profile account',
   { timeout: 60_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'claude-pool-capacity-'));

@@ -39,6 +39,8 @@ elif mode == "error":
 else:
     if mode.startswith("{"):
         emit({"type": "rate_limit_event", "rate_limit_info": json.loads(mode)})
+        if "hangs" in mode:
+            time.sleep(60)
     emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day",
           "resetsAt": int(time.time()) + 86400, "utilization": 0.25}})
     answers = [{"name": n, "probability": 0.9 if n.startswith("memory") else 0.1, "refused": n == "refuse_0"}
@@ -137,6 +139,25 @@ class PoolCallTest(unittest.TestCase):
                 for _ in range(3):
                     self.assertEqual(caller.call(self.pool, request("memory_0"), work=self.work)["slot"], "slot-b")
                 self.assertEqual(len(self.calls("a")), 1)
+
+    def test_paid_use_counts_while_the_call_goes_on_and_after_it_never_ends(self):
+        (self.slots["a"] / "mode").write_text('{"status": "allowed", "rateLimitType": "overage", "hangs": true}')
+        limit, caller.TIMEOUT_SECONDS = caller.TIMEOUT_SECONDS, 3
+        said = []
+        try:
+            going = threading.Thread(target=lambda: said.append(caller.call(self.pool, request("memory_0"), work=self.work)))
+            going.start()
+            while not self.calls("a"):
+                time.sleep(0.05)
+            time.sleep(1)
+            self.assertTrue(going.is_alive())
+            meanwhile = {pooler.select_call(self.pool)["slot"] for _ in range(2)}
+            going.join(20)
+        finally:
+            caller.TIMEOUT_SECONDS = limit
+        self.assertEqual((said[0]["code"], said[0]["slot"]), ("timeout", "slot-a"))
+        self.assertEqual({pooler.select_call(self.pool)["slot"] for _ in range(2)}, {"slot-b"})
+        self.assertEqual(meanwhile, {"slot-b"})
 
     def test_logged_out_slot_is_skipped_without_reaching_the_provider(self):
         (self.slots["a"] / "mode").write_text("nologin")

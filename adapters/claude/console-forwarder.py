@@ -113,8 +113,7 @@ def record_limits(pool_file, path, rows, pooler=None):
         # <config>/projects/<workspace>/<native>.jsonl: the slot's configuration directory.
         directory = str(Path(path).parent.parent.parent)
         for row in rows:
-            if pooler.transcript_limit(row) is not None:
-                recorded += bool(pooler.record_transcript_limit(pool, row, directory=directory))
+            recorded += pooler.record_transcript_limit(pool, row, directory=directory)
     except Exception:  # noqa: BLE001 - accounting never stops forwarding
         pass
     return recorded

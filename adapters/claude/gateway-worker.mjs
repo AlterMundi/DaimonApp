@@ -1749,10 +1749,19 @@ async function main() {
       ? await quotaStoppedAgents(join(profile.configurationDirectory ?? join(profile.home, '.claude'),
         'projects', projectSlug(turnCwd), nativeSessionId)).catch(() => [])
       : [];
-    const rateLimits = [];
+    // Each reading goes to the pool as it comes, while the turn works, for the
+    // account this turn was given. Its end, a timeout or an abort takes none away.
+    const readings = [];
+    const account_id = account && createHash('sha256').update(account.email).digest('hex');
+    const observe = request => subscriptionPool(profile, 'observe', request, AbortSignal.timeout(20_000));
+    function onRateLimit(reading) {
+      const request = { account: account_id, reading, at: Math.floor(Date.now() / 1000) };
+      if (JSON.stringify(readings.at(-1)?.request.reading) === JSON.stringify(reading)) return;
+      readings.push({ request, told: observe(request).then(() => true, () => false) });
+    }
     const outcome = await runClaudeTurn({
       query, broker, expectedBody, toolNames: ['daimon_status'], signal: stop.signal, steering: steerOptions, interruptSignal: targetedInterrupt.signal,
-      ...(account ? { onRateLimit(observation) { if (rateLimits.length < 64) rateLimits.push(observation); } } : {}),
+      ...(account ? { onRateLimit } : {}),
       ...(progressOffered ? { async onProgress(progress) {
         if (!progressSelected) return;
         await writeFrame(process.stdout, { ...correlation, type: 'native_progress', progress }, stop.signal);
@@ -1822,13 +1831,13 @@ async function main() {
         if (committed && fullAccess && !handoffAcknowledgement && profile.maxBudgetUsd === undefined) clearTimeout(timeout);
         return committed;
       },
+    }).finally(async () => {
+      await Promise.all(readings.map(async ({ request, told }) => {
+        if (!await told) await observe(request).catch(() => console.error('a limit of the subscription was not recorded'));
+      }));
     });
     if (outcome.reason === 'claude_resume_session_missing' && previous) {
       outcome.resumeUnavailable = previous;
-    }
-    if (account && rateLimits.length) {
-      await subscriptionPool(profile, 'observe', { native: nativeSessionId, observations: rateLimits },
-        stop.signal).catch(() => {});
     }
     if (account && outcome.phase === 'completed') {
       // Gateway accepted this scope on the pinned slot: a later move proves against it.

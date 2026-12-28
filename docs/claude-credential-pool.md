@@ -92,13 +92,13 @@ for example `ai003`.
     as `no_login` and left alone.
   - The proxy skips a token only in its last minute.
   - Exit 1 means a due slot stayed unrefreshed.
-- **Usage observations.** The SDK worker forwards each provider
-  `rate_limit_event`: window, status, utilization and reset. A resident
+- **Usage observations.** The SDK worker hands each distinct provider
+  `rate_limit_event` to the broker while the turn works. A resident
   console's status line reports the same windows on every refresh; with a
   pool, the status-line command records them for the slot whose
   configuration directory the console runs in, also between Gateway turns.
   The console forwarder records every typed refusal (`rate_limit_info` with
-  `status: rejected` and a reset) in the console transcript for that slot,
+  `status: rejected`) in the console transcript for that slot,
   including refusals while a native goal continues without a Gateway turn.
   A rejection with a known reset excludes the slot until that reset.
 - **Usage-limit menu.** Claude Code's menu changes its options with the plan,
@@ -209,7 +209,7 @@ most projected headroom. Their early move (`proactiveMoves`) uses the same
 
 **Journal.** `rotation.sqlite3` keeps a `journal` table
 (`claude-pool-journal/v1`, 30 days) with slot names, session keys and
-numbers only:
+numbers only, and the words of a correction:
 
 | Kind | Recorded when |
 |---|---|
@@ -218,7 +218,8 @@ numbers only:
 | `limit` | a proxied session moved because its slot refused (429, 401) or ran out |
 | `reserve_entered` | every usable slot is at or below the floor (current headroom) |
 | `reserve_left` | a slot is above the floor again |
-| `paid_use` | a slot (`key`) was reported on paid use and is out (at most hourly) |
+| `excluded` | a slot (`key`) is out: `notice`, `cause` (`plan`, `paid`), `until` and the facts `refused`, `permitted`, `consumed`; once for each notice |
+| `exclusion_corrected` | the owner took back a wrong `notice` of paid use: `by`, `why` |
 | `adopted_by_proxy` | a pinned session's history was copied into a proxied body directory |
 
 Moves carry `originHeadroom`, `targetHeadroom`, `agents` and `floor`;
@@ -397,17 +398,37 @@ redelivered on their own schedule and select again without any model call,
 so the wait ends by itself; a slot still refusing is observed again by its
 next turn.
 
-**Paid use.** A slot reported on paid use (extra usage beyond its plan:
-`isUsingOverage`, `overageInUse`, or a reading of the `overage` type) is out for
-every session, call and proxied request from its next selection. It is out until the plan
-window the reading names resets, or for seven days (`PAID_USE_SECONDS`, every
-window of the plan) when it names none: the reset of paid use says nothing of
-the plan's quota. The answer that was being served is kept. The plan's windows
-keep what the provider said of them; `report` shows the slot `limited` with
-`limitedUntil`, and the journal has `paid_use`. The Agent SDK worker, the core's
-adapter, `pool-call`, the seat proxy (from the provider's headers) and refusals
-in a console's transcript all report it. A console directly on a slot does not
-while paid use is serving it: its status line carries only the plan's windows.
+**One rule for what the provider says.** Every caller hands the broker the
+reading as it came (Claude's whole `rate_limit_info`, or the HTTP status and
+headers of an answer), when it reads it, with the opaque `account` it took with
+the slot before it sent the request (`select-call`, `lease`; `account_id`).
+No caller decides what it means. `observe` decides it in one transaction with
+the journal (`provider_reading`): the plan's windows are kept as reported, and
+the account that was asked is out, also where directories were exchanged since.
+The Agent SDK worker, the core's adapter, `pool-call`, the seat proxy and a
+console's transcript all use it. `observe {"account", "reading", "at"}` does it
+from outside and prints `recorded`, `until` and the three facts:
+
+| Fact | Said by | Effect |
+|---|---|---|
+| `refused` | the plan's status is `rejected` | out until the reset it names (cause `plan`) |
+| `permitted` | paid use may be used (`overageStatus`, `overage-status`) | none |
+| `consumed` | `isUsingOverage`, `overageInUse`, or a reading of the `overage` type | out (cause `paid`) |
+
+Paid use is extra usage beyond the plan. An account that consumed it is out
+until the plan window the reading names resets, or for seven days
+(`PAID_USE_SECONDS`, every window of the plan) from the reading when it names
+none of the known windows: the reset of paid use says nothing of the plan's
+quota. The answer that was being served is kept. A console directly on a slot
+does not tell while paid use is serving it: its status line carries only the
+plan's windows; a refusal in its transcript does.
+
+**A wrong notice.** `report` shows a slot `limited` with `limitedUntil` and
+`limitedBy`, one entry for each cause with its `notice` number and facts.
+`account-pool.py correct POOL NOTICE --by WHO --why WHY` takes back that one
+notice of paid use, for the owner. A refusal of the plan, every other notice
+and an unknown limit of an earlier release stay, and a later reading takes the
+account out again. The journal keeps who corrected it and why.
 
 ### One gate for every move
 
@@ -1105,7 +1126,8 @@ The guest connects to host context ID 2 on that port. The service closes
 connections from any other context ID before reading them; incus assigns the
 ID, and the guest cannot choose it. The service selects a slot with
 `account-pool.py select-call` (headroom ranking, no pin), records the
-call's usage windows for that slot, and moves to a second slot only when the
+call's readings for that account as they come, also of a call that times out,
+and moves to a second slot only when the
 first was refused before any work (quota) or is logged out. `pool-call.py call
 <socket> < request.json` sends one request by hand.
 

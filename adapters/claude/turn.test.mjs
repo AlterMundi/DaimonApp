@@ -409,16 +409,12 @@ test('subscription refusal is retained without mistaking it for an unobserved re
   }
 });
 
-test('paid use is reported to the pool with what names it, and its reset is not the plan\'s', async () => {
+test('each reading goes to the pool as it came, and the reset of paid use is not the plan\'s', async () => {
   const resetsAt = 1796316000;
-  for (const [info, seen, limit] of [
-    [{ status: 'allowed', rateLimitType: 'overage', resetsAt }, { window: 'overage', isUsingOverage: true, status: 'allowed' }],
-    [{ status: 'rejected', isUsingOverage: true }, { window: undefined, isUsingOverage: true, status: 'rejected' }],
-    [{ status: 'allowed', rateLimitType: 'five_hour', resetsAt, isUsingOverage: false, overageInUse: true },
-      { window: 'five_hour', isUsingOverage: true, status: 'allowed', resetsAt }],
-    [{ status: 'allowed', rateLimitType: 'five_hour', resetsAt, overageStatus: 'allowed', isUsingOverage: false },
-      { window: 'five_hour', status: 'allowed', resetsAt }],
-    [{ status: 'rejected', rateLimitType: 'overage', resetsAt }, { window: 'overage', isUsingOverage: true, status: 'rejected' }, {}],
+  for (const [info, limit] of [
+    [{ status: 'allowed', rateLimitType: 'overage', resetsAt, utilization: 0.2, unheard: 1 }],
+    [{ status: 'allowed', rateLimitType: 'five_hour', resetsAt, isUsingOverage: false, overageInUse: true }],
+    [{ status: 'rejected', rateLimitType: 'overage', resetsAt }, {}],
   ]) {
     const observed = [];
     const outcome = await runClaudeTurn(options({
@@ -437,7 +433,7 @@ test('paid use is reported to the pool with what names it, and its reset is not 
         close() {},
       }),
     }));
-    assert.deepEqual(observed, [seen]);
+    assert.deepEqual(observed, [info]);
     if (limit) assert.equal(outcome.limit?.resets_at, undefined);
   }
 });

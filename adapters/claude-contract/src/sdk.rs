@@ -570,9 +570,6 @@ impl Sdk {
         } else {
             eprintln!("Claude did not hear what the move cut; it is told with the next prompt");
         }
-        if let Some(pool) = self.pool.as_mut() {
-            pool.record();
-        }
         self.last.clear();
         let held = self.held.take();
         if held.is_some() && self.interrupting {
@@ -1477,10 +1474,8 @@ impl Sdk {
                 self.limit_reset = i["resetsAt"].as_u64().map(|s| s * 1000);
                 let told = pool::told(i);
                 out.extend((!told.is_empty()).then_some(Native::Usage(told)));
-                if let Some(pool) = self.pool.as_mut()
-                    && pool.read(i)
-                {
-                    pool.record();
+                if let Some(pool) = self.pool.as_mut() {
+                    pool.read(i);
                 }
             }
             "result" => {
@@ -1536,9 +1531,6 @@ impl Sdk {
                 self.interrupting = false;
                 self.limited = false;
                 self.unserved = false;
-                if let Some(pool) = self.pool.as_mut() {
-                    pool.record();
-                }
                 if matches!(end, End::Completed | End::Incomplete(_)) {
                     out.extend(self.said(&v["result"]));
                 }

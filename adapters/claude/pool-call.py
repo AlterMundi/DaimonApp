@@ -117,24 +117,6 @@ def answers(names, structured):
     return [found[name] for name in names]
 
 
-def observations(events):
-    rows = []
-    for event in events:
-        info = event.get("rate_limit_info") if event.get("type") == "rate_limit_event" else None
-        if not isinstance(info, dict) or info.get("status") not in ("allowed", "allowed_warning", "rejected") \
-                or (info.get("rateLimitType") not in pooler.WINDOWS and not pooler.paid_use(info)):
-            continue
-        row = {"window": info.get("rateLimitType"), "status": info["status"]}
-        if pooler.paid_use(info):
-            row["isUsingOverage"] = True
-        if type(info.get("utilization")) in (int, float):
-            row["utilization"] = info["utilization"]
-        if type(info.get("resetsAt")) is int:
-            row["resetsAt"] = info["resetsAt"]
-        rows.append(row)
-    return rows
-
-
 def usage(final):
     total = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
     keys = {"inputTokens": "input_tokens", "outputTokens": "output_tokens",
@@ -148,8 +130,11 @@ def usage(final):
     return total, sorted(m for m in models if isinstance(m, str) and len(m) <= 160)
 
 
-def invoke(pool, account, request, names, *, work, run=subprocess.run):
-    """Run one Claude Code print call on the slot. Returns (events, final or None, timed_out)."""
+def invoke(pool, account, request, names, *, work, read=lambda info: None):
+    """Run one Claude Code print call on the slot. Returns (final or None, timed_out).
+
+    `read` gets each rate-limit reading as it came, when it came: it counts
+    also where the call then never ends."""
     with tempfile.TemporaryDirectory(prefix="pool-call-", dir=work) as home:
         empty = Path(home) / "empty"
         empty.mkdir(mode=0o700)
@@ -158,24 +143,35 @@ def invoke(pool, account, request, names, *, work, run=subprocess.run):
         argv = [pool["binary"], "-p", "--model", request["model"], "--output-format", "stream-json", "--verbose",
                 "--json-schema", json.dumps(output_schema(names)), "--tools", "", "--strict-mcp-config",
                 "--setting-sources", "", "--no-session-persistence", "--system-prompt", SYSTEM]
+        final, over = None, threading.Event()
+        with open(Path(home) / "prompt", "w+b") as given:
+            given.write(prompt(request).encode())
+            given.seek(0)
+            running = subprocess.Popen(argv, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       cwd=empty, env=env)
+        timer = threading.Timer(TIMEOUT_SECONDS, lambda: (over.set(), running.kill()))
+        timer.start()
         try:
-            done = run(argv, input=prompt(request).encode(), cwd=empty, env=env, capture_output=True,
-                       timeout=TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            return [], None, True
-    events = []
-    for line in done.stdout.decode(errors="replace").splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict):
-            events.append(event)
-    final = next((e for e in reversed(events) if e.get("type") == "result"), None)
-    return events, final, False
+            for line in running.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "rate_limit_event":
+                    read(event.get("rate_limit_info"))
+                elif event.get("type") == "result":
+                    final = event
+        finally:
+            timer.cancel()
+            running.kill()  # it has ended, or what it reported could not be recorded
+            running.wait()
+            running.stdout.close()
+        return final, over.is_set()
 
 
-def call(pool, request, *, work, run=subprocess.run, now=time.time):
+def call(pool, request, *, work, now=time.time):
     """One request; at most a second slot, and only after a definite refusal before work."""
     names = validate(request)
     started = now()
@@ -186,12 +182,12 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
         if "reason" in selected:
             raise Rejected("rate_limited" if tried else "pool_unavailable", selected.get("resetsAt") or resets)
         tried.append(selected["slot"])
-        events, final, timed_out = invoke(pool, selected, request, names, work=work, run=run)
+        account, said = pooler.account_id(selected["email"]), []
+        final, timed_out = invoke(pool, selected, request, names, work=work,
+                                  read=lambda info: said.append(pooler.observe(pool, account, info)))
         if timed_out:
             return {"state": "failed", "code": "timeout", "remote_completion": "unknown", "slot": selected["slot"]}
-        seen = observations(events)
-        pooler.record_usage(pool, None, seen, directory=selected["configurationDirectory"])
-        refused = [row for row in seen if row["status"] == "rejected"]
+        refused = [row for row in said if row["refused"]]
         if final is not None and final.get("is_error") is not True and final.get("subtype") == "success":
             try:
                 result = answers(names, final.get("structured_output"))
@@ -203,8 +199,7 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
                     "usage": counted, "slot": selected["slot"], "seconds": round(now() - started, 3)}
         text = final.get("result") if isinstance(final, dict) else None
         if refused:
-            # The reset of paid use says nothing of the plan's quota.
-            resets = max((r.get("resetsAt", 0) for r in refused if r["window"] in pooler.WINDOWS), default=0) or None
+            resets = max((row["until"] or 0 for row in refused)) or None
             continue  # The provider refused this slot before any work; another slot may serve.
         if isinstance(text, str) and text.startswith("Not logged in"):
             continue  # Claude Code never reached the provider on this slot.
@@ -289,7 +284,7 @@ class VsockServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         return isinstance(client_address, tuple) and client_address[0] == self.expected_cid
 
 
-def handle(line, caller, cap, *, pool_path, allowance, work, lock, run=subprocess.run):
+def handle(line, caller, cap, *, pool_path, allowance, work, lock):
     try:
         if len(line) > MAX_REQUEST:
             raise Rejected("invalid_request")
@@ -301,7 +296,7 @@ def handle(line, caller, cap, *, pool_path, allowance, work, lock, run=subproces
         if not allowance.admit(caller, cap):
             raise Rejected("daily_cap")
         with lock:
-            return call(pooler.load_pool(pool_path), request, work=work, run=run)
+            return call(pooler.load_pool(pool_path), request, work=work)
     except Rejected as rejection:
         response = {"state": "rejected", "code": rejection.code}
         if rejection.resets:
@@ -309,7 +304,7 @@ def handle(line, caller, cap, *, pool_path, allowance, work, lock, run=subproces
         return response
 
 
-def serve(config_path, *, run=subprocess.run, ready=None):
+def serve(config_path, *, ready=None):
     config = load_config(config_path)
     state = private_state(config["state"])
     work = private_state(state / "work")
@@ -323,7 +318,7 @@ def serve(config_path, *, run=subprocess.run, ready=None):
             def handle(self):
                 line = self.rfile.readline(MAX_REQUEST + 2)
                 response = handle(line, self.caller_name, self.caller_cap, pool_path=config["pool"],
-                                  allowance=allowance, work=work, lock=lock, run=run)
+                                  allowance=allowance, work=work, lock=lock)
                 self.wfile.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
 
         if "vsock" in caller:

@@ -338,31 +338,72 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(slot["windows"]["seven_day"]["status"], "rejected")
             self.assertNotEqual(slots.select(str(uuid4()))["slot"], first["slot"])
 
+    WEEK = pooler.PAID_USE_SECONDS
+
+    def test_one_reading_says_three_facts_and_until_when(self):
+        """The plan refused, paid use is permitted, paid use was consumed: kept apart in every form."""
+        at, later = 1_800_000_000, 1_800_000_600
+        five = {"rateLimitType": "five_hour", "resetsAt": later}
+        def headers(http=200, /, **said):
+            return {"status": http, "headers": [["Anthropic-Ratelimit-Unified-" + k.replace("_", "-"), v]
+                                                  for k, v in said.items()]}
+        for reading, facts, plan, paid in (
+                ({**five, "status": "allowed"}, "", None, None),
+                ({**five, "status": "allowed", "overageStatus": "allowed"}, "permitted", None, None),
+                ({**five, "status": "rejected", "overageStatus": "rejected"}, "refused", later, None),
+                ({**five, "status": "rejected", "overageStatus": "allowed", "isUsingOverage": True},
+                 "refused permitted consumed", later, later),
+                ({**five, "status": "allowed", "isUsingOverage": False, "overageInUse": True}, "consumed", None, later),
+                ({"rateLimitType": "overage", "status": "allowed", "resetsAt": later}, "consumed", None, at + self.WEEK),
+                ({"rateLimitType": "overage", "status": "rejected", "resetsAt": later},
+                 "refused consumed", None, at + self.WEEK),
+                # A window that is not of WINDOWS dates a refusal, never paid use.
+                ({"rateLimitType": "seven_day_overage_included", "status": "rejected", "resetsAt": later},
+                 "refused", later, None),
+                ({"rateLimitType": "seven_day_overage_included", "status": "allowed", "resetsAt": later,
+                  "isUsingOverage": True}, "consumed", None, at + self.WEEK),
+                ({"status": "allowed", "resetsAt": later, "isUsingOverage": True}, "consumed", None, at + self.WEEK),
+                ({**five, "resetsAt": at - 5, "status": "allowed", "isUsingOverage": True}, "consumed", None, at + self.WEEK),
+                (headers(status="allowed", representative_claim="five_hour", reset=str(later), overage_status="allowed",
+                         overage_in_use="false"), "permitted", None, None),
+                (headers(status="rejected", representative_claim="five_hour", reset=str(later), overage_status="allowed"),
+                 "refused permitted consumed", later, later),
+                (headers(429, status="rejected", representative_claim="five_hour", reset=str(later),
+                         overage_status="allowed"), "refused permitted", later, None),
+                (headers(status="allowed", representative_claim="five_hour", reset=str(later), overage_in_use="true"),
+                 "consumed", None, later),
+                (headers(status="allowed", representative_claim="overage"), "consumed", None, at + self.WEEK),
+                # An overload: the plan refused nothing, whatever it says of extra usage.
+                ({"status": 429, "headers": [["retry-after", "2"], ["anthropic-ratelimit-unified-overage-status", "rejected"]]},
+                 "", None, None),
+                ({"status": 429, "headers": [["retry-after", "60"], ["anthropic-ratelimit-unified-status", "rejected"]]},
+                 "refused", at + 60, None),
+                ({"rateLimitType": [], "status": {}, "resetsAt": "x"}, "", None, None)):
+            with self.subTest(reading=reading):
+                said = pooler.provider_reading(reading, at)
+                self.assertEqual({k for k, v in said["facts"].items() if v}, set(facts.split()))
+                self.assertEqual((said["plan"], said["paid"]), (plan, paid))
+
+    def observed(self, slots, index, reading, **when):
+        return pooler.observe(slots.pool, pooler.account_id(slots.pool["accounts"][index]["email"]), reading, **when)
+
     def test_a_slot_on_paid_use_is_out_of_every_selection_and_keeps_its_plan_windows(self):
         now = int(time.time())
-        plan = {"window": "five_hour", "status": "allowed", "utilization": 0.4, "resetsAt": now + 3600}
-        week = now + pooler.PAID_USE_SECONDS
-        for item, until in (
-                ({"window": "overage", "status": "allowed"}, week),
-                ({"window": "overage", "status": "rejected", "resetsAt": now + 30 * 86400}, week),
-                ({"window": None, "isUsingOverage": True}, week),
-                ({"window": "five_hour", "status": "allowed", "isUsingOverage": True, "resetsAt": now - 5}, week),
-                ({**plan, "overageInUse": True}, now + 3600),
-                ({**plan, "isUsingOverage": True}, now + 3600)):
-            with self.subTest(item=item), tempfile.TemporaryDirectory() as directory:
+        plan = {"rateLimitType": "five_hour", "status": "allowed", "utilization": 0.4, "resetsAt": now + 3600}
+        for reading, until in (({"rateLimitType": "overage", "status": "allowed"}, now + self.WEEK),
+                               ({**plan, "overageInUse": True}, now + 3600)):
+            with self.subTest(reading=reading), tempfile.TemporaryDirectory() as directory:
                 slots = FakeSlots(directory, count=2)
                 native = str(uuid4())
                 first = slots.select(native, now=now)
                 private_write(slots.transcript(0, native)[1], b'{"turn":1}\n')
                 keys = [f"body:{uuid4()}" for _ in range(2)]
-                leased = [pooler.lease(slots.pool, key=key, now=now)["slot"] for key in keys]
-                self.assertIn(first["slot"], leased)
-                self.assertTrue(pooler.record_usage(slots.pool, None, [plan], now=now,
-                                                    directory=first["configurationDirectory"]))
+                self.assertIn(first["slot"], [pooler.lease(slots.pool, key=key, now=now)["slot"] for key in keys])
+                self.assertIsNone(self.observed(slots, 0, plan, now=now)["until"])
                 before = pooler.report(slots.pool, now=now)["slots"][0]
                 self.assertEqual(before["state"], "available")
-                self.assertTrue(pooler.record_usage(slots.pool, None, [item], now=now,
-                                                    directory=first["configurationDirectory"]))
+                for _ in range(2):  # told twice, it is one notice
+                    self.assertEqual(self.observed(slots, 0, reading, now=now)["until"], until)
                 # Every route that picks a slot, at its next selection.
                 for key in (*keys, f"body:{uuid4()}"):
                     self.assertNotEqual(pooler.lease(slots.pool, key=key, now=now)["slot"], first["slot"])
@@ -372,31 +413,131 @@ class BrokerTest(unittest.TestCase):
                 held = slots.select(native, resumed=True, now=now)
                 self.assertEqual((held["resetsAt"], held["handoff"]["to"]["slot"]), (until, "ai002"))
                 after = pooler.report(slots.pool, now=now)
-                self.assertEqual((after["slots"][0]["state"], after["slots"][0]["limitedUntil"]), ("limited", until))
-                self.assertEqual([(e["kind"], e["key"]) for e in after["recentJournal"] if e["kind"] == "paid_use"],
-                                 [("paid_use", first["slot"])])
-                if item["window"] != "five_hour":
-                    self.assertEqual(after["slots"][0]["windows"], before["windows"])
-                elif item.get("utilization"):
-                    self.assertEqual(after["slots"][0]["windows"]["five_hour"]["utilization"], 0.4)
-                    self.assertEqual(after["slots"][0]["windows"]["five_hour"]["status"], "allowed")
+                slot = after["slots"][0]
+                self.assertEqual((slot["state"], slot["limitedUntil"], slot["windows"]), ("limited", until, before["windows"]))
+                facts = {"refused": False, "permitted": False, "consumed": True}
+                [notice] = slot["limitedBy"]
+                self.assertEqual({k: notice[k] for k in ("cause", "until", *facts)}, {"cause": "paid", "until": until, **facts})
+                [entry] = [e for e in after["recentJournal"] if e["kind"] == "excluded"]
+                self.assertEqual({k: entry[k] for k in ("key", "cause", *facts)}, {"key": first["slot"], "cause": "paid", **facts})
                 # It ends by itself.
                 self.assertIn(first["slot"], {pooler.select_call(slots.pool, now=until + 1)["slot"] for _ in range(2)})
 
-    def test_paid_use_that_ended_in_a_transcript_counts_from_its_row_and_not_to_its_own_reset(self):
+    def test_the_account_that_was_asked_is_out_where_the_directories_were_exchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            asked = pooler.select_call(slots.pool)
+            first, second = slots.pool["accounts"]
+            first["configurationDirectory"], second["configurationDirectory"] = (
+                second["configurationDirectory"], first["configurationDirectory"])
+            pooler.observe(slots.pool, pooler.account_id(asked["email"]), {"rateLimitType": "overage", "status": "rejected"})
+            states = {s["slot"]: s["state"] for s in pooler.report(slots.pool)["slots"]}
+            self.assertEqual(states, {"ai001": "limited", "ai002": "available"})
+
+    def test_a_wrong_notice_is_corrected_alone_with_who_and_why(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory, count=2)
             now = int(time.time())
-            at = slots.pool["accounts"][0]["configurationDirectory"]
-            def row(age):
-                return {"type": "assistant", "error": "rate_limit",
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - age)),
-                        "quotaLimits": {"status": "rejected", "rateLimitType": "overage", "resetsAt": now + 30 * 86400}}
-            self.assertFalse(pooler.record_transcript_limit(slots.pool, row(8 * 86400), directory=at, now=now))
-            self.assertTrue(pooler.record_transcript_limit(slots.pool, row(60), directory=at, now=now))
-            self.assertEqual(pooler.report(slots.pool, now=now)["slots"][0]["limitedUntil"],
-                             now - 60 + pooler.PAID_USE_SECONDS)
-            self.assertEqual(pooler.select_call(slots.pool, now=now)["slot"], "ai002")
+            paid = {"rateLimitType": "overage", "status": "allowed"}
+            def notices(at=now, index=0):
+                return {n["cause"]: n["notice"] for n in pooler.report(slots.pool, now=at)["slots"][index].get("limitedBy", [])}
+            self.observed(slots, 0, {"rateLimitType": "five_hour", "status": "rejected", "resetsAt": now + 600}, now=now)
+            self.observed(slots, 0, paid, now=now)
+            self.observed(slots, 1, paid, now=now)
+            both = notices()
+            self.assertEqual(set(both), {"plan", "paid"})
+            for wrong in ({"notice": both["plan"], "by": "owner", "why": "x"}, {"notice": both["paid"], "by": "", "why": "x"},
+                          {"notice": 999, "by": "owner", "why": "x"}):
+                with self.assertRaises(ValueError):
+                    pooler.correct(slots.pool, wrong.pop("notice"), now=now, **wrong)
+            done = pooler.correct(slots.pool, both["paid"], by="owner", why="read of another account", now=now + 1)
+            # The plan's refusal stays, and so does the other account's notice.
+            self.assertEqual(done, {"notice": both["paid"], "slot": "ai001", "limitedUntil": now + 600})
+            self.assertEqual((notices(), notices(index=1).keys()), ({"plan": both["plan"]}, {"paid"}))
+            self.assertEqual(pooler.select_call(slots.pool, now=now + 601)["slot"], "ai001")
+            entry = json.dumps(pooler.report(slots.pool, now=now + 2)["recentJournal"])
+            for said in ("exclusion_corrected", "read of another account", "owner"):
+                self.assertIn(said, entry)
+            # The same reading told again brings nothing back; a later one does.
+            self.observed(slots, 0, paid, at=now, now=now + 5)
+            self.assertNotIn("paid", notices(now + 5))
+            self.observed(slots, 0, paid, now=now + 6)
+            self.assertIn("paid", notices(now + 6))
+
+    def test_a_limit_an_earlier_release_wrote_outlives_a_correction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            for order in ("before", "after"):
+                with pooler.Transaction(slots.pool) as db:
+                    db.execute("DELETE FROM limits")
+                    db.execute("DELETE FROM exclusions")
+                def earlier(until):
+                    with pooler.Transaction(slots.pool) as db:
+                        db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email) DO UPDATE
+                                      SET resets=MAX(limits.resets, excluded.resets)""", ("0@example.invalid", until))
+                paid = {"rateLimitType": "overage", "status": "allowed"}
+                if order == "before":
+                    earlier(now + 900)
+                self.observed(slots, 0, paid, now=now)
+                if order == "after":
+                    earlier(now + 9 * 86400)
+                [notice] = [n["notice"] for n in pooler.report(slots.pool, now=now)["slots"][0]["limitedBy"] if n["cause"] == "paid"]
+                left = pooler.correct(slots.pool, notice, by="owner", why="wrong", now=now)["limitedUntil"]
+                self.assertEqual(left, now + 900 if order == "before" else now + 9 * 86400)
+
+    def test_a_refusal_in_a_transcript_counts_from_its_row_in_each_form(self):
+        for said, until in (({"rateLimitType": "overage", "resetsAt": 4_000_000_000}, self.WEEK),
+                            ({"rateLimitType": "five_hour", "overageInUse": True}, self.WEEK),
+                            ({"isUsingOverage": True}, self.WEEK)):
+            with self.subTest(said=said), tempfile.TemporaryDirectory() as directory:
+                slots = FakeSlots(directory, count=2)
+                now = int(time.time())
+                at = slots.pool["accounts"][0]["configurationDirectory"]
+                def row(age):
+                    return {"type": "assistant", "error": "rate_limit", "quotaLimits": {"status": "rejected", **said},
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - age))}
+                self.assertFalse(pooler.record_transcript_limit(slots.pool, row(8 * 86400), directory=at, now=now))
+                self.assertTrue(pooler.record_transcript_limit(slots.pool, row(60), directory=at, now=now))
+                self.assertEqual(pooler.report(slots.pool, now=now)["slots"][0]["limitedUntil"], now - 60 + until)
+                self.assertEqual({pooler.select_call(slots.pool, now=now)["slot"] for _ in range(2)}, {"ai002"})
+
+    def test_the_core_is_not_handed_back_a_seat_that_went_out_after_the_offer(self):
+        """`take` of the core's adapter: an early move is offered, and both seats go out before it commits."""
+        text = (Path(__file__).parents[1] / "claude-contract/src/seat.py").read_text().split("\ntry:\n    main()")[0]
+        seat = {}
+        exec(compile(text, "seat.py", "exec"), seat)
+        for busy in (False, True):
+            with self.subTest(busy=busy), tempfile.TemporaryDirectory() as directory:
+                slots = FakeSlots(directory, count=2)
+                slots.pool["proactiveMoves"] = True
+                native = str(uuid4())
+                first = slots.select(native)
+                private_write(slots.transcript(0, native)[1], b'{"turn":1}\n')
+                now = int(time.time())
+                pooler.record_usage(slots.pool, native, [{"window": "five_hour", "status": "allowed_warning",
+                                                          "utilization": 0.91, "resetsAt": now + 3600}])
+                real, offers = pooler.select_account, []
+                def out_meanwhile(*args, **kwargs):
+                    offers.append(real(*args, authenticate=slots.authenticate, **kwargs))
+                    with pooler.Transaction(slots.pool) as db:
+                        for account in slots.pool["accounts"]:
+                            db.execute("INSERT OR REPLACE INTO limits VALUES(?,?)", (account["email"], now + 600))
+                    return offers[-1]
+                def turns():
+                    with pooler.Transaction(slots.pool) as db:
+                        return db.execute("SELECT turns FROM activity WHERE native=?", (native,)).fetchone()
+                before = turns()
+                pooler.select_account = out_meanwhile
+                try:
+                    taken = seat["take"](pooler, slots.pool, native=native, home=slots.home, workspace=slots.workspace,
+                                         started=True, idle=not busy, busy=busy, human=True)
+                finally:
+                    pooler.select_account = real
+                self.assertEqual(offers[0]["handoff"]["reason"], "headroom")
+                self.assertEqual((taken.get("slot"), taken.get("cut")), (None, None))
+                self.assertEqual((taken["resetsAt"], turns()), (now + 600, before))
+                self.assertEqual(first["slot"], "ai001")
 
     def test_a_committed_move_survives_a_worker_crash_before_gateway_records_the_new_scope(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1780,7 +1921,8 @@ class FloatingFloorTest(unittest.TestCase):
                 db.execute("INSERT INTO leases VALUES('body:s2','1@example.invalid',?)", (now,))
                 db.execute("INSERT INTO leases VALUES('body:s3','2@example.invalid',?)", (now,))
             self.assertEqual(lease("body:s2", now), {"slot": "ai002", "configurationDirectory":
-                             slots.pool["accounts"][1]["configurationDirectory"], "moved": False})
+                             slots.pool["accounts"][1]["configurationDirectory"], "moved": False,
+                             "account": pooler.account_id(slots.pool["accounts"][1]["email"])})
             # A session on a slot below the floor moves at its next request to a slot above it.
             moved = lease("body:s3", now)
             self.assertEqual((moved["slot"], moved["moved"], moved["move"]), ("ai001", True, "floor"))

@@ -757,20 +757,10 @@ export async function runClaudeTurn({
         }
       }
       if (event.type === 'rate_limit_event') {
-        // Provider window usage for the credential pool; never part of the outcome.
+        // As it came, for the credential pool, which alone says what it means; never part of the outcome.
         const info = event.rate_limit_info;
-        if (onRateLimit && info && ['allowed', 'allowed_warning', 'rejected'].includes(info.status)) {
-          const { window, resets_at: resetsAt } = limitWindow(info);
-          const utilization = Number.isFinite(info.utilization) && info.utilization >= 0 ? info.utilization : undefined;
-          // Past its plan the slot is charged by use: the pool takes it out for everybody.
-          const paid = info.isUsingOverage === true || info.overageInUse === true || info.rateLimitType === 'overage';
-          if (window || paid) {
-            try {
-              onRateLimit({ window: window ?? info.rateLimitType, ...(paid ? { isUsingOverage: true } : {}), status: info.status,
-                ...(utilization !== undefined ? { utilization } : {}),
-                ...(resetsAt ? { resetsAt } : {}) });
-            } catch {}
-          }
+        if (onRateLimit && info) {
+          try { onRateLimit(info); } catch {}
         }
         observedLimit = event.rate_limit_info?.status === 'rejected'
           ? limitWindow(event.rate_limit_info) : undefined;

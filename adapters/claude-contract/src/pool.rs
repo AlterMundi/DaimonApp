@@ -23,12 +23,6 @@ const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 /// The broker checks logins one after another, each up to 8 s, and may copy a
 /// long history.
 const WAIT: Duration = Duration::from_secs(120);
-/// How many window readings wait for the end of a turn.
-const READINGS: usize = 64;
-
-/// The longest window of a plan: after it, whatever was used up is back.
-const PLAN: u64 = 7 * 24 * 3600;
-
 /// Why a session has no seat now, and when it may (milliseconds since the
 /// epoch).
 pub type Refusal = (RefusalReason, Option<u64>);
@@ -49,13 +43,18 @@ pub struct Session<'a> {
     pub human: bool,
 }
 
-/// An account that is out `until` then (seconds since the epoch). Its name is
-/// opaque and stays with it where the pool names its slots anew or moves it.
+/// What the provider said of an account and the pool has not confirmed yet, as
+/// it came: the broker alone says what it means. The account's name is opaque
+/// and stays with it where the pool names its slots anew or moves it.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Out {
+struct Reading {
     account: String,
-    until: u64,
+    #[serde(default = "crate::new_id")]
+    id: String,
+    /// The `rate_limit_info` and when it was read; an earlier release kept
+    /// `until` instead.
+    #[serde(flatten)]
+    said: serde_json::Map<String, Value>,
 }
 
 /// A move that is due while Claude works (#1794): its work is cut, the
@@ -92,12 +91,12 @@ pub struct Pool {
     broker: String,
     home: String,
     seat: Option<Seat>,
-    /// What the provider said of this seat's windows, not recorded yet.
-    windows: Vec<Value>,
-    /// The seats that are out and that the pool has not recorded yet.
-    out: Vec<Out>,
-    /// Where `out` is kept for the session's next worker.
+    /// What the pool has not confirmed that it recorded.
+    readings: Vec<Reading>,
+    /// Where they are kept for the session's next worker.
     kept: PathBuf,
+    /// What the pool confirms of the readings it was told of as they came.
+    recorded: (mpsc::Sender<Value>, mpsc::Receiver<Value>),
     /// The last turn got no seat while Claude worked: its message comes again.
     held_up: bool,
 }
@@ -212,55 +211,54 @@ impl Pool {
             broker,
             home,
             seat: None,
-            windows: Vec::new(),
-            out: Vec::new(),
+            readings: Vec::new(),
             kept,
+            recorded: mpsc::channel(),
             held_up: false,
         }))
     }
 
-    /// A `rate_limit_event`: the seat's window, for both engines. True when
-    /// the seat is on paid use, which the pool must know at once.
-    pub fn read(&mut self, info: &Value) -> bool {
-        let now = std::time::SystemTime::now()
+    /// A `rate_limit_event`: what the provider said of the seat goes to the
+    /// pool now, for both engines, without holding up the turn. It is kept
+    /// until the pool confirms it, and told again before the next turn.
+    pub fn read(&mut self, info: &Value) {
+        let Some(Seat { account, .. }) = &self.seat else {
+            return;
+        };
+        let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mut seen = json!({ "window": info["rateLimitType"], "status": info["status"],
-            "utilization": info["utilization"], "resetsAt": info["resetsAt"] });
-        // The reset of paid use says nothing of the plan's quota.
-        let mut until = info["resetsAt"]
-            .as_u64()
-            .filter(|at| *at > now && info["rateLimitType"] != "overage");
-        // Past its plan's quota a seat would be charged by use: it is out,
-        // also when nothing says until when. Claude says it in these ways, and
-        // of paid use in use it can say that `isUsingOverage` is false.
-        let paid = info["isUsingOverage"] == true
-            || info["overageInUse"] == true
-            || info["rateLimitType"] == "overage";
-        if paid {
-            until = until.or(Some(now + PLAN));
-            seen["status"] = json!("rejected");
-            seen["resetsAt"] = json!(until);
+        let said = [("reading".into(), info.clone()), ("at".into(), json!(at))];
+        self.readings.push(Reading {
+            account: account.clone(),
+            id: crate::new_id(),
+            said: said.into_iter().collect(),
+        });
+        self.confirmed();
+        let request = json!({ "readings": self.readings.last().as_slice(), "take": null });
+        let (broker, file) = (self.broker.clone(), self.file.clone());
+        let tell = self.recorded.0.clone();
+        std::thread::spawn(move || {
+            let answer = ask(&broker, &file, &request).and_then(|a| serde_json::from_str(&a).ok());
+            let _ = tell.send(answer.unwrap_or(Value::Null));
+        });
+    }
+
+    /// Forgets the readings that the pool confirmed meanwhile, and keeps the rest.
+    fn confirmed(&mut self) {
+        let all: Vec<Value> = self.recorded.1.try_iter().collect();
+        for answer in &all {
+            self.forget(answer);
         }
-        if let (Some(until), Some(Seat { account, .. }), true) =
-            (until, &self.seat, paid || info["status"] == "rejected")
-        {
-            if let Some(o) = self.out.iter_mut().find(|o| o.account == *account) {
-                o.until = until.max(o.until);
-            } else {
-                self.out.push(Out {
-                    account: account.clone(),
-                    until,
-                });
-            }
-            if let Err(e) = self.keep() {
-                eprintln!("the limit of the seat: {e}");
-            }
+        if let Err(e) = self.keep() {
+            eprintln!("what the seat reported: {e}");
         }
-        if self.windows.len() < READINGS {
-            self.windows.push(seen);
+    }
+
+    fn forget(&mut self, answer: &Value) {
+        if let Some(ids) = answer["recorded"].as_array() {
+            self.readings.retain(|r| !ids.contains(&json!(r.id)));
         }
-        paid
     }
 
     /// Takes over what an earlier worker of the session could not tell the
@@ -271,10 +269,10 @@ impl Pool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
-        let kept: Vec<Out> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        for o in kept {
-            if self.out.iter().all(|mine| mine.account != o.account) {
-                self.out.push(o);
+        let kept: Vec<Reading> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        for r in kept {
+            if self.readings.iter().all(|mine| mine.id != r.id) {
+                self.readings.push(r);
             }
         }
         Ok(())
@@ -284,49 +282,26 @@ impl Pool {
     /// be replaced it is written over: half of it reads as broken, never as
     /// nothing.
     fn keep(&self) -> std::io::Result<()> {
-        let out = json!(self.out).to_string();
+        let all = json!(self.readings).to_string();
         let new = self.kept.with_extension("tmp");
-        std::fs::write(&new, &out)
+        std::fs::write(&new, &all)
             .and_then(|()| std::fs::rename(&new, &self.kept))
-            .or_else(|_| std::fs::write(&self.kept, &out))
+            .or_else(|_| std::fs::write(&self.kept, &all))
     }
 
-    /// Gives the broker what the provider said, and forgets a seat that is out
-    /// only once the broker has it. None when the pool did not answer.
+    /// Asks the broker for a seat, once it has what the provider said and it has
+    /// not confirmed yet. None when the pool did not answer.
     fn tell(&mut self, take: &Value) -> Option<Value> {
-        let answer = ask(&self.broker, &self.file, &self.request(take))?;
+        self.confirmed();
+        let request = json!({ "readings": self.readings, "take": take });
+        let answer = ask(&self.broker, &self.file, &request)?;
         let answer: Value = serde_json::from_str(&answer).ok()?;
-        self.windows.clear();
-        let recorded = answer["recorded"].as_array().cloned().unwrap_or_default();
-        if !recorded.is_empty() {
-            self.out.retain(|o| !recorded.contains(&json!(o.account)));
-            if let Err(e) = self.keep() {
-                // It is told once more.
-                eprintln!("the limit of the seat: {e}");
-            }
+        self.forget(&answer);
+        if let Err(e) = self.keep() {
+            // It is told once more, which changes nothing.
+            eprintln!("what the seat reported: {e}");
         }
         Some(answer)
-    }
-
-    fn request(&self, take: &Value) -> Value {
-        json!({ "directory": self.seat.as_ref().map(|s| &s.directory), "windows": self.windows,
-                "out": self.out, "take": take })
-    }
-
-    /// Records what the turn showed, without holding up its answer. A seat
-    /// that is out is recorded at once: the next turn must know of it.
-    pub fn record(&mut self) {
-        if !self.out.is_empty() {
-            self.tell(&Value::Null);
-            if !self.out.is_empty() {
-                eprintln!("the pool did not record that the seat is out; it is kept");
-            }
-        } else if !self.windows.is_empty() {
-            let request = self.request(&Value::Null);
-            self.windows.clear();
-            let (broker, file) = (self.broker.clone(), self.file.clone());
-            std::thread::spawn(move || ask(&broker, &file, &request));
-        }
     }
 
     /// Takes the session's seat for a turn and puts it in the harness's
@@ -402,13 +377,13 @@ impl Pool {
             });
         };
         // What this seat may report must have where to stay before it runs.
-        let unrecorded = self.out.iter().any(|o| o.account == account);
+        let unrecorded = self.readings.iter().any(|r| r.account == account);
         if let Err(e) = self.keep() {
             eprintln!("no Claude seat: {}: {e}", self.kept.display());
             return Err((RefusalReason::Unavailable, None));
         }
         if unrecorded {
-            eprintln!("no Claude seat: the pool did not record that {slot} is out");
+            eprintln!("no Claude seat: the pool did not record what {slot} reported");
             return Err((RefusalReason::Unavailable, None));
         }
         let seat = Seat {

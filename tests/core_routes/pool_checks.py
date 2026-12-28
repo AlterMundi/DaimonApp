@@ -122,6 +122,13 @@ class Pool:
         self.old_engine('observe', {'configurationDirectory': str(self.seat(slot)), 'observations': [
             {'window': 'five_hour', 'status': 'rejected', 'resetsAt': resets}]})
 
+    def rows_away(self):
+        """Every limit is over."""
+        with contextlib.closing(sqlite3.connect(self.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            for table in ('limits', 'usage', 'exclusions'):
+                if db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():
+                    db.execute(f'DELETE FROM {table}')
+
     def rows(self, query, *args):
         db = sqlite3.connect(self.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)
         try:
@@ -1180,6 +1187,34 @@ def goal_on_a_seat_that_is_out(p):
     assert times(w, 'Write the report') == 1, w.history()
 
 
+def paid_use_directories_exchanged(p):
+    """Two seats exchange directories while a turn works. The account that was
+    asked is out, and no other; the plan's window stays as it was reported."""
+    for kind in ('overage', 'five_hour'):
+        w = p.worker()
+        native = w.opened()
+        texts(w.run('t1', 'First'))
+        origin = p.pin(native)
+        w.send(*turn('t2', 'Second [fixture:slow=1500]'))
+        until('the prompt did not arrive', lambda: times(w, 'Second'))
+        p.limit(origin, 600, status='allowed', rateLimitType=kind, isUsingOverage=True, serves=True)
+        was = p.file.read_text()
+        pool = json.loads(was)
+        one = next(a for a in pool['accounts'] if a['slot'] == origin)
+        two = next(a for a in pool['accounts'] if a['slot'] != origin)
+        one['configurationDirectory'], two['configurationDirectory'] = two['configurationDirectory'], one['configurationDirectory']
+        p.file.write_text(json.dumps(pool))
+        assert w.wait('outcome', 15, turn='t2')['result']['result'] == 'completed'
+        until('not recorded', lambda: p.rows('SELECT 1 FROM limits'))
+        time.sleep(1)
+        assert p.rows('SELECT email FROM limits') == [(p.email(origin),)], (kind, p.rows('SELECT * FROM limits'))
+        told = p.rows('SELECT email, status FROM usage WHERE status=?', 'rejected')
+        assert not told, f'the plan refused nothing: {told}'
+        w.close()
+        p.file.write_text(was)
+        p.rows_away()
+
+
 def goal_after_paid_use(p, ways=(('five_hour', {'isUsingOverage': True}), ('overage', {'isUsingOverage': True}))):
     """The turn itself said that its seat is on paid use."""
     for kind, said in ways:
@@ -1422,6 +1457,7 @@ CHECKS = [
     ('paid use stays with a seat that moved', paid_use_seat_moved),
     ('paid use stays with a seat that has another name', paid_use_seats_renamed),
     ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),
+    ('paid use is of the account that was asked, also where directories were exchanged', paid_use_directories_exchanged),
     ('a goal leaves a seat on paid use', goal_after_paid_use),
     ('a goal leaves a seat on paid use, said in its other ways', goal_after_paid_use_said_otherwise),
     ('a goal waits for the pool', goal_without_the_pool),
