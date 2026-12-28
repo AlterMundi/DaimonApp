@@ -390,7 +390,7 @@ def named(h, name):
         p.write_text(p.read_text().replace('{release}', str(one)))
     unit, relay = h.units / f'daimon-{name}.service', h.units / f'daimon-{name}-relay.service'
     lines = [f'ExecStart={one}/bin/daimon-entry {at}/entry.json' if line.startswith('ExecStart') else line for line in unit.read_text().splitlines()]
-    unit.write_text('\n'.join(line for line in lines if '75' not in line) + '\n')
+    unit.write_text('\n'.join(line for line in lines if not line.endswith('ExitStatus=75')) + '\n')
     relay.write_text(relay.read_text().replace(f'{h.releases}/current/scripts/topic/start-topic {name} relay', f'{one}/scripts/telegram_relay.py'))
 
 
