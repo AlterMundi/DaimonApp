@@ -539,6 +539,16 @@ impl Unmoved {
             back,
         }
     }
+
+    /// The session did not open there, for this reason.
+    #[must_use]
+    pub fn from_open(why: String, within: Duration, back: Result<(), String>) -> Self {
+        if why.contains("no answer") {
+            Self::unanswered(within, back)
+        } else {
+            Self { why, back }
+        }
+    }
 }
 
 /// Refused with the session still where it was.

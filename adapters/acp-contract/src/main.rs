@@ -1108,28 +1108,16 @@ impl Backend for Acp {
         if !self.can_load {
             return refused("the agent cannot load its session in another workspace");
         }
-        if self.outside.is_some() {
-            // Its text would be lost among the replayed history.
-            return refused("the agent is at work on its own; try again when it is done");
-        }
-        self.check_own_servers(kit, Path::new(workspace))?;
-        match self.load(kit, workspace, START) {
-            Ok(()) => {
-                self.workspace = PathBuf::from(workspace);
-                Ok(())
-            }
-            Err(e)
-                if e["message"]
-                    .as_str()
-                    .is_some_and(|m| m.starts_with("no answer")) =>
-            {
-                // It could still move later: another process has the session
-                // where it was.
-                self.kill(kit);
-                Err(Unmoved::unanswered(START, self.wake(kit)))
-            }
-            Err(e) => Err(e.to_string().into()),
-        }
+        self.runs(kit).at_rest()?;
+        // Another process loads the session there, as when it opens: the
+        // answer does not say where one works that was open already.
+        let old = std::mem::replace(&mut self.workspace, PathBuf::from(workspace));
+        self.shutdown(kit);
+        self.wake(kit).map_err(|why| {
+            self.kill(kit);
+            self.workspace = old;
+            Unmoved::from_open(why, START, self.wake(kit))
+        })
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

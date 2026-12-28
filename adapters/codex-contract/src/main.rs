@@ -1177,12 +1177,21 @@ impl Codex {
             &self.standing,
             r.as_ref(),
         );
-        r.map(|r| {
-            self.resumed = true;
-            self.rollout = rollout(&r).or(self.rollout.take());
-            kit.mcp_applied(&offer);
-            kit.report("skills.json", &self.skills);
-        })
+        let r = r?;
+        // It names where the thread works: one that its app-server had open
+        // already stays where it was, whatever was asked (0.177.4, 0.180.0).
+        if let Some(at) = r["cwd"].as_str()
+            && at != cwd
+            && Path::new(at).canonicalize().ok() != Path::new(cwd).canonicalize().ok()
+        {
+            let why = format!("Codex has the session in {at}, not in {cwd}");
+            return Err(json!({ "message": why }));
+        }
+        self.resumed = true;
+        self.rollout = rollout(&r).or(self.rollout.take());
+        kit.mcp_applied(&offer);
+        kit.report("skills.json", &self.skills);
+        Ok(())
     }
 }
 
@@ -1499,24 +1508,16 @@ impl Backend for Codex {
         if !PathBuf::from(workspace).is_dir() {
             return Err(format!("{workspace} is not a directory").into());
         }
-        let req = self.reopen_req();
-        match self.resume(kit, &req, workspace, START) {
-            Ok(()) => {
-                self.workspace = PathBuf::from(workspace);
-                Ok(())
-            }
-            Err(e)
-                if e["message"]
-                    .as_str()
-                    .is_some_and(|m| m.starts_with("no answer")) =>
-            {
-                // It could still move later: another process has the thread
-                // where it was.
-                self.kill(kit);
-                Err(Unmoved::unanswered(START, self.revive(kit)))
-            }
-            Err(e) => Err(e.to_string().into()),
-        }
+        self.runs(kit).at_rest()?;
+        // Another app-server opens the thread there, with that directory's
+        // own configuration, as when the session opens.
+        let old = std::mem::replace(&mut self.workspace, PathBuf::from(workspace));
+        self.shutdown(kit);
+        self.revive(kit).map_err(|why| {
+            self.kill(kit);
+            self.workspace = old;
+            Unmoved::from_open(why, START, self.revive(kit))
+        })
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

@@ -25,6 +25,21 @@ pub struct Runs {
     pub background: Vec<String>,
 }
 
+impl Runs {
+    /// For a move that ends the harness's process: nothing of it is lost.
+    ///
+    /// # Errors
+    ///
+    /// What still runs, in words for a person.
+    pub fn at_rest(self) -> Result<(), String> {
+        let background = (!self.background.is_empty()).then(|| self.background.join("; "));
+        match self.works.or(background) {
+            Some(runs) => Err(format!("a move would end what still runs: {runs}")),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Halt {
     /// The Stop it is of, named in each answer.

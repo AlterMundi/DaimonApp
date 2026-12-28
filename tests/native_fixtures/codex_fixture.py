@@ -271,12 +271,14 @@ class AppServer:
                 if not t:
                     self.fail(msg, f"no rollout found for thread id {p['threadId']}", code=-32600)
                     continue
+                # One that is open here already stays where it is, as in Codex.
+                at = self.cwd if self.thread and self.thread['id'] == t['id'] else None
                 refused = self.configure(p)
                 if refused:
                     self.fail(msg, refused)
                     continue
                 self.thread = t
-                self.thread['cwd'] = self.cwd
+                self.thread['cwd'] = self.cwd = at or self.cwd
                 self.native = Native(self.state, t['id'], self.cwd)
                 self.native.record['identity'] = p.get('developerInstructions')
                 self.native.save()

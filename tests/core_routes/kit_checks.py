@@ -321,6 +321,8 @@ K114 A move that the harness never confirms is said, on every route, and the
     session goes on where it was. Where it cannot open there either, that is said
     too and nothing is served until it can. A worker killed in the middle of one
     loses no history.
+K115 After a move, out and back, the turns of every route work in the new
+    directory with the history they had.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -2579,14 +2581,15 @@ def k28_private():
     with Agy() as a:
         a.open()
         a.run('t1', 'My alarm [fixture:background=600000]')
-        for round in ('a', 'b'):  # and in another workspace, with the same process
+        for round in ('a', 'b'):  # and after a move that would end the daemon
             assert a.answers(round + '1'), 'the one whose daemon it is has no answer'
             assert not a.answers(round + '2', author='human:2'), 'answered to another person'
             assert not a.answers(round + '3', place='elsewhere'), 'answered in another place'
             assert not a.answers(round + '4', place=None), 'answered to who knows where'
             assert not a.answers(round + '5', author='module:alert', place='internal'), 'given to a module'
-            a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
-            assert a.w.wait('relocated', 10), 'not relocated'
+            a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+            failed = a.w.wait('relocate_failed', 10)
+            assert failed and 'would end what still runs' in failed['reason'], failed
         a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
         assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
 
@@ -5175,6 +5178,32 @@ def k114():
     assert not failed, failed
 
 
+def moved(route):
+    """The turn after a move works in the new directory, and so does the one
+    after the next worker opened."""
+    with Agy(route=route) as a:
+        if route == 'acp-muse':
+            a.extra = ['--env', f'HOME={a.root}']
+        native = a.open()['native_session']
+        assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+        there = a.root / 'there'
+        there.mkdir()
+        for at, place in enumerate((there, a.ws, there)):
+            a.w.send({'op': 'relocate', 'workspace': str(place)})
+            said = a.w.wait('relocated', 60, a.seen)
+            assert said and said['workspace'] == str(place), (said, a.seen)
+            assert a.run(f'm{at}', 'Again')['result'] == 'completed', a.seen
+            assert a.record()['workspace'] == str(place) and len(a.record()['history']) == at + 2, a.record()
+
+
+def k115():
+    routes = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-goose', 'acp-antigravity', 'acp-muse', 'agy-sdk')
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        ran = [(route, pool.submit(moved, route)) for route in routes]
+    failed = {route: f'{f.exception()!r:.600}' for route, f in ran if f.exception()}
+    assert not failed, failed
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -5321,6 +5350,7 @@ def main():
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K114 a move that is not confirmed is said, and the session serves where it was', k114),
+                     ('K115 after a move the turns work in the new directory', k115),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
                      *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",
