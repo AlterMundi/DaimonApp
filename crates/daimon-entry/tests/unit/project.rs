@@ -71,6 +71,16 @@ impl Host {
         std::fs::write(at, text).unwrap_or_else(|e| panic!("{e}"));
     }
 
+    /// A symbolic link, new or in place of the one there.
+    fn link(&self, path: &str, to: &str) {
+        let at = self.origin().join(path);
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let _ = std::fs::remove_file(&at);
+        std::os::unix::fs::symlink(to, at).unwrap_or_else(|e| panic!("{e}"));
+    }
+
     fn commit(&self) -> String {
         git(&self.origin(), &["add", "-A"]);
         git(&self.origin(), &["commit", "--quiet", "-m", "x"]);
@@ -183,12 +193,14 @@ fn a_compared_path_is_compared_and_not_given() {
 
 /// What is not read whole is never told as unchanged: a directory beyond its
 /// bound is compared by its own tree, and links beyond theirs leave the
-/// comparison open.
+/// comparison open. A file read costs a process of git, and a look has its own
+/// limit in real time: what goes over a bound here is listed and compared like
+/// any file, and never read (symbolic links, links out of the repository).
 #[test]
 fn an_incomplete_comparison_never_says_unchanged() {
     let host = Host::new("partial");
     for n in 0..=DIRECTORY_FILES {
-        host.write(&format!("docs/many/{n:04}.md"), "one\n");
+        host.link(&format!("docs/many/{n:04}.md"), "one");
     }
     host.write(
         "NORTE.md",
@@ -205,23 +217,29 @@ fn an_incomplete_comparison_never_says_unchanged() {
             .any(|g| g.contains("docs/many/ has 1 files beyond")),
         "{look:?}"
     );
-    host.write(&format!("docs/many/{DIRECTORY_FILES:04}.md"), "two\n");
+    host.link(&format!("docs/many/{DIRECTORY_FILES:04}.md"), "two");
     host.commit();
     let look = source.look("alpha", &since);
     assert_eq!(guide(&look).changed[&first], ["docs/many/"]);
 
     let mut map = MAP_TEXT.to_string();
-    for n in 0..=LINKS {
-        host.write(&format!("docs/linked/{n}.md"), "one\n");
-        let _ = writeln!(map, "[{n}](docs/linked/{n}.md)");
+    for n in 0..LINKS {
+        let _ = writeln!(map, "[{n}](../elsewhere.md#{n})");
     }
+    map.push_str("[last](docs/last.md)\n");
+    host.write("docs/last.md", "one\n");
     host.write("NORTE.md", &map);
     let second = host.commit();
-    host.write(&format!("docs/linked/{LINKS}.md"), "two\n");
+    host.write("docs/last.md", "two\n");
     host.commit();
     let look = source.look("alpha", std::slice::from_ref(&second));
     assert!(!guide(&look).changed.contains_key(&second), "{look:?}");
-    assert!(guide(&look).gaps.iter().any(|g| g.contains("links")));
+    assert!(
+        guide(&look)
+            .gaps
+            .iter()
+            .any(|g| g.contains(&format!("those after the first {LINKS} are not read")))
+    );
     // What did change among those that are read is still told.
     host.write("docs/criteria/one.md", "Judge by that.\n");
     host.commit();

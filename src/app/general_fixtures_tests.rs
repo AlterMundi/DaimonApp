@@ -2,7 +2,7 @@
 //! heartbeat attention with mailbox offers, routed returns across a restart,
 //! and the switch back to Codex. Fixture Claude worker and mailbox host, a
 //! disposable database, no provider, no Telegram.
-use super::tests::cold_interaction_config;
+use super::tests::{cold_interaction_config, json_lines};
 use super::*;
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -192,12 +192,27 @@ impl Fixture {
     }
 
     fn starts(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.path("starts.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        json_lines(&self.path("starts.jsonl"))
     }
+}
+
+/// The worker is still writing its last line when a polling test reads.
+#[test]
+fn a_line_half_written_is_not_read_yet() {
+    let fixture = Fixture::new(false, false);
+    let log = fixture.path("starts.jsonl");
+    std::fs::write(&log, "{\"n\":1}\n{\"n\":").unwrap();
+    assert_eq!(fixture.starts(), [json!({"n": 1})]);
+    std::fs::write(&log, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+    assert_eq!(fixture.starts(), [json!({"n": 1}), json!({"n": 2})]);
+}
+
+#[test]
+#[should_panic(expected = "EOF while parsing")]
+fn a_whole_line_that_is_not_json_still_fails() {
+    let fixture = Fixture::new(false, false);
+    std::fs::write(fixture.path("starts.jsonl"), "{\"n\":\n").unwrap();
+    fixture.starts();
 }
 
 fn flag(path: &Path, on: bool) {
@@ -1008,16 +1023,8 @@ impl Fixture {
         std::fs::write(self.path("script.json"), calls.to_string()).unwrap();
     }
 
-    /// The worker's complete reply lines. A test polling while the worker
-    /// appends may see the last line partly written: only newline-terminated
-    /// lines are read.
     fn replies(&self) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.path("replies.jsonl")).unwrap_or_default();
-        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
-        complete
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        json_lines(&self.path("replies.jsonl"))
     }
 
     /// A Claude topic, a Codex topic and a Muse topic (Gateway goal loop).

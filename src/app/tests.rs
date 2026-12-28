@@ -4443,6 +4443,18 @@ async fn backend_serves_owner_controls_with_no_telegram_credentials_or_api() {
         .unwrap();
 }
 
+/// What a stand-in process has written to its log, one JSON value a line. A
+/// test polling it may see the last line partly written, so only lines ended
+/// by a newline are read; one of those that is not JSON fails the test.
+pub(super) fn json_lines(log: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+    complete
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 pub(super) fn cold_interaction_config(database: PathBuf, cwd: PathBuf, human: i64) -> Config {
     let mut config = sample_config(database, cwd);
     config.startup_admin_ids = vec![100];
@@ -5672,13 +5684,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
         .as_str()
         .unwrap()
         .to_owned();
-    let starts = || -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    };
+    let starts = || -> Vec<serde_json::Value> { json_lines(&log) };
     let submit = |text: &str| {
         let id = uuid::Uuid::now_v7().to_string();
         let app = app.clone();
