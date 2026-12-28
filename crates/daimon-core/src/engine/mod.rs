@@ -639,6 +639,9 @@ pub(crate) struct Link {
     /// The request whose answer the harness is taking, and its receipt
     /// (1.24).
     pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
+    /// The last it said is that its session did not move: that it does not
+    /// open after that is said of where it was.
+    pub unmoved: bool,
     /// It was started then, anew or with the session it had: its next prompt
     /// carries the owner's files as they are when it is prepared.
     pub began: Option<(crate::model::RestoreCause, Timestamp)>,

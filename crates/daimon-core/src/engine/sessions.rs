@@ -136,8 +136,8 @@ impl Core {
 
     /// Whether the conversation can be moved to another workspace now.
     pub fn check_relocate(&self, conversation: &ConversationId) -> Result<(), CoreError> {
-        self.check_change(&self.conversation(conversation)?, "moved")
-            .map(|_| ())
+        let session = self.check_change(&self.conversation(conversation)?, "moved")?;
+        self.moved_before(&session)
     }
 
     /// Goes on with the native session of `to`, an archived session of this

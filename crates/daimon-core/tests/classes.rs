@@ -214,7 +214,8 @@ fn f7_reachability_from_membership() {
 }
 
 /// F8 per-harness side state: a relocation settles only when the adapter
-/// confirms it; a worker that goes away does not settle it.
+/// confirms it. A worker that goes away leaves the session where it was, and
+/// takes the move with it: one that ends its worker is not asked for ever.
 #[test]
 fn f8_relocation_needs_confirmation() {
     let mut s = Sim::new();
@@ -222,13 +223,19 @@ fn f8_relocation_needs_confirmation() {
     let t = s.t();
     s.core.relocate(t, &c("c1"), "/w/new".into()).unwrap();
     s.drain();
-    s.exit(&sid);
-    s.boot(&sid);
-    assert_eq!(s.obs().conversations[0].workspace, "/w/c1");
     assert_eq!(
         s.obs().conversations[0].relocating_to.as_deref(),
         Some("/w/new")
     );
+    s.exit(&sid);
+    s.boot(&sid);
+    let seen = s.obs().conversations.remove(0);
+    assert_eq!(
+        (seen.workspace.as_str(), seen.relocating_to),
+        ("/w/c1", None)
+    );
+    let t = s.t();
+    s.core.relocate(t, &c("c1"), "/w/new".into()).unwrap();
     s.event(
         &sid,
         AdapterEvent::Relocated {

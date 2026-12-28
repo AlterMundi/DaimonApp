@@ -490,7 +490,13 @@ impl Core {
         }
         // Another session waits for what the harness runs, and this one serves.
         let changes = self.changes(&conv) && self.change_waits(id).is_none();
-        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) || changes {
+        // A project's goes to where its parent is with its next worker, once
+        // it is at rest: until then its work waits, and nothing it runs ends.
+        let away = self.away(&session) && self.moving(&sid).is_none();
+        if away {
+            self.restarts.insert(sid.clone());
+        }
+        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) || changes || away {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -949,7 +955,7 @@ impl Core {
         if !self.link(sid).caps().steer {
             return;
         }
-        if self.stopped(conv) {
+        if self.stopped(conv) || !self.in_place(sid) {
             return;
         }
         // Nor into a turn asked to stop: what follows its interruption gets

@@ -602,7 +602,14 @@ impl Core {
                 self.put_session(s);
             }
         }
-        self.restart_projects(parent);
+    }
+
+    /// Whether the session of a project is known to be elsewhere than its
+    /// parent, which it follows before it is given any work.
+    pub(crate) fn away(&self, s: &Session) -> bool {
+        self.state.is_child(&s.conversation)
+            && s.workspace.is_some()
+            && s.workspace != self.workspace(&self.address_of(&s.conversation))
     }
 
     /// The session of a project's conversation opened where it was: it goes

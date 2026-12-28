@@ -1527,6 +1527,7 @@ fn a_project_that_did_not_follow_its_parent_serves_nothing() {
         s.drain();
         s.event(&main, AdapterEvent::Relocated { workspace: there() });
         s.exit(&alpha);
+        s.ended.clear();
         let asked = ask(&mut s, 2, Some("alpha"), "two");
         for _ in 0..3 {
             s.boot(&alpha);
@@ -1549,11 +1550,15 @@ fn a_project_that_did_not_follow_its_parent_serves_nothing() {
             assert!(s.take_request(&alpha, drops).is_some());
             assert_eq!(s.outcome_of(&asked), "queued");
             assert_eq!(s.core.workspace(&c("s#alpha")).as_deref(), Some("/w/s"));
-            let ended = s.ended.len();
-            while s.ended.len() == ended {
+            while s.ended.is_empty() {
                 s.advance(1_000);
             }
+            s.ended.clear();
+            s.started.clear();
             s.exit(&alpha);
+            while s.started.is_empty() {
+                s.advance(1_000);
+            }
         }
         // Said once, with the way out that there is.
         let notices = posts(&s, DeliveryKind::Notice);

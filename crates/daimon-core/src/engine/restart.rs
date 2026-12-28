@@ -53,6 +53,9 @@ impl Core {
         if self.live_turn_of(id).is_some() {
             return Some("the turn that runs now".into());
         }
+        if let Some(to) = self.moving(sid) {
+            return Some(format!("its move to {to}"));
+        }
         if self.may_run(id) {
             return Some(self.waits_for(id));
         }

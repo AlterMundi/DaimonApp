@@ -89,6 +89,9 @@ impl Core {
         };
         self.saw_work(sid, &event);
         self.after_rest(sid, &event);
+        let failed = matches!(event, AdapterEvent::RelocateFailed { .. });
+        let link = self.links.get_mut(sid);
+        let unmoved = link.is_some_and(|l| std::mem::replace(&mut l.unmoved, failed));
         match event {
             AdapterEvent::Descriptor { descriptor } => self.on_descriptor(&session, descriptor),
             AdapterEvent::Opened {
@@ -175,7 +178,14 @@ impl Core {
                     link.alone = true;
                     self.left.remove(sid);
                 }
-                // One that opened and then said so has its turn's own end.
+                // One that opened and then said so has its turn's own end,
+                // but where it says it after a move: that one is open no more.
+                if unmoved
+                    && let Some(link) = self.links.get_mut(sid)
+                    && std::mem::take(&mut link.opened)
+                {
+                    self.arm_resume(&session.conversation);
+                }
                 let opened = self.link(sid).opened;
                 if gone && (self.history_gone(sid) || opened) {
                     return;
@@ -502,14 +512,8 @@ impl Core {
             return;
         }
         // An adapter takes its requests in order: whatever became of a move
-        // asked before this turn, it said it before this. An earlier one says
-        // nothing of a move that was not confirmed.
-        if self.state.is_child(&t.conversation)
-            && let Some(s) = self.state.sessions.get(sid)
-            && s.relocating_to.is_some()
-        {
-            self.not_moved(s.clone(), "the harness did not confirm the move");
-        }
+        // asked before this turn, it said it before this.
+        let placed = self.in_place(sid);
         let fenced = (self.state.sessions.get(sid))
             .is_some_and(|s| matches!(s.state, SessionState::Fenced { .. }));
         // A stop, a hold or an interrupt requested before the adapter
@@ -531,12 +535,14 @@ impl Core {
         };
         if stopped
             || fenced
+            || !placed
             || stale_goal
             || t.interrupt_requested.is_some()
             || self.held(&t.conversation, sid)
         {
             self.finish_withdrawn(&t);
             self.send(sid, Request::Interrupt { turn: turn.clone() });
+            self.move_unanswered(sid);
             return;
         }
         // A continuation goes only to the goal it was decided for, as it is
@@ -1736,8 +1742,18 @@ impl Core {
 
     /// Tries one session that did not open again, keeping its back-off count.
     pub(crate) fn retry_open(&mut self, sid: &SessionId) {
+        // One that is open away from its parent loses nothing that it runs.
+        let away = (self.state.sessions.get(sid))
+            .filter(|s| self.link(sid).opened && self.away(s))
+            .map(|s| s.conversation.clone());
+        let waits = away.is_some_and(|id| self.restart_waits(&id, sid).is_some());
+        let count = self.failures.get(sid).map_or(0, |f| f.count);
+        let later = waits.then(|| self.now.plus(self.backoff(count)));
         if let Some(f) = self.failures.get_mut(sid) {
-            f.retry_at = None;
+            f.retry_at = later;
+        }
+        if waits {
+            return;
         }
         if self.links.contains_key(sid) {
             self.end_worker(sid);
@@ -1767,9 +1783,14 @@ impl Core {
     pub(crate) fn worker_gone(&mut self, sid: &SessionId, restart: bool) {
         let replaced = self.restarts.remove(sid);
         let link = self.links.remove(sid).unwrap_or_default();
-        let Some(session) = self.state.sessions.get(sid).cloned() else {
+        let Some(mut session) = self.state.sessions.get(sid).cloned() else {
             return;
         };
+        // The move it was asked for went with it: the next one opens where
+        // the session last was.
+        if link.opened && session.relocating_to.take().is_some() {
+            self.put_session(session.clone());
+        }
         let resumable = link.caps().resume;
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {
