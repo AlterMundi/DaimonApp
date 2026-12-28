@@ -102,17 +102,19 @@ class Probes(unittest.TestCase):
 
     def test_reaper_health(self):
         now, hour = int(time.time() * 1000), 3_600_000
-        lease = {'unit': 'u.service', 'expires_at': now - 30 * hour, 'told_at': None}
-        for record, active, ok in ((json.dumps(lease), True, False), (json.dumps(lease), False, True),
-                                   (json.dumps({**lease, 'looked_at': now - hour}), True, True),
-                                   (json.dumps({**lease, 'looked_at': now, 'stopped_at': now - 3 * hour}), True, False), ('{', True, False),
-                                   (json.dumps({**lease, 'looked_at': now, 'held': 'x.json cannot be read'}), True, False),
-                                   (json.dumps({**lease, 'closed_at': now}), True, True)):
+        lease = {'unit': 'u.service', 'owner': '-100:8', 'expires_at': now - 30 * hour}
+        runs = 'ActiveState=active\nDocumentation=file:{}\n'
+        for record, says, ok, listed in (
+                (json.dumps(lease), runs, True, 'u.service of -100:8, 30 h over'),
+                (json.dumps(lease), runs.replace('=active', '=inactive'), True, 'expired=[]'),
+                (json.dumps(lease), 'ActiveState=active\nDocumentation=\n', True, 'expired=[]'),
+                (json.dumps({**lease, 'expires_at': now + hour}), runs, True, 'expired=[]'), ('{', runs, False, 'a.json')):
             with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-                    live_probes.subprocess, 'run', return_value=mock.Mock(returncode=0 if active else 3)):
+                    live_probes.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=says.format(f'{tmp}/a.json'))):
                 (pathlib.Path(tmp) / 'a.json').write_text(record)
                 _, rows = results({'reaper_health': {'dir': tmp}})
                 self.assertEqual(rows['reaper_health']['state'], 'ok' if ok else 'failed', rows)
+                self.assertIn(listed, rows['reaper_health']['detail'])
 
     def test_signin_reachability(self):
         with serve({'/': (200, '<title>Sign in</title>')}) as at:

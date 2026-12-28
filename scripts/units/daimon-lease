@@ -1,3 +1,4 @@
 #!/bin/sh
-# daimon-lease list | renew UNIT [3d]: docs/process-leases.md.
-exec "$DAIMON_ENTRY" leases "$@"
+# daimon-lease list | renew UNIT [3d] | stop UNIT: docs/process-leases.md. For a
+# person of the host too, who has no DAIMON_ENTRY: that of this release.
+exec "${DAIMON_ENTRY:-$(dirname "$(readlink -f "$0")")/../../bin/daimon-entry}" leases "$@"

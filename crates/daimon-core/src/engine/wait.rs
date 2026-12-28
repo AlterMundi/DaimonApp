@@ -31,7 +31,7 @@
 //! restart; what only a gone worker could have woken is checked again on a
 //! timer, and a wait for background work always has a deadline.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -49,10 +49,6 @@ use crate::model::{
     CommissionState, Consultation, ConsultationState, Goal, GoalStatus, GoalWake, Turn, TurnKind,
     TurnResult, Wait, WaitBy, WakeOn,
 };
-
-/// Why a unit of the user's manager that is waited for since then ended, where
-/// whoever ended it says so.
-pub type UnitEnded = Box<dyn Fn(&str, Timestamp) -> Option<String> + Send>;
 
 /// How often a polled condition is checked when the call does not say.
 const EVERY: u64 = 30_000;
@@ -843,29 +839,6 @@ impl Core {
         self.commission_waits();
     }
 
-    /// Whom to ask why a unit of the user's manager ended, for who waited for it.
-    pub fn ask_why_a_unit_ended(&mut self, why: UnitEnded) {
-        self.unit_ended = Some(why);
-    }
-
-    /// The units of the user's manager that an open wait here is for.
-    pub fn awaited_units(&self) -> BTreeSet<String> {
-        let goals = self.state.goals.values();
-        let goals = goals.filter(|g| g.status == GoalStatus::Active);
-        let goals = goals.filter_map(|g| g.waiting.as_ref());
-        let asked = self.state.idx.asked.iter();
-        asked
-            .filter_map(|id| self.state.consultations.get(id))
-            .filter_map(Consultation::wait)
-            .chain(goals)
-            .flat_map(Wait::conditions)
-            .filter_map(|(_, on)| match on {
-                WakeOn::Unit { unit, user: true } => Some(unit.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The waits of the conversations themselves, by the same reading.
     fn commission_waits(&mut self) {
         let now = self.now;
@@ -1007,14 +980,7 @@ impl Core {
             };
             let next = (flight.waiter.clone(), flight.condition);
             match outcome {
-                Ok(Some(mut evidence)) => {
-                    let of = wait.conditions().find(|(i, _)| *i == flight.condition);
-                    if let (Some((_, WakeOn::Unit { unit, user: true })), Some(why)) =
-                        (of, &core.unit_ended)
-                        && let Some(why) = why(unit, wait.since)
-                    {
-                        evidence = format!("{evidence}. {why}");
-                    }
+                Ok(Some(evidence)) => {
                     // A condition that holds is a new result from outside.
                     core.background_ended(conversation);
                     core.condition_met(&flight.waiter, flight.condition, &evidence);

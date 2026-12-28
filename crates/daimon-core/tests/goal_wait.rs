@@ -308,10 +308,6 @@ fn goal_wait_until_a_time_wakes_once() {
 #[test]
 fn goal_wait_on_a_unit_is_checked_by_the_host() {
     let (mut s, sid) = with_goal();
-    let since = s.t();
-    s.core.ask_why_a_unit_ended(Box::new(move |unit, from| {
-        (unit == "ci-wait.service" && from >= since).then(|| "It ended by expiry".into())
-    }));
     wait(
         &mut s,
         WaitCondition::Unit {
@@ -363,7 +359,7 @@ fn goal_wait_on_a_unit_is_checked_by_the_host() {
     assert!(
         input
             .text
-            .contains("unit ci-wait.service is inactive (result success). It ended by expiry")
+            .contains("unit ci-wait.service is inactive (result success)")
     );
 }
 
@@ -449,35 +445,6 @@ fn goal_wait_needs_an_active_goal_and_sane_arguments() {
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
     assert!(waiting(&s).is_some());
     assert_eq!(s.obs().goals[0].paused_by, None);
-}
-
-/// A wait is one only once it is taken: one of several that cannot be leaves
-/// none, and a goal that the person paused as they left it.
-#[test]
-fn a_wait_that_is_refused_changes_nothing() {
-    let (mut s, _) = with_goal();
-    let t = s.t();
-    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
-    s.drain();
-    let before = s.obs().goals[0].clone();
-    let unit = || WaitCondition::Unit {
-        unit: "fine.service".into(),
-        user: true,
-    };
-    let path = "not/absolute".into();
-    let both = WaitCondition::All {
-        of: vec![unit(), WaitCondition::File { path }],
-    };
-    let reply = wait(&mut s, both, None);
-    let ControllerReply::Refused { reason } = reply else {
-        panic!("{reply:?}");
-    };
-    assert_eq!(reason, ControllerRefusal::InvalidArguments);
-    assert_eq!(s.obs().goals[0], before);
-    assert!(s.core.awaited_units().is_empty());
-    let reply = wait(&mut s, unit(), None);
-    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
-    assert_eq!(s.core.awaited_units(), ["fine.service".to_owned()].into());
 }
 
 /// A pause ends the wait (the human decides what comes next); so does the

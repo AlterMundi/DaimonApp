@@ -2076,7 +2076,7 @@ whoever has seen that none of them runs may remove the file.
 What a turn starts on purpose to outlive it is a unit of the user's manager,
 which has a lease: an owner, a purpose and an expiry
 ([process leases](process-leases.md), `src/units.rs`). The same look, every
-`lease_check_ms`, takes care of them.
+`lease_check_ms`, tells its owner once that the time is over.
 
 ## Telegram writes
 

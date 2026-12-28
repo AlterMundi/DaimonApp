@@ -145,9 +145,6 @@ pub(crate) struct Config {
     /// `scripts/units` of the release this binary is of.
     #[serde(default)]
     pub unit_shims: Option<PathBuf>,
-    /// How long after its owner was told an expired unit is stopped.
-    #[serde(default = "unit_grace")]
-    pub unit_grace_ms: u64,
     /// Telegram writes per chat at most once per this many milliseconds.
     #[serde(default = "pacing")]
     pub telegram_pacing_ms: u64,
@@ -331,18 +328,14 @@ fn lease_check() -> u64 {
     600_000
 }
 
-fn unit_grace() -> u64 {
-    24 * 3_600_000
-}
-
 /// Where an adapter keeps its state, and what its workers started, unless its
 /// own arguments say otherwise ([`state_dir`]).
 fn adapter_state(config: &Config) -> PathBuf {
     config.dir.join("adapter")
 }
 
-/// Ends, now and then, what the workers left, and the units whose lease is
-/// over.
+/// Ends, now and then, what the workers left, and tells of the units whose
+/// lease is over.
 fn reap(handle: &HostHandle, config: &Config, flag: &Flag) {
     while call(handle, |_, _| ()).is_some() {
         daimon_core::lease::reap(&adapter_state(config));
@@ -1339,7 +1332,6 @@ fn run(mut config: Config, path: PathBuf) -> Result<(), String> {
     };
     let conv = ConversationId::new(&config.conversation.id);
     pause::before_serving(&mut core, Timestamp::now(), &conv, &flag);
-    units::before_serving(&mut core, &config);
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -1358,10 +1350,6 @@ fn run(mut config: Config, path: PathBuf) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || reap(&handle, &config, &flag));
-    }
-    {
-        let (handle, config) = (handle.clone(), config.clone());
-        std::thread::spawn(move || units::publishes(&handle, &config));
     }
     {
         let (handle, config, flag, gate) =

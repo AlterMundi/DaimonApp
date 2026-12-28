@@ -13,6 +13,7 @@ Runbook: docs/runbooks/rewrite-live-probes.md. Nothing installs a timer.
 import importlib.util
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -89,29 +90,29 @@ def alerts_delivery(cfg):
 
 
 def reaper_health(cfg):
-    """No unit runs past its lease with nobody looking (docs/process-leases.md):
-    an entry of the host looks at each every 10 minutes, and stops it once its
-    grace is over."""
-    late, unread = [], []
+    """The units whose lease is over and that still run (docs/process-leases.md):
+    a list, since each has an owner who was told, and no service is broken. A
+    record that cannot be read is a failure: nobody is told of its unit."""
+    expired, unread = [], []
     at = pathlib.Path(cfg.get('dir') or pathlib.Path.home() / '.local/state/daimon-lease')
-    for path in (p for p in (at.iterdir() if at.exists() else ()) if p.suffix == '.json'):
+    for path in at.iterdir() if at.exists() else ():
         try:
-            lease = json.loads(path.read_text())
-            if lease.get('closed_at'):
-                continue  # its owner has the receipt
-            seen = lease.get('stopped_at') or max(lease['expires_at'], lease.get('looked_at') or 0)
-            over = seen / 1000 + 3600 * cfg.get('overdue_hours', 2)
+            lease = json.loads(path.read_text()) if path.suffix == '.json' else None
+            if lease is None or lease['expires_at'] / 1000 > time.time():
+                continue
+            said = f"{lease['unit']} of {lease['owner']}, {(time.time() - lease['expires_at'] / 1000) / 3600:.0f} h over"
             unit = lease['unit']
-            if lease.get('held'):
-                unread.append(f"{unit}: {lease['held']}")
         except FileNotFoundError:
             continue  # its unit ended meanwhile
-        except (ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError):
             unread.append(path.name)
             continue
-        if over < time.time() and subprocess.run(['systemctl', '--user', 'is-active', '--quiet', '--', unit], timeout=30, check=False).returncode == 0:
-            late.append(unit)
-    return not late and not unread, f'overdue={late[:5]} unreadable={unread[:5]}'
+        names = [unit, unit.rpartition('.')[0] + '.service']
+        shown = subprocess.run(['systemctl', '--user', 'show', '--property=ActiveState,Documentation', '--', *names],
+                               capture_output=True, text=True, timeout=30, check=False).stdout
+        if any(f'file:{path}' in one and not re.search('^ActiveState=(inactive|failed)$', one, re.M) for one in shown.split('\n\n')):
+            expired.append(said)
+    return not unread, f'expired={sorted(expired)} unreadable={unread}'
 
 
 def signin_reachability(cfg):

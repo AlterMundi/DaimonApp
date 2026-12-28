@@ -192,7 +192,7 @@ pub const ROUTED: &str = "Other authors: a message whose author is a session, an
 pub const HOLDS: &str = "Keep credentials private. A global Stop requires a fresh explicit human request. Do not start background inbox attention.";
 
 /// The leases of the units a session starts (docs/process-leases.md).
-pub const LEASES: &str = "Work that outlives a command: a unit you start with `systemd-run --user` belongs to this conversation and has an expiry, 24 h unless you say another, at most 7 days. Say both at the start: `DAIMON_LEASE=3d systemd-run --user --description='what it is for' ...`. When it expires you are told once, and a day later the unit is stopped, never its files, unless you renewed it: `daimon-lease renew UNIT 3d`, or an open register_worker with that `unit` and `user_unit`. `daimon-lease list` shows them. Start such work this way, not with nohup, setsid or tmux: those have no lease.";
+pub const LEASES: &str = "Work that outlives a command: a unit you start with `systemd-run --user` belongs to this conversation and has an expiry, 24 h unless you say another, at most 7 days. Say both at the start: `DAIMON_LEASE=3d systemd-run --user --description='what it is for' ...`. When it expires you are told once, and nobody stops it for you: renew it (`daimon-lease renew UNIT 3d`) or stop it (`daimon-lease stop UNIT`). `daimon-lease list` shows them. Start such work this way, not with nohup, setsid or tmux: those have no lease.";
 
 /// The old engine's Telegram style note (Codex's runtime context), without
 /// its pending tasks, which this engine has not.
