@@ -99,8 +99,14 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found =
-        check(Path::new(path), reads, only_looks).and_then(|f| Ok((f, notes(Path::new(path))?)));
+    let path = Path::new(path);
+    // What is told besides is of the store and the alerts: a release that
+    // serves projects is asked of the memory alone, which needs neither.
+    let told = || match reads {
+        PROJECTS.. => Ok(Vec::new()),
+        _ => notes(path),
+    };
+    let found = check(path, reads, only_looks).and_then(|f| Ok((f, told()?)));
     match found {
         Ok((Found { blockers, until }, notes)) => {
             let ok = blockers.is_empty();
@@ -350,7 +356,9 @@ pub(crate) struct Found {
 /// from taking over now. With nothing that does, what it needs of the requests
 /// of projects is left for it ([`Core::leave_for_earlier`]): an error where this
 /// entry is not down, or that fails. With `only_looks` nothing is left, and the
-/// entry may run. The pause is read once, for all that is said of it.
+/// entry may run. The pause is read once, for all that is said of it. A
+/// release that serves projects is asked of the memory bindings and of nothing
+/// else: the store is not opened.
 pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, String> {
     if reads >= STATE {
         return Ok(Found::default());
@@ -397,33 +405,121 @@ fn converted_bindings(config: &Config) -> Result<Vec<String>, String> {
     Ok(found.into_iter().map(said).collect())
 }
 
-/// The recall bindings that a list names and that have v4's schema. One that
-/// is not there serves no release, this one neither: it blocks nothing.
+/// The owner's list of MCP servers, in what is asked of it here: the adapters
+/// read the rest (`adapters/kit/src/servers.rs`) and start with none that is
+/// malformed.
+#[derive(serde::Deserialize)]
+struct ServerList {
+    servers: Vec<ListedServer>,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedServer {
+    custody: Option<serde_json::Map<String, Value>>,
+}
+
+/// A custody that names a recall binding, and whose it must be.
+#[derive(serde::Deserialize)]
+struct RecallCustody {
+    binding: PathBuf,
+    being_ref: String,
+    body_ref: String,
+}
+
+/// A recall binding, in what every release asks of one.
+#[derive(serde::Deserialize)]
+struct RecallBinding {
+    schema: String,
+    being_ref: String,
+    body_ref: String,
+    pools: Vec<RecallPool>,
+}
+
+#[derive(serde::Deserialize)]
+struct RecallPool {
+    #[serde(rename = "name")]
+    _name: String,
+}
+
+/// The binding's schema of DMK v3 and of DMK v4: no release reads another.
+const RECALL_V3: &str = "hmk.deep-recall.binding/v1";
+const RECALL_V4: &str = "dmk.deep-recall.binding/v1";
+
+/// The recall bindings that a list names and that have v4's schema. The list
+/// is read as the adapters read it, with `{release}` resolved first.
+///
+/// One that is *not there*, at that path, blocks nothing: it serves no
+/// release, this one neither. One that is there and is not a binding that a
+/// release serves is an error, as is a list that is not one: it is not known
+/// what the earlier release would be left with. An error names the file and
+/// what is wrong, never what the file holds.
 fn only_v4(list: &Path) -> Result<Vec<PathBuf>, String> {
-    let json = |file: &Path, body: Vec<u8>| {
-        serde_json::from_slice::<Value>(&body).map_err(|e| format!("{}: {e}", file.display()))
-    };
-    let body = std::fs::read(list).map_err(|e| format!("{}: {e}", list.display()))?;
-    let value = json(list, body)?;
+    let of = |file: &Path, why: &str| format!("{}: {why}", file.display());
+    let body = regular(list)?.ok_or_else(|| of(list, "it is not there"))?;
+    let body = daimon_core::release::resolved(body).map_err(|why| of(list, &why))?;
     let mut found = Vec::new();
-    for server in value["servers"].as_array().into_iter().flatten() {
-        let custody = &server["custody"];
-        let Some(binding) = custody["binding"]
-            .as_str()
-            .filter(|_| custody["kind"] == "dmk_recall")
-        else {
+    for server in parsed::<ServerList>(list, "a list of MCP servers", &body)?.servers {
+        let Some(custody) = server.custody else {
             continue;
         };
-        let binding = PathBuf::from(binding);
-        let body = match std::fs::read(&binding) {
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            body => body.map_err(|e| format!("{}: {e}", binding.display()))?,
+        let kind = custody.get("kind").and_then(Value::as_str);
+        let recall = kind.ok_or_else(|| of(list, "a custody in it says no kind"))? == "dmk_recall";
+        if !recall && custody.contains_key("binding") {
+            return Err(of(list, "a memory binding in it is of another kind"));
+        }
+        if !recall {
+            continue;
+        }
+        let named = serde_json::from_value::<RecallCustody>(custody.into()).ok();
+        let named = named
+            .filter(|n| n.binding.is_absolute())
+            .ok_or_else(|| of(list, "the custody of a memory binding is malformed"))?;
+        let Some(body) = regular(&named.binding)? else {
+            continue;
         };
-        if json(&binding, body)?["schema"] == "dmk.deep-recall.binding/v1" {
-            found.push(binding);
+        let binding: RecallBinding = parsed(&named.binding, "a memory binding", &body)?;
+        if ![RECALL_V3, RECALL_V4].contains(&binding.schema.as_str()) {
+            return Err(of(&named.binding, "its schema is of no DMK that is known"));
+        }
+        if binding.being_ref != named.being_ref
+            || binding.body_ref != named.body_ref
+            || binding.pools.is_empty()
+        {
+            let why = "it is not of the being and body that the list names, or has no pool";
+            return Err(of(&named.binding, why));
+        }
+        if binding.schema == RECALL_V4 {
+            found.push(named.binding);
         }
     }
     Ok(found)
+}
+
+/// What a file holds, or None where nothing has that name. A link to nowhere,
+/// or what is no file (a pipe would be waited for), is an error.
+fn regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let why = |e: std::io::Error| format!("{}: {e}", path.display());
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        named => named.map_err(why)?,
+    };
+    if !std::fs::metadata(path).map_err(why)?.is_file() {
+        return Err(format!("{}: it is no file", path.display()));
+    }
+    std::fs::read(path).map(Some).map_err(why)
+}
+
+/// A document, or where it stops being one: serde's own words may quote it.
+fn parsed<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    what: &str,
+    body: &[u8],
+) -> Result<T, String> {
+    serde_json::from_slice(body).map_err(|e| {
+        let is = if e.is_data() { what } else { "whole JSON" };
+        let (path, line, column) = (path.display(), e.line(), e.column());
+        format!("{path}: it is not {is}, from line {line} column {column}")
+    })
 }
 
 /// What is open in the conversations kept for projects (#1784): it would

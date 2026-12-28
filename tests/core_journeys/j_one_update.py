@@ -798,7 +798,14 @@ def u24():
         x.j.admit('And now [fixture:reply=still here]', topic=61)
         wait('it answers', lambda: posts(x, 61, 'still here'), 30)
         assert len(alerts(h, 'did not open')) == 1, alerts(h, 'did not open')
-        binding.write_text(binding.read_text().replace('dmk.deep', 'before.deep'))
+        # Another schema is no way back: nobody reads it, and it is not known what the Topic would be left with.
+        whole = binding.read_text()
+        binding.write_text(whole.replace('dmk.deep', 'before.deep'))
+        unknown = subprocess.run([str(h.releases / 'core-one/bin/daimon-entry'), 'rollback-check', str(h.state / 'daimon-t61/entry.json'), '--for', '3', '--look'], capture_output=True, text=True)
+        said = json.loads(unknown.stdout)
+        assert unknown.returncode == 1 and said['ok'] is False and str(binding) in said['error'] and h.release_of('t61') == ['core-one'] * 3, said
+        # What `step3 --back` leaves: DMK v3's.
+        binding.write_text(whole.replace('dmk.deep', 'hmk.deep'))
         time.sleep(1.1)  # `current` is set at another moment, in seconds
         h.used('core-two')
         wait('it crossed', lambda: crossed(h, 't61', 'core-two'), 60)

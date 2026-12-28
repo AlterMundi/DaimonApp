@@ -250,29 +250,73 @@ fn a_binding_of_dmk_v4_is_found_and_no_other() {
         std::fs::write(&path, body).unwrap();
         path
     };
-    let old = ["h", "mk.deep-recall.binding/v1"].concat();
-    let old = json!({ "schema": old }).to_string();
-    let v3 = file("v3", &old);
-    let v4 = file("v4", r#"{"schema": "dmk.deep-recall.binding/v1"}"#);
+    let binding = |schema: &str| {
+        json!({ "schema": schema, "being_ref": "b", "body_ref": "x", "pools": [{ "name": "main" }] })
+            .to_string()
+    };
+    let v3 = file("v3", &binding(RECALL_V3));
+    let v4 = file("v4", &binding(RECALL_V4));
     let gone = dir.path().join("gone");
-    let server = |binding: &PathBuf, kind| json!({ "name": "m", "custody": { "kind": kind, "binding": binding } });
+    let server = |binding: &Path| json!({ "name": "m", "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": "x" } });
     let list = |servers: Value| file("list", &json!({ "servers": servers }).to_string());
     let all = list(json!([
-        server(&v3, "dmk_recall"),
-        server(&v4, "dmk_recall"),
-        server(&v4, "other"),
-        server(&gone, "dmk_recall"),
-        { "name": "plain" }
+        server(&v3),
+        server(&v4),
+        server(&gone),
+        { "name": "file", "custody": { "kind": "private_file", "path": v4 } },
+        { "name": "plain", "custody": null },
+        { "name": "plainer" }
     ]));
+    // One that is not there blocks nothing.
     assert_eq!(only_v4(&all), Ok(vec![v4.clone()]));
-    assert!(only_v4(&gone).is_err());
-    // What cannot be read is not known, and never a pass.
-    let cut = file("cut", "{");
-    for binding in [cut, dir.path().to_path_buf()] {
-        assert!(only_v4(&list(json!([server(&binding, "dmk_recall")]))).is_err());
+
+    // What is there and is not known is never a pass. The reason names the
+    // file, and nothing of what it holds.
+    let refused = |list: &Path, at: &Path| {
+        let why = only_v4(list).unwrap_err();
+        assert!(why.starts_with(&format!("{}: ", at.display())), "{why}");
+        assert!(!why.contains("secret-word"), "{why}");
+    };
+    refused(&gone, &gone);
+    for body in [
+        "",
+        "{}",
+        "[]",
+        r#"{"servers": {"secret-word": 1}}"#,
+        r#"{"servers": ["secret-word"]}"#,
+        r#"{"servers": [{"name": "m", "custody": "secret-word"}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "dmk_recall"}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "secret-word", "binding": "/x"}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "dmk_recall", "binding": "secret-word", "being_ref": "b", "body_ref": "x"}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "dmk_recall", "binding": "{release}/x", "being_ref": "b", "body_ref": "x"}}]}"#,
+    ] {
+        // The last: this program is of no release.
+        let list = file("wrong", body);
+        refused(&list, &list);
     }
+    let nowhere = dir.path().join("nowhere");
+    std::os::unix::fs::symlink(&gone, &nowhere).unwrap();
+    refused(&list(json!([server(&nowhere)])), &nowhere);
+    refused(&list(json!([server(dir.path())])), dir.path());
+    for body in [
+        "",
+        "{",
+        "{}",
+        "[]",
+        r#""secret-word""#,
+        &binding("before.deep-recall.binding/v1"),
+        &binding(RECALL_V3).replace("\"b\"", "\"secret-word\""),
+        &binding(RECALL_V4).replace("\"x\"", "\"secret-word\""),
+        &binding(RECALL_V4).replace(r#"{"name":"main"}"#, ""),
+        &binding(RECALL_V4).replace(r#"{"name":"main"}"#, r#""secret-word""#),
+    ] {
+        let wrong = file("wrong", body);
+        refused(&list(json!([server(&v3), server(&wrong)])), &wrong);
+    }
+
     // One that serves projects is asked this and nothing else.
-    list(json!([server(&v4, "dmk_recall")]));
+    list(json!([server(&v4)]));
     let entry = file(
         "entry.json",
         &json!({
@@ -290,7 +334,7 @@ fn a_binding_of_dmk_v4_is_found_and_no_other() {
     };
     assert!(why.contains("step3 --back") && why.contains(&v4.display().to_string()));
     assert!(!why.contains(GOES_BACK_BY_ITSELF) && found.until.is_none());
-    std::fs::write(&v4, old).unwrap();
+    std::fs::write(&v4, binding(RECALL_V3)).unwrap();
     assert_eq!(check(&entry, PROJECTS, false), Ok(Found::default()));
 }
 
