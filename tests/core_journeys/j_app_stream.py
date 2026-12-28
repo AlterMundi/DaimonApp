@@ -94,6 +94,7 @@ OLD = str(pathlib.Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 else None
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
+import own_processes
 from harness import run
 from j_files import BIN, CHAT, THREAD, Rig, kept, wait
 
@@ -698,6 +699,8 @@ def another_topics():
         for r in (x, y):
             r.entry.kill()
             r.entry.wait(10)
+        for r in (x, y):  # its adapter outlives it for a moment, and still writes there
+            wait('what the entry left has ended', lambda r=r: not own_processes.find(r.root / 'entry'))
         shutil.rmtree(y.root / 'entry')
         shutil.copytree(x.root / 'entry', y.root / 'entry')
         y.start()
