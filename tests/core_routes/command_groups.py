@@ -9,6 +9,8 @@ release with its `work-scope`, and the harness is the stand-in of routes.py, whi
   G4 the same where one gets its group at once, before any look of the entry: the alert opens once for all that had none, and ends; and an entry killed when
      its alert is written and what opened it is still there opens no other
   G3 a close with a command in progress waits, the command goes on, and once it ended the Topic closes
+  G5 the end of a worker was begun and cut half way, with a command of it at work in its group: a stop of the Topic lets nothing go on that was stopped before
+     it, and its next worker ends the harness and the command, in its other group too, before it takes the conversation; then the Topic closes
 It kills units, so it runs on a systemd manager of its own.
 
 By hand, when a harness changes version, also over the real ones, with a stand-in model on a local port (nothing is billed, no account is used):
@@ -412,7 +414,9 @@ def named_as_helpers():
             tempfile.tempdir = None
 
 
-def g3(route):
+@contextlib.contextmanager
+def deployed(route):
+    """The Topic, and what `deploy-topic.sh` does to it: its code and its words."""
     with named_as_helpers(), topic(route) as e:
         home = pathlib.Path(e.root / 'home')
         (home / '.local/state').mkdir(parents=True, exist_ok=True)
@@ -423,10 +427,15 @@ def g3(route):
         none = e.root / 'unfinished.py'
         none.write_text('print(0)\n')
 
-        def deploy():
-            done = subprocess.run(['/bin/bash', str(pathlib.Path(journeys.TARGET).parent / 'scripts/topic/deploy-topic.sh'), '--close', e.unit.removeprefix('daimon-')], capture_output=True,
+        def deploy(act='--close'):
+            done = subprocess.run(['/bin/bash', str(pathlib.Path(journeys.TARGET).parent / 'scripts/topic/deploy-topic.sh'), act, e.unit.removeprefix('daimon-')], capture_output=True,
                                   text=True, timeout=300, env={**os.environ, 'HOME': str(home), 'DAIMON_CORE_RELEASES': str(home), 'DAIMON_TOPIC_UNFINISHED': str(none)})
             return done.returncode, done.stdout + done.stderr
+        yield e, deploy
+
+
+def g3(route):
+    with deployed(route) as (e, deploy):
         said = e.asks(f'while [ ! -e {e.root}/go ]; do date +%s%N >{e.root}/beats; sleep 0.1; done', 'works')
         e.wait('the command', (e.root / 'beats').exists)  # its group may first be that of the check of work-scope
         code, out = deploy()
@@ -441,15 +450,64 @@ def g3(route):
         return out.strip().splitlines()[-1]
 
 
+def is_now(pid):
+    """Its state and its start; None when it does not run."""
+    try:
+        fields = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except OSError:
+        return None
+    return None if fields[0] in 'ZX' else (fields[0], fields[19])
+
+
+def g5(route):
+    with deployed(route) as (e, deploy):
+        e.asks(f'while [ ! -e {e.root}/go ]; do echo $$ >{e.root}/beats; sleep 0.1; done', 'works')
+        e.wait('the command', lambda: (e.root / 'beats').exists() and (e.root / 'beats').read_text().strip())
+        command, worker = int((e.root / 'beats').read_text()), e.worker()
+        assert command in e.running(), (command, e.running())
+        # As `lease::end` does it (crates/daimon-core/src/lease.rs), and no further: it is written, and what is above the command is stopped.
+        above, at = [], command
+        while at != e.proc.pid:
+            at = int(pathlib.Path(f'/proc/{at}/stat').read_text().rsplit(')', 1)[1].split()[1])
+            assert at > 1, f'the command {command} is not below the worker'
+            above.insert(0, at)
+        above = above[1:]
+        assert above[0] == worker, (above, worker)
+        mark = e.root / 'entry/adapter' / f'ending-{worker}-{is_now(worker)[1]}-{pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()}'
+        assert mark.parent.is_dir()
+        mark.touch()
+        for pid in above:
+            os.kill(pid, signal.SIGSTOP)
+        old = {pid: is_now(pid)[1] for pid in (*above, command)}
+        code, out = deploy('--halt')
+        assert code == 3 and mark.exists() and not (e.root / 'stopping').exists(), (code, out)
+        assert [is_now(p)[0] for p in above] == ['T'] * len(above) and is_now(command)[0] != 'T', [(p, is_now(p)) for p in old]
+        os.kill(e.proc.pid, signal.SIGKILL)  # systemd starts it again
+        e.wait('the end is finished', lambda: not mark.exists() and all((is_now(p) or ('', ''))[1] != start for p, start in old.items()))
+        (e.root / 'go').touch()  # the turn may be given again, with its command
+        e.status = 'http://' + e.wait('the entry', lambda: (e.root / 'ready.json').read_text().strip() and json.loads((e.root / 'ready.json').read_text())['status'])
+        e.proc = types.SimpleNamespace(pid=int(ctl('show', '-p', 'MainPID', '--value', e.unit)))
+        journeys.answered(e, e.say('And now [fixture:reply=it goes on]'))
+        e.shown('it goes on')
+        assert e.worker() != worker
+        e.wait('no command is left', lambda: not e.running())
+        time.sleep(1)
+        code, last = deploy()
+        assert (code, ctl('show', '-p', 'MainPID', '--value', e.unit), e.running()) == (0, '0', []) and not list(mark.parent.glob('ending-*')), (code, last)
+        return out.strip().splitlines()[-1]
+
+
 CASES = [
     ('claude', 'G1 Claude: a command is killed in its own group, its harness says what it says of it, and the conversation goes on', g1),
     ('claude', 'G2 Claude: with no group to be made the command works, and one alert says it until one is', g2),
     ('claude', 'G3 Claude: a close waits for the command in progress, which goes on', g3),
     ('claude', 'G4 Claude: one with no group is told though the next has it at once, in one alert that ends, also where the entry dies', g4),
+    ('claude', 'G5 Claude: the end of a worker that was cut half way is finished with its command, in the other group, by the next one', g5),
     ('agy', 'G1 Antigravity: a command is killed in its own group, its harness says what it says of it, and the conversation goes on', g1),
     ('agy', 'G2 Antigravity: with no group to be made the command works, and one alert says it until one is', g2),
     ('agy', 'G3 Antigravity: a close waits for the command in progress, which goes on', g3),
     ('agy', 'G4 Antigravity: one with no group is told though the next has it at once, in one alert that ends, also where the entry dies', g4),
+    ('agy', 'G5 Antigravity: the end of a worker that was cut half way is finished with its command, in the other group, by the next one', g5),
 ]
 
 
