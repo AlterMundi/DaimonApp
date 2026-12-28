@@ -14,13 +14,15 @@ use std::collections::btree_map::Entry;
 use std::path::Path;
 
 use super::Core;
+use super::door::{Stage, To};
 use crate::error::CoreError;
 use crate::files::{MAX_FILE_BYTES, Root, digest, read, root};
 use crate::ids::{ConversationId, OriginalId, TurnId};
 use crate::model::{
-    Attempt, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase, ResultPart,
-    ReturnAddress, SessionState, Surface, Turn, TurnFile, TurnResult, TurnState,
+    Attempt, Audience, Delivery, DeliveryState, Original, Phase, ResultPart, SessionState, Surface,
+    Turn, TurnFile, TurnResult, TurnState,
 };
+use crate::provenance::{Born, Provenance};
 
 /// The most files one turn sends, as the old engine, and their size together.
 const MAX_FILES: usize = 10;
@@ -51,10 +53,37 @@ impl Core {
 
     /// The workspace of a conversation now: where a file a person sends is
     /// kept for its session to open (#1844).
+    /// A project's is its parent's, or where its own session still is.
     #[must_use]
     pub fn workspace(&self, conversation: &ConversationId) -> Option<String> {
-        let found = self.state.conversations.get(conversation);
-        found.map(|c| c.workspace.clone())
+        let session = (self.state.conversations.get(conversation)?.session.as_ref())
+            .filter(|_| self.state.is_child(conversation));
+        let left = session.and_then(|s| self.state.sessions.get(s)?.workspace.clone());
+        left.or_else(|| Some(self.main_of(conversation)?.workspace.clone()))
+    }
+
+    /// The conversation whose Stop, workspace and standing as an arbiter are
+    /// this one's: a project's own keeps no copy of them.
+    pub(crate) fn main_of(
+        &self,
+        conversation: &ConversationId,
+    ) -> Option<&crate::model::Conversation> {
+        let at = self.state.projects.get(conversation);
+        let at = at.and_then(|p| p.parent.as_ref()).unwrap_or(conversation);
+        self.state.conversations.get(at)
+    }
+
+    /// The Stop that holds a conversation.
+    pub(crate) fn stop_of(
+        &self,
+        conversation: &ConversationId,
+    ) -> Option<&crate::model::StopRecord> {
+        self.main_of(conversation)?.stop.as_ref()
+    }
+
+    /// Whether a conversation is an arbiter.
+    pub(crate) fn arbiter(&self, conversation: &ConversationId) -> bool {
+        self.main_of(conversation).is_some_and(|c| c.arbiter)
     }
 
     /// The originals not settled yet (a human may still send one that ended
@@ -73,16 +102,14 @@ impl Core {
     /// Whether the human stopped this conversation and did not resume it.
     #[must_use]
     pub fn stopped(&self, conversation: &ConversationId) -> bool {
-        let found = self.state.conversations.get(conversation);
-        found.is_some_and(|c| c.stop.is_some())
+        self.stop_of(conversation).is_some()
     }
 
     /// Whether its Stop is confirmed: until then a person is told
     /// "Stopping", never "Stopped".
     #[must_use]
     pub fn stop_confirmed(&self, conversation: &ConversationId) -> bool {
-        let stop = self.state.conversations.get(conversation);
-        let stop = stop.and_then(|c| c.stop.as_ref());
+        let stop = self.stop_of(conversation);
         stop.is_some_and(|s| s.confirmed_at.is_some())
     }
 
@@ -196,14 +223,15 @@ impl Core {
         &mut self,
         turn: &Turn,
         files: &[TurnFile],
-        covers: &[OriginalId],
-        destination: &ReturnAddress,
-        audience: &Audience,
+        stage: Stage,
+        to: &To<'_>,
     ) {
+        let (destination, audience) = (to.address, to.audience);
         if destination.surface == Surface::Internal {
             return;
         }
-        let mut refused = Vec::new();
+        let (mut refused, mut sent) = (Vec::new(), Vec::<TurnFile>::new());
+        let mut given = false;
         for (i, f) in files.iter().enumerate() {
             if !self.addressed(turn, f, audience) {
                 continue;
@@ -215,7 +243,8 @@ impl Core {
                         == (destination.surface, &destination.conversation)
                     && &d.audience == audience
             });
-            if known {
+            given |= known;
+            if known || sent.iter().any(|s| s.digest == f.digest) {
                 continue;
             }
             let why = match turn.refused.get(i) {
@@ -229,26 +258,14 @@ impl Core {
                 refused.push(format!("{name}: {why}."));
                 continue;
             }
-            let id = self.create_delivery(
-                Some(turn.id.clone()),
-                covers.to_vec(),
-                destination.clone(),
-                audience.clone(),
-                0,
-                1,
-                DeliveryKind::File,
-                name.clone(),
-            );
-            if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
-                let plain_type = f.media_type.chars().all(|c| c.is_ascii_graphic());
-                let mut file = TurnFile { name, ..f.clone() };
-                if !plain_type {
-                    file.media_type = "application/octet-stream".into();
-                }
-                d.file = Some(file);
-                self.put_delivery(d);
+            let mut file = TurnFile { name, ..f.clone() };
+            if !f.media_type.chars().all(|c| c.is_ascii_graphic()) {
+                file.media_type = "application/octet-stream".into();
             }
+            sent.push(file);
         }
+        let by = Provenance::of(Born::Turn(turn));
+        self.deliver_all(&by, stage, to, sent, given);
         let text = format!("[Not sent. {}]", refused.join(" "));
         // Two messages of one turn that nothing answers are told once.
         let told = self.state.deliveries.values().any(|d| {
@@ -258,16 +275,7 @@ impl Core {
                 && &d.audience == audience
         });
         if !refused.is_empty() && !told {
-            self.create_delivery(
-                Some(turn.id.clone()),
-                covers.to_vec(),
-                destination.clone(),
-                audience.clone(),
-                0,
-                1,
-                DeliveryKind::Notice,
-                text,
-            );
+            self.system_notice(Some(&turn.id), to, text);
         }
     }
 
@@ -305,8 +313,7 @@ impl Core {
                 f.path
             ));
         }
-        let workspace = self.state.conversations.get(&turn.conversation);
-        let workspace = workspace.map(|c| c.workspace.clone());
+        let workspace = self.workspace(&turn.conversation);
         let path = Path::new(&f.path);
         let within = |dir: &String| Path::new(dir).is_absolute() && path.starts_with(dir);
         let (file, _) = if let Some(dir) = workspace.filter(within) {
@@ -453,16 +460,12 @@ impl Core {
     /// conversation).
     pub(crate) fn file_unconfirmed(&mut self, d: &Delivery) {
         if let Some(f) = &d.file {
-            self.create_delivery(
-                d.turn.clone(),
-                d.covers.clone(),
-                d.destination.clone(),
-                d.audience.clone(),
-                0,
-                1,
-                DeliveryKind::Notice,
-                unconfirmed_notice(&f.name),
-            );
+            let to = To {
+                address: &d.destination,
+                audience: &d.audience,
+                covers: &d.covers,
+            };
+            self.system_notice(d.turn.as_ref(), &to, unconfirmed_notice(&f.name));
         }
     }
 

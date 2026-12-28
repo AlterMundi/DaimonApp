@@ -13,17 +13,23 @@ V1. `use` is accepted and says until when the Topics wait, and so does
 V2. The same pause, ended by the person: they cross at once.
 V3. The release that serves is itself still tried, and its entry is killed
     after `use` of the one before, in the pause: that one's `start-topic` finds
-    nobody who can take the Topic, which stays stopped, with its alert. The end
-    of the pause does not start it, nor does a start, nor another `use` alone.
-    That `use` and then a start of its unit do, and what came is answered once.
+    nobody who can take the Topic, with its alert, and asks again: within ten
+    minutes by itself, and at once with another `use`. In the pause that opens
+    nothing. After its end it does, and what came is answered once. A
+    `start-topic` of before that (no `Silent` in its releases.py) leaves it
+    stopped for good: that `use` and then a start of its unit bring it back.
 V4. `/stop all` with every release reading a pause: it is on. The earlier one
     is installed afterwards and serves a Topic: that one is told as not
     reached, with its release, at once and in the summary. The Gateway starts
     again: it serves, the order is off, and names that release.
+V5. Only with an earlier release that reads the pause: nothing holds a Topic
+    from it. It crosses in the pause with a turn cut, stays paused there and
+    answers the person, and that turn is done once, there, after the end. It
+    comes back with another `use`.
 
 usage: pause_crossing.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> EARLIER [V1 ...]
 
-EARLIER holds bin/ and scripts/ of that release. Of one that reads the pause nothing is tried.
+EARLIER holds bin/ and scripts/ of that release. With one that reads the pause V5 is tried, and nothing else.
 """
 import contextlib
 import datetime
@@ -37,6 +43,7 @@ import sys
 import time
 
 EARLIER = pathlib.Path(sys.argv.pop(5)).resolve()
+ASKS = 'class Silent' in (EARLIER / 'scripts/topic/releases.py').read_text()  # it asks again when no release can take the Topic
 sys.path.insert(1, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 import j_one_update as one  # noqa: E402
 import j_stop_all as stop  # noqa: E402
@@ -81,7 +88,7 @@ def set_back(h, until):
 
 def answered(x, word):
     for t in THREADS:
-        x.j.admit(f'And now [fixture:reply={word} {t}]', topic=t)
+        x.j.admit(f'And now [fixture:reply={word} {t}]', topic=t, message_fields={'date': int(time.time())})  # without it, one of the second of the pause counts as from before
     for t in THREADS:
         wait('it answers', lambda: posts(x, t, f'{word} {t}'), 40)
 
@@ -149,35 +156,36 @@ def v3():
             with contextlib.suppress(OSError, TypeError, ValueError):  # between two of its processes
                 return h.release_of('t60') == ['core-one'] * 3 and h.health('t60').get('release')
         wait('the new one is tried', tried, 60)
-        until = paused(x, 60)
+        until = paused(x, 120)
         time.sleep(1.1)
         h.used('core-one', 'use', 'core-two')
         kept = one.record(h, 't60')
         assert (kept['opened'], kept['ran']) == ('core-two', 'core-one'), f'too late, it had opened: {kept}'
         os.killpg(one.pid(h, 't60'), signal.SIGKILL)
-        wait('nobody can take it', lambda: (one.record(h, 't60').get('refused') or {}).get('stopped'), 40)
+        wait('nobody can take it', lambda: (one.record(h, 't60').get('silent' if ASKS else 'refused') or {}).get('no' if ASKS else 'stopped'), 40)
         assert time.time() < until - 3, 'the pause ended before the test looked'
         x.j.admit('Meanwhile [fixture:reply=it was kept]', topic=60)
-        time.sleep(max(0, until - time.time()) + 5)
-
-        def down(when):
-            time.sleep(5)
-            assert not h.running('t60'), f'it runs {when}'
-        down('after the pause')
-        h.systemctl('start', 'daimon-t60')
-        down('after a start alone')
         said = one.status(h)[0]['t60']
+        if ASKS:
+            asked = one.record(h, 't60')['silent']['at']
+            time.sleep(1.1)
+            h.used('core-one', 'use', 'core-two')
+            wait('it is asked again', lambda: one.record(h, 't60')['silent']['at'] > asked, 50)
+            assert time.time() < until and one.record(h, 't60')['opened'] == 'core-two' and not posts(x, 60, 'it was kept'), one.record(h, 't60')
+        time.sleep(max(0, until - time.time()) + 5)
+        if not ASKS:
+            assert not h.running('t60'), 'the end of the pause started it'
         h.used('core-one', 'use', 'core-two')
-        down('after another `use` alone')
-        started = h.systemctl('start', 'daimon-t60')
-        assert started.returncode == 0, started.stderr
+        if not ASKS:
+            started = h.systemctl('start', 'daimon-t60')
+            assert started.returncode == 0, started.stderr
         wait('it is back', lambda: crossed(h, 't60', 'core-two'), 60)
         wait('what came is answered', lambda: posts(x, 60, 'it was kept'), 40)
         time.sleep(5)
         assert len(posts(x, 60, 'it was kept')) == 1, posts(x, 60)
         told = one.alerts(h, 'did not open')
         assert told and told[0] == (1, 'open'), told
-        report('V3 the entry of a release that is still tried ends in the pause: `use` and a start of its unit bring the Topic back', {'status': said['state'], 'why': said['why']})
+        report('V3 the entry of a release that is still tried ends in the pause: nobody takes the Topic until its end, and then `use` brings it back' + ('' if ASKS else ', with a start of its unit'), {'status': said['state'], 'why': said['why']})
 
 
 def v4():
@@ -221,10 +229,41 @@ def v4():
         report('V4 a Topic of an earlier release is told as not reached, and with that release installed the order is off', {'at_once': at_once.splitlines()[-1], 'off': off.splitlines()[-1]})
 
 
+def v5():
+    with host() as (x, h):
+        earlier(h)
+        one.topics(x, h, 60)
+        x.j.admit('Build [fixture:slow=9000,reply=BUILT]', topic=60)
+
+        def runs():
+            return any(t['state'] == 'running' for t in one.seen(h, 't60')['turns'])
+        wait('the turn at work', runs, 40)
+        time.sleep(1)
+        until = paused(x, 90)
+        wait('it is cut', lambda: not runs(), 40)
+        h.used('core-one', 'use', 'core-two')
+        wait('it crossed in the pause', lambda: crossed(h, 't60', 'core-two'), 60)
+        x.j.admit('And now [fixture:reply=in the pause]', topic=60)
+        wait('it answers there', lambda: posts(x, 60, 'in the pause'), 40)
+        assert time.time() < until - 3, 'the pause ended before the test looked'
+        time.sleep(max(0, until - time.time() - 1))
+        assert not posts(x, 60, 'BUILT'), 'it went on in the pause'
+        wait('what was cut is done there', lambda: posts(x, 60, 'BUILT'), 60)
+        time.sleep(1.1)
+        h.used('core-one')
+        wait('it is back', lambda: crossed(h, 't60', 'core-one'), 60)
+        x.j.admit('And here [fixture:reply=back again]', topic=60)
+        wait('it answers', lambda: posts(x, 60, 'back again'), 40)
+        time.sleep(3)
+        counts = [len(posts(x, 60, w)) for w in ('in the pause', 'BUILT', 'back again')]
+        assert counts == [1] * 3 and not one.alerts(h, 'did not open'), (counts, one.alerts(h, 'did not open'))
+        report('V5 set to an earlier release that reads the pause: it crosses in it, stays paused there, and what was cut is done once after the end', {})
+
+
 CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4}
 
 if __name__ == '__main__':
     if "'until'" in (EARLIER / 'scripts/topic/releases.py').read_text():
-        sys.exit(print('that release reads a pause: nothing holds a Topic from it, and nothing is tried here'))
+        CASES = {'V5': v5}
     for name in sys.argv[5:] or CASES:
         CASES[name]()

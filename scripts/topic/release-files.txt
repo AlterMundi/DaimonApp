@@ -15,3 +15,6 @@ scripts/v1_acceptance.py
 src/commands.rs
 docs/ecosystem-capability-catalog.md
 v1-acceptance-record.json
+scripts/units/systemd-run
+scripts/units/daimon-lease
+scripts/units/bash-env

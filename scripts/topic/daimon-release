@@ -7,6 +7,9 @@
                               release that would go on: it does when that ends, and this says until when
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
+daimon-release close-projects TOPIC REASON  closes what is open for projects in one Topic, for what does not end or cannot be waited for, and starts it on the release
+                              of `current`. By hand, of a person. Its entry is stopped and nothing is asked of it: the release that ran last closes it in
+                              the store, cut and with the reason, and whoever asked is told. A Topic that was closed stays so
 
 daimon-release reads-pause    of each release here, whether it reads the person's pause of everything, does not, cannot serve (and why), or that is not known.
                               By the Gateway, which leaves /stop all off unless each one that could serve does ([engine_flag] global_stop)
@@ -30,7 +33,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
 
 RECORD = 'v1-acceptance-record.json'
-READS_PAUSE = 2  # STATE of crates/daimon-entry/src/rollback.rs since a release does
+NOT_TOLD = 3  # of `daimon-entry close-projects`: it is closed, and not all of who asked was told
+READS_PAUSE = 2  # PAUSES of crates/daimon-entry/src/rollback.rs: the first number whose release does
 
 
 def there(path):
@@ -210,6 +214,78 @@ def reload(units):
         subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True, timeout=120, start_new_session=True)
 
 
+STARTS = {**dict.fromkeys(('enabled', 'enabled-runtime', 'static', 'indirect', 'alias', 'linked', 'linked-runtime', 'generated', 'transient'), True),
+          **dict.fromkeys(('disabled', 'masked', 'masked-runtime', 'not-found'), False)}
+
+
+def starts_by_itself(unit):
+    """Whether a service is to run, by its setting. One that systemd did not say is an error, and never `disabled`."""
+    done = subprocess.run(['systemctl', '--user', 'is-enabled', unit], capture_output=True, text=True, timeout=30)
+    if (said := done.stdout.strip()) not in STARTS:
+        raise OSError(f'whether it starts by itself is not known ({(said or done.stderr.strip() or "no answer")[-300:]})')
+    return STARTS[said]
+
+
+def act(what, name, lock):
+    """deploy-topic.sh, with the lock of the Topic that this process holds."""
+    return subprocess.run(['/bin/bash', str(pathlib.Path(__file__).resolve().parent / 'deploy-topic.sh'), what, name], capture_output=True, text=True, timeout=600,
+                          pass_fds=(lock.fileno(),), env={**os.environ, 'DAIMON_CORE_RELEASES': str(releases.RELEASES), 'DAIMON_TOPIC_LOCK_FD': str(lock.fileno())})
+
+
+def owes_a_start(name, at, lock):
+    """Settles what a stop of before left (STATE/stopping: the processes that it holds, by their number and start) by its own recovery, which is the only
+    one that takes that away. Whether it still owes a start. An error where something of it is left."""
+    if (is_ := releases.state(f'closing-{at.name}')) != 'down':
+        raise OSError(f'a stop of before has not ended ({is_})')
+    done = act('--let-go', name, lock)
+    left = (at / 'stopping').read_text().split() if (at / 'stopping').exists() else []
+    if done.returncode or left not in ([], ['restart']):
+        raise OSError(f'what a stop of before left (STATE/stopping) could not be taken away {(done.stdout + done.stderr).strip()[-300:]}'.strip())
+    return bool(left)
+
+
+def close_projects(name, why):
+    at = releases.STATE / f'daimon-{name}'
+    if not re.fullmatch(r'[A-Za-z0-9][\w-]*', name) or not why.strip() or not (at / 'core/core.sqlite').exists():
+        sys.exit(f'{name}: no such Topic here, or no reason given. Nothing changed')
+    with open(at / 'switch.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f'{name}: another act on this Topic goes on. Nothing changed')
+        try:
+            starts = starts_by_itself(at.name)
+            starts = owes_a_start(name, at, lock) or starts
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            sys.exit(f'{name}: {e}. It was not stopped, and nothing of its projects was closed. Run this again, or deploy-topic.sh --again {name} first')
+        if starts:  # what is cut from here is started again by the next act on it, or the next tick of open_topic.py (deploy-topic.sh)
+            releases.put(at / 'stopping', 'restart\n')
+        try:
+            subprocess.run(['systemctl', '--user', 'stop', at.name], check=True, capture_output=True, text=True, timeout=200)
+            if (is_ := releases.state(at.name)) != 'down':
+                raise OSError(f'its entry is not down ({is_})')
+            kept = releases.record(at)  # only now: until it was down, whoever ran wrote there who opened and who ran last
+            wrote = kept.get('ran') or kept.get('opened') or releases.current()[0]
+            done = releases.entry(wrote, 'close-projects', at / 'entry.json', '--reason', why, tmp=at)
+            code, said = done.returncode, (done.stdout if done.returncode == 0 else done.stderr).strip()[-2000:]
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            code, said = 1, f'{type(e).__name__}: {e}'
+        print(f'{name}: {said}', flush=True)
+        if code == NOT_TOLD:  # an earlier release would not tell it
+            (at / 'stopping').unlink(missing_ok=True)
+            sys.exit(f'{name} is left stopped, as its next release would not tell who asked: run this again')
+        if code == 0 and (over := {k: v for k, v in kept.items() if k not in ('refused', 'trying')}) != kept:
+            releases.keep(at, over)  # what held it is over: `current` is tried again. What was said in the Topic stays for its next start (start-topic)
+        if starts:
+            again = act('--again', name, lock)
+            print((again.stdout + again.stderr).strip()[-500:])
+            if again.returncode and not code:
+                sys.exit(f'{name}: its projects were closed. It was not seen to run again yet, which `status` says; with a release that does not start '
+                         'this takes its three tries')
+    if code:
+        sys.exit(f'{name}: not all of it was done')
+
+
 def ctl(*args):
     return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=30).stdout.strip()
 
@@ -276,6 +352,8 @@ if __name__ == '__main__':
     match sys.argv[1:]:
         case ['use', release]:
             use(release)
+        case ['close-projects', name, why]:
+            close_projects(name, why)
         case ['reads-pause']:
             reads_pause()
         case ['status', *more] if more in ([], ['--json']):

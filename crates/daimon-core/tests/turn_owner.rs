@@ -116,6 +116,7 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     s.event(
         &sid,
         AdapterEvent::OpenFailed {
+            gone: false,
             reason,
             ended: false,
             account: false,
@@ -145,6 +146,7 @@ fn a_worker_opens_the_session_it_could_not_open_before() {
             reason,
             ended,
             account: false,
+            gone: false,
             waits: true,
         },
     );
@@ -190,6 +192,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
                     reason,
                     ended,
                     account: false,
+                    gone: false,
                     waits: false,
                 },
             );
@@ -318,6 +321,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
                 reason: "journal: damaged".into(),
                 ended: true,
                 account: false,
+                gone: false,
                 waits: false,
             },
         );
@@ -394,6 +398,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
                 reason: "still closed".into(),
                 ended: false,
                 account: false,
+                gone: false,
                 waits: false,
             },
         );
@@ -435,6 +440,7 @@ fn a_stopping_conversation_holds_its_failed_open_retry_until_resumed() {
             reason: "a process may still write it".into(),
             ended: false,
             account: false,
+            gone: false,
             waits: true,
         },
     );
@@ -497,6 +503,7 @@ fn fails(s: &mut Sim, sid: &SessionId, ended: bool) {
             reason,
             ended,
             account,
+            gone: false,
             waits,
         },
     );

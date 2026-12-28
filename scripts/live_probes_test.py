@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import live_probes  # noqa: E402
@@ -100,15 +101,51 @@ class Probes(unittest.TestCase):
             self.assertIn('not the owner', rows['heartbeat_mailbox']['detail'])
 
     def test_reaper_health(self):
-        old = live_probes.datetime.fromtimestamp(time.time() - 3600).astimezone().isoformat()
-        fresh = live_probes.datetime.fromtimestamp(time.time() - 60).astimezone().isoformat()
+        now, hour = int(time.time() * 1000), 3_600_000
+        lease = {'unit': 'u.service', 'owner': '-100:8', 'purpose': 'x', 'made_at': 1, 'length_ms': 1, 'began_at': 1, 'expires_at': now - 30 * hour}
+        later, over = {**lease, 'expires_at': now + hour}, 'u.service of -100:8, 30 h over'
+        runs = 'Documentation=file:{at}/a.json\nActiveState=active\n'
+        ended = 'Documentation=\nActiveState=inactive\n'
+        for record, says, code, ok, listed in (
+                (lease, runs, 0, True, over),
+                (lease, runs.replace('.json', '.json "man:x(1)"'), 0, True, over),
+                (lease, runs.replace('=active', '=inactive'), 0, True, 'expired=[]'),
+                (lease, runs.replace('a.json', 'a.json2'), 0, True, 'expired=[]'),
+                (lease, 'Documentation=\nActiveState=active\n', 0, True, 'expired=[]'),
+                (later, '', 1, True, 'expired=[]'),
+                ({**lease, 'unit': 'u.timer'}, ended + '\n' + runs, 0, True, 'u.timer of'),
+                ({**lease, 'unit': 'u.timer'}, ended, 0, False, 'a.json'),
+                # Nothing was seen, or not all of it.
+                (lease, '', 1, False, 'a.json'), (lease, runs, 1, False, 'a.json'), (lease, '', 0, False, 'a.json'),
+                (lease, 'ActiveState=active\n', 0, False, 'a.json'), (lease, 'ActiveState=\nDocumentation=\n', 0, False, 'a.json'),
+                (lease, 'Documentation=\n', 0, False, 'a.json'),
+                # All of a record is read, before its time.
+                (None, runs, 0, False, 'a.json'), ({'expires_at': now + hour}, runs, 0, False, 'a.json'),
+                ({k: v for k, v in lease.items() if k != 'purpose'}, runs, 0, False, 'a.json')):
+            with self.subTest(record=record, says=says, code=code), tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                    live_probes.subprocess, 'run', return_value=mock.Mock(returncode=code, stdout=says.format(at=tmp))):
+                (pathlib.Path(tmp) / 'a.json').write_text(json.dumps(record))
+                _, rows = results({'reaper_health': {'dir': tmp}})
+                self.assertEqual(rows['reaper_health']['state'], 'ok' if ok else 'failed', (record, says, rows))
+                self.assertIn(listed, rows['reaper_health']['detail'])
+
+    def test_reaper_health_shows_the_others(self):
+        lease = {'unit': 'a.service', 'owner': '-100:8', 'purpose': 'x', 'made_at': 1, 'length_ms': 1, 'began_at': 1, 'expires_at': 1}
         with tempfile.TemporaryDirectory() as tmp:
-            for report, ok in (({'would_stop': [], 'failed': [], 'unknown': []}, True),
-                               ({'would_stop': [{'unit': 'u', 'reap_after': fresh}]}, True),
-                               ({'would_stop': [{'unit': 'u', 'reap_after': old}]}, False),
-                               ({'unknown': [{'id': 'x'}]}, False)):
-                _, rows = results({'reaper_health': {'script': script(tmp, report)}})
-                self.assertEqual(rows['reaper_health']['state'], 'ok' if ok else 'failed', rows)
+            def show(argv, **_):
+                if 'slow.service' in argv:
+                    raise live_probes.subprocess.TimeoutExpired(argv, 1)
+                return mock.Mock(returncode=0, stdout=f'ActiveState=active\nDocumentation=file:{tmp}/a.json\n')
+            at = pathlib.Path(tmp)
+            (at / 'a.json').write_text(json.dumps(lease))
+            (at / 'b.json').write_text(json.dumps({**lease, 'unit': 'slow.service'}))
+            (at / 'c.json').write_text('{')
+            with mock.patch.object(live_probes.subprocess, 'run', side_effect=show):
+                _, rows = results({'reaper_health': {'dir': tmp}})
+            row = rows['reaper_health']
+            self.assertEqual(row['state'], 'failed')
+            for part in ('a.service of -100:8', "unreadable=['c.json']", "unknown=['b.json']"):
+                self.assertIn(part, row['detail'])
 
     def test_signin_reachability(self):
         with serve({'/': (200, '<title>Sign in</title>')}) as at:

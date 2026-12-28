@@ -63,6 +63,7 @@ fn consult_c2() -> ControllerOp {
         question: "and now?".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Private,
+        project: None,
     }
 }
 
@@ -693,6 +694,7 @@ fn forward(s: &mut Sim, from: &str, to: &str) -> ControllerReply {
         question: "and you?".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Private,
+        project: None,
     };
     let reply = s.core.controller(t, &token, ask).unwrap();
     s.drain();
@@ -763,9 +765,7 @@ fn a_chain_of_consultations_ends_at_its_bound() {
                         assert_eq!(reason, ControllerRefusal::ConsultationChainTooLong);
                         refused += 1;
                     }
-                    ControllerReply::WhichMessage { .. } | ControllerReply::History { .. } => {
-                        unreachable!()
-                    }
+                    other => panic!("{other:?}"),
                 }
             }
             s.complete(&sids[i], &turn, "answered");

@@ -58,6 +58,7 @@ fn call(s: &mut Sim, sid: &SessionId, turn: &TurnId, op: ControllerOp) -> Contro
 
 fn held(to: &str, when: Vec<HoldCondition>) -> ControllerOp {
     ControllerOp::HeldConsult {
+        project: None,
         to: c(to),
         question: "review it".into(),
         scope: ConsultScope::Conversation,
@@ -83,6 +84,7 @@ fn hold(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str, when: Vec<HoldCon
 
 fn ask(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) -> String {
     let op = ControllerOp::Consult {
+        project: None,
         to: c(to),
         question: "first this".into(),
         scope: ConsultScope::Conversation,

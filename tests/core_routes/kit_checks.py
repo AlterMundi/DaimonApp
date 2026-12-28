@@ -311,6 +311,9 @@ K109 Through the production entry, a Stop while the next worker cannot open: it 
     knows; once it can open, the Stop is confirmed and /resume goes on. Where
     that worker has the session to itself, or nothing ran before in it, the Stop
     is confirmed at once.
+K110 The subagents of a conversation are given its project, each time one
+    starts, and those of a conversation without one are given nothing; a
+    harness that gives them nothing asks its session to pass it on (#1784).
 K111 A turn that outlives its core is told the truth by its tools: of a call that
     was sent, that it may have been done; of one made later, that it was not, and
     that no other is answered in that turn.
@@ -2093,7 +2096,8 @@ def k111(route):
         assert got['ok'] is False and 'it may or may not have done this' in got['text'], got
         for tool, args in (('report', {'commission': 'c1', 'state': 'done', 'text': 'Built'}), ('history', {}), ('consult', {'to': 'Beta', 'question': 'go'})):
             got = said(call(tool, **args))
-            assert got['ok'] is False and got['text'].startswith('this was not done') and 'until this turn ends' in got['text'], (tool, got)
+            assert got['ok'] is False and got['text'].startswith('this was not done: the connection with the core was lost'), (tool, got)
+            assert all(w in got['text'] for w in ('until this turn ends', 'Do not try them again')), (tool, got)
         assert w.p.poll() is None, 'the turn had ended: this shows nothing'
         assert w.wait('controller_call', 1) is None, 'a later call was sent'
         assert w.p.wait(20) == 0, w.p.returncode
@@ -3327,6 +3331,9 @@ def k51_restart():
     """Work in the background ends with its process. What Muse still tells of
     it, or of a schedule, goes to nobody, and then there is no doubt left."""
     def die(a):
+        # Muse is held first: with its adapter dead it would read the end of its
+        # input and could end in order before it is killed.
+        own_processes.end(a.state, pair='muse', sig=signal.SIGSTOP)
         a.w.p.kill()
         a.w.p.wait()
         own_processes.end(a.state, pair='muse', sig=signal.SIGKILL)
@@ -4107,6 +4114,26 @@ def k102(route):
             assert r['parts'] == [], r
 
 
+def k110(route):
+    """What the adapter keeps for the subagents, turn after turn."""
+    beta = {'id': 'beta', 'revision': 'r1', 'status': 'Where it stands.', 'brief': 'The criteria of beta.'}
+    with Agy((), route) as a:
+        a.open()
+        for tid, project in (('t1', beta), ('t2', beta), ('t3', None)):
+            prepare, commit = turn(tid, f'Work of {tid} [fixture:subagent]')
+            a.w.send({**prepare, **({'project': project} if project else {})})
+            a.w.send(commit)
+            assert answer(a.outcome(tid))
+            [prompt] = [t for t in history(a) if f'Work of {tid}' in t]
+            assert ('[Project beta: current context]' in prompt) == bool(project), prompt
+            by_hand = 'does not give this to your own subagents' in prompt
+            if route != 'acp-antigravity':
+                sub = a.record()['subagents'][-1]
+                assert not by_hand and ('The criteria of beta.' in sub if project else sub is None), (tid, sub)
+            else:
+                assert by_hand == bool(project), prompt
+
+
 def k107(route):
     """The end of a task, read in a run of the harness's own that goes on."""
     with Agy((), route) as a:
@@ -4778,6 +4805,7 @@ def k95(route, extra=()):
             assert params['features']['memories'] is False, params
             assert params['features']['external_agent_memory_import'] is False, params
             assert params['memories'] == {'generate_memories': False, 'use_memories': False}, params
+            assert params['agents.max_depth'] == 2, params
             want = extra[1].split('=', 1)[1] if extra else None
             assert params['sandbox'] == want, f'{options}: {params}'
         else:
@@ -5235,6 +5263,8 @@ def main():
                      ('K108 the same for a new session', k108_new),
                      *((f'K109 {r}: a Stop is confirmed once what kept the next worker from opening is gone',
                         lambda r=r: k109(r)) for r in ('codex', 'claude-agent-sdk', 'acp-antigravity')),
+                     *((f"K110 {r}: the conversation's project goes to its subagents", lambda r=r: k110(r))
+                       for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      *((f'K111 {r}: a turn that outlives its core is told what became of its calls', lambda r=r: k111(r))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',

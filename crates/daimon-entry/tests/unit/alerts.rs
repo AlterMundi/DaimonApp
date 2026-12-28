@@ -38,6 +38,10 @@ fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
         progress: Vec::new(),
         stopped_early: None,
         rest_requested: false,
+        project: None,
+        provenance: daimon_core::provenance::Provenance::of(daimon_core::provenance::Born::Word {
+            about: None,
+        }),
         started_at: Timestamp(at.saturating_sub(10)),
         finished_at: Some(Timestamp(at)),
         goal_revision: None,
@@ -101,6 +105,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
 
 fn obs(session: &str, turns: Vec<TurnView>) -> Observation {
     Observation {
+        projects: Vec::new(),
         conversations: vec![conv(session, "open")],
         originals: Vec::new(),
         turns,
@@ -1040,6 +1045,29 @@ fn a_refused_start_keeps_and_delivers_what_is_owed_to_the_general() {
     );
 }
 
+/// Its starts are many in an hour, which is alerted by itself: that one, open
+/// since before, does not take the reason of a start that is refused later.
+#[test]
+fn a_refused_opening_says_why_though_the_entry_is_known_to_keep_ending() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let (config, a) = config_in(dir.path(), Some("100:7"));
+    let flag = Flag(std::sync::Mutex::new(
+        daimon_engine_flag::FlagStore::open(&dir.path().join("flag.sqlite"))
+            .unwrap_or_else(|e| panic!("{e}")),
+    ));
+    unserved(&config, &a, &flag, Kind::EntryEnds, "five starts".into());
+    for _ in 0..2 {
+        opening_refused(&config, &a, &flag, "projects.json: it cannot be read");
+    }
+    let told = flag
+        .with(|s| s.journal(&ConversationKey::new("100:7")))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let texts: Vec<_> = told.iter().map(|e| e.payload["text"].to_string()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("projects.json: it cannot be read"));
+}
+
 /// #1989 review: the core holds a conversation after three failures however
 /// slowly they came; the incident follows the hold, not the hour.
 #[test]
@@ -1163,4 +1191,30 @@ fn a_pause_of_everything_does_not_count_towards_the_alert_of_a_goal() {
         .unwrap();
     assert_eq!(after(&state, &flag, 60 * MIN), (10 + 3 + 2) * MIN);
     assert_eq!(after(&State::default(), &flag, 60 * MIN), 10 * MIN);
+}
+
+/// An alert outlives a stop of the unit with the place of the entry: whoever
+/// needs it gets it once that ends, and not before, or is refused in time.
+#[test]
+fn the_place_of_the_entry_is_waited_for_and_never_shared() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    drop(daimon_engine_flag::FlagStore::open(&store).unwrap());
+    let key = ConversationKey::new("-1:8");
+    let take = |ms| crate::writer_lock(&store, &key, Duration::from_millis(ms));
+    let alerting = take(0).unwrap();
+    for ms in [0, 300] {
+        assert!(take(ms).unwrap_err().contains("one writer only"));
+    }
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            over.store(true, Ordering::SeqCst);
+            drop(alerting);
+        });
+        let _writer = take(30_000).unwrap();
+        assert!(over.load(Ordering::SeqCst));
+    });
 }

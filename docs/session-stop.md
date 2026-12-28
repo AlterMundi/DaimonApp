@@ -59,6 +59,9 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
 - **What stops:** the turn that runs, what the harness runs by itself, and
   the goal's steps. Requests, returns, the heartbeat and alerts for a model wait in
   order. A command left in the background goes on and is named.
+  The conversations that one keeps for its projects have no order of their own: each reads
+  the one of the main conversation, and its turn is cut and goes on by itself. The notice is
+  one, in the main conversation, and a `/stop` or a `/resume` there counts for all of them.
 - **What does not:** what the person writes after the order is answered, in that
   conversation alone, in a turn of its own, however late the order or the message is
   read. The answer ends with one line: what was there before is paused, and until when.
@@ -67,7 +70,8 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   was cut says so, once, also where a later pause holds what an earlier one cut. A harness that was
   let go to answer is not held again: what it left in the background may wake it, and a
   subagent that already ran beside such an answer goes on. The answer to the order
-  names both; `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
+  names both, and what the harness of a project, which is still held, left running; where that
+  harness cannot say it, that this is not known. `/stop` there ends the subagents. Notices and alerts for the person arrive as ever. Other hosts,
   other beings, services and the Gateway are not touched; the answer names the host
   it reached and claims no more.
 - **No clock runs against anybody:** no commission is checked or goes to `blocked`,

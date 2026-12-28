@@ -49,6 +49,7 @@ impl Core {
             named: named.is_some(),
             alone,
             live: live.map(|t| t.id),
+            apart: self.state.is_child(conversation),
         }
     }
 

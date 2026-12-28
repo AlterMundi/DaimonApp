@@ -83,6 +83,93 @@ fn a_session_that_does_not_stay_open_did_not() {
     );
 }
 
+/// Two releases, `current` on the other one, whose program answers `says`.
+fn between(dir: &Path, says: &str, record: &Value) -> Crossing {
+    use std::os::unix::fs::PermissionsExt as _;
+    for release in ["own", "other/bin"] {
+        std::fs::create_dir_all(dir.join(release)).unwrap();
+    }
+    let program = dir.join("other/bin/daimon-entry");
+    std::fs::write(&program, format!("#!/bin/sh\n{says}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("other", dir.join("current")).unwrap();
+    let own = dir.canonicalize().unwrap().join("own");
+    let mut this = Crossing {
+        link: own.with_file_name("current"),
+        record: own.with_file_name("release.json"),
+        config: own.with_file_name("entry.json"),
+        own,
+        refused: Mutex::default(),
+        serves: AtomicBool::new(false),
+        paused: OnceLock::new(),
+        next: Arc::default(),
+        says_within: Duration::from_secs(20),
+    };
+    let mut record = record.clone();
+    if record["refused"].is_object() {
+        record["refused"]["since"] = json!(this.current().unwrap().1);
+    }
+    std::fs::write(&this.record, record.to_string()).unwrap();
+    this.refused = Mutex::new(read(&this.record).unwrap().refused);
+    this
+}
+
+/// What the other release says of itself, once it does: nothing it says that
+/// is no answer is a no.
+#[test]
+fn whether_the_other_release_serves_projects_is_its_own_word() {
+    use daimon_core::Successor as _;
+    let serves = |says: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let this = between(dir.path(), says, &json!({}));
+        assert_eq!(this.serves_projects(), None, "it is not waited for");
+        let until = Instant::now() + Duration::from_secs(20);
+        while lock(&this.next).asks && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        this.serves_projects()
+    };
+    assert_eq!(serves(r#"echo '{"ok":true,"state":1}'"#), Some(false));
+    assert_eq!(serves(r#"echo '{"ok":true,"state":2}'"#), Some(false));
+    assert_eq!(serves(r#"echo '{"ok":true,"state":3}'"#), Some(true));
+    // It does not read this Topic, which `start-topic` finds; it knows no projects.
+    let refuses = r#"echo '{"ok":false,"state":1,"error":"x"}'; exit 1"#;
+    assert_eq!(serves(refuses), Some(false));
+    for none in [
+        "exit 1",
+        "echo Killed",
+        r#"echo '{"state":"1"}'"#,
+        "echo '{}'",
+    ] {
+        assert_eq!(serves(none), None, "{none}");
+    }
+}
+
+/// The launcher of the earlier release writes that it was refused for open
+/// work. This entry waits for that; a refusal for anything else stands.
+#[test]
+fn a_release_refused_for_open_work_of_projects_is_still_wanted() {
+    use daimon_core::Successor as _;
+    let why = format!(
+        "own left it: open work; {}",
+        crate::rollback::GOES_BACK_BY_ITSELF
+    );
+    let wanted = |why: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = json!({"release": "other", "since": 0, "why": why});
+        let record = json!({"opened": "own", "ran": "own", "refused": refused});
+        let this = between(dir.path(), "exit 1", &record);
+        assert!(!this.wanted());
+        this.waits_for_projects().unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(&this.record).unwrap()).unwrap();
+        assert_eq!(kept.get("refused").is_none(), this.wanted());
+        assert_eq!(kept["ran"], "own", "the rest of the record stays");
+        this.wanted()
+    };
+    assert!(wanted(&why));
+    assert!(!wanted("its session did not stay open"));
+}
+
 /// Until `seconds` go by, what this one waits for.
 fn waits_for(crossing: &Crossing, resumed: Option<Order>, what: impl Fn(Option<&str>) -> bool) {
     let by = Instant::now() + Duration::from_secs(20);
@@ -125,14 +212,14 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
         own,
         link: link.clone(),
         record: topic.join("release.json"),
-        refused: None,
+        config: topic.join("entry.json"),
+        refused: Mutex::default(),
         serves: AtomicBool::new(true),
         paused: OnceLock::new(),
-        asked: Arc::default(),
+        next: Arc::default(),
         says_within: Duration::from_secs(20),
     };
-    let config = topic.join("entry.json");
-    crossing.reads_pause(read, config.clone());
+    crossing.reads_pause(read);
     points("core-old", r#"echo '{"ok": true, "state": 1}'"#);
     assert_eq!((crossing.wanted(), crossing.waits(None)), (true, None));
 
@@ -145,16 +232,7 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
     // From the first look on, before that release has answered.
     assert!(held(crossing.waits(None).as_deref()));
     let old = dir.path().join("topic/entry.json.core-old");
-    while !old.exists()
-        || crossing
-            .asked
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .reads
-            .is_none()
-    {
+    while !old.exists() || lock(&crossing.next).state.is_none() {
         assert!(held(crossing.waits(None).as_deref()));
         std::thread::sleep(Duration::from_millis(20));
     }

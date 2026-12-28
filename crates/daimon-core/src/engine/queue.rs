@@ -5,18 +5,17 @@ use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
 use super::pause::Gate;
-use super::{Core, Effect, binding_key};
+use super::project::Work;
+use super::{Core, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{
-    AttemptId, ConversationId, DeliveryId, Order, OriginalId, SessionId, Timestamp, TurnId,
-};
+use crate::ids::{AttemptId, ConversationId, Order, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
-    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
-    Shown, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Evidence,
+    EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState, Original,
+    Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
+    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -57,6 +56,9 @@ pub struct Received {
     /// True when the surface delivered it again; nothing new was queued.
     pub duplicate: bool,
 }
+
+/// What a turn is told with a private message, where there are projects.
+const PRIVATE: &str = "\n[core: only its writer may see this message, so it is not passed on to a project's conversation. If it is about a project, answer it here, say that no project guide was applied, and do not give it as a ruling of that project.]";
 
 /// What the model reads after the input of the turn that follows one that was
 /// cut: only the harness's own history, if it kept it, says how far that got.
@@ -115,8 +117,44 @@ const AGAIN: &str = "\n[core: you already had this message, in a turn that read 
 /// What the model reads after an input whose turn the pause of everything cut.
 const PAUSED_BEFORE: &str = "\n[core: you already had this, in a turn that was cut when the person paused everything for some minutes. Go on from where it was, and check before you repeat anything that has effects.]";
 
-/// How much of what a person wrote after a message given again goes with it.
+/// How much of what a person wrote after a message goes with it.
 const SINCE: usize = 16 * 1024;
+
+/// Said of a quoted message the harness was given, with no evidence of a read.
+const NOT_KNOWN_READ: &str = "[it is not known whether this one was read]\n";
+
+/// Said of a quoted one that the harness had and is to be given again.
+const COMES_AGAIN: &str =
+    "[this one waits to be given again in its own turn: do nothing of it now]\n";
+
+/// These messages, oldest first, as far as [`SINCE`] goes, each after what is
+/// said of it. Whatever may pass for the end of a line is one: nothing of a
+/// quote leaves it.
+fn quoted(messages: &mut [(&Original, &str)]) -> Option<String> {
+    const ENDS: [char; 7] = [
+        '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+    ];
+    messages.sort_by_key(|(o, _)| std::cmp::Reverse(admission(o)));
+    let (mut said, mut size) = (Vec::new(), 0);
+    for (o, of_it) in messages {
+        size += o.text.len();
+        if size > SINCE {
+            said.push("> [earlier or longer ones are left out here]".into());
+            break;
+        }
+        let words = if o.text.trim().is_empty() {
+            let files: Vec<&str> = o.attachments.iter().map(|a| a.name.as_str()).collect();
+            let files = files.join(", ").replace(ENDS, " ");
+            format!("[a message with no words, only files: {files}]")
+        } else {
+            let text = o.text.replace("\r\n", "\n").replace(ENDS, "\n> ");
+            format!("> {text}")
+        };
+        said.push(format!("{of_it}{words}"));
+    }
+    said.reverse();
+    (!said.is_empty()).then(|| said.join("\n\n"))
+}
 
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
@@ -133,28 +171,60 @@ impl Core {
         now: crate::ids::Timestamp,
         incoming: Incoming,
     ) -> Result<Received, CoreError> {
+        self.receive_about(now, incoming, None)
+    }
+
+    /// Receives an original that is about a project (#1914), by its id as the
+    /// registry gives it.
+    ///
+    /// # Errors
+    /// As [`Core::receive`].
+    pub fn receive_about(
+        &mut self,
+        now: crate::ids::Timestamp,
+        incoming: Incoming,
+        project: Option<String>,
+    ) -> Result<Received, CoreError> {
         self.run(now, |core| {
-            let received = core.receive_inner(incoming)?;
-            if !received.duplicate {
-                core.arbiter_quota(&received.original);
+            let mut incoming = incoming;
+            // Another conversation's request about a project goes to where
+            // that project is worked, unless it came before.
+            let request = matches!(incoming.author, Author::Session { .. });
+            let known = core.received(&incoming);
+            if request && known.is_none() {
+                incoming.conversation = core.worked_at(&incoming.conversation, project.as_deref());
             }
+            let received = core.receive_inner(incoming)?;
+            if received.duplicate {
+                return Ok(received);
+            }
+            if let Some(id) = project
+                && let Ok(mut o) = core.original(&received.original)
+            {
+                o.project = Some(ProjectMark { id, revision: None });
+                core.store_original(o);
+            }
+            core.arbiter_quota(&received.original);
             Ok(received)
         })
     }
 
+    /// The original this one came as before, to the conversation or to one it
+    /// keeps for a project.
+    fn received(&self, incoming: &Incoming) -> Option<OriginalId> {
+        let key = incoming.dedup.as_ref()?;
+        let at = self.family(&incoming.conversation);
+        at.into_iter()
+            .find_map(|c| self.state.dedup.get(&(c, key.clone())).cloned())
+    }
+
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
         self.conversation(&incoming.conversation)?;
-        if let Some(key) = &incoming.dedup {
-            if let Some(existing) = self
-                .state
-                .dedup
-                .get(&(incoming.conversation.clone(), key.clone()))
-            {
-                return Ok(Received {
-                    original: existing.clone(),
-                    duplicate: true,
-                });
-            }
+        if let Some(original) = self.received(&incoming) {
+            return Ok(Received {
+                original,
+                duplicate: true,
+            });
         }
         // Routine attention never resets the count or lifts a brake: only
         // the evidence a goal waits for does (#1823, design §9.3).
@@ -195,6 +265,7 @@ impl Core {
             envelope: incoming.envelope,
             commission: None,
             again: None,
+            project: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -236,15 +307,27 @@ impl Core {
 
     /// Makes every scheduling decision the current state allows. Idempotent.
     pub(crate) fn pump(&mut self) {
-        let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
-        for id in ids {
-            self.halt(&id);
+        if self.lent() {
+            return;
+        }
+        self.gather();
+        let all = self.served_in_order();
+        // All are asked before a Stop, which is of all of them, is confirmed.
+        for id in &all {
+            self.halt(id);
+        }
+        for id in all {
             self.confirm_stop(&id);
             self.settle_cuts(&id);
             self.end_vetoed(&id);
             self.tell_held(&id);
             self.free_for_person(&id);
-            if !self.crosses(&id) {
+            // A crossing gives nothing new, a new session included.
+            if self.crosses(&id) {
+                continue;
+            }
+            let conv = self.state.conversations.get(&id).cloned();
+            if !conv.is_some_and(|c| self.change_first(&c)) {
                 self.pump_conversation(&id);
             }
         }
@@ -269,6 +352,13 @@ impl Core {
     /// What [`Core::may_run`] waits for, in words for a person.
     #[must_use]
     pub fn waits_for(&self, id: &ConversationId) -> String {
+        if !self.may_run(id) {
+            let of = self.children_of(id).into_iter().find(|c| self.may_run(c));
+            if let Some(child) = of {
+                let project = self.project_of(&child).unwrap_or_default();
+                return format!("project {project}: {}", self.waits_for(&child));
+            }
+        }
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());
         let harness = conv.and_then(|c| c.harness.as_ref());
@@ -308,7 +398,7 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        let rests = !self.may_run(id);
+        let rests = !self.family_runs(id);
         if stop.confirmed_at.is_some() == rests {
             return;
         }
@@ -346,7 +436,10 @@ impl Core {
         if let Some(by) = resume
             && self.resume_from(self.now, id, by, None, asked).is_ok()
         {
-            self.halt(id); // let go of before it is given anything
+            // Let go of before it is given anything.
+            for id in self.family(id) {
+                self.halt(&id);
+            }
         }
     }
 
@@ -368,6 +461,7 @@ impl Core {
         let Some(session) = self.state.sessions.get(&sid).cloned() else {
             return;
         };
+        self.wake_child(&conv, &session);
         if !self.ensure_open(&conv, &session) {
             return;
         }
@@ -386,7 +480,7 @@ impl Core {
             }
             return;
         }
-        if conv.stop.is_some() {
+        if self.stopped(id) {
             // A stop ends the goal's loop too: a resume waits for no one.
             self.resume.remove(id);
             return;
@@ -394,21 +488,27 @@ impl Core {
         if self.must_rest(id) {
             return; // The harness is let go first (`free_for_person`).
         }
-        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) {
+        // Another session waits for what the harness runs, and this one serves.
+        let changes = self.changes(&conv) && self.change_waits(id).is_none();
+        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) || changes {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
             self.pause_spent(id);
         }
-        let separate = !self.link(&sid).caps().part_audiences;
-        let batch = self.next_batch(&conv.id, separate);
+        let batch = self.next_batch(&conv.id);
         if batch.is_empty() {
             if self.trial_due(&conv) && !self.resume.contains_key(id) {
                 self.arm_resume(id);
             }
-            self.resume_goal_turn(&conv.id, &sid);
-        } else {
-            self.start_turn(&sid, &conv.id, &batch);
+            if !self.goal_yields(id) {
+                self.resume_goal_turn(&conv.id, &sid);
+            }
+        } else if self.may_start(&conv) {
+            let work = self.work(&conv.id, &batch);
+            if self.guide_ready(&conv.id, &work) {
+                self.start_turn(&sid, &conv.id, &batch, &work);
+            }
         }
     }
 
@@ -455,13 +555,14 @@ impl Core {
             .map(|t| t.id.clone())
             .collect();
         // One that cannot be read now is tried again for the first file.
-        let _ = self.hold_workspace(&conv.workspace, true);
+        let workspace = self.workspace(&conv.id).unwrap_or_default();
+        let _ = self.hold_workspace(&workspace, true);
         self.send(
             &session.id,
             Request::Open {
                 session: session.id.clone(),
                 conversation: conv.id.clone(),
-                workspace: conv.workspace.clone(),
+                workspace,
                 identity: format!("{}@{}", conv.embodiment.being, conv.embodiment.embodiment),
                 native_session: session.native_session.clone(),
                 seed: session.seed.clone(),
@@ -496,10 +597,12 @@ impl Core {
     }
 
     pub(crate) fn held(&self, conv: &ConversationId, sid: &SessionId) -> bool {
+        // What holds a conversation holds those it keeps for projects.
+        let parent = self.address_of(conv);
         self.state.holds.values().any(|h| {
             h.expires_at > self.now
                 && match &h.scope {
-                    crate::model::HoldScope::Conversation { id } => id == conv,
+                    crate::model::HoldScope::Conversation { id } => id == conv || *id == parent,
                     crate::model::HoldScope::Session { id } => id == sid,
                 }
         })
@@ -513,13 +616,13 @@ impl Core {
                 && self
                     .state
                     .conversations
-                    .get(&o.conversation)
+                    .get(&self.address_of(&o.conversation))
                     .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
-    /// The next turn's originals. `separate`: the adapter cannot mark parts
-    /// by audience, so only originals of the first one's audience go together.
-    fn next_batch(&self, conv: &ConversationId, separate: bool) -> Vec<OriginalId> {
+    /// The next turn's originals: everything the running turn did not take, of
+    /// every surface, in the order admitted.
+    fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
         let mut queued: Vec<&Original> = self
             .queued_of(conv)
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
@@ -534,22 +637,12 @@ impl Core {
             let due = (self.state.conversations.get(conv)).is_some_and(|c| self.trial_due(c));
             return trial.filter(|_| due).into_iter().collect();
         }
-        if separate {
-            let lead = queued
-                .iter()
-                .find(|o| first_class(o))
-                .or_else(|| queued.first())
-                .map(|o| o.audience.clone());
-            queued.retain(|o| Some(&o.audience) == lead.as_ref());
-        }
         // A consultation makes only the obligation it was made for wait
         // (AwaitingConsultation); every other human original progresses.
-        let first: Vec<&&Original> = queued.iter().filter(|o| first_class(o)).collect();
-        let class: Vec<&&Original> = if first.is_empty() {
-            queued.iter().filter(|o| !first_class(o)).collect()
-        } else {
-            first
-        };
+        let first: Vec<&Original> = (queued.iter().copied())
+            .filter(|o| first_class(o))
+            .collect();
+        let class = if first.is_empty() { queued } else { first };
         // One audience per turn: the harness answers a turn as a whole, so
         // originals meant for different audiences never share one (a private
         // message is never mixed into a public answer). The others wait for
@@ -561,14 +654,13 @@ impl Core {
             return vec![lead.id.clone()];
         }
         let mut fits = files_fit();
-        class
-            .iter()
-            .filter(|o| {
+        (class.iter().copied())
+            .filter(self.in_order(|o| {
                 o.audience == lead.audience
                     && destination(o) == destination(lead)
                     && !alone(o)
                     && self.gate(o) == self.gate(lead)
-            })
+            }))
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
@@ -586,6 +678,23 @@ impl Core {
     pub(crate) fn human_authority(&self, o: &Original) -> bool {
         // What they forward is somebody else's words.
         o.forwarded().is_none() && self.wrote_paired(o)
+    }
+
+    /// What of the queue, in admission order, joins the next turn: what `joins`
+    /// lets, but no message of a person after one of a person that has to wait
+    /// for another turn, whatever surface they came by. Only a queued one that
+    /// may go holds. One retained or uncertain is not in the queue, one given
+    /// again was read in its place already, and what no person wrote neither
+    /// holds nor is held. The turn that runs has a queue of its own
+    /// (`offer_steers`).
+    fn in_order(&self, joins: impl Fn(&Original) -> bool) -> impl FnMut(&&Original) -> bool {
+        let mut held = false;
+        move |o| {
+            let person = o.author.is_human() && self.gate(o) == Gate::Goes;
+            let joins = joins(o) && !(person && held);
+            held |= person && !joins;
+            joins
+        }
     }
 
     /// Who wrote a person's original, where the owner described the paired
@@ -668,7 +777,13 @@ impl Core {
         }
     }
 
-    fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
+    fn start_turn(
+        &mut self,
+        sid: &SessionId,
+        conv: &ConversationId,
+        batch: &[OriginalId],
+        work: &Work,
+    ) {
         // What was queued goes first; the stop hook at its end asks for the
         // goal's continuation, so the core need not resume it. Routine
         // attention leaves a timed wait as it was (#1823): the hook's request
@@ -692,8 +807,9 @@ impl Core {
         let closed = first.is_some_and(|o| matches!(self.gate(o), Gate::Again(_)));
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
+        let (of, project) = self.project_for_turn(sid, conv, work);
         let mut inputs = Vec::new();
-        for oid in batch {
+        for (n, oid) in batch.iter().enumerate() {
             let Some(mut o) = self.state.originals.get(oid).cloned() else {
                 continue;
             };
@@ -721,6 +837,9 @@ impl Core {
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
             }
+            if let Some(note) = self.given_before(&o, sid, &batch[n + 1..]) {
+                input.text.push_str(&note);
+            }
             inputs.push(input);
             o.attempts.push(aid);
             self.put_original(o);
@@ -730,6 +849,15 @@ impl Core {
             && let Some(since) = self.wrote_since(batch)
         {
             last.text.push_str(&since);
+        }
+        // What it is worked for, where only its writer may see it (#1784).
+        if work.is_none()
+            && self.config.projects.is_some()
+            && (batch.iter().filter_map(|o| self.state.originals.get(o)))
+                .any(|o| o.author.is_human() && matches!(o.audience, Audience::Human { .. }))
+            && let Some(last) = inputs.last_mut()
+        {
+            last.text.push_str(PRIVATE);
         }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
@@ -759,6 +887,9 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            project: of,
+            unguided: None,
+            project_line: None,
             status_line: None,
             trial,
             for_another: false,
@@ -779,6 +910,7 @@ impl Core {
                 turn: turn_id,
                 inputs,
                 continuity,
+                project,
             },
         );
     }
@@ -811,16 +943,13 @@ impl Core {
     /// The one steer rule (F13): a first-class original for a session with a
     /// running turn is offered through `steer` when the adapter declares it,
     /// whatever its kind or surface. Exposure is recorded before the offer.
+    /// What is written where the turn answers is a queue of its own, in order:
+    /// one that waits for a turn at another place does not hold it.
     fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
         if !self.link(sid).caps().steer {
             return;
         }
-        if self
-            .state
-            .conversations
-            .get(conv)
-            .is_some_and(|c| c.stop.is_some())
-        {
+        if self.stopped(conv) {
             return;
         }
         // Nor into a turn asked to stop: what follows its interruption gets
@@ -876,6 +1005,7 @@ impl Core {
                     && !self.waits_on_failures(o)
                     && o.audience == turn_audience
                     && !self.answered_elsewhere(turn, o)
+                    && self.left_at_revision_of(o, turn)
                     && turn_destination
                         .as_ref()
                         .is_none_or(|(surface, conversation)| {
@@ -915,6 +1045,9 @@ impl Core {
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
             }
+            if let Some(note) = self.given_before(&o, sid, &[]) {
+                input.text.push_str(&note);
+            }
             o.attempts.push(aid);
             let oid = o.id.clone();
             self.put_original(o);
@@ -949,28 +1082,92 @@ impl Core {
             })
             .collect();
         let first = given.iter().copied().min_by_key(|o| admission(o))?;
-        let mut since: Vec<&Original> = (self.state.originals.values())
+        let mut since: Vec<(&Original, &str)> = (self.state.originals.values())
             .filter(|o| o.conversation == first.conversation && o.again.is_none())
             .filter(|o| admission(o) > admission(first) && self.human_authority(o))
             .filter(|o| given.iter().all(|g| g.id != o.id))
+            .map(|o| (o, ""))
             .collect();
-        since.sort_by_key(|o| std::cmp::Reverse(admission(o)));
-        let (mut said, mut size) = (Vec::new(), 0);
-        for o in &since {
-            size += o.text.len();
-            if size > SINCE {
-                said.push("> [earlier or longer ones are left out here]".into());
-                break;
-            }
-            said.push(format!("> {}", o.text.replace('\n', "\n> ")));
-        }
-        said.reverse();
-        (!said.is_empty()).then(|| {
+        quoted(&mut since).map(|said| {
             format!(
-                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{}",
-                said.join("\n\n")
+                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{said}"
             )
         })
+    }
+
+    /// What a person's message that waited is told, by whichever way it is given
+    /// to this session: what came from them after it and was given before it,
+    /// in the running turn too. The harness's own history shows those first, or
+    /// lacks them. `with`: what the same turn gives after it; from the first
+    /// of these that can be told the same, that one is.
+    fn given_before(&self, o: &Original, sid: &SessionId, with: &[OriginalId]) -> Option<String> {
+        if !self.takes_note(o, sid) {
+            return None;
+        }
+        // Where nobody described the paired human, a person is one identifier.
+        let context = self.config.adapter.base_context.as_ref();
+        let described = context.is_some_and(|b| b.human.is_some());
+        let theirs = |l: &Original| self.human_authority(l) && (described || l.author == o.author);
+        let next = (with.iter())
+            .filter_map(|n| self.state.originals.get(n))
+            .find(|n| theirs(n) && self.takes_note(n, sid));
+        let mut later: Vec<(&Original, &str)> = (self.state.originals.values())
+            .filter(|l| l.conversation == o.conversation && l.audience == o.audience)
+            .filter(|l| l.again.is_none() && admission(l) > admission(o) && theirs(l))
+            .filter(|l| next.is_none_or(|n| admission(l) < admission(n)))
+            .filter_map(|l| Some((l, self.was_given(l)?)))
+            .collect();
+        quoted(&mut later).map(|said| {
+            format!(
+                "\n[core: what is quoted here, oldest first, came from the same person after this message and was given before it. It was read then, except where it says otherwise. It is here so that you know the order, and is no new request. Where it changes what this message asks, follow what came later.]\n{said}"
+            )
+        })
+    }
+
+    /// Whether this message can carry that note. What they forward cannot: it
+    /// is quoted data, where no word is to be followed. One that a pause cut
+    /// was given before those, in the session that has it so.
+    fn takes_note(&self, o: &Original, sid: &SessionId) -> bool {
+        self.human_authority(o)
+            && match self.gate(o) {
+                Gate::Goes => true,
+                Gate::Again(Some(cut)) => {
+                    (self.state.turns.get(&cut)).is_some_and(|t| &t.session != sid)
+                }
+                _ => false,
+            }
+    }
+
+    /// Whether the harness was given this message, and what is to be said of
+    /// it. That it took one is no evidence that its model read it: a steer may
+    /// have been taken unread (#1795), and how a turn that was cut, refused or
+    /// lost stood is not known.
+    fn was_given(&self, o: &Original) -> Option<&'static str> {
+        let (mut given, mut read) = (false, false);
+        for a in o.attempts.iter().filter_map(|a| self.state.attempts.get(a)) {
+            if matches!(a.state, AttemptState::Pending | AttemptState::NotSent) {
+                continue;
+            }
+            given = true;
+            let Some(turn) = self.state.turns.get(&a.turn) else {
+                continue;
+            };
+            let took = a.state == AttemptState::Incorporated && !turn.unread.contains(&o.id);
+            let whole = match &turn.state {
+                TurnState::Running => true,
+                TurnState::Finished { result, .. } => {
+                    matches!(result, TurnResult::Completed { .. })
+                }
+                _ => false,
+            };
+            read |= took && whole || turn.heard.iter().any(|(h, _)| h == &o.id);
+        }
+        match &o.phase {
+            _ if !given => None,
+            Phase::Queued | Phase::RetainedUnsent { .. } => Some(COMES_AGAIN),
+            _ if read => Some(""),
+            _ => Some(NOT_KNOWN_READ),
+        }
     }
 
     /// Whether a running turn serves an internal item answered elsewhere
@@ -1007,8 +1204,7 @@ impl Core {
         {
             return;
         }
-        let stopped = self.state.conversations.get(conv);
-        if stopped.is_none_or(|c| c.stop.is_some()) || self.held(conv, sid) {
+        if self.stopped(conv) || self.held(conv, sid) {
             return;
         }
         if !self.may_rest(conv, &turn.id) {
@@ -1123,6 +1319,15 @@ impl Core {
         covers: Vec<OriginalId>,
         text: String,
     ) -> bool {
+        if let Some(project) = self
+            .project_of(conversation)
+            .filter(|_| self.state.is_child(conversation))
+        {
+            // Nobody writes to it: what a person is told of it is told where
+            // they are.
+            let parent = self.address_of(conversation);
+            return self.notice_home(&parent, Vec::new(), format!("[Project {project}] {text}"));
+        }
         let private = covers
             .iter()
             .filter_map(|o| self.state.originals.get(o))
@@ -1135,88 +1340,13 @@ impl Core {
         true
     }
 
-    /// Queues a core notice to an address. `conversation`: the one it is
-    /// about, so that a handover waits for it (it may cover no original).
-    /// About given originals, it is for their audience (one per turn), so a
-    /// private one stays private. An item between conversations has no human
-    /// audience of its own. One longer than a message of its surface holds is
-    /// written as ordered parts, as a turn's text is: it is always deliverable.
-    #[allow(clippy::needless_pass_by_value)] // each caller hands over what it made for it
-    pub(crate) fn notice(
-        &mut self,
-        conversation: Option<&ConversationId>,
-        address: ReturnAddress,
-        covers: Vec<OriginalId>,
-        text: String,
-    ) -> Vec<DeliveryId> {
-        let texts = match address.surface.text_limit() {
-            Some(limit) => crate::segment::segments(&text, limit),
-            None => vec![text],
-        };
-        let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-        (0..)
-            .zip(texts)
-            .map(|(part, text)| {
-                self.notice_part(conversation, &address, &covers, text, (part, parts))
-            })
-            .collect()
-    }
-
-    fn notice_part(
-        &mut self,
-        conversation: Option<&ConversationId>,
-        address: &ReturnAddress,
-        covers: &[OriginalId],
-        text: String,
-        (part, parts): (u32, u32),
-    ) -> DeliveryId {
-        let id = crate::ids::DeliveryId::new(self.next_id("d"));
-        let internal = address.surface == Surface::Internal;
-        let audience = covers
-            .first()
-            .and_then(|o| self.state.originals.get(o))
-            .map(|o| o.audience.clone())
-            .filter(|a| !matches!(a, Audience::Conversation { .. }))
-            .unwrap_or(Audience::Everyone);
-        self.put_delivery(Delivery {
-            id: id.clone(),
-            conversation: conversation.cloned(),
-            turn: None,
-            covers: covers.to_vec(),
-            destination: address.clone(),
-            audience,
-            part,
-            parts,
-            kind: DeliveryKind::Notice,
-            text,
-            file: None,
-            state: if internal {
-                DeliveryState::Published {
-                    message: None,
-                    at: self.now,
-                }
-            } else {
-                DeliveryState::Pending
-            },
-            created_at: self.now,
-            late: None,
-            said: None,
-            progress: None,
-            quiet: false,
-        });
-        self.emit(EventKind::Delivery {
-            delivery: id.clone(),
-            state: "pending".into(),
-            by: None,
-            reason: None,
-        });
-        id
-    }
-
-    /// Whether a session is one that a worker serves.
+    /// Whether a session is one that a worker serves: a project's
+    /// conversation with nothing to do has none.
     pub(crate) fn has_worker(&self, s: &Session) -> bool {
         let held = Some(super::handover::HANDOVER_HOLD);
+        let conv = self.state.conversations.get(&s.conversation);
         s.state != SessionState::Archived
+            && !conv.is_some_and(|c| self.rests(c))
             && !self.dormant(&s.conversation)
             && self.holds_owned(&s.conversation, held).is_empty()
     }
@@ -1234,10 +1364,7 @@ impl Core {
             .cloned()
             .collect();
         for s in sessions {
-            self.effect(Effect::Start {
-                session: s.id.clone(),
-                harness: s.harness.clone(),
-            });
+            self.start_worker(&s.id);
         }
     }
 }

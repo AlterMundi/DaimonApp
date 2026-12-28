@@ -41,6 +41,7 @@ fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) -> ControllerR
                 question: format!("hop to {to}"),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -370,6 +371,7 @@ fn ask_gamma(scope: ConsultScope) -> ControllerOp {
         question: "and you?".into(),
         scope,
         visibility: Visibility::Private,
+        project: None,
     }
 }
 
@@ -387,6 +389,7 @@ fn an_arbiter_request_limits_every_call_of_the_session() {
         question: "decide".into(),
         scope: ConsultScope::Arbiter,
         visibility: Visibility::Private,
+        project: None,
     };
     opened(&call(&mut s, "c1", &alpha, Some(&asking), to_beta));
     let (turn, _) = s.start(&beta);

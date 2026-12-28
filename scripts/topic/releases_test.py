@@ -404,6 +404,18 @@ class Answers(unittest.TestCase):
                     self.assertEqual(bool(releases.held_until('core-old', self.at)), until)
                 self.assertEqual(self.asked[-1:], [('core-new', 'rollback-check', '--for', 1)] if kept.get('opened') == 'core-new' else [])
 
+    def test_what_is_asked_only_to_tell_it_is_never_asked_to_leave_anything(self):
+        # From 3 on `rollback-check` leaves in the store what the other one needs, if it is not told to look and no more.
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.instead = {('core-new', 'takes-over'): lambda: mock.Mock(returncode=0, stdout='{"ok": true, "state": 3, "error": null}')}
+        self.assertIsNone(releases.held_until('core-old', self.at))
+        with mock.patch.object(serves, 'ctl', lambda *_: 'inactive'), mock.patch.object(releases, 'files', lambda *_: []):
+            serves.look(('t60', self.at))
+        self.assertEqual([a for a in self.asked if a[1] == 'rollback-check'], [('core-new', 'rollback-check', '--for', 1, '--look')])
+        # What opens the other one does ask for it.
+        releases.takes('core-old', self.at, 'core-new')
+        self.assertEqual(self.asked[-1], ('core-new', 'rollback-check', '--for', 1))
+
     def test_a_silence_stops_nothing_however_long_it_is(self):
         # core-new did not open in its tries: core-old is to go on.
         for silent in (('core-old', 'takes-over'), ('core-new', 'rollback-check')):
@@ -625,9 +637,130 @@ class Answers(unittest.TestCase):
         self.open = True
         self.assertIn('core-old serves now', self.use('core-old'))
         # The first decides. The others are asked once it serves, for what `use` says of a pause.
-        self.assertEqual(self.asked, [('core-old', 'takes-over'), ('core-old', 'takes-over'), ('core-new', 'rollback-check', '--for', 1)])
+        self.assertEqual(self.asked, [('core-old', 'takes-over'), ('core-old', 'takes-over'), ('core-new', 'takes-over'), ('core-new', 'rollback-check', '--for', 1)])
         self.instead = {('core-new', 'takes-over'): self.times_out}
         self.assertRegex(self.use('core-new'), '(?s)does not answer.*Nothing changed')
+
+
+class CloseProjects(unittest.TestCase):
+    """`close-projects`: the entry is down first and asked nothing, and what is stopped is started again unless who asked would not be told."""
+
+    def setUp(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.root = pathlib.Path(held.name)
+        self.at = self.root / 'daimon-t60'
+        (self.at / 'core').mkdir(parents=True)
+        (self.at / 'core/core.sqlite').write_text('')
+        self.refused = {'opened': 'core-new', 'ran': 'core-new', 'refused': {'release': 'core-old', 'since': 1, 'why': 'open'}}
+        releases.keep(self.at, self.refused)
+        self.again = 0
+        self.did, self.enabled, self.state, self.ends, self.stops, self.let_go = [], 'enabled', 'down', 0, lambda: None, lambda: 0
+        for of, name, value in ((releases, 'STATE', self.root), (releases, 'state', lambda unit: self.state.get(unit, 'down') if type(self.state) is dict else 'down' if unit.startswith('closing-') else self.state), (releases, 'entry', self.entry), (serves.subprocess, 'run', self.run_)):
+            patch = mock.patch.object(of, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def entry(self, release, what, _, *args, **__):
+        self.did.append((release, what, *args))
+        return mock.Mock(returncode=self.ends, stdout='{"closed": {}}', stderr='why not')
+
+    def run_(self, argv, **_):
+        what = next((a for a in argv if a in ('--again', '--let-go')), argv[2])
+        self.did.append(what)
+        if what == 'stop':
+            self.stops()
+        said = {'is-enabled': self.enabled}.get(what, '')
+        return mock.Mock(returncode=self.let_go() if what == '--let-go' else self.again if what == '--again' else int(not said and what == 'is-enabled'), stdout=said, stderr='' if said else 'Failed to connect to bus')
+
+    def close(self, why='it hangs'):
+        self.did.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                serves.close_projects('t60', why)
+            except SystemExit as e:
+                return f'{out.getvalue()}{e}'
+        return ''
+
+    def test_it_closes_with_the_entry_down_and_starts_it_again(self):
+        self.assertEqual(self.close(), '')
+        self.assertEqual(self.did, ['is-enabled', '--let-go', 'stop', ('core-new', 'close-projects', '--reason', 'it hangs'), '--again'])
+        self.assertEqual(releases.record(self.at), {'opened': 'core-new', 'ran': 'core-new'})
+        self.assertEqual((self.at / 'stopping').read_text(), 'restart\n')  # until it runs: deploy-topic.sh takes it away
+
+    def test_one_that_did_not_close_is_started_as_it_was(self):
+        self.ends = 1
+        self.assertIn('why not', self.close())
+        self.assertEqual((self.did[-1], releases.record(self.at)), ('--again', self.refused))
+
+    def test_one_whose_asker_was_not_told_waits_for_that(self):
+        self.ends = serves.NOT_TOLD
+        self.assertIn('run this again', self.close())
+        self.assertEqual((self.did[-1][1], (self.at / 'stopping').exists()), ('close-projects', False))
+        self.ends = 0
+        self.assertEqual((self.close(), self.did[-1]), ('', '--again'))
+
+    def test_nothing_is_written_under_an_entry_that_is_not_down(self):
+        self.state = 'between'
+        self.assertIn('not down', self.close())
+        self.assertEqual(self.did, ['is-enabled', '--let-go', 'stop', '--again'])
+
+    def test_one_not_seen_to_run_yet_is_said_to_be_closed_and_what_was_said_of_it_stays(self):
+        said = {'silent': {'times': 1, 'no': True, 'why': 'open work', 'told': True}, 'said': {'no': True}}
+        releases.keep(self.at, {**self.refused, **said})
+        self.again = 5
+        self.assertRegex(self.close(), 'its projects were closed.*not seen to run')
+        self.assertEqual(releases.record(self.at), {'opened': 'core-new', 'ran': 'core-new', **said})  # until it is seen open
+
+    def test_a_topic_that_was_closed_stays_so(self):
+        self.enabled = 'disabled'
+        self.assertEqual((self.close(), self.did[-1][1], (self.at / 'stopping').exists()), ('', 'close-projects', False))
+
+    def test_a_setting_that_is_not_known_is_not_disabled(self):
+        for said in ('', 'Failed to get unit file state', 'something-new'):
+            self.enabled = said
+            with self.subTest(said=said):
+                self.assertRegex(self.close(), 'not known.*not stopped')
+                self.assertEqual((self.did, releases.record(self.at), (self.at / 'stopping').exists()), (['is-enabled'], self.refused, False))
+
+    def test_what_a_stop_of_before_left_is_settled_first_or_nothing_is_done(self):
+        owed = self.at / 'stopping'
+        # Its recovery cannot let go of a process: its line stays, byte for byte.
+        owed.write_text('4242 777\nrestart\n')
+        self.let_go = lambda: 1
+        self.assertRegex(self.close(), 'could not be taken away.*not stopped')
+        self.assertEqual((self.did, owed.read_text()), (['is-enabled', '--let-go'], '4242 777\nrestart\n'))
+        # It did not do it and says that it did.
+        self.let_go = lambda: 0
+        self.assertIn('could not be taken away', self.close())
+        self.assertEqual(owed.read_text(), '4242 777\nrestart\n')
+        # What closed it goes on.
+        self.state = {'closing-daimon-t60': 'up'}
+        self.assertIn('has not ended', self.close())
+        self.assertEqual((self.did, owed.read_text()), (['is-enabled'], '4242 777\nrestart\n'))
+        # Settled, and the start that it owed is owed still, whatever its setting is.
+        self.state, self.enabled = 'down', 'disabled'
+        self.let_go = lambda: owed.write_text('restart\n') and 0
+        self.assertEqual((self.close(), self.did[-1], owed.read_text()), ('', '--again', 'restart\n'))
+
+    def test_what_the_entry_wrote_until_it_was_down_counts(self):
+        trying = {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 1, 'tries': 1}}
+        # It opened while it was told to end; or it went back to the one before, which wrote last.
+        for wrote in ({'opened': 'core-new', 'ran': 'core-new'}, {'opened': 'core-old', 'ran': 'core-old', 'refused': {'release': 'core-new', 'since': 1, 'why': 'x'}}):
+            releases.keep(self.at, trying)
+            self.stops = lambda wrote=wrote: releases.keep(self.at, wrote)
+            with self.subTest(wrote=wrote):
+                self.assertEqual(self.close(), '')
+                self.assertEqual([d[0] for d in self.did if type(d) is tuple], [wrote['ran']])
+                self.assertEqual(releases.record(self.at), {'opened': wrote['opened'], 'ran': wrote['ran']})
+
+    def test_it_needs_a_reason_and_the_topic_for_itself(self):
+        self.assertIn('Nothing changed', self.close(' '))
+        with open(self.at / 'switch.lock', 'a') as lock:
+            serves.fcntl.flock(lock, serves.fcntl.LOCK_EX)
+            self.assertIn('Nothing changed', self.close())
+        self.assertEqual(self.did, [])
 
 
 class Use(unittest.TestCase):

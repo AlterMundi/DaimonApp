@@ -2079,6 +2079,7 @@ fn known(config: &Config, settings: Settings) -> Arc<Known> {
         reports: Arc::new(reports),
         settings: Arc::new(settings),
         identity: None,
+        crossing: None,
     })
 }
 
