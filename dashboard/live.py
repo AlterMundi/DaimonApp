@@ -5,11 +5,13 @@ import os
 import struct
 
 
-async def changes(paths, heartbeat=15, subscriptions=None):
+async def changes(paths, heartbeat=15, subscriptions=None, settle=1):
     """Watch owned sources, including SQLite WAL and atomic observer replacement.
 
     Notifications only invalidate a view. Canonical cursors remain in the existing
     presentation API; reconnect always requests catch-up and never submits work.
+    A write is not yet a visible commit: after the last one the first heartbeat
+    comes within settle, for its owner to look at the source once more.
     """
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -57,17 +59,20 @@ async def changes(paths, heartbeat=15, subscriptions=None):
             closers.append(subscribe(lambda channel=channel: loop.call_soon_threadsafe(invalidate, channel)))
         # Watches are installed before initial catch-up, closing the startup gap.
         yield take_changes()
+        settling = True
         while True:
             try:
                 # Python3.11 wait_for may return a concurrent wakeup instead of
                 # propagating external cancellation. Keep the heartbeat in this
                 # task so closing a voice/SSE owner always releases its watch.
-                async with asyncio.timeout(heartbeat):
+                async with asyncio.timeout(min(heartbeat, settle) if settling else heartbeat):
                     await wake.wait()
                 # Collapse a transaction/atomic replacement into one invalidation.
                 await asyncio.sleep(.1)
+                settling = True
                 yield take_changes()
             except asyncio.TimeoutError:
+                settling = False
                 yield set()
     finally:
         for unsubscribe in reversed(closers):

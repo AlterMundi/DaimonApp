@@ -297,24 +297,29 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.headers['x-accel-buffering'],'no')
         self.assertEqual(response.text,'data: {"changes": ["conversation"]}\n\n: keepalive\n\n')
-        # The stream is named only when it has something new, and a lost look at it is made up for.
-        newest=iter([7,7,sqlite3.OperationalError('Synthetic busy store'),8,8])
-        def look():
-            value=next(newest)
-            if isinstance(value,Exception):raise value
-            return value
+        # The stream is named only when it has something new; what a notice came
+        # too early for, or a lost look, is told at the next heartbeat.
+        seen=iter([(1,7),(1,7),(2,7),sqlite3.OperationalError('Synthetic busy store'),(3,8),(3,8),(4,9),(4,9)])
+        class Look:
+            closed=0
+            def __call__(self):
+                value=next(seen)
+                if isinstance(value,Exception):raise value
+                return value
+            def close(self):Look.closed+=1
         async def notices(paths, subscriptions):
-            for _ in range(2):yield {'conversation'}
+            yield {'conversation'}
             yield {'alerts'}
-            yield {'conversation'}
+            for _ in range(2):yield {'conversation'}
+            for _ in range(2):yield set()
             yield set()
             yield set()
-            yield {'conversation'}
-        self.provider.stream_newest=look
+        self.provider.stream_look=Look
         with patch('dashboard.live.changes',notices):
             response=self.client.get('/api/interaction/events')
-        self.assertEqual([json.loads(line[6:])['changes'] for line in response.text.split('\n\n') if line.startswith('data')],
-            [['conversation','stream'],['conversation'],['alerts'],['conversation'],['stream'],['conversation']])
+        self.assertEqual([json.loads(line[6:])['changes'] if line.startswith('data') else line for line in response.text.split('\n\n') if line],
+            [['conversation','stream'],['alerts'],['conversation'],['conversation'],['conversation','stream'],': keepalive',['conversation','stream'],': keepalive'])
+        self.assertEqual(Look.closed,1)
         self.assertEqual(self.provider.resumes,[])
 
     def test_public_live_browser_transport_is_served_as_an_asset(self):
