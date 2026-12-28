@@ -20,12 +20,12 @@
 //! owner gets a receipt. Only a unit that names its record is ever stopped:
 //! where that cannot be told, the daily report is what shows it.
 //!
-//! A wait for a unit and its stop exclude each other in every entry of the
-//! host: [`noted`] and [`commits`] are the two sides of one lock, which is held
-//! for what is read and written on disk and for nothing else. The core takes
-//! it; a look, which asks the core and `systemctl`, holds another ([`held`]).
+//! One look at a time writes the records. A stop reads last whether the lease
+//! was renewed, what each entry waits for and whether all is paused
+//! ([`Looker::may`]). A wait is never refused for it: one that comes in the
+//! instant after that is told why its unit ended ([`why`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,7 +35,6 @@ use daimon_core::Core;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_engine_flag::ConversationKey;
-use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -130,28 +129,23 @@ struct Lease {
     began_at: Timestamp,
     expires_at: Timestamp,
     /// When its time was over, pauses and all. It is not under way again.
-    #[serde(default)]
     ended_at: Option<Timestamp>,
     /// When the owner was told that.
-    #[serde(default)]
     told_at: Option<Timestamp>,
     /// The last look since its time was over, and how much of the grace the
     /// looks saw go by.
-    #[serde(default)]
     looked_at: Option<Timestamp>,
     #[serde(default)]
     grace_used_ms: u64,
     /// When a stop of it was last begun. It decides nothing: each look asks
     /// anew whether it may be stopped.
-    #[serde(default)]
     stopping_at: Option<Timestamp>,
-    /// Its stop goes on: no wait for one of its units is taken. One that an
-    /// entry left so is over once a look sees no stop of it under way.
-    #[serde(default)]
-    stopping: bool,
     /// When its stop was seen to end it.
-    #[serde(default)]
     stopped_at: Option<Timestamp>,
+    /// When the owner got its receipt. The record stays, for who waited for it.
+    closed_at: Option<Timestamp>,
+    /// What kept the last look from deciding: for the daily report.
+    held: Option<String>,
 }
 
 /// What an entry says of itself to the others: a file for each conversation,
@@ -162,7 +156,7 @@ struct Entry {
     /// nothing, of a release that does not, nobody knows what it waited for.
     unit: Option<String>,
     run: Option<String>,
-    /// The units that its open waits are for, each since before it was taken.
+    /// The units that its open waits are for, each from when it was taken.
     waits: BTreeSet<String>,
 }
 
@@ -217,9 +211,10 @@ impl Lease {
         units
     }
 
-    /// Whether a wait that names this unit is for one of its units.
+    /// Whether that name, which may have no suffix, is of one of its units.
     fn is_of(&self, unit: &str) -> bool {
-        let names = |u: String| u == unit || u.strip_suffix(".service") == Some(unit);
+        let names =
+            |u: String| u == unit || u.rsplit_once('.').is_some_and(|(stem, _)| stem == unit);
         self.units().into_iter().any(names)
     }
 
@@ -231,9 +226,7 @@ impl Lease {
             told_at: None,
             looked_at: None,
             grace_used_ms: 0,
-            stopping_at: None,
-            stopping: false,
-            stopped_at: None,
+            held: None,
             ..self.clone()
         };
     }
@@ -299,23 +292,31 @@ impl Lease {
         )
     }
 
+    /// How its stop went; none where none was begun.
+    fn stop(&self) -> Option<String> {
+        let (unit, begun) = (&self.unit, time(self.stopping_at?));
+        Some(match self.stopped_at.map(time) {
+            Some(at) => format!(
+                "The unit {unit} was stopped on {at}: it ended by expiry, as its lease was over on {}",
+                self.over()
+            ),
+            None => format!(
+                "The stop of the unit {unit} by expiry began on {begun}, and nobody saw whether that ended it"
+            ),
+        })
+    }
+
     fn receipt(&self) -> String {
         let why = match self.told_at {
-            Some(at) => format!("You were told on {} and no renewal came", time(at)),
-            None => "This conversation was not being served, so nobody could be asked".into(),
-        };
-        let end = match (self.stopped_at, self.stopping_at) {
-            (None, Some(at)) => format!(
-                "does not run any more. Its stop began on {}, and nobody saw whether that is what ended it",
-                time(at)
-            ),
-            (at, _) => format!("was stopped on {}", at.map_or_else(String::new, time)),
+            Some(at) => format!("You were told on {} and no renewal came. ", time(at)),
+            // Not told, or renewed as its stop was on its way.
+            None if self.stopped_at.is_none() => String::new(),
+            None => "This conversation was not being served, so nobody could be asked. ".into(),
         };
         format!(
-            "[core] The unit {} {end}: its lease ended on {}. Purpose: {}. Owner: this conversation ({}). {why}. \
+            "[core] {}. It does not run any more. Purpose: {}. Owner: this conversation ({}). {why}\
              Its files, output and folders are where they were.",
-            self.unit,
-            self.over(),
+            self.stop().unwrap_or_default(),
             self.purpose,
             self.owner.0,
         )
@@ -536,8 +537,9 @@ fn made(
         looked_at: None,
         grace_used_ms: 0,
         stopping_at: None,
-        stopping: false,
         stopped_at: None,
+        closed_at: None,
+        held: None,
     };
     Some((lease, args))
 }
@@ -607,9 +609,10 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     let owner = std::env::var("DAIMON_CONVERSATION").unwrap_or_default();
     let done = match (dir, args.as_slice()) {
         (None, _) => Err("there are no leases here (DAIMON_LEASES)".to_owned()),
-        (Some(dir), ["list"]) => {
-            all(&dir).map(|all| json!(all.into_iter().map(|(_, l)| l).collect::<Vec<_>>()))
-        }
+        (Some(dir), ["list"]) => leases(&dir).map(|all| {
+            let all = all.iter().map(|(_, l)| l);
+            json!(all.filter(|l| l.closed_at.is_none()).collect::<Vec<_>>())
+        }),
         (Some(dir), ["renew", unit, length @ ..]) if length.len() < 2 => {
             renew(&dir, &owner, unit, length.first().copied())
         }
@@ -635,87 +638,87 @@ fn renew(
     unit: &str,
     want: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let _held = held(dir, LOOKS, Duration::from_secs(30))?
-        .ok_or("a unit is being stopped now: try again in a minute")?;
-    let is = |l: &Lease| {
-        l.unit == unit
-            || l.unit
-                .rsplit_once('.')
-                .is_some_and(|(stem, _)| stem == unit)
+    let mut mine = leases(dir)?;
+    mine.retain(|(_, l)| l.owner.0 == owner && l.is_of(unit));
+    let late = |l: &Lease| {
+        Some(format!(
+            "{}. This renewal came too late: if the unit is needed and does not run, start it again",
+            l.stop()?
+        ))
     };
+    let none = || format!("this conversation has no lease of a unit {unit} that runs");
     // The one that runs: a start that failed, as one with a name that was
     // taken, leaves a record too.
-    let mut found = None;
-    for (file, lease) in all(dir)?.into_iter().rev() {
-        if lease.owner.0 != owner || !is(&lease) {
-            continue;
-        }
-        let units = running(&lease, &file)?;
-        if lease.stopping && units.iter().any(|u| u.stops) {
-            return Err(format!("{unit} is being stopped now"));
-        }
-        if !units.is_empty() {
-            found = Some((file, lease));
-            break;
-        }
-    }
-    let (file, mut lease) = found.ok_or(format!(
-        "this conversation has no lease of a unit {unit} that runs"
-    ))?;
-    let ms = want
+    let runs = |l: &Lease, file: &Path| running(l, file).is_ok_and(|units| !units.is_empty());
+    let mut newest = mine.iter().rev();
+    let Some((file, lease)) = newest.clone().find(|(file, l)| runs(l, file)) else {
+        return Err(newest.find_map(|(_, l)| late(l)).unwrap_or_else(none));
+    };
+    let length_ms = want
         .map_or(Some(lease.length_ms), length)
         .ok_or("give the time as 45m, 8h or 3d")?;
-    lease.renew(Timestamp::now(), ms);
-    write(&file, &lease).map_err(|e| e.to_string())?;
-    Ok(json!({ "unit": lease.unit, "expires": time(lease.expires_at) }))
+    let at = Timestamp::now();
+    write(&file.with_extension("renewal"), &(at, length_ms)).map_err(|e| e.to_string())?;
+    // A stop is written down before its last look at this: one that is not
+    // there now will see it, and one that is there says what it saw.
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now: Lease = read(file)?;
+        let over = now.stopped_at.is_some();
+        if !over && (now.stopping_at.is_none() || now.began_at >= at) {
+            return Ok(json!({ "unit": now.unit, "expires": time(at.plus(length_ms)) }));
+        }
+        if over || Instant::now() > end {
+            return Err(late(&now).unwrap_or_else(none));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
-/// Every record, the oldest first. One that cannot be read is left alone.
-fn all(dir: &Path) -> Result<Vec<(PathBuf, Lease)>, String> {
-    let files = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut found: Vec<(PathBuf, Lease)> = files
-        .flatten()
-        .map(|f| f.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .filter_map(|p| read(&p).map(|l| (p, l)))
-        .collect();
-    found.sort_by_key(|(_, l)| l.made_at);
-    Ok(found)
+/// The JSON files of a directory, or why not all of them are known.
+fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let why = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let files = std::fs::read_dir(dir).map_err(why)?;
+    let files: Result<Vec<_>, _> = files.map(|f| f.map(|f| f.path())).collect();
+    let mut files = files.map_err(why)?;
+    files.retain(|f| f.extension().is_some_and(|e| e == "json"));
+    Ok(files)
 }
 
-fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Option<T> {
-    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+/// Every record that can be read, the oldest first.
+fn leases(dir: &Path) -> Result<Vec<(PathBuf, Lease)>, String> {
+    let all = files(dir)?.into_iter();
+    let mut all: Vec<_> = all.filter_map(|f| lease(&f).ok().map(|l| (f, l))).collect();
+    all.sort_by_key(|(_, l)| l.made_at);
+    Ok(all)
+}
+
+/// A record with the last renewal, which `daimon-lease renew` leaves beside it:
+/// only a look writes the record.
+fn lease(file: &Path) -> Result<Lease, String> {
+    let mut lease: Lease = read(file)?;
+    let renewal = file.with_extension("renewal");
+    if renewal.try_exists().map_err(|e| e.to_string())? {
+        let (at, length_ms) = read(&renewal)?;
+        if at > lease.began_at && lease.stopped_at.is_none() {
+            lease.renew(at, length_ms);
+        }
+    }
+    Ok(lease)
+}
+
+fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, String> {
+    let why = |e: String| format!("{} cannot be read: {e}", file.display());
+    let said = std::fs::read(file).map_err(|e| why(e.to_string()))?;
+    serde_json::from_slice(&said).map_err(|e| why(e.to_string()))
 }
 
 fn write(file: &Path, lease: &impl Serialize) -> std::io::Result<()> {
-    let tmp = file.with_extension("tmp");
+    let tmp = PathBuf::from(format!("{}.tmp", file.display()));
     let mut out = std::fs::File::create(&tmp)?;
     out.write_all(&serde_json::to_vec(lease)?)?;
     out.sync_all()?;
     std::fs::rename(&tmp, file)
-}
-
-/// Who holds this looks at a record, and changes it.
-const LOOKS: &str = "lock";
-/// Who holds this takes a wait or begins a stop. After the other, never before.
-const WAITS: &str = "waits.lock";
-/// The longest that a wait or a stop waits for it: it is held for some files.
-const FILES: Duration = Duration::from_secs(5);
-
-/// One at a time has that lock. None when another had it all this time.
-fn held(dir: &Path, lock: &str, limit: Duration) -> Result<Option<std::fs::File>, String> {
-    let lock = std::fs::File::create(dir.join(lock)).map_err(|e| e.to_string())?;
-    let end = Instant::now() + limit;
-    loop {
-        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(Some(lock)),
-            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < end => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
 }
 
 /// `systemctl --user ARGS`: its output, and whether it succeeded.
@@ -751,8 +754,6 @@ struct Unit {
     /// Which run of that name it is.
     run: String,
     since: String,
-    /// Its stop, or another change of it, goes on.
-    stops: bool,
 }
 
 impl Unit {
@@ -778,9 +779,6 @@ impl Unit {
             name: name.into(),
             run: known("InvocationID"),
             since: known("ActiveEnterTimestampMonotonic"),
-            // The job of one that is starting may be its own start, which
-            // lasts as long as a program that runs once.
-            stops: state == "deactivating" || state == "active" && !known("Job").is_empty(),
         }))
     }
 
@@ -795,8 +793,7 @@ impl Unit {
 
 /// One of the units of a lease, now.
 fn shown(unit: &str, file: &Path) -> Result<Option<Unit>, String> {
-    let what =
-        "--property=ActiveState,Documentation,InvocationID,ActiveEnterTimestampMonotonic,Job";
+    let what = "--property=ActiveState,Documentation,InvocationID,ActiveEnterTimestampMonotonic";
     let (out, done) = systemctl(&["show", what, "--", unit], Duration::from_secs(10))?;
     let out = Some(out).filter(|_| done);
     let out = out.ok_or_else(|| format!("no state of {unit}"))?;
@@ -842,56 +839,49 @@ fn says(file: &Path, waits: BTreeSet<String>) -> std::io::Result<()> {
     let run = std::env::var("INVOCATION_ID").ok();
     let unit = crossing::unit();
     let entry = Entry { unit, run, waits };
-    if read(file).as_ref() == Some(&entry) {
+    if read(file).as_ref() == Ok(&entry) {
         return Ok(());
     }
     file.parent().map_or(Ok(()), std::fs::create_dir_all)?;
     write(file, &entry)
 }
 
-/// Another unit is about to be waited for: noted before that wait is taken. Not
-/// where its stop goes on, nor where either cannot be known.
-fn noted(dir: &Path, file: &Path, unit: &str) -> bool {
-    let done = || -> Result<(), String> {
-        let _held = held(dir, WAITS, FILES)?.ok_or("another entry has the leases")?;
-        if let Some((_, lease)) = (all(dir)?.iter()).find(|(_, l)| l.stopping && l.is_of(unit)) {
-            return Err(format!("the stop of {} goes on", lease.unit));
-        }
-        let mut entry: Entry = read(file).ok_or("what this entry says cannot be read")?;
-        if entry.waits.insert(unit.to_owned()) {
-            write(file, &entry).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    };
-    done()
-        .inspect_err(|e| eprintln!("daimon-entry: no wait for {unit}: {e}"))
-        .is_ok()
+/// Why a unit that somebody waits for since then ended, where its lease says
+/// it: its stop went on then, or came later.
+fn why(dir: &Path, unit: &str, since: Timestamp) -> Option<String> {
+    let all = leases(dir).ok()?.into_iter().map(|(_, l)| l);
+    let then = |l: &Lease| l.stopped_at.or(l.closed_at).is_none_or(|at| at >= since);
+    all.filter(|l| l.is_of(unit) && then(l))
+        .find_map(|l| l.stop())
 }
 
-/// The stop of a unit begins, unless somebody waits for it: false. From here no
-/// wait for it is taken.
-fn commits(dir: &Path, file: &Path, lease: &mut Lease, now: Timestamp) -> Result<bool, String> {
-    let _held = held(dir, WAITS, FILES)?.ok_or("another entry has the waits")?;
-    if entries(dir)?.values().any(|e| e.waits_for(lease)) {
-        return Ok(false);
-    }
-    lease.stopping_at = Some(now);
-    lease.stopping = true;
-    write(file, lease).map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-/// Before the core is served: what it waits for is known to the entries that
-/// look at the leases, from before it takes any wait until that is over.
+/// Before the core is served: who waits for a unit reads why it ended.
 pub(crate) fn before_serving(core: &mut Core, config: &Config) {
-    let Some(Shims { records, entry, .. }) = Shims::of(config) else {
+    if let Some(Shims { records, .. }) = Shims::of(config) {
+        core.ask_why_a_unit_ended(Box::new(move |unit, since| why(&records, unit, since)));
+    }
+}
+
+/// Says to the other entries what the core waits for: as it starts, as soon as
+/// it took a wait, and once that is over.
+pub(crate) fn publishes(handle: &HostHandle, config: &Config) {
+    let shims = Shims::of(config).zip(call(handle, |core, _| core.wake()));
+    let Some((Shims { records, entry, .. }, wake)) = shims else {
         return;
     };
     let file = entry_file(&records, &entry);
-    if let Err(e) = says(&file, core.awaited_units()) {
-        eprintln!("daimon-entry: what is waited for was not noted beside the leases: {e}");
+    loop {
+        let seen = wake.seen();
+        let Some(waits) = call(handle, |core, _| core.awaited_units()) else {
+            return;
+        };
+        if let Err(e) = says(&file, waits) {
+            eprintln!("daimon-entry: what is waited for was not noted beside the leases: {e}");
+        }
+        // Not at each step of a turn.
+        std::thread::sleep(Duration::from_millis(200));
+        wake.wait(seen, Duration::from_millis(MINUTE));
     }
-    core.before_unit_wait(Box::new(move |unit| noted(&records, &file, unit)));
 }
 
 /// Who looks.
@@ -906,50 +896,39 @@ const AWAY: &str = "the core did not answer";
 
 /// One look at every lease of the host.
 pub(crate) fn sweep(handle: &HostHandle, config: &Config, flag: &Flag) {
-    let Some(Shims { records, entry, .. }) = Shims::of(config).filter(|s| s.records.is_dir())
-    else {
+    let Some(Shims { records, .. }) = Shims::of(config).filter(|s| s.records.is_dir()) else {
         return;
     };
-    let file = entry_file(&records, &entry);
-    // In the core's thread, as each wait that it takes.
-    let said = call(handle, move |core, _| says(&file, core.awaited_units()));
-    let said = said.map(|said| said.map_err(|e| e.to_string()));
     let looker = Looker {
         handle,
         flag,
         dir: &records,
         grace: config.unit_grace_ms,
     };
-    let all = said
-        .unwrap_or(Err(AWAY.into()))
-        .and_then(|()| all(&records));
-    let files = match all {
-        Ok(all) => all.into_iter().map(|(file, _)| file),
+    let files = match files(&records) {
+        Ok(files) => files,
         Err(e) => return eprintln!("daimon-entry: the leases of units were not looked at: {e}"),
     };
     for file in files {
-        // One that another holds, or that went meanwhile, is for the next look.
-        let done =
-            held(&records, LOOKS, Duration::ZERO).and_then(|held| match held.zip(read(&file)) {
-                Some((_held, lease)) => looker.one(&file, lease),
-                None => Ok(()),
-            });
-        if let Err(e) = done {
+        // One that another looks at, or that went meanwhile, is for the next.
+        let lock = std::fs::File::create(records.join("lock"));
+        if !lock.as_ref().is_ok_and(|l| l.try_lock().is_ok()) || !file.exists() {
+            continue;
+        }
+        if let Err(e) = lease(&file).and_then(|lease| looker.one(&file, lease)) {
             eprintln!("daimon-entry: a unit's lease waits for the next look: {e}");
+            // One that cannot be read itself says it as it is.
+            let held = Some(e);
+            let _ = read(&file).map(|lease| write(&file, &Lease { held, ..lease }));
         }
     }
 }
 
 /// The entries of the host by their file. One that cannot be read may wait for
 /// anything.
-fn entries(dir: &Path) -> Result<BTreeMap<PathBuf, Entry>, String> {
-    let dir = dir.join("entries");
-    let files = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let files = files.map(|f| f.map(|f| f.path()).map_err(|e| e.to_string()));
-    files
-        .filter(|f| (f.as_ref()).map_or(true, |f| f.extension().is_some_and(|e| e == "json")))
-        .map(|f| f.and_then(|f| Ok((f.clone(), read(&f).ok_or(format!("{}", f.display()))?))))
-        .collect()
+fn entries(dir: &Path) -> Result<Vec<Entry>, String> {
+    let files = files(&dir.join("entries"))?;
+    files.iter().map(|f| read(f)).collect()
 }
 
 /// How long everything stood paused for the owner of a lease until now: since
@@ -973,9 +952,9 @@ impl Looker<'_> {
         let mine =
             call(self.handle, move |core, _| core.serves_conversation(&owner)).ok_or(AWAY)?;
         let entries = entries(self.dir)?;
-        let owns = entries.get(&entry_file(self.dir, lease.entry.as_str()));
+        let owns = || read(&entry_file(self.dir, lease.entry.as_str()));
         let late = lease.ended_at.is_some() || Timestamp::now() >= lease.expires_at;
-        let down = !mine && late && owns.is_some_and(Entry::is_down);
+        let down = !mine && late && owns().is_ok_and(|e: Entry| e.is_down());
         let running = running(lease, file)?;
         let now = Timestamp::now();
         let (stood, stood_look, paused) = stood(self.flag, lease, now)?;
@@ -983,7 +962,7 @@ impl Looker<'_> {
             runs: !running.is_empty(),
             mine,
             down,
-            waited: entries.values().any(|e| e.waits_for(lease)),
+            waited: entries.iter().any(|e| e.waits_for(lease)),
             paused,
             stood,
             stood_look,
@@ -992,14 +971,21 @@ impl Looker<'_> {
     }
 
     fn one(&self, file: &Path, mut lease: Lease) -> Result<(), String> {
+        let forget = || {
+            let _ = std::fs::remove_file(file.with_extension("renewal"));
+            std::fs::remove_file(file).map_err(|e| e.to_string())
+        };
+        if let Some(at) = lease.closed_at {
+            let old = Timestamp::now() >= at.plus(KEPT);
+            return if old { forget() } else { Ok(()) };
+        }
         let (now, seen, units) = self.sees(file, &lease)?;
         let save = |lease: &Lease| write(file, lease).map_err(|e| e.to_string());
-        if lease.stopping {
-            // Whoever began it left it: this look has the lock.
-            if units.iter().any(|u| u.stops) {
-                return Ok(());
-            }
-            lease.stopping = false;
+        // One that an entry left to a `systemctl` that lives on: not for ever.
+        lease.stopping_at = (lease.stopping_at).filter(|at| !seen.runs || now < at.plus(HOUR));
+        lease.held = lease.held.filter(|_| lease.stopping_at.is_some());
+        // Also with the renewal that was beside it, for who reads it.
+        if read(file).as_ref() != Ok(&lease) {
             save(&lease)?;
         }
         match lease.look(now, self.grace, &seen) {
@@ -1011,79 +997,86 @@ impl Looker<'_> {
                 self.tell(file, &lease, lease.notice(self.grace), true, &what)?;
                 save(&lease)
             }
-            Step::Stop => {
-                save(&lease)?;
-                self.stop(file, lease)
-            }
-            Step::Receipt => self.receipt(file, &lease),
-            Step::Forget => std::fs::remove_file(file).map_err(|e| e.to_string()),
+            Step::Stop => self.stop(file, lease, seen.mine, &units),
+            Step::Receipt => self.receipt(file, lease),
+            Step::Forget => forget(),
         }
     }
 
-    fn stop(&self, file: &Path, mut lease: Lease) -> Result<(), String> {
-        // All of it asked again: a wait or a pause may have come, and the name
-        // may be another unit's by now.
-        let (now, seen, units) = self.sees(file, &lease)?;
-        if lease.clone().look(now, self.grace, &seen) != Step::Stop {
-            return Ok(());
-        }
+    /// The only place where a unit is stopped. Each of the lease in its turn:
+    /// what is slow to answer first, then what may have changed meanwhile, all
+    /// of it files, and then the stop.
+    fn stop(
+        &self,
+        file: &Path,
+        mut lease: Lease,
+        mine: bool,
+        units: &[Unit],
+    ) -> Result<(), String> {
         let save = |lease: &Lease| write(file, lease).map_err(|e| e.to_string());
-        let before = lease.clone();
-        if !commits(self.dir, file, &mut lease, now)? {
-            lease.renew(now, lease.length_ms);
-            return save(&lease);
-        }
-        let (mut asked, mut done, mut why) = (false, true, None);
+        let before = lease.stopping_at.replace(Timestamp::now());
+        save(&lease)?;
+        let (mut asked, mut done, mut may) = (false, true, Ok(true));
         for unit in units {
-            match self.still(file, &lease, &unit) {
-                Ok(()) => {
-                    asked = true;
-                    // Nothing comes between that look and this.
-                    done &= systemctl(&["stop", "--", &unit.name], Duration::from_secs(120))?.1;
-                }
-                Err(e) => why = Some(format!("{} was not stopped: {e}", unit.name)),
+            let still = shown(&unit.name, file).map(|now| now.is_some_and(|now| now.same(unit)));
+            if still == Ok(false) {
+                continue; // It ended, or another has its name by now.
             }
+            may = still.and_then(|_| self.may(file, &mut lease));
+            if may != Ok(true) {
+                break;
+            }
+            asked = true;
+            done &= systemctl(&["stop", "--", &unit.name], Duration::from_secs(120))?.1;
         }
         if !asked {
-            save(&before)?;
-            return why.map_or(Ok(()), Err);
+            // A record that is not what was read is left as it is.
+            lease.stopping_at = before;
+            read::<Lease>(file).and_then(|_| save(&lease))?;
+            return may.map(|_| ());
         }
         let left = running(&lease, file)?;
-        lease.stopping = left.iter().any(|u| u.stops);
         if left.is_empty() && done {
             lease.stopped_at = Some(Timestamp::now());
         }
         save(&lease)?;
         if !left.is_empty() {
-            let why = why.unwrap_or_else(|| "it still runs after its stop".into());
-            return Err(format!("{}: {why}", lease.unit));
+            return may.and(Err(format!("{} still runs after its stop", lease.unit)));
         }
-        if !done {
-            return Err(format!("{} is gone, and its stop failed", lease.unit));
-        }
-        if seen.mine {
-            self.receipt(file, &lease)?;
-        }
-        Ok(())
-    }
-
-    /// Whether this unit may be stopped at this moment: nothing is paused, and
-    /// it is the very run that was looked at. What was seen of it before the
-    /// others were asked, or stopped, is not enough.
-    fn still(&self, file: &Path, lease: &Lease, unit: &Unit) -> Result<(), String> {
-        if stood(self.flag, lease, Timestamp::now())?.2 {
-            return Err("everything is paused".into());
-        }
-        match shown(&unit.name, file)? {
-            Some(now) if now.same(unit) && !now.stops => Ok(()),
-            _ => Err("it is not the run that was looked at".into()),
+        if mine {
+            self.receipt(file, lease)
+        } else {
+            Ok(())
         }
     }
 
-    fn receipt(&self, file: &Path, lease: &Lease) -> Result<(), String> {
-        let wakes = lease.told_at.is_none();
-        self.tell(file, lease, lease.receipt(), wakes, "receipt")?;
-        std::fs::remove_file(file).map_err(|e| e.to_string())
+    /// The last word before a stop, of files alone: nothing that was not there
+    /// as the look began, and nothing that cannot be read whole. A renewal and
+    /// a wait that came meanwhile are kept.
+    fn may(&self, file: &Path, was: &mut Lease) -> Result<bool, String> {
+        let lease = lease(file)?;
+        if lease.began_at != was.began_at {
+            *was = lease;
+            return Ok(false);
+        }
+        let waited = entries(self.dir)?.iter().any(|e| e.waits_for(&lease));
+        let now = Timestamp::now();
+        if waited {
+            was.renew(now, lease.length_ms);
+        }
+        Ok(!waited && !stood(self.flag, &lease, now)?.2)
+    }
+
+    fn receipt(&self, file: &Path, mut lease: Lease) -> Result<(), String> {
+        self.tell(
+            file,
+            &lease,
+            lease.receipt(),
+            lease.told_at.is_none(),
+            "receipt",
+        )?;
+        lease.closed_at = Some(Timestamp::now());
+        write(file, &lease).map_err(|e| e.to_string())
     }
 
     /// Says it to the owner once, whatever is written down after it.

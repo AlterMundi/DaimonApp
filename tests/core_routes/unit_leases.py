@@ -34,12 +34,24 @@ Z13. an entry died with a stop begun: what it finds gone gets no receipt of a
     stop that was seen; what runs and is waited for goes on.
 Z14. a second start with a name that is taken fails, and a renewal is of the
     unit that runs; with none, it fails.
-Z15. a wait that another Topic takes after a look decided the stop, and before
-    the stop begins: the unit is renewed, and no stop is asked for.
-Z16. a wait that comes once the stop has begun, of another Topic or of the owner,
-    is refused at once and says so; the unit stops.
+Z15. a stop is about to be sent, and another Topic begins to wait for the unit:
+    nothing stops it, and that same look renews it.
+Z16. a wait that comes once the stop was sent is taken, in any Topic, and who
+    waits reads that the unit ended by expiry, with the hour.
 Z17. while the service of a timer is looked at, somebody puts another timer in
     its place with the same name: that one is not stopped.
+Z18. the entry dies with its stop in the hands of a `systemctl` that lives on, or
+    before it sent one. A wait is taken meanwhile. In the first case who waits
+    and the owner are told; in the second the unit goes on.
+Z19. what cannot be read whole (the record, what an entry waits for, the pauses)
+    stops nothing, refuses nothing, and the daily probe says it until it can.
+Z20. everything is paused while the last question before a stop is answered:
+    nothing is stopped.
+Z21. a wait for a service that was there is taken while a timer put on it is
+    stopped, and goes on after.
+Z22. a wait that is refused leaves nothing: no file, no renewal.
+Z23. a renewal before the last look at the records counts; one that comes later
+    fails, and names the stop and its hour.
 
 usage: unit_leases.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -58,11 +70,12 @@ import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'scripts'))
 import own_manager  # noqa: E402
 from harness import run  # noqa: E402
 from j_files import BIN, wait  # noqa: E402
 from routes import entry_adapter  # noqa: E402
-from topic_rows import given, settled, topic  # noqa: E402
+from topic_rows import given, history, settled, topic  # noqa: E402
 
 SHIMS = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'units'
 
@@ -115,8 +128,14 @@ class Host:
         """What the entry of that Topic says of itself."""
         return json.loads((self.records / 'entries' / f'{x.key.replace(":", "_")}.json').read_text())
 
-    def leases(self):
-        return [json.loads(p.read_text()) for p in self.records.glob('*.json')]
+    def leases(self, over=False):
+        """Those of units that nobody stopped; or, over, those with a receipt."""
+        found = [json.loads(p.read_text()) for p in self.records.glob('*.json')]
+        return [lease for lease in found if bool(lease.get('closed_at')) == over]
+
+    def record(self, unit):
+        [path] = [p for p in self.records.glob('*.json') if json.loads(p.read_text())['unit'] == unit]
+        return path
 
     def lease(self, unit):
         found = [lease for lease in self.leases() if lease['unit'] == unit]
@@ -127,7 +146,7 @@ class Host:
         """The record of that unit, to change while no entry looks at it."""
         with open(self.records / 'lock', 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            [path] = [p for p in self.records.glob('*.json') if json.loads(p.read_text())['unit'] == unit]
+            path = self.record(unit)
             lease = json.loads(path.read_text())
             yield lease
             path.write_text(json.dumps(lease))
@@ -198,49 +217,196 @@ class Asked:
         return [line for line in (self.at / 'asked').read_text().splitlines() if line.startswith('--user stop ')]
 
 
+LAST = 2  # the question about a unit that comes right before its stop
+SELDOM = {'lease_check_ms': 3_600_000}
+
+
+def bench(h, x, name, before='systemd-run'):
+    unit = f'{h.tag}-{name}.service'
+    h.shell(x, f'{before} --user --collect --unit={unit} sleep 300')
+    return unit
+
+
+def waits_for(h, topic, unit):
+    """The model registers it: taken, and soon known to the others."""
+    topic.say(f'Wait for it [fixture:worker=bench|unit:{unit},reply=WAITING]')
+    wait('its wait', lambda: topic.texts('WAITING') and h.entry(topic)['waits'] == [unit], 40)
+    assert not topic.texts('refused'), topic.texts('refused')
+
+
+def probe(h):
+    """What the daily probe says of the records."""
+    import live_probes
+    return live_probes.reaper_health({'dir': str(h.records)})
+
+
 def wait_wins():
-    with Host() as h, Asked(h) as asked, h.topic('codex') as x, h.topic('codex', thread=9, lease_check_ms=3_600_000) as other:
-        unit = f'{h.tag}-wanted.service'
-        h.shell(x, f'systemd-run --user --collect --unit={unit} sleep 300')
-        asked.holds(unit, 2, 'show', unit)  # the first decides the stop, and this one looks again
-        other.say(f'Wait for it [fixture:worker=bench|unit:{unit},reply=WAITING]')
-        wait('its wait', lambda: other.texts('WAITING') and h.entry(other)['waits'] == [unit])
-        assert not other.texts('refused'), other.texts('refused')
+    with Host() as h, Asked(h) as asked, h.topic('codex', lease_check_ms=6000) as x, h.topic('codex', thread=9, **SELDOM) as other:
+        unit = bench(h, x, 'wanted')
+        asked.holds(unit, LAST, 'show', unit)
+        waits_for(h, other, unit)
         asked.goes_on()
-        wait('its renewal', lambda: h.lease(unit)['expires_at'] > time.time() * 1000, 40)
-        time.sleep(3)
-        assert active(unit) and asked.stops() == [] and not h.lease(unit)['stopping'], asked.stops()
+        wait('its renewal by that same look', lambda: h.lease(unit)['expires_at'] > time.time() * 1000, 3)
+        time.sleep(8)
+        assert active(unit) and asked.stops() == [] and h.lease(unit)['stopping_at'] is None, asked.stops()
 
 
 def stop_wins():
-    with Host() as h, Asked(h) as asked, h.topic('codex') as x, h.topic('codex', thread=9, lease_check_ms=3_600_000) as other:
-        unit = f'{h.tag}-late.service'
-        h.shell(x, f'systemd-run --user --collect --unit={unit} sleep 300')
+    with Host() as h, Asked(h) as asked, h.topic('codex') as x, h.topic('codex', thread=9, **SELDOM) as other:
+        unit = bench(h, x, 'late')
         asked.holds(unit, 1, 'stop', unit)
-        assert h.lease(unit)['stopping'] and active(unit)
         for topic in other, x:
-            began = time.time()
-            topic.say(f'Wait for it [fixture:worker=bench|unit:{unit},reply=WAITING]')
-            [said] = wait('that it is refused', lambda t=topic: t.texts('register_worker refused'), 40)
-            assert 'is being stopped now' in said and h.entry(topic)['waits'] == [], said
-            assert time.time() - began < 30 and active(unit), 'the core waited for the stop'
+            waits_for(h, topic, unit)
+        assert active(unit)
         asked.goes_on()
         wait('its receipt', lambda: x.texts(f'The unit {unit} was stopped'), 40)
+        for topic in other, x:
+            wait('why it ended', lambda t=topic: given(t, 'by expiry') == 1, 60)
+            assert any(unit in text and ' UTC' in text for text in history(topic) if 'by expiry' in text)
+            wait('its wait to be over', lambda t=topic: h.entry(t)['waits'] == [])
         assert not active(unit) and h.lease(unit) is None and len(asked.stops()) == 1, asked.stops()
+        assert 'too late' in h.shell(x, f'daimon-lease renew {unit} 1h 2>&1')
+
+
+def dies_with_its_stop_sent():
+    with Host() as h, Asked(h) as asked, h.topic('codex') as x, h.topic('codex', thread=9, **SELDOM) as other:
+        unit = bench(h, x, 'orphan')
+        asked.holds(unit, 1, 'stop', unit)
+        x.entry.kill()
+        x.entry.wait(10)
+        waits_for(h, other, unit)
+        x.start()
+        wait('its renewal', lambda: h.lease(unit)['expires_at'] > time.time() * 1000, 40)
+        assert active(unit) and len(asked.stops()) == 1, asked.stops()
+        asked.goes_on()
+        wait('its end', lambda: not active(unit), 40)
+        wait('why it ended', lambda: given(other, 'by expiry') == 1, 60)
+        [receipt] = wait('the receipt', lambda: x.texts(f'The stop of the unit {unit}'), 40)
+        assert 'nobody saw' in receipt and ' UTC' in receipt, receipt
+        time.sleep(2)
+        assert len(x.texts(f'the unit {unit}')) == 1 and h.lease(unit) is None and len(asked.stops()) == 1
+
+
+def dies_before_its_stop():
+    with Host() as h, Asked(h) as asked, h.topic('codex') as x, h.topic('codex', thread=9, **SELDOM) as other:
+        unit = bench(h, x, 'cut')
+        asked.holds(unit, LAST, 'show', unit)
+        x.entry.kill()
+        x.entry.wait(10)
+        waits_for(h, other, unit)
+        asked.goes_on()
+        x.start()
+        wait('its renewal', lambda: h.lease(unit)['expires_at'] > time.time() * 1000, 40)
+        time.sleep(4)
+        assert active(unit) and asked.stops() == [] and not x.texts('does not run') and given(other, 'by expiry') == 0
+
+
+def unreadable():
+    with Host() as h, Asked(h) as asked, h.topic('codex') as x, h.topic('codex', thread=9, **SELDOM) as other:
+        unit, apart = bench(h, x, 'unread'), bench(h, x, 'apart')
+        assert probe(h)[0], probe(h)
+        # Its own record, while the last question is answered.
+        path = h.record(unit)
+        asked.holds(unit, LAST, 'show', unit)
+        said = path.read_text()
+        path.write_text(said[:40])
+        asked.goes_on()
+        time.sleep(3)
+        ok, detail = probe(h)
+        assert active(unit) and asked.stops() == [], 'stopped with a record that cannot be read'
+        assert not ok and path.name in detail, detail
+        # What another entry waits for. No other unit's record is needed to know it.
+        entries = h.records / 'entries'
+        (entries / 'gone.json').write_text('{')
+        path.write_text(said)
+        wait('that it is held', lambda: 'gone.json' in (h.lease(unit)['held'] or ''), 40)
+        time.sleep(2)
+        ok, detail = probe(h)
+        assert active(unit) and asked.stops() == [] and not ok and unit in detail and 'gone.json' in detail, detail
+        waits_for(h, other, apart)
+        # The pauses.
+        with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db, db:
+            db.execute('ALTER TABLE pauses RENAME TO away')
+        (entries / 'gone.json').unlink()
+        wait('that it is held', lambda: 'pause' in (h.lease(unit)['held'] or ''), 40)
+        assert active(unit) and asked.stops() == [] and not probe(h)[0]
+        with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db, db:
+            db.execute('ALTER TABLE away RENAME TO pauses')
+        # Read whole, it stops; the other goes on.
+        wait('its receipt', lambda: x.texts(f'The unit {unit} was stopped'), 40)
+        wait('that nothing is held', lambda: probe(h)[0], 40)
+        assert active(apart) and len(asked.stops()) == 1, asked.stops()
+
+
+def paused_at_the_last_question():
+    with Host() as h, Asked(h) as asked, h.topic('codex') as x:
+        unit = bench(h, x, 'pausing')
+        asked.holds(unit, LAST, 'show', unit)
+        until = pause_all(x, 12)
+        asked.goes_on()
+        while time.time() < until - 0.5:
+            assert active(unit) and asked.stops() == [], 'stopped in the pause'
+            time.sleep(0.3)
+        wait('its receipt', lambda: x.texts(f'The unit {unit} was stopped'), 40)
+
+
+def service_that_was_there():
+    with Host() as h, Asked(h) as asked, h.topic('codex') as x, h.topic('codex', thread=9, **SELDOM) as other:
+        name = f'{h.tag}-there'
+        subprocess.run(['/usr/bin/systemd-run', '--user', '--collect', f'--unit={name}', 'sleep', '300'], check=True, timeout=30)
+        h.shell(x, f'systemd-run --user --unit={name}.service --on-calendar=yearly')
+        asked.holds(f'{name}.timer', 1, 'stop', f'{name}.timer')
+        waits_for(h, other, f'{name}.service')
+        asked.goes_on()
+        wait('the receipt', lambda: x.texts(f'The unit {name}.timer was stopped'), 40)
+        time.sleep(12)
+        assert active(f'{name}.service') and given(other, 'by expiry') == 0 and h.entry(other)['waits'] == [f'{name}.service']
+        assert asked.stops() == [f'--user stop -- {name}.timer'], asked.stops()
+
+
+def refused_whole():
+    with Host() as h, h.topic('codex', **SELDOM) as x:
+        unit = bench(h, x, 'refused')
+        before = h.lease(unit)
+        x.say(f'Wait for both [fixture:worker=bench|unit:{unit}|no/path,reply=WAITING]')
+        wait('that it is refused', lambda: x.texts('register_worker refused'), 40)
+        time.sleep(1)
+        assert h.entry(x)['waits'] == [] and h.lease(unit) == before
+
+
+def renewed_in_time():
+    with Host() as h, Asked(h) as asked, h.topic('codex') as x:
+        def renewed(unit, held, *hold):
+            asked.holds(unit, *hold, unit)
+            said = h.root / f'{held}-said'
+            h.shell(x, f'(daimon-lease renew {unit} 3d; echo "rc=$?") > {said} 2>&1 &')
+            time.sleep(3)
+            assert 'rc=' not in said.read_text(), said.read_text()
+            asked.goes_on()
+            (asked.at / 'held').unlink()
+            return wait('its answer', lambda: 'rc=' in said.read_text() and said.read_text(), 40)
+        first, second = bench(h, x, 'first'), bench(h, x, 'second')
+        said = renewed(first, 'first', LAST, 'show')
+        assert 'rc=0' in said, said
+        wait('its new time', lambda: h.lease(first)['expires_at'] - h.lease(first)['began_at'] == 3 * 86_400_000)
+        said = renewed(second, 'second', 1, 'stop')
+        assert 'rc=1' in said and 'too late' in said and 'by expiry' in said and ' UTC' in said, said
+        wait('its receipt', lambda: x.texts(f'The unit {second} was stopped'), 40)
+        assert active(first) and not active(second) and len(asked.stops()) == 1, asked.stops()
 
 
 def replaced_by_another():
     with Host() as h, Asked(h) as asked, h.topic('codex') as x:
         name = f'{h.tag}-again'
         h.shell(x, f'systemd-run --user --unit={name} --on-calendar=yearly sleep 300')
-        asked.holds(f'{name}.timer', 2, 'show', f'{name}.service')
+        asked.holds(f'{name}.timer', 1, 'show', f'{name}.service')  # after that about the timer
         systemctl('stop', f'{name}.timer')
         subprocess.run(['/usr/bin/systemd-run', '--user', f'--unit={name}', '--on-calendar=yearly', 'sleep', '300'], check=True, capture_output=True, timeout=30)
         asked.goes_on()
         looks = (asked.at / 'asked').read_text().count(f'{name}.timer')
         wait('more looks', lambda: (asked.at / 'asked').read_text().count(f'{name}.timer') > looks + 4, 40)
         assert active(f'{name}.timer') and asked.stops() == [], asked.stops()
-        assert not h.lease(f'{name}.timer')['stopping'] and not x.texts('was stopped'), h.lease(f'{name}.timer')
+        assert h.lease(f'{name}.timer')['stopping_at'] is None and not x.texts('was stopped'), h.lease(f'{name}.timer')
 
 
 def active(unit):
@@ -488,15 +654,15 @@ systemd-run --user --collect --unit={kept} sleep 300
         for unit in gone, kept:
             with h.changed(unit) as lease:
                 lease.update(expires_at=now - 90_000_000, ended_at=now - 90_000_000, told_at=now - 86_400_000,
-                             looked_at=now - 1000, grace_used_ms=0, stopping_at=now, stopping=True)
+                             looked_at=now - 1000, grace_used_ms=0, stopping_at=now)
         systemctl('stop', gone)
         x.start()
-        [receipt] = wait('the receipt', lambda: x.texts(f'The unit {gone} does not run any more'), 40)
+        [receipt] = wait('the receipt', lambda: x.texts(f'The stop of the unit {gone}'), 40)
         assert 'nobody saw' in receipt and not x.texts('was stopped on'), receipt
-        wait('the look that finds no stop of the other', lambda: not h.lease(kept)['stopping'], 40)
-        x.say(f'Wait for it [fixture:worker=bench|unit:{kept},reply=WAITING]')
-        wait('its renewal', lambda: h.lease(kept)['stopping_at'] is None and h.lease(kept)['expires_at'] > now, 40)
         assert active(kept)
+        x.say(f'Wait for it [fixture:worker=bench|unit:{kept},reply=WAITING]')
+        wait('its renewal', lambda: h.lease(kept)['expires_at'] > now, 40)
+        assert active(kept) and given(x, 'by expiry') == 0
 
 
 def renewed_by_name():
@@ -510,6 +676,7 @@ daimon-lease renew {name} 3d || echo NOT RENEWED
 daimon-lease renew {h.tag}-none 3d || echo NONE
 """)
         assert 'TAKEN' in said and 'NOT RENEWED' not in said and 'NONE' in said, said
+        wait('its new time', lambda: any(lease['began_at'] > lease['made_at'] for lease in h.leases()))
         first, second = sorted(h.leases(), key=lambda lease: lease['made_at'])
         assert (first['length_ms'], first['expires_at'] - first['began_at']) == (86_400_000, 3 * 86_400_000), first
         assert second['expires_at'] - second['made_at'] == 86_400_000, second
@@ -550,6 +717,13 @@ if __name__ == '__main__':
         ('Z12 a stopped Topic begins no turn for its lease, and reads its receipt', stopped_topic),
         ('Z13 a stop that an entry left begun decides nothing, and no receipt says that it was seen', died_with_a_stop_begun),
         ('Z14 a renewal is of the unit that runs, never of a start that failed', renewed_by_name),
-        ('Z15 a wait taken before the stop begins renews the unit, and nothing stops it', wait_wins),
-        ('Z16 a wait that comes once the stop has begun is refused and says so, in any Topic', stop_wins),
-        ('Z17 a unit put in the place of the one that was looked at is not stopped', replaced_by_another)])
+        ('Z15 a wait that comes before the last look at the records renews the unit there, and nothing stops it', wait_wins),
+        ('Z16 a wait that comes after it is taken in any Topic, and reads that the unit ended by expiry and when', stop_wins),
+        ('Z17 a unit put in the place of the one that was looked at is not stopped', replaced_by_another),
+        ('Z18 an entry dies and its stop lives on: who waits and the owner are told', dies_with_its_stop_sent),
+        ('Z18 an entry dies before its stop was sent: who waits keeps the unit', dies_before_its_stop),
+        ('Z19 what cannot be read whole stops nothing and refuses nothing, and the daily probe says it', unreadable),
+        ('Z20 a pause written while the last question is answered stops the stop', paused_at_the_last_question),
+        ('Z21 a wait for a service that was there is taken while a timer put on it is stopped', service_that_was_there),
+        ('Z22 a wait that is refused leaves no file and renews nothing', refused_whole),
+        ('Z23 a renewal counts until the last look at the records, and after it fails with the stop and its hour', renewed_in_time)])

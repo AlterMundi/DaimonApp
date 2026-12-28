@@ -1360,6 +1360,10 @@ fn run(mut config: Config, path: PathBuf) -> Result<(), String> {
         std::thread::spawn(move || reap(&handle, &config, &flag));
     }
     {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || units::publishes(&handle, &config));
+    }
+    {
         let (handle, config, flag, gate) =
             (handle.clone(), config.clone(), flag.clone(), gate.clone());
         let settings = settings.clone();

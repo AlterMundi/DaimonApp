@@ -3486,10 +3486,7 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
         R::NoAuthority => {
             "You can tell them: \"I did not change that goal, because this conversation is not acting on my paired human's words alone; their next message here, in a turn with nobody else's, clears it.\""
         }
-        // The only word that a wait gets for a unit whose stop has begun.
-        R::InvalidArguments => {
-            "Nothing was done. Fix the arguments and call again. If they are right and name a unit of this user, no wait was taken because that unit is being stopped now, as its lease is over (or it could not be known whether it is): look at it in a minute (systemctl --user status UNIT). If it still runs, call again; if it ended and is still needed, start it again."
-        }
+        R::InvalidArguments => "Fix the arguments and call again.",
         R::PrivateMessage => {
             "Only the person who wrote that message may see it, so no other conversation gets it. Answer it here, or ask them to write for everyone what is to go there."
         }

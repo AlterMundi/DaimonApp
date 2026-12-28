@@ -93,12 +93,17 @@ def reaper_health(cfg):
     an entry of the host looks at each every 10 minutes, and stops it once its
     grace is over."""
     late, unread = [], []
-    for path in pathlib.Path(cfg.get('dir') or pathlib.Path.home() / '.local/state/daimon-lease').glob('*.json'):
+    at = pathlib.Path(cfg.get('dir') or pathlib.Path.home() / '.local/state/daimon-lease')
+    for path in (p for p in (at.iterdir() if at.exists() else ()) if p.suffix == '.json'):
         try:
             lease = json.loads(path.read_text())
+            if lease.get('closed_at'):
+                continue  # its owner has the receipt
             seen = lease.get('stopped_at') or max(lease['expires_at'], lease.get('looked_at') or 0)
             over = seen / 1000 + 3600 * cfg.get('overdue_hours', 2)
             unit = lease['unit']
+            if lease.get('held'):
+                unread.append(f"{unit}: {lease['held']}")
         except FileNotFoundError:
             continue  # its unit ended meanwhile
         except (ValueError, KeyError, TypeError):

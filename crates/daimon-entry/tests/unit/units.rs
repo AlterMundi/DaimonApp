@@ -135,7 +135,13 @@ fn it_is_told_once_and_stopped_a_day_later() {
     assert_eq!(l.look(now, GRACE, &gone), Step::Receipt);
     let receipt = l.receipt();
     assert!(!receipt.contains("nobody saw"), "{receipt}");
-    for part in [&l.unit, &l.purpose, "100:8", "no renewal came"] {
+    for part in [
+        &l.unit,
+        &l.purpose,
+        "100:8",
+        "no renewal came",
+        "ended by expiry",
+    ] {
         assert!(receipt.contains(part), "{receipt}");
     }
 }
@@ -178,12 +184,15 @@ fn a_stop_that_was_begun_decides_nothing() {
         ..RUNS
     };
     assert_eq!(l.look(now, GRACE, &waited), Step::Keep);
-    assert_eq!((l.stopping_at, l.expires_at), (None, now.plus(DAY)));
+    assert_eq!((l.expires_at, l.told_at), (now.plus(DAY), None));
+    // The `systemctl` of an entry that ended may end it yet: that is told.
     let gone = Seen {
         runs: false,
         ..RUNS
     };
-    assert_eq!(l.look(now.plus(HOUR), GRACE, &gone), Step::Forget);
+    assert_eq!(l.look(now.plus(HOUR), GRACE, &gone), Step::Receipt);
+    let said = format!("by expiry began on {}, and nobody saw", time(now));
+    assert!(l.receipt().contains(&said), "{}", l.receipt());
 }
 
 #[test]
@@ -211,16 +220,12 @@ fn nobody_stops_what_some_entry_waits_for() {
 }
 
 #[test]
-fn a_wait_is_noted_before_it_is_taken_and_until_it_is_over() {
+fn what_an_entry_waits_for_is_of_the_lease_of_its_unit() {
     let dir = tempfile::tempdir().unwrap();
     let file = entry_file(dir.path(), "100:8");
-    let notes = |unit: &str| noted(dir.path(), &file, unit);
-    // Not where what is there cannot be read.
-    assert!(!notes("a"));
-    says(&file, BTreeSet::from(["a".to_owned()])).unwrap();
-    assert!(notes("b.service") && notes("b.service"));
+    says(&file, ["a", "b.service"].map(Into::into).into()).unwrap();
     let all = entries(dir.path()).unwrap();
-    let [entry] = all.values().collect::<Vec<_>>()[..] else {
+    let [entry] = &all[..] else {
         panic!("{all:?}");
     };
     for (unit, waits) in [("a", true), ("b", true), ("c", false)] {
@@ -236,87 +241,87 @@ fn a_wait_is_noted_before_it_is_taken_and_until_it_is_over() {
     assert!(entries(dir.path()).is_err());
 }
 
-/// Whoever comes first has it, whichever entries they are.
 #[test]
-fn a_wait_and_a_stop_of_a_unit_exclude_each_other() {
+fn a_renewal_is_beside_the_record_and_counts_once() {
     let dir = tempfile::tempdir().unwrap();
-    let waits = entry_file(dir.path(), "100:9");
-    says(&waits, BTreeSet::new()).unwrap();
-    let notes = |unit: &str| noted(dir.path(), &waits, unit);
     let file = dir.path().join("a-1.json");
-    let (mut l, _) = lease("--user --unit=b --on-calendar=yearly true", None).unwrap();
+    let (l, _) = lease("--user true", None).unwrap();
     write(&file, &l).unwrap();
-    // The wait: no stop begins, and nothing says that one did.
-    assert!(notes("b"));
-    assert_eq!(commits(dir.path(), &file, &mut l, NOW), Ok(false));
-    assert_eq!((l.stopping, l.stopping_at), (false, None));
-    assert_eq!(read::<Lease>(&file).as_ref(), Some(&l));
-    // The stop: no wait for any of its units is taken, and one for another is.
-    says(&waits, BTreeSet::new()).unwrap();
-    assert_eq!(commits(dir.path(), &file, &mut l, NOW), Ok(true));
-    assert!(read::<Lease>(&file).unwrap().stopping);
-    for unit in ["b", "b.service", "b.timer"] {
-        assert!(!notes(unit), "{unit}");
-    }
-    assert!(read::<Entry>(&waits).unwrap().waits.is_empty());
-    assert!(notes("c"));
-    l.renew(NOW, HOUR);
+    assert_eq!(super::lease(&file).as_ref(), Ok(&l));
+    let at = NOW.plus(HOUR);
+    write(&file.with_extension("renewal"), &(at, 3 * DAY)).unwrap();
+    // Whatever a look that had read the record before it writes there.
     write(&file, &l).unwrap();
-    assert!(notes("b"));
-    // Neither while the other has the lock, nor where it cannot be known who
-    // waits.
-    says(&waits, BTreeSet::new()).unwrap();
-    std::fs::write(entry_file(dir.path(), "100:7"), "{").unwrap();
-    assert!(commits(dir.path(), &file, &mut l, NOW).is_err());
-    assert!(!read::<Lease>(&file).unwrap().stopping);
+    let mut now = super::lease(&file).unwrap();
+    assert_eq!((now.began_at, now.expires_at), (at, at.plus(3 * DAY)));
+    // What came to the lease since then stays.
+    now.told_at = Some(at.plus(4 * DAY));
+    write(&file, &now).unwrap();
+    assert_eq!(super::lease(&file), Ok(now));
+    // One that came after the stop does not change what the lease was.
+    let stopped = Lease {
+        stopped_at: Some(at),
+        ..l
+    };
+    write(&file, &stopped).unwrap();
+    assert_eq!(super::lease(&file), Ok(stopped));
+    std::fs::write(file.with_extension("renewal"), "{").unwrap();
+    assert!(super::lease(&file).is_err());
+    assert_eq!(files(dir.path()), Ok(vec![file]));
 }
 
-/// Many of both at once: no wait is taken for a unit whose stop began.
 #[test]
-fn a_wait_and_a_stop_at_once_never_both_have_it() {
-    for _ in 0..40 {
-        let dir = tempfile::tempdir().unwrap();
-        let waits = entry_file(dir.path(), "100:9");
-        says(&waits, BTreeSet::new()).unwrap();
-        let file = dir.path().join("a-1.json");
-        let (mut l, _) = lease("--user --unit=b true", None).unwrap();
-        write(&file, &l).unwrap();
-        let (at, there) = (dir.path().to_owned(), waits.clone());
-        let taken = std::thread::spawn(move || noted(&at, &there, "b"));
-        let stops = commits(dir.path(), &file, &mut l, NOW).unwrap();
-        assert_ne!(taken.join().unwrap(), stops);
+fn who_waited_then_reads_why_its_unit_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a-1.json");
+    let (mut l, _) = lease("--user --unit=b true", None).unwrap();
+    let says = |l: &Lease, since| {
+        write(&file, l).unwrap();
+        why(dir.path(), "b.service", since)
+    };
+    assert_eq!(says(&l, NOW), None);
+    let at = NOW.plus(2 * DAY);
+    l.stopping_at = Some(at);
+    // Its stop goes on, or was left to one that nobody follows.
+    let said = says(&l, at.plus(MINUTE)).unwrap();
+    assert!(said.contains(&format!("by expiry began on {}", time(at))));
+    let end = at.plus(2 * MINUTE);
+    (l.stopped_at, l.closed_at) = (Some(end), Some(end));
+    let said = says(&l, at.plus(MINUTE)).unwrap();
+    for part in ["ended by expiry", &time(end), &time(NOW.plus(DAY))] {
+        assert!(said.contains(part), "{said}");
     }
+    // A later unit of that name is another.
+    assert_eq!(says(&l, end.plus(1)), None);
+    assert_eq!(why(dir.path(), "c.service", at), None);
 }
 
 #[test]
 fn only_the_very_run_that_was_looked_at_is_the_same() {
-    let show = |state: &str, record: &str, run: &str, since: &str, job: &str| {
+    let show = |state: &str, record: &str, run: &str, since: &str| {
         let out = format!(
-            "ActiveState={state}\nDocumentation=man:x {record}\nInvocationID={run}\nActiveEnterTimestampMonotonic={since}\n{job}"
+            "ActiveState={state}\nDocumentation=man:x {record}\nInvocationID={run}\nActiveEnterTimestampMonotonic={since}"
         );
         Unit::read("b.timer", &out, "file:/r/a-1.json").unwrap()
     };
     let mine = "file:/r/a-1.json";
-    let was = show("active", mine, "aa", "5", "").unwrap();
+    let was = show("active", mine, "aa", "5").unwrap();
     // One that was starting got to run.
-    let started = show("activating", mine, "aa", "0", "Job=7").unwrap();
-    assert!(was.same(&started) && !started.stops);
+    let started = show("activating", mine, "aa", "0").unwrap();
+    assert!(was.same(&started));
     for other in [("bb", "5"), ("bb", "9"), ("", "5")] {
-        let other = show("active", mine, other.0, other.1, "").unwrap();
+        let other = show("active", mine, other.0, other.1).unwrap();
         assert!(!was.same(&other) && !other.same(&was), "{other:?}");
     }
     // Where no run is named, the instant says it; with neither, nothing does.
-    let at = |since| show("active", mine, "", since, "").unwrap();
+    let at = |since| show("active", mine, "", since).unwrap();
     assert!(at("5").same(&at("5")) && !at("5").same(&at("6")));
     assert!(!at("0").same(&at("0")) && !at("").same(&at("")));
     // Of another record, or of none, or that does not run, it is none.
-    assert_eq!(show("active", "file:/r/a-2.json", "aa", "5", ""), None);
-    assert_eq!(show("active", "", "aa", "5", ""), None);
-    assert_eq!(show("failed", mine, "aa", "5", ""), None);
+    assert_eq!(show("active", "file:/r/a-2.json", "aa", "5"), None);
+    assert_eq!(show("active", "", "aa", "5"), None);
+    assert_eq!(show("failed", mine, "aa", "5"), None);
     assert!(Unit::read("b.timer", "", mine).is_err());
-    for (state, job) in [("deactivating", ""), ("active", "Job=7")] {
-        assert!(show(state, mine, "aa", "5", job).unwrap().stops, "{state}");
-    }
 }
 
 #[test]

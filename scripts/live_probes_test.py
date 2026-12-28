@@ -105,7 +105,9 @@ class Probes(unittest.TestCase):
         lease = {'unit': 'u.service', 'expires_at': now - 30 * hour, 'told_at': None}
         for record, active, ok in ((json.dumps(lease), True, False), (json.dumps(lease), False, True),
                                    (json.dumps({**lease, 'looked_at': now - hour}), True, True),
-                                   (json.dumps({**lease, 'looked_at': now, 'stopped_at': now - 3 * hour}), True, False), ('{', True, False)):
+                                   (json.dumps({**lease, 'looked_at': now, 'stopped_at': now - 3 * hour}), True, False), ('{', True, False),
+                                   (json.dumps({**lease, 'looked_at': now, 'held': 'x.json cannot be read'}), True, False),
+                                   (json.dumps({**lease, 'closed_at': now}), True, True)):
             with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
                     live_probes.subprocess, 'run', return_value=mock.Mock(returncode=0 if active else 3)):
                 (pathlib.Path(tmp) / 'a.json').write_text(record)

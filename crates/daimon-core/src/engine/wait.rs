@@ -50,9 +50,9 @@ use crate::model::{
     TurnResult, Wait, WaitBy, WakeOn,
 };
 
-/// Notes that a unit of the user's manager is about to be waited for; false:
-/// it could not.
-pub type UnitNoted = Box<dyn Fn(&str) -> bool + Send>;
+/// Why a unit of the user's manager that is waited for since then ended, where
+/// whoever ended it says so.
+pub type UnitEnded = Box<dyn Fn(&str, Timestamp) -> Option<String> + Send>;
 
 /// How often a polled condition is checked when the call does not say.
 const EVERY: u64 = 30_000;
@@ -843,10 +843,9 @@ impl Core {
         self.commission_waits();
     }
 
-    /// Whom to tell of each unit of the user's manager before a wait for it is
-    /// taken; one it cannot note is refused.
-    pub fn before_unit_wait(&mut self, note: UnitNoted) {
-        self.unit_noted = Some(note);
+    /// Whom to ask why a unit of the user's manager ended, for who waited for it.
+    pub fn ask_why_a_unit_ended(&mut self, why: UnitEnded) {
+        self.unit_ended = Some(why);
     }
 
     /// The units of the user's manager that an open wait here is for.
@@ -1008,7 +1007,14 @@ impl Core {
             };
             let next = (flight.waiter.clone(), flight.condition);
             match outcome {
-                Ok(Some(evidence)) => {
+                Ok(Some(mut evidence)) => {
+                    let of = wait.conditions().find(|(i, _)| *i == flight.condition);
+                    if let (Some((_, WakeOn::Unit { unit, user: true })), Some(why)) =
+                        (of, &core.unit_ended)
+                        && let Some(why) = why(unit, wait.since)
+                    {
+                        evidence = format!("{evidence}. {why}");
+                    }
                     // A condition that holds is a new result from outside.
                     core.background_ended(conversation);
                     core.condition_met(&flight.waiter, flight.condition, &evidence);
@@ -1167,13 +1173,7 @@ impl Core {
                     at: self.now.plus(after_ms),
                 }
             }
-            WaitCondition::Unit { unit, user } if unit_name(&unit) => {
-                let note = self.unit_noted.as_ref().filter(|_| user);
-                if note.is_some_and(|note| !note(&unit)) {
-                    return None;
-                }
-                WakeOn::Unit { unit, user }
-            }
+            WaitCondition::Unit { unit, user } if unit_name(&unit) => WakeOn::Unit { unit, user },
             WaitCondition::File { path } if plain(&path) && Path::new(&path).is_absolute() => {
                 WakeOn::File { path }
             }

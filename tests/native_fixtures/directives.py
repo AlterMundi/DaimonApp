@@ -29,7 +29,7 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         # input was steered into the turn, and the answer says what the tool
         # said (Claude's face only).
         # worker=LABEL|PATH registers external work whose end is the file PATH
-        # (unit:NAME: that of a unit of the user).
+        # (unit:NAME: that of a unit of the user; |FILE: and also a file).
         # hand_over: with consult, no question: the person's message as it is.
         # steer_hand=TO hands over once an input was steered into the turn and,
         # refused, once more naming the last message it is told of.
@@ -355,9 +355,9 @@ def controller(mcp_spec, d, prompt, refuses=None):
             ok, text = m.tool('record_add', {'title': d['record_add']})
             hook = f'record_add {"ok" if ok else "refused"}: {text}'
         if d.get('worker'):
-            label, path = d['worker'].split('|', 1)
+            label, path, *also = d['worker'].split('|')
             end = {'unit': path[5:], 'user_unit': True} if path.startswith('unit:') else {'file': path}
-            ok, text = m.tool('register_worker', {'label': label, **end, 'every_seconds': 10})
+            ok, text = m.tool('register_worker', {'label': label, **end, 'files': also, 'every_seconds': 10})
             hook = hook if ok else f'register_worker refused: {text}'
         if d.get('topic_goal'):
             topic_goal(m, d['topic_goal'])
