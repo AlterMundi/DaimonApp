@@ -1496,14 +1496,29 @@ struct Link(
     /// What the other release says of projects: 0 it serves them, 1 nothing
     /// yet, 2 it does not.
     std::sync::atomic::AtomicU8,
+    /// Which of the next times it is asked it is not wanted any more, and which
+    /// it has something to wait for: 0, never.
+    [std::sync::atomic::AtomicU32; 2],
 );
+
+impl Link {
+    /// Whether that time has come, of this one of the two.
+    fn changed(&self, which: usize) -> bool {
+        let left = self.2[which].load(std::sync::atomic::Ordering::Relaxed);
+        if left > 1 {
+            self.2[which].store(left - 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        left == 1
+    }
+}
 
 impl daimon_core::Successor for Link {
     fn wanted(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.load(std::sync::atomic::Ordering::Relaxed) && !self.changed(0)
     }
     fn waits(&self) -> Option<String> {
-        None
+        self.changed(1)
+            .then(|| "a file that came is being read".into())
     }
     fn closes(&self) -> bool {
         true
@@ -1758,6 +1773,8 @@ fn each_reads_its_own_record_and_no_other_of_the_family() {
     // for an earlier release.
     let t = s.t();
     s.core.close_projects(t, "a test").unwrap();
+    let t = s.t();
+    s.core.leave_for_earlier(t).unwrap();
     s.drain();
     let db = rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap();
     let count = "SELECT count(*) FROM docs WHERE kind = 'original' AND id LIKE '%!stands'";
@@ -2314,14 +2331,20 @@ fn read_before(path: &Path) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// What whoever opens an earlier release does first, with this one down.
+fn leaves_for_earlier(path: &Path, now: u64) {
+    let mut s = again(path, now);
+    let t = s.t();
+    s.core.leave_for_earlier(t).unwrap();
+}
+
 fn in_main(n: u32, phase: &str) -> (String, String, String) {
     ("s".into(), format!("instruction:{n}"), phase.into())
 }
 
 /// Open work of a project is not rest: it goes on here, named, however long it
 /// takes, and nobody waits for it. Once it ends the conversation crosses,
-/// before the next request, which nobody began: the earlier release has that
-/// one in its queue, and what was answered as settled.
+/// before the next request, which nobody began and which stays of its project.
 #[test]
 fn the_way_back_waits_for_a_project_and_takes_no_other_request() {
     let dir = tempfile::tempdir().unwrap();
@@ -2358,15 +2381,9 @@ fn the_way_back_waits_for_a_project_and_takes_no_other_request() {
     s.advance(10);
     assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
     assert!(waits(&s, &alpha) && waits(&s, &main), "it was begun");
-    let there = [in_main(1, "answered"), in_main(2, "queued")];
-    assert_eq!(read_before(&path), there);
-    assert!(s.core.left_for_earlier() && s.core.project_work(&c("s")).is_empty());
-    // The same request offered again is the one it has.
-    assert_eq!(ask(&mut s, 2, Some("alpha"), "the next one"), two);
-    // This release is wanted again before it left: nothing stands for them,
-    // and what waits is of its project again.
+    assert!(read_before(&path).is_empty() && s.core.projects_begun().is_empty());
+    // This release is wanted again before it left.
     goes(&mut s, &link, None);
-    assert_eq!(read_before(&path), []);
     assert!(waits(&s, &main), "the parent took a project's request");
     assert_eq!(ask(&mut s, 2, Some("alpha"), "the next one"), two);
     let (turn, inputs, project) = begin(&mut s, &alpha);
@@ -2376,10 +2393,12 @@ fn the_way_back_waits_for_a_project_and_takes_no_other_request() {
     assert_eq!(s.outcome_of(&two), "settled");
 }
 
-/// A conversation that works for beta and keeps another for alpha leaves two
-/// requests of alpha for an earlier release: one begun by nobody, whatever
-/// that one wrote, and one that it took.
-fn left_two() -> (
+/// A conversation, which works for beta or for none, is wanted by an earlier
+/// release and has two requests of alpha that nobody began. Nobody was asked
+/// yet whether its harness rests.
+fn two_wait(
+    works: bool,
+) -> (
     tempfile::TempDir,
     Sim,
     [SessionId; 2],
@@ -2391,7 +2410,11 @@ fn left_two() -> (
     let (mut s, first, link) = with_link(&path);
     s.say("s", "words of before");
     s.serve(&first, "said before");
-    let (main, _) = moved(&mut s, &first, "beta");
+    let main = if works {
+        moved(&mut s, &first, "beta").0
+    } else {
+        first
+    };
     ask(&mut s, 1, Some("alpha"), "one");
     let alpha = up(&mut s, "alpha");
     let (turn, ..) = begin(&mut s, &alpha);
@@ -2399,15 +2422,6 @@ fn left_two() -> (
     let waiting = [2, 3].map(|n| ask(&mut s, n, Some("alpha"), &format!("work {n}")));
     call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
     s.complete(&alpha, &turn, "ruled");
-    all_rest(&mut s, &[&main, &alpha]);
-    s.advance(10);
-    assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
-    let there = [
-        in_main(1, "answered"),
-        in_main(2, "queued"),
-        in_main(3, "queued"),
-    ];
-    assert_eq!(read_before(&path), there);
     (dir, s, [main, alpha], link, waiting)
 }
 
@@ -2450,22 +2464,60 @@ fn only_alpha_takes(
     }
 }
 
+/// The way back is cancelled, or something to wait for comes, at whatever point
+/// of the pass that would have it leave: each request is still of its project.
 #[test]
-fn a_way_back_that_is_cancelled_returns_each_request_to_its_project() {
-    let (_dir, mut s, [main, alpha], link, [two, three]) = left_two();
-    goes(&mut s, &link, None);
-    only_alpha_takes(&mut s, &main, &alpha, &[(2, &two), (3, &three)]);
+fn a_way_back_that_changes_in_any_moment_leaves_each_request_to_its_project() {
+    let order = std::sync::atomic::Ordering::Relaxed;
+    for (which, works) in [(0, false), (0, true), (1, false), (1, true)] {
+        let mut at = 1;
+        loop {
+            let (_dir, mut s, [main, alpha], link, [two, three]) = two_wait(works);
+            rests(&mut s, &main, None);
+            assert!(!s.core.leaves() && waits(&s, &main) && waits(&s, &alpha));
+            link.2[which].store(at, order);
+            rests(&mut s, &alpha, None);
+            let came = link.2[which].load(order) == 1;
+            if came {
+                assert!(waits(&s, &main), "{which} at {at}: the parent took it");
+            }
+            link.2[which].store(0, order);
+            goes(&mut s, &link, None);
+            only_alpha_takes(&mut s, &main, &alpha, &[(2, &two), (3, &three)]);
+            if !came {
+                break;
+            }
+            at += 1;
+        }
+        assert!(at > 3, "{which}: it is asked {at} times only");
+    }
 }
 
 /// The same with a stop in between. The earlier release that served meanwhile
 /// writes a request again without what it does not know, and began another one:
-/// that one is not done again.
+/// that one is not done again. Until this one says that it serves again, it
+/// dispatches nothing of what was left there.
 #[test]
 fn a_store_that_served_an_earlier_release_returns_only_what_nobody_began() {
     for took in [false, true] {
-        let (dir, s, _, _, [two, three]) = left_two();
+        let (dir, mut s, [main, alpha], _, [two, three]) = two_wait(true);
+        all_rest(&mut s, &[&main, &alpha]);
+        s.advance(10);
+        assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
+        let now = s.now;
         drop(s);
         let path = dir.path().join("core.sqlite");
+        assert_eq!(read_before(&path), []);
+        let there = [
+            in_main(1, "answered"),
+            in_main(2, "queued"),
+            in_main(3, "queued"),
+        ];
+        // Twice is as once.
+        for _ in 0..2 {
+            leaves_for_earlier(&path, now);
+            assert_eq!(read_before(&path), there);
+        }
         if took {
             let db = rusqlite::Connection::open(&path).unwrap();
             let write = |id: &OriginalId, change: &str| {
@@ -2485,6 +2537,10 @@ fn a_store_that_served_an_earlier_release_returns_only_what_nobody_began() {
             ..with(3)
         };
         let mut s = Sim::with(config, Store::open(&path).unwrap(), caps());
+        s.now = now;
+        s.boot(&main);
+        s.advance(24 * 60 * MINUTE);
+        assert!(s.sent.is_empty(), "{:?}", s.sent);
         let t = s.t();
         s.core.serves_again(t).unwrap();
         s.drain();
@@ -2536,6 +2592,9 @@ fn requests_one_after_another_do_not_hold_the_way_back() {
             *runs = begun(&mut s, sid);
         }
     }
+    let now = s.now;
+    drop(s);
+    leaves_for_earlier(&path, now);
     let there = read_before(&path);
     assert!(there.iter().any(|(_, _, phase)| phase == "queued"));
     assert!(there.iter().all(|(at, _, _)| at == "s"), "{there:?}");
@@ -2576,7 +2635,6 @@ fn not_knowing_what_the_other_release_serves_changes_nothing() {
     s.advance(10);
     all_rest(&mut s, &[&main, &alpha]);
     assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
-    assert!(!s.core.left_for_earlier());
 }
 
 /// A commission of a project that is open crosses to a release that serves
@@ -2631,6 +2689,9 @@ fn a_person_closes_the_work_of_projects_with_the_entry_down() {
     s.now = now;
     assert_eq!(s.core.project_work(&c("s")).len(), 2);
     let t = s.t();
+    let open = s.core.leave_for_earlier(t).unwrap_err();
+    assert!(open.to_string().contains("is not closed"), "{open}");
+    let t = s.t();
     let closed = s.core.close_projects(t, "the new release is down").unwrap();
     assert_eq!(closed.len(), 2, "{closed:?}");
     assert!(s.core.project_work(&c("s")).is_empty());
@@ -2647,6 +2708,12 @@ fn a_person_closes_the_work_of_projects_with_the_entry_down() {
         o.conversation == c("s") && o.text.contains("the new release is down")
     };
     assert_eq!(obs.originals.iter().filter(back).count(), 1);
+    // Again: nothing is left to close.
+    let t = s.t();
+    assert!(s.core.close_projects(t, "again").unwrap().is_empty());
+    let now = s.now;
+    drop(s);
+    leaves_for_earlier(&path, now);
     assert_eq!(
         read_before(&path),
         [in_main(1, "interrupted")].map(|mut r| {
@@ -2654,11 +2721,6 @@ fn a_person_closes_the_work_of_projects_with_the_entry_down() {
             r
         })
     );
-    // Again: nothing is left to close.
-    let t = s.t();
-    assert!(s.core.close_projects(t, "again").unwrap().is_empty());
-    let now = s.now;
-    drop(s);
     let mut s = again(&path, now);
     let t = s.t();
     s.core.serves_again(t).unwrap();

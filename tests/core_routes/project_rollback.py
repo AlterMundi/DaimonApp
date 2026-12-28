@@ -131,6 +131,8 @@ def stopped_there_and_back(old, route):
 
         def release(program_dir):
             stop(judge)
+            if program_dir is old:
+                assert not [b for b in kept.check(judge) if 'kept for one project' in b], kept.check(judge)
             configure(judge, program_dir, route)
             start(judge, program_dir)
 
@@ -143,7 +145,6 @@ def stopped_there_and_back(old, route):
         session = kept.of(judge, 'alpha-net')['id']
         # Stopped here and resumed there: the project serves.
         says('/stop', True)
-        assert not [b for b in kept.check(judge) if 'kept for one project' in b], kept.check(judge)
         release(old)
         says('/resume', False)
         release(now)

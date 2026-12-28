@@ -188,7 +188,8 @@ Going back to a release earlier than #1844 (entry and relay together):
 2. Remove `max_file_bytes` and `incoming_max_bytes` from entry.json (the earlier
    entry refuses them), keeping a copy of the file.
 3. Run `daimon-entry rollback-check $ST/entry.json` from this release. It
-   writes nothing (it reads a private copy of the store) and must answer
+   reads a private copy of the store, writes nothing but what it leaves of the
+   requests of projects for the earlier entry, and must answer
    `{"ok":true,...}`: no original that waits (an uncertain one included)
    carries a kept file, no receipt of this release waits (a file downloaded
    and not yet decided, being written down, or kept), and no media item of

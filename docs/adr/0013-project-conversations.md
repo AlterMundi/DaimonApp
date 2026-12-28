@@ -54,7 +54,9 @@ after review: each round found one more exit that worked it out wrong (#1784,
    run nor answer the work of these conversations, so begun work is not rest:
    the Topic stays on this release, says why and since when, and crosses by
    itself at its first rest, before it takes the next request. What nobody began
-   crosses in the conversation's own queue. What is not known (whether the other
+   is lent to the conversation's own queue only between two processes: whoever
+   opens the earlier release writes the loan with this one down, or does not
+   open it, and this one undoes it before it serves. What is not known (whether the other
    release serves projects, whether something is open) neither stops nor changes
    anything. Work that does not end is closed by a person, for one Topic
    (`daimon-release close-projects`): in the store, with its entry down, so it

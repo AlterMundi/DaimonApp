@@ -37,6 +37,9 @@ X8. a person's message is passed on to a project while this release is tried,
     which then does not open. What was begun is not left behind in silence: the
     Topic does not attend, with its alert, a person closes the work, and the earlier
     one serves. The message is not done again, and what became of it is told.
+X9. what the earlier release needs cannot be written when it is to open: it is
+    not opened, this one goes on and says so, and a request of a project is its
+    own. Once it can, `use` again crosses.
 
 usage: project_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
 """
@@ -393,6 +396,29 @@ def killed_before_it_is_written(route):
         assert len(kept.returns(alpha, 'One')) == 1 and len(given_) == 1, given_
 
 
+def not_left(route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex'), **SETTINGS) as (_, judge, alpha), tempfile.TemporaryDirectory() as root, \
+            Topic(judge, pathlib.Path(root)) as topic:
+        topic.serves('later')
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=One')
+        kept.back(alpha, 'One')
+        session = kept.of(judge, 'alpha-net')['id']
+        with kept.takes_nothing_for_an_earlier_one(topic.at / 'entry'):
+            assert topic.use('earlier', by='later').returncode == 0
+            wait('it is refused', lambda: topic.record().get('refused'), 180)
+            topic.serves('later')
+            kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Two')
+            kept.back(alpha, 'Two')
+        refused = topic.record()
+        assert refused['refused']['release'] == 'earlier' and refused['ran'] == 'later' and not kept.left(judge), refused
+        assert kept.of(judge, 'alpha-net')['id'] == session and topic.health()['current'] == 'earlier', topic.health()
+        assert topic.use('earlier', by='later').returncode == 0
+        topic.serves('earlier')
+        kept.ask(alpha, 'Judge', None, 'report=done:closed+reply=After')
+        kept.back(alpha, 'After')
+        assert [len(kept.returns(alpha, n)) for n in ('One', 'Two', 'After')] == [1] * 3
+
+
 def project_prompts(node):
     return [t for r in records(node) for t in kept.texts(r)]
 
@@ -500,4 +526,5 @@ if __name__ == '__main__':
          ('X6 closed by a person while the ledger takes nothing: it says so, and run again who asked is told once', lambda: not_told_yet('codex')),
          ('X7 killed before the answer of a project is written: it is written once before the earlier one serves', lambda: killed_before_it_is_written('claude-agent-sdk')),
          ('X8 work of a project that a release began while it was tried is not lost in silence, nor done again', lambda: tried_with_a_project('codex')),
+         ('X9 what the earlier one needs cannot be written: it is not opened, and this one goes on', lambda: not_left('claude-agent-sdk')),
          *([('X5 one that does not start and says nothing: the Topic is told once, and is not left stopped', lambda: silent('codex'))] if knows else [])])

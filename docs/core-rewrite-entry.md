@@ -842,10 +842,15 @@ for both and nothing is moved. It does not see the projects' conversations nor
 lose them. So the way back to it is a crossing like the way on: `daimon-release
 use OLDER` asks no more than going forward. What is begun in a project's
 conversation is open work: the Topic stays here, and says why and since when,
-until nothing of it is open. A request that no turn had yet is not that: it
-crosses in the conversation's own queue and is answered there. For each request
-that was served here, the earlier release finds a finished one with its name and
-does not work it twice; those go when this release serves again. Whether the
+until nothing of it is open. A request that no turn had yet is not that: it is
+answered there, from the conversation's own queue. For each request that was
+served here, the earlier release finds a finished one with its name and does not
+work it twice. Both are left for it by this release's `rollback-check --for N`,
+which every launcher asks, with the entry down, before it opens an earlier
+release, also after a kill or a reboot; nothing else writes them. It refuses with
+a live entry, and done twice is as once. Where it fails or gives no answer the
+earlier release is not opened: after its tries this one goes on, and says why.
+This release takes them away before it serves, and dispatches nothing until then. Whether the
 other release serves projects is what it says of itself (`takes-over`, `state`),
 asked only where there is a project's conversation; until it says, nothing is
 held and nothing crosses. Where the entry ended before that rest, the launcher is told

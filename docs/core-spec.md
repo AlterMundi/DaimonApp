@@ -1223,12 +1223,14 @@ its harness's subagents, what it asks and what it registers are of that one.
   (`Core::crossing_waits`), and no other request is begun meanwhile once a
   moment of rest is made for it. Unknown holds nothing and does not cross. They
   are stored under kinds of their own (`project_*`), which an earlier release
-  does not read. The ledger offers it every open request again, so the crossing
-  leaves in the parent, under the same key, a settled stand-in for each request
+  does not read. The ledger offers it every open request again, so whoever
+  opens it first has `Core::leave_for_earlier` leave in the parent, with this
+  release's process down, under the same key, a settled stand-in for each request
   that was served here, which only that release reads, and gives the parent the
-  requests that no turn had. `Core::close_projects` closes, by a person's order
-  and with no harness, all that was begun, with its reason to whoever asked, and
-  leaves the same.
+  requests that no turn had. Nothing else writes them, a core with them there
+  dispatches nothing, and `Core::serves_again` takes them away.
+  `Core::close_projects` closes, by a person's order
+  and with no harness, all that was begun, with its reason to whoever asked.
 
 - The host asks the configured source (`CoreConfig.projects`) for the guide:
   before the turn (`Effect::Look`) and when its result comes back. A result

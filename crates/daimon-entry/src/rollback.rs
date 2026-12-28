@@ -5,15 +5,16 @@
 //! kept or is being written down, gives up a document it finds downloaded
 //! with no receipt yet (only the journal names it then), and refuses the new
 //! settings, and has no operation for a durable publication hold (#1829).
-//! Nothing is written: the core store is read from a private copy, without outputs. What
-//! cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+//! Nothing is written but what [`check`] says: the core store is read from a private copy,
+//! without outputs. What cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
 //!
 //! Between two releases that `current` may name ([`STATE`] 1 or later) the
 //! question has two halves, asked by `scripts/topic/start-topic` with the
 //! entry stopped: whether the next one reads this conversation, which it
 //! tries itself (`takes-over`), and whether the one that wrote it left what
 //! the next one would read wrong without an error (`rollback-check --for N`,
-//! N being what the next one says of itself).
+//! N being what the next one says of itself). No launcher opens an earlier one
+//! without a yes to the last: so what is left for it is written here.
 
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
@@ -318,11 +319,21 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
 }
 
 /// What keeps an earlier entry, of a release that says `reads` of itself,
-/// from taking over now.
+/// from taking over now. With nothing that does, what it needs of the requests
+/// of projects is left for it ([`Core::leave_for_earlier`]): an error where this
+/// entry is not down, or that fails.
 pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
-    let mut blockers = projects(path)?;
+    let (_, config) = configuration(path)?;
+    let view = core_view(&config, &[])?;
+    let owes = view.owes_earlier;
+    let mut blockers = projects(view);
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
+    }
+    if owes && blockers.is_empty() {
+        crate::sessions::with_it_down(&config, |core, now, _| {
+            core.leave_for_earlier(now).map_err(|e| e.to_string())
+        })?;
     }
     Ok(blockers)
 }
@@ -330,9 +341,7 @@ pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
 /// What is open in the conversations kept for projects (#1784): it would
 /// neither run nor answer it. It stays in the store, for the release that
 /// knows it.
-fn projects(path: &Path) -> Result<Vec<String>, String> {
-    let (_, config) = configuration(path)?;
-    let view = core_view(&config, &[])?;
+fn projects(view: CoreView) -> Vec<String> {
     let open = view.projects.into_iter().map(|(id, open)| {
         format!(
             "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)",
@@ -345,12 +354,7 @@ fn projects(path: &Path) -> Result<Vec<String>, String> {
             "what a conversation kept for a project answered is not given to whoever asked yet, and an earlier entry would not give it; {GOES_BACK_BY_ITSELF}"
         ));
     }
-    if said.is_empty() && !view.left_for_earlier {
-        said.push(format!(
-            "the requests that the conversations kept for projects had are not marked for an earlier entry, which would do again one whose answer was not received yet; {GOES_BACK_BY_ITSELF}"
-        ));
-    }
-    Ok(said)
+    said
 }
 
 /// Whether these settings are of the project that the conversation has in its
@@ -668,8 +672,8 @@ struct CoreView {
     project: Option<String>,
     /// What is open in the conversations kept for projects.
     projects: Vec<(String, Vec<String>)>,
-    /// An earlier entry finds what it needs to know of their requests.
-    left_for_earlier: bool,
+    /// An earlier entry needs what was not left for it of their requests.
+    owes_earlier: bool,
     /// Whoever asked them has what they answered.
     told: bool,
 }
@@ -682,7 +686,6 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
             return Err(format!("{}: a log without its store", store.display()).into());
         }
         return Ok(CoreView {
-            left_for_earlier: true,
             told: true,
             applied: vec![false; keys.len()],
             ..CoreView::default()
@@ -754,10 +757,10 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
                 let stands = core.project_stands(&home);
                 stands.project.or(stands.wanted)
             },
-            projects: (core.project_work(&home).into_iter())
+            projects: (core.projects_begun().into_iter())
                 .map(|(id, open)| (id.0, open))
                 .collect(),
-            left_for_earlier: core.left_for_earlier(),
+            owes_earlier: core.owes_earlier(),
             told: told(config, &core)?,
         })
     })

@@ -194,7 +194,6 @@ impl Core {
 
     /// Begins and ends the moment of rest. Called before each pump.
     pub(crate) fn gather(&mut self) {
-        self.gives_back();
         let now = self.listened;
         if !self.may_gather() {
             self.gathers.since = None;

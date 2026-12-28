@@ -2,10 +2,11 @@
 //! kept for projects (#1784): it would neither run nor answer what is open
 //! there. So it is a crossing like any other, at rest, and open work of a
 //! project is not rest: it goes on here, named, until it ends. A request that
-//! nobody began is not that work. It crosses with the conversation, which has
-//! it in its own queue there, and returns to its project before this release
-//! serves again ([`Core::comes_back`]). Nothing is cut, and none but a person's order
-//! closes what does not end ([`Core::close_projects`]).
+//! nobody began is not that work. Whoever opens the earlier release leaves it in
+//! the conversation's own queue, with this one down ([`Core::leave_for_earlier`]),
+//! and it returns to its project before this release serves again
+//! ([`Core::serves_again`]). Nothing is cut, and none but a person's order closes
+//! what does not end ([`Core::close_projects`]).
 
 use super::commission::{is_reminder, outside_request};
 use super::{Core, LeftThere};
@@ -52,13 +53,15 @@ impl Core {
 
     /// What was begun in the conversations kept for projects and has not
     /// ended, of all the conversations here, in words.
-    fn begun(&self) -> impl Iterator<Item = (&ConversationId, Vec<String>)> {
+    #[must_use]
+    pub fn projects_begun(&self) -> Vec<(ConversationId, Vec<String>)> {
         let kept = self.state.projects.values().filter(|p| p.parent.is_some());
         kept.map(|p| {
             let open = self.open_words_but(&p.conversation, |o| self.unbegun(o));
-            (&p.conversation, open)
+            (p.conversation.clone(), open)
         })
         .filter(|(_, open)| !open.is_empty())
+        .collect()
     }
 
     /// What of the projects holds the crossing, in words.
@@ -68,7 +71,7 @@ impl Core {
             Way::Unknown => {
                 Some("whether the other release serves the conversations kept for projects is not known yet, and is asked again".into())
             }
-            Way::Back => self.begun().next().map(|(id, open)| {
+            Way::Back => self.projects_begun().first().map(|(id, open)| {
                 self.of_project(
                     id,
                     format!("{} (the other release is from before projects, and does not serve it)", open.join("; ")),
@@ -82,46 +85,32 @@ impl Core {
         match self.way() {
             Way::On => false,
             Way::Unknown => true,
-            Way::Back => self.begun().any(|(id, _)| !self.may_run(id)),
+            Way::Back => (self.projects_begun().iter()).any(|(id, _)| !self.may_run(id)),
         }
     }
 
-    /// At rest, with an earlier release wanted: leaves what it reads. Where
-    /// this one goes on after all, that is taken away again.
-    pub(super) fn gives_back(&mut self) {
-        if matches!(self.way(), Way::Back) && self.crossing_waits().is_none() {
-            self.leave_for_earlier();
-        } else if self.config.successor.is_some() {
-            self.comes_back();
-        }
-    }
-
-    /// This release serves here again. Called before anything is dispatched.
+    /// This release serves here again: takes away what was left for an earlier
+    /// one. A request that still nobody began goes to the conversation of its
+    /// project, with the key it is known by. One that was begun there is of
+    /// whoever began it.
     ///
     /// # Errors
     /// The store's.
     pub fn serves_again(&mut self, now: Timestamp) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.comes_back();
+            core.stand_ins(false);
+            for (id, left) in std::mem::take(&mut core.state.left_there) {
+                core.dirty.insert(("left_there", id.0.clone()));
+                let there = core.state.originals.get(&id).cloned();
+                let there =
+                    there.filter(|o| core.unbegun(o) && core.state.is_child(&left.conversation));
+                if let Some(mut o) = there {
+                    o.project = left.project;
+                    core.moves(o, left.conversation);
+                }
+            }
             Ok(())
         })
-    }
-
-    /// Takes away what was left for an earlier release. A request that still
-    /// nobody began goes to the conversation of its project, with the key it is
-    /// known by. One that was begun there is of whoever began it.
-    fn comes_back(&mut self) {
-        self.stand_ins(false);
-        for (id, left) in std::mem::take(&mut self.state.left_there) {
-            self.dirty.insert(("left_there", id.0.clone()));
-            let there = self.state.originals.get(&id).cloned();
-            let there =
-                there.filter(|o| self.unbegun(o) && self.state.is_child(&left.conversation));
-            if let Some(mut o) = there {
-                o.project = left.project;
-                self.moves(o, left.conversation);
-            }
-        }
     }
 
     /// Puts a request in the queue of another conversation of its family.
@@ -134,22 +123,47 @@ impl Core {
         self.store_original(o);
     }
 
-    fn leave_for_earlier(&mut self) {
-        let all = self.state.originals.values();
-        let waits = all.filter(|o| self.state.is_child(&o.conversation) && self.unbegun(o));
-        let waits: Vec<Original> = waits.cloned().collect();
-        for o in waits {
-            let left = LeftThere {
-                original: o.id.clone(),
-                conversation: o.conversation.clone(),
-                project: o.project.clone(),
-            };
-            self.dirty.insert(("left_there", o.id.0.clone()));
-            self.state.left_there.insert(o.id.clone(), left);
-            let to = self.address_of(&o.conversation);
-            self.moves(o, to);
+    /// Leaves what an earlier release reads, for whoever opens it with this one
+    /// down: the only writer of it. Twice is as once. Until
+    /// [`Core::serves_again`] takes it away, nothing is dispatched here.
+    ///
+    /// # Errors
+    /// Something is open in a project's conversation, or the store's.
+    pub fn leave_for_earlier(&mut self, now: Timestamp) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.nothing_begun()?;
+            let all = core.state.originals.values();
+            let waits = all.filter(|o| core.state.is_child(&o.conversation) && core.unbegun(o));
+            let waits: Vec<Original> = waits.cloned().collect();
+            for o in waits {
+                let left = LeftThere {
+                    original: o.id.clone(),
+                    conversation: o.conversation.clone(),
+                    project: o.project.clone(),
+                };
+                core.dirty.insert(("left_there", o.id.0.clone()));
+                core.state.left_there.insert(o.id.clone(), left);
+                let to = core.address_of(&o.conversation);
+                core.moves(o, to);
+            }
+            core.stand_ins(true);
+            Ok(())
+        })
+    }
+
+    fn nothing_begun(&self) -> Result<(), CoreError> {
+        let open = self.projects_begun().into_iter().flat_map(|(_, open)| open);
+        let open: Vec<String> = open.collect();
+        if open.is_empty() {
+            return Ok(());
         }
-        self.stand_ins(true);
+        let open = open.join("; ");
+        Err(CoreError::Rejected(format!("this is not closed: {open}")))
+    }
+
+    /// Whether the queue is an earlier release's now.
+    pub(super) fn lent(&self) -> bool {
+        self.state.given_back || !self.state.left_there.is_empty()
     }
 
     /// Writes what stands in an earlier release for each request that the
@@ -173,18 +187,18 @@ impl Core {
             .collect()
     }
 
-    /// Whether an earlier release would find here what it needs to know of
-    /// the requests that the projects' conversations had.
+    /// Whether an earlier release needs something that was not left for it yet
+    /// ([`Core::leave_for_earlier`]).
     #[must_use]
-    pub fn left_for_earlier(&self) -> bool {
-        self.state.given_back || self.requests_kept().is_empty()
+    pub fn owes_earlier(&self) -> bool {
+        !self.lent() && !self.requests_kept().is_empty()
     }
 
     /// Closes what is open in the conversations kept for projects, by the
-    /// order of a person, so that an earlier release can serve at once: what a
+    /// order of a person, so that an earlier release can serve: what a
     /// turn began is cut where it is, whoever asked reads why in the report
-    /// that closes their request, and what nobody began goes on there. For a
-    /// core whose harnesses are gone.
+    /// that closes their request, and what nobody began stays. For a core whose
+    /// harnesses are gone.
     ///
     /// # Errors
     /// Something of it did not close (nothing is changed then), or the store's.
@@ -194,18 +208,11 @@ impl Core {
         why: &str,
     ) -> Result<Vec<(ConversationId, Vec<String>)>, CoreError> {
         self.run(now, |core| {
-            let begun: Vec<_> = core.begun().map(|(id, open)| (id.clone(), open)).collect();
+            let begun = core.projects_begun();
             for (id, _) in &begun {
                 core.close_project(id, why);
             }
-            let still: Vec<String> = core.begun().flat_map(|(_, open)| open).collect();
-            if !still.is_empty() {
-                return Err(CoreError::Rejected(format!(
-                    "this did not close: {}",
-                    still.join("; ")
-                )));
-            }
-            core.leave_for_earlier();
+            core.nothing_begun()?;
             Ok(begun)
         })
     }

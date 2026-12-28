@@ -37,6 +37,7 @@ usage: project_conversations.py <daimon-test-entry> <daimon-reference-adapter>
 import contextlib
 import json
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import time
@@ -136,12 +137,23 @@ def stop(node):
     node.entry.wait(10)
 
 
-def check(node, reads=0):
-    """What `rollback-check` says keeps an earlier release from taking over: one that says `reads` of itself, 0 before any said it."""
+def asked_back(node, reads=0):
+    """What `rollback-check` says, whole, for a release that says `reads` of itself, 0 before any said it. With nothing that keeps that one from taking
+    over, and the entry down, it leaves there what it needs."""
     done = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(node.root / 'entry.json'), *(('--for', str(reads)) if reads else ())],
                           capture_output=True, text=True, timeout=60)
     assert done.returncode in (0, 1), done
-    return json.loads(done.stdout)['blockers']
+    return json.loads(done.stdout)
+
+
+def check(node, reads=0):
+    return asked_back(node, reads)['blockers']
+
+
+def left(node):
+    """What is there for an earlier release only."""
+    with sqlite3.connect(f'file:{node.root}/entry/core.sqlite?mode=ro', uri=True) as db:
+        return sorted(db.execute("SELECT kind, id, body FROM docs WHERE kind = 'left_there' OR id LIKE '%!stands'"))
 
 
 def holds(node):
@@ -149,6 +161,19 @@ def holds(node):
     [named] = check(node, 1)
     assert 'kept for one project' in named and 'commission' in named and named in check(node) and check(node, 2) == [named] and check(node, 3) == [], named
     return named
+
+
+@contextlib.contextmanager
+def takes_nothing_for_an_earlier_one(at):
+    """The core store at `at` refuses that alone, meanwhile."""
+    def does(sql):
+        with contextlib.closing(sqlite3.connect(at / 'core.sqlite', timeout=30)) as db, db:
+            db.execute(sql)
+    does("CREATE TRIGGER of_this_test BEFORE INSERT ON docs WHEN NEW.id LIKE '%!stands' BEGIN SELECT RAISE(ABORT, 'full'); END")
+    try:
+        yield
+    finally:
+        does('DROP TRIGGER of_this_test')
 
 
 def close(node, why):
@@ -389,6 +414,18 @@ def closed(route):
         assert of(judge, 'alpha-net')['id'] == session
         time.sleep(3)
         assert len([o for o in alpha.observe()['originals'] if 'it does not end' in o['text']]) == 1 and not returns(alpha, 'Second')
+        # What an earlier release needs is written with the entry down only, whole or not at all, and once.
+        said = asked_back(judge, 1)
+        assert not said['ok'] and 'stop its entry first' in said['error'] and not left(judge), said
+        stop(judge)
+        with takes_nothing_for_an_earlier_one(judge.root / 'entry'):
+            said = asked_back(judge, 1)
+            assert not said['ok'] and said['error'] and not left(judge), said
+        assert check(judge, 1) == [] and (there := left(judge)) and check(judge, 1) == [] and left(judge) == there, there
+        judge.start()
+        ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Fourth')
+        back(alpha, 'Fourth')
+        assert not left(judge) and of(judge, 'alpha-net')['id'] == session
 
 
 def moved(route):

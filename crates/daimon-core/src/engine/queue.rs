@@ -267,6 +267,9 @@ impl Core {
 
     /// Makes every scheduling decision the current state allows. Idempotent.
     pub(crate) fn pump(&mut self) {
+        if self.lent() {
+            return;
+        }
         self.gather();
         let all = self.served_in_order();
         // All are asked before a Stop, which is of all of them, is confirmed.

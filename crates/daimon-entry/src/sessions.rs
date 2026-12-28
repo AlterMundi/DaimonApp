@@ -239,29 +239,37 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
 /// What `close-projects` ends with when that is so (`daimon-release` reads it).
 const NOT_TOLD: i32 = 3;
 
+/// Acts on the store of a conversation whose entry is down, and keeps any
+/// other from it meanwhile.
+pub(crate) fn with_it_down<T>(
+    config: &crate::Config,
+    act: impl FnOnce(&mut Core, Timestamp, crate::Flag) -> Result<T, String>,
+) -> Result<T, String> {
+    let failed = |e: &dyn std::fmt::Display| e.to_string();
+    let key = daimon_engine_flag::ConversationKey::new(&config.conversation.id);
+    let flag = daimon_engine_flag::FlagStore::open(&config.flag_store).map_err(|e| failed(&e))?;
+    let _writer = crate::writer_lock(&config.flag_store, &key)
+        .map_err(|e| format!("stop its entry first, which would write over this: {e}"))?;
+    let file = config.dir.join("core.sqlite");
+    if !file.is_file() {
+        return Err(format!("{}: there is no store", file.display()));
+    }
+    let store = daimon_core::Store::open(&file).map_err(|e| failed(&e))?;
+    let now = Timestamp::now();
+    let mut core = Core::open(store, crate::core_config(config), now).map_err(|e| failed(&e))?;
+    act(&mut core, now, crate::Flag(std::sync::Mutex::new(flag)))
+}
+
 /// Closes them in the store, and then writes for whoever asked what became of
 /// it: nobody else would, once an earlier release serves.
 fn close_projects(config: &str, why: &str) -> Result<String, (i32, String)> {
     let config = crate::Config::read(Path::new(config)).map_err(|e| (1, e))?;
-    let failed = |e: &dyn std::fmt::Display| (1, e.to_string());
-    let key = daimon_engine_flag::ConversationKey::new(&config.conversation.id);
-    let flag = daimon_engine_flag::FlagStore::open(&config.flag_store).map_err(|e| failed(&e))?;
-    let _writer = crate::writer_lock(&config.flag_store, &key).map_err(|e| {
-        (
-            1,
-            format!("stop its entry first, which would write over this: {e}"),
-        )
-    })?;
-    let file = config.dir.join("core.sqlite");
-    if !file.is_file() {
-        return Err((1, format!("{}: there is no store", file.display())));
-    }
-    let store = daimon_core::Store::open(&file).map_err(|e| failed(&e))?;
-    let now = Timestamp::now();
-    let mut core = Core::open(store, crate::core_config(&config), now).map_err(|e| failed(&e))?;
-    let closed = core.close_projects(now, why).map_err(|e| failed(&e))?;
-    let flag = crate::Flag(std::sync::Mutex::new(flag));
-    if !crate::ledger::tell(&core, &config, &flag) {
+    let (closed, told) = with_it_down(&config, |core, now, flag| {
+        let closed = core.close_projects(now, why).map_err(|e| e.to_string())?;
+        Ok((closed, crate::ledger::tell(core, &config, &flag)))
+    })
+    .map_err(|e| (1, e))?;
+    if !told {
         let why = "it is closed, and not all of who asked was told: run this again";
         return Err((NOT_TOLD, why.into()));
     }
