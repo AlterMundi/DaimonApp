@@ -229,6 +229,26 @@ print(json.dumps({'text':item['text'],'final':True}))
         repeated=upload(data2,retired)[1];assert repeated.status_code==200,repeated.text
         assert repeated.json()['new_input'] is False and repeated.json()['retired']
         assert calls().count(digest2)==1 and len(j.packets)==4
+        # A store that is nearly full loses no recording without words (#2065):
+        # neither to a list, nor to an upload that finds two others at work.
+        store=Path(str(j.root/'state.sqlite')+'.voice')
+        def clips():return {p.name for p in store.iterdir() if p.name!='admission.lock'}
+        failed_data=audio(820);transcripts[register(failed_data,'')]['fail']='quota';(j.root/'transcripts.json').write_text(json.dumps(transcripts))
+        failed_id,r=upload(failed_data);assert r.status_code==200
+        j.wait(lambda:status(failed_id)['phase']=='preparation_unconfirmed')
+        for index in range(110):(store/('fresh-'+str(index))).touch(0o600)
+        held=[(data,register(data,'Words of a busy moment.',True)) for data in (audio(840),audio(860))]
+        busy=[upload(data)[0] for data,_ in held];j.wait(lambda:all(digest in calls() for _,digest in held))
+        waiting_data=audio(880);register(waiting_data,'Never transcribed');waiting,r=upload(waiting_data)
+        assert r.status_code==200 and r.json()['phase']=='retained_unsent',r.text
+        before=clips();assert len(before)>=114
+        assert client.get('/api/interaction/inputs',headers=headers).status_code==200
+        assert clips()==before and (store/waiting).read_bytes()==waiting_data and status(failed_id)['voice_again']['offered']
+        for index in range(128-len(before)):(store/('last-'+str(index))).touch(0o600)
+        full=audio(900);register(full,'');before=clips();assert upload(full)[1].status_code==507 and clips()==before
+        for path in [*store.glob('fresh-*'),*store.glob('last-*')]:path.unlink()
+        for _,digest in held:(j.root/('release-'+digest)).touch()
+        j.wait(lambda:all(status(ident)['phase']=='accepted' for ident in busy))
         # Restart closes only fixture processes, retaining uncertainty without ASR/native replay.
         data3=audio(770);digest3=register(data3,'Never replay after restart',True)
         interrupted,r=upload(data3);assert r.status_code==200;j.wait(lambda:digest3 in calls())
@@ -568,7 +588,9 @@ print(json.dumps({'text':'Keep this exact protected requirement.','final':True})
         selected=provider.media_retention;provider.media_retention=None
         assert status()['media_retention']['original_retained'] is True and path.read_bytes()==data
         provider.media_retention=selected;selected.config['max_bytes']=retention['max_bytes']
-        assert status()['phase']=='accepted' and not path.exists()
+        # The list retires it, though nobody asks for this original by itself.
+        assert client.get('/api/interaction/inputs',headers=headers).status_code==200 and not path.exists()
+        assert status()['phase']=='accepted'
         assert (selected.root/digest).read_bytes()==data
         assert (selected.root/older['audio_sha256']).read_bytes()==original
         assert (j.root/'archive-asr-calls').read_text().splitlines()==['asr']

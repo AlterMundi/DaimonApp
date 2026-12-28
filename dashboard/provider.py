@@ -3,7 +3,7 @@
 No bot update consumer, independent model client or arbitrary process kill.
 """
 import hashlib
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 import json
 import math
 import os
@@ -18,7 +18,7 @@ import time
 import tomllib
 
 from scripts.activity_indicator import Native, Rollout, linked_child, readonly, timestamp, read_topic_inventory, topic_activity_inventory, pending_requests, goal_recovery_state, read_owner_json, inventory_source, read_core_states
-from scripts.speech_render import sync_directory
+from scripts.speech_render import RenderError, lock, sync_directory
 from .media_retention import RetentionUnavailable
 from .private_state import read_json
 
@@ -918,10 +918,10 @@ class Provider:
             raise ValueError('Invalid input history cursor')
         if direction not in ('before', 'after'):
             raise ValueError('Invalid input history direction')
+        self.retire_voice_captures()
         page = self.presentation(f'input list {before} {direction}')
         for item in page['items']:
             self.decorate_input(item,page.get('routing_choices'),page['entry_binding'],page['binding'])
-            self.retire_voice_capture(item, page["entry_binding"])
         page['instructions'] = self.input_instructions(*page['items'])
         return page
 
@@ -931,27 +931,65 @@ class Provider:
         self.retire_voice_capture(value)
         return value
 
-    def retire_voice_capture(self, value, entry_binding=None):
+    def retire_voice_captures(self):
+        """Before a list, every stored clip whose words are committed.
+
+        A list item cannot do it: it carries a preview and no text to prove it by.
+        One that a full archive refuses says nothing about the next one. A failure
+        here never changes the list.
+        """
+        try:
+            names = [path.name for path in Path(str(self.receiver['db_path'])+'.voice').iterdir()]
+            with closing(readonly(self.receiver['db_path'])) as db:
+                rows = [row for name in names for row in db.execute(
+                    'SELECT id,phase,doc FROM conversation_inputs WHERE id=? AND human_id=?', (name, self.human))]
+            retention = getattr(self, 'media_retention', None)
+            for ident, phase, doc in rows:
+                doc = json.loads(doc)
+                value = {'id':ident, 'phase':phase, 'text':doc.get('text'), 'voice':doc.get('voice') or {},
+                    'entry_binding':[doc.get(k) for k in ('human', 'entry', 'session', 'native')]}
+                # A held clip that no archive can take is not even read.
+                if value['voice'].get('preserve_original') is True and not (retention and retention.selected(value)):
+                    continue
+                self.retire_voice_capture(value)
+        except FileNotFoundError:
+            pass
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+            import logging
+            logging.getLogger(__name__).warning('Committed voice cleanup deferred')
+
+    @staticmethod
+    def committed_voice(value):
+        """The digest of the clip whose matching transcript this original has, if any."""
+        voice = value.get('voice') or {}
+        proof = voice.get('transcription') or {}
+        # The intent requires both a transcript and an observed admission.
+        # A disagreement or unconfirmed write retains the original bytes.
+        if voice.get('avatar_interrupt') is True and value.get('phase') != 'accepted':
+            return None
+        digest = voice.get('audio_sha256')
+        if (not isinstance(value.get('text'), str) or not value['text'].strip()
+                or proof.get('capture_id') != value['id']
+                or not isinstance(digest, str) or len(digest) != 64
+                or proof.get('audio_sha256') != digest
+                or not proof.get('committed_at')):
+            return None
+        return digest
+
+    def retire_voice_capture(self, value):
         """Dispose only this receiver's clip after its matching durable transcript.
 
         Admission/delivery may still be pending: the retained transcript is the
         input from this point. A failed cleanup never changes admission or ASR.
-        Status/list reads also finish cleanup interrupted by a process exit.
+        Status reads and lists also finish cleanup interrupted by a process exit.
+        The last look and the unlink share the store's admission lock with every
+        process that publishes a clip; when it is busy, a later read does it.
         """
         try:
             voice = value.get('voice') or {}
-            proof = voice.get('transcription') or {}
-            # The intent requires both a transcript and an observed admission.
-            # A disagreement or unconfirmed write retains the original bytes.
-            if voice.get('avatar_interrupt') is True and value.get('phase') != 'accepted':
-                return False
             ident = self.input_id(value['id'])
-            digest = voice.get('audio_sha256')
-            if (not isinstance(value.get('text'), str) or not value['text'].strip()
-                    or proof.get('capture_id') != ident
-                    or not isinstance(digest, str) or len(digest) != 64
-                    or proof.get('audio_sha256') != digest
-                    or not proof.get('committed_at')):
+            digest = self.committed_voice(value)
+            if digest is None:
                 return False
             directory = Path(str(self.receiver['db_path'])+'.voice')
             info = directory.lstat()
@@ -965,30 +1003,40 @@ class Provider:
                         or info.st_mode & 0o077 or not 0 < info.st_size <= 20*1024*1024
                         or hashlib.sha256(source.read(20*1024*1024+1)).hexdigest() != digest):
                     return False
-                current = path.lstat()
-                if (current.st_dev,current.st_ino) != (info.st_dev,info.st_ino):
-                    return False
                 retention = getattr(self, 'media_retention', None)
                 receipt = None
                 if retention:
                     source.seek(0)
-                    selected = value if entry_binding is None else {**value, 'entry_binding':entry_binding}
-                    receipt = retention.retain(selected, 'human', voice.get('mime', 'application/octet-stream'), source.read(20*1024*1024+1))
+                    receipt = retention.retain(value, 'human', voice.get('mime', 'application/octet-stream'), source.read(20*1024*1024+1))
                 if voice.get('preserve_original') is True and receipt is None:
                     # Removing/changing the capture selection cannot retire a
                     # hold already committed for this exact original.
                     value['media_retention'] = {'state':'pending', 'original_retained':True,
                         'message':'Original audio saved; archive handoff is pending. The protected receiver store remains bounded.'}
                     return False
-                path.unlink()
+                with closing(readonly(self.receiver['db_path'])) as db:
+                    db.execute('PRAGMA busy_timeout=0')  # An upload may wait for this lock.
+                    with lock(directory / 'admission.lock'):
+                        row = db.execute('SELECT phase,doc FROM conversation_inputs WHERE id=?', (ident,)).fetchone()
+                        if row is None:
+                            return False
+                        stored = {**json.loads(row[1]), 'id':ident, 'phase':row[0]}
+                        current = path.lstat()
+                        if (self.committed_voice(stored) != digest
+                                or any(getattr(current, k) != getattr(info, k)
+                                       for k in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns'))
+                                or receipt is None and stored['voice'].get('preserve_original') is True
+                                or receipt is not None and not retention.has(receipt)):
+                            return False
+                        path.unlink()
                 sync_directory(directory)
             return True
-        except FileNotFoundError:
+        except (FileNotFoundError, RenderError):
             return False
         except RetentionUnavailable:
             value['media_retention'] = {'state':'pending', 'original_retained':True, 'message':'Original audio saved; archive handoff is pending. The protected receiver store remains bounded.'}
             return False
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
             # Cleanup cannot turn an already committed input into a failed or
             # replayable submission. No clip paths or content enter the log.
             import logging
@@ -1854,14 +1902,30 @@ class Provider:
             return
 
     @staticmethod
+    @contextmanager
+    def voice_admission(directory):
+        """The store's lock for an upload. A cleanup holds it for one unlink at a
+        time, which must not refuse a recording: it is asked for again for a second."""
+        until = time.monotonic() + 1
+        with ExitStack() as held:
+            while True:
+                try:
+                    held.enter_context(lock(directory / 'admission.lock'))
+                    break
+                except RenderError as exc:
+                    if str(exc) != 'render-in-progress' or time.monotonic() >= until:
+                        raise
+                time.sleep(.005)
+            yield
+
+    @staticmethod
     def retain_voice_capture(directory, ident, data, digest):
         """Bound unresolved originals without expiring or discarding any input."""
-        from scripts.speech_render import lock, RenderError
         import secrets
         # Same budget for every receiving worker/process. Completed transcripts
         # release their original bytes through retire_voice_capture above.
         try:
-            with lock(directory / 'admission.lock'):
+            with Provider.voice_admission(directory):
                 destination = directory / ident
                 try:
                     fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

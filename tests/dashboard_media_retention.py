@@ -1,19 +1,23 @@
 """Scoped original-audio producer: real bytes, cancellation, caps and cleanup."""
 import asyncio
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
+import uuid
 import unittest
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dashboard.media_retention import MediaRetention, RetentionUnavailable
-from dashboard.provider import Provider
+from dashboard.provider import Provider, VoiceStorageFull
 from dashboard.speech import Speech
 from scripts import speech_render
 import speech_render as fixture
@@ -60,13 +64,109 @@ class Originals(unittest.TestCase):
         path=directory/ident;path.write_bytes(data);path.chmod(0o600);digest=hashlib.sha256(data).hexdigest()
         value={**self.source,'id':ident,'text':'Original transcript','voice':{'mime':'audio/wav','audio_sha256':digest,
             'transcription':{'audio_sha256':digest,'capture_id':ident,'committed_at':'2026-10-29T00:00:00+00:00'}}}
+        def stored():
+            with closing(sqlite3.connect(self.root/'db')) as db:
+                db.executescript('DROP TABLE IF EXISTS conversation_inputs;CREATE TABLE conversation_inputs(id TEXT,phase TEXT,doc TEXT)')
+                db.execute('INSERT INTO conversation_inputs VALUES(?,?,?)',(ident,'accepted',json.dumps(value)));db.commit()
+        stored()
         self.assertTrue(p.retire_voice_capture(value));self.assertFalse(path.exists())
         self.assertEqual((self.retention.root/digest).read_bytes(),data)
         # At capacity a newly committed original remains in the source location.
         path.write_bytes(data+b'new');path.chmod(0o600);digest=hashlib.sha256(path.read_bytes()).hexdigest()
         value['voice']['audio_sha256']=value['voice']['transcription']['audio_sha256']=digest
-        self.retention.config['max_bytes']=1
+        self.retention.config['max_bytes']=1;stored()
         self.assertFalse(p.retire_voice_capture(value));self.assertTrue(path.exists())
+    def held_clips(self, count, **over):
+        """Held clips as Gateway keeps them, and a list answer that has no text (#2065)."""
+        p=object.__new__(Provider);p.human=100;p.media_retention=self.retention
+        p.receiver={'db_path':str(self.root/'db')}
+        directory=self.root/'db.voice';directory.mkdir(mode=0o700)
+        human,entry,session,native=self.source['entry_binding'];clips=[]
+        with closing(sqlite3.connect(self.root/'db')) as db:
+            db.execute('CREATE TABLE conversation_inputs(id TEXT,human_id INTEGER,phase TEXT,doc TEXT)')
+            for n in range(count):
+                ident=str(uuid.uuid4());data=b'clip %d'%n;digest=hashlib.sha256(data).hexdigest()
+                path=directory/ident;path.write_bytes(data);path.chmod(0o600);os.utime(path,(1000+n,1000+n));clips.append(path)
+                doc={'human':human,'entry':entry,'session':session,'native':native,'text':'Words',
+                    'voice':{'mime':'audio/wav','audio_sha256':digest,'preserve_original':True,'transcription':
+                        {'audio_sha256':digest,'capture_id':ident,'committed_at':'2026-10-29T00:00:00+00:00'}},**over}
+                db.execute('INSERT INTO conversation_inputs VALUES(?,100,?,?)',(ident,'accepted',json.dumps(doc)))
+            db.commit()
+        def listed():
+            with patch.object(p,'presentation',return_value={'items':[]}),patch.object(p,'input_instructions'):
+                p.conversation_inputs()
+            return [c.exists() for c in clips]
+        return p,clips,listed
+    def test_a_list_hands_over_and_retires_every_held_clip(self):
+        p,clips,listed=self.held_clips(12)
+        selected=p.media_retention;p.media_retention=None
+        self.assertTrue(all(listed()))  # Without its archive a hold stays.
+        p.media_retention=selected;selected.config['native_thread']='another'
+        self.assertTrue(all(listed()))
+        selected.config['native_thread']=NATIVE;selected.config['max_bytes']=1
+        self.assertTrue(all(listed()))  # The archive takes nothing.
+        selected.config['max_bytes']=256*1024*1024
+        # One was handed over before and its cleanup missed.
+        data=clips[3].read_bytes()
+        selected.retain({'id':clips[3].name,'entry_binding':self.source['entry_binding']},'human','audio/wav',data)
+        self.assertFalse(any(listed()))
+        self.assertEqual(len(self.receipts()),12)
+        self.assertEqual((self.retention.root/hashlib.sha256(data).hexdigest()).read_bytes(),data)
+    def test_a_full_archive_keeps_back_only_the_clips_that_need_its_space(self):
+        p,clips,listed=self.held_clips(128);store=clips[0].parent
+        # The two that need none are the last of the walk, after many refusals.
+        *_,handed,ordinary=store.iterdir()
+        self.retention.retain({'id':handed.name,'entry_binding':self.source['entry_binding']},'human','audio/wav',handed.read_bytes())
+        self.retention.config['max_bytes']=33000
+        with closing(sqlite3.connect(self.root/'db')) as db:
+            db.execute("UPDATE conversation_inputs SET doc=json_set(json_remove(doc,'$.voice.preserve_original'),'$.native','another') WHERE id=?",(ordinary.name,))
+            db.commit()
+        data=b'new recording';upload=lambda:Provider.retain_voice_capture(store,'new',data,hashlib.sha256(data).hexdigest())
+        with self.assertRaises(VoiceStorageFull):upload()
+        listed()
+        self.assertEqual({c for c in clips if not c.exists()},{handed,ordinary})
+        upload();self.assertEqual((store/'new').read_bytes(),data)
+    def test_a_list_keeps_a_clip_without_committed_words(self):
+        p,clips,listed=self.held_clips(2,text='')
+        self.assertTrue(all(listed()))
+        self.assertEqual(self.receipts(),[])
+    def test_the_last_look_at_a_clip_is_under_the_lock_of_the_store(self):
+        p,(clip,),listed=self.held_clips(1);data=clip.read_bytes();lock=clip.parent/'admission.lock'
+        with speech_render.lock(lock):self.assertTrue(all(listed()))  # Busy: the next list does it.
+        hand_over=self.retention.retain
+        def changed(change):
+            def retain(*args):
+                receipt=hand_over(*args);change(receipt);return receipt
+            with patch.object(self.retention,'retain',retain):return listed()
+        def row(change):
+            with closing(sqlite3.connect(self.root/'db')) as db:
+                db.execute(f'UPDATE conversation_inputs SET doc={change}');db.commit()
+        with closing(sqlite3.connect(self.root/'db')) as db:doc,=db.execute('SELECT doc FROM conversation_inputs').fetchone()
+        self.assertTrue(all(changed(lambda _:row("json_remove(doc,'$.voice.transcription')"))),'its proof went')
+        row("'"+doc+"'")
+        self.assertTrue(all(changed(lambda r:(self.retention.root/(r['receipt']+'.json')).unlink())),'its receipt went')
+        def another(_):
+            new=clip.with_name('new');new.write_bytes(data);new.chmod(0o600);new.replace(clip)
+        self.assertTrue(all(changed(another)),'it is another file')
+        p.media_retention=None
+        value={**json.loads(doc),'id':clip.name,'phase':'accepted'};value['voice'].pop('preserve_original')
+        self.assertFalse(p.retire_voice_capture(value),'it is held since');self.assertTrue(clip.exists())
+        p.media_retention=self.retention
+        self.assertFalse(any(listed()))
+    def test_a_cleanup_does_not_refuse_an_upload(self):
+        p,(clip,),_=self.held_clips(1);data=b'new recording';holding=threading.Event()
+        def cleanup():
+            with speech_render.lock(clip.parent/'admission.lock'):holding.set();time.sleep(.05)
+        thread=threading.Thread(target=cleanup);thread.start();holding.wait()
+        Provider.retain_voice_capture(clip.parent,'new',data,hashlib.sha256(data).hexdigest());thread.join()
+        self.assertEqual((clip.parent/'new').read_bytes(),data)
+    def test_a_list_in_the_middle_of_a_publication_deletes_nothing(self):
+        p,clips,listed=self.held_clips(3);data=b'new recording';link=os.link;seen=[]
+        def published(*args,**kwargs):link(*args,**kwargs);seen.append(listed())
+        with patch('dashboard.provider.os.link',published):
+            Provider.retain_voice_capture(clips[0].parent,'new',data,hashlib.sha256(data).hexdigest())
+        self.assertTrue(all(seen[0]));self.assertEqual((clips[0].parent/'new').read_bytes(),data)
+        self.assertFalse(any(listed()));self.assertTrue((clips[0].parent/'new').exists())
     def test_corrupt_or_symlink_destination_preserves_capture(self):
         data=b'original';receipt=self.retention.retain(self.source,'human','audio/wav',data)
         path=self.retention.root/receipt['audio_sha256'];path.unlink();path.symlink_to(self.root/'unrelated')
