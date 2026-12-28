@@ -216,9 +216,12 @@
       </section>
       <section id="control" hidden aria-labelledby="control-title">
         <h2 id="control-title">Stop everything</h2>
-        <p class="note">
+        <p id="stop-all" class="note" hidden>
           Send /stop all in Telegram. It cannot be ordered from here, where it
           cannot be told that it is you.
+        </p>
+        <p id="stop-one" class="note">
+          This is not available now. To stop one conversation, send /stop in it.
         </p>
         <button id="resume" type="button" class="stop" hidden disabled>
           Resume owned sessions

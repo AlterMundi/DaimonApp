@@ -292,6 +292,12 @@ const hung = (options) => new Promise((resolve, reject) => {
     assert.deepEqual([resume.nodes.get("#resume").hidden, resume.nodes.get("#resume").disabled], [true, true]);
   }
 
+  // `/stop all` is offered only where the running Gateway says that it is on.
+  for (const [told, offered] of [[true, true], [false, false], [undefined, false], ["true", false]]) {
+    vm.runInContext(`offerStop(${JSON.stringify({state:"no_operation",global_stop:told})})`, resume.context);
+    assert.deepEqual([resume.nodes.get("#stop-all").hidden, resume.nodes.get("#stop-one").hidden], [!offered, offered], String(told));
+  }
+
   // An unavailable native probe cannot suppress operational incidents/controls.
   // All producer text stays literal, and acknowledgment IDs survive rerender.
   const incident = {projection:{producer_id:"fixture",incident_id:"one",phase:"index",

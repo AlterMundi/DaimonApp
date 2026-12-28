@@ -366,6 +366,11 @@ function receipt(op) {
   for (const [state, count] of Object.entries(counts))
     $("#receipt").append(el("p", `${count} ${state}`));
 }
+// Offered only where it works now, as the Gateway says: an earlier one says nothing.
+function offerStop(op) {
+  $("#stop-all").hidden = op.global_stop !== true;
+  $("#stop-one").hidden = !$("#stop-all").hidden;
+}
 // Nothing here stops everything: only the person's `/stop all` in Telegram does.
 // The button resumes what a Stop of an earlier release left stopped.
 function controlButton(op, stale, count) {
@@ -544,6 +549,7 @@ function render() {
   $("#work").hidden = $("#control").hidden = false;
   $("#confirm-scope").textContent =
     `${snapshot.sessions.length} owned conversation(s) on ${snapshot.provider}. Filters do not change this.`;
+  offerStop(snapshot.stop);
   controlButton(snapshot.stop, stale, snapshot.sessions.length);
   receipt(snapshot.stop);
 }

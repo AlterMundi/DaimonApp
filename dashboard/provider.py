@@ -113,7 +113,7 @@ def receiving_authority(receiver, *, legacy_native_helpers=False):
     }, sort_keys=True, separators=(',', ':')).encode()
 
 
-def control(path, nonce=None, command=None, *, envelope=None, extra=None):
+def control(path, nonce=None, command=None, *, envelope=None, extra=None, timeout=12):
     """One bounded connect-only request; a lost acknowledgement is not retried.
 
     The command is always explicit, never a default. A Stop of everything is none:
@@ -124,7 +124,7 @@ def control(path, nonce=None, command=None, *, envelope=None, extra=None):
     if envelope is None and command.strip() in ('all', 'stop all'):
         raise ValueError('Everything is stopped only by /stop all in Telegram. Nothing was sent.')
     with socket.socket(socket.AF_UNIX) as stream:
-        stream.settimeout(12)
+        stream.settimeout(timeout)
         try:
             meta = Path(path).lstat()
             parent = Path(path).parent.lstat()
@@ -2085,6 +2085,15 @@ class Provider:
         return hashlib.sha256(json.dumps([row['id'], row['chat_id'], row['thread_id'],
                                           row['codex_thread_id']]).encode()).hexdigest()[:24]
 
+    def global_stop(self):
+        """Whether `/stop all` pauses anything here, as the running Gateway says.
+        Its configuration only says that it was asked for."""
+        try:
+            told = control(self.receiver['session_control']['socket_path'], None, 'status', timeout=3)
+        except (ProviderUnavailable, OSError, KeyError, ValueError):
+            return False
+        return isinstance(told, dict) and told.get('global_stop') is True
+
     def stop_status(self):
         with closing(readonly(self.receiver['db_path'])) as db:
             row = db.execute('''SELECT id,phase,document FROM stop_operations WHERE human=?
@@ -2140,7 +2149,7 @@ class Provider:
                 raise ProviderUnavailable('Session bindings changed; refresh again')
             result = {'schema': 'telecodex.sessions-dashboard/v1', 'observed_at': time.time(),
                       'provider': self.config.get('label', 'This receiving bot'), 'sessions': sessions,
-                      'host': self.host.sample(), 'stop': self.stop_status(), '_scope': scope}
+                      'host': self.host.sample(), 'stop': {**self.stop_status(), 'global_stop': self.global_stop()}, '_scope': scope}
             self.cache = result
             self.readers = {key: reader for key, reader in self.readers.items()
                             if key in {row['codex_thread_id'] for row in rows}}

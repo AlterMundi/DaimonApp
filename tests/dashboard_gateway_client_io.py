@@ -519,6 +519,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         only = lambda before: self.client.get(f'/api/gateway/v1/stream?before={before}&topic={topics[2]}', headers=self.owner)
         one = valid('streamPage', only(0).json())
         self.assertEqual(([i['seq'] for i in one['items']], one['topic'], one['before'], one['earlier']), ([1, 4, 5], topics[2], 1, False))
+        self.assertEqual(self.local.stream(before=0, topic=topics[2]), one)
         self.assertEqual(one['items'], [i for i in newest['items'] if i['topic'] == topics[2]])
         with patch.object(self.provider, 'STREAM_PAGE', 2):
             late = self.provider.integrator_stream(0, 2, before=0, topic=topics[2])

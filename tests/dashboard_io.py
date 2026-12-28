@@ -714,6 +714,18 @@ class ProviderIO(unittest.TestCase):
                     with self.assertRaises(Exception):self.provider.resume('delayed-123456789012','op-A')
                     call.assert_not_called()
 
+    def test_stopping_everything_is_on_only_when_the_running_gateway_says_so(self):
+        from dashboard.provider import ProviderUnavailable
+        for told,on in (({'state':'no_operation','global_stop':True},True),({'state':'no_operation','global_stop':False},False),
+                        ({'state':'no_operation'},False),({'global_stop':'true'},False),(None,False)):
+            with patch('dashboard.provider.control',return_value=told) as call:
+                self.assertIs(self.provider.global_stop(),on,told)
+            self.assertEqual(call.call_args.args[1:],(None,'status'))
+        for error in (ProviderUnavailable('gone'),TimeoutError(),ValueError('not JSON')):
+            with patch('dashboard.provider.control',side_effect=error):self.assertIs(self.provider.global_stop(),False)
+        # Configured is not on.
+        self.provider.receiver.setdefault('engine_flag',{})['global_stop']='/releases'
+        with patch('dashboard.provider.control',return_value={'state':'no_operation'}):self.assertIs(self.provider.global_stop(),False)
     def test_resume_selects_only_the_observed_owned_stopped_operation(self):
         with closing(sqlite3.connect(self.db)) as db:
             db.execute('INSERT INTO stop_operations VALUES(?,?,?,?)',('op-A',100,'stopped',json.dumps({'targets':[]})));db.commit()
