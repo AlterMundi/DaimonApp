@@ -11,8 +11,8 @@
 use crate::contract::{ControllerRefusal, ControllerReply, HoldCondition, WaitCondition};
 use crate::ids::{ConsultationId, ConversationId, OriginalId};
 use crate::model::{
-    After, Author, CommissionState, ConsultScope, Consultation, ConsultationState, Conversation,
-    Held, ProjectMark, Turn, Visibility, Wait, WakeClass, WakeOn, short_time,
+    After, Author, Commission, CommissionState, ConsultScope, Consultation, ConsultationState,
+    Conversation, Held, ProjectMark, Turn, Visibility, Wait, WakeClass, WakeOn, short_time,
 };
 
 use super::Core;
@@ -295,7 +295,8 @@ impl Core {
 
     /// Reads the commissions a held request waits for. False when it is over
     /// (whoever asked was told) and nothing else of it is to be read.
-    pub(super) fn held_ready(&mut self, c: &Consultation, wait: &Wait) -> bool {
+    /// `expired`: its deadline came, as this look at the wait decided it.
+    pub(super) fn held_ready(&mut self, c: &Consultation, wait: &Wait, expired: bool) -> bool {
         let Some(held) = c.held() else {
             return true;
         };
@@ -328,7 +329,7 @@ impl Core {
                 }
                 Prerequisite::Impossible(why) => {
                     // Its expiry comes first, as for any other condition.
-                    if wait.deadline.is_none_or(|d| d > self.now) {
+                    if !expired {
                         self.not_sent(&c.id, &why);
                         return false;
                     }
@@ -339,18 +340,14 @@ impl Core {
     }
 
     /// The wait of a held request is over: it is sent, as the commission it
-    /// already is, or it expired.
-    pub(super) fn held_over(&mut self, cid: &ConsultationId) {
+    /// already is, or it `expired`.
+    pub(super) fn held_over(&mut self, cid: &ConsultationId, expired: bool) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
         };
         let Some(held) = c.held().cloned() else {
             return;
         };
-        let expired = c
-            .wait()
-            .and_then(|w| w.deadline)
-            .is_some_and(|d| d <= self.now);
         if expired {
             let awaited = self.held_for(cid);
             return self.not_sent(cid, &format!("it expired waiting for: {awaited}"));
@@ -358,7 +355,11 @@ impl Core {
         let about = c.project.as_ref().map(|p| p.id.clone());
         c.to = self.worked_at(&held.to, about.as_deref());
         c.question = self.asked_outside(&c.to, about.as_deref(), c.question);
-        c.commission = None;
+        // Its first check is counted from here, not since it was held.
+        c.commission = Some(Commission {
+            counted_from: Some(self.now),
+            ..Commission::default()
+        });
         c.deadline = self.now.plus(self.config.consultation_deadline_ms);
         let (from, to) = (c.from.clone(), c.to.clone());
         if self.state.conversations.contains_key(&to) {

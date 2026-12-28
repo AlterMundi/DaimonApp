@@ -110,6 +110,13 @@ impl Store {
             .get()
             .is_some_and(|flag| flag.foreign(entry).unwrap_or(false))
     }
+    /// How long the person's pause of everything held the conversation between
+    /// two moments, in milliseconds; `None`: it cannot be known now.
+    pub(in crate::store) fn stood(&self, entry: SessionKey, from: i64, to: i64) -> Option<i64> {
+        self.engine_flag
+            .get()
+            .map_or(Some(0), |flag| flag.stood(entry, from, to))
+    }
     /// Actual owner-selected production defaults; no counter, hour or gate reset.
     pub fn heartbeat_production_defaults(
         &self,
@@ -162,7 +169,9 @@ impl Store {
             !executions::unresolved_on(&tx, human, entry)?,
             "Heartbeat execution unresolved"
         );
-        let status = producer::status_on(&tx, human, session, self.moved(entry))?;
+        let status = producer::status_on(&tx, human, session, self.moved(entry), &|k, a, b| {
+            self.stood(k, a, b)
+        })?;
         anyhow::ensure!(
             matches!(
                 status["state"].as_str(),
@@ -424,8 +433,14 @@ impl Store {
                     &native,
                     control.generation,
                 )?;
-                (ended, granted) =
-                    producer::resume_on(&tx, human, entry, control.generation, Some(lane))?;
+                (ended, granted) = producer::resume_on(
+                    &tx,
+                    human,
+                    entry,
+                    control.generation,
+                    Some(lane),
+                    &|k, a, b| self.stood(k, a, b),
+                )?;
             }
         }
         // What a resume ended, and what it leaves held, is said in its answer.
@@ -508,8 +523,14 @@ impl Store {
                         &native,
                         control.generation,
                     )?;
-                    (ended, granted) =
-                        producer::resume_on(&tx, human, entry, control.generation, None)?;
+                    (ended, granted) = producer::resume_on(
+                        &tx,
+                        human,
+                        entry,
+                        control.generation,
+                        None,
+                        &|k, a, b| self.stood(k, a, b),
+                    )?;
                 }
             }
         }
@@ -523,8 +544,9 @@ impl Store {
         // A damaged resource record must never roll back the pause fence.
         let resources = resources::status_on(&conn, session, human)
             .unwrap_or_else(|_| json!({"state":"unavailable"}));
-        let producer = producer::status_on(&conn, human, session, moved)
-            .unwrap_or_else(|_| json!({"state":"unavailable"}));
+        let producer =
+            producer::status_on(&conn, human, session, moved, &|k, a, b| self.stood(k, a, b))
+                .unwrap_or_else(|_| json!({"state":"unavailable"}));
         let renewal: Option<String> = conn
             .query_row(
                 "SELECT value FROM bot_state WHERE key=?1",

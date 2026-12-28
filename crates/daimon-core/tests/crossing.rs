@@ -12,7 +12,9 @@ mod place;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, ContinuationDecision, ContinuationRefusal, Request};
-use daimon_core::ids::{RequestId, SessionId};
+use daimon_core::engine::NewConversation;
+use daimon_core::ids::{Order, RequestId, SessionId};
+use daimon_core::model::Embodiment;
 use daimon_core::{CoreConfig, Stands, Store, Successor};
 
 #[derive(Debug, Default)]
@@ -25,11 +27,11 @@ impl Successor for Link {
     fn wanted(&self) -> bool {
         self.other.load(Ordering::Relaxed)
     }
-    fn waits(&self) -> Option<String> {
+    fn waits(&self, _: Option<Order>) -> Option<String> {
         (self.reads.load(Ordering::Relaxed)).then(|| "a file is being read".into())
     }
     fn closes(&self) -> bool {
-        self.waits().is_none()
+        !self.reads.load(Ordering::Relaxed)
     }
     fn serves_projects(&self) -> Option<bool> {
         Some(true)
@@ -280,6 +282,37 @@ fn a_file_that_is_being_sent_holds_the_crossing_and_no_message() {
     p.s.core.delivery_published(t, &d.id, None).unwrap();
     p.s.advance(10);
     assert_eq!(asked(&mut p.s), 1);
+}
+
+/// What only the entry knows is in the way with no session too, and is named.
+#[test]
+fn what_the_entry_waits_for_holds_one_that_has_no_session() {
+    let link = Arc::new(Link::default());
+    link.other.store(true, Ordering::Relaxed);
+    link.reads.store(true, Ordering::Relaxed);
+    let config = CoreConfig {
+        successor: Some(link.clone()),
+        ..config()
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let embodiment = Embodiment {
+        being: "b".into(),
+        embodiment: "e".into(),
+    };
+    let new = NewConversation {
+        id: c("c1"),
+        owner: "test".into(),
+        participants: Vec::new(),
+        workspace: "/w".into(),
+        embodiment,
+        arbiter: false,
+    };
+    let t = s.t();
+    s.core.create_conversation(t, new).unwrap();
+    assert!(s.core.crossing_waits().unwrap().contains("being read"));
+    assert!(!s.core.leaves());
+    link.reads.store(false, Ordering::Relaxed);
+    assert!(s.core.leaves());
 }
 
 /// What a release that is tried has to show: its session open, the same worker.

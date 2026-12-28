@@ -795,7 +795,9 @@ wait for it.
 - *Any other batch with no outcome.* After thirty minutes it is an incident
   (`retained_batch_undispatched` if it was not sent, `batch_without_outcome`
   otherwise). The time in which a turn of the conversation ran does not count. One
-  journaled for the new core has an hour, since its turns are not seen from here.
+  journaled for the new core has an hour, since its turns are not seen from here. Nor
+  does the time in which the person had everything paused (`/stop all`), which holds it
+  there; the same for mail that waits behind it.
 
 The record of a stall stays open until it really ends: a batch of the lane gets
 through, or a check of the lane that could offer finds nothing left. A check that

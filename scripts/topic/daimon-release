@@ -3,12 +3,16 @@
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
                               also of the stopped ones, starting nothing. When one of all that fails nothing changes. A unit that names
                               `current` itself while its configuration names a release is first made to name that one: started again
-                              before its crossing, it runs what it ran
+                              before its crossing, it runs what it ran. While the person has everything paused, a Topic does not cross to a
+                              release that would go on: it does when that ends, and this says until when
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 daimon-release close-projects TOPIC REASON  closes what is open for projects in one Topic, for what does not end or cannot be waited for, and starts it on the release
                               of `current`. By hand, of a person. Its entry is stopped and nothing is asked of it: the release that ran last closes it in
                               the store, cut and with the reason, and whoever asked is told. A Topic that was closed stays so
+
+daimon-release reads-pause    which of the releases that `use` would accept do not read the person's pause of everything, and of which that is not known.
+                              By the Gateway, which leaves /stop all off while there is one ([engine_flag] global_stop)
 
 What serves is named by one link, `current`; there is no list, request nor other release for one Topic."""
 import concurrent.futures
@@ -29,6 +33,7 @@ import releases  # noqa: E402
 
 RECORD = 'v1-acceptance-record.json'
 NOT_TOLD = 3  # of `daimon-entry close-projects`: it is closed, and not all of who asked was told
+READS_PAUSE = 2  # PAUSES of crates/daimon-entry/src/rollback.rs: the first number whose release does
 
 
 def whole(release):
@@ -50,6 +55,26 @@ def whole(release):
     if not (at / 'scripts/topic/start-topic').is_file():
         return f'{release} is from before Topics followed `current`: it cannot serve them'
     return None
+
+
+def reads_pause():
+    """By their own word: a release that does not know the question is one of which it is not known."""
+    def of(release):
+        at = releases.RELEASES / release
+        if at.is_symlink() or not all((at / f).is_file() for f in ('bin/daimon-entry', RECORD, 'scripts/topic/start-topic')):
+            return None  # `use` takes none of these
+        try:  # of a configuration that is nowhere it says what it is, and no more
+            state = json.loads(releases.entry(release, 'takes-over', '/dev/null/entry.json', seconds=20).stdout)['state']
+            state = state if isinstance(state, int) else None
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            state = None
+        if state is not None and state >= READS_PAUSE or whole(release):
+            return None
+        return 'not_known' if state is None else 'do_not_read'
+    names = sorted(p.name for p in releases.RELEASES.iterdir() if p.is_dir())
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        said = dict(zip(names, pool.map(of, names), strict=True))
+    print(json.dumps({what: [n for n in names if said[n] == what] for what in ('do_not_read', 'not_known')}))
 
 
 def use(release):
@@ -99,6 +124,12 @@ def use(release):
     if stays:
         print(f'{", ".join(u.stem for u in stays)}: named `current`, and until their crossing name the release of their configuration')
     print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
+    with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        held = {t[0]: until for t, until in zip(all_of_them, pool.map(lambda t: releases.held_until(release, t[1], tmp), all_of_them), strict=True) if until}
+    if held:
+        until = datetime.datetime.fromtimestamp(max(held.values()), datetime.UTC)
+        print(f'Everything is paused until {until:%FT%TZ}, which {release} does not read: until then, or until the person sends /resume all, '
+              f'these stay where they are and then cross by themselves: {", ".join(held)}')
 
 
 def named(link):
@@ -277,6 +308,8 @@ if __name__ == '__main__':
             use(release)
         case ['close-projects', name, why]:
             close_projects(name, why)
+        case ['reads-pause']:
+            reads_pause()
         case ['status', *more] if more in ([], ['--json']):
             status(bool(more))
         case _:

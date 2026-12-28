@@ -47,7 +47,7 @@ item is not merged; a step that keeps all of them may delete anything else.
 | C5 | **Work in flight is carried, not dropped** | At cutover a conversation is at rest, or its running turn finishes first; queued and retained originals move with it; goals keep objective, status and authorship |
 | C6 | **Beings can still reach each other** | Who can address whom (Tribe, mailbox, A2A, session requests) is the same set, or wider only by an explicit human decision |
 | C7 | **What was published stays reachable** | Home artifacts, publications and their links keep resolving |
-| C8 | **The human keeps the brake** | At every moment the paired human can stop a conversation's work and see that it stopped |
+| C8 | **The human keeps the brake** | At every moment the paired human can stop a conversation's work, or everything on a host for a time, and see that it stopped |
 
 **Functions already decided that must keep working now and survive the rewrite.**
 Each is a function, not a mechanism: the current choice is named, and any part
@@ -57,13 +57,13 @@ better, recorded as an ADR (§7).
 | # | Function that survives | Current choice | Source |
 |---|---|---|---|
 | C9 | **One publication, every surface**: what a daimon publishes appears in its home and its shared places under one permission check | Daimon Home on the web and the Holodeck house, rendering the same surface | Refactor roadmap of 2026-11-29, "Done when" 1 and 5 (private operations record); [project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md) |
-| C10 | **Organizing principle, not a fixed stack**: every action is available as a CLI command and as an MCP tool with typed results; beings and conversations coordinate agent to agent; one UI description layer is shared by homes, Holodeck and apps | Rust core, A2A, A2UI | Default app stack, 2026-11-29; architecture review of 2026-12-06 (private operations record) |
+| C10 | **Organizing principle, not a fixed stack**: every action is available as a CLI command and as an MCP tool with typed results (but ordering and ending the pause of everything, which only the person does: C8 goes first); beings and conversations coordinate agent to agent; one UI description layer is shared by homes, Holodeck and apps | Rust core, A2A, A2UI | Default app stack, 2026-11-29; architecture review of 2026-12-06 (private operations record) |
 | C11 | **Work keeps its order**: continuing work is versioned, its issues and state live with the project and stay recoverable without a forge, and each conversation knows which project and revision it is working on | Git repositories, the project's distributed work record | [Project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md); [work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 2-4 |
 | C12 | **Each conversation has its own place to work**, never shared with another and kept across a harness change | One permanent workspace folder per topic with its own checkout | [Work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 1-2 |
 
 Everything not in these tables is a mechanism: owner-socket commands, client API
 shapes, projected text formats, Telegram command names, heartbeat batching,
-provider fallback, global Stop, static lists, per-harness entry paths, observer
+provider fallback, the global admission epoch of the old Stop, static lists, per-harness entry paths, observer
 cards, workflows. A mechanism stays only if it earns its place (§3).
 
 ## 2. How continuity is checked
@@ -239,7 +239,7 @@ supersede the first reading below. In summary:
 | G7 Goals | **rebuild** (as first reading) |
 | G8 Bounded goal delegation (a scoped, revisioned grant to change another session's goal) | **rebuild** |
 | G8b Goal retries | **drop** |
-| G9 Stop: global admission epoch, per-input epoch capture, per-conversation stop | **rebuild** per-conversation stop as `interrupt` plus durable pause; the global epoch and the per-input epoch capture are dropped |
+| G9 Stop: global admission epoch, per-input epoch capture, per-conversation stop | **rebuild** per-conversation stop as `interrupt` plus durable pause; the global epoch and the per-input epoch capture are dropped. A pause of everything for a time, ordered by the person, is apart (`docs/session-stop.md`) |
 | G10 Heartbeat and attention returns | **rebuild small** as a module (as first reading) |
 | G11 Matrix inbox, mailbox and Tribe publication (C6) | **keep** as a module over core events; **drop** interaction_matrix_results (unused) |
 | G12 Old Tribu attention socket | **drop, conditional**: removed only after J9's Tribu outcomes run on the effective membership path and the configured callers are checked |
@@ -282,7 +282,7 @@ result above):
 | Goals | rebuild | C5; today split across several store files and Codex-specific paths |
 | Heartbeat | rebuild small | Serves attention, not continuity; incidents F1, F2 |
 | Provider fallback | drop | Breaks C3 (splits a conversation across providers, lost an image) |
-| Global Stop by admission epoch | drop; per-conversation stop is C8 | Fenced every conversation for most of an hour and left the heartbeat dead for hours |
+| Global Stop by admission epoch | drop; per-conversation stop is C8, and `/stop all` is a pause that ends by itself, with no epoch (`docs/session-stop.md`) | Fenced every conversation for most of an hour and left the heartbeat dead for hours |
 | Static target lists | drop | Reachability comes from signed membership (C6) |
 | Codex-versus-portable duplicate paths | drop the duplicate | Two copies of most features |
 | Per-turn Matrix body-status check | rebuild: last verified binding, asynchronous recheck; fail closed with none | C1, but checked on every turn it stopped turns when the host was slow (F11) |
@@ -294,7 +294,7 @@ result above):
 
 The decisions already taken on 2026-12-08 stand as inputs, delivered by their
 own pull requests and not by this plan: no automatic cross-provider fallback
-(#1440), global Stop disabled until it is bounded (#1454), static lists replaced
+(#1440), global Stop disabled until it is bounded (#1454; it is since the ruling of 26 December 2026, `docs/session-stop.md`), static lists replaced
 by live pointers (the Matrix live-query change).
 
 ## 4. The target

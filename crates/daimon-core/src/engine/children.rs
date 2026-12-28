@@ -208,11 +208,14 @@ impl Core {
                 revision: 0,
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
+                resumed: None,
+                fence: None,
                 kept_texts: Vec::new(),
                 untold_cuts: Vec::new(),
                 told_closed: false,
                 // The parent's are its own.
                 stop: None,
+                pause: None,
                 workspace: String::new(),
                 arbiter: false,
                 ..parent
@@ -531,7 +534,7 @@ impl Core {
         if self.state.is_child(&conv.id)
             && serves
             && !retries
-            && (!self.stopped(&conv.id) || self.may_run(&conv.id))
+            && (!self.must_rest(&conv.id) || self.may_run(&conv.id))
             && !self.links.contains_key(&session.id)
             && !self.rests(conv)
             && self.handover_holds(&conv.id).is_empty()

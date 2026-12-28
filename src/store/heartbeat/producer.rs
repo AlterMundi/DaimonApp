@@ -733,84 +733,6 @@ fn rearm_after_stop_on(conn: &Connection, p: &mut Parent, moved: bool) -> Result
     save(conn, p)?;
     Ok(true)
 }
-#[cfg(test)]
-impl Store {
-    /// Test-only: a running heartbeat producer on `entry` (which must have a
-    /// native thread), with every lane enabled, as the producer tests set up.
-    pub(crate) fn configure_test_heartbeat_producer(&self, human: i64, entry: SessionKey) {
-        use crate::store::{HeartbeatCommand as H, HeartbeatProducerContract};
-        self.heartbeat_control(human, entry, H::Pause).unwrap();
-        let resources = super::resources::test_contract();
-        let expiry = resources.expires_at_unix_ms;
-        self.heartbeat_control(
-            human,
-            entry,
-            H::ConfigureResources {
-                generation: 1,
-                contract: resources,
-            },
-        )
-        .unwrap();
-        self.heartbeat_control(
-            human,
-            entry,
-            H::ConfigureProducer {
-                generation: 1,
-                contract: HeartbeatProducerContract {
-                    purpose: None,
-                    interval_seconds: 30,
-                    max_checks: 6,
-                    expires_at_unix_ms: expiry,
-                    matrix_replies: false,
-                    matrix_inbox: None,
-                    workflows: true,
-                    session_progress: false,
-                    reports: vec![],
-                },
-            },
-        )
-        .unwrap();
-        super::enable_test_lanes(self, human, entry);
-        self.heartbeat_control(human, entry, H::Resume { generation: 1 })
-            .unwrap();
-    }
-}
-impl Store {
-    /// Every heartbeat producer of this human with its status state. With
-    /// `rearm`, a producer a released Stop left on an earlier admission epoch
-    /// first follows the current one, by the same rules as its next check.
-    pub(crate) fn heartbeat_producer_states(
-        &self,
-        human: i64,
-        rearm: bool,
-    ) -> Result<Vec<(i64, String)>> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let keys: Vec<String> = {
-            let mut q = tx.prepare("SELECT key FROM bot_state WHERE key LIKE ?1 ORDER BY key")?;
-            q.query_map([format!("heartbeat_producer:{human}:%")], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let mut states = vec![];
-        for key in keys {
-            let Some(session) = key.rsplit(':').next().and_then(|s| s.parse::<i64>().ok()) else {
-                continue;
-            };
-            let parent = load(&tx, human, session)?;
-            let moved = parent.as_ref().is_some_and(|p| self.moved(p.entry));
-            if rearm && let Some(mut p) = parent {
-                rearm_after_stop_on(&tx, &mut p, moved)?;
-            }
-            let status = status_on(&tx, human, session, moved)?;
-            states.push((
-                session,
-                status["state"].as_str().unwrap_or("unknown").to_owned(),
-            ));
-        }
-        tx.commit()?;
-        Ok(states)
-    }
-}
 pub(super) fn bound(conn: &Connection, p: &Parent) -> Result<bool> {
     let Ok((session, native)) = super::super::presentation::entry_on(conn, p.human, p.entry) else {
         return Ok(false);
@@ -1066,7 +988,13 @@ pub(in crate::store) fn configure_on(
         },
     )
 }
-pub(super) fn status_on(conn: &Connection, human: i64, session: i64, moved: bool) -> Result<Value> {
+pub(super) fn status_on(
+    conn: &Connection,
+    human: i64,
+    session: i64,
+    moved: bool,
+    paused: Paused<'_>,
+) -> Result<Value> {
     let Some(p) = load(conn, human, session)? else {
         return Ok(json!({"state":"not_configured"}));
     };
@@ -1122,7 +1050,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64, moved: bool
             "originals":"retained; exact attempted revisions are not automatically replayed"})
         });
     Ok(
-        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":cursor_room(&p),"cursor_reserved":in_flight_keys(&p).len(),"awaiting_outcome":p.awaiting_outcome.len(),"outcomes_given_up":p.outcomes_given_up,"last_late_outcome":p.last_late_outcome,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"inbox_rebind":p.inbox_rebind,"inbox_excluded":p.inbox_excluded.len(),"messaging_waiting_since_ms":p.messaging_waiting_since_ms,"lane_health":match control_on(conn, human, session)? {Some(control) => json!(lane_health_on(conn, &p, &control, None, Utc::now().timestamp_millis(), moved)?), None => json!({})},"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
+        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":cursor_room(&p),"cursor_reserved":in_flight_keys(&p).len(),"awaiting_outcome":p.awaiting_outcome.len(),"outcomes_given_up":p.outcomes_given_up,"last_late_outcome":p.last_late_outcome,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"inbox_rebind":p.inbox_rebind,"inbox_excluded":p.inbox_excluded.len(),"messaging_waiting_since_ms":p.messaging_waiting_since_ms,"lane_health":match control_on(conn, human, session)? {Some(control) => json!(lane_health_on(conn, &p, &control, None, &|a, b| paused(p.entry, a, b), Utc::now().timestamp_millis(), moved)?), None => json!({})},"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
     )
 }
 pub(in crate::store) fn retained(
@@ -1330,15 +1258,26 @@ fn pending_in(p: &Parent, lane: HeartbeatLane) -> bool {
         .iter()
         .any(|r| open_batch(r) && of_lane(r, lane))
 }
+/// How long the conversation stood in the person's pause of everything between
+/// two moments; `None`: it cannot be known, and then nothing is overdue by it.
+type Stood<'a> = &'a dyn Fn(i64, i64) -> Option<i64>;
+/// The same, of any conversation ([`Store::stood`]).
+pub(super) type Paused<'a> = &'a dyn Fn(SessionKey, i64, i64) -> Option<i64>;
 /// Why the lane is broken by a batch that has waited past its bound for an
 /// outcome. The time in which a turn of the conversation ran does not count,
 /// except for one that can no longer be tried; of the turns of the new core
-/// nothing is known here, so a batch journaled for it has a longer bound.
-fn overdue(r: &WorkflowReturn, turns: &[(i64, Option<i64>)], now: i64) -> Option<&'static str> {
+/// nothing is known here, so a batch journaled for it has a longer bound. Nor
+/// does the time in which the person had everything paused, which holds it there.
+fn overdue(
+    r: &WorkflowReturn,
+    turns: &[(i64, Option<i64>)],
+    stood: Stood<'_>,
+    now: i64,
+) -> Option<&'static str> {
     let at = uuid_ms(&r.id).filter(|_| open_batch(r))?;
     let unsent = matches!(r.phase.as_str(), "retained_unsent" | "reserved");
     let (busy, bound) = if r.phase == super::bridge::JOURNALED {
-        (0, JOURNALED_HELD_MS)
+        (stood(at, now)?, JOURNALED_HELD_MS)
     } else if r.phase == "retained_unsent" && r.automatic_retry_exhausted() {
         (0, RETAINED_UNDISPATCHED_MS)
     } else {
@@ -1393,6 +1332,7 @@ fn end_unknown_on(
     conn: &Connection,
     p: &mut Parent,
     lane: Option<HeartbeatLane>,
+    stood: Stood<'_>,
     now: i64,
 ) -> Result<Vec<Value>> {
     let Some(lane) = lane else {
@@ -1402,7 +1342,7 @@ fn end_unknown_on(
     let mut ended = vec![];
     for index in 0..p.native_returns.len() {
         let r = &p.native_returns[index];
-        if !of_lane(r, lane) || overdue(r, &turns, now).is_none() {
+        if !of_lane(r, lane) || overdue(r, &turns, stood, now).is_none() {
             continue;
         }
         let unsent = proven_unsent_on(conn, &p.native, r)?;
@@ -1689,6 +1629,7 @@ pub(super) fn resume_on(
     entry: SessionKey,
     generation: u64,
     lane: Option<HeartbeatLane>,
+    paused: Paused<'_>,
 ) -> Result<(Vec<Value>, Option<Value>)> {
     let (session, _) = super::super::presentation::entry_on(conn, human, entry)?;
     let Some(mut p) = load(conn, human, session)? else {
@@ -1758,7 +1699,7 @@ pub(super) fn resume_on(
         }
     }
     // Also with the binding retired by a Stop, which such a batch keeps retired.
-    let ended = end_unknown_on(conn, &mut p, lane, now)?;
+    let ended = end_unknown_on(conn, &mut p, lane, &|a, b| paused(entry, a, b), now)?;
     let granted = grant_cursor_on(conn, &mut p)?;
     save(conn, &p)?;
     Ok((ended, granted))
@@ -2158,6 +2099,7 @@ fn lane_health_on(
     p: &Parent,
     control: &Control,
     configured: Option<&HeartbeatInboxSource>,
+    stood: Stood<'_>,
     now: i64,
     moved: bool,
 ) -> Result<BTreeMap<String, Value>> {
@@ -2198,7 +2140,7 @@ fn lane_health_on(
             .native_returns
             .iter()
             .filter(|r| of_lane(r, lane))
-            .find_map(|r| overdue(r, &turns, now).map(|reason| (r, reason)));
+            .find_map(|r| overdue(r, &turns, stood, now).map(|reason| (r, reason)));
         let overdue = match overdue {
             // Nothing tries it again, so it is not one that waits to be sent.
             Some((r, "retained_batch_undispatched")) if !proven_unsent_on(conn, &p.native, r)? => {
@@ -2234,7 +2176,9 @@ fn lane_health_on(
             reason = Some("inbox_source_mismatch");
         } else if lane == HeartbeatLane::Messaging
             && oldest_unallocated_ms(conn, p)?
-                .is_some_and(|oldest| now - oldest >= MESSAGING_STALL_ALERT_MS)
+                .filter(|oldest| now - oldest >= MESSAGING_STALL_ALERT_MS)
+                .and_then(|oldest| Some(now - oldest - stood(oldest, now)?))
+                .is_some_and(|waited| waited >= MESSAGING_STALL_ALERT_MS)
         {
             // Liveness invariant: input taken => an offer within the bound.
             reason = Some("input_taken_without_offer");
@@ -3493,7 +3437,15 @@ impl Store {
                 retire_exhausted_on(&tx, &mut p, lane, now)?;
             }
         }
-        let health = lane_health_on(&tx, &p, &control, configured, now, moved)?;
+        let health = lane_health_on(
+            &tx,
+            &p,
+            &control,
+            configured,
+            &|a, b| self.stood(entry, a, b),
+            now,
+            moved,
+        )?;
         for (lane, value) in &health {
             match value["reason"].as_str() {
                 Some(reason) => recover_lane_on(&tx, &mut p, lane, reason, configured, now, moved)?,
@@ -3531,7 +3483,15 @@ impl Store {
         };
         let control = control_on(&tx, human, session)?;
         let health = match &control {
-            Some(control) => lane_health_on(&tx, &p, control, configured, now_ms, moved)?,
+            Some(control) => lane_health_on(
+                &tx,
+                &p,
+                control,
+                configured,
+                &|a, b| self.stood(entry, a, b),
+                now_ms,
+                moved,
+            )?,
             None => BTreeMap::new(),
         };
         // The batch whose execution is unresolved stops the checks and the
@@ -6252,16 +6212,18 @@ mod inbox_tests {
                 params![session, at(made - minute)],
             )
             .unwrap();
-        let reason = |now| {
+        let with = |x: &Stall, stood: Option<i64>, now| {
             let conn = x.s.conn.lock().unwrap();
             let p = load(&conn, 100, session).unwrap().unwrap();
             let control = control_on(&conn, 100, session).unwrap().unwrap();
             let mut p = p;
             p.lane_checks.insert("reports".into(), now);
-            let health = lane_health_on(&conn, &p, &control, None, now, false).unwrap();
+            let health =
+                lane_health_on(&conn, &p, &control, None, &|_, _| stood, now, false).unwrap();
             health["reports"]["reason"].clone()
         };
-        assert_eq!(reason(made + 45 * minute), Value::Null, "only busy");
+        let reason = |x: &Stall, now| with(x, Some(0), now);
+        assert_eq!(reason(&x, made + 45 * minute), Value::Null, "only busy");
         x.s.conn
             .lock()
             .unwrap()
@@ -6270,8 +6232,20 @@ mod inbox_tests {
                 [at(made + 45 * minute)],
             )
             .unwrap();
-        assert_eq!(reason(made + 74 * minute), Value::Null);
-        assert_eq!(reason(made + 76 * minute), "retained_batch_undispatched");
+        assert_eq!(reason(&x, made + 74 * minute), Value::Null);
+        assert_eq!(
+            reason(&x, made + 76 * minute),
+            "retained_batch_undispatched"
+        );
+
+        // Handed to the conversation of the new core, the person's pause of
+        // everything holds it there: that time is none of the lane's.
+        x.edit(|p| p.native_returns[0].phase = super::super::bridge::JOURNALED.into());
+        let paused = |stood, now| with(&x, stood, made + now * minute);
+        assert_eq!(paused(Some(0), 76), "batch_without_outcome");
+        assert_eq!(paused(Some(20 * minute), 76), Value::Null);
+        assert_eq!(paused(Some(20 * minute), 81), "batch_without_outcome");
+        assert_eq!(paused(None, 200), Value::Null, "it cannot be known now");
     }
 
     #[test]

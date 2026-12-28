@@ -367,7 +367,7 @@ class Companion(unittest.TestCase):
             self.assertEqual(submitted,[payload])
             for path in ('/api/state','/api/traffic','/api/alerts'):
                 self.assertEqual(self.client.get(path,headers=headers).status_code,403,path)
-            self.assertEqual(self.client.post('/api/stop',json={},headers=headers).status_code,403)
+            self.assertEqual(self.client.post('/api/resume',json={},headers=headers).status_code,403)
             self.assertEqual(current.call_args.args,('https://home.example.test',token))
             self.assertEqual(self.client.get('/api/interaction',headers={**headers,'Authorization':'Companion invalid'}).status_code,401)
             self.assertEqual(self.client.get('/api/interaction',headers={**headers,'Host':'other.example.test'}).status_code,401)
@@ -431,7 +431,7 @@ class Companion(unittest.TestCase):
             self.assertFalse(self.client.get('/api/interaction',headers=limited).json()['can_decide_requests'])
             for path in ('/api/interaction/requests/'+ident,'/api/interaction/internal/requests/'+ident):
                 self.assertEqual(self.client.post(path,json=body,headers=limited).status_code,403)
-            for path in ('/api/stop','/api/resume'):
+            for path in ('/api/resume',):
                 self.assertEqual(self.client.post(path,json={},headers=headers).status_code,403)
             self.assertEqual(self.client.get('/api/state',headers=headers).status_code,403)
             self.assertEqual(len(calls),count)
@@ -482,7 +482,7 @@ class Companion(unittest.TestCase):
             for path in ('/api/alerts','/api/state','/api/traffic'):
                 self.assertEqual(self.client.get(path,headers=headers).status_code,403,path)
             self.assertEqual(self.client.post('/api/alerts/acknowledge',json={},headers=headers).status_code,403)
-            self.assertEqual(self.client.post('/api/stop',json={},headers=headers).status_code,403)
+            self.assertEqual(self.client.post('/api/resume',json={},headers=headers).status_code,403)
             before=alerts.calls
             self.assertEqual(self.client.get('/api/interaction/alerts',headers=self.headers).status_code,403,
                              'Existing companion files do not inherit the separate shared-browser grant')
@@ -600,8 +600,8 @@ class Companion(unittest.TestCase):
         login=self.client.post('/api/session',json={'init_data':'100'},headers={'origin':self.config['origin']})
         full=login.json()['session_token']
         headers={**self.headers,'cookie':'telecodex_dashboard='+full}
-        for path in ('/api/state','/api/traffic','/api/alerts','/api/stop','/api/interaction/requests/'+'b'*32):
-            method='post' if path.endswith('/stop') or '/requests/' in path else 'get'
+        for path in ('/api/state','/api/traffic','/api/alerts','/api/resume','/api/interaction/requests/'+'b'*32):
+            method='post' if path.endswith('/resume') or '/requests/' in path else 'get'
             response=getattr(self.client,method)(path,headers=headers)
             self.assertEqual(response.status_code,403,(path,response.text))
         self.assertEqual(self.client.post('/api/session',json={'init_data':'100'},headers=headers).status_code,403)
@@ -623,7 +623,7 @@ class Companion(unittest.TestCase):
         headers={**self.headers,'authorization':device['authorization'],'x-dashboard-csrf':device['csrf']}
         self.assertEqual(self.client.get('/api/interaction',headers=headers).json()['presentation_profile'],'explorer')
         self.assertEqual(self.client.get('/api/state',headers=headers).status_code,403)
-        self.assertEqual(self.client.post('/api/stop',json={},headers=headers).status_code,403)
+        self.assertEqual(self.client.post('/api/resume',json={},headers=headers).status_code,403)
         self.assertEqual(self.client.post('/api/interaction/requests/'+('a'*32),json={},headers=headers).status_code,403)
         before=read_json(self.record)
         before.pop('presentation_profile',None);write_json(self.record,before)
@@ -651,7 +651,7 @@ class Companion(unittest.TestCase):
             self.assertEqual(self.client.get(route,headers=self.headers).status_code,200)
             for method in ('POST','PUT','DELETE'):
                 self.assertFalse(permitted(method,route))
-        for route in ('/api/stop','/api/state'):
+        for route in ('/api/resume','/api/state'):
             self.assertEqual(self.client.get(route,headers=self.headers).status_code,403)
 
     def test_original_files_are_scoped_to_the_conversation_grant(self):
@@ -694,7 +694,7 @@ class Companion(unittest.TestCase):
             self.assertTrue(permitted('GET',selected,'monitor_readonly'),selected)
             for method in ('POST','PUT','DELETE'):
                 self.assertFalse(permitted(method,selected,'monitor_readonly'))
-        for selected in ('/api/state','/api/stop','/api/resume','/api/traffic','/api/alerts',
+        for selected in ('/api/state','/api/resume','/api/traffic','/api/alerts',
                          '/api/interaction/requests','/api/session','/api/interaction/audio',
                          '/api/interaction/voice','/api/interaction/visual','/api/interaction/inputs',
                          '/api/interaction/inputs/'+'a'*36+'/route'):

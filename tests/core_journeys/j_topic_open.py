@@ -409,8 +409,8 @@ WantedBy=default.target
         return subprocess.run([sys.executable, '-B', str(self.releases / release / 'scripts/topic/daimon-release'), *(args or ('use', release))], capture_output=True, text=True,
                               env=self.env, timeout=300)
 
-    def used(self, release):
-        done = self.use(release)
+    def used(self, release, *args):
+        done = self.use(release, *args)
         assert done.returncode == 0, done.stdout + done.stderr
 
     def model(self):
@@ -767,7 +767,8 @@ def o5():
         h.configure(idle_days=0)
         time.sleep(3)  # a tick that began before reads no new setting
         (h.state / 'daimon-open-topic/looked').unlink()
-        wait('it is stopped', lambda: not h.running('t60') and not (h.home / 'units/daimon-t60.enabled').exists(), 60)
+        # Its close looks several times that it is idle: 45 seconds with a third of a CPU, over two minutes with a tenth.
+        wait('it is stopped', lambda: not h.running('t60') and not (h.home / 'units/daimon-t60.enabled').exists(), 400)
         assert not h.running('t60-relay')
         h.configure()
         time.sleep(3)

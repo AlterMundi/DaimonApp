@@ -504,7 +504,7 @@ impl Core {
         // A stop, a hold or an interrupt requested before the adapter
         // prepared: nothing is committed. The turn is withdrawn (its originals
         // are proven unsent and wait) and the adapter drops what it prepared.
-        let stopped = self.stopped(&t.conversation);
+        let stopped = self.must_rest(&t.conversation);
         // A continuation is exposed only for the goal as it is now: active,
         // not waiting, at the revision it was checked against (a pause, a new
         // goal or a wait between Prepare and Prepared withdraws it).
@@ -658,8 +658,13 @@ impl Core {
                 TurnResult::Completed { parts, files } => {
                     self.answer_late(&turn.id, &oid, parts, files);
                 }
-                TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
-                    self.force_phase(&oid, Phase::Interrupted);
+                TurnResult::Interrupted { cause, .. } if asked_to_stop(&turn) => {
+                    self.after_cut(&turn, cause, &oid);
+                    if matches!(cause, InterruptCause::QuotaAfterWork { .. })
+                        && !self.owes_cut(&turn)
+                    {
+                        self.tell_quota(&turn, vec![oid.clone()]);
+                    }
                 }
                 // What its turn told was not told for this one.
                 _ => self.mark_uncertain(&oid, &turn),
@@ -895,21 +900,10 @@ impl Core {
                     self.tell_deadline(&turn, &exposed, parts, stopped);
                 }
                 for oid in &exposed {
-                    let phase = match cause {
-                        InterruptCause::QuotaAfterWork { .. } => Phase::Reconciliation {
-                            cause: cause.clone(),
-                        },
-                        _ => Phase::Interrupted,
-                    };
-                    self.force_phase(oid, phase);
-                    self.release_obligation(oid);
+                    self.after_cut(&turn, cause, oid);
                 }
                 if matches!(cause, InterruptCause::QuotaAfterWork { .. }) && !self.owes_cut(&turn) {
-                    self.notice_home(
-                        &turn.conversation,
-                        exposed.clone(),
-                        "Se acabó el cupo de la cuenta mientras trabajaba en esto. Lo hecho hasta acá queda y no lo repito por mi cuenta. Escribime y sigo desde ahí, en cuanto haya una cuenta con cupo.\n\nThe account's quota ran out while I was working on this. What was done so far stands, and I do not repeat it by myself. Write to me and I go on from there, as soon as an account has quota.".into(),
-                    );
+                    self.tell_quota(&turn, exposed.clone());
                 }
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
@@ -947,6 +941,36 @@ impl Core {
             // The answer to a steer may cross the end of its turn.
             self.links.entry(turn.session).or_default().steers_since = Some(self.listened);
         }
+    }
+
+    /// What becomes of a message that a cut turn had taken in, whether that is
+    /// known at its end or later: given again after a pause, once, unless the
+    /// person was told before that nobody knows what came of it; else it is over.
+    fn after_cut(&mut self, turn: &Turn, cause: &InterruptCause, oid: &OriginalId) {
+        let phase = match cause {
+            InterruptCause::QuotaAfterWork { .. } => Phase::Reconciliation {
+                cause: cause.clone(),
+            },
+            // Nobody is told that it ended, for it did not.
+            _ if turn.cut_by_pause() => {
+                let told = |o: &Original| matches!(o.phase, Phase::Uncertain { .. });
+                if !self.state.originals.get(oid).is_some_and(told) {
+                    self.force_phase(oid, Phase::Queued);
+                }
+                return;
+            }
+            _ => Phase::Interrupted,
+        };
+        self.force_phase(oid, phase);
+        self.release_obligation(oid);
+    }
+
+    fn tell_quota(&mut self, turn: &Turn, covers: Vec<OriginalId>) {
+        self.notice_home(
+            &turn.conversation,
+            covers,
+            "Se acabó el cupo de la cuenta mientras trabajaba en esto. Lo hecho hasta acá queda y no lo repito por mi cuenta. Escribime y sigo desde ahí, en cuanto haya una cuenta con cupo.\n\nThe account's quota ran out while I was working on this. What was done so far stands, and I do not repeat it by myself. Write to me and I go on from there, as soon as an account has quota.".into(),
+        );
     }
 
     fn has_open(&self, turn: &TurnId) -> bool {
@@ -1756,6 +1780,11 @@ impl Core {
                 {
                     self.recovering(t);
                 }
+                // It died by itself: the pause that had asked it to end did not
+                // see how it did.
+                _ if t.cut_by_pause() && link.ending.is_none() => {
+                    self.finish(&t.id, TurnResult::Uncertain);
+                }
                 _ => self.finish(&t.id, cut(&t)),
             }
         }
@@ -1894,6 +1923,7 @@ impl Core {
 
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
+        self.pauses_due();
         self.wait_tick();
         let (now, listened) = (self.now, self.listened);
         let grace = self.config.interrupt_grace_ms;
@@ -2053,6 +2083,9 @@ impl Core {
 /// The result of a turn whose worker is gone, where nothing says it.
 fn cut(turn: &Turn) -> TurnResult {
     match turn.interrupt_requested {
+        // What the pause cuts is given again, so its end has to be seen: here
+        // the entry or its worker died first, before the order or after it.
+        _ if turn.cut_by_pause() && turn.state == TurnState::Recovering => TurnResult::Uncertain,
         Some((_, InterruptReason::Human)) => TurnResult::interrupted(InterruptCause::WorkerEnded),
         Some((_, InterruptReason::Hold)) => TurnResult::interrupted(InterruptCause::Hold),
         _ => TurnResult::Uncertain,

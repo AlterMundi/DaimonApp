@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use super::Core;
 use crate::contract::{AdapterEvent, ContinuationRefusal, Request};
-use crate::ids::{ConversationId, Listened, SessionId, Timestamp, TurnId};
+use crate::ids::{ConversationId, Listened, Order, SessionId, Timestamp, TurnId};
 use crate::model::{Author, DeliveryKind, DeliveryState, TopicCreationState};
 
 /// What only the entry knows of its own replacement. Called on the core's
@@ -24,8 +24,10 @@ use crate::model::{Author, DeliveryKind, DeliveryState, TopicCreationState};
 pub trait Successor: Send + Sync + std::fmt::Debug {
     /// Another release is to serve instead of this one.
     fn wanted(&self) -> bool;
-    /// Work of the entry's own that would be lost now, in words.
-    fn waits(&self) -> Option<String>;
+    /// What only the entry knows to be in the way now, in words: work of its
+    /// own that would be lost, or a pause that the other release does not
+    /// read. `resumed`: the person's last Resume of the conversation.
+    fn waits(&self, resumed: Option<Order>) -> Option<String>;
     /// Nothing of the entry's own begins any more; false where some goes on.
     fn closes(&self) -> bool;
     /// Whether the release that is wanted serves the conversations kept for
@@ -92,6 +94,8 @@ const SILENT: &str = "the adapter does not say whether its harness is at rest";
 /// together (not stored: a process that starts is of the release wanted).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Gathers {
+    /// When it was last looked at: the time of a pause counts in none of these.
+    seen: Option<Listened>,
     /// Since when new turns let those that run end; none where nothing waits.
     since: Option<Listened>,
     /// The person whose message waits was told, this time.
@@ -110,7 +114,6 @@ impl Core {
 
     /// What the core or the entry knows to run, in words.
     fn runs_here(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
-        let own = || self.config.successor.as_ref()?.waits();
         // It may take minutes, and no message waits for it.
         let file = |d: &crate::model::Delivery| {
             d.kind == DeliveryKind::File && matches!(d.state, DeliveryState::Sending { .. })
@@ -118,7 +121,12 @@ impl Core {
         let sends = || {
             (self.state.deliveries.values().any(file)).then(|| "a file that is being sent".into())
         };
-        self.restart_waits(id, sid).or_else(sends).or_else(own)
+        (self.restart_waits(id, sid).or_else(sends)).or_else(|| self.own_waits(id))
+    }
+
+    fn own_waits(&self, id: &ConversationId) -> Option<String> {
+        let successor = self.config.successor.as_ref()?;
+        successor.waits(self.resumed_last(id))
     }
 
     /// What another conversation of this core runs, by the core or by the word
@@ -148,10 +156,12 @@ impl Core {
 
     /// Whether nothing begins in a conversation until the turns of the others
     /// end. One that a running turn asked something is not held: that turn may
-    /// wait for the answer.
+    /// wait for the answer. Nor is any in a pause, where only what the person
+    /// writes begins.
     fn is_held(&self, id: &ConversationId) -> bool {
         let late = |at: Listened| self.listened.0.saturating_sub(at.0) >= GOALS_FIRST_MS;
         self.gathers.since.is_some_and(late)
+            && !self.paused(id)
             && !self.may_run(id)
             && self.turns_beside(id)
             && !self.queued_of(id).any(|o| {
@@ -195,6 +205,14 @@ impl Core {
     /// Begins and ends the moment of rest. Called before each pump.
     pub(crate) fn gather(&mut self) {
         let now = self.listened;
+        let seen = self.gathers.seen.replace(now).unwrap_or(now);
+        if self.state.conversations.keys().any(|id| self.paused(id)) {
+            let g = &mut self.gathers;
+            for at in [&mut g.since, &mut g.last].into_iter().flatten() {
+                at.0 += now.0.saturating_sub(seen.0);
+            }
+            return;
+        }
         if !self.may_gather() {
             self.gathers.since = None;
             if !self.wanted() {
@@ -208,6 +226,7 @@ impl Core {
         let since = self.gathers.since.unwrap_or(now);
         if now.0.saturating_sub(since.0) >= GOALS_FIRST_MS + HOLD_MS {
             self.gathers = Gathers {
+                seen: Some(now),
                 missed: self.gathers.missed + 1,
                 last: Some(now),
                 outlasted: self.live_turns().map(|t| t.id.clone()).collect(),
@@ -247,8 +266,10 @@ impl Core {
             (Some(link), _) if link.opened => link.since.map_or(Stands::Opens, Stands::Since),
             (_, Some((_, true))) => Stands::Account,
             (_, Some((2.., _))) => Stands::Fails,
-            // A Stop may end it.
-            (None, None) if conv.is_some_and(|c| c.stop.is_some()) => Stands::Alone,
+            // A Stop may end it, and so may the pause.
+            (None, None) if conv.is_some_and(|c| c.stop.is_some()) || self.must_rest(id) => {
+                Stands::Alone
+            }
             _ => Stands::Opens,
         }
     }
@@ -432,6 +453,10 @@ impl Core {
             if let Some(runs) = self.runs_here(id, sid).or_else(said) {
                 return Some(self.of_project(id, runs));
             }
+        }
+        // Also where none of them has a session.
+        if let Some(own) = (self.state.conversations.keys()).find_map(|id| self.own_waits(id)) {
+            return Some(own);
         }
         if sessions.iter().any(|(_, sid)| word(sid) == Some(None)) {
             return Some("the word of its adapter that nothing runs".into());

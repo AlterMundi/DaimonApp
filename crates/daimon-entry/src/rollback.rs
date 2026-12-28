@@ -26,7 +26,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use daimon_core::ids::Timestamp;
+use daimon_core::ids::{Order, Timestamp};
 use daimon_core::model::{ConsultationState, Phase};
 use daimon_core::{Core, CoreError, Store};
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::ingress::{Item, item};
-use crate::{Config, alert_store, core_config, media};
+use crate::{Config, alert_store, core_config, media, pause};
 
 /// Settings of this release that an earlier entry refuses.
 const NEW_SETTINGS: [&str; 14] = [
@@ -62,14 +62,18 @@ const NEW_SETTINGS: [&str; 14] = [
 /// without an error. A change that adds to it takes the next number, and its
 /// blocker in [`check`] counts for the ones below that number:
 /// 1. every blocker of [`check`] that names no number;
-/// 2. kept for the person's pause of everything (#2032);
+/// 2. the pause of everything (#1831), which it does not know: it would go on;
 /// 3. the conversations kept for projects (#1784), whose open work it does not
 ///    see.
-const STATE: u32 = PROJECTS;
+pub(crate) const STATE: u32 = PROJECTS;
+/// The first number whose release reads the pause.
+pub(crate) const PAUSES: u32 = 2;
 /// The first number whose release serves the conversations kept for projects.
 pub(crate) const PROJECTS: u32 = 3;
-/// Ends every blocker that is over by itself: with one, the entry that was
-/// kept from leaving goes on, and leaves once nothing is open (crossing.rs).
+/// How the blocker of a pause begins.
+const PAUSED: &str = "everything is paused until ";
+/// Ends every other blocker that is over by itself: with one, the entry that
+/// was kept from leaving goes on, and leaves once nothing is open (crossing.rs).
 /// It is in the reason that `start-topic` of whatever release records.
 pub(crate) const GOES_BACK_BY_ITSELF: &str = "it goes back by itself once nothing of that is open";
 
@@ -88,11 +92,14 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         println!("{}", json!({ "ok": true, "blockers": [] }));
         return 0;
     }
-    let found = check(Path::new(path), reads).and_then(|b| Ok((b, notes(Path::new(path))?)));
+    let found = check(Path::new(path), reads).and_then(|f| Ok((f, notes(Path::new(path))?)));
     match found {
-        Ok((blockers, notes)) => {
+        Ok((Found { blockers, until }, notes)) => {
             let ok = blockers.is_empty();
             let mut said = json!({ "ok": ok, "blockers": blockers });
+            if let Some(until) = until {
+                said["until"] = json!(until.0);
+            }
             if !notes.is_empty() {
                 said["notes"] = json!(notes);
             }
@@ -323,15 +330,32 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// What is in the way of an earlier entry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Found {
+    blockers: Vec<String>,
+    /// Nothing but time is, and until when.
+    until: Option<Timestamp>,
+}
+
 /// What keeps an earlier entry, of a release that says `reads` of itself,
 /// from taking over now. With nothing that does, what it needs of the requests
 /// of projects is left for it ([`Core::leave_for_earlier`]): an error where this
-/// entry is not down, or that fails.
-pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
+/// entry is not down, or that fails. The pause is read once, for all that is
+/// said of it.
+pub(crate) fn check(path: &Path, reads: u32) -> Result<Found, String> {
+    if reads >= STATE {
+        return Ok(Found::default());
+    }
+    let paused = paused(path, reads)?;
+    let mut blockers = Vec::from_iter(paused.map(|until| {
+        let until = daimon_core::engine::people_time(until);
+        format!("{PAUSED}{until}: wait for it, or the person sends /resume all")
+    }));
     let (_, config) = configuration(path)?;
     let view = core_view(&config, &[])?;
     let owes = view.owes_earlier;
-    let mut blockers = projects(view);
+    blockers.extend(projects(view));
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
@@ -340,7 +364,8 @@ pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
             core.leave_for_earlier(now).map_err(|e| e.to_string())
         })?;
     }
-    Ok(blockers)
+    let until = paused.filter(|_| blockers.len() == 1);
+    Ok(Found { blockers, until })
 }
 
 /// What is open in the conversations kept for projects (#1784): it would
@@ -372,6 +397,37 @@ pub(crate) fn keeps_project(config: &Config, of: &crate::project::Settings) -> R
         has.as_deref(),
         of.project.as_deref(),
     )
+}
+
+/// Whether `why`, by which the `start-topic` of an earlier release gave one
+/// up for good, is a pause and nothing else: it does not know that this ends.
+pub(crate) fn only_paused(why: &str) -> bool {
+    let left = why.split_once(" cannot take: ").map(|(_, left)| left);
+    left.is_some_and(|left| left.starts_with(PAUSED) && !left.contains("; "))
+}
+
+/// The end of the person's pause of everything, which would not hold in a
+/// release that does not read it. The person may have ordered or ended it with
+/// nobody serving here: the row says it, and the core only when they last
+/// resumed this conversation.
+fn paused(path: &Path, reads: u32) -> Result<Option<Timestamp>, String> {
+    if reads >= PAUSES {
+        return Ok(None);
+    }
+    let (_, config) = configuration(path)?;
+    if !there(&config.flag_store)? {
+        return Ok(None);
+    }
+    let row = snapshot(&config.flag_store, JOURNAL, false, |copy| {
+        let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        flag.pause().map_err(|e| e.to_string())
+    })?;
+    // Of most Topics the core need not be read.
+    let Some(row) = row.filter(|row| pause::holds(row, None)) else {
+        return Ok(None);
+    };
+    let held = pause::holds(&row, core_view(&config, &[])?.resumed);
+    Ok(held.then_some(Timestamp(row.until)))
 }
 
 /// What an entry from before the first number reads wrong.
@@ -673,6 +729,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// The person's last Resume here, which a pause from before does not hold.
+    resumed: Option<Order>,
     /// The project it has, or waits for.
     project: Option<String>,
     /// What is open in the conversations kept for projects.
@@ -758,6 +816,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            resumed: core.resumed_last(&home),
             project: {
                 let stands = core.project_stands(&home);
                 stands.project.or(stands.wanted)

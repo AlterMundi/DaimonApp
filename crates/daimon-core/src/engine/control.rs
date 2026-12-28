@@ -15,7 +15,7 @@ use crate::contract::{
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, Order,
     OriginalId, RequestId, SessionId, Timestamp, TurnId,
 };
 use crate::model::{
@@ -141,10 +141,13 @@ impl Core {
                 session: None,
                 revision: 0,
                 stop: None,
+                pause: None,
                 reachable: Vec::new(),
                 arbiter: new.arbiter,
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
+                resumed: None,
+                fence: None,
                 kept_texts: Vec::new(),
                 untold_cuts: Vec::new(),
                 home_surface: None,
@@ -740,6 +743,8 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
+            conv.fence = Some(core.state.counter);
+            core.put_conversation(conv.clone());
             let family = core.family(conversation);
             // A chain begun here loses its human authority now, in the stop's
             // own write: a result that arrives later (also after resume)
@@ -850,7 +855,9 @@ impl Core {
             .and_then(|c| c.stop.as_ref())
             .map(|s| s.by.clone());
         match by {
-            Some(by) => self.resume_from(now, conversation, by, Some(AuthorEvidence::Presumed)),
+            Some(by) => {
+                self.resume_from(now, conversation, by, Some(AuthorEvidence::Presumed), None)
+            }
             None => self.run(now, |core| {
                 let conv = core.conversation(conversation)?;
                 core.still_stopping(&conv)
@@ -869,33 +876,26 @@ impl Core {
         conversation: &ConversationId,
         by: Author,
     ) -> Result<(), CoreError> {
-        self.resume_from(now, conversation, by, None)
+        self.resume_from(now, conversation, by, None, None)
     }
 
-    fn resume_from(
+    /// `asked`: when they asked for it; none: now.
+    pub(crate) fn resume_from(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
         evidence: Option<AuthorEvidence>,
+        asked: Option<Order>,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
+            core.still_stopping(&core.conversation(conversation)?)?;
+            core.resumed(conversation, asked);
             let mut conv = core.conversation(conversation)?;
-            core.still_stopping(&conv)?;
             if let Some(stop) = conv.stop.take() {
                 core.found.remove(conversation);
-                // A project's worker begins once it has work.
-                for child in core.children_of(conversation) {
-                    let session = core.conversation(&child)?.session;
-                    session.map(|sid| core.ended_by_stop.remove(&sid));
-                }
                 let session = conv.session.clone();
-                let restarted = session
-                    .as_ref()
-                    .is_some_and(|sid| core.ended_by_stop.remove(sid));
-                if restarted {
-                    core.restart_worker(conversation);
-                }
+                let restarted = core.workers_again(conversation);
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 if !restarted
@@ -926,17 +926,29 @@ impl Core {
     /// conversation. One that only a new worker holds up, with nothing seen at
     /// work, is not refused but done once that one confirms. If work is seen
     /// before that, it stands, and whoever asks again is told so.
+    ///
+    /// `asked`: when they wrote it; none: now. It ends the Stop, and takes the
+    /// conversation out of a pause of everything ordered before that, not of
+    /// one ordered after it.
     pub fn resume_or_tell(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
+        asked: Option<Order>,
     ) -> Result<(), CoreError> {
         let again = by.clone();
-        self.run(now, |core| match core.resume_as(now, conversation, by) {
-            Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again) => Ok(()),
+        self.run(now, |core| match core.resume_from(now, conversation, by, None, asked) {
             Err(CoreError::StillStopping(id, why)) => {
+                // One that waits already is told so, and this one counts too.
                 let kept = core.resume_kept(&id);
+                let later = core.resumes_later(&id, &again);
+                if kept || later {
+                    core.resumed(&id, asked);
+                }
+                if later && !kept {
+                    return Ok(());
+                }
                 let text = if kept {
                     format!("Not resumed yet: {why}. You already asked: I resume it once it has stopped.")
                 } else {
@@ -1412,6 +1424,7 @@ impl Core {
             .get(&session.conversation)
             .ok_or(ContinuationRefusal::Held)?;
         if self.stopped(&conv.id)
+            || self.paused(&conv.id)
             || self.ingress_owed.contains(&conv.id)
             || session.state != SessionState::Open
             || self.link(sid).leaving().is_some()
@@ -1530,6 +1543,8 @@ impl Core {
                     trial,
                     for_another: false,
                     replaced_goal: None,
+                    for_pause: false,
+                    closed: false,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1596,6 +1611,8 @@ impl Core {
         let cut = |t: &Turn| match &t.state {
             TurnState::Finished { result, .. } => match result {
                 TurnResult::Uncertain => Some(true),
+                // A step of the goal: a message is given again, and says it.
+                TurnResult::Interrupted { .. } if t.cut_by_pause() => Some(t.originals.is_empty()),
                 TurnResult::RefusedBeforeWork { .. } => None,
                 _ if self.routine_only(t) => None,
                 _ => Some(false),
@@ -1617,7 +1634,9 @@ impl Core {
         goal.is_some_and(|g| {
             g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
         }) && conv.is_some_and(|c| {
-            !self.stopped(&c.id) && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
+            !self.stopped(&c.id)
+                && !self.paused(&c.id)
+                && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
         }) && !self.brake_holds(conversation)
             && !self.cuts_stop(conversation)
     }
@@ -1986,6 +2005,8 @@ impl Core {
             trial,
             for_another: false,
             replaced_goal: None,
+            for_pause: false,
+            closed: false,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);
@@ -2137,7 +2158,7 @@ impl Core {
                 return refused(ControllerRefusal::OutOfScope);
             }
             // Stopped, or stopping: only the human's controls act.
-            if self.stopped(&conv.id) {
+            if self.must_rest(&conv.id) {
                 return refused(ControllerRefusal::Paused);
             }
             // A message given again is for a paused goal alone: what else it

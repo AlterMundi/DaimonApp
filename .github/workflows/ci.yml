@@ -798,6 +798,11 @@ jobs:
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_stream
+      - name: The person pauses every conversation of the host, and it ends by itself (#1831)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_stop_all.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_stop_all
       - name: A topic born on the new core opens by itself (#1778)
         run: |
           command -v pstree >/dev/null || sudo apt-get install -y psmisc
@@ -1430,16 +1435,26 @@ jobs:
         with:
           path: earlier-release/bin
           key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.EARLIER_RELEASE }}
-      - name: The way back to the release before and again to this one (#1784, #1914)
+      - name: The way back to the release before and again to this one (#1784, #1831, #1914)
         if: matrix.part == 'rollback'
         run: |
           set -o pipefail
           python3 -B tests/core_routes/project_rollback.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" project_rollback
+          python3 -B tests/core_routes/pause_rollback.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_rollback
           # Its own systemd manager needs the one of this user (tests/own_manager.py).
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           for _ in $(seq 30); do systemctl --user show -p Version >/dev/null 2>&1 && break; sleep 1; done
           python3 -B tests/core_routes/project_crossing.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" project_crossing
+      - name: A Topic that is set back to the release before in a pause waits for its end, by that release's own start-topic
+        if: matrix.part == 'rollback'
+        run: |
+          set -o pipefail
+          git fetch --quiet --depth=1 origin "$EARLIER_RELEASE"
+          git archive "$EARLIER_RELEASE" scripts | tar -x -C earlier-release
+          cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
+          cargo build --locked -p telecodex
+          python3 -B tests/core_routes/pause_crossing.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex target/debug/daimon-engine-flag earlier-release 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_crossing
       - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json

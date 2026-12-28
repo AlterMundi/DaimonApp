@@ -27,6 +27,7 @@ mod hand_over;
 mod handover;
 mod held;
 mod module;
+mod pause;
 pub mod progress;
 mod project;
 mod queue;
@@ -79,6 +80,7 @@ pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,
 };
+pub use pause::{PauseRow, Paused, PausedMs};
 pub use project::LOOK_MAX_MS;
 pub use queue::{Incoming, Received};
 pub use turns::people_time;
@@ -797,6 +799,8 @@ pub struct Core {
     volatile: bool,
     /// Bumped after every operation that changed something (a6).
     wake: std::sync::Arc<Wake>,
+    /// Who knows how long everything was paused ([`Core::ask_paused`]).
+    paused_ms: Option<PausedMs>,
 }
 
 /// The key of the listened clock in the store.
@@ -1104,6 +1108,7 @@ impl Core {
             observe_calls: std::cell::Cell::new(0),
             volatile: false,
             wake: std::sync::Arc::default(),
+            paused_ms: None,
         };
         core.see_all_taken_out();
         core.run(now, |core| {

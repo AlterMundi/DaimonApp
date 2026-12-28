@@ -64,7 +64,10 @@ impl Core {
 
     /// The conversation whose Stop, workspace and standing as an arbiter are
     /// this one's: a project's own keeps no copy of them.
-    fn main_of(&self, conversation: &ConversationId) -> Option<&crate::model::Conversation> {
+    pub(crate) fn main_of(
+        &self,
+        conversation: &ConversationId,
+    ) -> Option<&crate::model::Conversation> {
         let at = self.state.projects.get(conversation);
         let at = at.and_then(|p| p.parent.as_ref()).unwrap_or(conversation);
         self.state.conversations.get(at)

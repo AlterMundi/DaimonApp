@@ -1,3 +1,8 @@
+use std::os::unix::fs::PermissionsExt as _;
+
+use daimon_core::Successor as _;
+use daimon_engine_flag::{FlagStore, PauseAsk};
+
 use super::*;
 
 /// Sees `stands` once a second for so long, from second `from` on; what it
@@ -96,7 +101,9 @@ fn between(dir: &Path, says: &str, record: &Value) -> Crossing {
         own,
         refused: Mutex::default(),
         serves: AtomicBool::new(false),
+        paused: OnceLock::new(),
         next: Arc::default(),
+        says_within: Duration::from_secs(20),
     };
     let mut record = record.clone();
     if record["refused"].is_object() {
@@ -161,6 +168,142 @@ fn a_release_refused_for_open_work_of_projects_is_still_wanted() {
     };
     assert!(wanted(&why));
     assert!(!wanted("its session did not stay open"));
+}
+
+/// Until `seconds` go by, what this one waits for.
+fn waits_for(crossing: &Crossing, resumed: Option<Order>, what: impl Fn(Option<&str>) -> bool) {
+    let by = Instant::now() + Duration::from_secs(20);
+    loop {
+        let waits = crossing.waits(resumed);
+        if what(waits.as_deref()) {
+            return;
+        }
+        assert!(Instant::now() < by, "{waits:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// While everything is paused it does not leave for a release that would go
+/// on, nor for one that does not say; for one that reads the pause it does.
+#[test]
+fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let topic = dir.path().join("topic");
+    std::fs::create_dir(&topic).unwrap();
+    let own = dir.path().join("core-own");
+    let link = dir.path().join("current");
+    let points = |to: &str, says: &str| {
+        let bin = dir.path().join(to).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("daimon-entry");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho asked >>\"$2.{to}\"\n{says}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(to, &link).unwrap();
+    };
+    let store = dir.path().join("flag.sqlite");
+    let mut flag = FlagStore::open(&store).unwrap();
+    let read = Arc::new(Flag(Mutex::new(FlagStore::open(&store).unwrap())));
+    let mut crossing = Crossing {
+        own,
+        link: link.clone(),
+        record: topic.join("release.json"),
+        config: topic.join("entry.json"),
+        refused: Mutex::default(),
+        serves: AtomicBool::new(true),
+        paused: OnceLock::new(),
+        next: Arc::default(),
+        says_within: Duration::from_secs(20),
+    };
+    crossing.reads_pause(read);
+    points("core-old", r#"echo '{"ok": true, "state": 1}'"#);
+    assert_eq!((crossing.wanted(), crossing.waits(None)), (true, None));
+
+    let now = Timestamp::now().0;
+    let stand = PauseAsk::Stand("100".into(), now + 600_000);
+    flag.decide_pause((now, 1), &stand, now).unwrap();
+    let held = |said: Option<&str>| {
+        said.is_some_and(|w| w.starts_with("everything is paused until ") && w.contains("core-old"))
+    };
+    // From the first look on, before that release has answered.
+    assert!(held(crossing.waits(None).as_deref()));
+    let old = dir.path().join("topic/entry.json.core-old");
+    while !old.exists() || lock(&crossing.next).state.is_none() {
+        assert!(held(crossing.waits(None).as_deref()));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(held(crossing.waits(None).as_deref()));
+    assert_eq!(std::fs::read_to_string(&old).unwrap().lines().count(), 1);
+    // The person took this conversation out of the pause.
+    let asked = Order::telegram(Timestamp(now), 2);
+    assert_eq!(crossing.waits(Some(asked)), None);
+
+    points("core-new", r#"echo '{"ok": true, "state": 2}'"#);
+    waits_for(&crossing, None, |w| w.is_none());
+    points("core-mute", "exit 1");
+    let mute = dir.path().join("topic/entry.json.core-mute");
+    waits_for(&crossing, None, |w| w.is_some() && mute.exists());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(crossing.waits(None).is_some());
+
+    // One that does not take this Topic says it all the same.
+    points("core-new", r#"echo '{"ok": false, "state": 2}'; exit 1"#);
+    waits_for(&crossing, None, |w| w.is_none());
+    // One that never answers is ended, with what it started, and is not known.
+    crossing.says_within = Duration::from_millis(500);
+    points("core-stuck", "sleep 600 &\necho $! $$ >\"$2.pids\"\nwait");
+    assert!(crossing.waits(None).is_some());
+    let pids = dir.path().join("topic/entry.json.pids");
+    let by = Instant::now() + Duration::from_secs(20);
+    let gone = |pids: String| {
+        let mut all = pids.split_whitespace().map(|p| format!("/proc/{p}/stat"));
+        // A child of it may wait for whoever adopts it.
+        all.all(|p| std::fs::read_to_string(p).map_or(true, |s| s.contains(") Z ")))
+    };
+    while !std::fs::read_to_string(&pids).is_ok_and(|p| p.contains(' ') && gone(p)) {
+        assert!(Instant::now() < by, "it goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        crossing
+            .waits(None)
+            .is_some_and(|w| w.contains("core-stuck"))
+    );
+
+    points("core-old", r#"echo '{"ok": true, "state": 1}'"#);
+    assert!(held(crossing.waits(None).as_deref()));
+    flag.decide_pause((now, 3), &PauseAsk::End, now + 1)
+        .unwrap();
+    assert_eq!(crossing.waits(None), None);
+}
+
+/// What the start-topic of an earlier release wrote in a pause is no word on
+/// the release; what it wrote for anything else stays.
+#[test]
+fn a_release_given_up_for_a_pause_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("release.json");
+    let paused = "core-new left what core-old cannot take: everything is paused until 2026-12-27 21:00 UTC: wait for it, or the person sends /resume all";
+    for (why, back) in [
+        (paused.to_string(), true),
+        (format!("{paused}; remove `x`"), false),
+        ("it did not stay open in 3 tries".to_string(), false),
+    ] {
+        let refused = json!({ "release": "core-old", "since": 7, "why": why });
+        let kept = json!({ "opened": "core-new", "ran": "core-new", "refused": refused });
+        std::fs::write(&record, kept.to_string()).unwrap();
+        assert_eq!(super::refused(&record).unwrap().is_none(), back, "{why}");
+        let mut left = kept.clone();
+        if back {
+            left.as_object_mut().unwrap().remove("refused");
+        }
+        let now: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(now, left);
+    }
 }
 
 /// What `start-topic` left of a time when no release could take it: the alert

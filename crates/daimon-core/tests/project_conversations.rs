@@ -12,8 +12,10 @@ use daimon_core::contract::{
     AdapterEvent, CompactionSupport, ControllerOp, ControllerReply, HoldCondition, IdentityCheck,
     ProbeResult, ProjectContext, Request, TurnInput,
 };
-use daimon_core::engine::{ArbiterQuota, ProjectView};
-use daimon_core::ids::{HarnessName, HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId};
+use daimon_core::engine::{ArbiterQuota, Paused, ProjectView};
+use daimon_core::ids::{
+    HarnessName, HumanId, Order, OriginalId, RequestId, SessionId, Timestamp, TurnId,
+};
 use daimon_core::model::{
     Audience, Author, ConsultScope, DeliveryKind, InputKind, InterruptCause, Phase, RefusalReason,
     ReportState, Surface, TurnResult, Visibility,
@@ -1516,7 +1518,7 @@ impl daimon_core::Successor for Link {
     fn wanted(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed) && !self.changed(0)
     }
-    fn waits(&self) -> Option<String> {
+    fn waits(&self, _: Option<Order>) -> Option<String> {
         self.changed(1)
             .then(|| "a file that came is being read".into())
     }
@@ -2729,4 +2731,170 @@ fn a_person_closes_the_work_of_projects_with_the_entry_down() {
     let kept = [&alpha, &beta];
     assert!(s.started.iter().all(|(sid, _)| !kept.contains(&sid)));
     assert!(read_before(&path).is_empty());
+}
+
+/// The person pauses everything here, for so long.
+fn pause(s: &mut Sim, ms: u64) -> Timestamp {
+    let at = s.t();
+    s.pause("s", Order::core(at, u64::MAX), at.plus(ms));
+    at.plus(ms)
+}
+
+/// The turn was asked to end, and its end is seen.
+fn cut(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
+    let asked = |r: &Request| matches!(r, Request::Interrupt { turn: t } if t == turn);
+    assert!(s.take_request(sid, asked).is_some(), "{sid} was not asked");
+    let result = TurnResult::Interrupted {
+        cause: InterruptCause::Requested,
+        parts: Vec::new(),
+    };
+    s.outcome(sid, turn, result);
+}
+
+/// The parent and two projects, the first in a turn with the parent, the
+/// second at rest.
+fn paused_family(store: Store) -> (Sim, [(SessionId, TurnId); 2], SessionId) {
+    let mut s = Sim::with(with(3), store, caps());
+    let main = s.conversation("s", "x");
+    ask(&mut s, 1, Some("alpha"), "one");
+    ask(&mut s, 2, Some("beta"), "two");
+    let (alpha, beta) = (up(&mut s, "alpha"), up(&mut s, "beta"));
+    let (theirs, ..) = begin(&mut s, &alpha);
+    s.serve(&beta, "done");
+    s.say("s", "build it");
+    let (own, _) = s.start(&main);
+    (s, [(main, own), (alpha, theirs)], beta)
+}
+
+/// The pause of everything is of the projects too: their turns are cut, one
+/// notice says it, what the person writes lets go only the conversation it is
+/// for, and at the end each goes on with its own, once.
+#[test]
+fn a_pause_holds_the_projects_with_it() {
+    let (mut s, [(main, own), (alpha, theirs)], beta) = paused_family(Store::memory().unwrap());
+    let end = pause(&mut s, 15 * MINUTE);
+    cut(&mut s, &main, &own);
+    let Some(Paused::Stopping(why)) = s.core.pause_state(&c("s")) else {
+        panic!("{:?}", s.core.pause_state(&c("s")));
+    };
+    assert!(why.starts_with("project alpha: "), "{why}");
+    cut(&mut s, &alpha, &theirs);
+    let stopped = |s: &Sim| matches!(s.core.pause_state(&c("s")), Some(Paused::Stopped { .. }));
+    assert!(stopped(&s), "{:?}", s.core.pause_state(&c("s")));
+    let told = posts(&s, DeliveryKind::Notice);
+    let told = told
+        .iter()
+        .filter(|t| t.starts_with("Paused with the rest"));
+    assert_eq!(told.count(), 1);
+    // Nothing begins in any, a first conversation of a project neither.
+    ask(&mut s, 3, Some("beta"), "three");
+    ask(&mut s, 4, Some("gamma"), "four");
+    s.advance(MINUTE);
+    assert!(waits(&s, &beta) && waits(&s, &alpha) && waits(&s, &main));
+    // The person's words are answered here, and only here.
+    s.say("s", "what were you doing?");
+    let (turn, inputs) = s.start(&main);
+    assert_eq!(inputs[0].text, "what were you doing?");
+    let answers = Some(Paused::Answering {
+        background: Vec::new(),
+    });
+    assert_eq!(s.core.pause_state(&c("s")), answers);
+    s.complete(&main, &turn, "building");
+    s.advance(MINUTE);
+    assert!(waits(&s, &beta) && waits(&s, &alpha) && waits(&s, &main));
+    s.advance(end.0 - s.now + 1);
+    assert_eq!(s.core.pause_state(&c("s")), None);
+    for (sid, was) in [(&main, "build it"), (&alpha, "one")] {
+        let (turn, inputs) = s.start(sid);
+        let text = &inputs[0].text;
+        assert!(
+            text.contains(was) && text.contains("paused everything"),
+            "{text}"
+        );
+        s.complete(sid, &turn, "built");
+    }
+    s.serve(&beta, "and three");
+    let gamma = up(&mut s, "gamma");
+    s.serve(&gamma, "and four");
+    s.advance(MINUTE);
+    for sid in [&main, &alpha, &beta, &gamma] {
+        assert!(waits(&s, sid), "once");
+    }
+}
+
+/// A Resume in the main conversation takes all of them out of the pause; a
+/// Stop there ends what the pause had cut in any.
+#[test]
+fn a_stop_and_a_resume_in_a_pause_are_of_the_projects_too() {
+    for stops in [false, true] {
+        let (mut s, [(main, own), (alpha, theirs)], _) = paused_family(Store::memory().unwrap());
+        pause(&mut s, 15 * MINUTE);
+        cut(&mut s, &main, &own);
+        cut(&mut s, &alpha, &theirs);
+        let t = s.t();
+        if stops {
+            s.core.stop(t, &c("s"), &human()).unwrap();
+        }
+        s.core.resume_as(t, &c("s"), human()).unwrap();
+        s.drain();
+        assert_eq!(s.core.pause_state(&c("s")), Some(Paused::Lifted));
+        if stops {
+            s.advance(20 * MINUTE);
+            assert!(waits(&s, &main) && waits(&s, &alpha), "it was over");
+            s.say("s", "and now?");
+            ask(&mut s, 3, Some("alpha"), "three");
+        }
+        s.serve(&main, "done");
+        s.serve(&alpha, "done");
+    }
+}
+
+/// The store of the host knows how long the main conversation stood paused,
+/// and no other: a date of a project's own is counted with that.
+#[test]
+fn a_date_of_a_project_does_not_come_for_a_pause() {
+    let mut s = Sim::with(with(3), Store::memory().unwrap(), caps());
+    s.conversation("s", "x");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, ..) = begin(&mut s, &alpha);
+    let first = report(ReportState::Progress, "half of it");
+    words(call(&mut s, &alpha, Some(&turn), first)).unwrap();
+    s.complete(&alpha, &turn, "half");
+    // Its check is due in a minute.
+    let end = pause(&mut s, 15 * MINUTE);
+    s.advance(end.0 - s.now + 1);
+    s.advance(MINUTE - 5_000);
+    assert!(waits(&s, &alpha), "its check came early");
+    s.advance(10_000);
+    assert!(!waits(&s, &alpha), "it is reminded");
+}
+
+/// While everything is paused nothing waits to cross together: no person is
+/// told so many minutes for a message that the pause holds, and its time is
+/// none of that wait.
+#[test]
+fn the_wait_to_cross_does_not_run_in_a_pause() {
+    let (mut s, _, [(parent, own), _]) = overlapping();
+    s.complete(&parent, &own, "said");
+    s.advance(10 * MINUTE);
+    let before = Timestamp(s.now - 5_000);
+    let end = pause(&mut s, 60 * MINUTE);
+    // The worker of the other turn never ends, and this was sent before the
+    // order.
+    let held = s.say_sent("s", "are you there?", before);
+    s.advance(2 * MINUTE);
+    assert_eq!(s.original(&held).phase, Phase::Queued);
+    assert!(told(&s).is_empty(), "{:?}", told(&s));
+    s.say("s", "and now?");
+    s.serve(&parent, "here");
+    s.advance(end.0 - s.now - 10);
+    assert!(told(&s).is_empty() && waits(&s, &parent));
+    // The wait goes on from where it was: ten minutes are left of it.
+    s.advance(20);
+    assert_eq!(told(&s).len(), 1);
+    s.advance(9 * MINUTE);
+    assert!(waits(&s, &parent), "the pause was counted");
+    s.advance(2 * MINUTE);
+    s.serve(&parent, "I am");
 }
