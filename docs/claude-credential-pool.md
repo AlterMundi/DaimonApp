@@ -641,12 +641,28 @@ keeps only a kind, hashes and counts:
   the text: a typed turn without an `automatic` declaration counts as human.
   The proxy matches the declared hash against the whole last message and
   against each typed message and text block that starts the turn (the user
-  messages after the last answer, up to a tool result). Claude Code adds
+  messages after the last answer, up to a tool result). The `system` messages
+  that Claude Code puts after a typed prompt are left out. Claude Code adds
   its own plain text next to a typed prompt, such as "The date has
   changed..." on the first prompt of a new day. Without this match a
   declared human prompt would count as automatic;
 - a turn start counts once per hash of message count and text, so a retried
   request is the same turn.
+
+**Never moved.** A caller whose text must not reach a second account asks for
+it itself, for example a reader of recovered memory:
+
+- first `GET /daimon/never-moved` on its socket: 204 means that this proxy keeps
+  what follows. A proxy that does not know it answers 403
+  (`seat_proxy_inference_only`) and would move the request: send it nothing;
+- then the header `x-daimon-never-moved: 1` on every request (Claude Code:
+  `ANTHROPIC_CUSTOM_HEADERS="x-daimon-never-moved: 1"`). Another value, or no
+  session identity, is refused with 400;
+- its session stays on the seat it began on. The provider's first 429 (quota or
+  overload) comes back as it is, and no other seat gets the request, nor what
+  Claude Code sends again by itself. While that seat cannot serve, the answer is
+  the proxy's own `claude_pool_failover_refused: never_moved`: 429 with the
+  reset, or 529 where none is known (its login, for example). It opens no alert.
 
 **Rollout.** Update the bodies' console workers before the proxy, or set
 `"humanSignal": "heuristic"` for a body until its worker declares turns.

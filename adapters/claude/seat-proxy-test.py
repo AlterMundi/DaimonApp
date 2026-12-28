@@ -40,7 +40,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("content-length") or 0))
         token = self.headers.get("authorization", "")
         Provider.seen.append({"auth": token, "session": self.headers.get("x-claude-code-session-id"),
-                              "body": body, "path": self.path})
+                              "body": body, "path": self.path,
+                              "headers": {k.lower() for k in self.headers}})
         if token in Provider.transient:
             Provider.transient.discard(token)
             payload = b'{"type":"error","error":{"type":"overloaded_error"}}'
@@ -89,6 +90,8 @@ class SeatProxyTest(unittest.TestCase):
         os.chmod(root, 0o700)
         Provider.seen.clear()
         Provider.limited.clear()
+        Provider.unauthorized.clear()
+        Provider.transient.clear()
         Provider.five_hour.clear()
         self.provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=self.provider.serve_forever, daemon=True).start()
@@ -136,11 +139,12 @@ class SeatProxyTest(unittest.TestCase):
                                                        "expiresAt": int((time.time() + seconds) * 1000)}}))
         os.chmod(path, 0o600)
 
-    def send(self, session="11111111-2222-3333-4444-555555555555", socket_path=None, body=b'{"model":"x"}'):
+    def send(self, session="11111111-2222-3333-4444-555555555555", socket_path=None, body=b'{"model":"x"}', **more):
         connection = UnixHTTPConnection(str(socket_path or self.socket))
         connection.request("POST", "/v1/messages?beta=true", body=body,
                            headers={"Authorization": "Bearer placeholder-not-a-secret",
-                                    "x-claude-code-session-id": session, "Content-Type": "application/json"})
+                                    "x-claude-code-session-id": session, "Content-Type": "application/json",
+                                    **{k.replace("_", "-"): v for k, v in more.items()}})
         response = connection.getresponse()
         result = response.status, response.read()
         connection.close()
@@ -178,6 +182,64 @@ class SeatProxyTest(unittest.TestCase):
         self.send()
         self.assertEqual(Provider.seen[-1]["auth"], Provider.seen[-2]["auth"])
 
+    def ask(self, method, path):
+        connection = UnixHTTPConnection(str(self.socket))
+        connection.request(method, path)
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        return response.status
+
+    def test_a_caller_knows_before_it_sends_whether_it_is_never_moved(self):
+        self.assertEqual(self.ask("GET", "/daimon/never-moved"), 204)
+        # What a proxy that does not know a path says: it is told apart.
+        self.assertEqual(self.ask("GET", "/daimon/never-heard-of"), 403)
+        self.assertEqual(self.send(x_daimon_never_moved="yes")[0], 400)
+        self.assertEqual(self.send("none", x_daimon_never_moved="1")[0], 400)
+        self.assertEqual(Provider.seen, [])
+
+    def test_a_request_never_to_be_moved_reaches_one_seat_alone(self):
+        both = {"Bearer token-a", "Bearer token-b"}
+        stay = {"x_daimon_never_moved": "1"}
+        for number, (kind, first, again) in enumerate((
+                (Provider.limited, (429, b"rate_limit_error"), (429, b"never_moved")),
+                (Provider.transient, (429, b"overloaded_error"), (200, b"ok")),
+                (Provider.unauthorized, (529, b"never_moved"), (529, b"never_moved")))):
+            with self.subTest(number=number):
+                with pooler.Transaction(pooler.load_pool(str(self.pool))) as db:
+                    db.execute("DELETE FROM limits")
+                    db.execute("DELETE FROM usage")
+                session = f"11111111-2222-3333-4444-00000000000{number}"
+                socket_path = self.other if number else self.socket
+                kind.update(both)  # whichever it is, it refuses
+                count = len(Provider.seen)
+                status, said = self.send(session, socket_path, **stay)
+                sent = [s["auth"] for s in Provider.seen[count:]]
+                self.assertEqual((status, len(sent)), (first[0], 1))
+                self.assertIn(first[1], said)
+                kind.difference_update(both - set(sent))  # the other one serves
+                count = len(Provider.seen)
+                status, said = self.send(session, socket_path, **stay)  # Claude Code tries again by itself
+                self.assertEqual(status, again[0])
+                self.assertIn(again[1], said)
+                self.assertLessEqual({s["auth"] for s in Provider.seen[count:]}, set(sent))
+                kind.clear()
+        pool = pooler.load_pool(str(self.pool))
+        self.assertFalse([a for a in pooler.breaker_alerts(pool) if "1111-2222" in a["key"]])  # no alert of a session
+        # Without the header the same refusal moves, and the header stays here.
+        self.assertFalse([s for s in Provider.seen if "x-daimon-never-moved" in s["headers"]])
+
+    def test_a_session_never_to_be_moved_begins_on_a_seat_that_can_serve(self):
+        self.credential(self.root / "slot-a" / "config", "token-a", 10)
+        self.assertEqual(self.send(x_daimon_never_moved="1")[0], 200)
+        self.assertEqual([s["auth"] for s in Provider.seen], ["Bearer token-b"])
+        self.credential(self.root / "slot-a" / "config", "token-a", 3600)
+        self.credential(self.root / "slot-b" / "config", "token-b", 10)
+        self.assertEqual(self.send(x_daimon_never_moved="1")[0], 529)
+        self.assertEqual(len(Provider.seen), 1)
+        self.assertEqual(self.send()[0], 200)  # one that does not ask goes elsewhere
+        self.assertEqual(Provider.seen[-1]["auth"], "Bearer token-a")
+
     def breaker(self, **bounds):
         pool = json.loads(self.pool.read_text())
         pool["breaker"] = bounds
@@ -202,6 +264,14 @@ class SeatProxyTest(unittest.TestCase):
                                                 self.turn(1, "title"))[0], "auxiliary")
         self.assertEqual(proxy.classify_request({}, b'{"model":"x"}')[0], "unknown")
         self.assertEqual(human[3][0], pooler.turn_digest("please fix it"))
+        # Claude Code's own system message after the typed prompt is not the last word.
+        told = json.loads(self.turn(3, "please fix it"))
+        told["messages"].append({"role": "system", "content": [{"type": "text", "text": "# Environment"}]})
+        self.assertEqual(proxy.classify_request({}, json.dumps(told).encode()), human)
+        told = json.loads(self.turn(3, "boom", tool=True))
+        told["messages"].append({"role": "system", "content": "# Environment"})
+        self.assertEqual(proxy.classify_request({}, json.dumps(told).encode())[0], "tool")
+        self.assertEqual(proxy.classify_request({}, b'{"messages":[{"role":"system","content":"x"}]}')[0], "unknown")
         errors = {"model": "x", "messages": [{"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": str(i), "is_error": True, "content": "same failure"}]}
             for i in range(3)]}
