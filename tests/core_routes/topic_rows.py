@@ -56,6 +56,15 @@ E. what a message replies to is told also where it carries a file, or where
    it quotes a file or part of a text.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
+U. one person writes in the app and in Telegram by turns, while no turn runs,
+   while one opens, runs or ends: the harness gets every message once and in
+   the order received, and each is answered where it was written.
+Z. a correction is offered to a turn that fails before the harness reads it.
+   Proven not read (Codex refuses it, Antigravity was never given it), it runs
+   once afterwards. Where nobody can say, because the harness died with it, or
+   a Claude out of quota took it and refused it too, it is uncertain: told
+   once, never given again by itself. Nothing ever says it was attended. That
+   the Antigravity SDK refuses it as Claude does is assumed, not seen.
 
 usage: topic_rows.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -84,6 +93,8 @@ from j_direct import Node, answers, asked, consultation, returned  # noqa: E402
 from j_entry_alerts import alerts_config, failing_turns, published  # noqa: E402
 import j_files  # noqa: E402
 from j_files import BIN, CHAT, Rig, wait  # noqa: E402
+from j_files_in import In  # noqa: E402
+from j_reactions import shown  # noqa: E402
 from j_switch_harness import control_secret  # noqa: E402
 from routes import entry_adapter  # noqa: E402
 
@@ -112,13 +123,13 @@ class Topic(Rig):
             return json.load(r)
 
 
-def topic(route, adapter=None, **config):
-    """A topic served by a route's own adapter."""
+def topic(route, adapter=None, rig=None, **config):
+    """A topic served by a route's own adapter; `rig`: with more than Topic has."""
     def made(root):
         return {**entry_adapter(BIN, route), **(adapter(root) if adapter else {})}
     thread = config.pop('thread', 8)
-    return Topic(thread=thread, adapter=made, **config,
-               conversation={'id': f'{CHAT}:{thread}', 'name': 'Moved', 'harness': route})
+    config.update(thread=thread, adapter=made, conversation={'id': f'{CHAT}:{thread}', 'name': 'Moved', 'harness': route})
+    return rig(**config) if rig else Topic(**config)
 
 
 def history(x):
@@ -1499,6 +1510,110 @@ def told_of_failures():
         assert counts == (1, 1, 1), counts
 
 
+class Heard(In, Topic):
+    """A topic whose voice messages are written down."""
+
+
+# (moment, where the turn at work was asked, where each message is written).
+# `s`: a Telegram voice message that takes two seconds to write down; `/`: a
+# text of the app that begins with a slash and is no command.
+BY_TURNS = [('one opens', None, 'ATA'), ('one opens', None, 'TA'), ('none runs', None, 'ATT'), ('none runs', None, 'ATA'),
+            ('none runs', None, 'T/T'), ('none runs', None, 'sAT'), ('one runs', 'T', 'ATA'), ('one runs', 'A', 'ATT'),
+            ('one runs', 'A', 'TA'), ('one runs', 'A', 'T/'), ('one runs', 'A', 'sA'), ('one ends', 'T', 'ATA'), ('one ends', 'A', 'TA')]
+
+
+def by_turns(route):
+    wrong = []
+    for opens in (True, False):
+        cases = [c for c in BY_TURNS if (c[0] == 'one opens') is opens]
+        # A session opens once: a topic for each of those cases.
+        for some in ([c] for c in cases) if opens else [cases]:
+            with topic(route, rig=Heard) as x:
+                if not opens:
+                    x.say('Good morning')
+                    wait('the first answer', lambda: settled(x, 'Good morning'))
+                for n, case in enumerate(some):
+                    if got := written_by_turns(x, f'c{n}', *case):
+                        wrong.append((case, got))
+    assert not wrong, '\n'.join(map(str, wrong))
+
+
+def written_by_turns(x, tag, moment, lead, places):
+    """What was not as it should; nothing when all was."""
+    def write(place, name, text):
+        if place == 's':
+            x.send(name, f'{text}|2'.encode())
+        elif place == 'T':
+            x.say(text)
+        else:
+            x.flag('admit', x.key, 'old', 'web', 'human', f'web:{name}', json.dumps({
+                'client_id': name, 'text': f'/readme {text}' if place == '/' else text, 'author': '100',
+                'return': {'surface': 'web', 'conversation': x.key, 'message': name}}))
+    if lead:
+        slow = 4000 if moment == 'one runs' else 1000
+        write(lead, f'{tag}lead', f'{tag}lead [fixture:slow={slow}]')
+        wait('the turn at work', lambda: given(x, f'{tag}lead'))
+        time.sleep(0.75 if moment == 'one ends' else 0)
+    if moment == 'none runs':
+        x.entry.kill()
+        x.entry.wait(10)
+    names = [f'{tag}n{n}' for n in range(len(places))]
+    for name, place in zip(names, places, strict=True):
+        write(place, name, f'{name} is ready')
+    if moment == 'none runs':
+        x.start()
+    wait('all answered', lambda: all(settled(x, name) for name in names), 40)
+
+    wait('the answers in Telegram', lambda: all(x.texts(n) for n, p in zip(names, places, strict=True) if p in 'Ts'))
+    text = '\n'.join(history(x))
+    order, times = sorted(names, key=text.find), [text.count(n) for n in names]
+    astray = [n for n, p in zip(names, places, strict=True) if p in 'A/' and x.texts(n)]
+    if (order, times, astray) != (names, [1] * len(names), []):
+        return {'read in the order': order, 'times': times, 'of the app, answered in Telegram': astray}
+    return None
+
+
+def failed_before_reading(route, how, runs):
+    with topic(route) as x:
+        x.say('Good morning')
+        wait('the first answer', lambda: x.texts('Good morning'))
+        x.say(f'Paint the hull [fixture:{"quota_once,slow=2500" if how == "quota" else "slow=60000"}]')
+        at_work(x, 'Paint the hull')
+        harness = []
+        if how == 'dies':
+            # It reads nothing from here on, and its worker goes on.
+            workers = own_processes.find(x.root, name='daimon-[a-z-]*-adapter')
+            harness = [p for p in of_the_harness(x) if p not in workers]
+            for pid in harness:
+                os.kill(pid, signal.SIGSTOP)
+        correction = x.say('In blue, please')
+
+        def original():
+            return next((o for o in x.observe()['originals'] if 'In blue' in o['text']), None)
+        wait('the correction received', original)
+        if how == 'dies':
+            time.sleep(1)
+            for pid in harness:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        early = set()
+
+        def over():
+            stages = shown(x, correction)
+            if not given(x, 'In blue'):
+                early.update(stages)
+            return original()['outcome'] in ('settled', 'uncertain')
+        wait('its outcome', over, 60)
+        time.sleep(2)
+        got = {'outcome': original()['outcome'], 'read': given(x, 'In blue'),
+               'answers': sum(t.startswith('Reply') for t in x.texts('In blue')),
+               'told unsure': sum('cannot confirm' in t for t in x.texts('In blue')),
+               'shown before it was read': sorted(early & {'✍', '👌'})}
+        expected = ('settled', 1, 1, 0, []) if runs else ('uncertain', 0, 0, 1, [])
+        assert tuple(got.values()) == expected and not x.texts('background report'), (
+            got, original()['attempts'], [m.get('text') for m in x.bot.sent][1:])
+
+
 if __name__ == '__main__':
     run([('G Claude: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('claude-agent-sdk')),
          ('G Codex: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('codex')),
@@ -1579,4 +1694,24 @@ if __name__ == '__main__':
          ('O Antigravity: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-antigravity')),
          ('O Antigravity SDK: a question is answered once, and so is the turn the entry died in', lambda: answered_once('agy-sdk')),
          ('O Muse: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-muse')),
+         ('U Claude: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('claude-agent-sdk')),
+         ('U Codex: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('codex')),
+         ('U Antigravity: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('acp-antigravity')),
+         ('U Antigravity SDK: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('agy-sdk')),
+         ('Z Claude: a correction refused with its turn for quota is told once, and not given again by itself',
+          lambda: failed_before_reading('claude-agent-sdk', 'quota', runs=False)),
+         ('Z Claude: a correction its harness died before reading is uncertain: told once, and not given again by itself',
+          lambda: failed_before_reading('claude-agent-sdk', 'dies', runs=False)),
+         ('Z Codex: a correction runs once after the quota ended its turn unread',
+          lambda: failed_before_reading('codex', 'quota', runs=True)),
+         ('Z Codex: a correction its harness died before reading is uncertain: told once, and not given again by itself',
+          lambda: failed_before_reading('codex', 'dies', runs=False)),
+         ('Z Antigravity: a correction runs once after the quota ended its turn unread',
+          lambda: failed_before_reading('acp-antigravity', 'quota', runs=True)),
+         ('Z Antigravity: a correction runs once after its harness died before reading it',
+          lambda: failed_before_reading('acp-antigravity', 'dies', runs=True)),
+         ('Z Antigravity SDK: a correction refused with its turn for quota is told once, and not given again by itself',
+          lambda: failed_before_reading('agy-sdk', 'quota', runs=False)),
+         ('Z Antigravity SDK: a correction its harness died before reading is uncertain: told once, and not given again by itself',
+          lambda: failed_before_reading('agy-sdk', 'dies', runs=False)),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])

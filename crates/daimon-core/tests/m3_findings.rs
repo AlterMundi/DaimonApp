@@ -216,6 +216,7 @@ fn continuation_audience_fixed_before_first_ack() {
     let seven = Audience::Human {
         id: daimon_core::ids::HumanId::new("7"),
     };
+    let public = s.say("c1", "for everyone");
     let private = s.say_as(
         "c1",
         "for 7 only",
@@ -224,7 +225,6 @@ fn continuation_audience_fixed_before_first_ack() {
         common::human(),
         seven.clone(),
     );
-    let public = s.say("c1", "for everyone");
     let mut steered = Vec::new();
     while let Some(Request::Steer { input, .. }) =
         s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
@@ -341,6 +341,97 @@ fn originals_for_two_destinations_never_share_a_turn() {
             .collect();
         assert_eq!(to, vec![(surface, text.to_string())], "{original:?}");
     }
+}
+
+/// The messages of a person are read in the order they were admitted, by
+/// submit and by steer, whatever surface they came by: one that has to wait for
+/// another turn holds the later ones. What no person wrote neither holds nor is
+/// held, and a message that is not queued any more holds nothing.
+#[test]
+fn a_persons_messages_are_read_in_their_order() {
+    use daimon_core::model::{Audience, InputKind, RefusalReason, Surface, TurnResult};
+    let web = |s: &mut Sim, text: &str| {
+        let (kind, by) = (InputKind::Text, common::human());
+        s.say_as("c1", text, Surface::Web, kind, by, Audience::Everyone)
+    };
+    let inputs = |i: &[daimon_core::contract::TurnInput]| -> Vec<_> {
+        i.iter().map(|i| i.original.clone()).collect()
+    };
+    let steers = |s: &mut Sim, sid: &_| {
+        let mut given = Vec::new();
+        while let Some(Request::Steer { input, .. }) =
+            s.take_request(sid, |r| matches!(r, Request::Steer { .. }))
+        {
+            given.push((input.original, input.attempt));
+        }
+        given
+    };
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    // Queued together: one turn each, in order.
+    let first = web(&mut s, "app 1");
+    let second = s.say("c1", "telegram 2");
+    let third = web(&mut s, "app 3");
+    let (turn, given) = s.start(&sid);
+    assert_eq!(inputs(&given), [first]);
+    // While it runs, nothing passes the one that waits.
+    let fourth = web(&mut s, "app 4");
+    assert!(
+        steers(&mut s, &sid).is_empty(),
+        "it passed the one before it"
+    );
+    s.complete(&sid, &turn, "one");
+    let (turn, given) = s.start(&sid);
+    assert_eq!(inputs(&given), [second]);
+    s.complete(&sid, &turn, "two");
+    let (turn, given) = s.start(&sid);
+    assert_eq!(inputs(&given), [third, fourth]);
+    // One that this turn declines does not close it to what follows (F13).
+    let declined = web(&mut s, "app 5");
+    let [(original, attempt)] = &steers(&mut s, &sid)[..] else {
+        panic!("not steered");
+    };
+    assert_eq!(original, &declined);
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: attempt.clone(),
+            ack: SteerAck::Declined,
+            unread: false,
+        },
+    );
+    let after = web(&mut s, "app 6");
+    let [(original, attempt)] = &steers(&mut s, &sid)[..] else {
+        panic!("a declined one held it");
+    };
+    assert_eq!(original, &after);
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: attempt.clone(),
+            ack: SteerAck::Incorporated,
+            unread: false,
+        },
+    );
+    s.complete(&sid, &turn, "three");
+    let (turn, given) = s.start(&sid);
+    assert_eq!(inputs(&given), [declined]);
+    // One retained is not in the queue: what is written after it goes on.
+    s.event(
+        &sid,
+        AdapterEvent::Outcome {
+            turn,
+            result: TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Quota,
+                reset: None,
+            },
+            ran_tool: None,
+            stopped_early: None,
+        },
+    );
+    let later = s.say("c1", "telegram 7");
+    let (_, given) = s.start(&sid);
+    assert_eq!(inputs(&given), [later]);
 }
 
 /// `SabioAstra` r4 #1797-2: a continuation starts with no originals. A web and

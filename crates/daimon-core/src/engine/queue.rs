@@ -76,6 +76,22 @@ fn destination(o: &Original) -> (Surface, &str) {
     )
 }
 
+/// What of the queue, in admission order, joins a turn: what `joins` lets, but
+/// no message of a person after one of a person that has to wait for another
+/// turn. They are read in the order they were admitted, whatever surface they
+/// came by. Only a queued one holds, until its own turn. One retained or
+/// uncertain is not in the queue, one given again was read in its place
+/// already, and what no person wrote neither holds nor is held.
+fn in_order(joins: impl Fn(&Original) -> bool) -> impl FnMut(&&Original) -> bool {
+    let mut held = false;
+    move |o| {
+        let person = o.author.is_human() && o.again.is_none();
+        let joins = joins(o) && !(person && held);
+        held |= person && !joins;
+        joins
+    }
+}
+
 /// A request of another engine's conversation never shares a turn: its answer
 /// returns to that conversation alone (#1694). One of this core's has that
 /// conversation's own audience, which already keeps it apart.
@@ -379,8 +395,7 @@ impl Core {
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
             self.pause_spent(id);
         }
-        let separate = !self.link(&sid).caps().part_audiences;
-        let batch = self.next_batch(&conv.id, separate);
+        let batch = self.next_batch(&conv.id);
         if batch.is_empty() {
             if self.trial_due(&conv) && !self.resume.contains_key(id) {
                 self.arm_resume(id);
@@ -495,9 +510,8 @@ impl Core {
                 .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
-    /// The next turn's originals. `separate`: the adapter cannot mark parts
-    /// by audience, so only originals of the first one's audience go together.
-    fn next_batch(&self, conv: &ConversationId, separate: bool) -> Vec<OriginalId> {
+    /// The next turn's originals.
+    fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
         let mut queued: Vec<&Original> = self
             .queued_of(conv)
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
@@ -512,22 +526,12 @@ impl Core {
             let due = (self.state.conversations.get(conv)).is_some_and(|c| self.trial_due(c));
             return trial.filter(|_| due).into_iter().collect();
         }
-        if separate {
-            let lead = queued
-                .iter()
-                .find(|o| first_class(o))
-                .or_else(|| queued.first())
-                .map(|o| o.audience.clone());
-            queued.retain(|o| Some(&o.audience) == lead.as_ref());
-        }
         // A consultation makes only the obligation it was made for wait
         // (AwaitingConsultation); every other human original progresses.
-        let first: Vec<&&Original> = queued.iter().filter(|o| first_class(o)).collect();
-        let class: Vec<&&Original> = if first.is_empty() {
-            queued.iter().filter(|o| !first_class(o)).collect()
-        } else {
-            first
-        };
+        let first: Vec<&Original> = (queued.iter().copied())
+            .filter(|o| first_class(o))
+            .collect();
+        let class = if first.is_empty() { queued } else { first };
         // One audience per turn: the harness answers a turn as a whole, so
         // originals meant for different audiences never share one (a private
         // message is never mixed into a public answer). The others wait for
@@ -539,14 +543,13 @@ impl Core {
             return vec![lead.id.clone()];
         }
         let mut fits = files_fit();
-        class
-            .iter()
-            .filter(|o| {
+        (class.iter().copied())
+            .filter(in_order(|o| {
                 o.audience == lead.audience
                     && destination(o) == destination(lead)
                     && !alone(o)
                     && o.again.is_some() == lead.again.is_some()
-            })
+            }))
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
@@ -841,42 +844,31 @@ impl Core {
                 .filter_map(|a| self.state.originals.get(&a.original))
                 .min_by(|a, b| admission(a).cmp(&admission(b)))
         };
-        let mut turn_destination = lead.or_else(first_offered).map(|o| {
-            let (surface, conversation) = destination(o);
-            (surface, conversation.to_owned())
-        });
-        let mut candidates: Vec<Original> = self
+        let joins = |o: &Original| {
+            o.again.is_none()
+                && !self.waits_for_input(o)
+                && !self.waits_on_failures(o)
+                && o.audience == turn_audience
+                && !self.answered_elsewhere(turn, o)
+        };
+        let mut queued: Vec<&Original> = self
             .queued_of(conv)
-            .filter(|o| {
-                &o.conversation == conv
-                    && o.phase == Phase::Queued
-                    && first_class(o)
-                    && o.again.is_none()
-                    && !self.waits_for_input(o)
-                    && !self.waits_on_failures(o)
-                    && o.audience == turn_audience
-                    && !self.answered_elsewhere(turn, o)
-                    && turn_destination
-                        .as_ref()
-                        .is_none_or(|(surface, conversation)| {
-                            destination(o) == (*surface, conversation.as_str())
-                        })
-                    && !self.declined(o, &turn.id)
-            })
+            .filter(|o| &o.conversation == conv && o.phase == Phase::Queued && first_class(o))
+            // It waits for the next turn, and does not close this one to what
+            // comes after it (F13).
+            .filter(|o| !self.declined(o, &turn.id))
+            .collect();
+        queued.sort_by(|a, b| admission(a).cmp(&admission(b)));
+        let first = || queued.iter().copied().find(|o| joins(o));
+        let turn_destination = lead.or_else(first_offered).or_else(first).map(destination);
+        let candidates: Vec<Original> = queued
+            .iter()
+            .copied()
+            .filter(in_order(|o| {
+                joins(o) && Some(destination(o)) == turn_destination
+            }))
             .cloned()
             .collect();
-        candidates.sort_by(|a, b| admission(a).cmp(&admission(b)));
-        if turn_destination.is_none() {
-            turn_destination = candidates.first().map(|o| {
-                let (surface, conversation) = destination(o);
-                (surface, conversation.to_owned())
-            });
-            candidates.retain(|o| {
-                turn_destination
-                    .as_ref()
-                    .is_some_and(|(s, c)| destination(o) == (*s, c.as_str()))
-            });
-        }
         for mut o in candidates {
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {
