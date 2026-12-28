@@ -1655,18 +1655,19 @@ has set on both while they live: `topic` is `avoid`, and `commands` has `none`.
   with it.
 - **One that nobody answers for** is work in hand all the same: a live process in a group
   `run-daimon-N.UUID.scope` with none of its group below the entry of now. Its worker died first,
-  or it left its parents (`nohup`, `setsid`, a `tmux` server). No `--close` nor `--halt` ends well while it is there, no
-  release takes the Topic, forward or back, and it is all the same whether the entry is up; what
-  cannot be read is not none. Each says `PID N goes on unattended until it ends, or: systemctl
+  or it left its parents (`nohup`, `setsid`, a `tmux` server). While it is there no `--close`, nor a `--halt` of an entry
+  that runs, takes the Topic down (exit 3), and no release takes it, forward or back, whether the
+  entry is up or not; what cannot be read is not none. Each says `PID N goes on unattended until it ends, or: systemctl
   --user stop SCOPE (COMMAND)`: the text of a stop, `daimon-release status`, the alert of a day without
   crossing, and `start-topic`, which leaves the Topic on the release that ran. Nobody ends one for
   it: its group says whose it was, and not that it is to end. A stop of the unit
   (`systemctl --user stop daimon-N`) ends the entry alone, and none of these. Only the server
   of `sccache` does not count. One program reads it, `crates/daimon-entry/src/left.rs`: the entry for
   itself, `rollback-check` for the Topic of the configuration it is asked about, whoever asks, and
-  `daimon-entry left UNIT` for `deploy-topic.sh`, which asks the entry of its own release. A stop that finds
-  one only once the entry has ended has it running again before it says so (exit 3), or keeps what it
-  owes (`STATE/stopping`) and says that it is not known (5).
+  `daimon-entry left UNIT` for `deploy-topic.sh`, which asks the entry of its own release. A stop is
+  decided once, before the entry is told to end, with it and its commands stopped. What is found
+  after that is only told, by the same line, or as `could not be looked at`: the stop is done (exit
+  0) and nothing starts again for it. A `--halt` of a Topic that is off leaves it off.
 - **What the model reads** of a command that was killed is what its harness says. Nothing of
   ours says anything of it, as a status proves no cause. Antigravity says `The command exited
   with code 137.`, and Claude Code `Exit code 1` where the whole group is killed, as

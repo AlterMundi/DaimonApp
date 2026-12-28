@@ -147,10 +147,11 @@ unfinished() {
 }
 session() { python3 -I "$HERE/owed.py" $S/core/core.sqlite session "$CONV" 2>/dev/null; }
 # The commands of its model that go on in a group of their own with nothing that runs now to answer for them, one a line, each with its PID, its group and
-# how a person ends it. They are work in hand, whatever became of the worker that began them, and are never ended here.
+# how a person ends it. They are work in hand, whatever became of the worker that began them, and are never ended here. What is stopped is decided once,
+# with all of it stopped (in_hand). One that is found after that is only told (tell_left): nothing is undone for it.
 # Only the entry of this release reads it, and what is no whole answer of it is an error.
 left() { python3 -I "$HERE/releases.py" left daimon-$N 2>/dev/null; }
-tell_left() { local l said; said=$(left) || said="what goes on in the groups of its commands cannot be read"; while read -r l; do [ -z "$l" ] || log "$l"; done <<<"$said"; }
+tell_left() { local l said; said=$(left) || said="what goes on in the groups of its commands could not be looked at"; while read -r l; do [ -z "$l" ] || log "$l"; done <<<"$said"; }
 left_behind() { local said; said=$(left) || { echo 99; return; }; [ -z "$said" ] || said+=$'\n'; said=${said//[^$'\n']}; echo ${#said}; }
 down() { [ "$(is daimon-$N)" = down ] && [ "$(is daimon-$N-relay)" = down ]; }
 # Work under the native harness that is not its MCP servers or helpers: a shell command or a background terminal.
@@ -212,8 +213,7 @@ in_hand() {
 }
 # And nothing waits in its queue.
 at_rest() { echo $(($(in_hand) + $(owed))); }
-if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again should this not come to its end. Not for an opening: one that keeps ending is
-  # of the opener, which tries it again and tells, and would never come to that if it was started for this at each tick. What it took down is owed after it.
+if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again should this not come to its end
   [ -z "${4:-}" ] || owe restart || exit 1
   case "$(systemctl --user show -p Restart --value daimon-$N)" in always|on-success) hold;; esac  # or its TERM would start it again
   manager=$(systemctl --user show -p ControlGroup --value)
@@ -239,58 +239,50 @@ if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again sho
   done
   exit 1
 fi
-# quiet_stop LOOK TIMES [OPENS]: both units down, with nothing cut. 3: LOOK (at_rest, in_hand) always found something, or it is down and a command of it
-# goes on, which is no matter where it is to be opened. With a 3 it is as this found it: one that ran was seen to run again (go_on, which says 5 if not),
-# and only one that was down already is down. 1: it could not be done, and it runs.
+# quiet_stop LOOK TIMES: both units down, with nothing cut. 3: LOOK (at_rest, in_hand) always found something. 1: it could not be done, and it runs.
 # 5: it is not known, as what closes it did not end or left something: nothing is touched, and STATE/stopping
 # says what is owed. With 0 it is there too, until who called takes it away at its end.
 # (No SuccessExitStatus for that 3: systemd-run would say 0.)
 owes_processes() { local l; [ -e "$OWED" ] || return 1; mapfile -t l <"$OWED" && [[ " ${l[*]}" != *" "[0-9]* ]] && return 1; return 0; }
 quiet_stop() {
-  local i code=3 ran=
+  local i code=3
   for ((i = 0; i < $2; i++)); do
     [ $i = 0 ] || sleep 3
-    case "$(is daimon-$N)" in down) code=0; break;; up) ran=1 code=3; [ "$($1)" = 0 ] || continue;; *) ran=1;; esac
+    case "$(is daimon-$N)" in down) code=0; break;; up) code=3; [ "$($1)" = 0 ] || continue;; esac
     : >>"$OWED" || return 1
     systemd-run --user --wait --collect --quiet --unit=$CLOSING -p RuntimeMaxSec=120 -p TimeoutStopSec=30 -p "ExecStopPost=/bin/bash $HERE/deploy-topic.sh --let-go $N" \
       --setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" --setenv=DAIMON_CORE_RELEASES="$R" \
       ${DAIMON_TOPIC_UNFINISHED:+--setenv=DAIMON_TOPIC_UNFINISHED="$DAIMON_TOPIC_UNFINISHED"} /bin/bash "$HERE/deploy-topic.sh" --stopped $N $1 $([ -n "$OPEN" ] || echo restart); code=$?
     # What it returns may be of the client alone, which can end before the unit does, or never have made it: what is there says.
-    closer_down && ! held && ! owes_processes || { [ -z "$OPEN" ] || [ "$(is daimon-$N)" != down ] || echo restart >>"$OWED"; return 5; }
+    closer_down && ! held && ! owes_processes || return 5
     [ "$(is daimon-$N)" = down ] && { code=0; break; }
-    [ $code = 3 ] && continue  # it was told nothing: one that ended by itself meanwhile, and starts, is looked at again
     [ ! -e "$OWED" ] || return 5
-    code=1; break
+    [ $code = 3 ] || { code=1; break; }
   done
-  [ $code != 3 ] || [ ! -e "$OWED" ] || { runs && nothing_owed; } || return 5
   [ $code = 0 ] || return $code
   [ "$(is daimon-$N)" = down ] || return 5
-  # Found only now, or not to be read.
-  [ -n "${3:-}" ] || [ "$(left_behind)" = 0 ] || { [ -z "$ran" ] || go_on; return 3; }
   systemctl --user stop daimon-$N-relay 2>/dev/null  # an opening that failed took its unit away
   down || return 5
 }
-# After a 3 of it.
-kept() { [ "$(is daimon-$N)" = down ] && echo "it was down already, and a command of it goes on" || echo "not stopped: it has work in hand"; }
 if [ -n "$CLOSE" ]; then
   # What it keeps unsent (after a Stop, say) is no work of now, but it is not stopped with it: it would be started again at once, each time.
   [ "$(owed)" = 0 ] || { log "not closed: it has something that it did not finish"; exit 3; }
   { [ "$(busy)" = 0 ] && sleep 3 && [ "$(busy)" = 0 ]; } || { log "not closed: it is not idle"; tell_left; exit 3; }
   quiet_stop at_rest 1; code=$?
-  [ $code = 3 ] && { log "not closed: something came meanwhile, and goes on"; tell_left; [ "$(is daimon-$N)" != down ] || go_on; exit 3; }
+  [ $code = 3 ] && { log "not closed: something came meanwhile, and goes on"; tell_left; exit 3; }
   [ $code = 5 ] && unknown "what closes it does not end, or left something"
   [ $code = 0 ] || { log "not closed: the entry could not be stopped"; exit 1; }
   # One that ended by itself meanwhile may have left something.
   [ "$(owed)" = 0 ] || { log "not closed: it ended by itself with something that it did not finish"; go_on; exit 3; }
   systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null; both_are disabled || unknown "it stopped, and would start with the host"
   nothing_owed || unknown "it stopped, and what it owed could not be taken away"
-  log "closed: its state and units stay"; exit 0
+  log "closed: its state and units stay"; tell_left; exit 0
 fi
 if [ -z "$OPEN" ]; then
   quiet_stop in_hand 10; code=$?
   case $code in
-    0) nothing_owed || unknown "it stopped, and what it owed could not be taken away"; log "stopped, with nothing in hand";;
-    3) log "$(kept)"; tell_left;; 5) unknown "what closes it does not end, or left something";; *) log "the entry did not stop";;
+    0) nothing_owed || unknown "it stopped, and what it owed could not be taken away"; log "stopped, with nothing in hand"; tell_left;;
+    3) log "not stopped: it has work in hand"; tell_left;; 5) unknown "what closes it does not end, or left something";; *) log "the entry did not stop";;
   esac
   exit $code
 fi
@@ -298,7 +290,7 @@ if [ -n "$RUNS" ]; then
   log "it runs already: only checked"
 else
   # Nothing is written under a running entry.
-  quiet_stop in_hand 1 opens; code=$?
+  quiet_stop in_hand 1; code=$?
   [ $code = 0 ] || { log "the entry did not stop; nothing written"; [ $code = 5 ] || code=1; exit $code; }
   nothing_owed || unknown "what it owed could not be taken away, and nothing was written"
   systemctl --user reset-failed daimon-$N daimon-$N-relay 2>/dev/null  # one that systemd gave up on starts again
@@ -334,11 +326,11 @@ if [ "$st" = open ]; then
 fi
 if [ "$st" != open ]; then
   quiet_stop in_hand 10; code=$?
-  [ $code = 0 ] || { log "FAIL: session=$st; not open, and left as it is: $([ $code = 3 ] && kept || { [ $code = 5 ] && echo "it is not known whether it stopped" || echo "it did not stop"; })"; [ $code != 3 ] || tell_left; exit $code; }
+  [ $code = 0 ] || { log "FAIL: session=$st; not open, and left as it is: $([ $code = 3 ] && echo "it has work in hand" || { [ $code = 5 ] && echo "it is not known whether it stopped" || echo "it did not stop"; })"; tell_left; exit $code; }
   nothing_owed || unknown "session=$st; it stopped, and what it owed could not be taken away"
   systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null
   rm -f $U/daimon-$N.service $U/daimon-$N-relay.service; systemctl --user daemon-reload
   [ ! -e $U/daimon-$N.service ] && [ ! -e $U/daimon-$N-relay.service ] || unknown "session=$st; it stopped, and its units could not be removed"
-  log "FAIL: session=$st; not open: stopped, and its units removed"
+  log "FAIL: session=$st; not open: stopped, and its units removed"; tell_left
   exit 1
 fi

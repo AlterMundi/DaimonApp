@@ -186,7 +186,7 @@ def fixture():
                 self.assertTrue(self.act == '--halt' or self.enabled() == [False, False], said)
             elif code == 0 and self.act == '--again':
                 self.assertTrue('0' not in up and self.told is None and all(self.enabled()) and not (self.at / 'stopping').exists(), said)
-            elif code == 3 or code == 1 and self.act != '--open':  # it goes on, and owes nothing
+            elif code in (1, 3) and self.act != '--open':  # it goes on, and owes nothing
                 self.assertFalse((self.at / 'stopping').exists(), said)
                 q.until(lambda: '0' not in self.pids())
             self.quiet()

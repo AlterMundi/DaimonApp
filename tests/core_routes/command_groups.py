@@ -530,9 +530,9 @@ def g6(route):
         e.shown('it goes on')
         assert e.worker() != worker
 
-        def kept(act):
+        def kept(act, ends=3):
             code, out = deploy(act)
-            assert (code, is_now(command)[1]) == (3, begun) and f'PID {command} goes on' in out and f'systemctl --user stop {scope}' in out, (code, out)
+            assert (code, is_now(command)[1]) == (ends, begun) and f'PID {command} goes on' in out and f'systemctl --user stop {scope}' in out, (code, out)
             return out
         time.sleep(1)
         if route in REAL and (is_now(command) or ('', ''))[1] != begun:  # a harness that still was above it: the record of the session led to both
@@ -542,8 +542,9 @@ def g6(route):
         assert ctl('show', '-p', 'MainPID', '--value', e.unit) == str(e.proc.pid), said
         ctl('stop', e.unit)
         assert ctl('show', '-p', 'MainPID', '--value', e.unit) == '0'
-        for act in ('--halt', '--close'):  # the entry is down, and with it whoever would answer for the command
-            kept(act)
+        # The entry is down, and with it whoever would answer for the command: a close does not end well, and a halt has nothing to stop and names it.
+        kept('--halt', 0)
+        kept('--close')
         (e.root / 'ready.json').unlink()
         e.start()
         if route.startswith('claude'):
