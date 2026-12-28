@@ -2096,7 +2096,8 @@ def k111(route):
         assert got['ok'] is False and 'it may or may not have done this' in got['text'], got
         for tool, args in (('report', {'commission': 'c1', 'state': 'done', 'text': 'Built'}), ('history', {}), ('consult', {'to': 'Beta', 'question': 'go'})):
             got = said(call(tool, **args))
-            assert got['ok'] is False and got['text'].startswith('this was not done') and 'until this turn ends' in got['text'], (tool, got)
+            assert got['ok'] is False and got['text'].startswith('this was not done: the connection with the core was lost'), (tool, got)
+            assert all(w in got['text'] for w in ('until this turn ends', 'Do not try them again')), (tool, got)
         assert w.p.poll() is None, 'the turn had ended: this shows nothing'
         assert w.wait('controller_call', 1) is None, 'a later call was sent'
         assert w.p.wait(20) == 0, w.p.returncode

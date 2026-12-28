@@ -1574,7 +1574,7 @@ fn core_away() -> Value {
 /// The answer to a controller call made once the core left: it is not sent, as
 /// no core answers this worker again.
 fn core_gone() -> Value {
-    json!({ "ok": false, "text": "this was not done: the core restarted, and these tools do not answer again until this turn ends. Do not try them again: finish your work, and say in your answer what you wanted to report or ask with them" })
+    json!({ "ok": false, "text": "this was not done: the connection with the core was lost, and these tools do not answer again until this turn ends. Do not try them again: finish your work, and say in your answer what you wanted to report or ask with them" })
 }
 
 /// Refuses a turn that the harness never got; `reset` in milliseconds.
