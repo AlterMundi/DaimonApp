@@ -26,7 +26,9 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   `/stop all` names those releases. Take them out of the folder and start the Gateway again. Where `current` is itself
   a release from before that question, it cannot answer: the order stays off, and is told as
   not known, with no names. An earlier release that is installed after that start is not seen
-  until the next one; a Topic that runs it is told as not reached.
+  until the next one; a Topic that runs it is told as not reached. The owner socket's
+  `status` says how it is, as `global_stop: true|false`, and the app offers `/stop all`
+  only where that is true.
 - **Who:** the paired person alone, and only by their own message as the Bot API
   gave it. A forward, a bot, another allowed user, the owner socket, the app, a
   tool, a command, a session request or a repeated update writes nothing. This is

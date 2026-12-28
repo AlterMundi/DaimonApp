@@ -337,6 +337,12 @@ fn end(shared: &AppShared, update: &Update, now: u64) -> Result<String> {
     })
 }
 
+/// Whether the person's `/stop all` pauses anything on this host now, for whoever
+/// shows it. Being configured is not enough (`GlobalStop::Kept`).
+pub(super) fn is_on(shared: &AppShared) -> bool {
+    *shared.engine_flag.global_stop() == GlobalStop::On
+}
+
 /// Nothing is stopped here, and why.
 fn off(shared: &AppShared, why: &GlobalStop) -> String {
     let (mut spanish, mut english) = (
@@ -369,7 +375,7 @@ fn off(shared: &AppShared, why: &GlobalStop) -> String {
 fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
     let shared = &app.shared;
     let flag = &shared.engine_flag;
-    if *flag.global_stop() != GlobalStop::On {
+    if !is_on(shared) {
         if flag.enabled() {
             decided(shared, update, &PauseAsk::Refused, now)?;
         }

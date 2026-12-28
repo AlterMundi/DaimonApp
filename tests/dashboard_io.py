@@ -297,6 +297,29 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.headers['x-accel-buffering'],'no')
         self.assertEqual(response.text,'data: {"changes": ["conversation"]}\n\n: keepalive\n\n')
+        # The stream is named only when it has something new; what a notice came
+        # too early for, or a lost look, is told at the next heartbeat.
+        seen=iter([(1,7),(1,7),(2,7),sqlite3.OperationalError('Synthetic busy store'),(3,8),(3,8),(4,9),(4,9)])
+        class Look:
+            closed=0
+            def __call__(self):
+                value=next(seen)
+                if isinstance(value,Exception):raise value
+                return value
+            def close(self):Look.closed+=1
+        async def notices(paths, subscriptions):
+            yield {'conversation'}
+            yield {'alerts'}
+            for _ in range(2):yield {'conversation'}
+            for _ in range(2):yield set()
+            yield set()
+            yield set()
+        self.provider.stream_look=Look
+        with patch('dashboard.live.changes',notices):
+            response=self.client.get('/api/interaction/events')
+        self.assertEqual([json.loads(line[6:])['changes'] if line.startswith('data') else line for line in response.text.split('\n\n') if line],
+            [['conversation','stream'],['alerts'],['conversation'],['conversation'],['conversation','stream'],': keepalive',['conversation','stream'],': keepalive'])
+        self.assertEqual(Look.closed,1)
         self.assertEqual(self.provider.resumes,[])
 
     def test_public_live_browser_transport_is_served_as_an_asset(self):
@@ -714,6 +737,18 @@ class ProviderIO(unittest.TestCase):
                     with self.assertRaises(Exception):self.provider.resume('delayed-123456789012','op-A')
                     call.assert_not_called()
 
+    def test_stopping_everything_is_on_only_when_the_running_gateway_says_so(self):
+        from dashboard.provider import ProviderUnavailable
+        for told,on in (({'state':'no_operation','global_stop':True},True),({'state':'no_operation','global_stop':False},False),
+                        ({'state':'no_operation'},False),({'global_stop':'true'},False),(None,False)):
+            with patch('dashboard.provider.control',return_value=told) as call:
+                self.assertIs(self.provider.global_stop(),on,told)
+            self.assertEqual(call.call_args.args[1:],(None,'status'))
+        for error in (ProviderUnavailable('gone'),TimeoutError(),ValueError('not JSON')):
+            with patch('dashboard.provider.control',side_effect=error):self.assertIs(self.provider.global_stop(),False)
+        # Configured is not on.
+        self.provider.receiver.setdefault('engine_flag',{})['global_stop']='/releases'
+        with patch('dashboard.provider.control',return_value={'state':'no_operation'}):self.assertIs(self.provider.global_stop(),False)
     def test_resume_selects_only_the_observed_owned_stopped_operation(self):
         with closing(sqlite3.connect(self.db)) as db:
             db.execute('INSERT INTO stop_operations VALUES(?,?,?,?)',('op-A',100,'stopped',json.dumps({'targets':[]})));db.commit()
