@@ -880,7 +880,9 @@ written for whoever asked is such work too: the entry writes it before it leaves
 in one Topic: it stops its entry, asks nothing of it, closes in its store what
 was begun, cut and with the reason, tells whoever asked, and starts the Topic on
 the release of `current`. It is for work that does not end, for a release that
-does harm while it serves and for one whose entry does not start. It is run from
+does harm while it serves and for one whose entry does not start. An alert that
+was being given when its unit stopped goes on with the place of the entry: it waits
+for that, up to a minute, and writes nothing while another has it. It is run from
 the scripts of the release that has the projects
 (`$R/REL/scripts/topic/daimon-release`): an earlier one does not know it. It needs that
 release's program to open its own store; without that there is only the copy in

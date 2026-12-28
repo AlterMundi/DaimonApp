@@ -1192,3 +1192,29 @@ fn a_pause_of_everything_does_not_count_towards_the_alert_of_a_goal() {
     assert_eq!(after(&state, &flag, 60 * MIN), (10 + 3 + 2) * MIN);
     assert_eq!(after(&State::default(), &flag, 60 * MIN), 10 * MIN);
 }
+
+/// An alert outlives a stop of the unit with the place of the entry: whoever
+/// needs it gets it once that ends, and not before, or is refused in time.
+#[test]
+fn the_place_of_the_entry_is_waited_for_and_never_shared() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    drop(daimon_engine_flag::FlagStore::open(&store).unwrap());
+    let key = ConversationKey::new("-1:8");
+    let take = |ms| crate::writer_lock(&store, &key, Duration::from_millis(ms));
+    let alerting = take(0).unwrap();
+    for ms in [0, 300] {
+        assert!(take(ms).unwrap_err().contains("one writer only"));
+    }
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            over.store(true, Ordering::SeqCst);
+            drop(alerting);
+        });
+        let _writer = take(30_000).unwrap();
+        assert!(over.load(Ordering::SeqCst));
+    });
+}

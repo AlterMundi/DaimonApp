@@ -239,16 +239,22 @@ fn cli_inner(name: &str, args: &[String]) -> Result<String, (i32, String)> {
 /// What `close-projects` ends with when that is so (`daimon-release` reads it).
 const NOT_TOLD: i32 = 3;
 
+/// How long `close-projects` waits for the place of the entry. A stop of the
+/// unit ends its main process only, and an alert that `start-topic` was giving
+/// (`not-opened`, `keeps-ending`) goes on: this is what it gives it.
+const ALERTING: Duration = Duration::from_secs(60);
+
 /// Acts on the store of a conversation whose entry is down, and keeps any
-/// other from it meanwhile.
+/// other from it meanwhile. `wait`: for whoever has it to let it go.
 pub(crate) fn with_it_down<T>(
     config: &crate::Config,
+    wait: Duration,
     act: impl FnOnce(&mut Core, Timestamp, crate::Flag) -> Result<T, String>,
 ) -> Result<T, String> {
     let failed = |e: &dyn std::fmt::Display| e.to_string();
     let key = daimon_engine_flag::ConversationKey::new(&config.conversation.id);
     let flag = daimon_engine_flag::FlagStore::open(&config.flag_store).map_err(|e| failed(&e))?;
-    let _writer = crate::writer_lock(&config.flag_store, &key)
+    let _writer = crate::writer_lock(&config.flag_store, &key, wait)
         .map_err(|e| format!("stop its entry first, which would write over this: {e}"))?;
     let file = config.dir.join("core.sqlite");
     if !file.is_file() {
@@ -264,7 +270,7 @@ pub(crate) fn with_it_down<T>(
 /// it: nobody else would, once an earlier release serves.
 fn close_projects(config: &str, why: &str) -> Result<String, (i32, String)> {
     let config = crate::Config::read(Path::new(config)).map_err(|e| (1, e))?;
-    let (closed, told) = with_it_down(&config, |core, now, flag| {
+    let (closed, told) = with_it_down(&config, ALERTING, |core, now, flag| {
         let closed = core.close_projects(now, why).map_err(|e| e.to_string())?;
         Ok((closed, crate::ledger::tell(core, &config, &flag)))
     })

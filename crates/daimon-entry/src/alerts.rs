@@ -1208,7 +1208,7 @@ pub(crate) fn told_by_start(kind: Kind, args: &[String]) -> i32 {
         let store = daimon_engine_flag::FlagStore::open(&config.flag_store);
         let store = store.map_err(|e| e.to_string())?;
         let key = ConversationKey::new(&config.conversation.id);
-        let _writer = crate::writer_lock(&config.flag_store, &key)?;
+        let _writer = crate::writer_lock(&config.flag_store, &key, Duration::ZERO)?;
         let flag = Flag(std::sync::Mutex::new(store));
         unserved(&config, a, &flag, kind, why.clone());
         Ok::<(), String>(())

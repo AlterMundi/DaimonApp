@@ -366,7 +366,7 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
         blockers.extend(before_the_first(path)?);
     }
     if owes && blockers.is_empty() && !only_looks {
-        crate::sessions::with_it_down(&config, |core, now, _| {
+        crate::sessions::with_it_down(&config, Duration::ZERO, |core, now, _| {
             core.leave_for_earlier(now).map_err(|e| e.to_string())
         })?;
     }

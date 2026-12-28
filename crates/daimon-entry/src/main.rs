@@ -1178,10 +1178,12 @@ fn seed_text(config: &Config) -> Result<Option<String>, String> {
         .transpose()
 }
 
-/// The exclusive lock of one conversation key's writer.
+/// The exclusive lock of one conversation key's writer, which whoever has it
+/// is given this long to let go.
 fn writer_lock(
     flag_store: &std::path::Path,
     key: &ConversationKey,
+    wait: Duration,
 ) -> Result<std::fs::File, String> {
     // The store's one name: two configured paths to the same file (a
     // symlink, a relative path) take the same lock.
@@ -1195,7 +1197,13 @@ fn writer_lock(
         .write(true)
         .open(&path)
         .map_err(|e| format!("writer lock {name}: {e}"))?;
-    match file.try_lock() {
+    let began = std::time::Instant::now();
+    let mut locked = file.try_lock();
+    while matches!(locked, Err(std::fs::TryLockError::WouldBlock)) && began.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(100));
+        locked = file.try_lock();
+    }
+    match locked {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "another entry already serves {key} (writer lock {name}); one writer only"
@@ -1236,7 +1244,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     // there: a second entry for the same key (whatever its directory) refuses
     // to start. The lock lives beside the flag store both engines share and is
     // held for the life of this process (released by the kernel when it ends).
-    let _writer = writer_lock(&config.flag_store, &key)?;
+    let _writer = writer_lock(&config.flag_store, &key, Duration::ZERO)?;
     // One writer: the flag must name this core the owner before it serves,
     // or a handover must be moving the conversation here (a held start).
     let owner = store.owner(&key).map_err(|e| e.to_string())?;

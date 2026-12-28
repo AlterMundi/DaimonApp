@@ -167,8 +167,9 @@ class Topic:
         (self.at / 'core').symlink_to('entry')
         self.alerts = root / 'alerts'
         script = root / 'alert.py'
-        script.write_text('import json, sys\np = json.load(sys.stdin)\n'
+        script.write_text('import json, os, sys, time\np = json.load(sys.stdin)\n'
                           f'open({str(self.alerts)!r}, "a").write(json.dumps(p) + "\\n")\n'
+                          f'os.path.exists({str(self.alerts) + ".slow"!r}) and time.sleep(4)\n'
                           'print(json.dumps({**{k: p[k] for k in ("schema", "producer_id", "incident_id", "revision")}, "accepted_at": p["updated_at"], "idempotent": False}))\n')
         entry = self.at / 'entry.json'
         value = json.loads(entry.read_text())
@@ -463,6 +464,7 @@ def tried_with_a_project(route):
         wait('it is tried', lambda: topic.health().get('running') == 'later' and topic.record().get('trying'), 60)
         judge.say('Hold the second door [fixture:consult=own,about=alpha-net,consulted_do=slow=600000,reply=Passed on]')
         wait('the project works', lambda: f'{judge.key}#alpha-net' in kept.live(judge), 40)
+        pathlib.Path(f'{topic.alerts}.slow').touch()  # whoever alerts has the place of the entry until it is answered, and outlives a stop of the unit
         topic.breaks_now()
         assert topic.record().get('opened') == 'earlier', 'it opened before this could look'
         topic.kill()
