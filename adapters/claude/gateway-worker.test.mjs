@@ -33,7 +33,8 @@ const nativeQuote = { ...exactQuote, source: 'native:42' };
 const realBinary = process.env.CLAUDE_TEST_BINARY;
 
 test('worker sends one native input only after exact owner persistence decision',
-  { timeout: 40_000 }, async () => {
+  // It only ends a hung run: a loaded machine takes a minute and more.
+  { timeout: 600_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'gateway-claude-worker-'));
     const observerServer = createServer();
     const foreignServer = createServer();

@@ -11,19 +11,21 @@ import json
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 from routes import ALL_ROUTES, ROUTES, adapter_args, program
 
 
 def run(target, route):
-    out = pathlib.Path(f'/tmp/conformance-{route}-{pathlib.Path(target).name}.json')
-    cmd = [str(pathlib.Path(target) / 'daimon-conformance'), '--adapter', program(target, route),
-           '--profile', ALL_ROUTES[route][1], '--json', str(out)]
-    for a in adapter_args(route, target=target):
-        cmd += ['--adapter-arg', a]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    results = json.loads(out.read_text()) if out.exists() else []
-    out.unlink(missing_ok=True)
+    # Its own directory: two runs at once must not read each other's results.
+    with tempfile.TemporaryDirectory(prefix='daimon-conformance-') as private:
+        out = pathlib.Path(private) / 'results.json'
+        cmd = [str(pathlib.Path(target) / 'daimon-conformance'), '--adapter', program(target, route),
+               '--profile', ALL_ROUTES[route][1], '--json', str(out)]
+        for a in adapter_args(route, target=target):
+            cmd += ['--adapter-arg', a]
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        results = json.loads(out.read_text()) if out.exists() else []
     return route, r.returncode, results, r.stdout
 
 

@@ -192,11 +192,7 @@ async fn wait_for_general_steer(app: &App, log: &std::path::Path) -> i64 {
 
 #[cfg(unix)]
 fn worker_frames(log: &std::path::Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    super::tests::json_lines(log)
 }
 
 /// Reserve one Live context return of the general (not heartbeat attention).
