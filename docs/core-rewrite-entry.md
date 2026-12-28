@@ -2274,14 +2274,20 @@ A session that waits, for either reason, has three ways on:
   says why. When another process has the session, or it turns out that its end
   loses an answer, that alert is resolved and opened again, with the action that
   is right now.
+  The person is told in the conversation then too, once for that process.
 - Whoever sees that the process may be ended does it by name; the entry may be
   running or not: `daimon-entry end-leftover <config.json> --session ID --pid N
   --start N --by WHO --reason TEXT [--stopped] [--unwritten]`. It ends that process, with all
   below it, and nothing else; if another one has the session by then, it ends
   nobody and says which. One that is stopped was paused by somebody: it is ended
-  only with `--stopped`, on a person's word. So is one that is known to have an
-  answer it could not write, with `--unwritten`. It says before what is known:
-  stopped or not, and that answer, or that it is not known. Who asked and why is written in
+  only with `--stopped`. `--unwritten` accepts that an answer that is not
+  written is lost: it is needed where there is one, and also where that is not
+  known. Both take a person's word; `needs` in the health and the action of the
+  alert say which ones it takes. The command asks the worker itself first. Only
+  its answer that it has nothing unwritten and runs no turn takes the second need
+  away. If it does not say, a warning from before stands: the file beside its
+  record, or the alert that the entry keeps in its own directory, as a disk that
+  takes no answer may not take that file. It says before what is known. Who asked and why is written in
   `DIR/end-leftover.jsonl` before the process is touched, and what came of it
   after. Nothing calls it by itself.
 

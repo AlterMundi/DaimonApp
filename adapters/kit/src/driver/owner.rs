@@ -23,8 +23,7 @@ use daimon_core::process::ProcessId;
 
 use super::{
     AdapterEvent, Backend, Driver, Due, Duration, End, Holder, Instant, InterruptCause, Journal,
-    Kit, Msg, Native, OpenReq, PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque,
-    bridge, json,
+    Kit, Msg, Native, OpenReq, PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, json,
 };
 use crate::journal::safe;
 
@@ -273,16 +272,14 @@ impl<B: Backend> Driver<B> {
             }),
         };
         let journal = Journal::load(&Journal::path(&state, native));
-        let work = journal.map(|j| j.and_then(|j| j.busy));
-        let rests = matches!(work, Ok(None));
-        let work = work.ok().flatten();
+        let work = journal.ok().flatten().and_then(|j| j.busy);
         // Nobody waits for the turn it runs, or ran.
         let stop = interrupted || awaited.is_none() && (work.is_some() || known.unwritten);
         // `leave` tells the interrupt of that turn from a worker nobody waits
         // for: whoever gets it does not stop another turn's work for either.
         let ask = json!({ "kind": "writer", "session": req.session,
             "turn": awaited.or(work.as_ref()), "stop": stop, "leave": awaited.is_none() });
-        let said = bridge::ask(&owner.socket, &ask, ASK).ok();
+        let said = lease::ask(worker, &owner.socket, &ask, ASK);
         let says = |what: &str| said.as_ref().and_then(|said| said[what].as_bool());
         self.busy |= says("working") == Some(true);
         // The question took time: another may have the session now.
@@ -308,7 +305,7 @@ impl<B: Backend> Driver<B> {
         }
         // That nothing is lost is known only while it says so, and does nothing
         // more that it may come to lose.
-        let nothing = alone && rests && unwritten == Some(false);
+        let nothing = alone && says("rests") == Some(true) && unwritten == Some(false);
         let unwritten = known.unwritten.then_some(true);
         let why = unwritten.map_or("keeps it", |_| "has an answer it cannot write yet");
         let (why, holder) = in_the_way(&state, worker, owner, why);
@@ -363,7 +360,7 @@ impl<B: Backend> Driver<B> {
             }
         }
         let _ = reply.send(json!({ "ok": ours, "attached": !orphan, "working": working,
-            "unsaved": unsaved }));
+            "unsaved": unsaved, "rests": self.turn.is_none() }));
     }
 
     /// Whether this worker may end for that, with what it has right now: a turn

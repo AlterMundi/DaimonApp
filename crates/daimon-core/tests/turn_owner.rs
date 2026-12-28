@@ -245,6 +245,49 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     assert_eq!(s.outcome_of(&waits), "settled");
 }
 
+/// Told to end a process, the person is told once more when its end turns out to
+/// lose an answer: not at each report, nor after a restart.
+#[test]
+fn a_loss_known_after_the_notice_is_told_once() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Work");
+    let fails = |s: &mut Sim, pid: u32, unwritten: Option<bool>| {
+        s.event(
+            &sid,
+            AdapterEvent::OpenFailed {
+                reason: "a process may still write it".into(),
+                ended: false,
+                account: false,
+                gone: false,
+                waits: true,
+                holder: Some(Holder {
+                    pid,
+                    start: 99,
+                    stopped: false,
+                    session: Some(sid.clone()),
+                    unwritten,
+                }),
+            },
+        );
+        let all = s.core.pending_deliveries(Surface::Telegram);
+        let of = |text: &str| all.iter().filter(|d| d.text.contains(text)).count();
+        (
+            of("somebody must end it"),
+            of("Ending it loses that answer"),
+        )
+    };
+    assert_eq!(fails(&mut s, 42, None), (0, 0));
+    assert_eq!(fails(&mut s, 42, None), (1, 0));
+    assert_eq!(fails(&mut s, 42, None), (1, 0));
+    for _ in 0..3 {
+        assert_eq!(fails(&mut s, 42, Some(true)), (1, 1));
+        assert_eq!(fails(&mut s, 42, None), (1, 1));
+    }
+    // Another process, another answer.
+    assert_eq!(fails(&mut s, 43, Some(true)), (1, 2));
+}
+
 /// Under a Stop the worker that waits is not replaced: the person is told when
 /// the next try would have been, once.
 #[test]

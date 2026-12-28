@@ -397,7 +397,7 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     // One that was paused takes a person's word.
     let why = held(&at(2, Some(true), false), KEY, config, &State::default());
     let why = why.unwrap_or_default();
-    assert!(why.contains("with --stopped too") && why.contains(ends));
+    assert!(why.contains("with --stopped and --unwritten too") && why.contains(ends));
     assert!(why.contains("not known") && !why.contains("loses it"));
     // Its answer would be lost, and a record without its session has no command.
     let mut o = at(2, Some(false), false);
@@ -406,7 +406,7 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     };
     by(&mut o, |h| h.unwritten = Some(true));
     let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
-    assert!(why.contains("loses it") && why.contains("--unwritten too") && why.contains(ends));
+    assert!(why.contains("loses it") && why.contains("with --unwritten too") && why.contains(ends));
     // That it is stopped does not hide it.
     by(&mut o, |h| h.stopped = true);
     let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
@@ -415,7 +415,15 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     by(&mut o, |h| h.session = None);
     let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
     assert!(why.contains("no command") && !why.contains("end-leftover"));
+    assert!(why.contains("loses it"));
     assert_eq!(holders(&o, KEY, config)[0]["ends_it"], json!(null));
+    // Only its own word that it has none takes no flag.
+    let needs = |o: &Observation| holders(o, KEY, config)[0]["needs"].clone();
+    let word = |flags: &str| json!(format!("only with a person's word, and with {flags} too"));
+    let mut o = at(2, Some(false), false);
+    assert_eq!(needs(&o), word("--unwritten"));
+    by(&mut o, |h| h.unwritten = Some(false));
+    assert_eq!(needs(&o), json!(null));
     // Another process has it: the first command is worth nothing.
     let mut state = State::default();
     let mut open = |o: &Observation| {
@@ -452,6 +460,8 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     assert_eq!(open(&o).len(), 5);
     by(&mut o, |h| h.unwritten = None);
     assert_eq!(open(&o).len(), 5);
+    // The entry has it for that very process.
+    assert!(loses(&state, 43, 7) && !loses(&state, 43, 8) && !loses(&state, 42, 7));
     // It does not open for another reason now.
     assert!(held(&at(2, None, false), KEY, config, &state).is_none());
     let [shown] = &holders(&at(1, Some(true), false), KEY, config)[..] else {

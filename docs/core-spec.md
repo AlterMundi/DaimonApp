@@ -885,7 +885,9 @@ when a human writes. While the conversation is stopped, that retry waits
 keeping its back-off count. From the second failure in a row its human is told why and
 what they can do, once until it opens, and then that it is open again
 (`Conversation.told_closed`, stored: a renewed session, or the next start of the
-entry, may be what ends it).
+entry, may be what ends it). Where a process has the session, they are told once
+more when it turns out that its end loses an answer
+(`Conversation.told_unwritten`, that process, stored too).
 *Late text* (#1680): what a native session writes outside any turn, after an
 interrupt or woken by its own background work, is published as its own text
 (`late_text {id, turn?, text}`), once per id, where the request that started the

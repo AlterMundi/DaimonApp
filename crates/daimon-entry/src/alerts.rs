@@ -487,7 +487,8 @@ pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> V
         let why = command.is_none().then_some(crate::leftover::NO_COMMAND);
         Some(
             json!({ "session": s.id, "pid": by.pid, "start": by.start, "stopped": by.stopped,
-            "unwritten": by.unwritten, "of_session": by.session, "ends_it": command, "no_command": why }),
+            "unwritten": by.unwritten, "of_session": by.session, "ends_it": command,
+            "needs": crate::leftover::needs(by), "no_command": why }),
         )
     })
     .collect()
@@ -496,28 +497,31 @@ pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> V
 const LOSES: &str = "It has an answer that it could not write, and its end loses it";
 
 /// What is known of a holder before anybody ends it, and what its end takes.
-fn by_whom(by: &daimon_core::contract::Holder) -> String {
-    let (stopped, loses) = (by.stopped, by.unwritten == Some(true));
-    let mut said = Vec::new();
-    if stopped {
-        said.push("It is stopped: somebody paused it.".to_string());
-    }
-    match by.unwritten {
-        Some(true) => said.push(format!(
+fn known(by: &Holder) -> String {
+    let stopped = by
+        .stopped
+        .then_some("It is stopped: somebody paused it.".to_string());
+    let answer = match by.unwritten {
+        Some(true) => Some(format!(
             "{LOSES}: once its disk can be written it leaves by itself, if it runs."
         )),
-        Some(false) => {}
-        None => {
-            said.push("Whether it has an answer that it could not write is not known.".into());
-        }
-    }
-    said.push(match (stopped, loses) {
-        (false, false) => "See first whether it is at work. If it is hung, end it:".into(),
-        (true, false) => "Only with a person's word, and with --stopped too:".into(),
-        (false, true) => "Only with a person's word, and with --unwritten too:".into(),
-        (true, true) => "Only with a person's word, and with --stopped and --unwritten too:".into(),
-    });
+        Some(false) => None,
+        None => Some("Whether it has an answer that it could not write is not known.".into()),
+    };
+    let said: Vec<String> = stopped.into_iter().chain(answer).collect();
     said.join(" ")
+}
+
+fn process(pid: u32, start: u64) -> String {
+    format!("process {pid} (start {start})")
+}
+
+/// Whether the alert in progress says of that process that its end loses an
+/// answer: the entry keeps that in its own directory.
+pub(crate) fn loses(state: &State, pid: u32, start: u64) -> bool {
+    let told = state.active.get(&Kind::SessionHeld);
+    let told = told.and_then(|a| a.reason.as_deref()).unwrap_or_default();
+    told.lines().next() == Some(&process(pid, start)) && told.contains(LOSES)
 }
 
 /// A session that a process still has when it was tried twice, as its person
@@ -528,7 +532,6 @@ fn held(obs: &Observation, conversation: &str, config: &Path, state: &State) -> 
     let all = sessions(obs, conversation);
     let mut now = all.iter().filter(|s| s.failed_opens >= 2);
     if let Some((s, by)) = now.find_map(|s| Some((s, s.held_by?))) {
-        let first = by_whom(by);
         let end = crate::leftover::command(config, by).map_or_else(
             || {
                 format!(
@@ -536,13 +539,18 @@ fn held(obs: &Observation, conversation: &str, config: &Path, state: &State) -> 
                     crate::leftover::NO_COMMAND
                 )
             },
-            |command| format!("{first} {command}"),
+            |command| {
+                let how = crate::leftover::needs(by).map_or_else(
+                    || "See first whether it is at work. If it is hung, end it:".into(),
+                    |needs| format!("See first whether it is at work. It is ended {needs}:"),
+                );
+                format!("{how} {command}")
+            },
         );
+        let end = format!("{} {end}", known(by));
+        let end = end.trim();
         // Of which session of the topic, for its end to be known.
-        return Some(format!(
-            "process {} (start {})\n{end}\n{}",
-            by.pid, by.start, s.id
-        ));
+        return Some(format!("{}\n{end}\n{}", process(by.pid, by.start), s.id));
     }
     let open = state.active.get(&Kind::SessionHeld)?;
     let told = open.reason.as_deref().unwrap_or_default();

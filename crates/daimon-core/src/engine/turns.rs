@@ -1649,10 +1649,14 @@ impl Core {
         f.retry_at = Some(self.now.plus(wait));
         let reason: String = reason.chars().take(200).collect();
         let project = |id| self.project_of(id).filter(|_| self.state.is_child(id));
+        // Told before to end it, its person is told once more when that turns
+        // out to lose an answer.
+        let loses = f.holder.as_ref().filter(|h| h.unwritten == Some(true));
+        let loses = loses.map(|h| (h.pid, h.start));
         if f.count >= tell_from
             && let Some(s) = self.state.sessions.get(sid)
             && let Some(mut c) = self.state.conversations.get(&s.conversation).cloned()
-            && !c.told_closed
+            && (!c.told_closed || loses.is_some() && loses != c.told_unwritten)
             && let text = f.holder.as_ref().map_or_else(
                 || does_not_open(&reason, project(&c.id).as_deref()),
                 |h| held(h, self.state.is_child(&c.id)),
@@ -1660,6 +1664,7 @@ impl Core {
             && self.notice_home(&c.id, Vec::new(), text)
         {
             c.told_closed = true;
+            c.told_unwritten = loses.or(c.told_unwritten);
             self.put_conversation(c);
         }
         self.failures.insert(sid.clone(), f);
@@ -1677,6 +1682,7 @@ impl Core {
             return;
         };
         c.told_closed = false;
+        c.told_unwritten = None;
         let id = c.id.clone();
         self.put_conversation(c);
         self.notice_home(
@@ -2210,8 +2216,8 @@ fn held(by: &crate::contract::Holder, project: bool) -> String {
     };
     if by.unwritten == Some(true) {
         return format!(
-            "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), con una respuesta que no puede guardar, y alguien tiene que ver por qué. Lo que se escriba espera, y se contesta cuando termine.\n\n\
-             {en}: an earlier session of this Topic still has it (process {pid}), with an answer that it cannot write down, and somebody must see why. What is written waits, and is answered once that ends."
+            "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), con una respuesta que no puede guardar, y alguien tiene que ver por qué. Si se la termina, esa respuesta se pierde. Lo que se escriba espera, y se contesta cuando termine.\n\n\
+             {en}: an earlier session of this Topic still has it (process {pid}), with an answer that it cannot write down, and somebody must see why. Ending it loses that answer. What is written waits, and is answered once that ends."
         );
     }
     let (espera, waits) = if by.unwritten == Some(false) {

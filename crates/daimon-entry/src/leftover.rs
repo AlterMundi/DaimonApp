@@ -7,11 +7,13 @@
 //! It ends exactly that process, with all below it, as any other end
 //! ([`lease::end`]): half done, the next worker of the session finishes it.
 //! The session then opens by itself. A process that is stopped was paused by
-//! somebody, and is ended only with `--stopped`; one that said that it has an
-//! answer it could not write, only with `--unwritten`: both take a person's
-//! word. What is known of it is said before it is ended. Who asked and why is on the
-//! disk, in `end-leftover.jsonl` of the entry's directory, before the process
-//! is touched, and what came of it after. The entry may be running or not.
+//! somebody, and is ended only with `--stopped`. `--unwritten` accepts that an
+//! answer is lost that it could not write: it is needed where that is known, and
+//! where it is not known whether there is one. Only the worker itself, asked now,
+//! takes that need away. Both take a person's word. What is known of it is said
+//! before it is ended. Who asked and why is on the disk, in `end-leftover.jsonl`
+//! of the entry's directory, before the process is touched, and what came of it
+//! after. The entry may be running or not.
 //! Exit 0 ended, 1 refused, 2 a bad invocation.
 
 use std::collections::BTreeSet;
@@ -25,16 +27,19 @@ use daimon_core::lease;
 use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
-use crate::{Config, EntryLauncher, now, state_dir};
+use crate::{Config, EntryLauncher, alert_store, alerts, now, state_dir};
 
 const USAGE: &str = "usage: daimon-entry end-leftover <config.json> --session ID --pid N --start N --by WHO --reason TEXT [--stopped] [--unwritten]";
 const WITHIN: Duration = Duration::from_secs(10);
+/// How long the worker has to answer.
+const ASK: Duration = Duration::from_secs(2);
+const STOPPED: &str = "--stopped";
+const UNWRITTEN: &str = "--unwritten";
 /// Who asked for an end, why and what came of it, one per line.
 const RECORD: &str = "end-leftover.jsonl";
 
 /// The command that ends this holder of a session, for whoever keeps the host
-/// to fill in. That it needs `--stopped` or `--unwritten` is not in it: that
-/// takes a person's word.
+/// to fill in. The flags it needs are said beside it ([`needs`]), not in it.
 /// The session is the one that the holder's record is of; none without it.
 pub(crate) fn command(config: &Path, holder: &Holder) -> Option<String> {
     let entry = std::env::current_exe().unwrap_or_else(|_| "daimon-entry".into());
@@ -46,6 +51,16 @@ pub(crate) fn command(config: &Path, holder: &Holder) -> Option<String> {
         holder.pid,
         holder.start,
     ))
+}
+
+/// What the end of this holder takes besides, if anything.
+pub(crate) fn needs(holder: &Holder) -> Option<String> {
+    let known = Known {
+        stopped: holder.stopped,
+        unwritten: holder.unwritten,
+    };
+    let flags = known.flags().join(" and ");
+    (!flags.is_empty()).then(|| format!("only with a person's word, and with {flags} too"))
 }
 
 /// Why there is none.
@@ -78,16 +93,30 @@ struct Asked {
 #[derive(Clone, Copy)]
 struct Known {
     stopped: bool,
-    /// It said that it has an answer it could not write. No is not known.
-    unwritten: bool,
+    /// Whether it has an answer that it could not write, if that is known.
+    unwritten: Option<bool>,
 }
 
 impl Known {
-    fn of(dir: &Path, p: &ProcessId) -> Self {
+    /// The worker knows; what it said before is on the disk beside it, or in
+    /// the alert of the entry where that one could not be written.
+    fn of(config: &Config, dir: &Path, session: &str, p: &ProcessId) -> Self {
+        let now = lease::says_unwritten(dir, session, p, ASK);
+        let before = || {
+            let told = alert_store::load(config);
+            lease::unwritten(dir, p) || told.is_ok_and(|s| alerts::loses(&s, p.pid, p.start))
+        };
         Self {
             stopped: !p.goes_on(),
-            unwritten: lease::unwritten(dir, p),
+            unwritten: now.or_else(|| before().then_some(true)),
         }
+    }
+
+    /// The flags that its end takes.
+    fn flags(self) -> Vec<&'static str> {
+        let stopped = self.stopped.then_some(STOPPED);
+        let loses = (self.unwritten != Some(false)).then_some(UNWRITTEN);
+        stopped.into_iter().chain(loses).collect()
     }
 
     fn text(self) -> String {
@@ -96,10 +125,12 @@ impl Known {
         } else {
             "runs"
         };
-        let answer = if self.unwritten {
-            "it has an answer that it could not write, and its end loses it"
-        } else {
-            "whether it has an answer that it could not write is not known"
+        let answer = match self.unwritten {
+            Some(true) => "it has an answer that it could not write, and its end loses it",
+            Some(false) => "it says that it has no answer that is not written",
+            None => {
+                "whether it has an answer that it could not write is not known, and its end may lose one"
+            }
         };
         format!("{runs}; {answer}")
     }
@@ -112,11 +143,11 @@ impl Asked {
         let (mut stopped, mut unwritten) = (false, false);
         let mut args = args.iter();
         while let Some(flag) = args.next() {
-            if flag == "--stopped" {
+            if flag == STOPPED {
                 stopped = true;
                 continue;
             }
-            if flag == "--unwritten" {
+            if flag == UNWRITTEN {
                 unwritten = true;
                 continue;
             }
@@ -144,18 +175,19 @@ impl Asked {
 
     /// The process it names, in the state directory whose record says so, or
     /// why it is not to be ended now.
-    fn find(&self, dirs: &BTreeSet<PathBuf>) -> Result<(PathBuf, ProcessId, Known), String> {
+    fn find(
+        &self,
+        config: &Config,
+        dirs: &BTreeSet<PathBuf>,
+    ) -> Result<(PathBuf, ProcessId, Known), String> {
         for dir in dirs {
             let Some(p) = lease::left(dir, &self.session, self.pid, self.start)? else {
                 continue;
             };
-            let known = Known::of(dir, &p);
-            let needs = [
-                ("--stopped", known.stopped && !self.stopped),
-                ("--unwritten", known.unwritten && !self.unwritten),
-            ];
-            let needs = needs.iter().filter(|(_, needed)| *needed);
-            let needs: Vec<&str> = needs.map(|(flag, _)| *flag).collect();
+            let known = Known::of(config, dir, &self.session, &p);
+            let given = [(STOPPED, self.stopped), (UNWRITTEN, self.unwritten)];
+            let mut needs = known.flags();
+            needs.retain(|flag| !given.contains(&(*flag, true)));
             // An end begun was decided: its stop is nobody's pause.
             if !needs.is_empty() && !lease::being_ended(dir, &p) {
                 return Err(format!(
@@ -184,7 +216,7 @@ impl Asked {
 fn record(dir: &Path, asked: &Asked, known: Known, state: &str) -> std::io::Result<()> {
     let line = json!({ "at": now(), "state": state, "by": asked.by, "reason": asked.reason,
         "session": asked.session, "pid": asked.pid, "start": asked.start,
-        "stopped": known.stopped, "unwritten": known.unwritten.then_some(true) });
+        "stopped": known.stopped, "unwritten": known.unwritten });
     let mut file = std::fs::File::options()
         .create(true)
         .append(true)
@@ -209,12 +241,12 @@ fn end(args: &[String]) -> Result<Value, (i32, String)> {
         state_dir(&command)
     }));
     let refused = |e| (1, e);
-    let (_, p, known) = asked.find(&dirs).map_err(refused)?;
+    let (_, p, known) = asked.find(&config, &dirs).map_err(refused)?;
     let unwritten = |e| refused(format!("who asks for it cannot be written: {e}"));
     record(&config.dir, &asked, known, "asked").map_err(unwritten)?;
     eprintln!("process {} {}", p.pid, known.text());
     // Writing it took time.
-    let ended = asked.find(&dirs).and_then(|(dir, p, _)| {
+    let ended = asked.find(&config, &dirs).and_then(|(dir, p, _)| {
         if lease::end(Some(&dir), &p, WITHIN) {
             Ok(())
         } else {

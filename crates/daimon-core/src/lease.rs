@@ -22,8 +22,9 @@
 //! session reads that and finishes the end ([`finish`]).
 
 use std::fs::File;
-use std::io::{Error, ErrorKind};
+use std::io::{BufRead as _, BufReader, Error, ErrorKind, Write as _};
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -164,6 +165,39 @@ impl Lease {
         std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, path)
     }
+}
+
+/// A question to the worker that said it is asked at that socket, answered
+/// within `wait` or not at all. One that is stopped is not asked: it does not
+/// answer, and a full queue of questions would hold whoever asks.
+#[must_use]
+pub fn ask(worker: &ProcessId, socket: &Path, request: &Value, wait: Duration) -> Option<Value> {
+    if !worker.goes_on() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(wait)).ok()?;
+    stream.set_write_timeout(Some(wait)).ok()?;
+    writeln!(stream, "{request}").ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// Whether the worker that has that session in `dir` says now, asked for it,
+/// that it has something it could not write. No only if it runs no turn
+/// either, as that may come to it. None where it does not say.
+#[must_use]
+pub fn says_unwritten(dir: &Path, session: &str, p: &ProcessId, wait: Duration) -> Option<bool> {
+    let lease = all(dir).find_map(|path| {
+        let lease = of_session(&path, session)?;
+        let has = lease.worker.as_ref() == Some(p);
+        (has && lease.holds(dir, &path.with_extension("lock"))).then_some(lease)
+    })?;
+    let request = json!({ "kind": "writer", "stop": false });
+    let said = ask(p, &lease.socket, &request, wait)?;
+    let has = said["unsaved"].as_bool()?;
+    (has || said["rests"] == true).then_some(has)
 }
 
 const ENDING: &str = "ending-";
