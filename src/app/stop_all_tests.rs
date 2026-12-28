@@ -385,7 +385,10 @@ async fn the_owner_socket_says_whether_it_is_on() {
         r#"{"read": ["core-now"], "do_not_read": [], "not_known": [], "cannot_serve": {}}"#;
     let kept = r#"{"read": ["core-now"], "do_not_read": ["core-old"], "not_known": [], "cannot_serve": {}}"#;
     for (says, on) in [(Some(serves), true), (None, false), (Some(kept), false)] {
-        let (app, _db, _dir, _flag) = app_where(says);
+        let (mut app, _db, _dir, _flag) = app_where(says);
+        // Where the owner socket answers for Stop at all.
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.codex.shared_app_server = true;
         let status = stopping::command(&app, 100, "status", None).await.unwrap();
         assert_eq!(status, json!({"state": "no_operation", "global_stop": on}));
     }
