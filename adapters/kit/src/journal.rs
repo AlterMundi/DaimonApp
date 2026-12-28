@@ -142,7 +142,9 @@ impl Journal {
     }
 
     /// How many turns just before this one were refused, for quota or by a busy
-    /// provider, once their prompt may have reached the harness.
+    /// provider, once their prompt may have reached the harness. A continuation
+    /// is passed over: it is written as given before it goes anywhere, and
+    /// nothing here tells one that was refused from one that never left.
     pub fn refused_before(&self, turn: &TurnId) -> usize {
         let refused = |t: &&JTurn| {
             let reason = match &t.outcome {
@@ -151,7 +153,9 @@ impl Journal {
             };
             t.given && matches!(reason, RefusalReason::Quota | RefusalReason::Busy)
         };
+        let of_messages = |t: &&JTurn| t.attempts.iter().any(|a| !a.steer);
         let before = self.turns.iter().rev().skip_while(|t| &t.turn == turn);
+        let before = before.filter(|t| of_messages(t) || !refused(t));
         before.take_while(refused).count()
     }
 

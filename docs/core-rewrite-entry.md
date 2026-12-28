@@ -697,9 +697,11 @@ beside the one it is given next: once for each seat that refused it and for each
 turn refused before. Nothing is taken out. The next prompt, in the same turn or
 the next one, begins by saying so (`context::refused`): how often it was
 refused, as far as the adapter's journal knows ("at least" where it counts turns
-that ended refused), and that the copies, and an interruption among them, are
-that refusal's and not the person's. Without a refusal the prompt has nothing of
-this. For the harnesses of the other adapters it is not known that they keep
+that ended refused; the step of a goal in an earlier turn is not counted, since
+nothing tells one that was refused from one that never left), and that a copy or
+an interruption mark that those tries left is no further request. It says no
+more: which message was refused, and whether the person repeated one or asked
+for a Stop, is not known there. Without a refusal the prompt has nothing of this. For the harnesses of the other adapters it is not known that they keep
 such a copy, and they are told nothing. The conversation's own record has the
 message once: the history tool, the seed and the memory's harvest read that.
 

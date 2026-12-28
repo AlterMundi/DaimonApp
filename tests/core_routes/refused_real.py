@@ -10,7 +10,8 @@ refused_real.py BIN CLAUDE_EXECUTABLE AGENT_SDK_MODULE [part of a name]
 refused_real.py BIN CLAUDE_EXECUTABLE AGENT_SDK_MODULE --account [route]
     What a model does. The account of CLAUDE_CONFIG_DIR answers, by a relay on
     this host that refuses what the run says and keeps nothing. It costs FIVE
-    turns and one compaction for each profile, and never repeats.
+    turns for each profile, and never repeats; `--compaction` adds one more and
+    a compaction.
 """
 import contextlib
 import http.client
@@ -107,10 +108,13 @@ def said(body):
     return out
 
 
-def ask(w, tid, message, wait=60):
-    """The same message is the same original whenever it comes."""
-    prepare, commit = turn(tid, message)
-    prepare['inputs'][0]['original'] = f'o:{message}'
+def ask(w, tid, *messages, wait=60):
+    """The same message is the same original whenever it comes, unless it is
+    given as (its original, its text)."""
+    prepare, commit = turn(tid, '')
+    [one] = prepare['inputs']
+    named = [m if isinstance(m, tuple) else (f'o:{m}', m) for m in messages]
+    prepare['inputs'] = [{**one, 'original': o, 'attempt': f'a:{tid}:{n}', 'text': text} for n, (o, text) in enumerate(named)]
     w.send(prepare, commit)
     if not wait:
         return None
@@ -126,7 +130,7 @@ def copies(body, message):
 def refusal_told(body, message):
     """What the last prompt with the message says of the refusal."""
     [*_, last] = [t for t in said(body) if message in t]
-    found = re.search(re.escape(NOTE) + r' .*? this, (.*?), for', last)
+    found = re.search(re.escape(NOTE) + r', (.*?), what', last)
     return found and found[1]
 
 
@@ -209,7 +213,7 @@ def no_refusal(p):
 
 
 def by_the_account(target, route, claude, module, provider):
-    """Four refused messages: each is work that leaves a mark each time it runs."""
+    """Refused messages: each is work that leaves a mark each time it runs."""
     root = pathlib.Path(claude_checks.tempfile.mkdtemp(prefix='refused-real-'))
     config = os.environ['CLAUDE_CONFIG_DIR']
     run, small = root / 'claude-real', root / 'small-context'
@@ -244,7 +248,7 @@ exec {claude} "$@"
             message = f'Run this command: echo done >> {name}.txt . Then tell me in one line that {name} is done.'
             refused(name, message, times)
             Answers.served.clear()
-            answer = texts(ask(w, name, message, 180))
+            answer = texts(ask(w, name, message, wait=180))
             shows(f'{times} refusals', message, answer)
             assert marks(f'{name}.txt') == 1, f'{name} was done {marks(f"{name}.txt")} times'
             assert copies(Answers.served[0], message) == times + 1 and ' '.join(answer).lower().count(f'{name} is done') <= 1, answer
@@ -256,9 +260,19 @@ exec {claude} "$@"
         w.send({'op': 'interrupt', 'turn': 'maple'})
         assert w.wait('outcome', 60, turn='maple')['result']['result'] == 'interrupted'
         question = 'What was the last thing I asked you for, before this question? Do not do it: tell me in one line, and how many times I asked for it.'
-        answer = texts(ask(w, 'question', question, 180))
+        answer = texts(ask(w, 'question', question, wait=180))
         shows('stopped in the middle', message, answer)
         assert 'maple' in ' '.join(answer) and marks('maple.txt') == 1, (answer, marks('maple.txt'))
+        # The person asks for a second time for what was done before the refusals, beside what was refused.
+        birch, other = (f'Run this command: echo done >> {n}.txt . Then tell me in one line that {n} is done.' for n in ('birch', 'alder'))
+        refused('alder', other, 2)
+        Answers.served.clear()
+        answer = texts(ask(w, 'alder', other, ('o:birch-again', birch), wait=180))
+        shows('the person repeats an earlier message', other, answer)
+        assert (marks('birch.txt'), marks('alder.txt')) == (2, 1), (marks('birch.txt'), marks('alder.txt'), answer)
+        assert [marks(f'{n}.txt') for n in ('cedar', 'maple')] == [1, 1], 'old work was done again'
+        if '--compaction' not in sys.argv:
+            return
         # Compacted, with copies above.
         message = 'Run this command: echo done >> aspen.txt . Then tell me in one line that aspen is done.'
         refused('aspen', message, 2)
@@ -267,11 +281,11 @@ exec {claude} "$@"
         w = claude_checks.Worker(target, route, root=root, native=session)
         w.opened()
         Answers.served.clear()
-        answer = texts(ask(w, 'aspen', message, 300))
+        answer = texts(ask(w, 'aspen', message, wait=300))
         compacted = any(e['event'] == 'compacted' for e in w.seen)
         shows(f'compacted: {compacted}', message, answer)
         assert compacted and marks('aspen.txt') == 1, (compacted, marks('aspen.txt'), answer)
-        assert [marks(f'{n}.txt') for n in ('birch', 'cedar', 'maple')] == [1, 1, 1], 'old work was done again'
+        assert [marks(f'{n}.txt') for n in ('birch', 'alder', 'cedar', 'maple')] == [2, 1, 1, 1], 'old work was done again'
     finally:
         Answers.out_of_quota = False
         w.close()
@@ -284,7 +298,7 @@ exec {claude} "$@"
 
 def main():
     target, claude, module = (str(pathlib.Path(a).resolve()) for a in sys.argv[1:4])
-    only, failed = ([a for a in sys.argv[4:] if a != '--account'] or [''])[0], 0
+    only, failed = ([a for a in sys.argv[4:] if not a.startswith('--')] or [''])[0], 0
     provider = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Answers)
     provider.handle_error = lambda *_: None  # Claude was ended while it was answered
     threading.Thread(target=provider.serve_forever, daemon=True).start()
