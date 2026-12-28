@@ -355,9 +355,10 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let now = Utc::now();
     let after = settings.status_after_seconds.clamp(1, 120) as i64;
     let mut shown = 0;
+    let notice_since = store.silence_notice_since(cutoff)?;
     // In the topic the human wrote in, reactions show a message on its way;
     // only a relay from another conversation gets a text status there.
-    for original in store.silent_originals(human, cutoff, &now.to_rfc3339(), 16, true)? {
+    for original in store.silent_originals(human, &notice_since, &now.to_rfc3339(), 16, true)? {
         let age = chrono::DateTime::parse_from_rfc3339(&original.captured_at)
             .map(|at| now.timestamp() - at.timestamp())
             .unwrap_or(i64::MAX);
@@ -378,7 +379,13 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
             circuit.as_ref(),
             running,
         );
-        if !store.original_status_claim(&original.id, human, kind, now.timestamp())? {
+        if !store.original_status_claim(
+            &original.id,
+            human,
+            &original.phase,
+            kind,
+            now.timestamp(),
+        )? {
             continue;
         }
         if age > after + 5 {
@@ -1026,6 +1033,24 @@ pub(super) fn command(app: &App, args: &str) -> Result<Value> {
             Ok(serde_json::json!({"kind": "topic_circuit_closed", "incident": closed}))
         }
         _ => bail!("Use input circuit list|close TOPIC|check TOPIC"),
+    }
+}
+
+/// Owner control: 'input silent list|settle INSTRUCTION REASON'. The messages
+/// of the person that ended neither taken nor given a status, without their
+/// text; one that needs none is settled with a reason, and nothing is sent.
+pub(super) fn silent_command(app: &App, human: i64, args: &str) -> Result<Value> {
+    let store = &app.shared.store;
+    if args == "list" {
+        return Ok(serde_json::json!({"kind": "silent_originals",
+            "originals": store.silent_settleable(human, 64)?}));
+    }
+    match args
+        .strip_prefix("settle ")
+        .and_then(|args| args.split_once(' '))
+    {
+        Some((id, reason)) => store.silent_settle(human, id, reason, Utc::now().timestamp()),
+        None => bail!("Use input silent list|settle INSTRUCTION REASON"),
     }
 }
 

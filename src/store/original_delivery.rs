@@ -797,6 +797,9 @@ impl Store {
         if let Some((kind, at)) = self.original_status(id)? {
             status["supervision"] = json!({"status": kind, "shown_at": at});
         }
+        if let Some((reason, at)) = self.silent_settled(human, id)? {
+            status["silence_settled"] = json!({"reason": reason, "at": at});
+        }
         // An original delivered in a late packet reports that receipt.
         if let Some(late) = self.late_context_status(id)? {
             status["late_context"] = late;
