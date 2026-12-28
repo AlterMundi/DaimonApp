@@ -130,6 +130,14 @@ impl Profile {
                 },
                 SteerMode::Incorporate,
             ),
+            // It cannot say what it runs by itself.
+            "mute" => (
+                Capabilities {
+                    halt: false,
+                    ..stop_hook
+                },
+                SteerMode::Incorporate,
+            ),
             _ => return None,
         };
         Some(Self {

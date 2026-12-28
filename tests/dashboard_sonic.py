@@ -177,7 +177,7 @@ topic_id=8
         voice={**headers,'content-type':'audio/wav','x-input-id':str(uuid.uuid4()),'x-input-binding':'a'*64,'x-audio-sha256':'c'*64,'x-reply-source':reply['source'],'x-reply-revision':reply['revision']}
         self.assertEqual(self.client.post('/api/interaction/voice',content=b'RIFF',headers=voice).status_code,403)
         self.assertFalse(permitted('GET','/api/interaction/sessions','monitor_readonly',workspace_access=True))
-        self.assertFalse(permitted('POST','/api/stop','interaction_only',workspace_access=True))
+        self.assertFalse(permitted('POST','/api/resume','interaction_only',workspace_access=True))
 
     def test_shared_home_workspace_permission_is_explicit_and_actor_bound(self):
         import time

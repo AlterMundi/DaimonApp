@@ -664,10 +664,17 @@ impl Core {
         }
     }
 
-    /// What a wait needs now: the one reading of every wait.
-    fn step(&self, waiter: &Waiter, wait: &Wait) -> Step {
-        let now = self.now;
-        if wait.deadline.is_some_and(|d| d <= now) {
+    /// Whether the deadline of a wait came, without the time in a pause.
+    fn wait_expired(&self, conversation: &ConversationId, wait: &Wait) -> bool {
+        (wait.deadline).is_some_and(|at| self.due(conversation, wait.since, at))
+    }
+
+    /// What a wait needs now: the one reading of every wait. Whether it
+    /// expired is decided once, by whoever looks at it.
+    fn step(&self, conversation: &ConversationId, at: (&Waiter, bool), wait: &Wait) -> Step {
+        let (now, (waiter, expired)) = (self.now, at);
+        let over = |at| self.due(conversation, wait.since, at);
+        if expired {
             return Step::Over(format!(
                 "its deadline was reached ({} did not happen)",
                 wait.awaited()
@@ -675,8 +682,7 @@ impl Core {
         }
         let mut held: Vec<(usize, String)> = wait.met.clone();
         for (i, on) in wait.conditions() {
-            if matches!(on, WakeOn::Time { at } if *at <= now) && held.iter().all(|(n, _)| *n != i)
-            {
+            if matches!(on, WakeOn::Time { at } if over(*at)) && held.iter().all(|(n, _)| *n != i) {
                 let seconds = now.0.saturating_sub(wait.since.0) / 1000;
                 held.push((i, format!("its time came, after {seconds} s")));
             }
@@ -715,8 +721,19 @@ impl Core {
 
     /// Reads a wait and acts on it: it is over, or a check goes out.
     fn advance_wait(&mut self, conversation: &ConversationId, waiter: &Waiter, wait: &Wait) {
-        match self.step(waiter, wait) {
-            Step::Over(evidence) => self.wait_over(waiter, &evidence),
+        let expired = self.wait_expired(conversation, wait);
+        self.advance(conversation, waiter, wait, expired);
+    }
+
+    fn advance(
+        &mut self,
+        conversation: &ConversationId,
+        waiter: &Waiter,
+        wait: &Wait,
+        expired: bool,
+    ) {
+        match self.step(conversation, (waiter, expired), wait) {
+            Step::Over(evidence) => self.wait_over(waiter, &evidence, expired),
             Step::Check(condition, watch) => {
                 self.poll(conversation, waiter, condition, wait.since, watch);
             }
@@ -724,13 +741,13 @@ impl Core {
         }
     }
 
-    fn wait_over(&mut self, waiter: &Waiter, evidence: &str) {
+    fn wait_over(&mut self, waiter: &Waiter, evidence: &str, expired: bool) {
         match waiter {
             Waiter::Goal(conversation) => self.wake_goal(conversation, evidence, Then::Core),
             Waiter::Commission(cid) => {
                 let held = |c: &Consultation| c.held().is_some();
                 if self.state.consultations.get(cid).is_some_and(held) {
-                    self.held_over(cid);
+                    self.held_over(cid, expired);
                 } else {
                     self.work_ended(cid, evidence);
                 }
@@ -753,7 +770,6 @@ impl Core {
     /// only a gone worker could end becomes a timed re-check, and a wake no
     /// turn took is continued.
     pub(crate) fn wait_tick(&mut self) {
-        let now = self.now;
         let stale: Vec<Waiter> = self
             .waits
             .flights
@@ -764,7 +780,7 @@ impl Core {
                     .state
                     .conversations
                     .get(&f.conversation)
-                    .is_none_or(|c| c.stop.is_some());
+                    .is_none_or(|c| c.stop.is_some() || self.paused(&c.id));
                 stopped || self.wait_of(&f.waiter).is_none_or(|w| w.since != f.since)
             })
             .map(|f| f.waiter.clone())
@@ -801,7 +817,7 @@ impl Core {
             .state
             .goals
             .values()
-            .filter(|g| g.status == GoalStatus::Active)
+            .filter(|g| g.status == GoalStatus::Active && !self.paused(&g.conversation))
             .filter_map(|g| {
                 Some((
                     g.conversation.clone(),
@@ -812,12 +828,13 @@ impl Core {
             .collect();
         for (conversation, sid, wait) in waiting {
             // Its background work has no check: the harness reports it.
-            if matches!(wait.on, WakeOn::Background { .. }) && wait.deadline.is_none_or(|d| d > now)
-            {
+            let expired = self.wait_expired(&conversation, &wait);
+            if matches!(wait.on, WakeOn::Background { .. }) && !expired {
                 self.background_wait(&conversation, &sid, &wait);
                 continue;
             }
-            self.advance_wait(&conversation, &Waiter::Goal(conversation.clone()), &wait);
+            let waiter = Waiter::Goal(conversation.clone());
+            self.advance(&conversation, &waiter, &wait, expired);
         }
         self.commission_waits();
     }
@@ -842,13 +859,14 @@ impl Core {
                 continue;
             }
             if c.held().is_some() {
-                if !self.held_ready(&c, wait) {
+                let expired = self.wait_expired(&c.from, wait);
+                if !self.held_ready(&c, wait, expired) {
                     continue;
                 }
                 // With what its other commissions said just now.
                 let waiter = Waiter::Commission(cid);
                 if let Some(wait) = self.wait_of(&waiter) {
-                    self.advance_wait(&c.from, &waiter, &wait);
+                    self.advance(&c.from, &waiter, &wait, expired);
                 }
                 continue;
             }
@@ -871,11 +889,15 @@ impl Core {
                     wait.reason
                 );
                 let at = self.now.plus(self.config.wait_backoff_ms.max(1_000));
+                // The new wait begins now: what is left of the old one.
+                let Some(stood) = self.stood(conversation, wait.since) else {
+                    return;
+                };
                 self.park(
                     conversation,
                     reason,
                     WakeOn::Time { at },
-                    wait.deadline,
+                    wait.deadline.map(|d| d.plus(stood)),
                     None,
                     WaitBy::Core,
                 );

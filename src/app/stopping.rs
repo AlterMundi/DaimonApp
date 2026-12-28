@@ -1,9 +1,6 @@
 //! A finite, human-invoked Stop coordinator, independent of any model turn.
 use super::*;
-use crate::{
-    codex::GoalControl,
-    store::{StopOperation, StopTarget},
-};
+use crate::store::{StopOperation, StopTarget};
 use serde_json::{Value, json};
 
 pub(super) fn input_epoch(shared: &AppShared, key: SessionKey) -> Result<String> {
@@ -162,13 +159,13 @@ pub(super) async fn command(
     app: &App,
     human: i64,
     args: &str,
-    nonce: Option<String>,
+    // What a client marks its request with; no command here begins an operation.
+    _nonce: Option<String>,
 ) -> Result<Value> {
-    // Global Stop is refused here, before every other branch, so no caller
-    // (Telegram, owner socket, terminal client, dashboard or a daimon's tool
-    // through any of them) can reach `stop_begin` while it is disabled.
-    if is_global_stop(args) && !global_stop_enabled() {
-        bail!("{GLOBAL_STOP_DISABLED}");
+    if is_global_stop(args) {
+        bail!(
+            "Stopping everything is no command and no listing: only the person orders it, with /stop all in Telegram. Nothing was stopped. `topics list DAYS` lists."
+        );
     }
     // Core M4: owner-socket commands that name one conversation are served
     // only by the engine that owns it, under a direct admission held until
@@ -833,18 +830,6 @@ pub(super) async fn command(
             "Coordinated Stop requires the receiving shared native App Server; no replacement was started"
         );
     }
-    if args == "all" {
-        // A global Stop is a bounded transaction: it stops, holds for a
-        // fixed window, resumes and verifies by itself, and reverts with an
-        // alert when it cannot verify. It never waits for the human.
-        let (op, _) = super::stop_transaction::start(
-            app,
-            human,
-            &nonce.unwrap_or_else(|| Uuid::now_v7().to_string()),
-            super::stop_transaction::PRODUCTION,
-        )?;
-        return Ok(public_status(app, &op));
-    }
     if args == "restart" || args.starts_with("restart ") {
         let id = match args.strip_prefix("restart ") {
             Some(id) => id.trim().to_string(),
@@ -913,25 +898,9 @@ pub(super) async fn command(
         return boxed(|| resume(app, human, id.trim())).await;
     }
     bail!(
-        "Usage: /stop status ID | /stop resume ID | /stop restart ID | /stop release ID. Bare /stop stops this topic's turn; /stop all is disabled."
+        "Usage: /stop status ID | /stop resume ID | /stop restart ID | /stop release ID. Bare /stop stops this topic's turn."
     )
 }
-/// The exact confirmation a socket client must carry for a global Stop.
-pub(crate) use crate::control_client::{
-    GLOBAL_STOP_CONFIRMATION, GLOBAL_STOP_DISABLED, GLOBAL_STOP_ENABLED,
-};
-/// Socket origins that attest a fresh human action (a terminal prompt or the
-/// dashboard's confirmation dialog). Anything else is refused.
-const GLOBAL_STOP_ORIGINS: [&str; 2] = ["human-terminal", "dashboard"];
-
-/// A global Stop fences every owned conversation. On the owner socket, a bare
-/// `all` once meant Stop to the receiver while callers read it as a listing;
-/// on 2026-12-08 an agent probe sent it and held every conversation for 51
-/// minutes. The socket therefore accepts a global Stop only with an explicit
-/// confirmation, a client nonce and a human origin. Telegram `/stop all` is a
-/// human message and does not use this path.
-/// Every spelling of a global Stop request (`all`, `stop all`, any case or
-/// surrounding whitespace).
 /// `topics goal-rearm CHAT THREAD BASE64_CONDITION [GOAL_ID OFFSET]`: a console's native goal
 /// needs a Gateway operation while no Gateway turn is open, so Gateway re-arms
 /// the goal as a Gateway goal turn (its controller carries the goal's
@@ -972,50 +941,13 @@ fn goal_rearm(app: &App, human: i64, selected: &str) -> Result<Value> {
     Ok(json!({"rearmed": true, "instruction": next.id}))
 }
 
-/// Global Stop stays off on every route in production (`GLOBAL_STOP_ENABLED`)
-/// until the bounded transaction has passed its fixture-Gateway journey and
-/// the human turns it back on. Only a test on its own thread can open it.
-fn global_stop_enabled() -> bool {
-    #[cfg(test)]
-    if GLOBAL_STOP_FIXTURE.with(|enabled| enabled.get()) {
-        return true;
-    }
-    GLOBAL_STOP_ENABLED
-}
-#[cfg(test)]
-thread_local! {
-    /// Test-only: lets one fixture journey on this thread through the gate.
-    pub(super) static GLOBAL_STOP_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
+/// Every spelling of a Stop of everything. On 2026-12-08 an agent's probe sent a
+/// bare `all` here, meant as a listing, and every conversation was held for 51
+/// minutes. Only `super::stop_all` orders one, by the person's own message.
 fn is_global_stop(args: &str) -> bool {
     let words = args.split_whitespace().collect::<Vec<_>>();
     matches!(words.as_slice(), [one] if one.eq_ignore_ascii_case("all"))
         || matches!(words.as_slice(), [stop, all] if stop.eq_ignore_ascii_case("stop") && all.eq_ignore_ascii_case("all"))
-}
-pub(crate) fn socket_global_stop_refusal(request: &Value) -> Option<String> {
-    let command = request["command"].as_str().unwrap_or("").trim();
-    if !is_global_stop(command) {
-        return None;
-    }
-    if !global_stop_enabled() {
-        return Some(GLOBAL_STOP_DISABLED.to_string());
-    }
-    let confirmed = request["confirm"].as_str() == Some(GLOBAL_STOP_CONFIRMATION);
-    let origin = request["origin"]
-        .as_str()
-        .is_some_and(|origin| GLOBAL_STOP_ORIGINS.contains(&origin));
-    let nonce = request["nonce"]
-        .as_str()
-        .is_some_and(|n| !n.trim().is_empty());
-    (!(confirmed && origin && nonce)).then(|| {
-        format!(
-            "`{command}` is a coordinated global Stop of every owned conversation, not a listing. \
-             Nothing was stopped. A global Stop requires a fresh explicit human request: Telegram \
-             /stop all, the dashboard Stop dialog, or the terminal prompt of \
-             `daimon-gateway --control CONFIG stop all`. Use `stop status` or `topics list DAYS` to read."
-        )
-    })
 }
 
 /// What a held conversation tells the human: which Stop holds it and how to
@@ -1033,7 +965,7 @@ pub(crate) fn held_notice(operation: Option<&str>) -> String {
 }
 
 fn public_status(app: &App, op: &StopOperation) -> Value {
-    json!({"schema":"telecodex.session-control/v1","operation":op.id,"state":op.phase,"transaction":super::stop_transaction::status(app, &op.id),"scope":"this receiving provider's owned conversations","external_processes":"not certified by native turn status","subagents":"native descendants are enumerated and observed; recovery is delegated to the resumed parent, not claimed from queue admission","targets":op.targets.iter().map(|t|json!({"topic":t.key.thread_id,"state":t.phase,"detail":t.reason,"restart_notice":app.shared.store.bot_state_value(&notice_key(op,t,"before")).ok().flatten(),"return_notice":app.shared.store.bot_state_value(&notice_key(op,t,"after")).ok().flatten()})).collect::<Vec<_>>()})
+    json!({"schema":"telecodex.session-control/v1","operation":op.id,"state":op.phase,"scope":"this receiving provider's owned conversations","external_processes":"not certified by native turn status","subagents":"native descendants are enumerated and observed; recovery is delegated to the resumed parent, not claimed from queue admission","targets":op.targets.iter().map(|t|json!({"topic":t.key.thread_id,"state":t.phase,"detail":t.reason,"restart_notice":app.shared.store.bot_state_value(&notice_key(op,t,"before")).ok().flatten(),"return_notice":app.shared.store.bot_state_value(&notice_key(op,t,"after")).ok().flatten()})).collect::<Vec<_>>()})
 }
 fn notice_key(op: &StopOperation, t: &StopTarget, kind: &str) -> String {
     format!(
@@ -1110,246 +1042,6 @@ pub(super) async fn recover_restart(app: App) -> Result<()> {
         )?;
         if outcome.is_err() {
             maintenance_notice(&app,&op,"failed","Service returned, but continuation could not be confirmed. Work remains retained; inspect /stop status before retrying.").await;
-        }
-    }
-    Ok(())
-}
-pub(super) async fn run_stop(app: App, mut op: StopOperation) {
-    // The caller receives the operation receipt before its own turn is stopped.
-    sleep(Duration::from_millis(250)).await;
-    for index in 0..op.targets.len() {
-        let mut t = op.targets[index].clone();
-        let result = stop_target(&app, &mut op, &mut t, index).await;
-        if let Err(error) = result {
-            t.phase = "unconfirmed".into();
-            t.reason = error.to_string();
-        }
-        op.targets[index] = t;
-        if app.shared.store.stop_save(&op, "stopping").is_err() {
-            return;
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let mut quiet = true;
-        for index in 0..op.targets.len() {
-            let mut t = op.targets[index].clone();
-            if t.phase == "unconfirmed" {
-                quiet = false;
-                continue;
-            }
-            let observed = observe(&app, op.human, &t).await;
-            match observed {
-                Ok(true) => {
-                    t.phase = "native_stopped".into();
-                    t.reason="Selected native session and descendant inactivity observed; external processes remain uncertified.".into();
-                }
-                Ok(false) => {
-                    quiet = false;
-                    if t.physical.is_none()
-                        && app
-                            .shared
-                            .store
-                            .get_session(t.key)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|s| !s.busy)
-                    {
-                        if let Some(native) = &t.native {
-                            if app
-                                .shared
-                                .codex
-                                .native_activity(native)
-                                .await
-                                .ok()
-                                .as_deref()
-                                == Some("active")
-                            {
-                                match app.shared.codex.live_native_turn(native).await {
-                                    Ok(Some(physical)) => {
-                                        t.was_busy = true;
-                                        t.physical = Some(physical.clone());
-                                        op.targets[index] = t.clone();
-                                        if app.shared.store.stop_save(&op, "stopping").is_err() {
-                                            return;
-                                        }
-                                        if let Err(e) = app
-                                            .shared
-                                            .codex
-                                            .interrupt_selected_turn(native, &physical)
-                                            .await
-                                        {
-                                            t.phase = "unconfirmed".into();
-                                            t.reason = e.to_string();
-                                        }
-                                    }
-                                    _ => {
-                                        t.phase = "unconfirmed".into();
-                                        t.reason="Delayed physical execution could not be selected; fence retained".into();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    quiet = false;
-                    t.reason = e.to_string();
-                }
-            }
-            op.targets[index] = t;
-        }
-        if quiet {
-            op.phase = "stopped".into();
-        } else if Instant::now() >= deadline {
-            op.phase = "unconfirmed".into();
-        }
-        if app.shared.store.stop_save(&op, "stopping").is_err() {
-            return;
-        }
-        if op.phase != "stopping" {
-            return;
-        }
-        sleep(Duration::from_secs(1)).await;
-    }
-}
-async fn stop_target(
-    app: &App,
-    op: &mut StopOperation,
-    t: &mut StopTarget,
-    index: usize,
-) -> Result<()> {
-    app.shared.store.stop_binding(op.human, t)?;
-    // Portable work has its own local cancellation even when a retained Codex
-    // thread is unreachable. The Codex goal still needs its own observation.
-    let portable = app.shared.store.portable_turn_running(t.key, op.human)?;
-    let portable_cancelled = portable && app.stop_session(t.key).await;
-    t.was_busy |= portable_cancelled;
-    let Some(native) = t.native.clone() else {
-        if portable_cancelled || (!portable && app.stop_session(t.key).await) {
-            t.was_busy = true;
-            t.phase = "stop_requested".into();
-            return Ok(());
-        }
-        if app.shared.store.get_session(t.key)?.is_some_and(|s| s.busy) {
-            bail!("Native startup is still being resolved; fence retained");
-        }
-        t.phase = "native_stopped".into();
-        return Ok(());
-    };
-    t.was_busy |= app.shared.codex.native_activity(&native).await? == "active";
-    t.before = app.shared.codex.get_goal(&native).await?;
-    t.phase = "stop_requested".into();
-    op.targets[index] = t.clone();
-    app.shared.store.stop_save(op, "stopping")?;
-    let session = app
-        .shared
-        .store
-        .get_session(t.key)?
-        .context("Stop session disappeared")?;
-    let captured = Arc::new(StdMutex::new(crate::codex::GoalStopSnapshot::default()));
-    if goals::control_live(app, &session, GoalControl::Stop(captured.clone())).await? {
-        let snapshot = captured
-            .lock()
-            .expect("goal stop snapshot mutex poisoned")
-            .clone();
-        t.before = snapshot.before;
-        t.paused = snapshot.after;
-        t.resume_goal =
-            snapshot.was_staged || t.before.as_ref().is_some_and(|g| g.status == "active");
-    } else {
-        t.resume_goal = t.before.as_ref().is_some_and(|g| g.status == "active");
-        t.paused = if t.resume_goal {
-            Some(
-                app.shared
-                    .codex
-                    .set_goal(&native, json!({"status":"paused"}))
-                    .await?,
-            )
-        } else {
-            t.before.clone()
-        };
-    }
-    if t.resume_goal {
-        let mut expected = t
-            .before
-            .clone()
-            .context("Stopped goal definition missing")?;
-        expected.status = t
-            .paused
-            .as_ref()
-            .context("Goal pause missing")?
-            .status
-            .clone();
-        if !t.paused.as_ref().is_some_and(|after| {
-            expected.same_definition(after)
-                && matches!(
-                    after.status.as_str(),
-                    "paused" | "complete" | "budgetLimited" | "usageLimited"
-                )
-        }) {
-            bail!("Stopped goal changed; fence retained");
-        }
-    }
-    op.targets[index] = t.clone();
-    app.shared.store.stop_save(op, "stopping")?;
-    app.shared.store.stop_binding(op.human, t)?;
-    let local_codex_cancelled = !portable && app.stop_session(t.key).await;
-    if !local_codex_cancelled && app.shared.codex.native_activity(&native).await? == "active" {
-        let physical = app
-            .shared
-            .codex
-            .live_native_turn(&native)
-            .await?
-            .context("Detached active turn could not be selected")?;
-        t.physical = Some(physical.clone());
-        op.targets[index] = t.clone();
-        app.shared.store.stop_save(op, "stopping")?;
-        app.shared.store.stop_binding(op.human, t)?;
-        app.shared
-            .codex
-            .interrupt_selected_turn(&native, &physical)
-            .await?;
-    }
-    t.children = app.shared.codex.native_descendants(&native).await?;
-    op.targets[index] = t.clone();
-    app.shared.store.stop_save(op, "stopping")?;
-    for child in &t.children {
-        if let Some(before) = app.shared.codex.get_goal(child).await? {
-            t.child_goals.insert(child.clone(), before.clone());
-            op.targets[index] = t.clone();
-            app.shared.store.stop_save(op, "stopping")?;
-            if before.status == "active" {
-                t.was_busy = true;
-                app.shared
-                    .codex
-                    .set_goal(child, json!({"status":"paused"}))
-                    .await?;
-                let after = app
-                    .shared
-                    .codex
-                    .get_goal(child)
-                    .await?
-                    .context("Child goal pause unavailable")?;
-                let mut expected = before;
-                expected.status = "paused".into();
-                if !after.same_definition(&expected) {
-                    bail!("Child goal changed during Stop");
-                }
-            }
-        }
-        if app.shared.codex.native_activity(child).await? == "active" {
-            t.was_busy = true;
-            let physical = app
-                .shared
-                .codex
-                .live_native_turn(child)
-                .await?
-                .context("Active child turn missing")?;
-            app.shared
-                .codex
-                .interrupt_selected_turn(child, &physical)
-                .await?;
         }
     }
     Ok(())
@@ -1673,24 +1365,16 @@ async fn serve_control_socket(
                                     Err(error) => json!({"ok":false,"error":error.to_string()}),
                                 }
                             }
-                            Ok(v) if n <= 262144 => match socket_global_stop_refusal(&v) {
-                                Some(refusal) => {
-                                    tracing::warn!(
-                                        "Refused an unconfirmed global Stop on the owner control socket"
-                                    );
-                                    json!({"ok":false,"error":refusal})
-                                }
-                                None => match command(
-                                    &app,
-                                    human,
-                                    v["command"].as_str().unwrap_or(""),
-                                    v["nonce"].as_str().map(str::to_string),
-                                )
-                                .await
-                                {
-                                    Ok(value) => json!({"ok":true,"result":value}),
-                                    Err(error) => json!({"ok":false,"error":error.to_string()}),
-                                },
+                            Ok(v) if n <= 262144 => match command(
+                                &app,
+                                human,
+                                v["command"].as_str().unwrap_or(""),
+                                v["nonce"].as_str().map(str::to_string),
+                            )
+                            .await
+                            {
+                                Ok(value) => json!({"ok":true,"result":value}),
+                                Err(error) => json!({"ok":false,"error":error.to_string()}),
                             },
                             _ => json!({"ok":false,"error":"Invalid control request"}),
                         }
@@ -1774,48 +1458,8 @@ mod rollout_args_tests {
 }
 
 #[cfg(test)]
-mod global_stop_guard_tests {
+mod held_notice_tests {
     use super::*;
-
-    #[test]
-    fn bare_all_on_the_socket_is_refused_not_a_listing() {
-        // The 2026-12-08 incident request, byte for byte.
-        let probe = json!({"command":"all","nonce":null});
-        let refusal = socket_global_stop_refusal(&probe).expect("must refuse");
-        assert!(refusal.contains("Nothing was stopped"));
-        for request in [
-            json!({"command":"stop all","nonce":"n-1"}),
-            json!({"command":"all","nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION}),
-            json!({"command":"all","nonce":"n-1","origin":"dashboard"}),
-            json!({"command":"all","nonce":"","confirm":GLOBAL_STOP_CONFIRMATION,"origin":"dashboard"}),
-            json!({"command":"all","confirm":GLOBAL_STOP_CONFIRMATION,"origin":"dashboard"}),
-            json!({"command":"all","nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION,"origin":"agent"}),
-            json!({"command":"all","nonce":"n-1","confirm":"yes","origin":"dashboard"}),
-        ] {
-            assert!(socket_global_stop_refusal(&request).is_some(), "{request}");
-        }
-    }
-
-    #[test]
-    fn confirmed_human_origin_is_refused_while_disabled_and_other_commands_pass() {
-        const { assert!(!GLOBAL_STOP_ENABLED) };
-        for origin in ["dashboard", "human-terminal"] {
-            for command in ["all", "stop all", " all ", "ALL", "Stop  All"] {
-                let request = json!({"command":command,"nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION,"origin":origin});
-                let refusal = socket_global_stop_refusal(&request).expect("disabled");
-                assert!(refusal.contains("Global Stop is disabled"), "{refusal}");
-            }
-        }
-        for command in [
-            "status",
-            "release abc",
-            "resume abc",
-            "topics list 7",
-            "input list 1 after",
-        ] {
-            assert!(socket_global_stop_refusal(&json!({"command":command,"nonce":null})).is_none());
-        }
-    }
 
     #[test]
     fn held_notice_names_the_stop_and_how_to_lift_it() {

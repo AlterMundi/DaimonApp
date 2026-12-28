@@ -502,7 +502,7 @@ pub(crate) fn finish(
 /// Set when the person stops: from then on the job of a file starts no command
 /// and writes nothing.
 #[derive(Clone, Default)]
-struct Stopped(Arc<Mutex<bool>>);
+pub(crate) struct Stopped(Arc<Mutex<bool>>);
 
 impl Stopped {
     fn set(&self) {
@@ -1430,15 +1430,27 @@ pub(crate) fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
 }
 
 /// A command that ends with this process ([`run`] gives it its input).
-fn tied(program: &str) -> Command {
+pub(crate) fn tied(program: &str) -> Command {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", TIED, "sh", program]);
     command
 }
 
-/// What a command writes, when it ends well in time with no more than `most`
-/// bytes, and the person does not stop. Nothing it started outlives it.
-fn run(mut command: Command, most: u64, wait: Duration, stopped: &Stopped) -> Option<Vec<u8>> {
+/// What a command writes, when it ends well: see [`ran`].
+fn run(command: Command, most: u64, wait: Duration, stopped: &Stopped) -> Option<Vec<u8>> {
+    let (out, well) = ran(command, most, wait, stopped)?;
+    well.then_some(out)
+}
+
+/// What a command writes, when it ends in time with no more than `most`
+/// bytes, and the person does not stop; and whether it ended well. Nothing it
+/// started outlives it.
+pub(crate) fn ran(
+    mut command: Command,
+    most: u64,
+    wait: Duration,
+    stopped: &Stopped,
+) -> Option<(Vec<u8>, bool)> {
     let end = Instant::now() + wait;
     command.process_group(0);
     command.stdin(Stdio::piped()).stderr(Stdio::null());
@@ -1461,17 +1473,17 @@ fn run(mut command: Command, most: u64, wait: Duration, stopped: &Stopped) -> Op
         }
     };
     let out = out.filter(|o| o.len() as u64 <= most);
-    let mut well = false;
+    let mut well = None;
     while out.is_some() && goes_on() {
         if let Ok(Some(status)) = child.try_wait() {
-            well = status.success();
+            well = Some(status.success());
             break;
         }
         std::thread::sleep(tick);
     }
     let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
     let _ = child.wait();
-    out.filter(|_| well)
+    out.zip(well)
 }
 
 #[cfg(test)]

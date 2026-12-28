@@ -127,6 +127,63 @@ pub struct Listened(pub u64);
 #[serde(transparent)]
 pub struct Timestamp(pub u64);
 
+/// When a person wrote something, or the core took it in: the one order of
+/// all of it, compared whole. A surface dates to the second and numbers what
+/// it dates; the date goes first, for Telegram numbers anew after a quiet
+/// week. What has no such order has the core's own time and number, and within
+/// one second counts as earlier than what Telegram dated: which of them came
+/// first is not known, and so what may be older than an order waits for it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub struct Order {
+    second: u64,
+    place: Place,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+enum Place {
+    Core { at: Timestamp, number: u64 },
+    Telegram { update: u64 },
+}
+
+impl Order {
+    /// Of a Telegram update, by the date of its message.
+    pub fn telegram(sent: Timestamp, update: u64) -> Self {
+        let place = Place::Telegram { update };
+        Self {
+            second: sent.0 / 1_000,
+            place,
+        }
+    }
+
+    /// Of what the core dates and numbers by itself.
+    pub fn core(at: Timestamp, number: u64) -> Self {
+        let place = Place::Core { at, number };
+        Self {
+            second: at.0 / 1_000,
+            place,
+        }
+    }
+
+    /// Of what has an identifier that the core made then.
+    pub(crate) fn made(at: Timestamp, id: &str) -> Self {
+        Self::core(at, made_as(id).unwrap_or(0))
+    }
+}
+
+/// The number of an identifier that a core made: whole, and each later than
+/// all that this core made or took in before it, whatever the clock said.
+pub(crate) fn made_as(id: &str) -> Option<u64> {
+    let made = id.rsplit('-').next()?;
+    made.trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .ok()
+}
+
 impl Timestamp {
     /// The current wall-clock time.
     pub fn now() -> Self {

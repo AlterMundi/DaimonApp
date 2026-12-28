@@ -1,3 +1,5 @@
+use daimon_core::ids::ConversationId;
+use daimon_engine_flag::PauseAsk;
 use serde_json::json;
 
 use super::*;
@@ -181,4 +183,67 @@ fn a_store_that_is_busy_is_not_known() {
     )
     .unwrap();
     assert!(matches!(look(&live), Err(Unfit::Unseen(_))));
+}
+
+/// A release that says 2 or more reads the pause: nothing is asked of it.
+#[test]
+fn a_release_that_reads_the_pause_is_not_kept_by_it() {
+    let nothing = Path::new("/nonexistent/entry.json");
+    assert_eq!(check(nothing, 2), Ok(Found::default()));
+    assert!(check(nothing, 1).is_err());
+}
+
+/// The order came while nobody served the Topic: the core never saw it.
+#[test]
+fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    let path = dir.path().join("entry.json");
+    let config = json!({
+        "dir": dir.path().join("entry"), "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "100:8", "name": "n", "harness": "h"},
+        "flag_store": store, "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+        "ready_file": dir.path().join("r"), "human": "100", "being": "b", "embodiment": "e"
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    let now = Timestamp::now().0;
+    let mut flag = FlagStore::open(&store).unwrap();
+    assert_eq!(paused(&path, 1), Ok(None));
+    let stand = PauseAsk::Stand("100".into(), now + 600_000);
+    flag.decide_pause((now, 1), &stand, now).unwrap();
+    // The person took this conversation out of the one before, not of this.
+    let conv = ConversationId::new("100:8");
+    let until = Ok(Some(Timestamp(now + 600_000)));
+    for (resumed, held) in [(0, until.clone()), (2, Ok(None))] {
+        let mut config: Config = serde_json::from_value(config.clone()).unwrap();
+        config.dir = dir.path().join("entry");
+        std::fs::create_dir_all(&config.dir).unwrap();
+        let store = Store::open(&config.dir.join("core.sqlite")).unwrap();
+        let mut core = Core::open(store, crate::core_config(&config), Timestamp(now)).unwrap();
+        crate::prepare(&mut core, &config, None).unwrap();
+        let asked = Order::telegram(Timestamp(now), resumed);
+        let by = crate::human(&config);
+        core.resume_or_tell(Timestamp(now), &conv, by, Some(asked))
+            .unwrap();
+        drop(core);
+        assert_eq!(paused(&path, 1), held);
+    }
+    flag.decide_pause((now, 3), &stand, now + 1).unwrap();
+    assert_eq!(paused(&path, 1), until);
+    // The reason and its end are of one reading.
+    let found = check(&path, 1).unwrap();
+    assert_eq!(Ok(found.until), until);
+    let [why] = &found.blockers[..] else {
+        panic!("{found:?}");
+    };
+    // What the start-topic of an earlier release makes of it, and what else
+    // it may say, which stays a reason.
+    let said = |left: &str| format!("core-new left what core-old cannot take: {left}");
+    assert!(only_paused(&said(why)));
+    assert!(!only_paused(&said(&format!("{why}; remove `x`"))));
+    assert!(!only_paused(&said("a file still waits")));
+    assert!(!only_paused("it did not stay open in 3 tries"));
+    flag.decide_pause((now, 4), &PauseAsk::End, now + 1)
+        .unwrap();
+    assert_eq!(paused(&path, 1), Ok(None));
 }

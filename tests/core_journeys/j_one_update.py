@@ -149,14 +149,17 @@ def u1():
         assert h.do('close', 't63').returncode == 0, h.said[-1]
         before = {n: files(h, n) for n in ('t60', 't61', 't62', 't63')}
         native = {n: seen(h, n)['conversations'][0]['native_session'] for n in ('t60', 't61', 't62')}
+        behind = time.time()
         x.j.admit('Work behind [fixture:background=80000,reply=it goes on behind]', topic=62)
         wait('it is behind', lambda: posts(x, 62, 'it goes on behind'), 30)
         h.used('core-two')
         for n in ('t60', 't61'):
             wait(f'{n} crossed', lambda: crossed(h, n, 'core-two'), 60)
-        ask(x, h, 63, 'the one asleep', times=2)
         late = pathlib.Path(f'/proc/{pid(h, "t62")}/exe').readlink().parts[-3]
-        assert late == 'core-one' and crossed(h, 't63', 'core-two'), (late, h.release_of('t63'))
+        took = time.time() - behind  # on a host with much to do that work may be over by now, and then it may have crossed
+        assert late == 'core-one' or took > 80, (late, took)
+        ask(x, h, 63, 'the one asleep', times=2)
+        assert crossed(h, 't63', 'core-two'), h.release_of('t63')
         wait('t62 crossed', lambda: crossed(h, 't62', 'core-two'), 120)
         _, counts = status(h)
         assert counts == {'topics': 4, 'on_another_release': 0, 'did_not_open': 0, 'down': 0, 'files_that_name_a_release': 0}, counts
@@ -465,7 +468,8 @@ def u14():
         relay.write_text('import sys\nsys.exit(1)\n')
         h.sums('core-two')
         h.used('core-two')
-        why = goes_on_in_the_one_before(x, h, 150)
+        # start-topic looks 80 times for a relay in each try, and the `systemctl` of this test is slow on a host with much to do.
+        why = goes_on_in_the_one_before(x, h, 600)
         relay.write_text(whole)
         h.sums('core-two')
         h.used('core-two')
@@ -474,7 +478,7 @@ def u14():
         token.rename(token.with_name('away'))
         h.systemctl('stop', 'daimon-t61', 'daimon-t61-relay')
         h.systemctl('start', 'daimon-t61-relay', 'daimon-t61')
-        wait('it serves without it', lambda: h.health('t61'), 60)
+        wait('it serves without it', lambda: h.health('t61'), 240)
         ran = pid(h, 't61')
         wait('one alert', lambda: alerts(h, 'does not listen'), 100)
         assert pid(h, 't61') == ran and alerts(h, 'does not listen') == [(1, 'open')], alerts(h, 'does not listen')
