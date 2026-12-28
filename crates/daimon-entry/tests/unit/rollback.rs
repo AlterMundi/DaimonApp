@@ -229,15 +229,113 @@ fn the_settings_of_projects_have_one_place() {
     }
 }
 
-/// A release that says 2 or more reads the pause, and one that says 3 serves
-/// projects too: nothing is asked of it.
+/// A release that says 2 or more reads the pause, and one that says as much as
+/// this is asked nothing.
 #[test]
 fn a_release_that_reads_the_pause_is_not_kept_by_it() {
     let nothing = Path::new("/nonexistent/entry.json");
     assert_eq!(paused(nothing, PAUSES), Ok(None));
     assert!(paused(nothing, 1).is_err());
-    assert_eq!(check(nothing, PROJECTS, false), Ok(Found::default()));
-    assert!(check(nothing, PAUSES, false).is_err());
+    assert_eq!(check(nothing, STATE, false), Ok(Found::default()));
+    assert!(check(nothing, PROJECTS, false).is_err());
+}
+
+/// An earlier release reads only v3's binding: with v4's its sessions would
+/// have no memory, and nothing would say so.
+#[test]
+fn a_binding_of_dmk_v4_is_found_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let binding = |schema: &str| {
+        json!({ "schema": schema, "being_ref": "b", "body_ref": "x", "pools": [{ "name": "main" }] })
+            .to_string()
+    };
+    let v3 = file("v3", &binding(RECALL_V3));
+    let v4 = file("v4", &binding(RECALL_V4));
+    let gone = dir.path().join("gone");
+    let server = |binding: &Path| json!({ "name": "m", "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": "x" } });
+    let list = |servers: Value| file("list", &json!({ "servers": servers }).to_string());
+    let all = list(json!([
+        server(&v3),
+        server(&v4),
+        server(&gone),
+        { "name": "file", "custody": { "kind": "private_file", "path": v4 } },
+        { "name": "plain", "custody": null },
+        { "name": "plainer" }
+    ]));
+    // One that is not there blocks nothing.
+    assert_eq!(only_v4(&all), Ok(vec![v4.clone()]));
+
+    // What is there and is not known is never a pass. The reason names the
+    // file, and nothing of what it holds.
+    let refused = |list: &Path, at: &Path| {
+        let why = only_v4(list).unwrap_err();
+        assert!(why.starts_with(&format!("{}: ", at.display())), "{why}");
+        assert!(!why.contains("secret-word"), "{why}");
+    };
+    refused(&gone, &gone);
+    for body in [
+        "",
+        "{}",
+        "[]",
+        r#"{"servers": {"secret-word": 1}}"#,
+        r#"{"servers": ["secret-word"]}"#,
+        r#"{"servers": [{"name": "m", "custody": "secret-word"}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "dmk_recall"}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "secret-word", "binding": "/x"}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "dmk_recall", "binding": "secret-word", "being_ref": "b", "body_ref": "x"}}]}"#,
+        r#"{"servers": [{"name": "m", "custody": {"kind": "dmk_recall", "binding": "{release}/x", "being_ref": "b", "body_ref": "x"}}]}"#,
+    ] {
+        // The last: this program is of no release.
+        let list = file("wrong", body);
+        refused(&list, &list);
+    }
+    let nowhere = dir.path().join("nowhere");
+    std::os::unix::fs::symlink(&gone, &nowhere).unwrap();
+    refused(&list(json!([server(&nowhere)])), &nowhere);
+    refused(&list(json!([server(dir.path())])), dir.path());
+    for body in [
+        "",
+        "{",
+        "{}",
+        "[]",
+        r#""secret-word""#,
+        &binding("before.deep-recall.binding/v1"),
+        &binding(RECALL_V3).replace("\"b\"", "\"secret-word\""),
+        &binding(RECALL_V4).replace("\"x\"", "\"secret-word\""),
+        &binding(RECALL_V4).replace(r#"{"name":"main"}"#, ""),
+        &binding(RECALL_V4).replace(r#"{"name":"main"}"#, r#""secret-word""#),
+    ] {
+        let wrong = file("wrong", body);
+        refused(&list(json!([server(&v3), server(&wrong)])), &wrong);
+    }
+
+    // One that serves projects is asked this and nothing else.
+    list(json!([server(&v4)]));
+    let entry = file(
+        "entry.json",
+        &json!({
+            "dir": dir.path().join("entry"),
+            "adapter": {"program": "a", "profile": "p", "mcp_servers": dir.path().join("list")},
+            "conversation": {"id": "100:8", "name": "n", "harness": "h"},
+            "flag_store": dir.path().join("flag"), "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+            "ready_file": dir.path().join("r"), "human": "100", "being": "b", "embodiment": "e"
+        })
+        .to_string(),
+    );
+    let found = check(&entry, PROJECTS, false).unwrap();
+    let [why] = &found.blockers[..] else {
+        panic!("{found:?}");
+    };
+    assert!(why.contains("step3 --back") && why.contains(&v4.display().to_string()));
+    assert!(!why.contains(GOES_BACK_BY_ITSELF) && found.until.is_none());
+    std::fs::write(&v4, binding(RECALL_V3)).unwrap();
+    assert_eq!(check(&entry, PROJECTS, false), Ok(Found::default()));
 }
 
 /// The order came while nobody served the Topic: the core never saw it.

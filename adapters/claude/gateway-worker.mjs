@@ -63,6 +63,9 @@ function validSkillContinuity(value) {
       && typeof hash === 'string' && SCOPE_HASH.test(hash));
 }
 
+// A command holds every variable under both of DMK's names while v3 and v4 are served.
+const DMK_COMMAND_WORDS = 16;
+
 // Earlier DMK server commands (for example the previous runtime release path).
 // Sessions recorded under one of them resume; the current command serves them.
 function validDmkResumeCommands(value) {
@@ -70,9 +73,26 @@ function validDmkResumeCommands(value) {
   const current = JSON.stringify(value.sharedDmk?.command);
   return Array.isArray(commands) && commands.length >= 1 && commands.length <= 4
     && new Set(commands.map(command => JSON.stringify(command))).size === commands.length
-    && commands.every(command => Array.isArray(command) && command.length >= 2 && command.length <= 8
+    && commands.every(command => Array.isArray(command) && command.length >= 2 && command.length <= DMK_COMMAND_WORDS
       && command.every(arg => typeof arg === 'string' && arg.length > 0 && arg.length <= 4096)
       && isAbsolute(command[0]) && JSON.stringify(command) !== current);
+}
+
+// Private copies of earlier bytes of the binding. The scope covers its bytes, so
+// a binding written again for the same being and body would otherwise leave
+// every session recorded under the earlier bytes without a scope to resume.
+function validDmkResumeBindings(value) {
+  const files = value.dmkResumeBindings;
+  return Array.isArray(files) && files.length >= 1 && files.length <= 4 && new Set(files).size === files.length
+    && files.every(file => typeof file === 'string' && isAbsolute(file) && file !== value.sharedDmk?.bindingFile);
+}
+
+/** Every [profile, binding bytes] whose sessions the owner keeps: the selected one first, then the earlier ones. */
+function keptMemories(profile, binding, earlierBindings) {
+  if (!profile.sharedDmk) return [[profile, binding ?? '']];
+  return [profile.sharedDmk.command, ...profile.dmkResumeCommands ?? []].flatMap(command =>
+    [binding, ...earlierBindings].map(bytes =>
+      [{ ...profile, sharedDmk: { ...profile.sharedDmk, command } }, bytes]));
 }
 
 function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, controller, sessionInstructions, messaging) {
@@ -165,6 +185,7 @@ async function ownerProfile(path) {
   const guidance = Object.hasOwn(value ?? {}, 'bodyGuidanceFile') ? ['bodyGuidanceFile'] : [];
   const memory = Object.hasOwn(value ?? {}, 'sharedDmk') ? ['sharedDmk'] : [];
   const memoryAnchor = Object.hasOwn(value ?? {}, 'dmkResumeCommands') ? ['dmkResumeCommands'] : [];
+  const bindingAnchor = Object.hasOwn(value ?? {}, 'dmkResumeBindings') ? ['dmkResumeBindings'] : [];
   const skills = Object.hasOwn(value ?? {}, 'sharedSkillsDirectory') ? ['sharedSkillsDirectory'] : [];
   const skillAnchor = Object.hasOwn(value ?? {}, 'skillResumeAnchor') ? ['skillResumeAnchor'] : [];
   const skillContinuity = Object.hasOwn(value ?? {}, 'skillContinuity') ? ['skillContinuity'] : [];
@@ -176,7 +197,7 @@ async function ownerProfile(path) {
   const budget = Object.hasOwn(value ?? {}, 'maxBudgetUsd') ? ['maxBudgetUsd'] : [];
   const consoleDefault = Object.hasOwn(value ?? {}, 'consoleDefault') ? ['consoleDefault'] : [];
   if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields, ...pool, ...consoleDefault,
-      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...memoryAnchor, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
+      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...memoryAnchor, ...bindingAnchor, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
       || (proxied && (subscription || pool.length || !validSeatProxy(value.seatProxy)))
@@ -193,6 +214,7 @@ async function ownerProfile(path) {
         || !value.skillResumeAnchor.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))))
       || (skillContinuity.length > 0 && (!skills.length || !validSkillContinuity(value.skillContinuity)))
       || (memoryAnchor.length > 0 && (!memory.length || !validDmkResumeCommands(value)))
+      || (bindingAnchor.length > 0 && (!memory.length || !validDmkResumeBindings(value)))
       || (messaging.length > 0 && !(typeof value.matrixMessaging === 'string'
         ? isAbsolute(value.matrixMessaging)
         : closed(value.matrixMessaging, ['connection', 'objectToolSchemas'])
@@ -243,7 +265,7 @@ async function sharedDmkBinding(profile) {
     throw new Error('Invalid shared DMK selection');
   }
   const { command, bindingFile, bodyRef } = profile.sharedDmk;
-  if (!Array.isArray(command) || command.length < 2 || command.length > 8
+  if (!Array.isArray(command) || command.length < 2 || command.length > DMK_COMMAND_WORDS
       || !command.every(value => typeof value === 'string' && value.length > 0 && value.length <= 4096)
       || !isAbsolute(command[0]) || typeof bindingFile !== 'string' || !isAbsolute(bindingFile)
       || typeof bodyRef !== 'string' || bodyRef.length < 1 || bodyRef.length > 240) {
@@ -251,11 +273,26 @@ async function sharedDmkBinding(profile) {
   }
   const bytes = await privateBytes(bindingFile, 16 * 1024);
   const binding = JSON.parse(bytes);
-  if (binding?.schema !== 'hmk.deep-recall.binding/v1'
+  if (!['hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1'].includes(binding?.schema)
       || binding.being_ref !== profile.body.beingRef || binding.body_ref !== bodyRef) {
     throw new Error('Shared DMK differs from selected body or being');
   }
   return bytes;
+}
+
+/** Earlier bytes are only compared, never served, so their schema may be one that this release no longer reads. */
+async function earlierDmkBindings(profile, current) {
+  if (!profile.dmkResumeBindings) return [];
+  const pools = JSON.stringify(JSON.parse(current).pools);
+  return Promise.all(profile.dmkResumeBindings.map(async file => {
+    const bytes = await privateBytes(file, 16 * 1024);
+    const binding = JSON.parse(bytes);
+    if (binding?.being_ref !== profile.body.beingRef || binding.body_ref !== profile.sharedDmk.bodyRef
+        || JSON.stringify(binding.pools) !== pools) {
+      throw new Error('An earlier shared DMK differs from selected body, being or pools');
+    }
+    return bytes;
+  }));
 }
 
 async function sharedDmkServer(profile, bytes, directory) {
@@ -454,6 +491,19 @@ function skillScopeRevision(profile, inventory) {
   }
   const anchor = profile.skillResumeAnchor;
   return anchor?.includes(inventory.revision) ? anchor[0] : inventory.revision;
+}
+
+/** Every revision of the present skills under which a session may be recorded: the selected one first. */
+function keptSkillRevisions(profile, inventory) {
+  const revisions = new Set([skillScopeRevision(profile, inventory)]);
+  // Topics started before an owner selected the compatible layout may be
+  // indexed by its exact inventory digest: those sessions keep their scope.
+  if (compatibleSkillLayout(profile.skillContinuity, inventory)) {
+    for (const revision of [inventory.revision, profile.skillContinuity.inventoryRevision]) {
+      if (revision) revisions.add(revision);
+    }
+  }
+  return [...revisions];
 }
 
 async function sharedSkillPlugin(root, names, directory) {
@@ -1346,6 +1396,7 @@ async function main() {
       bodyGuidance(profile, fullAccess), matrixMessaging(profile, fullAccess),
       fullAccess ? homePublisherRegistration(profile.homePublisher, topicId, profile.home) : undefined,
     ]);
+    const earlierBindings = await earlierDmkBindings(profile, binding);
     if (binding || skills.names.length) scratch = await mkdtemp(join(tmpdir(), 'daimon-claude-'));
     const sharedDmk = binding ? await sharedDmkServer(profile, binding, scratch) : undefined;
     const sharedSkills = skills.names.length
@@ -1370,35 +1421,26 @@ async function main() {
     // The acknowledgement presents no controller to the SDK. Use the
     // ordinary routed worker's scope so the two turns share native history.
     const scopeController = controllerSelected || handoffAcknowledgement;
-    const forSkills = (revision, chat, selected = profile) => turnScope(selected, binding ?? '', revision,
+    const ordinaryScope = chat => (selected, bytes, revision) => turnScope(selected, bytes, revision,
       foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
-    let selectedSkillRevision, continuityScope, activeScope, resumeScopes;
+    // The scopes under which a session of this route may be recorded, the
+    // present one first. A DMK upgrade changes its server command, or its
+    // binding's bytes; the owner lists the earlier ones. Only the memory and the
+    // skills vary here: a route fixes its own workspace, access, messaging and
+    // account in `selected` and `scopeOf`.
+    const keptScopes = (selected, scopeOf) => keptMemories(selected, binding, earlierBindings).flatMap(([kept, bytes]) =>
+      keptSkillRevisions(selected, skills).map(revision => scopeOf(kept, bytes, revision)));
+    // Those of an ordinary turn, without and with the messaging of this one.
+    const ordinaryScopes = selected => {
+      const quiet = keptScopes(selected, ordinaryScope());
+      return { quiet, chatting: messaging ? keptScopes(selected, ordinaryScope(messaging)) : quiet };
+    };
+    let continuityScope, activeScope, resumeScopes;
     const selectScopes = () => {
-      selectedSkillRevision = skillScopeRevision(profile, skills);
-      continuityScope = forSkills(selectedSkillRevision);
-      activeScope = messaging ? forSkills(selectedSkillRevision, messaging) : continuityScope;
-      resumeScopes = new Set([continuityScope, activeScope]);
-      // Topics started before an owner selected the compatible layout may be
-      // indexed by its exact inventory digest. Keep the original scope for
-      // those sessions. All other scope coordinates are still recomputed.
-      const revisions = new Set([selectedSkillRevision]);
-      if (compatibleSkillLayout(profile.skillContinuity, skills)) {
-        for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
-          if (!revision) continue;
-          revisions.add(revision);
-          resumeScopes.add(forSkills(revision));
-          if (messaging) resumeScopes.add(forSkills(revision, messaging));
-        }
-      }
-      // A DMK runtime upgrade changes only its server command; the owner lists
-      // the earlier commands so the sessions recorded under them keep history.
-      for (const command of profile.sharedDmk ? profile.dmkResumeCommands ?? [] : []) {
-        const earlier = { ...profile, sharedDmk: { ...profile.sharedDmk, command } };
-        for (const revision of revisions) {
-          resumeScopes.add(forSkills(revision, undefined, earlier));
-          if (messaging) resumeScopes.add(forSkills(revision, messaging, earlier));
-        }
-      }
+      const { quiet, chatting } = ordinaryScopes(profile);
+      [continuityScope] = quiet;
+      [activeScope] = chatting;
+      resumeScopes = new Set([...quiet, ...chatting]);
     };
     selectScopes();
     // Messaging is an owner-selected capability for this turn. Keep the same
@@ -1408,12 +1450,9 @@ async function main() {
       // The recorded scope of the relocated session was computed in its
       // previous workspace; the next turn records the scope of the new one.
       const before = { ...profile, cwd: relocation.from };
-      const beforeInputs = [before, binding ?? '', skillScopeRevision(before, skills), foundation,
-        hostTools, fullAccess, scopeController, sessionInstructions];
-      const beforeContinuity = turnScope(...beforeInputs);
-      const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
+      const { quiet, chatting } = ordinaryScopes(before);
       const prior = [first.resume, ...alternates].find(item => item?.sessionId === relocation.sessionId
-        && [beforeContinuity, beforeActive, continuityScope, activeScope].includes(item.scope));
+        && (resumeScopes.has(item.scope) || [...quiet, ...chatting].includes(item.scope)));
       if (prior) {
         let moved;
         try {
@@ -1432,7 +1471,7 @@ async function main() {
           return;
         }
         relocated = { sessionId: prior.sessionId,
-          scope: [beforeActive, activeScope].includes(prior.scope) && messaging ? activeScope : continuityScope };
+          scope: [activeScope, ...chatting].includes(prior.scope) ? activeScope : continuityScope };
       }
     }
     const candidates = [first.resume, ...alternates];
@@ -1441,21 +1480,11 @@ async function main() {
       // Prove that Gateway's retained scope was recorded under the pinned
       // slot before the broker copies its history into the offered slot.
       const before = withSubscription(profile, handoff.from);
-      const beforeInputs = [before, binding ?? '', skillScopeRevision(before, skills), foundation,
-        hostTools, fullAccess, scopeController, sessionInstructions];
-      const beforeContinuity = turnScope(...beforeInputs);
-      const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
-      // Sessions recorded under an earlier DMK command are proved the same way.
-      const earlierScopes = (before.sharedDmk ? before.dmkResumeCommands ?? [] : []).flatMap(command => {
-        const earlier = { ...before, sharedDmk: { ...before.sharedDmk, command } };
-        const inputs = [earlier, binding ?? '', skillScopeRevision(earlier, skills), foundation,
-          hostTools, fullAccess, scopeController, sessionInstructions];
-        return messaging ? [turnScope(...inputs), turnScope(...inputs, messaging)] : [turnScope(...inputs)];
-      });
+      const { quiet, chatting } = ordinaryScopes(before);
       // A scope a completed turn recorded on the pinned slot (or, for a
       // session without one, the scope its last move stored) proves the move
       // without recomputing it from today's profile or Claude binary.
-      const recomputed = [beforeContinuity, beforeActive, handoff.from.previousScope, ...earlierScopes]
+      const recomputed = [handoff.from.previousScope, ...quiet, ...chatting]
         .includes(first.resume.scope);
       const recorded = !recomputed && (await subscriptionPool(profile, 'scope-proof', {
         native: first.resume.sessionId, scope: first.resume.scope,
@@ -1480,7 +1509,7 @@ async function main() {
       if (moved) {
         account = { ...account, previousScope: prior.scope };
         handedOff = { sessionId: prior.sessionId,
-          scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
+          scope: chatting.includes(prior.scope) ? activeScope : continuityScope };
       } else if (handoff.reason === 'headroom' || handoff.reason === 'separate') {
         // An early or separating move offered before any refusal did not commit. The pinned
         // origin is still usable: run this turn there, as if none was offered.
@@ -1519,15 +1548,8 @@ async function main() {
     // before exposure. Keep the native directory so the SDK finds its history.
     const restrictedScopes = new Set();
     if (!previous && first.humanOriginal === true && workspace !== undefined && !nativeGoalCommand) {
-      const legacyProfile = { ...profile, cwd: profileCwd };
-      restrictedScopes.add(turnScope(legacyProfile, binding ?? '', selectedSkillRevision,
-        foundation, [], false, false, sessionInstructions, undefined));
-      if (compatibleSkillLayout(profile.skillContinuity, skills)) {
-        for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
-          if (revision) restrictedScopes.add(turnScope(legacyProfile, binding ?? '', revision,
-            foundation, [], false, false, sessionInstructions, undefined));
-        }
-      }
+      for (const scope of keptScopes({ ...profile, cwd: profileCwd }, (selected, bytes, revision) =>
+        turnScope(selected, bytes, revision, foundation, [], false, false, sessionInstructions))) restrictedScopes.add(scope);
     }
     const legacy = candidates.find(prior => restrictedScopes.has(prior?.scope));
     const legacyDirectory = legacy ? await directoryIdentity(profileCwd).catch(() => undefined) : undefined;

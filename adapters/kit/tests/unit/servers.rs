@@ -224,6 +224,23 @@ fn memory_and_home_custody_check_the_binding() {
             .contains("selected being and body")
     );
 
+    // DMK v4's name for the same binding, and no other.
+    for (schema, taken) in [
+        ("dmk.deep-recall.binding/v1", true),
+        ("dmk.deep-recall.binding/v2", false),
+    ] {
+        let binding = private(
+            dir.path(),
+            schema.rsplit('/').next().expect("version"),
+            &json!({ "schema": schema, "being_ref": "b", "body_ref": "body-1", "pools": [{ "name": "shared" }] })
+                .to_string(),
+        );
+        let checked = custody(
+            &json!({ "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": "body-1" }),
+        );
+        assert_eq!(checked.is_ok(), taken, "{schema}");
+    }
+
     let grant = |topic: &str, expires: i64| {
         private(
             dir.path(),

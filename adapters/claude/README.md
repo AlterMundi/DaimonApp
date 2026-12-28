@@ -120,6 +120,15 @@ resume, refusal and the controller relay. Qualify real inference and the
 receiving file and MCP behavior before pointing a dedicated topic at the worker.
 Keep the SDK route selected for all other topics.
 
+**A change of this profile leaves its sessions behind.** The scope of a session
+is the hash of the whole profile file, and there is no list of earlier ones. A
+DMK conversion that writes only the external binding again keeps them. A change
+of `sharedDmk.command`, or of any other byte of the profile, does not: each
+later turn is refused with `code_mode_resume_scope_unavailable`, and nothing of
+the session is deleted. Going back to the exact earlier profile resumes it. So
+before a DMK change, look for topics on this worker, and either leave their
+profile as it is or start them a new session.
+
 ### Workspace relocation
 
 After an owner commits a topic workspace migration, Gateway sends
@@ -341,9 +350,18 @@ without `--binding`, `bindingFile` to the owner-local binding for this Claude
 body, and `bodyRef` to that binding's body reference. The binding may point to
 the same authorized DMK pools used by the Codex body. The worker checks the
 being and body in the owner-provisioned binding and opens those exact bytes
-for the native connector. It requires both DMK recall names in the effective
-tool catalog before releasing the original. Claude's own
+for the native connector. It requires `dmk_recall` in the effective tool
+catalog before releasing the original, takes DMK v3's alias of it, `hmk_recall`,
+with or without, and refuses any other name of that server. Claude's own
 automatic memory and dreaming are disabled for this route.
+`command` has at most 16 words. A session's scope covers the command and the
+binding's bytes. After a DMK upgrade changes either, list the earlier commands
+in `dmkResumeCommands` and private copies of the earlier binding files in
+`dmkResumeBindings` (at most four of each, for the same being, body and pools): the
+sessions recorded under them keep resuming, also when the topic moves to another
+directory or account, and those of earlier restricted turns.
+This is of the SDK worker only: `code-mode-worker.py` has no such lists
+([its limit](#code-mode-terminal-adapter-candidate)).
 The worker submits signed text literally. The CLI does not expand file
 mentions or dispatch slash commands from Matrix originals.
 

@@ -859,6 +859,83 @@ def account_switch_rehearsal(release):
 
 # ---------------------------------------------------------------- components
 
+WORKER_COMMANDS = ("worker_command", "worker_preflight_command")
+# The schema of a DMK binding before DMK v4 converts it: every release so far reads it.
+OLD_BINDING = "hmk.deep-recall.binding/v1"
+
+
+def serving_profiles(value):
+    """The profile that each worker command of a Gateway configuration names, where it names one."""
+    for key, item in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+        if key in WORKER_COMMANDS and isinstance(item, list) and all(isinstance(word, str) for word in item):
+            for flag in ("--profile", "--check-profile"):
+                if flag in item[1:-1]:
+                    yield item[item.index(flag) + 1]
+        else:
+            yield from serving_profiles(item)
+
+
+def binding_files(value):
+    if isinstance(value, dict):
+        if "bindingFile" in value:
+            yield value["bindingFile"]
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            yield from binding_files(item)
+
+
+def bindings_in_the_way(release):
+    """Why a release's Gateway may not be able to serve the DMK bindings of its profiles: [reason], each with its file.
+
+    Every binding of a profile that a worker command of `gateway.toml` names has to have been read and to have the
+    schema from before DMK v4. Which releases read the new one is not asked: whoever goes back knows, and forces it. A
+    configuration, a profile or a binding that is there and cannot be read is a reason too. A binding that is *not there*
+    is none: no release serves it, the one that serves now neither. Only the system's word that there is no such file
+    says so. This looks at the schema and at nothing else of a binding. No reason has a value of a file in it."""
+    class Unknown(Exception):
+        pass
+
+    def read(path, parse, what):
+        try:
+            return parse(Path(path).read_text())
+        except (OSError, ValueError, RecursionError) as e:
+            why = e.strerror if isinstance(e, OSError) else "it is not what it should be: " + type(e).__name__
+            raise Unknown(f"{what} {path} cannot be read ({why})") from None
+
+    def an_object(text):
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            raise ValueError
+        return value
+
+    def look(profile):
+        for binding in binding_files(read(profile, an_object, "the profile")):
+            if not isinstance(binding, str) or not os.path.isabs(binding):
+                raise Unknown(f"the profile {profile} names a DMK binding by no absolute path")
+            try:
+                os.lstat(binding)
+            except FileNotFoundError:
+                log(f"the DMK binding {binding} of {profile} is not there: no release serves it")
+                continue
+            except (OSError, ValueError) as e:
+                raise Unknown(f"the DMK binding {binding} of {profile} cannot be looked at ({getattr(e, 'strerror', None) or type(e).__name__})") from None
+            if read(binding, an_object, "the DMK binding").get("schema") != OLD_BINDING:
+                raise Unknown(f"the DMK binding {binding} of {profile} does not have the schema from before DMK v4")
+
+    try:
+        config = read(Path(release) / "gateway.toml", tomllib.loads, "the configuration")
+    except Unknown as e:
+        return [str(e)]
+    out = set()
+    for profile in set(serving_profiles(config)):
+        try:
+            look(profile)
+        except Unknown as e:
+            out.add(str(e))
+    return sorted(out)
+
+
 class Gateway:
     name = "gateway"
 
@@ -1224,7 +1301,7 @@ class Gateway:
         last = canary_probe(binary, profile, cfg, receipts, "end_of_watch")
         return canary_reason(last), last["state"]
 
-    def rollback(self, watch_minutes):
+    def rollback(self, watch_minutes, force=False):
         refuse_inside(self.unit)
         current, previous = link_target(self.releases, "current"), link_target(self.releases, "previous")
         if not previous:
@@ -1232,6 +1309,12 @@ class Gateway:
         live = self.live()
         if Path(live["exe"]).parent != current:
             raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
+        found = [] if force else bindings_in_the_way(previous)
+        if found:
+            raise Refused(f"{previous.name} may not read the DMK bindings of its profiles: {'; '.join(found)}. With a release "
+                          "that does not, their turns end with no answer. If DMK v4 converted them: to a release that reads both "
+                          "names, going back is safe with --force. To an earlier one, in this order, with the host script of "
+                          "the DMK change: `step3 --back` (the bindings), this rollback, `gateway --back` (the profiles)")
         with component_lock(self.releases, self.name, "rollback", self.cfg.get("legacy_locks", [])):
             sha = sha256(previous / "daimon-gateway")
             if not self.select_rollback(previous, sha):
@@ -1494,7 +1577,8 @@ def main(argv=None):
     parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
     parser.add_argument("--body", action="append", default=[], help="fleet update: only these bodies")
     parser.add_argument("--force", action="store_true",
-                        help="fleet update --body: retry a body whose update of this tag failed")
+                        help="fleet update --body: retry a body whose update of this tag failed; "
+                             "gateway rollback: also with DMK bindings that DMK v4 converted, or that could not be read")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
@@ -1515,7 +1599,7 @@ def main(argv=None):
                    "adopt": lambda: gateway.adopt(args.rebase_from, args.apply),
                    "build": lambda: locked_build(gateway, args.tag),
                    "deploy": lambda: trigger_fleet(cfg, gateway.deploy(args.tag, drain_m, watch_m, args.dry_run)),
-                   "rollback": lambda: gateway.rollback(watch_m),
+                   "rollback": lambda: gateway.rollback(watch_m, args.force),
                    "gc": lambda: gc(gateway.releases, args.apply, consoles=gateway.cfg.get("consoles")),
                    "tidy": lambda: tidy(gateway.unit, args.apply),
                    "rehearse": lambda: account_switch_rehearsal(link_target(gateway.releases, "current")
