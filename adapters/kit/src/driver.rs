@@ -1538,9 +1538,15 @@ fn report(args: &Value) -> Result<ControllerOp, String> {
     Ok(ControllerOp::ForPerson { what, why: text })
 }
 
-/// The answer to a controller call nobody will answer.
+/// The answer to a controller call that was sent and nobody will answer.
 fn core_away() -> Value {
     json!({ "ok": false, "text": "the core is restarting and did not answer: it may or may not have done this; check, or ask again later" })
+}
+
+/// The answer to a controller call made once the core left: it is not sent, as
+/// no core answers this worker again.
+fn core_gone() -> Value {
+    json!({ "ok": false, "text": "this was not done: the core restarted, and these tools do not answer again until this turn ends. Do not try them again: finish your work, and say in your answer what you wanted to report or ask with them" })
 }
 
 /// Refuses a turn that the harness never got; `reset` in milliseconds.
@@ -3438,7 +3444,7 @@ impl<B: Backend> Driver<B> {
             return;
         }
         if self.closing.is_some() {
-            let _ = reply.send(core_away());
+            let _ = reply.send(core_gone());
             return;
         }
         let call = RequestId::new(self.kit.next_id("call"));

@@ -340,7 +340,12 @@ def journal_controls_once():
         assert crashed.exists() and b.proc.poll() == 9, 'the new engine did not stop after the effect'
         b.start()
         b.wait('ready', lambda o: True)
-        time.sleep(1.0)
+        # The goal goes on by itself until the core pauses it, for turns that
+        # ran no tool. Only then does no turn of it run or come: a harness is
+        # not selected during one.
+        b.wait('the goal paused and no turn left', lambda o: any(
+            g['conversation'] == KEY and g.get('braked') for g in o['goals'])
+            and not any(t['conversation'] == KEY and t['state'] in LIVE for t in o['turns']), timeout=30)
         goals = [g for g in b.observe()['goals'] if g['conversation'] == KEY]
         assert len(goals) == 1 and goals[0]['revision'] == 1, f'set_goal applied more than once: {goals}'
         r = a.request('POST', f'/v1/conversations/{KEY}/control', {'op': 'select_harness', 'harness': 'reference-b', 'seed': 'Seed.'})
