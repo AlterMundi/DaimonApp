@@ -505,10 +505,18 @@ fn put<T: serde::Serialize>(
     Ok(())
 }
 
+/// The turns, the oldest first. The export orders its rows as text, where turn
+/// 10 comes before turn 4.
+fn turns_of(bundle: &Value) -> Vec<Map<String, Value>> {
+    let mut turns = table_rows(bundle, "turns");
+    turns.sort_by_key(|t| t.get("id").and_then(Value::as_i64));
+    turns
+}
+
 /// The continuity seed of the new native session: what the daimon was doing,
 /// from the conversation's history (C3).
 fn seed(bundle: &Value, inv: &Inventory, archived: &str) -> String {
-    let turns = table_rows(bundle, "turns");
+    let turns = turns_of(bundle);
     let mut out = format!(
         "Continuity seed: this conversation moved from the previous engine; its native session {archived} is archived read-only. {} earlier turns.",
         turns.len()
@@ -548,7 +556,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         .ok_or_else(|| BridgeError::Missing("sessions".into()))?;
     let local = session_row.get("id").and_then(Value::as_i64).unwrap_or(0);
     let conv = ConversationId::new(&target.conversation);
-    let turns = table_rows(m1, "turns");
+    let turns = turns_of(m1);
     let old_harness = turns
         .iter()
         .rev()

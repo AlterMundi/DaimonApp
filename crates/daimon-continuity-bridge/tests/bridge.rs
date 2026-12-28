@@ -93,6 +93,42 @@ fn a_forward_keeps_its_origin_across_the_move() {
     assert!(originals["o-tg1"]["envelope"]["forwarded"].is_null());
 }
 
+/// The export orders the rows as text, where 10 comes before 4.
+#[test]
+fn the_seed_has_the_last_turns_by_their_number() {
+    let mut b = m1();
+    let row = |n: i64| {
+        json!([
+            n,
+            1,
+            format!("message {n}."),
+            null,
+            "failed",
+            if n == 11 { "last" } else { "previous" }
+        ])
+    };
+    b["tables"]["turns"]["rows"] = json!([10, 11, 4, 5, 6, 7, 8, 9].map(row));
+    stamp(&mut b);
+    let got = old_to_core(&b, &target()).unwrap();
+    let sessions = got.docs["session"].values();
+    let seed = sessions
+        .clone()
+        .find_map(|s| s["seed"].as_str())
+        .unwrap()
+        .to_owned();
+    let said: Vec<i64> = seed
+        .split("message ")
+        .skip(1)
+        .map(|s| s.split('.').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(said, [6, 7, 8, 9, 10, 11]);
+    let archived = sessions
+        .clone()
+        .find(|s| s["state"]["state"] == "archived")
+        .unwrap();
+    assert_eq!(archived["harness"], "last", "the harness of the last turn");
+}
+
 fn target() -> Target {
     Target {
         conversation: "100:7".into(),

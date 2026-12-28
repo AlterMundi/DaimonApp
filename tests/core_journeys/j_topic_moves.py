@@ -137,6 +137,9 @@ V40. with the old engine off, one whose only turn failed before it had a native 
     that turn, never that it had none. V38 is the same with no turn.
 V41. two copies of its last session are under one directory, the same or one the beginning
     of the other: it opens, and the whole one is what is handed over.
+V42. its only turn failed at its delivery, so the Gateway has the answer and no completed turn,
+    and the transcript ends before that answer: it does not go on in the other harness, and
+    says why.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1747,7 +1750,27 @@ def v41():
         report('V41 two copies of its last session under one directory are read as one, and it opens', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41}
+def v42():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        both(x, h, 60)
+        session = last_turn(x, h, 60, host_entry.HARNESS, 'I keep it.')
+        path = next(h.native[host_entry.HARNESS].rglob(f'*{session}.jsonl'))
+        path.write_text(path.read_text().splitlines(keepends=True)[0])
+        sql(x, "UPDATE turns SET status='failed', assistant_text=NULL WHERE session_id=(SELECT id FROM sessions WHERE thread_id=60)")
+        sql(x, "UPDATE sessions SET last_assistant_text='Only the Gateway has this.' WHERE thread_id=60")
+        sleeps(x)
+        h.configure(moves=h.moves)
+        x.j.admit('Which word?', topic=60)
+        refused = why(x, h, 60, '1 messages and 0 answers')
+        time.sleep(5)
+        counts = {'refused': 'handed over whole' in refused, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': (h.state / 'daimon-t60/core').exists(),
+                  'kept': x.j.row('SELECT last_assistant_text FROM sessions WHERE thread_id=60')[0][0]}
+        assert counts == {'refused': True, 'owner': 'old', 'opened': False, 'kept': 'Only the Gateway has this.'}, counts
+        report('V42 an answer that only the Gateway has holds the Topic: it does not go on elsewhere without it', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)

@@ -810,11 +810,9 @@ class Moves:
                 raise Stays(f'{turned}: {(done.stderr or done.stdout).strip()[-200:]}')
             if what == 'export':
                 said = json.loads(done.stdout)
-        answered = self.completed(crosses['session'])
-        # One whose turns all failed has no answers, and is whole. What the Gateway knows of an answer, and is not there, is a cut.
-        if not said['turn_inputs'] or answered and not said['answers']:
+        if not said['turn_inputs'] or not said['answers']:
             raise Stays(f'{turned}: its transcript has {said["turn_inputs"]} messages and {said["answers"]} answers')
-        return {**crosses, 'to': str(out), 'inputs': said['turn_inputs'], 'answers': said['answers'], 'last_exchange': {'transcript': said['last'], 'gateway': answered}}
+        return {**crosses, 'to': str(out), 'inputs': said['turn_inputs'], 'answers': said['answers'], 'last_exchange': {'transcript': said['last'], 'gateway': self.completed(crosses['session'])}}
 
     def completed(self, session):
         """When the last turn of that native session that the Gateway has as completed was, or None. It is told beside the last one of the transcript and

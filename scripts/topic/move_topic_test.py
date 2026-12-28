@@ -1041,7 +1041,8 @@ class Which(unittest.TestCase):
             for turn, same, named, off in itertools.product((None, ('failed', False), ('cancelled', False), ('failed', True), ('completed', True)), (True, False), (True, False), (True, False)):
                 to = last if same else other
                 if turn and turn[1]:  # it left a session: the old engine on or off is the same
-                    want = lacks.format(to) if not named else (to, f'of-{to}', 'model=theirs', None) if same else (to, f'of-{to}', 'model=chosen', last)
+                    want = (lacks.format(to) if not named else (to, f'of-{to}', 'model=theirs', None) if same else (to, f'of-{to}', 'model=chosen', last) if turn[0] == 'completed'
+                            else f'its last turn was on {last}, and it goes on elsewhere: its history cannot be handed over whole: its transcript has 1 messages and 0 answers')
                 elif not off:  # the old engine goes on with it
                     want = none
                 elif named:
@@ -1058,22 +1059,22 @@ class Which(unittest.TestCase):
         with self.assertRaisesRegex(Stays, 'does not say its harness'):
             self.moves.goals(KEY)
 
-    def test_a_history_with_no_answer_is_whole_only_where_the_gateway_knows_of_none(self):
+    def test_a_history_with_no_answer_does_not_cross_whatever_the_gateway_has_of_the_turn(self):
+        """The Gateway keeps what was generated before it delivers it: when that failed, the answer may be there with no completed turn."""
         self.named(('of-claude', 'claude', '--option', 'model=theirs'))
-        self.assertEqual(self.cell(('failed', True), 'codex', 'claude', True, True)[3], 'codex')
-        moves = self.moves
-        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute("UPDATE turns SET status = 'completed'")
-        moves.measure(KEY, 'T')
-        self.assertIn('its transcript has 1 messages and 0 answers', moves.verdict(KEY)['why'])
+        for status in ('failed', 'completed'):
+            self.cell(('failed', True), 'codex', 'claude', True, True)
+            with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+                db.execute('UPDATE turns SET status = ?', (status,))
+            self.moves.measure(KEY, 'T')
+            v = self.moves.verdict(KEY)
+            self.assertEqual((v['moves'], v['why'].split(': ')[-1]), (False, 'its transcript has 1 messages and 0 answers'), status)
 
     def test_a_crossing_says_when_the_last_exchange_was_here_and_there(self):
         self.named(('of-claude', 'claude', '--option', 'model=theirs'))
         self.cell(('completed', True), 'codex', 'claude', True, True)
         self.assertEqual(self.moves.verdict(KEY)['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:30Z', 'kind': 'answer'},
                                                                     'gateway': {'started_at': '2026-12-28T10:00:00+00:00', 'completed_at': '2026-12-28T10:01:00+00:00'}})
-        self.cell(('failed', True), 'codex', 'claude', True, True)
-        self.assertEqual(self.moves.verdict(KEY)['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:30Z', 'kind': 'message'}, 'gateway': None})
 
     def test_two_copies_of_a_session_under_one_root_are_read_as_one(self):
         """By the reader of the Gateway's release itself."""
