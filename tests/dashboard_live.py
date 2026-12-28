@@ -54,6 +54,25 @@ class Live(unittest.IsolatedAsyncioTestCase):
             await source.aclose();conn.close()
             self.assertLessEqual(len(os.listdir('/proc/self/fd')),before)
 
+    async def test_reading_a_source_does_not_invalidate_it(self):
+        from dashboard.provider import readonly
+        with tempfile.TemporaryDirectory() as directory:
+            db=Path(directory)/'conversation.db'
+            conn=sqlite3.connect(db);conn.execute('pragma journal_mode=wal');conn.execute('create table events(n)');conn.commit()
+            source=changes([db],heartbeat=.4)
+            def look():
+                reader=readonly(db)
+                try:return reader.execute('select count(*) from events').fetchone()[0]
+                finally:reader.close()
+            async def after():
+                changed=await asyncio.wait_for(anext(source),2);return changed,look()
+            self.assertEqual(await after(),({'conversation'},0))
+            for _ in range(2):self.assertEqual(await after(),(set(),0),'Idle')
+            conn.execute('insert into events values(1)');conn.commit()
+            self.assertEqual(await after(),({'conversation'},1),'The last write is told, with nothing behind it')
+            for _ in range(2):self.assertEqual(await after(),(set(),1),'And then idle again')
+            await source.aclose();conn.close()
+
     async def test_existing_alert_tick_invalidates_only_subscribed_views(self):
         class Provider:
             human=100

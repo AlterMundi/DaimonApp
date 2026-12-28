@@ -289,7 +289,7 @@
     visible = () => typeof document === "undefined" || !document.hidden } = {}) {
     const topics = new Map(), listeners = new Set();
     let first = 0, last = 0, earlier = false, paging = 0, state = "idle", generation = 0, failedAt = 0, permanent = false;
-    let loading, following, failure;
+    let loading, following, failure, early;
     // One status per instruction, replaced by each read that names it unless
     // that read started before the one it has, and the topic that shows it. The unsettled ones are read again now and then, the
     // longest unread first.
@@ -422,6 +422,15 @@
       return changed;
     }
     function follow() {
+      // What is said while the first page is read may not be in it.
+      if (state === "loading") {
+        const owned = generation;
+        return early ||= loading.then(() => {
+          if (owned !== generation) return new Set();
+          early = undefined;
+          return follow();
+        });
+      }
       if (state !== "ready") return Promise.resolve(new Set());
       if (following) { following.again = true; return following.promise; }
       const owned = generation, flight = { again: false };
@@ -484,7 +493,7 @@
       first = last = paging = 0;
       earlier = false;
       state = "idle";
-      loading = following = failure = undefined;
+      loading = following = failure = early = undefined;
     }
     return {
       initial, follow, more, hasEarlier, events, core, thread: topicThread, reset, ingest,

@@ -401,6 +401,20 @@ if(require.main===module)(async()=>{
     hold=true;j.reply('b',305,'b after');v.control.follow();await settle();v.control.reset();held[3]();await settle();
     assert.equal(v.control.standing().reading,false);assert.equal(v.reads.at(-1).includes('after='),true);
   }
+  // A notice that comes while the first page is read: what it lacks is read next.
+  for(const end of ['read','reset','failed']){
+    const j=journal();j.reply('b',1,'b first');const serve=server(j.events);let release;
+    const v=boot({portableDeliveryText:label,streamPages:route=>{
+      if(!route.includes('before=0')||release)return serve(route);
+      const page=serve(route);return new Promise((done,lose)=>{release=()=>end==='failed'?lose(Object.assign(Error('Gateway busy'),{status:503})):done(page);});}});
+    await v.control.refresh('binding');await settle();v.byText('Busy work').click();await settle();
+    j.reply('b',2,'b meanwhile');for(let n=0;n<5;n++)v.control.follow();await v.control.refresh('binding');
+    if(end==='reset')v.control.reset();
+    release();await settle();const followed=v.reads.filter(route=>route.includes('after=')).length;
+    assert.equal(followed,end==='read'?1:0,end);
+    if(end==='read')assert.deepEqual(rendered(v).map(row=>row[1]),['b first','b meanwhile']);
+    assert.equal(v.control.standing().reading,false);
+  }
   // A notice that comes while what still waits is asked again is not lost.
   {
     const j=journal();j.original('b','w','Waiting');j.instruction('b','w','queued');j.events.at(-1).at=new Date().toISOString();

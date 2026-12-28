@@ -424,7 +424,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if alert_subscribe:
             subscriptions['alerts'] = alert_subscribe
         async def stream():
-            checked, newest = time.monotonic(), None
+            checked, newest, unseen = time.monotonic(), None, False
             async for changed in changes(paths, subscriptions=subscriptions):
                 if await request.is_disconnected():
                     break
@@ -437,13 +437,14 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 except HTTPException:
                     yield 'event: expired\ndata: {}\n\n'
                     break
-                if 'conversation' in changed:
+                if 'conversation' in changed or unseen:
                     # The store changes far more often than its stream: only a
                     # notice that names the stream has something to follow.
                     try:
-                        latest = await run_in_threadpool(provider.stream_newest)
+                        latest, unseen = await run_in_threadpool(provider.stream_newest), False
                     except (AttributeError, sqlite3.Error, ProviderUnavailable, OSError):
-                        latest = newest
+                        # Looked at again at the next heartbeat at the latest.
+                        latest, unseen = newest, True
                     if latest != newest:
                         newest = latest
                         changed.add('stream')

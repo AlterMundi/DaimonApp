@@ -298,7 +298,7 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(response.headers['x-accel-buffering'],'no')
         self.assertEqual(response.text,'data: {"changes": ["conversation"]}\n\n: keepalive\n\n')
         # The stream is named only when it has something new, and a lost look at it is made up for.
-        newest=iter([7,7,sqlite3.OperationalError('Synthetic busy store'),8])
+        newest=iter([7,7,sqlite3.OperationalError('Synthetic busy store'),8,8])
         def look():
             value=next(newest)
             if isinstance(value,Exception):raise value
@@ -306,12 +306,15 @@ class DashboardHTTP(unittest.TestCase):
         async def notices(paths, subscriptions):
             for _ in range(2):yield {'conversation'}
             yield {'alerts'}
-            for _ in range(2):yield {'conversation'}
+            yield {'conversation'}
+            yield set()
+            yield set()
+            yield {'conversation'}
         self.provider.stream_newest=look
         with patch('dashboard.live.changes',notices):
             response=self.client.get('/api/interaction/events')
-        self.assertEqual([json.loads(line[6:])['changes'] for line in response.text.split('\n\n') if line],
-            [['conversation','stream'],['conversation'],['alerts'],['conversation'],['conversation','stream']])
+        self.assertEqual([json.loads(line[6:])['changes'] for line in response.text.split('\n\n') if line.startswith('data')],
+            [['conversation','stream'],['conversation'],['alerts'],['conversation'],['stream'],['conversation']])
         self.assertEqual(self.provider.resumes,[])
 
     def test_public_live_browser_transport_is_served_as_an_asset(self):

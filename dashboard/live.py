@@ -33,8 +33,10 @@ async def changes(paths, heartbeat=15, subscriptions=None):
         directories = {}
         for path in paths:
             directories.setdefault(path.parent, set()).update((path.name, path.name+'-wal', path.name+'-journal'))
+        # Writes, not closes: SQLite closes its WAL as a writer even after a
+        # read, so a view's own reads would invalidate it without end.
         for directory, names in directories.items():
-            wd = libc.inotify_add_watch(fd, os.fsencode(directory), 0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800)
+            wd = libc.inotify_add_watch(fd, os.fsencode(directory), 0x2 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800)
             if wd < 0:
                 raise OSError(ctypes.get_errno(), 'Conversation source watch unavailable')
             selected[wd] = names
