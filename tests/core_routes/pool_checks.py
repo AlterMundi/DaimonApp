@@ -1180,14 +1180,19 @@ def goal_on_a_seat_that_is_out(p):
     assert times(w, 'Write the report') == 1, w.history()
 
 
-def goal_after_paid_use(p):
+def goal_after_paid_use(p, ways=(('five_hour', {'isUsingOverage': True}), ('overage', {'isUsingOverage': True}))):
     """The turn itself said that its seat is on paid use."""
-    for kind in ('five_hour', 'overage'):
-        w, native, origin, go = asked_to_continue(p, status='allowed', rateLimitType=kind, isUsingOverage=True, serves=True)
+    for kind, said in ways:
+        w, native, origin, go = asked_to_continue(p, status='allowed', rateLimitType=kind, serves=True, **said)
         result = go()
         assert result['result'] == 'completed', result
-        assert p.pin(native) != origin, f'{kind}: it went on on {origin}'
+        assert p.pin(native) != origin, f'{kind} {said}: it went on on {origin}'
         w.close()
+
+
+def goal_after_paid_use_said_otherwise(p):
+    """`isUsingOverage` is false or missing, and yet paid use serves."""
+    goal_after_paid_use(p, (('overage', {}), ('five_hour', {'isUsingOverage': False, 'overageInUse': True})))
 
 
 def goal_without_the_pool(p):
@@ -1418,6 +1423,7 @@ CHECKS = [
     ('paid use stays with a seat that has another name', paid_use_seats_renamed),
     ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),
     ('a goal leaves a seat on paid use', goal_after_paid_use),
+    ('a goal leaves a seat on paid use, said in its other ways', goal_after_paid_use_said_otherwise),
     ('a goal waits for the pool', goal_without_the_pool),
     ('a stopped turn goes to no other seat', stopped),
     ('a goal that is stopped while the pool is asked does not go on', goal_stopped),

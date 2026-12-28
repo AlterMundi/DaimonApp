@@ -2699,6 +2699,9 @@ class ConsoleQuota(unittest.TestCase):
         params = dict(row, apiErrorParams={"rate_limit_info": {
             "status": "rejected", "resetsAt": 1796316000, "rateLimitType": "seven_day"}})
         self.assertEqual(console.native_quota_limit(params), {"window": "seven_day", "resets_at": 1796316000})
+        paid = dict(row, message={"model": "<synthetic>", "content": []}, quotaLimits={
+            "status": "rejected", "resetsAt": 1796316000, "rateLimitType": "overage"})
+        self.assertEqual(console.native_quota_limit(paid), {})  # its reset is not the plan's
         # 2026-12-03T13:25:50Z; the fixed UTC text resolves to the same day's 16:40.
         self.assertEqual(console.native_quota_limit(row, now=1796304350),
                          {"window": "five_hour", "resets_at": 1796316000})

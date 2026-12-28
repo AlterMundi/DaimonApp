@@ -232,8 +232,11 @@ impl Pool {
             .as_u64()
             .filter(|at| *at > now && info["rateLimitType"] != "overage");
         // Past its plan's quota a seat would be charged by use: it is out,
-        // also when nothing says until when.
-        let paid = info["isUsingOverage"] == true;
+        // also when nothing says until when. Claude says it in these ways, and
+        // of paid use in use it can say that `isUsingOverage` is false.
+        let paid = info["isUsingOverage"] == true
+            || info["overageInUse"] == true
+            || info["rateLimitType"] == "overage";
         if paid {
             until = until.or(Some(now + PLAN));
             seen["status"] = json!("rejected");

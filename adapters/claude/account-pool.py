@@ -10,6 +10,7 @@ Reports name slots, never accounts or credential material.
 """
 import calendar
 from contextlib import closing
+from datetime import datetime
 import hashlib
 import json
 import mmap
@@ -318,6 +319,11 @@ class Transaction:
             self.db.close()
 
 
+# A slot on paid use (the provider charges beyond the plan) is out until the
+# reported plan window resets. Where none is named (`overage` is no window of
+# the plan and its reset says nothing of the plan's quota) every window of the
+# plan has to pass. The core's Claude adapter counts the same (PLAN, pool.rs).
+PAID_USE_SECONDS = 7 * 86400
 # A refusal Claude reported without a reset time counts this long after it was
 # observed. Then the slot is offered again: held originals are redelivered on
 # their own schedule and select again without any model call, so such a wait
@@ -2250,15 +2256,38 @@ def slot_for_directory(pool, directory):
                  and os.path.realpath(account["configurationDirectory"]) == wanted), None)
 
 
+def paid_use(info):
+    """Whether a provider reading says its slot is on paid use, past its plan.
+
+    Claude Code (2.1) says it in three ways: the plan's refusal was served by
+    paid use (`isUsingOverage`), paid use served it (`overageInUse`, also with
+    `isUsingOverage` false), or it is what the reading is about (`overage`).
+    """
+    return (info.get("isUsingOverage") is True or info.get("overageInUse") is True
+            or info.get("window", info.get("rateLimitType")) == "overage")
+
+
+def exclude_paid(db, email, resets, now):
+    """Take a slot on paid use out for every session and call, at once."""
+    until = resets if type(resets) is int and resets > now else now + PAID_USE_SECONDS
+    db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
+                  DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, until))
+
+
 def record_usage(pool, native, observations, now=None, directory=None):
     """Store provider-reported window usage for the slot bound to this session.
+
+    A reading of paid use (`paid_use`) takes the slot out (`exclude_paid`); the
+    plan's windows keep what the provider said of them.
 
     A console names its own configuration directory: the slot it actually runs
     on, which can differ from the pin while a move is being committed.
     """
     now = int(time.time()) if now is None else now
-    rows = []
+    rows, paid = [], []
     for item in observations if isinstance(observations, list) else []:
+        if isinstance(item, dict) and paid_use(item):
+            paid.append(item.get("resetsAt") if item.get("window") in WINDOWS else None)
         if not isinstance(item, dict) or item.get("window") not in WINDOWS \
                 or item.get("status") not in ("allowed", "allowed_warning", "rejected"):
             continue
@@ -2269,7 +2298,7 @@ def record_usage(pool, native, observations, now=None, directory=None):
         if resets is not None and (type(resets) is not int or resets <= 0):
             resets = None
         rows.append((item["window"], utilization, resets, item["status"]))
-    if not rows:
+    if not rows and not paid:
         return
     if directory:
         account = slot_for_directory(pool, directory)
@@ -2307,6 +2336,10 @@ def record_usage(pool, native, observations, now=None, directory=None):
                 db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                               DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
                 note_hit(db, pin[0], window, resets, now)
+        for resets in paid:
+            exclude_paid(db, pin[0], resets, now)
+        if paid:
+            journal_once(db, "paid_use", now, key=owner_slot_name(pool, pin[0]))
         floor_watch(db, pool, now)
     return True
 
@@ -2552,7 +2585,7 @@ def refresh_idle(pool, *, due=REFRESH_DUE, now=None, run=subprocess.run, home=No
 
 
 def transcript_limit(row):
-    """(window or None, resetsAt) of a typed provider refusal in a Claude transcript row, or None.
+    """(window or None, until) of a typed provider refusal in a Claude transcript row, or None.
 
     Only the structured limit Claude records with its refusal counts; prompt or
     reply text never does. A subagent's refusal limits the same account.
@@ -2566,9 +2599,17 @@ def transcript_limit(row):
     if not isinstance(info, dict) or info.get("status") != "rejected":
         return None
     resets = info.get("resetsAt")
+    window = info.get("rateLimitType")
+    if window == "overage":
+        # Paid use ended too. Its reset is not the plan's (PAID_USE_SECONDS), and
+        # a row read again later does not count from then.
+        try:
+            at = datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, AttributeError, ValueError):
+            at = time.time()
+        resets = int(at) + PAID_USE_SECONDS
     if type(resets) is not int or resets <= 0:
         return None
-    window = info.get("rateLimitType")
     return (window if window in WINDOWS else None), resets
 
 

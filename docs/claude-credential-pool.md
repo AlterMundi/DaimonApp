@@ -218,6 +218,7 @@ numbers only:
 | `limit` | a proxied session moved because its slot refused (429, 401) or ran out |
 | `reserve_entered` | every usable slot is at or below the floor (current headroom) |
 | `reserve_left` | a slot is above the floor again |
+| `paid_use` | a slot (`key`) was reported on paid use and is out (at most hourly) |
 | `adopted_by_proxy` | a pinned session's history was copied into a proxied body directory |
 
 Moves carry `originHeadroom`, `targetHeadroom`, `agents` and `floor`;
@@ -395,6 +396,18 @@ not a promised recovery. Held originals are
 redelivered on their own schedule and select again without any model call,
 so the wait ends by itself; a slot still refusing is observed again by its
 next turn.
+
+**Paid use.** A slot reported on paid use (extra usage beyond its plan:
+`isUsingOverage`, `overageInUse`, or a reading of the `overage` type) is out for
+every session, call and proxied request from its next selection. It is out until the plan
+window the reading names resets, or for seven days (`PAID_USE_SECONDS`, every
+window of the plan) when it names none: the reset of paid use says nothing of
+the plan's quota. The answer that was being served is kept. The plan's windows
+keep what the provider said of them; `report` shows the slot `limited` with
+`limitedUntil`, and the journal has `paid_use`. The Agent SDK worker, the core's
+adapter, `pool-call`, the seat proxy (from the provider's headers) and refusals
+in a console's transcript all report it. A console directly on a slot does not
+while paid use is serving it: its status line carries only the plan's windows.
 
 ### One gate for every move
 

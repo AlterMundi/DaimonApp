@@ -409,6 +409,39 @@ test('subscription refusal is retained without mistaking it for an unobserved re
   }
 });
 
+test('paid use is reported to the pool with what names it, and its reset is not the plan\'s', async () => {
+  const resetsAt = 1796316000;
+  for (const [info, seen, limit] of [
+    [{ status: 'allowed', rateLimitType: 'overage', resetsAt }, { window: 'overage', isUsingOverage: true, status: 'allowed' }],
+    [{ status: 'rejected', isUsingOverage: true }, { window: undefined, isUsingOverage: true, status: 'rejected' }],
+    [{ status: 'allowed', rateLimitType: 'five_hour', resetsAt, isUsingOverage: false, overageInUse: true },
+      { window: 'five_hour', isUsingOverage: true, status: 'allowed', resetsAt }],
+    [{ status: 'allowed', rateLimitType: 'five_hour', resetsAt, overageStatus: 'allowed', isUsingOverage: false },
+      { window: 'five_hour', status: 'allowed', resetsAt }],
+    [{ status: 'rejected', rateLimitType: 'overage', resetsAt }, { window: 'overage', isUsingOverage: true, status: 'rejected' }, {}],
+  ]) {
+    const observed = [];
+    const outcome = await runClaudeTurn(options({
+      beforeSubmit: () => true,
+      onRateLimit: observation => observed.push(observation),
+      query: ({ prompt }) => ({
+        async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+        async mcpServerStatus() { return connected; },
+        async *[Symbol.asyncIterator]() {
+          const session_id = (await prompt.next()).value.session_id;
+          yield { type: 'rate_limit_event', session_id, rate_limit_info: info };
+          if (limit) yield { type: 'assistant', session_id, parent_tool_use_id: null, error: 'rate_limit',
+            message: { model: '<synthetic>', content: [{ type: 'text', text: 'limit' }] } };
+          yield { type: 'result', session_id, subtype: 'error_during_execution', is_error: true };
+        },
+        close() {},
+      }),
+    }));
+    assert.deepEqual(observed, [seen]);
+    if (limit) assert.equal(outcome.limit?.resets_at, undefined);
+  }
+});
+
 test('a typed weekly limit without SDK reset data uses the observed future UTC hour', async (t) => {
   const message = "You've hit your weekly limit · resets 10pm (UTC)";
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-28T21:04:19.769Z') });

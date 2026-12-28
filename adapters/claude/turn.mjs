@@ -164,7 +164,9 @@ async function attachmentBlocks(attachments) {
 
 function limitWindow(info) {
   const windows = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'];
-  const reset = Number.isSafeInteger(info?.resetsAt) && info.resetsAt > 0 ? info.resetsAt : undefined;
+  // The reset of paid use says nothing of the plan's quota.
+  const reset = info?.rateLimitType !== 'overage' && Number.isSafeInteger(info?.resetsAt) && info.resetsAt > 0
+    ? info.resetsAt : undefined;
   return { window: windows.includes(info?.rateLimitType) ? info.rateLimitType : undefined, resets_at: reset };
 }
 
@@ -760,9 +762,12 @@ export async function runClaudeTurn({
         if (onRateLimit && info && ['allowed', 'allowed_warning', 'rejected'].includes(info.status)) {
           const { window, resets_at: resetsAt } = limitWindow(info);
           const utilization = Number.isFinite(info.utilization) && info.utilization >= 0 ? info.utilization : undefined;
-          if (window) {
+          // Past its plan the slot is charged by use: the pool takes it out for everybody.
+          const paid = info.isUsingOverage === true || info.overageInUse === true || info.rateLimitType === 'overage';
+          if (window || paid) {
             try {
-              onRateLimit({ window, status: info.status, ...(utilization !== undefined ? { utilization } : {}),
+              onRateLimit({ window: window ?? info.rateLimitType, ...(paid ? { isUsingOverage: true } : {}), status: info.status,
+                ...(utilization !== undefined ? { utilization } : {}),
                 ...(resetsAt ? { resetsAt } : {}) });
             } catch {}
           }

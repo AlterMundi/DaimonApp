@@ -37,6 +37,8 @@ elif mode == "broken":
 elif mode == "error":
     emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "API Error: 500"})
 else:
+    if mode.startswith("{"):
+        emit({"type": "rate_limit_event", "rate_limit_info": json.loads(mode)})
     emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day",
           "resetsAt": int(time.time()) + 86400, "utilization": 0.25}})
     answers = [{"name": n, "probability": 0.9 if n.startswith("memory") else 0.1, "refused": n == "refuse_0"}
@@ -122,6 +124,19 @@ class PoolCallTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, "pool_unavailable")
         self.assertGreater(raised.exception.resets, time.time())
         self.assertEqual((len(self.calls("a")), len(self.calls("b"))), (1, 3))
+
+    def test_a_slot_that_answers_on_paid_use_gets_no_other_call(self):
+        for info in ({"status": "rejected", "rateLimitType": "overage", "isUsingOverage": True},
+                     {"status": "allowed", "rateLimitType": "five_hour", "isUsingOverage": False, "overageInUse": True}):
+            with self.subTest(info=info):
+                self.tearDown()
+                self.setUp()
+                (self.slots["a"] / "mode").write_text(json.dumps(info))
+                first = caller.call(self.pool, request("memory_0"), work=self.work)
+                self.assertEqual((first["state"], first["slot"]), ("complete", "slot-a"))
+                for _ in range(3):
+                    self.assertEqual(caller.call(self.pool, request("memory_0"), work=self.work)["slot"], "slot-b")
+                self.assertEqual(len(self.calls("a")), 1)
 
     def test_logged_out_slot_is_skipped_without_reaching_the_provider(self):
         (self.slots["a"] / "mode").write_text("nologin")

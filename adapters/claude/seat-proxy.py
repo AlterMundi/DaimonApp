@@ -369,7 +369,11 @@ def slot_token(directory, now=None):
 
 
 def observations(headers):
-    """Unified rate-limit headers as broker observations (window, status, utilization, resetsAt)."""
+    """Unified rate-limit headers as broker observations (window, status, utilization, resetsAt).
+
+    Paid use is read as Claude Code 2.1 reads it: the plan's refusal that paid
+    use covers, paid use as the reading's own claim, or as in use.
+    """
     found = {}
     for key, value in headers:
         match = re.fullmatch(r"anthropic-ratelimit-unified-([a-z0-9_]+)-(status|utilization|reset)", key.lower())
@@ -388,7 +392,17 @@ def observations(headers):
                 entry["resetsAt"] = int(value)
             except ValueError:
                 pass
-    return [entry for entry in found.values() if "status" in entry]
+    seen = [entry for entry in found.values() if "status" in entry]
+    unified = {key.lower().removeprefix("anthropic-ratelimit-unified-"): value for key, value in headers
+               if key.lower().startswith("anthropic-ratelimit-unified-")}
+    claim = unified.get("representative-claim")
+    if (claim == "overage" or unified.get("overage-in-use") == "true" or unified.get("status") == "rejected"
+            and unified.get("overage-status") in ("allowed", "allowed_warning")):
+        paid = {"window": claim, "isUsingOverage": True}
+        if claim != "overage" and unified.get("reset", "").isdecimal():
+            paid["resetsAt"] = int(unified["reset"])
+        seen.append(paid)
+    return seen
 
 
 def refusal_reset(headers):
@@ -607,7 +621,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                             skipped.append(lease["slot"])
                             continue
                         limited = True
-                        if not any(o["status"] == "rejected" for o in observed):
+                        if not any(o.get("status") == "rejected" or o.get("isUsingOverage") for o in observed):
                             reset = refusal_reset(received)
                             if reset:
                                 pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",

@@ -1374,7 +1374,9 @@ def native_quota_limit(row, now=None):
         if info.get("rateLimitType") in QUOTA_WINDOWS:
             limit["window"] = info["rateLimitType"]
         reset = info.get("resetsAt")
-        if isinstance(reset, int) and not isinstance(reset, bool) and reset > 0:
+        # The reset of paid use says nothing of the plan's quota.
+        if (isinstance(reset, int) and not isinstance(reset, bool) and reset > 0
+                and info.get("rateLimitType") != "overage"):
             limit["resets_at"] = reset
     if "resets_at" in limit:
         return limit

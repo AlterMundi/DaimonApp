@@ -32,6 +32,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
     transient = set()
     # Five-hour utilization the provider reports per token (default: unreported).
     five_hour = {}
+    # More unified headers of an answer, per token.
+    unified = {}
 
     def log_message(self, *args):
         pass
@@ -59,6 +61,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             payload = (b'{"type":"message","content":[{"type":"text","text":"ok"}],'
                        b'"usage":{"input_tokens":100,"output_tokens":5}}')
             self.send_response(200)
+            for name, value in Provider.unified.get(token, {}).items():
+                self.send_header("anthropic-ratelimit-unified-" + name, value)
             self.send_header("anthropic-ratelimit-unified-7d-status", "allowed")
             self.send_header("anthropic-ratelimit-unified-7d-utilization", "0.25")
             self.send_header("anthropic-ratelimit-unified-7d-reset", str(int(time.time()) + 86400))
@@ -90,6 +94,7 @@ class SeatProxyTest(unittest.TestCase):
         Provider.seen.clear()
         Provider.limited.clear()
         Provider.five_hour.clear()
+        Provider.unified.clear()
         self.provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=self.provider.serve_forever, daemon=True).start()
         accounts = []
@@ -177,6 +182,46 @@ class SeatProxyTest(unittest.TestCase):
         self.assertIn(("seven_day", 0.25, "allowed"), self.usage(other))
         self.send()
         self.assertEqual(Provider.seen[-1]["auth"], Provider.seen[-2]["auth"])
+
+    def test_a_seat_that_answers_on_paid_use_gets_no_other_request(self):
+        """The headers and what Claude Code 2.1.358 reads in them (`isUsingOverage`, `overageInUse`)."""
+        resets = int(time.time()) + 3000
+        week = time.time() + pooler.PAID_USE_SECONDS
+        for number, (headers, until) in enumerate((
+                ({"status": "rejected", "representative-claim": "overage", "overage-status": "allowed",
+                  "reset": str(resets)}, week),
+                ({"status": "allowed", "representative-claim": "overage"}, week),
+                ({"status": "rejected", "representative-claim": "five_hour", "overage-status": "allowed_warning",
+                  "reset": str(resets)}, resets),
+                ({"status": "allowed", "representative-claim": "five_hour", "overage-in-use": "true",
+                  "reset": str(resets)}, resets))):
+            with self.subTest(headers=headers):
+                with pooler.Transaction(pooler.load_pool(str(self.pool))) as db:
+                    db.execute("DELETE FROM limits")
+                session = f"11111111-2222-3333-4444-00000000000{number}"
+                socket_path = self.other if number % 2 else self.socket  # each has five requests a day
+                Provider.unified.update({"Bearer token-a": headers, "Bearer token-b": headers})
+                count = len(Provider.seen)
+                self.assertEqual(self.send(session, socket_path)[0], 200)
+                # The answer it gave is kept: nothing is sent again.
+                self.assertEqual(len(Provider.seen), count + 1)
+                paid = Provider.seen[-1]["auth"]
+                Provider.unified.clear()
+                self.assertEqual(self.send(session, socket_path)[0], 200)
+                self.assertNotEqual(Provider.seen[-1]["auth"], paid)
+                slot = "slot-a" if paid == "Bearer token-a" else "slot-b"
+                pool = pooler.load_pool(str(self.pool))
+                self.assertNotEqual(pooler.select_call(pool)["slot"], slot)
+                entry = next(s for s in pooler.report(pool)["slots"] if s["slot"] == slot)
+                self.assertAlmostEqual(entry["limitedUntil"], until, delta=30)
+                self.assertEqual(entry["windows"]["seven_day"]["status"], "allowed")
+
+    def test_paid_use_that_is_only_offered_leaves_the_seat_in(self):
+        for headers in ({"status": "allowed", "overage-status": "allowed", "representative-claim": "five_hour"},
+                        {"status": "allowed", "overage-status": "rejected", "overage-in-use": "false"},
+                        {"status": "rejected", "overage-status": "rejected"}):
+            self.assertEqual(proxy.observations([("anthropic-ratelimit-unified-" + k, v)
+                                                 for k, v in headers.items()]), [])
 
     def breaker(self, **bounds):
         pool = json.loads(self.pool.read_text())

@@ -122,9 +122,11 @@ def observations(events):
     for event in events:
         info = event.get("rate_limit_info") if event.get("type") == "rate_limit_event" else None
         if not isinstance(info, dict) or info.get("status") not in ("allowed", "allowed_warning", "rejected") \
-                or info.get("rateLimitType") not in pooler.WINDOWS:
+                or (info.get("rateLimitType") not in pooler.WINDOWS and not pooler.paid_use(info)):
             continue
-        row = {"window": info["rateLimitType"], "status": info["status"]}
+        row = {"window": info.get("rateLimitType"), "status": info["status"]}
+        if pooler.paid_use(info):
+            row["isUsingOverage"] = True
         if type(info.get("utilization")) in (int, float):
             row["utilization"] = info["utilization"]
         if type(info.get("resetsAt")) is int:
@@ -201,7 +203,8 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
                     "usage": counted, "slot": selected["slot"], "seconds": round(now() - started, 3)}
         text = final.get("result") if isinstance(final, dict) else None
         if refused:
-            resets = max((r.get("resetsAt", 0) for r in refused), default=0) or None
+            # The reset of paid use says nothing of the plan's quota.
+            resets = max((r.get("resetsAt", 0) for r in refused if r["window"] in pooler.WINDOWS), default=0) or None
             continue  # The provider refused this slot before any work; another slot may serve.
         if isinstance(text, str) and text.startswith("Not logged in"):
             continue  # Claude Code never reached the provider on this slot.
