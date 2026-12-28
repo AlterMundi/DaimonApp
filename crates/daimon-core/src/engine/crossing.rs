@@ -9,7 +9,7 @@
 
 use super::Core;
 use crate::contract::{AdapterEvent, ContinuationRefusal, Request};
-use crate::ids::{ConversationId, Listened, SessionId, Timestamp};
+use crate::ids::{ConversationId, Listened, Order, SessionId, Timestamp};
 use crate::model::{DeliveryKind, DeliveryState, TopicCreationState};
 
 /// What only the entry knows of its own replacement. Called on the core's
@@ -17,8 +17,10 @@ use crate::model::{DeliveryKind, DeliveryState, TopicCreationState};
 pub trait Successor: Send + Sync + std::fmt::Debug {
     /// Another release is to serve instead of this one.
     fn wanted(&self) -> bool;
-    /// Work of the entry's own that would be lost now, in words.
-    fn waits(&self) -> Option<String>;
+    /// What only the entry knows to be in the way now, in words: work of its
+    /// own that would be lost, or a pause that the other release does not
+    /// read. `resumed`: the person's last Resume of the conversation.
+    fn waits(&self, resumed: Option<Order>) -> Option<String>;
     /// Nothing of the entry's own begins any more; false where some goes on.
     fn closes(&self) -> bool;
 }
@@ -61,7 +63,6 @@ impl Core {
 
     /// What the core or the entry knows to run, in words.
     fn runs_here(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
-        let own = || self.config.successor.as_ref()?.waits();
         // It may take minutes, and no message waits for it.
         let file = |d: &crate::model::Delivery| {
             d.kind == DeliveryKind::File && matches!(d.state, DeliveryState::Sending { .. })
@@ -69,7 +70,12 @@ impl Core {
         let sends = || {
             (self.state.deliveries.values().any(file)).then(|| "a file that is being sent".into())
         };
-        self.restart_waits(id, sid).or_else(sends).or_else(own)
+        (self.restart_waits(id, sid).or_else(sends)).or_else(|| self.own_waits(id))
+    }
+
+    fn own_waits(&self, id: &ConversationId) -> Option<String> {
+        let successor = self.config.successor.as_ref()?;
+        successor.waits(self.resumed_last(id))
     }
 
     /// See [`Stands`].
@@ -85,8 +91,10 @@ impl Core {
             (Some(link), _) if link.opened => link.since.map_or(Stands::Opens, Stands::Since),
             (_, Some((_, true))) => Stands::Account,
             (_, Some((2.., _))) => Stands::Fails,
-            // A Stop may end it.
-            (None, None) if conv.is_some_and(|c| c.stop.is_some()) => Stands::Alone,
+            // A Stop may end it, and so may the pause.
+            (None, None) if conv.is_some_and(|c| c.stop.is_some()) || self.must_rest(id) => {
+                Stands::Alone
+            }
             _ => Stands::Opens,
         }
     }
@@ -186,6 +194,10 @@ impl Core {
                 Some(Some(Err(runs))) => return Some(runs.clone()),
                 Some(None) => return Some("the word of its adapter that nothing runs".into()),
             }
+        }
+        // Also where none of them has a session.
+        if let Some(own) = (self.state.conversations.keys()).find_map(|id| self.own_waits(id)) {
+            return Some(own);
         }
         let mut deliveries = self.state.deliveries.values();
         let mut topics = self.state.topics.values();

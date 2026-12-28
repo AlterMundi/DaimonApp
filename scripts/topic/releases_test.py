@@ -36,6 +36,7 @@ ExecStart=/usr/bin/python3 -I {r}/core-old/scripts/telegram_relay.py --token-fil
 Restart=on-failure
 RestartSec=2
 '''
+ENTRY = releases.entry
 
 
 class Case(unittest.TestCase):
@@ -123,6 +124,97 @@ class Case(unittest.TestCase):
                 self.chosen()
         del self.no['core-old']  # it is repaired: the same question opens it
         self.assertEqual(self.chosen(), 'core-old')
+
+    def package(self, name, state, **instead):
+        """A release as it is installed, whose entry says this number of itself. A file that is None is not there."""
+        at = self.root / name
+        files = {'bin/daimon-entry': f'#!/bin/sh\necho \'{{"ok": false, "state": {state}}}\'; exit 1\n', 'bin/daimon-engine-flag': '#!/bin/sh\necho \'{"commit": "abc"}\'\n',
+                 serves.RECORD: '{"complete": true, "commit": "abc"}', 'scripts/topic/start-topic': ''}
+        for file, text in files.items():
+            (at / file).parent.mkdir(parents=True, exist_ok=True)
+            (at / file).write_text(text)
+            (at / file).chmod(0o755)
+        sums = subprocess.run(['sha256sum', 'bin/daimon-entry', 'bin/daimon-engine-flag'], cwd=at, capture_output=True, text=True, check=True).stdout
+        for file, text in {'release.sha256': sums, **instead}.items():
+            (at / file).unlink(missing_ok=True)
+            if text is not None:
+                (at / file).write_text(text)
+                (at / file).chmod(0o755)
+        return at
+
+    def all_say(self):
+        """What `reads-pause` says of each release of the folder."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            serves.reads_pause()
+        said = releases.json.loads(out.getvalue())
+        why = said['cannot_serve']
+        self.assertTrue(all(why.values()))
+        by = {name: what for what, names in said.items() for name in names}
+        self.assertEqual(sorted(by), sorted(p.name for p in self.root.iterdir() if p.is_dir() and not p.is_symlink()), 'each one has its answer, and one')
+        self.assertEqual(len(by), sum(map(len, said.values())))
+        return by
+
+    def asks_the_releases(self):
+        patch = mock.patch.object(releases, 'entry', ENTRY)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_each_release_has_an_answer_on_the_pause_and_only_what_is_proved_leaves_one_out(self):
+        self.asks_the_releases()
+        self.package('core-new', 2)
+        self.package('core-old', 1)
+        self.package('core-odd', '"2"')
+        self.package('core-mute', 1, **{'bin/daimon-entry': '#!/bin/sh\nexit 1\n', 'release.sha256': None})
+        self.package('core-changed', 1, **{'bin/daimon-engine-flag': '#!/bin/sh\necho \'{"commit": "of another"}\'\n'})
+        self.package('core-lost', 1).joinpath('release.sha256').open('a').write('0' * 64 + '  bin/lost\n')
+        self.package('core-refused', 1, **{serves.RECORD: '{"complete": false, "commit": "abc"}'})
+        self.package('core-another', 1, **{serves.RECORD: '{"complete": true, "commit": "abd"}'})
+        self.package('core-first', 1, **{'scripts/topic/start-topic': None})
+        self.package('core-never', 1, **{serves.RECORD: None})
+        said = self.all_say()
+        self.assertEqual({n for n in said if said[n] == 'cannot_serve'},
+                         {'core-changed', 'core-lost', 'core-refused', 'core-another', 'core-first', 'core-never', 'core-mute', 'core-third', 'daimon-t60'})
+        self.assertEqual((said['core-new'], said['core-old'], said['core-odd']), ('read', 'do_not_read', 'not_known'))
+
+    def test_a_check_that_could_not_be_made_leaves_the_name_of_the_release(self):
+        """The finding: an old release that could serve, and for a moment the reader of its acceptance does not run."""
+        self.asks_the_releases()
+        run, there = subprocess.run, serves.there
+
+        def fails(what, how):
+            def runs(argv, *args, **more):
+                if pathlib.Path(argv[0]).name != what:
+                    return run(argv, *args, **more)
+                if isinstance(how, Exception):
+                    raise how
+                return how
+            return mock.patch.object(subprocess, 'run', runs)
+
+        def cannot_look(path):
+            if path.name == 'start-topic':
+                raise PermissionError(13, 'no')
+            return there(path)
+        busy, late = BlockingIOError(11, 'Resource temporarily unavailable'), subprocess.TimeoutExpired('x', 1)
+
+        def ended(code, out='', err=''):
+            return subprocess.CompletedProcess([], code, out, err)
+        ways = [fails(program, how) for program in ('daimon-engine-flag', 'sha256sum', 'daimon-entry') for how in (busy, late, ended(-9), ended(1))]
+        ways += [fails('daimon-entry', ended(0, 'x')), fails('daimon-engine-flag', ended(0, 'x')), fails('daimon-engine-flag', ended(1, '{"commit": "abc"}')), fails('daimon-engine-flag', ended(0, '{"commit": null}')), fails('daimon-engine-flag', ended(0, '[]')),
+                 fails('sha256sum', ended(1, 'bin/daimon-entry: FAILED open or read\n', 'Input/output error')), mock.patch.object(serves, 'there', cannot_look)]
+        self.package('core-old', 1)
+        for n, way in enumerate(ways):
+            with self.subTest(n=n):
+                self.assertEqual(self.all_say()['core-old'], 'do_not_read')
+                with way:
+                    self.assertEqual(self.all_say()['core-old'], 'not_known')
+        # A record that is cut proves nothing either.
+        self.package('core-old', 1, **{serves.RECORD: '{"complete": true, "comm'})
+        self.assertEqual(self.all_say()['core-old'], 'not_known')
+        # Whoever would serve it still refuses, and changes nothing.
+        self.package('core-old', 1)
+        with fails('daimon-engine-flag', busy), self.assertRaisesRegex(SystemExit, 'core-old is whole and accepted is not known: BlockingIOError. Nothing changed'):
+            serves.use('core-old')
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):
@@ -272,6 +364,45 @@ class Answers(unittest.TestCase):
             self.instead = {('core-new', 'rollback-check'): instead}
             with self.subTest(left=n), self.assertRaises(releases.Silent):
                 releases.takes('core-old', self.at, 'core-new')
+
+    def paused(self, *ends):
+        """core-new says that everything is paused, to each question until one of `ends` (seconds from now), and then no more."""
+        left = [int((releases.time.time() + s) * 1000) for s in ends]
+
+        def answer():
+            said = {'ok': False, 'blockers': ['everything is paused'], 'until': left.pop(0)} if left else {'ok': True, 'blockers': []}
+            return mock.Mock(returncode=int(not said['ok']), stdout=releases.json.dumps(said), stderr='')
+        return answer
+
+    def test_a_topic_paused_by_the_person_waits_and_is_not_given_up(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.points('core-old', 200)
+        self.instead = {('core-new', 'rollback-check'): self.paused(600, -1)}  # the second is over while its answer comes
+        self.assertEqual(self.started(), ['core-old'])
+        self.assertEqual((self.count('rollback-check'), [a.args[0] for a in start.time.sleep.call_args_list]), (3, [releases.WAITS, 0.1]))
+        record = releases.record(self.at)
+        self.assertEqual((record['trying']['tries'], 'refused' in record, 'silent' in record, self.posts.call_count), (1, False, False, 0))
+        # Nor does the release that is tried go back in it, to one that would go on.
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-new', 'trying': {'release': 'core-new', 'since': 300, 'tries': 3}})
+        self.points('core-new', 300)
+        self.asked.clear()
+        self.instead = {('core-new', 'rollback-check'): self.paused(5)}
+        self.assertEqual((self.started(), self.count('rollback-check')), (['core-old'], 2))
+        # A date that is none is no answer.
+        self.instead = {('core-new', 'rollback-check'): lambda: mock.Mock(returncode=1, stdout='{"ok": false, "blockers": ["x"], "until": "soon"}')}
+        with self.assertRaises(releases.Silent):
+            releases.takes('core-old', self.at, 'core-new')
+
+    def test_until_when_a_topic_stays_for_the_pause_is_said_by_the_one_that_ran(self):
+        for kept, instead, until in (({'opened': 'core-new', 'ran': 'core-new'}, self.paused(600), True), ({'opened': 'core-new'}, None, False),
+                                     ({'opened': 'core-old'}, None, False), ({}, None, False), ({'opened': 'core-new'}, self.times_out, None)):
+            releases.keep(self.at, kept)
+            self.asked.clear()
+            self.instead = {('core-new', 'rollback-check'): instead}
+            with self.subTest(kept=kept):
+                with self.assertRaises(releases.Silent) if until is None else contextlib.nullcontext():
+                    self.assertEqual(bool(releases.held_until('core-old', self.at)), until)
+                self.assertEqual(self.asked[-1:], [('core-new', 'rollback-check', '--for', 1)] if kept.get('opened') == 'core-new' else [])
 
     def test_a_silence_stops_nothing_however_long_it_is(self):
         # core-new did not open in its tries: core-old is to go on.
@@ -493,7 +624,8 @@ class Answers(unittest.TestCase):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
         self.open = True
         self.assertIn('core-old serves now', self.use('core-old'))
-        self.assertEqual(self.asked, [('core-old', 'takes-over')])
+        # The first decides. The others are asked once it serves, for what `use` says of a pause.
+        self.assertEqual(self.asked, [('core-old', 'takes-over'), ('core-old', 'takes-over'), ('core-new', 'rollback-check', '--for', 1)])
         self.instead = {('core-new', 'takes-over'): self.times_out}
         self.assertRegex(self.use('core-new'), '(?s)does not answer.*Nothing changed')
 

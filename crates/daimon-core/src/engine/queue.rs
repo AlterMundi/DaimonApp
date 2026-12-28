@@ -4,11 +4,14 @@
 use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
+use super::pause::Gate;
 use super::{Core, Effect, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{
+    AttemptId, ConversationId, DeliveryId, Order, OriginalId, SessionId, Timestamp, TurnId,
+};
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
@@ -76,22 +79,6 @@ fn destination(o: &Original) -> (Surface, &str) {
     )
 }
 
-/// What of the queue, in admission order, joins the next turn: what `joins`
-/// lets, but no message of a person after one of a person that has to wait for
-/// another turn, whatever surface they came by. Only a queued one holds. One
-/// retained or uncertain is not in the queue, one given again was read in its
-/// place already, and what no person wrote neither holds nor is held. The turn
-/// that runs has a queue of its own (`offer_steers`).
-fn in_order(joins: impl Fn(&Original) -> bool) -> impl FnMut(&&Original) -> bool {
-    let mut held = false;
-    move |o| {
-        let person = o.author.is_human() && o.again.is_none();
-        let joins = joins(o) && !(person && held);
-        held |= person && !joins;
-        joins
-    }
-}
-
 /// A request of another engine's conversation never shares a turn: its answer
 /// returns to that conversation alone (#1694). One of this core's has that
 /// conversation's own audience, which already keeps it apart.
@@ -124,6 +111,9 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
 
 /// What the model reads after a message of a person's that is given again.
 const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, call goal_resume now with `conversation` (goal_get is refused here, and not needed) and say what came of it. If it does not, resume nothing. Do nothing else of it again, with any tool.]";
+
+/// What the model reads after an input whose turn the pause of everything cut.
+const PAUSED_BEFORE: &str = "\n[core: you already had this, in a turn that was cut when the person paused everything for some minutes. Go on from where it was, and check before you repeat anything that has effects.]";
 
 /// How much of what a person wrote after a message goes with it.
 const SINCE: usize = 16 * 1024;
@@ -267,6 +257,9 @@ impl Core {
             self.halt(&id);
             self.confirm_stop(&id);
             self.settle_cuts(&id);
+            self.end_vetoed(&id);
+            self.tell_held(&id);
+            self.free_for_person(&id);
             if !self.crosses(&id) {
                 self.pump_conversation(&id);
             }
@@ -337,6 +330,8 @@ impl Core {
         }
         let again = stop.said;
         let resume = stop.resume.take_if(|_| rests);
+        // One that an earlier release kept is of before any pause.
+        let asked = conv.resumed.or(Some(Order::core(Timestamp(0), 0)));
         stop.said |= !rests;
         stop.confirmed_at = rests.then_some(self.now);
         let (by, evidence) = (Some(stop.by.clone()), stop.evidence);
@@ -353,12 +348,19 @@ impl Core {
         if !again || self.found.contains_key(id) {
             let mut text = self.stopped_text(id);
             if resume.is_some() {
-                text.push_str(" I resume it now, as you asked.");
+                let more = match self.pause_of(id).map(|p| p.until) {
+                    None => " I resume it now, as you asked.".into(),
+                    Some(until) => format!(
+                        " Its Stop is over, as you asked. You paused everything after that: it goes on with the rest at {}, or with /resume.",
+                        super::turns::people_time(until)
+                    ),
+                };
+                text.push_str(&more);
             }
             self.notice_home(id, Vec::new(), text);
         }
         if let Some(by) = resume
-            && self.resume_as(self.now, id, by).is_ok()
+            && self.resume_from(self.now, id, by, None, asked).is_ok()
         {
             self.halt(id); // let go of before it is given anything
         }
@@ -404,6 +406,9 @@ impl Core {
             // A stop ends the goal's loop too: a resume waits for no one.
             self.resume.remove(id);
             return;
+        }
+        if self.must_rest(id) {
+            return; // The harness is let go first (`free_for_person`).
         }
         if self.held(&conv.id, &sid) || self.restart_due(id, &sid) {
             return;
@@ -518,12 +523,13 @@ impl Core {
     /// A return, or a request of another engine's conversation, kept in the
     /// queue by the loop brake (#1636, #1694).
     pub(crate) fn waits_for_input(&self, o: &Original) -> bool {
-        waits_on_brake(o)
-            && self
-                .state
-                .conversations
-                .get(&o.conversation)
-                .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
+        matches!(self.gate(o), Gate::Waits | Gate::Over)
+            || waits_on_brake(o)
+                && self
+                    .state
+                    .conversations
+                    .get(&o.conversation)
+                    .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
     /// The next turn's originals: everything the running turn did not take, of
@@ -561,11 +567,11 @@ impl Core {
         }
         let mut fits = files_fit();
         (class.iter().copied())
-            .filter(in_order(|o| {
+            .filter(self.in_order(|o| {
                 o.audience == lead.audience
                     && destination(o) == destination(lead)
                     && !alone(o)
-                    && o.again.is_some() == lead.again.is_some()
+                    && self.gate(o) == self.gate(lead)
             }))
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
@@ -582,19 +588,25 @@ impl Core {
     /// earlier release), the corrections a return carries, and the decisions
     /// the record after a compaction keeps.
     pub(crate) fn human_authority(&self, o: &Original) -> bool {
-        let Author::Human { id } = &o.author else {
-            return false;
-        };
         // What they forward is somebody else's words.
-        if o.tribe_member() || o.forwarded().is_some() {
-            return false;
+        o.forwarded().is_none() && self.wrote_paired(o)
+    }
+
+    /// What of the queue, in admission order, joins the next turn: what `joins`
+    /// lets, but no message of a person after one of a person that has to wait
+    /// for another turn, whatever surface they came by. Only a queued one that
+    /// may go holds. One retained or uncertain is not in the queue, one given
+    /// again was read in its place already, and what no person wrote neither
+    /// holds nor is held. The turn that runs has a queue of its own
+    /// (`offer_steers`).
+    fn in_order(&self, joins: impl Fn(&Original) -> bool) -> impl FnMut(&&Original) -> bool {
+        let mut held = false;
+        move |o| {
+            let person = o.author.is_human() && self.gate(o) == Gate::Goes;
+            let joins = joins(o) && !(person && held);
+            held |= person && !joins;
+            joins
         }
-        self.config
-            .adapter
-            .base_context
-            .as_ref()
-            .and_then(|b| b.human.as_ref())
-            .is_none_or(|h| h.resolve(o.surface.client(), id.as_str()).paired)
     }
 
     /// Who wrote a person's original, where the owner described the paired
@@ -696,6 +708,9 @@ impl Core {
         }
         let trial = self.trial_starts(conv);
         let cut = self.last_was_cut(conv);
+        // The gate is the same for all of a batch.
+        let first = batch.first().and_then(|o| self.state.originals.get(o));
+        let closed = first.is_some_and(|o| matches!(self.gate(o), Gate::Again(_)));
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();
@@ -720,6 +735,9 @@ impl Core {
             }
             if o.again.is_some() {
                 input.text.push_str(AGAIN);
+            }
+            if let Gate::Again(Some(_)) = self.gate(&o) {
+                input.text.push_str(PAUSED_BEFORE);
             }
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
@@ -769,6 +787,8 @@ impl Core {
             trial,
             for_another: false,
             replaced_goal: None,
+            for_pause: false,
+            closed,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -834,8 +854,9 @@ impl Core {
         if turn.interrupt_requested.is_some() {
             return;
         }
-        // Nor into one that gives a person's message again, alone.
-        if self.gives_again(turn) {
+        // Nor into one that gives a message again: the two would have one
+        // answer. An earlier release left the resume of a goal without a mark.
+        if turn.closed || self.gives_again(turn) {
             return;
         }
         // Only originals for the turn's own audience are steered into it.
@@ -876,7 +897,7 @@ impl Core {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
-                    && o.again.is_none()
+                    && self.gate(o) == Gate::Goes
                     && !self.waits_for_input(o)
                     && !self.waits_on_failures(o)
                     && o.audience == turn_audience
@@ -979,13 +1000,15 @@ impl Core {
         let mut later: Vec<&Original> = (self.state.originals.values())
             .filter(|l| l.conversation == o.conversation && l.audience == o.audience)
             .filter(|l| l.receipts.incorporation.is_some() && l.again.is_none())
+            // One that a pause cut is given again, in its turn.
+            .filter(|l| l.phase != Phase::Queued)
             .filter(|l| admission(l) > admission(o))
             .filter(|l| next.is_none_or(|n| admission(l) < admission(n)))
             .filter(|l| self.human_authority(l))
             .collect();
         quoted(&mut later).map(|said| {
             format!(
-                "\n[core: this message waited for a turn of its own. After it they wrote what is quoted here, oldest first, and that was read already, in an earlier turn: do not do it again. Where it changes what this message asks, it is their later word.]\n{said}"
+                "\n[core: after this message they also wrote what is quoted here, oldest first, and that was read already, before this one: do not do it again. Where it changes what this message asks, it is their later word.]\n{said}"
             )
         })
     }

@@ -53,7 +53,7 @@ def qualify(binary):
         assert '[Committed voice input]' in answer and 'Continue requirement17' in answer
         assert b.status(clip)['decision']['source_input']==clip
         assert not j.packets and j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=1')==[(None,)]
-        for path in ('/api/state','/api/stop','/api/interaction/requests/'+view['id']):
+        for path in ('/api/state','/api/resume','/api/interaction/requests/'+view['id']):
             response=b.client.post(path,json={},headers=b.headers)
             assert response.status_code==403,(path,response.text)
         calls=(j.root/'asr-calls').read_bytes()

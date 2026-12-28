@@ -76,7 +76,7 @@ use std::time::{Duration, Instant};
 use daimon_core::host::HostHandle;
 use daimon_core::model::{GoalStatus, InterruptCause, TurnResult};
 use daimon_core::observe::{Observation, TurnView};
-use daimon_engine_flag::{ConversationKey, EntryPoint, IngressKind};
+use daimon_engine_flag::{ConversationKey, EntryPoint, FlagStore, IngressKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -426,6 +426,20 @@ pub(crate) fn failing(
         None => state.goal = None,
     }
     out
+}
+
+/// How long the goal's failures have to go on before they are told. While the
+/// person had everything paused it had no step to end their chain with, so that
+/// time does not count, also what passed with no entry here or between looks.
+pub(crate) fn told_after(state: &State, flag: &FlagStore, key: &str, now_ms: u64, ms: u64) -> u64 {
+    let since = state.goal.as_ref().map_or(now_ms, |c| c.since_ms);
+    match flag.paused_ms(&ConversationKey::new(key), since, now_ms) {
+        Ok(stood) => ms.saturating_add(stood),
+        Err(e) => {
+            eprintln!("daimon-entry: how long everything was paused could not be read: {e}");
+            ms
+        }
+    }
 }
 
 /// Failed turns: an episode in progress lasts until a turn completes after
@@ -1032,6 +1046,9 @@ pub(crate) fn run(
         let invalid = identity.and_then(|i| i.invalid());
         let (conv, mut next) = (id.clone(), state.clone());
         let goal_after_ms = a.goal_after_seconds * 1000;
+        let goal_after_ms = flag
+            .with(|s| told_after(&state, s, &id, now(), goal_after_ms))
+            .unwrap_or(goal_after_ms);
         let Some(observed) = call(handle, move |core, _| {
             let now = now();
             let obs = core.observe();

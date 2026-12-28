@@ -1,7 +1,7 @@
 # Sessions Mini App
 
-The receiving bot's owner can inspect native conversations and host resources
-and request the same coordinated Stop used by `/stop all`. This separate Python
+The receiving bot's owner can inspect native conversations and host resources.
+It stops nothing: everything is stopped with `/stop all` in Telegram. This separate Python
 service does not restart the listener, consume Telegram updates, start inference,
 read Matrix, replace Nexus, or change its Main Mini App/table/topic bindings.
 
@@ -45,7 +45,7 @@ both transports use the same session hash, expiry and live receiving grant.
 Upgrading from full-file session bindings requires reopening the Mini App once
 to exchange a new signed launch; existing native history/control records are not
 reset. All writes require the exact HTTPS Origin;
-Stop additionally requires a per-session action token. Anonymous browser visits
+Resume additionally requires a per-session action token. Anonymous browser visits
 receive only a login shell, never session titles, goals or host metrics.
 
 The menu is a private-chat menu selected for this human, not the attachment menu
@@ -88,36 +88,28 @@ Telegram WebView authentication/phone acceptance receipt. Keep those separate.
 disable the control. Native connection failures never become idle.
   The first authenticated observation runs once even if the WebView initially
   reports hidden; manual Refresh also runs independently of that flag. HTTP
-  reads/authentication have a20s client deadline; Stop has30s. A timeout restores
-  feedback/retry controls without replaying an uncertain Stop. Control remains
+  reads/authentication have a20s client deadline; Resume has30s. A timeout restores
+  feedback/retry controls without replaying an uncertain Resume. Control remains
   hidden and disabled until an authenticated observation enables it.
 
-## Stop and recovery
+## Resume of what an earlier Stop left
 
-The button describes the entire receiving owner's scope; session filters do not
-alter it. Confirming journals a unique action before connect-only native control
-and uses that same nonce in the existing durable Stop coordinator. Concurrent
-retries or service restart do not redispatch uncertain effects. Lost acceptance
-is unconfirmed, not stopped. The live view reads the coordinator's persisted
-phase/target receipts to distinguish requested, observed and failed/unconfirmed.
-When the operation is observed `stopped`, the same button becomes **Resume owned
-sessions**, with a separate confirmation. It submits the exact observed operation
-through the receiving native `resume ID` control, which rechecks target bindings,
-inactivity and unchanged goal definitions. Formerly active work continues from
-retained history; previously paused/blocked goals remain unchanged. Partial or
-unknown Stop states cannot resume, and a stale operation cannot select another.
-Both actions share Origin/CSRF/live-grant checks, but each Resume intent has its
-own operation/nonce journal namespace. Retries and restart never redispatch an
-uncertain action. Resume acceptance is distinct from actually observed recovered
-turns and child recovery. `/stop resume ID` remains the console/Telegram fallback;
-restart/release remain on that command surface.
+This page stops nothing; it says to send `/stop all` in Telegram, because here
+it cannot be told that the person is there. When an operation that an earlier
+release left is observed `stopped`, a button offers **Resume owned sessions**,
+with a confirmation. It journals a unique action and submits the exact observed
+operation through the receiving native `resume ID` control, which rechecks target
+bindings, inactivity and unchanged goal definitions. Retries and a restart never
+send an uncertain action again. Partial or unknown states cannot resume, and a
+stale operation cannot select another. `/stop resume ID` stays on the console and
+Telegram.
 
 Preserve the dashboard SQLite action/session journal on code rollback. Take a
 verified snapshot before future migrations; this first version changes no
 Telecodex/native schema. Restore the previous Telegram menu and remove only the
 added proxy/service route when rolling back this surface. The listener, original
 input journal, polling offsets, native bindings, goals and Stop operations stay
-intact. Do not run a real general Stop merely to qualify the UI.
+intact.
 
 Owning scope: [#70](https://github.com/AlterMundi/telecodex/issues/70); richer
 activity streams remain [#20](https://github.com/AlterMundi/telecodex/issues/20).
@@ -132,8 +124,8 @@ remaining stable WebView height. Header, filters and control remain readable;
 short screens and opened disclosures can scroll the page rather than clipping
 controls. Compact launch and expanding the native window both resize the list. Each
 row exposes its state/elapsed time and retained goal state; opening it restores
-the full name, literal objective, tools, tree and return link. Host details and
-Stop scope remain available through disclosures. Refresh retains opened rows
+the full name, literal objective, tools, tree and return link. Host details
+remain available through a disclosure. Refresh retains opened rows
 and list position. Readable text and44px touch targets are preserved.
 
 The page calls neither expand nor requestFullscreen. Telegram owns the native

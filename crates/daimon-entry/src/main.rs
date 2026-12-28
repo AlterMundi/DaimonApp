@@ -62,6 +62,7 @@ mod leftover;
 mod maintenance;
 mod media;
 mod operator;
+mod pause;
 mod pending;
 mod publication;
 mod role;
@@ -801,6 +802,12 @@ fn bound_harness_served(core: &Core, config: &Config, harnesses: &[String]) -> R
 /// The flag store as this entry uses it (one connection, serialized).
 pub(crate) struct Flag(Mutex<FlagStore>);
 
+impl std::fmt::Debug for Flag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Flag")
+    }
+}
+
 impl Flag {
     /// Runs `f` on the store; `None` when the lock is poisoned.
     pub fn with<R>(&self, f: impl FnOnce(&mut FlagStore) -> R) -> Option<R> {
@@ -957,7 +964,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(config) {
+    if let Err(e) = run(config, PathBuf::from(path)) {
         eprintln!("daimon-entry failed: {e}");
         std::process::exit(1);
     }
@@ -1154,16 +1161,13 @@ fn writer_lock(
     // symlink, a relative path) take the same lock.
     let flag_store = std::fs::canonicalize(flag_store)
         .map_err(|e| format!("flag store {}: {e}", flag_store.display()))?;
-    let name = format!(
-        "{}.writer-{}.lock",
-        flag_store.display(),
-        key.as_str().replace([':', '/'], "_")
-    );
+    let path = daimon_engine_flag::writer_lock(&flag_store, key);
+    let name = path.display();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&name)
+        .open(&path)
         .map_err(|e| format!("writer lock {name}: {e}"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
@@ -1175,7 +1179,7 @@ fn writer_lock(
 }
 
 /// Serves until the process ends, or this entry leaves for another release.
-fn run(mut config: Config) -> Result<(), String> {
+fn run(mut config: Config, path: PathBuf) -> Result<(), String> {
     let crossing = crossing::Crossing::open()?.map(Arc::new);
     if let Some(c) = &crossing {
         c.watch_opening()?;
@@ -1249,6 +1253,9 @@ fn run(mut config: Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let flag = Arc::new(Flag(Mutex::new(store)));
     ledger::install(flag.clone());
+    if let Some(c) = &crossing {
+        c.reads_pause(flag.clone(), path);
+    }
 
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut serving = core_config(&config);
@@ -1300,6 +1307,8 @@ fn run(mut config: Config) -> Result<(), String> {
     } else {
         None
     };
+    let conv = ConversationId::new(&config.conversation.id);
+    pause::before_serving(&mut core, Timestamp::now(), &conv, &flag);
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -1523,6 +1532,8 @@ fn status(
             if let Some(app) = view.app {
                 h["app_stream"] = app.health();
             }
+            // The person's last pause of everything on this host.
+            h["pause"] = json!(flag.with(|s| s.pause()).and_then(Result::ok).flatten());
             // Which release serves, and why not yet the one that is to.
             h["release"] = view.crossing.map_or_else(
                 || json!({ "error": "not started by start-topic: it follows no release" }),

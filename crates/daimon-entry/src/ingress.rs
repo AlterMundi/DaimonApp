@@ -15,7 +15,7 @@ use std::time::Duration;
 use daimon_core::CoreError;
 use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConversationId, HumanId};
+use daimon_core::ids::{ConversationId, HumanId, Order};
 use daimon_core::model::{
     Audience, Author, AuthorEvidence, InputKind, ON_ANOTHERS_WORDS, PEER_MESSAGES, ReturnAddress,
     Surface, WakeClass,
@@ -30,7 +30,7 @@ use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
 use crate::pending::Ask;
 use crate::settings::Settings;
-use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pending, status};
+use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pause, pending, status};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,9 +47,11 @@ pub(crate) enum Item {
     Control(String),
     /// The paired human's Resume of the conversation (the author verified at
     /// ingress), applied once and answered at `reply`, where it was asked.
+    /// `asked`: when they wrote it, or when it was taken.
     Resume {
         author: Author,
         reply: ReturnAddress,
+        asked: Option<Order>,
     },
     /// The paired human's `/renew [REASON]` (the author verified at
     /// ingress), answered once at `reply`, where the command came from.
@@ -158,7 +160,10 @@ pub(crate) fn run(
     let mut media = Media::new(handle, config);
     let mut checks = commands::Checks::default();
     let mut read = None;
+    let mut paused = pause::Seen::default();
     loop {
+        // Before any item: none begins work the person paused.
+        pause::pass(handle, config, flag, &mut paused);
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);
@@ -669,9 +674,13 @@ fn apply(
             })
             .map(|_| ())
         }),
-        Item::Resume { author, reply } => call(handle, move |core, now| {
+        Item::Resume {
+            author,
+            reply,
+            asked,
+        } => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
-                resume_and_tell_goal(core, now, &conv, &author, reply)
+                resume_and_tell_goal(core, now, &conv, &author, reply, asked)
             })
             .map(|_| ())
         }),
@@ -1087,7 +1096,11 @@ fn goal_command(config: &Config, args: &str, author: Option<Author>, reply: Retu
 /// goal stay as they are.
 fn resume_command(config: &Config, author: Option<Author>, reply: ReturnAddress) -> Item {
     match author {
-        Some(author) if author == human(config) => Item::Resume { author, reply },
+        Some(author) if author == human(config) => Item::Resume {
+            author,
+            reply,
+            asked: None,
+        },
         _ => Item::Tell(
             reply,
             "Only the paired human can resume this conversation. Nothing was changed.".into(),
@@ -1356,14 +1369,16 @@ pub(crate) fn resume_and_tell_goal(
     conv: &ConversationId,
     author: &Author,
     reply: ReturnAddress,
+    asked: Option<Order>,
 ) -> Result<(), CoreError> {
     use daimon_core::model::GoalStatus;
     let paused_before = core
         .goal(conv)
         .is_some_and(|g| g.status == GoalStatus::Paused);
     let was_stopped = core.stopped(conv);
+    let was_paused = core.paused(conv);
     let asked_before = core.resume_kept(conv);
-    match core.resume_or_tell(now, conv, author.clone()) {
+    match core.resume_or_tell(now, conv, author.clone(), asked) {
         // Without a home the core could not tell it: told below.
         Ok(()) | Err(CoreError::StillStopping(..)) => {}
         Err(err) => return Err(err),
@@ -1386,7 +1401,24 @@ pub(crate) fn resume_and_tell_goal(
         return core.notify(now, reply, text).map(|_id| ());
     }
     let goal = core.goal(conv).map(|g| (g.status, g.revision));
+    if let Some(pause) = core.pause_of(conv) {
+        let until = daimon_core::engine::people_time(pause.until);
+        // Ordered after this was written, though it was read before.
+        let stop = if was_stopped {
+            "Its Stop is over, but you paused everything after you wrote this"
+        } else {
+            "Nothing was changed: you paused everything after you wrote this"
+        };
+        let text = format!(
+            "{stop}. It goes on with the rest at {until}; /resume now takes it out before."
+        );
+        return core.notify(now, reply, text).map(|_id| ());
+    }
     let text = match goal {
+        _ if was_paused && !was_stopped => {
+            "Resumed: this conversation goes on. The others stay paused until the time that was set, or /resume all."
+                .to_string()
+        }
         Some((GoalStatus::Paused, _)) if !was_stopped => {
             "Nothing to resume: this conversation is not stopped. Its goal is paused: /goal resume continues it."
                 .to_string()
@@ -1431,6 +1463,9 @@ fn dated(mut item: Item, at: u64) -> Item {
         && let Some(envelope) = &mut i.envelope
     {
         envelope.taken_at = Some(daimon_core::ids::Timestamp(at));
+    }
+    if let Item::Resume { asked, .. } = &mut item {
+        asked.get_or_insert(Order::core(daimon_core::ids::Timestamp(at), 0));
     }
     item
 }
@@ -1910,8 +1945,12 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
             id: HumanId::new(id.to_string()),
         });
         let reply = self::home(config, m["message_id"].as_i64());
-        return command(config, &name, args, sender, reply)
+        let mut item = command(config, &name, args, sender, reply)
             .unwrap_or_else(|| unavailable(&asked(&name, args)));
+        if let Item::Resume { asked, .. } = &mut item {
+            *asked = daimon_core::model::SurfaceEnvelope::telegram(u).order;
+        }
+        return item;
     }
     if c["stop_phrase"] == true {
         return Item::Control("stop".into());

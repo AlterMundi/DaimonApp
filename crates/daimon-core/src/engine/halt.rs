@@ -23,7 +23,7 @@ impl Core {
         let Some(conv) = self.state.conversations.get(id) else {
             return;
         };
-        let (stopped, now) = (conv.stop.is_some(), self.listened);
+        let (stopped, now) = (self.must_rest(id), self.listened);
         let Some(sid) = conv.session.clone() else {
             return;
         };
@@ -55,7 +55,7 @@ impl Core {
     /// no turn runs: something may run.
     pub(crate) fn halting(&self, id: &ConversationId) -> Option<(&SessionId, &Halt)> {
         let conv = self.state.conversations.get(id)?;
-        let sid = conv.stop.as_ref().and(conv.session.as_ref())?;
+        let sid = conv.session.as_ref().filter(|_| self.must_rest(id))?;
         let halt = self.links.get(sid)?.halt.as_ref()?;
         (!halt.over).then_some((sid, halt))
     }
@@ -106,14 +106,14 @@ impl Core {
         if conv.stop.as_ref().is_some_and(told_before) {
             let found = self.found.entry(id).or_default();
             found.what.get_or_insert(what);
-        } else if first {
+        } else if first && self.stopped(&id) {
             let text = format!("Stopping: {what}. It has been asked to stop.");
             self.notice_home(&id, Vec::new(), text);
         }
     }
 
-    /// Keeps the resume by `by` for the moment a new worker confirms the Stop.
-    /// False where that is not all it waits for.
+    /// Keeps the resume by `by`, asked at `asked`, for the moment a new worker
+    /// confirms the Stop. False where that is not all it waits for.
     pub(crate) fn resumes_later(&mut self, id: &ConversationId, by: &Author) -> bool {
         if self.found.contains_key(id) {
             return false;
@@ -201,9 +201,8 @@ impl Core {
 
     /// The same for a turn that was given and goes on past the grace of a Stop.
     pub(crate) fn tell_given_ends(&mut self, t: &Turn) {
-        let conv = self.state.conversations.get(&t.conversation);
         let link = self.link(&t.session);
-        if link.ending.is_none() && conv.is_some_and(|c| c.stop.is_some()) {
+        if link.ending.is_none() && self.must_rest(&t.conversation) {
             let why = "The current turn goes on though it was asked to stop";
             let held = link.background.unwrap_or_default();
             self.tell_worker_ends(&t.conversation, why, &held);
@@ -226,11 +225,8 @@ impl Core {
     /// worker runs nothing.
     pub(crate) fn stays_ended(&mut self, sid: &SessionId, link: &Link) -> bool {
         let id = self.state.sessions.get(sid).map(|s| &s.conversation);
-        let stays = link.stays_ended
-            && id.is_some_and(|id| {
-                let conv = self.state.conversations.get(id);
-                conv.is_some_and(|c| c.stop.is_some()) && !self.may_run(id)
-            });
+        let stays =
+            link.stays_ended && id.is_some_and(|id| self.must_rest(id) && !self.may_run(id));
         if stays {
             self.ended_by_stop.insert(sid.clone());
         }
@@ -261,26 +257,36 @@ impl Core {
         self.stopped_words(id)
     }
 
+    /// What goes on in the background of a conversation whose turns ended, by
+    /// name, and whether its harness cannot say what it runs by itself.
+    pub(crate) fn goes_on_after(&self, id: &ConversationId) -> (Vec<String>, bool) {
+        let conv = self.state.conversations.get(id);
+        let sid = conv.and_then(|c| c.session.as_ref());
+        let link = sid.and_then(|s| self.links.get(s)).filter(|l| l.opened);
+        let halt = link.and_then(|l| l.halt.as_ref()).filter(|h| h.over);
+        let left = halt.map(|h| h.background.clone()).unwrap_or_default();
+        (left, link.is_some_and(|l| !l.caps().halt))
+    }
+
     /// What is known of a conversation that stopped, in words for a person.
     #[must_use]
     pub fn stopped_words(&self, id: &ConversationId) -> String {
         let conv = self.state.conversations.get(id);
-        let sid = conv.and_then(|c| c.session.as_ref());
-        let link = sid.and_then(|s| self.links.get(s)).filter(|l| l.opened);
-        let left = link.and_then(|l| l.halt.as_ref()).filter(|h| h.over);
-        if link.is_some_and(|l| !l.caps().halt) {
+        let (left, mute) = self.goes_on_after(id);
+        if mute {
             let harness = conv.and_then(|c| c.harness.as_ref());
             let harness = harness.map_or("harness", |h| h.as_str());
             return format!(
                 "Stopped: no turn that was asked for here runs, and none starts until you resume it. The {harness} adapter cannot say whether its harness still runs something by itself."
             );
         }
-        match left.map(|h| &h.background).filter(|l| !l.is_empty()) {
-            Some(left) => format!(
+        if left.is_empty() {
+            "Stopped. Nothing more runs in this conversation until you resume it.".into()
+        } else {
+            format!(
                 "Stopped. No turn runs in this conversation until you resume it. Not stopped, and still running in the background: {}. If its end opens a turn here before you resume, I end that turn.",
                 left.join("; ")
-            ),
-            None => "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+            )
         }
     }
 }

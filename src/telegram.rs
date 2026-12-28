@@ -1834,6 +1834,9 @@ pub struct Message {
     /// Group identifier scoped to this chat; each member keeps its own update ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_group_id: Option<String>,
+    /// When Telegram got it (unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<i64>,
     pub from: Option<User>,
     pub chat: Chat,
     pub text: Option<String>,

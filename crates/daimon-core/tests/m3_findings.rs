@@ -394,7 +394,8 @@ fn a_persons_messages_go_in_two_queues() {
     assert_eq!(steers(&mut s, &sid, SteerAck::Incorporated), [fourth]);
     // Declined by this turn, one does not close it to what follows (F13).
     let declined = web(&mut s, "app 5");
-    assert_eq!(steers(&mut s, &sid, SteerAck::Declined), [declined.clone()]);
+    let given = steers(&mut s, &sid, SteerAck::Declined);
+    assert_eq!(given, std::slice::from_ref(&declined));
     let sixth = web(&mut s, "app 6");
     assert_eq!(steers(&mut s, &sid, SteerAck::Incorporated), [sixth]);
     s.complete(&sid, &turn, "one");
@@ -403,9 +404,9 @@ fn a_persons_messages_go_in_two_queues() {
     let (turn, given) = s.start(&sid);
     assert_eq!(inputs(&given), [second]);
     let text = &given[0].text;
-    let said: Vec<&str> = text.lines().filter(|l| l.starts_with('>')).collect();
+    let quoted: Vec<&str> = text.lines().filter(|l| l.starts_with('>')).collect();
     assert!(text.starts_with("telegram 2\n[core: "), "{text}");
-    assert_eq!(said, ["> app 3", "> app 4", "> app 6"]);
+    assert_eq!(quoted, ["> app 3", "> app 4", "> app 6"]);
     s.complete(&sid, &turn, "two");
     let (turn, given) = s.start(&sid);
     assert_eq!(inputs(&given), [declined]);
