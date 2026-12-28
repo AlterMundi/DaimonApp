@@ -149,6 +149,7 @@ class Agent:
         earlier = len(self.native.record['history'])
         self.native.received('submit', text)
         if d.get('quota_once') and self.native.once('quota', text):
+            time.sleep(float(d.get('slow') or 0) / 1000.0)
             return self.fail(msg, self.QUOTA)
         if d.get('refuse') and self.native.once('refuse', text):
             return self.fail(msg, d['refuse'])
