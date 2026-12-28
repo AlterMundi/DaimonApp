@@ -17,7 +17,7 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 use crate::pool::{self, Cut, Pool, Refusal, Session, Taken};
-use crate::transcript;
+use crate::transcript::{self, Before};
 use crate::trial::{self, Trials};
 
 /// The background work a prompt of the harness's own reports: one wake for
@@ -212,6 +212,13 @@ pub struct Sdk {
     /// last Stop hook listed them; and those that ended with the process
     /// before this one, until Claude is told.
     wakes_file: Option<PathBuf>,
+    /// The prompts that were refused before any work, which Claude keeps in
+    /// its history: a session goes on from what came before them
+    /// (`transcript::before`). Kept in a file for the next worker.
+    refused: Vec<String>,
+    refused_file: Option<PathBuf>,
+    /// The latest prompt was the reason a Stop hook gave, as Claude keeps it.
+    hook_said: Option<String>,
     ended_wakes: Vec<Value>,
     /// A prompt written while Claude reads what a move cut: it goes once that
     /// native turn ends, so that neither turn takes the other's words.
@@ -340,7 +347,13 @@ impl Sdk {
     /// Starts Claude, and records where its arguments put the standing text
     /// once Claude answered the start (its `initialize`), refused included.
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
-        let started = self.spawn(kit, workspace);
+        let mut started = self.spawn(kit, workspace);
+        if started.is_err() && !self.refused.is_empty() {
+            // A second copy of a message is better than one nobody serves.
+            eprintln!("Claude does not go on from before what was refused: its copy stays");
+            self.forget_refused();
+            started = self.spawn(kit, workspace);
+        }
         let sent = self
             .args
             .iter()
@@ -449,10 +462,19 @@ impl Sdk {
         if !bridged {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
-        let record = transcript::find(&kit.args.env, &self.native)?;
+        let mut record = transcript::find(&kit.args.env, &self.native)?;
+        let before = record.as_deref().filter(|_| !self.refused.is_empty());
+        let before = before.and_then(|at| transcript::before(Path::new(at), &self.refused));
+        if before == Some(Before::Nothing) && self.set_aside(record.as_deref().unwrap_or_default())
+        {
+            (record, self.started) = (None, false);
+        }
         self.resuming = self.started || record.is_some();
         if self.resuming {
             transcript::resume(&mut extra);
+            if let Some(Before::Entry(id)) = before {
+                extra.extend(["--resume-session-at".into(), id]);
+            }
         }
         self.transcript = record.or(self.transcript.take());
         // The bridge runs Claude as its child: its end takes Claude with it.
@@ -557,7 +579,7 @@ impl Sdk {
     /// goes now. Where a Stop ended that native turn, the held prompt never
     /// went: its turn ends interrupted, and no other.
     fn woke(&mut self, v: &Value) -> Vec<Native> {
-        self.waking = None;
+        let told = self.waking.take();
         self.limited = false;
         let heard = v["terminal_reason"] == "hook_stopped"
             || (v["is_error"] != true && v["subtype"] == "success");
@@ -568,6 +590,7 @@ impl Sdk {
             }
             out.extend(self.said(&v["result"]));
         } else {
+            self.refuse(told);
             eprintln!("Claude did not hear what the move cut; it is told with the next prompt");
         }
         if let Some(pool) = self.pool.as_mut() {
@@ -683,6 +706,14 @@ impl Sdk {
             "seat-cut-{}.json",
             daimon_adapter_kit::journal::safe(&native)
         )));
+        self.refused_file = Some(kit.args.state_dir.join(format!(
+            "refused-{}.json",
+            daimon_adapter_kit::journal::safe(&native)
+        )));
+        let refused = self.refused_file.as_ref().map(std::fs::read);
+        self.refused = refused
+            .and_then(|kept| serde_json::from_slice(&kept.ok()?).ok())
+            .unwrap_or_default();
         self.wakes_file = Some(kit.args.state_dir.join(format!(
             "wake-ups-{}.json",
             daimon_adapter_kit::journal::safe(&native)
@@ -935,8 +966,41 @@ impl Sdk {
             .collect()
     }
 
+    /// A prompt that nobody served stays in Claude's history: the core gives
+    /// it again.
+    fn refuse(&mut self, prompt: Option<String>) {
+        self.refused.extend(prompt);
+        self.keep_refused();
+    }
+
+    /// The session begins again: its history so far, also in the seats it
+    /// left, gets a name that nobody takes for a session.
+    fn set_aside(&self, history: &str) -> bool {
+        let suffix = format!(".refused-{}", crate::new_id());
+        let pool = self.pool.as_ref();
+        pool.is_none_or(|p| p.set_aside(&self.native, history, &suffix))
+            && transcript::set_aside(history, &suffix)
+    }
+
+    fn forget_refused(&mut self) {
+        self.refused.clear();
+        self.keep_refused();
+    }
+
+    fn keep_refused(&self) {
+        let Some(file) = &self.refused_file else {
+            return;
+        };
+        if let Err(e) = std::fs::write(file, json!(self.refused).to_string()) {
+            eprintln!("the prompts that were refused are not kept: {e}");
+        }
+    }
+
     /// The model answers: the turn's prompt is served.
     fn works(&mut self) {
+        if !self.refused.is_empty() {
+            self.forget_refused();
+        }
         self.unserved = false;
         self.working = true;
     }
@@ -956,6 +1020,9 @@ impl Sdk {
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.sit(kit, false)?;
+        if !self.refused.is_empty() && self.idle() {
+            self.proc = None; // the next one goes on from before them
+        }
         self.follow_model(kit);
         self.revive_here(kit)?;
         self.servers(kit);
@@ -1056,6 +1123,7 @@ impl Sdk {
 
     pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
+        self.hook_said = None;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
         self.past.extend(self.answered.drain(..));
@@ -1193,7 +1261,8 @@ impl Sdk {
     }
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
-        if prompt.is_some() {
+        if let Some(prompt) = prompt {
+            self.hook_said = Some(format!("Stop hook feedback:\n{prompt}"));
             self.last.clear(); // the continuation answers for itself
             (self.unserved, self.reached) = (true, true);
         }
@@ -1511,13 +1580,23 @@ impl Sdk {
                     let used = *used;
                     out.push(Native::Context { used, window });
                 }
+                let busy = v["api_error_status"] == 529 || v["api_error_status"] == 503;
+                let quota_out = self.limited || v["api_error_status"] == 429;
+                if (busy || quota_out)
+                    && v["is_error"] == true
+                    && self.unserved
+                    && self.reached
+                    && !self.interrupting
+                {
+                    self.refuse(self.hook_said.clone().or(Some(self.prompt.clone())));
+                }
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
                     transcript::hook_stopped()
                 } else if v["is_error"] != true && v["subtype"] == "success" {
                     End::Completed
                 } else if self.interrupting {
                     End::Interrupted
-                } else if self.limited || v["api_error_status"] == 429 {
+                } else if quota_out {
                     let limit = self.limit_reset.filter(|_| self.limited);
                     // A seat that is out serves no background work either: the
                     // prompt goes to another one, which cuts that work (#1794).
@@ -1528,7 +1607,7 @@ impl Sdk {
                     }
                     // The next turn takes a seat: it need not wait for this one's.
                     quota(limit.filter(|_| self.pool.is_none()))
-                } else if v["api_error_status"] == 529 || v["api_error_status"] == 503 {
+                } else if busy {
                     End::Busy
                 } else {
                     End::Failed(v["subtype"].as_str().unwrap_or("error").into())

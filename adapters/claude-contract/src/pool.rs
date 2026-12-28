@@ -326,6 +326,13 @@ impl Pool {
         }
     }
 
+    /// Gives another name to the copies of this history in the other seats.
+    /// False where the pool could not.
+    pub fn set_aside(&self, native: &str, history: &str, suffix: &str) -> bool {
+        let aside = json!({ "aside": { "native": native, "history": history, "home": self.home, "suffix": suffix } });
+        ask(&self.broker, &self.file, &aside).is_some()
+    }
+
     /// Takes the session's seat for a turn and puts it in the harness's
     /// environment, once what the provider said of it is recorded. Returns
     /// whether Claude must start again, and the history the seat holds.

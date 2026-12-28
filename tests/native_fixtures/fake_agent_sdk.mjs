@@ -23,6 +23,7 @@ import { createInterface } from 'node:readline';
 function cliArgs(o) {
   const a = ['--output-format=stream-json', '--verbose', '--input-format=stream-json'];
   if (o.includePartialMessages) a.push('--include-partial-messages');
+  if (o.resumeSessionAt) a.push(`--resume-session-at=${o.resumeSessionAt}`);
   if (o.resume) a.push(`--resume=${o.resume}`);
   else if (o.sessionId) a.push(`--session-id=${o.sessionId}`);
   if (o.model) a.push(`--model=${o.model}`);

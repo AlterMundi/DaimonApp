@@ -29,7 +29,7 @@ SCRIPT = 'set -e\nmake all\necho "the end of the script"'
 
 
 def opts(argv):
-    o = {'resume': None, 'session': None, 'identity': '', 'mcp': None,
+    o = {'resume': None, 'at': None, 'session': None, 'identity': '', 'mcp': None,
          'mode': 'default', 'ask': None, 'strict': False, 'allowed': [],
          'sources': None, 'plugins': []}
     # `--key value` or `--key=value` (the Agent SDK writes the second).
@@ -37,6 +37,8 @@ def opts(argv):
     for a in it:
         if a == '--resume':
             o['resume'] = o['session'] = next(it)
+        elif a == '--resume-session-at':
+            o['at'] = next(it)
         elif a == '--session-id':
             o['session'] = next(it)
         elif a == '--append-system-prompt':
@@ -88,11 +90,12 @@ class Harness:
         self.transcript = tdir / f'{self.session}.jsonl'
         if self.o['resume'] and not self.transcript.exists():
             # As Claude Code 2.1.354 says it: on both, before it answers anything.
-            words = f'No conversation found with session ID: {self.session}'
-            print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
-                              'session_id': self.session, 'errors': [words]}), flush=True)
-            print(words, file=sys.stderr)
-            sys.exit(1)
+            self.gives_up(f'No conversation found with session ID: {self.session}')
+        # The entry the next one follows: the last, or the one it goes on from.
+        chained = [r['uuid'] for r in self.rows() if 'uuid' in r]
+        if self.o['at'] and self.o['at'] not in chained:
+            self.gives_up(f'No message found with message.uuid of: {self.o["at"]}')
+        self.leaf = self.o['at'] or (chained or [None])[-1]
         if not self.o['resume'] and self.transcript.exists():
             print(f'Error: Session ID {self.session} is already in use.', file=sys.stderr)
             sys.exit(1)
@@ -112,11 +115,34 @@ class Harness:
         self.speaking = threading.Lock()
         self.deferred = []
 
+    def gives_up(self, words):
+        print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                          'session_id': self.session, 'errors': [words]}), flush=True)
+        print(words, file=sys.stderr)
+        sys.exit(1)
+
+    def rows(self):
+        return [json.loads(x) for x in self.transcript.read_text().splitlines()] if self.transcript.exists() else []
+
+    def serves(self):
+        """What the model reads as a turn is served: each text of the user on
+        this branch of the history, with its pictures."""
+        rows, at, read = {r['uuid']: r for r in self.rows() if 'uuid' in r}, self.leaf, []
+        while row := rows.get(at):
+            content = row.get('message', {}).get('content')
+            if row['type'] == 'user' and not (isinstance(content, list) and content[0]['type'] == 'tool_result'):
+                said = content if isinstance(content, str) else content[0]['text']
+                read.insert(0, [said, len(self.native.record.get('images', {}).get(at, []))])
+            at = row.get('parentUuid')
+        self.native.record['read'] = read
+        self.native.save()
+
     def entry(self, kind, content, **extra):
         self.record(kind, **{'message': {'role': kind, 'content': content}, **extra})
 
     def record(self, kind, **fields):
-        e = {'type': kind, 'sessionId': self.session, 'uuid': str(uuid.uuid4()), 'cwd': self.cwd, **fields}
+        e = {'type': kind, 'sessionId': self.session, 'uuid': str(uuid.uuid4()), 'parentUuid': self.leaf, 'cwd': self.cwd, **fields}
+        self.leaf = e['uuid']
         with self.transcript.open('a') as f:
             f.write(json.dumps(e) + '\n')
 
@@ -190,7 +216,8 @@ class Harness:
             self.native.record['finish_after'] = int(d['finish_after'])
         earlier = len(self.native.record['history'])
         self.native.received('continuation' if continuation else 'submit', text)
-        self.entry('user', text, **({'isMeta': True} if continuation else {}))
+        if not continuation:  # the hook's reason is there already
+            self.prompted(text)
         if self.seat_out(False) or (d.get('quota_once') and self.native.once('quota', text)):
             self.accepted(text)
             time.sleep(float(d.get('slow') or 0) / 1000.0)
@@ -203,7 +230,7 @@ class Harness:
                 if (s := self.is_steer(ev)) is None:
                     self.deferred.append(ev)
                     break
-                self.entry('user', s)
+                self.prompted(s)
                 self.accepted(s)
                 self.refused('quota', False)
             return None
@@ -220,6 +247,7 @@ class Harness:
             time.sleep(wait)
             return self.refused('busy', False)
         self.accepted(text)
+        self.serves()
         if self.started(d):
             return self.interrupted()
         if d.get('compact') in ('ask', 'step', 'cut', 'back'):
@@ -305,6 +333,9 @@ class Harness:
         if gone:
             sys.exit(0)
         return done
+
+    def prompted(self, text):
+        self.entry('user', text)
 
     def work(self):
         pass
@@ -652,6 +683,9 @@ class Sdk(Harness):
             self.emit({'type': 'user', 'isReplay': True, 'uuid': ident, 'session_id': self.session, 'parent_tool_use_id': None,
                        'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}})
 
+    def prompted(self, text):
+        self.entry('user', text, **({'uuid': self.sent} if self.sent else {}))
+
     def draft(self, text):
         self.emit({'type': 'stream_event', 'event': {'type': 'message_start'}})
         self.emit({'type': 'stream_event', 'event': {'type': 'content_block_delta',
@@ -858,6 +892,7 @@ class Sdk(Harness):
         self.emit({'type': 'result', 'session_id': self.session, 'subtype': 'success', 'is_error': False, 'result': ''})
 
     def refused(self, kind, worked):
+        self.entry('assistant', [{'type': 'text', 'text': f'refused: {kind}'}], isApiErrorMessage=True)
         if kind == 'quota':
             # In whole seconds, as Claude sends it. With + 1 it could be a few
             # milliseconds away, and the refusal over before anyone saw it.

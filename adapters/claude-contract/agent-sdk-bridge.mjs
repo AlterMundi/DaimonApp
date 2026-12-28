@@ -77,6 +77,7 @@ export function parse(argv) {
       case '--version-key': value(); break;
       case '--session-id': o.sessionId = value(); break;
       case '--resume': o.resume = value(); break;
+      case '--resume-session-at': o.resumeAt = value(); break;
       case '--mcp-config': o.mcpConfig = value(); break;
       case '--disallowedTools': o.disallowedTools = value().split(','); break;
       case '--allowedTools': o.allowedTools = value().split(','); break;
@@ -110,6 +111,7 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     cwd,
     env,
     pathToClaudeCodeExecutable: o.executable,
+    ...(o.resumeAt ? { resumeSessionAt: o.resumeAt } : {}),
     ...(o.resume ? { resume: o.resume } : o.sessionId ? { sessionId: o.sessionId } : {}),
     ...(o.model ? { model: o.model } : {}),
     ...(o.effort ? { effort: o.effort } : {}),

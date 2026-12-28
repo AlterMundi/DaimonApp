@@ -74,6 +74,95 @@ pub fn resume(args: &mut [String]) {
     }
 }
 
+/// What came before the prompts that were refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Before {
+    /// The entry with this id: Claude can go on from it.
+    Entry(String),
+    /// They opened the session.
+    Nothing,
+}
+
+/// Where a session goes on from, so that a prompt which was `refused` before
+/// any work and is given again is not read twice. `refused` has the identity
+/// of each, or the whole text of one that a Stop hook gave. None where the
+/// history does not end in one of them, but for what Claude writes with each
+/// prompt anew: anything else that came after it stays, and it with that.
+pub fn before(history: &Path, refused: &[String]) -> Option<Before> {
+    let history = std::fs::read_to_string(history).ok()?;
+    let rows = || {
+        let rows = history.lines().rev();
+        rows.filter_map(|row| serde_json::from_str::<Value>(row).ok())
+    };
+    let (mut next, mut found) = (None, None);
+    for row in rows() {
+        let Some(id) = row["uuid"].as_str() else {
+            continue;
+        };
+        if row["isSidechain"] == true || next.as_deref().is_some_and(|n| n != id) {
+            continue; // a subagent's, or of a branch that was left
+        }
+        let said = row["message"]["content"].as_str();
+        let parent = row["parentUuid"].as_str().map(String::from);
+        if refused.iter().any(|r| r == id || Some(r.as_str()) == said) {
+            found = Some(parent.clone());
+        } else if !comes_anew(&row) {
+            break;
+        }
+        next = parent;
+        if next.is_none() {
+            break;
+        }
+    }
+    match found? {
+        Some(id) => Some(Before::Entry(id)),
+        // Nothing of a session that was ever served is set aside.
+        None => rows()
+            .all(|row| row["type"] != "assistant" || row["isApiErrorMessage"] == true)
+            .then_some(Before::Nothing),
+    }
+}
+
+/// Whether Claude (seen with 2.1.354 and 2.1.358) writes this entry again with
+/// the next prompt, or it says only that the prompt was refused. What is not
+/// known here is kept.
+fn comes_anew(row: &Value) -> bool {
+    match row["type"].as_str() {
+        Some("assistant") => row["isApiErrorMessage"] == true,
+        Some("system") => ["api_error", "stop_hook_summary"]
+            .iter()
+            .any(|s| row["subtype"] == *s),
+        Some("user") => row["turnCompanion"] == true, // where a picture of it came from
+        Some("attachment") => [
+            "agent_listing_delta",
+            "date",
+            "deferred_tools_delta",
+            "environment",
+            "hook_additional_context",
+            "hook_blocking_error",
+            "hook_success",
+            "mcp_instructions_delta",
+            "model",
+            "prompt_snapshot",
+            "remote_session_change",
+            "session_context",
+            "skill_listing",
+        ]
+        .iter()
+        .any(|kind| row["attachment"]["type"] == *kind),
+        _ => false,
+    }
+}
+
+/// Keeps a history that holds nothing but refused prompts under a name that
+/// nobody takes for a session, so that the session can begin again. False
+/// where it could not.
+pub fn set_aside(history: &str, suffix: &str) -> bool {
+    std::fs::rename(history, format!("{history}{suffix}"))
+        .inspect_err(|e| eprintln!("the refused prompts stay in the history: {e}"))
+        .is_ok()
+}
+
 /// Moves a transcript into the project directory of another workspace
 /// (Claude Code keys sessions by working directory). Returns the new path.
 pub fn relocate(path: &str, workspace: &str) -> Option<String> {
@@ -147,27 +236,5 @@ fn refused_for_quota(path: &Path) -> Option<bool> {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn the_record_of_a_session_is_found_wherever_it_worked() {
-        let dir = std::env::temp_dir().join(format!("transcript-find-{}", std::process::id()));
-        let env = [("CLAUDE_CONFIG_DIR".into(), dir.display().to_string())];
-        assert_eq!(super::find(&env, "n1"), Ok(None));
-        let projects = dir.join("projects");
-        assert!(std::fs::create_dir_all(projects.join("-w")).is_ok());
-        assert!(std::fs::write(projects.join("a-file"), "").is_ok());
-        assert_eq!(super::find(&env, "n1"), Ok(None));
-        let path = projects.join("-w/n1.jsonl");
-        assert!(std::fs::write(&path, "").is_ok());
-        assert_eq!(
-            super::find(&env, "n1"),
-            Ok(Some(path.display().to_string()))
-        );
-        // What cannot be looked at is not missing.
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
-        assert!(std::os::unix::fs::symlink("projects", projects).is_ok());
-        assert!(super::find(&env, "n1").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "../tests/unit/transcript.rs"]
+mod tests;

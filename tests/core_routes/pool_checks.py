@@ -188,6 +188,8 @@ def moves(p):
     assert [(u['minutes'], round(u['used_percent'])) for u in told] == [(300, 40)], told
     assert len(seen(w, 'outcome')) == 2 and len(seen(w, 'prepared')) == 2, w.seen
     assert times(w, 'Second') == 2, w.history()  # the refused one, and the one that ran
+    [_, [asked, shows]] = read(w)  # which the model reads as one, with its picture
+    assert 'Second' in asked and shows == 1, read(w)
     said = p.prompts(target, native)
     assert any('First' in s for s in said), f'the history did not move: {said}'
     assert len([s for s in p.prompts(origin, native) if 'Second' in s]) == 1, 'the refused seat was given it again'
@@ -322,6 +324,74 @@ def worker_dies(p):
                 os.kill(pid, signal.SIGKILL)
 
 
+KEPT = 'Kept for later'
+
+
+def read(w):
+    """What the model read of the user in the request that was served last."""
+    [record] = w.state.glob('native-*.json')
+    return json.loads(record.read_text())['read']
+
+
+def once(w, *before, pictures=0):
+    """The message was there once, after what came before it, and no more."""
+    said = [text.removeprefix('human:1: ').split('\n')[0] for text, _ in read(w)]
+    kept = [[text, shown] for text, shown in read(w) if KEPT in text]
+    assert len(said) == len(before) + 1 and all(b in s for b, s in zip(before, said)), (said, before)
+    assert len(kept) == 1 and kept[0][1] == pictures, kept
+
+
+def given_again(p, opened, times, again=False, resumes=True):
+    """No seat serves a message, `times` in a row, and the core gives it
+    again: the model reads it once, with its picture, and the session goes on."""
+    picture = hashlib.sha256(b'a picture').hexdigest()
+    (p.root / picture).write_bytes(b'a picture')
+    options = [*p.options(), f'attachments={p.root}']
+
+    def ask(tid):
+        prepare, commit = turn(tid, KEPT)
+        prepare['inputs'][0]['attachments'] = [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 9, 'digest': f'sha256:{picture}'}]
+        w.send(prepare, commit)
+        return w.wait('outcome', 30, turn=tid)['result']
+    w = p.worker(options=options)
+    native, before = w.opened(), ()
+    if opened:
+        texts(w.run('t0', 'Before it'))
+        before = ('Before it',)
+    for n in range(times):
+        for s in ('s1', 's2', 's3'):
+            p.limit(s, 600)
+        refused = ask(f'r{n}')
+        assert (refused['result'], refused['reason']) == ('refused_before_work', 'quota'), refused
+        for s in ('s1', 's2', 's3'):
+            (p.seat(s) / 'limit.json').unlink()
+        with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('DELETE FROM limits')
+            db.execute('DELETE FROM usage')
+        if again:
+            w.close()
+            w = p.worker(native=native, options=options)
+            w.opened()
+    if not resumes:  # Claude does not know that entry any more
+        w.close()
+        [kept] = (p.root / 'state').glob('refused-*.json')
+        [history] = p.seat(p.pin(native)).glob(f'projects/*/{native}.jsonl')
+        rows = [json.loads(x) for x in history.read_text().splitlines()]
+        [asked] = [r for r in rows if r.get('uuid') == json.loads(kept.read_text())[-1]]
+        asked['parentUuid'] = 'gone'
+        history.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        w = p.worker(native=native, options=options)
+        w.opened()
+    texts(ask('last'))
+    if not resumes:
+        assert [KEPT in text for text, _ in read(w)] == [True, True], read(w)  # with its copy
+        return
+    once(w, *before, pictures=1)
+    texts(w.run('after', 'After it'))
+    said = [text for text, _ in read(w)]
+    assert sum(KEPT in s for s in said) == 1 and 'After it' in said[-1] and len(said) == len(before) + 2, said
+
+
 def every_seat(p):
     """Two seats are out and nobody knew: the third one runs it."""
     w = p.worker()
@@ -332,6 +402,7 @@ def every_seat(p):
         p.limit(s, 600)
     assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served']
     assert p.pin(native) == last
+    assert [('First' in t, 'Second' in t) for t, _ in read(w)] == [(True, False), (False, True)], read(w)
 
 
 def after_work(p):
@@ -477,6 +548,7 @@ def goal_moves(p):
     out = w.wait('outcome', 20, turn='tc')
     assert out and out['result']['result'] == 'completed', out
     assert p.pin(native) != origin
+    assert sum('Write the report' in text for text, _ in read(w)) == 1, read(w)
 
 
 NOTE = 'this session moved to another Claude account'
@@ -1376,6 +1448,11 @@ CHECKS = [
     ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),
+    *[(f'{"a later" if opened else "the first"} message refused {times} times is read once{", over restarts" if again else ""}',
+       functools.partial(given_again, opened=opened, times=times, again=again))
+      for opened in (False, True) for times in (1, 3) for again in (False, True)],
+    ('where the session cannot go on from before it, the message is served all the same',
+     functools.partial(given_again, opened=True, times=1, resumes=False)),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
     ('a session keeps its seat, also across a restart', stays),

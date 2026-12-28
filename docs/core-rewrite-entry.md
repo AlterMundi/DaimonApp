@@ -2067,7 +2067,27 @@ or today's quota refusal with its reset.
 - **A seat that refuses the turn before any work** (no model output, no tool):
   the refusal is recorded, the session moves and the prompt runs there. The
   core sees one turn. If that seat refuses too, the next one is taken. Each
-  refused try leaves its prompt and the refusal in the native history.
+  refused try leaves its prompt and the refusal in the native history's file.
+- **What was refused is read once.** Claude keeps a refused prompt and would
+  give it to the model with the one that comes again: two or more copies of
+  one message. So Claude goes on from the last entry before what was refused
+  (`--resume-session-at`, `resumeSessionAt` of the SDK): after a move, and
+  before a later turn. It counts for a refusal for quota or a busy provider,
+  before any work, of a message or a goal's step. The adapter keeps which
+  prompts were refused (`refused-NATIVE.json` in its state directory) until
+  the model answers, also for the next worker.
+  - Nothing is taken out of the file: what reads it as a file (the memory's
+    harvest, the pool, the goal's reading) sees every try, as before.
+  - Only refused prompts at the end of the history are left out, with what
+    Claude writes beside each prompt. After anything else (work, another
+    message, a notice of a task, a compaction, a Stop) the history stays whole.
+  - A session whose first message was refused has nothing before it: it begins
+    again with the same id. Its file, and the copies of it in other seats, are
+    kept as `NATIVE.jsonl.refused-ID`, which nothing takes for a session.
+  - No work is cut for this: while Claude runs something in the background, it
+    is not started again, and the copy stays.
+  - If Claude cannot go on from there, it starts with the whole history and
+    the message goes with its copy.
 - **A goal's continuation** asks for the seat too, before Claude gets it. If
   the seat is out, or the pool does not answer, Claude's turn ends and the
   continuation runs in a new Claude, on the seat the pool gives then (the same

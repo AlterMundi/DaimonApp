@@ -13,6 +13,7 @@ import json
 import stat
 import sys
 import time
+from pathlib import Path
 
 
 def load(path):
@@ -41,6 +42,20 @@ def exclude(broker, pool, *, account, until):
         db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                       DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, until))
     return True
+
+
+def set_aside(broker, pool, *, native, history, home, suffix):
+    """The session begins again where `history` is, which holds nothing but
+    refused prompts: the copies of it that other seats have from when it moved
+    get another name too. The broker would take them for another history, and
+    refuse to move the session there. A copy that is not of it is left."""
+    history = Path(history)
+    for account in pool["accounts"]:
+        projects = broker.config_root(account["configurationDirectory"], home) / "projects"
+        for copy in projects.glob(f"*/{native}.jsonl"):
+            if copy.is_file() and not copy.samefile(history) and (
+                    broker.digest(copy) == broker.digest(history, copy.stat().st_size)):
+                copy.rename(f"{copy}{suffix}")
 
 
 def tell(count):
@@ -145,6 +160,8 @@ def main():
     broker = load(sys.argv[1])
     pool = broker.load_pool(sys.argv[2])
     request = json.load(sys.stdin)
+    if "aside" in request:
+        return set_aside(broker, pool, **request["aside"])
     # What the provider said of a seat counts for both engines, before any choice.
     if request["windows"]:
         broker.record_usage(pool, None, request["windows"], directory=request["directory"])

@@ -66,6 +66,8 @@ test('a resumed session; the MCP configuration may be the JSON itself', () => {
   const o = sdkOptions(parse([...base, '--resume', 's-2', '--permission-mode', 'default',
     '--mcp-config', '{"mcpServers":{"daimon":{"type":"stdio","command":"x"}}}']), ctx);
   assert.equal(o.resume, 's-2');
+  assert.equal(o.resumeSessionAt, undefined);
+  assert.equal(sdkOptions(parse([...base, '--resume', 's-2', '--resume-session-at', 'e-1']), { hooks: {} }).resumeSessionAt, 'e-1');
   assert.equal(o.sessionId, undefined);
   assert.equal(o.permissionMode, 'default');
   assert.ok(!('allowedTools' in o));
