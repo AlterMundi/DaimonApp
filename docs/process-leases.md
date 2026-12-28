@@ -27,12 +27,12 @@ Only units have a lease. What `nohup`, `setsid` or `tmux` leave has none, and ne
 
 ## How it works
 
-The release has a folder, `scripts/units`, that the entry puts first in the `PATH` of its harnesses and of nobody else. The `systemd-run` there asks `daimon-entry lease` for the arguments that go before the caller's, and then runs the next `systemd-run` of the `PATH`. A login shell sets `PATH` anew, so bash also reads `bash-env` of that folder (`BASH_ENV`), which makes `systemd-run` a function. It never changes `PATH`: that may be what somebody set for the command.
+The release has a folder, `scripts/units`, that the entry puts first in the `PATH` of its harnesses and of nobody else. The `systemd-run` there asks `daimon-entry lease` for the arguments that go before the caller's, and then runs the next `systemd-run` of the `PATH`. A login shell sets `PATH` anew, so bash also reads `bash-env` of that folder (`BASH_ENV`), which makes `systemd-run` and `daimon-lease` functions. It never changes `PATH`: that may be what somebody set for the command.
 
 The shells of the real CLIs keep this, tried with a stand-in for the model: Claude Code, Codex 0.177.4, agy, Muse 1.4.25 and the Antigravity SDK 0.1.24, each also with `bash -lc` inside the command. What the caller gives with `-p Environment=`, `--setenv` or `-p ExecSearchPath=` wins over what the wrapper adds, and a wrapper never runs that of another release. Some units have no lease:
 
 - In a login shell (Codex runs each command in `bash -lc`), or after a command that sets `PATH`, a unit that something else than bash itself starts: a script in Python or `sh`, or `env`, `timeout`, `xargs` or `exec` before `systemd-run`. A script in bash keeps the function.
-- A Muse command with `login: true` runs in `sh -lc`, which sets `PATH` anew and reads no file of ours.
+- A Muse command with `login: true` runs in `sh -lc`, which sets `PATH` anew and reads no file of ours. It does not find `daimon-lease` either.
 - A call with an option of `systemd-run` that this release does not know.
 
 **If anything of this fails, the original runs with the arguments it was given**, whatever the helper had said. The unit then has no lease, and the daily report of `process-gc` lists it.

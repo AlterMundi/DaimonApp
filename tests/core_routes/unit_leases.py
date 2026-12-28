@@ -428,6 +428,7 @@ def same_records():
             ok, detail = probe(h)
             assert ('unreadable' not in entry, ok) == (reads, reads), (raw, entry, detail)
             assert reads or path.name in detail, (raw, detail)
+        path.unlink()
 
 
 if __name__ == '__main__':
