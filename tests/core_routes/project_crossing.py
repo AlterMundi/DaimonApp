@@ -4,7 +4,10 @@ back, by `daimon-release use`, as units of a systemd manager of this test alone
 (tests/own_manager.py). Each release runs its own launcher: the earlier one's
 start-topic, releases.py and daimon-release are those of its commit
 (EARLIER_RELEASE, or the one its programs say) or, where OLD_BIN is of a whole
-release, that release's. They know nothing of projects.
+release, that release's.
+
+A case with (*) needs an earlier release that knows nothing of projects. With a
+later one it is not run: that is printed, and it does not count as passed.
 
 X1. `use` of the earlier one while a project's commission runs. The Topic stays
     here, and says why and since when; another request that comes for the
@@ -12,14 +15,14 @@ X1. `use` of the earlier one while a project's commission runs. The Topic stays
     it crosses by itself, and the earlier one answers that request. No file of
     the Topic changes. `use` of this one again, with the earlier one's launcher:
     the same project, the same native session, all of it answered once.
-X2. the same on the other harness, with the entry killed while it waits: the
+X2. (*) the same on the other harness, with the entry killed while it waits: the
     earlier launcher is told that work is open, this one goes on with it, and
     crosses by itself when it ends.
 X3. `projects.json` is lost while the store has a project: the entry does not
     open, says why, and is alerted; `use` from the earlier one is refused with
     the same reason and changes nothing. With the file there again it opens by
     itself, and the project is there.
-X4. this release does not start any more, with a commission open: a person
+X4. (*) this release does not start any more, with a commission open: a person
     closes it (`daimon-release close-projects`), whoever asked reads why, and
     the Topic opens on the earlier one. Its request after that is answered.
 X5. this release is tried, does not start, and gives no answer about the way
@@ -27,17 +30,17 @@ X5. this release is tried, does not start, and gives no answer about the way
     alert and one message in the Topic, whose answer is lost, and opens on the
     earlier one once there is an answer. Only with an earlier launcher that
     knows of it (`Silent` in its releases.py).
-X6. as X4, and the ledger takes nothing when a person closes: the Topic is left
+X6. (*) as X4, and the ledger takes nothing when a person closes: the Topic is left
     stopped, that is said, and nobody is told anything. Run again once it does,
     whoever asked is told once, and the earlier one serves.
-X7. a project's commission ends and the entry is killed before its answer is in
+X7. (*) a project's commission ends and the entry is killed before its answer is in
     the ledger. The earlier one does not serve until it is; the answer comes
     once, and nothing is done again.
-X8. a person's message is passed on to a project while this release is tried,
+X8. (*) a person's message is passed on to a project while this release is tried,
     which then does not open. What was begun is not left behind in silence: the
     Topic does not attend, with its alert, a person closes the work, and the earlier
     one serves. The message is not done again, and what became of it is told.
-X9. what the earlier release needs cannot be written when it is to open: it is
+X9. (*) what the earlier release needs cannot be written when it is to open: it is
     not opened, this one goes on and says so, and a request of a project is its
     own. Once it can, `use` again crosses.
 X10. with the entry down and requests of a project that the earlier release needs,
@@ -68,6 +71,7 @@ from j_files import BIN, wait  # noqa: E402
 from project_checks import given, records  # noqa: E402
 
 OLD = pathlib.Path(sys.argv[3]).resolve()
+KNOWS = kept.knows_projects(OLD)
 REPO = pathlib.Path(__file__).resolve().parents[2]
 LAUNCHER = ('releases.py', 'start-topic', 'daimon-release')
 BESIDE = ('deploy-topic.sh', 'topic-switch.sh', 'owed.py', 'topic-unfinished.py')  # what `close-projects` starts it again with
@@ -285,7 +289,7 @@ def there_and_back(route, killed):
             wait('it goes on here', lambda: topic.health().get('running') == 'later' and topic.health().get('waits'), 120)
             assert 'refused' not in topic.record(), topic.record()
         said = wait('it says why', lambda: (h := topic.health()) and 'alpha-net' in (h.get('waits') or '') and h, 60)
-        assert said['running'] == 'later' and said['current'] == 'earlier' and said['since'] > 0 and 'before projects' in said['waits'], said
+        assert said['running'] == 'later' and said['current'] == 'earlier' and said['since'] > 0 and ('before projects' in said['waits']) != KNOWS, said
         # One that comes now is not begun, and a message is answered.
         kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Next')
         wait('the next one waits', lambda: kept.views(judge)['alpha-net']['queued'] == 1, 40)
@@ -312,7 +316,7 @@ def there_and_back(route, killed):
         assert kept.health(judge)['conversation']['project'] == 'beta-net' == topic.project()[0], kept.health(judge)
         r = kept.of(judge, 'alpha-net')
         texts = '\n'.join(kept.texts(r))
-        assert r['id'] == session and texts.count('reply=One') == 1 and 'reply=Next' not in texts, r
+        assert r['id'] == session and texts.count('reply=One') == 1 and ('reply=Next' in texts) == KNOWS, r
 
 
 def closed_by_a_person(route):
@@ -423,7 +427,7 @@ def only_told(route):
             assert store() == before and not kept.left(judge), f'{args} wrote in the store'
         topic.ctl('start', '--no-block', topic.unit.name)
         topic.serves('earlier')
-        assert kept.left(judge), 'it needed nothing: this shows nothing'
+        assert bool(kept.left(judge)) != KNOWS, 'what an earlier release needs is left for one from before the projects, and for no other'
         kept.ask(alpha, 'Judge', None, 'report=done:closed+reply=After')
         kept.back(alpha, 'After')
         assert [len(kept.returns(alpha, n)) for n in ('One', 'After')] == [1] * 2
@@ -555,13 +559,17 @@ if __name__ == '__main__':
     knows = 'class Silent' in of_earlier('scripts/topic/releases.py')
     if not knows:
         print('X5 is not run: the launcher of the earlier release takes a silence for a refusal', flush=True)
+    from_before = [  # (*)
+        ('X2 the same, killed before it crosses, codex', lambda: there_and_back('codex', True)),
+        ('X4 one that does not start: a person closes its projects, and the earlier one serves', lambda: closed_by_a_person('claude-agent-sdk')),
+        ('X6 closed by a person while the ledger takes nothing: it says so, and run again who asked is told once', lambda: not_told_yet('codex')),
+        ('X7 killed before the answer of a project is written: it is written once before the earlier one serves', lambda: killed_before_it_is_written('claude-agent-sdk')),
+        ('X8 work of a project that a release began while it was tried is not lost in silence, nor done again', lambda: tried_with_a_project('codex')),
+        ('X9 what the earlier one needs cannot be written: it is not opened, and this one goes on', lambda: not_left('claude-agent-sdk'))]
+    for name, _ in from_before if KNOWS else []:
+        print(f'NOT APPLICABLE {name}: the earlier release knows the projects', flush=True)
     run([('X1 there and back by use, each release with its own launcher, claude-agent-sdk', lambda: there_and_back('claude-agent-sdk', False)),
-         ('X2 the same, killed before it crosses, codex', lambda: there_and_back('codex', True)),
          ('X3 a project whose file is lost keeps the Topic from opening, and is still there', lambda: lost('codex')),
-         ('X4 one that does not start: a person closes its projects, and the earlier one serves', lambda: closed_by_a_person('claude-agent-sdk')),
-         ('X6 closed by a person while the ledger takes nothing: it says so, and run again who asked is told once', lambda: not_told_yet('codex')),
-         ('X7 killed before the answer of a project is written: it is written once before the earlier one serves', lambda: killed_before_it_is_written('claude-agent-sdk')),
-         ('X8 work of a project that a release began while it was tried is not lost in silence, nor done again', lambda: tried_with_a_project('codex')),
-         ('X9 what the earlier one needs cannot be written: it is not opened, and this one goes on', lambda: not_left('claude-agent-sdk')),
+         *([] if KNOWS else from_before),
          ('X10 what is asked only to tell it writes nothing with the entry down', lambda: only_told('codex')),
          *([('X5 one that does not start and says nothing: the Topic is told once, and is not left stopped', lambda: silent('codex'))] if knows else [])])
