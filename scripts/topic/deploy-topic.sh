@@ -61,13 +61,13 @@ all_go_on() {
   done
   owe '' "${left[@]}" && return $code
 } 2>/dev/null
-# PID CGROUP COMMANDS: that one first, then all of its cgroup and of the scopes of its commands (that group is there only while one runs).
+# PID CGROUP COMMANDS: that one first, then all of its cgroup and of the scopes of its commands (COMMANDS*.scope, there only while one runs).
 # Until two passes in a row find the same processes, all of them stopped: one that was not may have started another. 1: not in 20
 # passes, as one of another user or one that waits for a disk. One that was stopped already is not of this act.
 all_stopped() {
   local i p now left list= seen
   for i in {1..20}; do
-    seen=$list left=; list=$(find "$2/cgroup.procs" "$3" -name cgroup.procs -exec cat {} + | sort -nu)
+    seen=$list left=; list=$(find "$2/cgroup.procs" "$3"*.scope -name cgroup.procs -exec cat {} + | sort -nu)
     for p in $1 $list; do
       now=$(proc $p) || continue
       case "$now" in [TtXZ]*) ;; *) left=1; echo "$p ${now#* }" >>"$OWED" && kill -STOP $p;; esac
@@ -209,15 +209,15 @@ at_rest() { echo $(($(in_hand) + $(owed))); }
 if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again should this not come to its end
   [ -z "${4:-}" ] || owe restart || exit 1
   case "$(systemctl --user show -p Restart --value daimon-$N)" in always|on-success) hold;; esac  # or its TERM would start it again
-  manager=$(systemctl --user show -p ControlGroup --value) commands=$("$HERE/work-scope" --slice "$N")
-  [ -n "$manager" ] && [ -n "$commands" ] || exit 1
+  manager=$(systemctl --user show -p ControlGroup --value)
+  [ -n "$manager" ] || exit 1
   for ((until = SECONDS + 60; SECONDS < until;)); do
     case "$(is daimon-$N)" in
       down) exit 0;;
       up)
         main=$(main_pid) group=$(systemctl --user show -p ControlGroup --value daimon-$N)
         [ "${main:-0}" -gt 0 ] && [ -n "$group" ] || { sleep 0.1; continue; }
-        all_stopped $main "/sys/fs/cgroup$group" "/sys/fs/cgroup$manager/work.slice/$commands" || exit 3
+        all_stopped $main "/sys/fs/cgroup$group" "/sys/fs/cgroup$manager/work.slice/run-daimon-$N." || exit 3
         # It may have ended by itself meanwhile, and another one begun.
         [ "$(is daimon-$N) $(main_pid)" = "up $main" ] || { all_go_on || exit 1; continue; }
         # One that would do something at a TERM would do it.

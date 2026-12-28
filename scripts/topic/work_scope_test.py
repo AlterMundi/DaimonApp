@@ -31,7 +31,7 @@ if __name__ == '__main__' and not group().endswith(f'/{UNIT}.service'):
     sys.exit(subprocess.call(['systemd-run', '--user', '--quiet', f'--unit={UNIT}', '--wait', '--pipe', '--collect', '-p', 'KillMode=process',
                               *(f'--setenv={n}={os.environ[n]}' for n in ('OWN_MANAGER', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')), sys.executable, '-B', str(HERE / 'work_scope_test.py'), *sys.argv[1:]]))
 SCOPE = str(HERE / 'work-scope')
-OWN = r'/work\.slice/work-daimonw\\x2d1\.slice/run-daimon-[0-9a-f-]+\.scope$'
+OWN = r'/work\.slice/run-daimon-w-1\.[0-9a-f-]+\.scope$'
 
 
 class Scope(unittest.TestCase):
@@ -107,7 +107,7 @@ class Scope(unittest.TestCase):
 
     def test_it_becomes_the_command(self):
         self.assertRegex(self.counted()[1], OWN)
-        self.assertEqual(self.said(), {'harness': 'h', 'state': 'own_group', 'group': r'work-daimonw\x2d1.slice'})
+        self.assertEqual(self.said(), {'harness': 'h', 'state': 'own_group'})
         for line, status in (('exit 137', 137), ('kill -KILL $$', -9), ('kill -TERM $$', -15), ('exit 0', 0)):
             done = self.run_(line)
             self.assertEqual((done.returncode, done.stdout, done.stderr), (status, '', ''), line)

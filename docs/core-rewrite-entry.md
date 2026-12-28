@@ -1619,7 +1619,7 @@ WantedBy=default.target
 ### The commands of its model, each in its own group
 
 A command that takes the memory of the machine has to die alone. So each one runs in a
-scope (a cgroup) of its own, `work.slice/work-daimonN.slice/run-daimon-*.scope`:
+scope (a cgroup) of its own, `work.slice/run-daimon-N.UUID.scope`:
 `scripts/topic/work-scope`, of the release that serves the Topic, puts itself there and
 becomes the command, so it is one start and one process, with its own status, signals and
 terminal; `N` is read from the group that it is started in. The Topic is in `work.slice` too,
@@ -1628,10 +1628,11 @@ command. `scripts/topic/releases.py` (`follows`) marks the units of every Topic 
 with `ManagedOOMPreference=avoid`, and a command has no mark.
 
 systemd-oomd watches `work.slice`. What it may take (257, `src/oom`) are the groups with no other
-inside: the scope, never the slice between. It sorts them by that mark first, and only among
-equals by how much each was reclaimed lately and then by what it holds. So it takes a command, and
-the Topic only when no unmarked group is left. The turn goes on. `/v1/health` says in `oomd` what
-systemd has set on both while they live: `topic` is `avoid`, and `commands` has `none`.
+inside. It sorts them by that mark first, and only among equals by how much each was reclaimed
+lately and then by what it holds. So it takes a command, and the Topic only when no unmarked
+group is left. No slice of ours is between: an empty one is such a group too, and as long as it
+is there nothing marked is ever taken. The turn goes on. `/v1/health` says in `oomd` what systemd
+has set on both while they live: `topic` is `avoid`, and `commands` has `none`.
 
 - **How the commands get there** is the harness's own way (`Backend::through` of
   `adapters/kit`): `CLAUDE_CODE_SHELL_PREFIX` for Claude; for Antigravity, whose

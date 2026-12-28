@@ -739,7 +739,7 @@ pub(crate) const COMMANDS: &str = "commands.json";
 /// group of this entry, and on those of the commands of its model that run now
 /// (none where none does): `avoid` here and `none` there, it takes a command
 /// first. It is read where systemd-oomd reads it.
-fn oomd(root: &Path, own: &str, commands: Option<&str>) -> serde_json::Value {
+fn oomd(root: &Path, own: &str) -> serde_json::Value {
     let mark = |group: &Path| {
         let has = |name: &str| {
             let mut value = [0; 8];
@@ -752,12 +752,12 @@ fn oomd(root: &Path, own: &str, commands: Option<&str>) -> serde_json::Value {
             .map_or("none", |(_, mark)| mark)
     };
     let own = root.join(own.trim().trim_start_matches("0::/"));
-    let beside = own.parent().zip(commands).map(|(at, group)| at.join(group));
-    let running = beside.and_then(|at| std::fs::read_dir(at).ok());
-    let scopes = running.into_iter().flatten().flatten().map(|e| e.path());
-    let marks: std::collections::BTreeSet<_> = scopes
-        .filter(|p| p.extension().is_some_and(|e| e == "scope"))
-        .map(|p| mark(&p))
+    let unit = own.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let of_it = format!("run-{}.", unit.trim_end_matches(".service"));
+    let beside = own.parent().and_then(|at| std::fs::read_dir(at).ok());
+    let marks: std::collections::BTreeSet<_> = (beside.into_iter().flatten().flatten())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&of_it))
+        .map(|e| mark(&e.path()))
         .collect();
     json!({ "topic": mark(&own), "commands": marks })
 }
@@ -1669,7 +1669,7 @@ fn status(
             }
             let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
             let root = Path::new("/sys/fs/cgroup");
-            h["oomd"] = oomd(root, &own, h["commands"]["group"].as_str());
+            h["oomd"] = oomd(root, &own);
             // The person's last pause of everything on this host.
             h["pause"] = json!(flag.with(|s| s.pause()).and_then(Result::ok).flatten());
             // Which release serves, and why not yet the one that is to.

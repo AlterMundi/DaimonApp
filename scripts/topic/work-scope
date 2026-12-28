@@ -2,29 +2,26 @@
 # work-scope COMMAND ARGS...   puts itself in a scope of its own and becomes that command of a model: systemd-oomd (it watches work.slice) and the kernel can
 #                              kill it alone, and it is started once, with its own PID, status, signals, session and terminal. One argument alone is a line
 #                              of shell, as CLAUDE_CODE_SHELL_PREFIX gives it.
-# work-scope --slice N         the name of the group of the commands of Topic N, for who stops them (deploy-topic.sh)
 # work-scope --check           goes to such a group itself, for nothing, and says how it went where a command would
-# The scopes of a Topic are together in work.slice/work-daimonN.slice; its name is taken from the group this is started in, daimon-N.service. Anyone else's go
-# right into work.slice, and what is in one already stays. No memory limit is set, here or there: oomd kills when the host is short, and one command.
+# The scopes are in work.slice, those of a Topic as run-daimon-N.UUID.scope, where who stops them finds them (deploy-topic.sh): N is taken from the group this is
+# started in, daimon-N.service. No slice of theirs is between: one that is left empty is taken for a group to kill, and nothing with ManagedOOMPreference=avoid
+# is, ever. What is in such a scope already stays. No memory limit is set, here or there: oomd kills when the host is short, and one command.
 # If it is not in its group in time the command runs where it is: work is never blocked. Only the group that it reads of itself says which of the two it is.
 # That is written, once, in the report of the adapter (DAIMON_COMMANDS_REPORT=HARNESS=FILE), which the entry gives in /v1/health and by its alerts; without
 # one, where work-scope-alert looks.
 # The marked servers of a harness (DAIMON_NO_WORK_SCOPE) are not commands of its model, and stay in the group of the Topic.
 [ "$#" -gt 0 ] || exit 0
 # The names are long because an exported variable of the caller would change with ours.
-# A '-' in the name of a slice is a slice inside another.
-slice_of() { case $1 in *-*) echo "work-daimon$(systemd-escape -- "$1").slice" ;; *) echo "work-daimon$1.slice" ;; esac; }
-[ "$1" = --slice ] && [ "$#" -eq 2 ] && { slice_of "$2"; exit; }
 _ws_check=
 if [ "$1" = --check ] && [ "$#" -eq 1 ]; then _ws_check=1; elif [ "$#" -eq 1 ]; then set -- /bin/bash -c "$1"; fi
 _ws_report=${DAIMON_COMMANDS_REPORT:-} _ws_marked=${DAIMON_NO_WORK_SCOPE:-}
 unset DAIMON_COMMANDS_REPORT DAIMON_NO_WORK_SCOPE
 [ -z "$_ws_marked" ] || exec "$@"
 IFS= read -r _ws_group </proc/self/cgroup
+_ws_topic=
 case $_ws_group in
-  */daimon-*.service) _ws_topic=${_ws_group##*/daimon-} _ws_slice=$(slice_of "${_ws_topic%.service}") ;;
-  */run-daimon-*.scope) [ -n "$_ws_check" ] || exec "$@" ; _ws_slice=work.slice ;;
-  *) _ws_slice=work.slice ;;
+  */daimon-*.service) _ws_topic=${_ws_group##*/daimon-} _ws_topic=${_ws_topic%service} ;;
+  */run-daimon-*.scope) [ -n "$_ws_check" ] || exec "$@" ;;
 esac
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
@@ -34,10 +31,10 @@ if [ "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$XDG_RUNTIME_DIR/bus" ] && [ ! -S 
   _ws_cause="there is no user bus at $XDG_RUNTIME_DIR/bus"
 else
   read -r _ws_scope </proc/sys/kernel/random/uuid
-  _ws_scope=run-daimon-$_ws_scope.scope
+  _ws_scope=run-daimon-$_ws_topic$_ws_scope.scope
   # A machine short of memory is slow, and that is when this is needed: so the waits are long. What was asked may be done though its answer was lost.
   if _ws_said=$(timeout -k 1 30 /usr/bin/busctl --user --quiet call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
-    StartTransientUnit 'ssa(sv)a(sa(sv))' "$_ws_scope" fail 3 PIDs au 1 $$ Slice s "$_ws_slice" CollectMode s inactive-or-failed 0 2>&1 </dev/null); then
+    StartTransientUnit 'ssa(sv)a(sa(sv))' "$_ws_scope" fail 3 PIDs au 1 $$ Slice s work.slice CollectMode s inactive-or-failed 0 2>&1 </dev/null); then
     _ws_said='systemd took it and did not do it in time' _ws_looks=200
   else
     _ws_looks=10
@@ -53,7 +50,7 @@ if [ -n "$_ws_report" ]; then
   [ -n "$_ws_check" ] || IFS= read -r _ws_was 2>/dev/null <"$_ws_file"
   case "$_ws_cause|$_ws_was" in
     '|'*'"own_group"'* | ?*'|'*'"not_made"'*) ;;
-    '|'*) put "$_ws_file" "{\"harness\":\"${_ws_report%%=*}\",\"state\":\"own_group\",\"group\":\"$(printf '%s' "$_ws_slice" | sed 's/\\/\\\\/g')\"}" ;;
+    '|'*) put "$_ws_file" "{\"harness\":\"${_ws_report%%=*}\",\"state\":\"own_group\"}" ;;
     *) put "$_ws_file" "{\"harness\":\"${_ws_report%%=*}\",\"state\":\"not_made\",\"reason\":\"$_ws_cause\"}" ;;
   esac
 else

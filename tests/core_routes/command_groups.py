@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The commands of the model run each in a group (cgroup) of its own, on the production entry, as the unit of a Topic: systemd starts it, the adapter runs from a
 release with its `work-scope`, and the harness is the stand-in of routes.py, which starts its commands and its MCP servers as the real one does.
-  G1 a command is in work.slice/work-daimonN.slice/run-*.scope, the health says so, and the harness and every MCP server are in the group of the Topic.
+  G1 a command is in work.slice/run-daimon-N.*.scope, the health says so, and the harness and every MCP server are in the group of the Topic.
      A unit that it starts has its lease. systemd-oomd takes it before the Topic: that one is to be avoided and the command is not, as systemd says of both
      while they live and the health does too
      Its group is killed, as systemd-oomd and the kernel do: the turn answers and so does the next one, and what the model read is what its harness says (SAYS)
@@ -196,7 +196,6 @@ class Topic(journeys.Production):
 
     def __init__(self, route, bus=True):
         self.route, self.unit, self.bus = route, f'daimon-g{os.getpid()}-{len(route)}', bus  # a dash of its own is no slice inside another
-        self.commands = subprocess.run([REPO / 'scripts/topic/work-scope', '--slice', self.unit.removeprefix('daimon-')], capture_output=True, text=True, check=True).stdout.strip()
         super().__init__(route, adapter=self.adapter, alerts=self.alerts, unit_leases=lambda root: str(root / 'leases'), unit_shims=str(REPO / 'scripts/units'))
 
     def adapter(self, root):
@@ -244,9 +243,9 @@ class Topic(journeys.Production):
 
     def running(self):
         """The processes of its commands, by their group."""
-        root = pathlib.Path('/sys/fs/cgroup' + ctl('show', '-p', 'ControlGroup', '--value')) / 'work.slice' / self.commands
+        root = pathlib.Path('/sys/fs/cgroup' + ctl('show', '-p', 'ControlGroup', '--value')) / 'work.slice'
         found = []
-        for procs in root.rglob('cgroup.procs'):
+        for procs in root.glob(f'run-{self.unit}.*.scope/cgroup.procs'):
             with contextlib.suppress(OSError):  # one that ended
                 found += [int(p) for p in procs.read_text().split()]
         return found
@@ -292,11 +291,11 @@ def topic(route, **more):
 def g1(route):
     with topic(route) as e:
         said = e.asks('sed s/^0::// /proc/self/cgroup; exit 3', 'where')
-        at = e.shown(re.escape(f'/work.slice/{e.commands}/run-'))
+        at = e.shown(re.escape(f'/work.slice/run-{e.unit}.'))
         journeys.answered(e, said)
         assert re.search(r'ended with 3: |xit(ed with)? code:? 3\b', at), at
         health = e.health()['commands']
-        assert (health['state'], health['group'], health['harness']) == ('own_group', e.commands, route), health
+        assert (health['state'], health['harness']) == ('own_group', route), health
         servers = (e.root / 'server-groups').read_text().split()
         assert servers and {s.removeprefix('0::') for s in servers} == {e.group}, (servers, e.group)
         # A unit that a command starts from inside its group has its lease all the same (docs/process-leases.md): both are by the PATH of the harness.
