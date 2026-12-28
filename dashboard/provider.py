@@ -219,6 +219,32 @@ def observed_codex_weekly(db, directory):
 
 PORTABLE_HARNESSES=('claude','antigravity','goose','muse','qwen','minimax')
 
+class StreamLook:
+    """Whether the store has other commits than at the last look, and its owner's
+    newest stream event. One connection, used by one thread at a time."""
+
+    def __init__(self, path, human):
+        self.path, self.human, self.db, self.opened = path, human, None, 0
+
+    def __call__(self):
+        """The visible commits (they only compare with those of the same connection) and the newest sequence."""
+        try:
+            if self.db is None:
+                self.db = sqlite3.connect(Path(self.path).resolve().as_uri() + '?mode=ro', uri=True, check_same_thread=False)
+                self.opened += 1
+            (commits,), = self.db.execute('PRAGMA data_version').fetchall()
+            (newest,), = self.db.execute('SELECT MAX(seq) FROM integrator_stream WHERE human_id=?', (self.human,)).fetchall()
+            return (self.opened, commits), newest
+        except sqlite3.Error:
+            self.close()
+            raise
+
+    def close(self):
+        db, self.db = self.db, None
+        if db is not None:
+            db.close()
+
+
 class Provider:
     def __init__(self, config):
         self.config = config
@@ -1174,6 +1200,10 @@ class Provider:
                     **({} if topic is None else {'topic': topic})}
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
+
+    def stream_look(self):
+        """What one notice channel sees of the store, over a connection of its own."""
+        return StreamLook(self.receiver['db_path'], self.human)
 
     def stream_instructions(self, named):
         """stream.events for instructions already read: only where they stand now."""

@@ -502,6 +502,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual([i['seq'] for i in after['items']], [4, 5, 6])
         self.assertEqual(self.local.stream(6), {'schema': 'daimon.gateway-stream/v1', 'items': [], 'instructions': {}, 'after': 6, 'more': False})
         with patch.object(self.provider, 'STREAM_PAGE', 2):
+            self.assertEqual(self.provider.stream_look()()[1], self.provider.integrator_stream(0, 2, before=0)['after'])
             first = self.provider.integrator_stream(0, 2)
         self.assertEqual(([i['seq'] for i in first['items']], first['after'], first['more']), ([1, 3], 3, True))
         # Additive: the latest page before a sequence (0: newest), oldest first.

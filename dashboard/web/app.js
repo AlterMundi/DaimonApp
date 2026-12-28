@@ -645,6 +645,7 @@ function schedule() {
   clearInterval(timer);
   if (standaloneConversation && authenticated && conversationMode) {
     liveConversation ||= window.InteractionLive.mount({headers:authorizationHeaders, refresh:()=>refresh(true,false),
+      streamChanged:()=>conversationView?.follow(),
       alertsChanged:refreshConversationAlerts,
       expired:()=>conversationView?.unauthenticated()});
     liveConversation.start();return;

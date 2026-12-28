@@ -342,8 +342,11 @@ memory, and reads only what is missing of what is seen.
   integrating conversation, whose timeline looks through its last 240, when the
   page opens, and another when it is first opened (at most 8 pages, more only
   while nothing of it can be shown). Earlier pages of a topic are read when the
-  reader scrolls past what is in memory. It follows with `after=` on the
-  Conversation's existing refresh and after a submission to the selected topic.
+  reader scrolls past what is in memory. It follows with `after=` as
+  soon as a notice of `api/interaction/events` names the `stream` channel (the
+  stream has a newer event; the store's other writes do not name it), on the
+  Conversation's existing refresh, and after a submission to the selected topic:
+  one read at a time, and one more if a notice came meanwhile.
   A topic's read that failed is asked again with the page's own retry. No timer,
   poller or service is added. Events are kept in memory, indexed by
   `topic` (the workspace session identity).

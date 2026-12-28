@@ -376,6 +376,55 @@ if(require.main===module)(async()=>{
       assert.equal(w.control.standing().failed,false);w.byLabel('Back to the conversation').click();
     }
   }
+  // A notice reads what is new of the stream alone, whatever else is being read.
+  {
+    const j=journal();for(const topic of ['a','b'])for(let n=0;n<3;n++)j.reply(topic,100*(topic==='a'?1:2)+n,`${topic} ${n}`);
+    const serve=server(j.events),held=[];let hold=false;
+    const v=boot({portableDeliveryText:label,streamPages:route=>hold&&route.includes('after=')?new Promise(done=>held.push(()=>done(serve(route)))):serve(route)});
+    v.control.follow();assert.equal(v.reads.length,0,'Nothing to follow before the first page');
+    await v.control.refresh('binding');await settle();v.byText('Busy work').click();await settle();
+    const texts=()=>rendered(v).map(row=>row[1]),mark=v.reads.length,since=()=>v.reads.slice(mark);
+    j.reply('b',300,'b new');v.control.follow();await settle();
+    assert.equal(texts().at(-1),'b new');assert.equal(since().length,1);assert(since()[0].includes('stream?after='),'Neither the list nor anything else is read');
+    // Many notices: one read under way, and one more for all that came meanwhile.
+    hold=true;j.reply('b',301,'b during 1');for(let n=0;n<20;n++)v.control.follow();await settle();assert.equal(held.length,1);
+    j.reply('b',302,'b during 2');for(let n=0;n<20;n++)v.control.follow();await settle();assert.equal(held.length,1);
+    held[0]();await settle();assert.equal(held.length,2);held[1]();await settle();assert.equal(held.length,2,'And no more');
+    // Another conversation is opened while one is read, and the round comes too.
+    j.reply('b',303,'b late');j.reply('a',304,'a late');v.control.follow();await settle();assert.equal(held.length,3);
+    v.byText('Earlier work').click();const round=v.control.refresh('binding');await settle();
+    assert.deepEqual(texts(),['a 0','a 1','a 2']);hold=false;held[2]();await round;await settle();
+    assert.deepEqual(texts(),['a 0','a 1','a 2','a late'],'What came late is drawn only where it was said');
+    v.byText('Busy work').click();await settle();
+    assert.deepEqual(texts(),['b 0','b 1','b 2','b new','b during 1','b during 2','b late'],'Nothing twice, lost or out of order');
+    // A read that ends after a reset draws nothing.
+    hold=true;j.reply('b',305,'b after');v.control.follow();await settle();v.control.reset();held[3]();await settle();
+    assert.equal(v.control.standing().reading,false);assert.equal(v.reads.at(-1).includes('after='),true);
+  }
+  // A notice that comes while the first page is read: what it lacks is read next.
+  for(const end of ['read','reset','failed']){
+    const j=journal();j.reply('b',1,'b first');const serve=server(j.events);let release;
+    const v=boot({portableDeliveryText:label,streamPages:route=>{
+      if(!route.includes('before=0')||release)return serve(route);
+      const page=serve(route);return new Promise((done,lose)=>{release=()=>end==='failed'?lose(Object.assign(Error('Gateway busy'),{status:503})):done(page);});}});
+    await v.control.refresh('binding');await settle();v.byText('Busy work').click();await settle();
+    j.reply('b',2,'b meanwhile');for(let n=0;n<5;n++)v.control.follow();await v.control.refresh('binding');
+    if(end==='reset')v.control.reset();
+    release();await settle();const followed=v.reads.filter(route=>route.includes('after=')).length;
+    assert.equal(followed,end==='read'?1:0,end);
+    if(end==='read')assert.deepEqual(rendered(v).map(row=>row[1]),['b first','b meanwhile']);
+    assert.equal(v.control.standing().reading,false);
+  }
+  // A notice that comes while what still waits is asked again is not lost.
+  {
+    const j=journal();j.original('b','w','Waiting');j.instruction('b','w','queued');j.events.at(-1).at=new Date().toISOString();
+    const serve=server(j.events);let release,after=0;const real=Date.now;
+    const stream=IntegratorStream.create({visible:()=>true,api:route=>{if(route.includes('after='))after++;
+      return route.includes('instructions=')&&!release?new Promise(done=>{release=()=>done(serve(route));}):Promise.resolve(serve(route));}});
+    await stream.initial();Date.now=()=>real()+31000;
+    try{const flight=stream.follow();await settle();assert(release,'What waits is asked again');j.reply('b',900,'Said meanwhile');stream.follow();release();await flight;}finally{Date.now=real;}
+    assert.equal(after,2);assert.equal(stream.events('b').at(-1).text,'Said meanwhile');
+  }
   // Pages of the general that hold only statuses of the new core are not the end
   // of what it said: its messages and receipts are further back.
   for(const pairs of [127,128,300]){

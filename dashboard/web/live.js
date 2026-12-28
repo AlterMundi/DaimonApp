@@ -1,6 +1,6 @@
 "use strict";
 window.InteractionLive = (() => {
-  function mount({headers, refresh, alertsChanged, expired, fetchStream=fetch}) {
+  function mount({headers, refresh, streamChanged, alertsChanged, expired, fetchStream=fetch}) {
     let active=false, suspended=false, controller, retry, heartbeat, generation=0, delay=1000, dirty=false, draining=false;
     async function update(){
       dirty=true;if(draining)return;draining=true;
@@ -39,6 +39,8 @@ window.InteractionLive = (() => {
               if(event.startsWith('data:')){
                 let channels;
                 try{channels=JSON.parse(event.slice(5)).changes;}catch{/* Legacy invalidation. */}
+                // Not after the page's round of reads, which can take long.
+                if(Array.isArray(channels) && channels.includes('stream'))streamChanged?.();
                 if(!Array.isArray(channels) || channels.includes('conversation'))void update();
                 if(!Array.isArray(channels) || channels.includes('alerts'))void alertsChanged?.();
               }
