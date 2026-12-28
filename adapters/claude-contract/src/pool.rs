@@ -74,7 +74,8 @@ pub struct Cut {
 
 /// The seat a turn takes.
 pub struct Taken {
-    /// Claude must start again: another seat, or its work was cut.
+    /// It is another seat. One that was ended for a move that did not come
+    /// about starts again on its own, and this is not a move.
     pub moved: bool,
     /// The history the seat holds.
     pub transcript: Option<String>,
@@ -331,7 +332,7 @@ impl Pool {
 
     /// Takes the session's seat for a turn and puts it in the harness's
     /// environment, once what the provider said of it is recorded. Returns
-    /// whether Claude must start again, and the history the seat holds.
+    /// whether it is another seat, and the history the seat holds.
     ///
     /// Called at a turn boundary only. Where a move is due while Claude is
     /// there, `cut` ends it first, and with it its background work (#1794), once
@@ -429,7 +430,7 @@ impl Pool {
             self.seat = Some(seat);
         }
         Ok(Taken {
-            moved: moved || was_cut,
+            moved,
             transcript: answer["transcript"].as_str().map(String::from),
             usage: usage(&answer["windows"]),
         })

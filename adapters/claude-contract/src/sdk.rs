@@ -1177,7 +1177,8 @@ impl Sdk {
     /// back with its next native turn, not in a continuation that its Stop
     /// hook takes (seen in 2.1.354), so that continuation is the next turn.
     pub fn continues(&mut self, kit: &mut Kit) -> Continues {
-        if self.pool.is_some() && self.sit(kit, true) != Ok(false) {
+        // It is a new one also where a move that ended it did not come about.
+        if self.pool.is_some() && (self.sit(kit, true).is_err() || self.proc.is_none()) {
             return Continues::NewProcess;
         }
         let missed = kit.not_connected.clone();

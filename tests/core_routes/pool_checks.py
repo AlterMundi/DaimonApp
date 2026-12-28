@@ -856,6 +856,28 @@ def early_move(p):
     assert p.pin(native) == target
 
 
+def early_not_moved(p):
+    """An early move that does not come about, as the other seats hold a history
+    of their own, is no move: a refusal that names no reset ends the turn, and
+    the message is not given to the same seat again."""
+    w, native, origin = early(p)
+    [held] = p.seat(origin).glob(f'projects/*/{native}.jsonl')
+    p.used(origin, 0.81)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+        other = p.seat(s) / held.relative_to(p.seat(origin))
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(held.read_bytes() + (json.dumps({'type': 'mode', 'sessionId': native}) + '\n').encode())
+        other.chmod(0o600)
+    p.limit(origin, 600, undated=True)
+    refused = w.run('t2', 'Second')
+    assert refused['result'] == 'refused_before_work', refused
+    assert p.pin(native) == origin and times(w, 'Second') == 1, w.history()
+    (p.seat(origin) / 'limit.json').unlink()
+    assert 'remember' in texts(w.run('t3', 'Third'))[0]
+    assert p.pin(native) == origin and times(w, 'Third') == 1 and not noted(w), w.history()
+
+
 def early_waits_for_work(p):
     """At 83 % used with a subagent and a command in the background, an early
     move cuts nothing: the seat still has quota, so the session keeps it
@@ -1425,6 +1447,7 @@ CHECKS = [
     ('a turn that background work woke on a seat that is out is cut', own_turn_cut),
     ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),
     ('at 81 % used, with a seat at 30 %, it moves at the next turn', early_move),
+    ('an early move that does not come about gives the message once', early_not_moved),
     ('an early move waits while subagents and background work run, also over a stop before commit', early_waits_for_work),
     ('an early move cuts nothing over a worker restart', early_waits_over_a_restart),
     ('a seat that is out: a stop before commit still resumes the cut work, apart from the next request', stopped_before_commit),
@@ -1460,7 +1483,7 @@ CHECKS = [
 ]
 
 # With the pool's early moves on, as the owner's pool has them (Refactor).
-EARLY = (early_move, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
+EARLY = (early_move, early_not_moved, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
 
 
 def main():
