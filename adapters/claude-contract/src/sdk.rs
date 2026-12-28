@@ -46,6 +46,14 @@ fn woken_by(
         })
 }
 
+/// Not a task of Claude's: what runs below it that it does not list.
+const UNLISTED: &str = "processes";
+
+/// The Agent SDK's profile, whose bridge starts the `claude` it names.
+pub fn bridged(kit: &Kit) -> bool {
+    kit.args.option("claude").is_some()
+}
+
 /// A task Claude keeps in the background.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Task {
@@ -709,6 +717,30 @@ impl Sdk {
     /// says whether Claude must start again.
     fn sit(&mut self, kit: &mut Kit, ending: bool) -> Result<bool, String> {
         self.refusal = None;
+        if self.pool.is_none() {
+            return Ok(false);
+        }
+        // What Claude does not know of (a command that a shell left) ends with
+        // it too: an early move waits for it, and of one that cannot wait the
+        // new Claude is told.
+        let left = Self::left(kit).filter(|_| self.proc.is_some() && self.background.is_empty());
+        if let Some(what) = &left {
+            self.background.push(Task {
+                id: UNLISTED.into(),
+                tool: None,
+                described: what.clone(),
+                command: true,
+                owner: None,
+            });
+        }
+        let taken = self.seated(kit, ending);
+        if left.is_some() {
+            self.background.retain(|t| t.id != UNLISTED);
+        }
+        taken
+    }
+
+    fn seated(&mut self, kit: &mut Kit, ending: bool) -> Result<bool, String> {
         let idle = self.idle();
         let turning = !ending && self.proc.is_some() && self.working;
         let busy = turning || (self.proc.is_some() && !self.background.is_empty());
@@ -1021,13 +1053,22 @@ impl Sdk {
     /// nothing that would end with it.
     fn follow_model(&mut self, kit: &Kit) {
         let model = self.args.iter().position(|a| a == "--model");
-        if self.idle()
-            && let Some(given) = model.and_then(|at| self.args.get_mut(at + 1))
-            && let Some(now) = kit.args.option("model").filter(|now| *given != **now)
+        let Some(at) = model.map(|at| at + 1).filter(|at| *at < self.args.len()) else {
+            return;
+        };
+        let rests = |s: &Self| s.proc.is_none() || (s.idle() && Self::left(kit).is_none());
+        if let Some(now) = kit.args.option("model")
+            && self.args[at] != now
+            && rests(self)
         {
-            *given = now.into();
+            self.args[at] = now.into();
             self.proc = None;
         }
+    }
+
+    /// What runs below Claude that it does not tell of, in words.
+    fn left(kit: &Kit) -> Option<String> {
+        Runs::default().still(kit.left_running(bridged(kit), |_| false))
     }
 
     fn revive_here(&mut self, kit: &mut Kit) -> Result<(), String> {

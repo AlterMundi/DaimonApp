@@ -283,7 +283,13 @@ class AppServer:
                 self.native.record['identity'] = p.get('developerInstructions')
                 self.native.save()
                 self.save()
-                self.ok(msg, {'thread': {'id': t['id']}, 'cwd': self.cwd, 'model': 'fixture'})
+                said = {'cwd': self.cwd}
+                if (self.state / 'no-cwd').exists():  # a test fault: it does not say where
+                    said = {}
+                elif cwd.endswith('#gone'):  # it is elsewhere, and neither is there any more
+                    os.rmdir(cwd)
+                    said = {'cwd': f'{cwd}-before'}
+                self.ok(msg, {'thread': {'id': t['id']}, **said, 'model': 'fixture'})
             elif method == 'turn/start':
                 # What the model is told (`told`): the first instructions stay
                 # on a resume, and a context is added when it changed.

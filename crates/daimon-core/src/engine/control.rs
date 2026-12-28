@@ -2863,7 +2863,8 @@ impl Core {
                 s.relocating_to = Some(workspace.clone());
                 core.put_session(s);
             }
-            if core.link(&sid).opened {
+            if let Some(link) = core.links.get_mut(&sid).filter(|l| l.opened) {
+                link.not_moved = None;
                 core.send(&sid, Request::Relocate { workspace });
             }
             Ok(())
@@ -2901,7 +2902,8 @@ impl Core {
 
     /// The harness was given what came after the move and said nothing of it,
     /// as an earlier adapter does where it was not confirmed. That is no yes
-    /// and no no: another worker opens the session where it last was.
+    /// and no no: another worker opens the session where it last was, once
+    /// this one may be ended, and nothing is served until then.
     pub(crate) fn move_unanswered(&mut self, sid: &SessionId) {
         let Some(mut s) = self.state.sessions.get(sid).cloned() else {
             return;
@@ -2916,7 +2918,7 @@ impl Core {
         };
         self.put_session(s);
         self.did_not_open(sid, &why);
-        self.end_worker(sid);
+        self.fence(sid, FenceReason::OpenFailed { reason: why });
     }
 
     /// The session stays where it was: its conversation keeps its workspace

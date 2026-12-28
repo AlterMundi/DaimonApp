@@ -104,6 +104,8 @@ struct Codex {
     gives_subagents: bool,
     /// The thread was resumed, so it keeps the standing identity it has.
     resumed: bool,
+    /// The thread is being opened elsewhere: only its `cwd` confirms that.
+    moves: bool,
     /// Where Codex keeps the thread's rollout (`thread.path`), once known.
     rollout: Option<String>,
     /// The standing text replaced the base instructions (identity first), on
@@ -1180,11 +1182,17 @@ impl Codex {
         let r = r?;
         // It names where the thread works: one that its app-server had open
         // already stays where it was, whatever was asked (0.177.4, 0.180.0).
-        if let Some(at) = r["cwd"].as_str()
-            && at != cwd
-            && Path::new(at).canonicalize().ok() != Path::new(cwd).canonicalize().ok()
-        {
-            let why = format!("Codex has the session in {at}, not in {cwd}");
+        // Of a move that is asked for, only this confirms it.
+        let real = |p: &str| Path::new(p).canonicalize().ok();
+        let why = match r["cwd"].as_str() {
+            Some(at) if at == cwd => None,
+            Some(at) if real(at) != real(cwd) || (self.moves && real(at).is_none()) => {
+                Some(format!("Codex has the session in {at}, not in {cwd}"))
+            }
+            None if self.moves => Some("Codex does not say where it has the session".into()),
+            _ => None,
+        };
+        if let Some(why) = why {
             return Err(json!({ "message": why }));
         }
         self.resumed = true;
@@ -1508,12 +1516,14 @@ impl Backend for Codex {
         if !PathBuf::from(workspace).is_dir() {
             return Err(format!("{workspace} is not a directory").into());
         }
-        self.runs(kit).at_rest()?;
         // Another app-server opens the thread there, with that directory's
         // own configuration, as when the session opens.
         let old = std::mem::replace(&mut self.workspace, PathBuf::from(workspace));
         self.shutdown(kit);
-        self.revive(kit).map_err(|why| {
+        self.moves = true;
+        let there = self.revive(kit);
+        self.moves = false;
+        there.map_err(|why| {
             self.kill(kit);
             self.workspace = old;
             Unmoved::from_open(why, START, self.revive(kit))

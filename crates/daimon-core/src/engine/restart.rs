@@ -1,19 +1,22 @@
 //! A worker's restart at rest, for what only a new worker takes: a model or
 //! an effort that a person chose (#1825). The next worker resumes the same
-//! native session, so nothing is replayed or lost.
+//! native session, so nothing is replayed or lost. A project's conversation
+//! follows its parent to another directory in the same way.
 
 use super::Core;
+use super::crossing::{End, SILENT};
 use crate::error::CoreError;
 use crate::ids::{ConversationId, SessionId, Timestamp};
-use crate::model::SessionState;
+use crate::model::{FenceReason, SessionState};
 
 impl Core {
     /// Asks for the conversation's worker to be replaced once it is at rest:
-    /// before its next turn, unless its harness has work of its own in the
-    /// background, whose process or result would be lost. That holds back the
-    /// restart and no message: turns run on the present worker meanwhile.
-    /// Returns what it waits for. Not stored: after a restart of the entry
-    /// every worker is a new one.
+    /// before its next turn, unless its harness has work of its own, whose
+    /// process or result would be lost ([`Core::may_end`]). That holds back
+    /// the restart and no message: turns run on the present worker meanwhile.
+    /// Returns what the core itself knows that it waits for; what only the
+    /// adapter knows is told once it says so. Not stored: after a restart of
+    /// the entry every worker is a new one.
     pub fn restart_at_rest(
         &mut self,
         now: Timestamp,
@@ -31,25 +34,85 @@ impl Core {
             {
                 return Ok(None); // The next worker is a new one already.
             }
-            let waits = core.restart_waits(conversation, &sid);
-            core.restarts.insert(sid);
+            let waits = core.known_to_run(conversation, &sid);
+            if let Some(link) = core.links.get_mut(&sid) {
+                link.end_rest = None; // What it said before is not of now.
+            }
+            core.restarts.insert(sid, waits.is_some());
             Ok(waits)
         })
     }
 
-    /// Ends the worker that was to be replaced, before a turn starts on it.
-    /// True where it did.
-    pub(crate) fn restart_due(&mut self, id: &ConversationId, sid: &SessionId) -> bool {
-        if !self.restarts.contains(sid) || self.restart_waits(id, sid).is_some() {
+    /// Ends the worker that is to be replaced, before a turn starts on it.
+    /// True where it takes nothing now: it ends, or may still say that it
+    /// rests.
+    pub(crate) fn restart_first(&mut self, id: &ConversationId, sid: &SessionId) -> bool {
+        let Some(told) = self.restarts.get(sid).copied() else {
             return false;
+        };
+        match self.may_end(id, sid) {
+            End::Now => self.end_worker(sid), // `worker_gone` forgets the restart.
+            End::Asked => {}
+            End::Waits => {
+                self.tell_what_holds(id, sid, told);
+                return false;
+            }
         }
-        self.end_worker(sid); // `worker_gone` forgets the restart.
         true
     }
 
-    /// What a restart waits for, in words for a person: a turn, or a task of
-    /// the harness that has not ended or whose end the model was not told.
-    pub(crate) fn restart_waits(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
+    /// Its worker goes on, for what it runs or for want of its adapter's word.
+    /// The person who chose something is told that once. A session that serves
+    /// nothing meanwhile counts as one that does not open, so that it is seen:
+    /// one that is fenced, and a project's whose adapter says nothing.
+    fn tell_what_holds(&mut self, id: &ConversationId, sid: &SessionId, told: bool) {
+        let Some(why) = self.end_waits(id) else {
+            return;
+        };
+        let Some(session) = self.state.sessions.get(sid) else {
+            return;
+        };
+        let fenced = matches!(session.state, SessionState::Fenced { .. });
+        if fenced || (self.away(session) && why.starts_with(SILENT)) {
+            let failure = self.failures.get(sid);
+            if failure.is_none_or(|f| f.retry_at.is_none()) {
+                let reason =
+                    format!("its harness is to start again first, and is not ended: {why}");
+                self.did_not_open(sid, &reason);
+            }
+        } else if !told && !self.state.is_child(id) {
+            let told = self.notice_home(
+                id,
+                Vec::new(),
+                format!(
+                    "What you chose needs a new start of the harness, which waits for this: {why}. Until then turns run as before."
+                ),
+            );
+            self.restarts.insert(sid.clone(), told);
+        }
+    }
+
+    /// A session that is shut, and whose worker once opened it, opens again
+    /// with another, once this one may be ended.
+    pub(crate) fn restart_shut(&mut self, id: &ConversationId, sid: &SessionId) {
+        let shut = (self.state.sessions.get(sid)).is_some_and(|s| {
+            matches!(
+                &s.state,
+                SessionState::Fenced {
+                    reason: FenceReason::OpenFailed { .. }
+                }
+            )
+        });
+        let link = self.link(sid);
+        if shut && link.opened && link.leaving().is_none() && !self.stopped(id) {
+            self.restart_first(id, sid);
+        }
+    }
+
+    /// What the core itself knows to run, in words for a person: a turn, or a
+    /// task of the harness that has not ended or whose end the model was not
+    /// told. Nothing known is no rest: only the adapter says that.
+    pub(crate) fn known_to_run(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
         if self.live_turn_of(id).is_some() {
             return Some("the turn that runs now".into());
         }

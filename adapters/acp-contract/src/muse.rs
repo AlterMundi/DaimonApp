@@ -1003,6 +1003,7 @@ impl Backend for Muse {
             && !command
             && log::prompt_tokens(&self.log) >= most
             && self.at_rest(kit)
+            && (self.runs(kit).still(kit.left_running(false, |_| false))).is_none()
         {
             self.renew(kit)?;
         }

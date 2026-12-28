@@ -336,8 +336,14 @@ def dies_in_a_move(another, p):
     there.mkdir()
     before = p.prompts(p.pin(native), native)
     places = p.seat(p.pin(native)) / 'projects'
-    w.send({'op': 'relocate', 'workspace': str(there)})
-    until('the history did not move', lambda: list(places.glob(f'*there-silent/{native}.jsonl')), 20)
+    move = {'op': 'relocate', 'workspace': str(there)}
+    w.send(move)
+
+    def left():
+        if w.wait('relocate_failed', 0.05):  # Claude was not idle yet
+            w.send(move)
+        return list(places.glob(f'*there-silent/{native}.jsonl'))
+    until('the history did not move', left, 20)
     w.p.kill()
     w.p.wait()
     w = p.worker(native)

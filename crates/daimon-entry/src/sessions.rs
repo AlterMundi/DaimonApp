@@ -298,8 +298,10 @@ fn settled(config: &str, to: &Value, mut said: String) -> Result<String, (i32, S
                 Ok(said)
             } else {
                 let mut all = now["sessions"].as_array().into_iter().flatten();
-                let shut = all.any(|s| s["current"] == true && s["state"] == "fenced");
-                let shut = if shut {
+                let current = all.find(|s| s["current"] == true);
+                let why = current.and_then(|s| s["not_moved"].as_str());
+                let why = why.map_or_else(String::new, |w| format!(" ({w})"));
+                let shut = if current.is_some_and(|s| s["state"] == "fenced") {
                     ", and does not open there now: it is tried again by itself"
                 } else {
                     ""
@@ -307,7 +309,7 @@ fn settled(config: &str, to: &Value, mut said: String) -> Result<String, (i32, S
                 Err((
                     1,
                     format!(
-                        "the harness did not take it: the session stays in {}{shut}",
+                        "the harness did not take it{why}: the session stays in {}{shut}",
                         now["workspace"]
                     ),
                 ))

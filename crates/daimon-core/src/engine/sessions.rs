@@ -38,6 +38,9 @@ pub struct SessionView {
     pub turns: usize,
     /// It can be bound now, the conversation being at rest.
     pub bindable: bool,
+    /// Why its last move was not made, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_moved: Option<String>,
 }
 
 impl Core {
@@ -68,6 +71,7 @@ impl Core {
                 current: conv.session.as_ref() == Some(&s.id),
                 turns: turns(s),
                 bindable: self.bindable(conversation, &s.id).is_ok(),
+                not_moved: self.links.get(&s.id).and_then(|l| l.not_moved.clone()),
             })
             .collect())
     }

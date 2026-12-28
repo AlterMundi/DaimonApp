@@ -26,16 +26,26 @@ pub struct Runs {
 }
 
 impl Runs {
-    /// For a move that ends the harness's process: nothing of it is lost.
-    ///
-    /// # Errors
-    ///
-    /// What still runs, in words for a person.
-    pub fn at_rest(self) -> Result<(), String> {
-        let background = (!self.background.is_empty()).then(|| self.background.join("; "));
-        match self.works.or(background) {
-            Some(runs) => Err(format!("a move would end what still runs: {runs}")),
-            None => Ok(()),
+    /// What the end of the harness's process would cut, in words for a
+    /// person: this, and what runs below it, which it need not know of
+    /// (`left`, of [`Kit::left_running`]). Whoever ends a process that it
+    /// need not end asks this first.
+    #[must_use]
+    pub fn still(self, left: std::io::Result<Vec<String>>) -> Option<String> {
+        if self.works.is_some() {
+            return self.works;
+        }
+        let found = match left {
+            Ok(found) if found.is_empty() => None,
+            Ok(found) => Some(format!("processes of the harness: {}", found.join(", "))),
+            Err(e) => Some(format!("its processes cannot be seen: {e}")),
+        };
+        // Both: a task may stay listed for one that is not.
+        let listed = !self.background.is_empty();
+        let tasks = listed.then(|| format!("background work: {}", self.background.join("; ")));
+        match (tasks, found) {
+            (Some(tasks), Some(found)) => Some(format!("{tasks}; {found}")),
+            (tasks, found) => tasks.or(found),
         }
     }
 }

@@ -520,7 +520,11 @@ impl Acp {
         // What a failed turn left is only in doubt: that keeps no account.
         let at_work = self.outside.is_some()
             || !self.own_daemons.is_empty()
-            || self.left.iter().any(|l| !l.daemons.is_empty());
+            || self.left.iter().any(|l| !l.daemons.is_empty())
+            || self.proc.is_some()
+                && Runs::default()
+                    .still(kit.left_running(false, |_| false))
+                    .is_some();
         match accounts.take(&kit.args, model, self.proc.is_some() && at_work) {
             Ok((home, moved)) => {
                 kit.native_home = Some(home);
@@ -1108,7 +1112,6 @@ impl Backend for Acp {
         if !self.can_load {
             return refused("the agent cannot load its session in another workspace");
         }
-        self.runs(kit).at_rest()?;
         // Another process loads the session there, as when it opens: the
         // answer does not say where one works that was open already.
         let old = std::mem::replace(&mut self.workspace, PathBuf::from(workspace));

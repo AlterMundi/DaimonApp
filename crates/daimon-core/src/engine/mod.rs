@@ -642,15 +642,15 @@ pub(crate) struct Link {
     /// The last it said is that its session did not move: that it does not
     /// open after that is said of where it was.
     pub unmoved: bool,
+    /// Why the last move that it was asked for was not made.
+    pub not_moved: Option<String>,
     /// It was started then, anew or with the session it had: its next prompt
     /// carries the owner's files as they are when it is prepared.
     pub began: Option<(crate::model::RestoreCause, Timestamp)>,
     /// It was asked whether its harness rests, to cross to another release.
     pub rest: Option<crossing::Rest>,
-    /// The same, to end one that had nothing to do for some time.
-    pub idle_rest: Option<crossing::Rest>,
-    /// The same, to open another session of its conversation.
-    pub change_rest: Option<crossing::Rest>,
+    /// The same, to end it for something else ([`Core::may_end`]).
+    pub end_rest: Option<crossing::Rest>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.
@@ -745,9 +745,9 @@ pub struct Core {
     /// Sessions whose worker a Stop ended: the resume starts another (not
     /// stored: a core that opens starts them all).
     pub(crate) ended_by_stop: BTreeSet<SessionId>,
-    /// Sessions whose worker is to be replaced at rest (not stored:
-    /// [`Core::restart_at_rest`]).
-    pub(crate) restarts: BTreeSet<SessionId>,
+    /// Sessions whose worker is to be replaced at rest, and whether their
+    /// person knows what holds that (not stored: [`Core::restart_at_rest`]).
+    pub(crate) restarts: BTreeMap<SessionId, bool>,
     /// The number of the last Stop an adapter was asked for (not stored: no
     /// worker outlives the core that asked it).
     pub(crate) halt_order: u64,
@@ -1087,7 +1087,7 @@ impl Core {
             left: BTreeSet::new(),
             found: BTreeMap::new(),
             ended_by_stop: BTreeSet::new(),
-            restarts: BTreeSet::new(),
+            restarts: BTreeMap::new(),
             halt_order: 0,
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),

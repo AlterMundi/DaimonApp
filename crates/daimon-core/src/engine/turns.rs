@@ -289,6 +289,9 @@ impl Core {
             AdapterEvent::Relocated { workspace } => self.on_relocated(sid, workspace),
             AdapterEvent::RelocateFailed { workspace, reason } => {
                 if workspace.is_none_or(|w| session.relocating_to.as_ref() == Some(&w)) {
+                    if let Some(link) = self.links.get_mut(sid) {
+                        link.not_moved = Some(reason.clone());
+                    }
                     self.not_moved(session, &reason);
                 }
             }
@@ -1671,7 +1674,11 @@ impl Core {
             && !c.told_closed
             && let ways = project(&c.id).map_or_else(
                 || "what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session.".into(),
-                |p| format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only."),
+                |p| if self.restarts.contains_key(sid) {
+                    "what is asked about it waits, and I keep asking. Nothing ends that harness by itself.".into()
+                } else {
+                    format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only.")
+                },
             )
             && self.notice_home(
                 &c.id,
@@ -1742,23 +1749,18 @@ impl Core {
 
     /// Tries one session that did not open again, keeping its back-off count.
     pub(crate) fn retry_open(&mut self, sid: &SessionId) {
-        // One that is open away from its parent loses nothing that it runs.
-        let away = (self.state.sessions.get(sid))
-            .filter(|s| self.link(sid).opened && self.away(s))
-            .map(|s| s.conversation.clone());
-        let waits = away.is_some_and(|id| self.restart_waits(&id, sid).is_some());
-        let count = self.failures.get(sid).map_or(0, |f| f.count);
-        let later = waits.then(|| self.now.plus(self.backoff(count)));
         if let Some(f) = self.failures.get_mut(sid) {
-            f.retry_at = later;
+            f.retry_at = None;
         }
-        if waits {
-            return;
-        }
-        if self.links.contains_key(sid) {
-            self.end_worker(sid);
-        } else {
-            self.start_worker(sid);
+        match self.links.get(sid) {
+            // Its harness may run something: it ends as any other that is
+            // replaced, at rest.
+            Some(link) if link.opened => {
+                self.restarts.entry(sid.clone()).or_insert(true);
+            }
+            // It was given nothing.
+            Some(_) => self.end_worker(sid),
+            None => self.start_worker(sid),
         }
     }
 
@@ -1781,7 +1783,7 @@ impl Core {
 
     /// The worker of a session is gone. `restart`: start another.
     pub(crate) fn worker_gone(&mut self, sid: &SessionId, restart: bool) {
-        let replaced = self.restarts.remove(sid);
+        let replaced = self.restarts.remove(sid).is_some();
         let link = self.links.remove(sid).unwrap_or_default();
         let Some(mut session) = self.state.sessions.get(sid).cloned() else {
             return;

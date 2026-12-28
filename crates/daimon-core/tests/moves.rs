@@ -80,6 +80,10 @@ enum Op {
     Ends(usize),
     /// It has a task in the background, or none any more.
     Works(usize, bool),
+    /// Or one that only its adapter knows of, when it is asked.
+    Terminal(usize, bool),
+    /// Its adapter does not say whether it rests, or does again.
+    Mute(usize, bool),
     Dies(usize),
     Configures(usize),
     Waits(u16),
@@ -92,12 +96,12 @@ struct Worker {
     /// Where its harness really is.
     at: String,
     opened: bool,
-    /// It said nothing of a move: nobody knows where it is.
-    silent: bool,
     /// It said that its session does not open.
     shut: bool,
     turn: Option<TurnId>,
     works: bool,
+    terminal: bool,
+    mute: bool,
 }
 
 struct World {
@@ -225,13 +229,14 @@ impl World {
                     workspace: Some(workspace.clone()),
                 };
                 match how {
+                    // No adapter moves what works.
+                    _ if worker.works || worker.terminal => self.event(sid, failed),
                     Move::Done => {
                         worker.at.clone_from(&workspace);
                         self.event(sid, AdapterEvent::Relocated { workspace });
                     }
                     Move::Refused => self.event(sid, failed),
                     Move::Silent(moved) => {
-                        worker.silent = true;
                         if moved {
                             worker.at = workspace;
                         }
@@ -280,8 +285,11 @@ impl World {
                 self.outcome(sid, &turn, cut);
             }
             Request::Rest => {
-                let runs = worker.works.then(|| "a task".into());
-                self.event(sid, AdapterEvent::Rests { runs });
+                let runs = worker.works || worker.terminal || worker.turn.is_some();
+                let runs = runs.then(|| "a task".into());
+                if !worker.mute {
+                    self.event(sid, AdapterEvent::Rests { runs });
+                }
             }
             _ => {}
         }
@@ -360,6 +368,17 @@ impl World {
                     },
                 );
             }
+            Op::Terminal(n, on) | Op::Mute(n, on) => {
+                let Some(sid) = self.session(n) else { return };
+                let going = self.s.ended.contains(&sid);
+                let worker = self.workers.get_mut(&sid);
+                if let Some(worker) = worker.filter(|w| w.opened && !w.shut && !going) {
+                    match op {
+                        Op::Mute(..) => worker.mute = on,
+                        _ => worker.terminal = on,
+                    }
+                }
+            }
             Op::Dies(n) => {
                 if let Some(sid) = self.session(n) {
                     self.dies(&sid);
@@ -378,14 +397,14 @@ impl World {
             }
         }
         self.deliver();
-        // A task in the background is ended by nobody but its harness, unless
-        // the session is not known to be anywhere.
+        // What a harness runs is ended by nobody but itself, whether the core
+        // knows of it or not.
         for sid in &self.s.ended {
             let works = self
                 .workers
                 .get(sid)
-                .is_some_and(|w| w.works && !w.shut && !w.silent);
-            assert!(!works, "{sid} was ended with a task in the background");
+                .is_some_and(|w| w.works || w.terminal || w.turn.is_some());
+            assert!(!works, "{sid} was ended while it ran something");
         }
         assert!(self.s.core.indexes_consistent());
     }
@@ -395,6 +414,8 @@ impl World {
     fn rest(&mut self) {
         for n in 0..2 {
             self.step(Op::Works(n, false));
+            self.step(Op::Terminal(n, false));
+            self.step(Op::Mute(n, false));
         }
         for _ in 0..400 {
             for n in 0..2 {
@@ -426,7 +447,7 @@ impl World {
                 // Nothing was said of the last move: the next turn finds out.
                 self.step(Op::Says);
             }
-            self.step(Op::Waits(2_000));
+            self.step(Op::Waits(5_000));
         }
         let left: Vec<_> = self.s.obs().originals;
         let left: Vec<_> = (left.iter()).filter(|v| !v.phase.is_terminal()).collect();
@@ -506,6 +527,11 @@ fn every_answer_to_a_move_crossed_with_what_else_happens() {
             vec![Op::Works(n, true)],        // a task
             vec![Op::Works(n, true), write], // and work after it
             vec![Op::Works(n, true), write, does, does],
+            vec![Op::Terminal(n, true)],
+            vec![Op::Terminal(n, true), write, Op::Waits(20_000)],
+            vec![Op::Terminal(n, true), Op::Configures(n), write],
+            vec![Op::Mute(n, true), write, Op::Waits(20_000)],
+            vec![Op::Mute(n, true), Op::Configures(n), write],
             vec![Op::Dies(n)],
             vec![Op::Dies(n), write, does],
             vec![Op::Configures(n), write],
@@ -583,6 +609,8 @@ fn op() -> impl Strategy<Value = Op> {
         12 => (0..2usize, how).prop_map(|(n, how)| Op::Does(n, how)),
         3 => (0..2usize).prop_map(Op::Ends),
         2 => (0..2usize, any::<bool>()).prop_map(|(n, on)| Op::Works(n, on)),
+        2 => (0..2usize, any::<bool>()).prop_map(|(n, on)| Op::Terminal(n, on)),
+        1 => (0..2usize, any::<bool>()).prop_map(|(n, on)| Op::Mute(n, on)),
         1 => (0..2usize).prop_map(Op::Dies),
         1 => (0..2usize).prop_map(Op::Configures),
         2 => (0u16..20_000).prop_map(Op::Waits),

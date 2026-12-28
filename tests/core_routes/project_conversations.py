@@ -33,6 +33,9 @@ C11. `rollback-check` names the commission that keeps an earlier release from
 C12. `cd` moves the main conversation, and a project's goes after it.
 C13. a project's whose harness does not confirm that it follows makes no ruling
     in the old directory: it is tried again, and answers from the new one.
+C14. a project's harness runs a command that only its adapter knows of when the
+    main conversation moves: it is not ended, what is asked waits and says for
+    what, and it follows after it, in the same session.
 
 usage: project_conversations.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -505,6 +508,26 @@ def followed_on_each():
         followed(route)
 
 
+def with_a_command():
+    with entries(('Judge*', 'codex'), ('Alpha', BOTH[1])) as (_, judge, alpha):
+        ask(alpha, 'Judge', 'alpha-net', 'background=30000+wake=turn+wake_text=Built+reply=First')
+        back(alpha, 'First')
+        rest(judge)
+        session, there = of(judge, 'alpha-net')['id'], judge.root / 'there'
+        there.mkdir()
+        done = subprocess.run([str(BIN / 'daimon-entry'), 'cd', str(judge.root / 'entry.json'), str(there)],
+                              capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, done
+        ask(alpha, 'Judge', 'alpha-net', 'reply=Second')
+        wait('what it waits for', lambda: 'sleep 600' in (views(judge)['alpha-net'].get('waits_for') or ''))
+        own = lambda: ' '.join(p.read_text() for p in judge.root.rglob('own-turns'))  # noqa: E731
+        assert not own() and not returns(alpha, 'Second'), 'the command ended too early: this shows nothing'
+        wait('what the command brings', lambda: 'said' in own(), 60)
+        wait('the answer', lambda: returns(alpha, 'Second'), 90)
+        r = of(judge, 'alpha-net')
+        assert r['id'] == session and r['workspace'] == str(there) and 'reply=First' in '\n'.join(texts(r)), r
+
+
 def stopped_on_each():
     for route in BOTH:
         stopped(route)
@@ -558,4 +581,5 @@ if __name__ == '__main__':
          ('C10 a first project waits for what is open, and is for good', configured_on_each),
          ('C11 a person closes what holds the way back, and who asked reads why', closed_on_each),
          ("C12 the main conversation moves and the projects' go after it", moved_on_each),
-         ("C13 a project's that does not follow serves nothing from the old directory", followed_on_each)])
+         ("C13 a project's that does not follow serves nothing from the old directory", followed_on_each),
+         ("C14 a command that only the adapter knows of holds a project's move", with_a_command)])

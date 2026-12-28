@@ -3059,6 +3059,10 @@ impl<B: Backend> Driver<B> {
     }
 
     fn relocated(&mut self, workspace: &str) -> Result<(), Unmoved> {
+        if let Some(runs) = self.still_runs() {
+            // Nothing was closed: the session is where it was.
+            return Err(format!("a move would end what still runs: {runs}").into());
+        }
         let moved = self.b.relocate(&mut self.kit, workspace);
         self.read_by_nobody();
         moved

@@ -462,6 +462,7 @@ impl Core {
             return;
         };
         self.wake_child(&conv, &session);
+        self.restart_shut(id, &sid);
         if !self.ensure_open(&conv, &session) {
             return;
         }
@@ -489,14 +490,14 @@ impl Core {
             return; // The harness is let go first (`free_for_person`).
         }
         // Another session waits for what the harness runs, and this one serves.
-        let changes = self.changes(&conv) && self.change_waits(id).is_none();
+        let changes = self.changes(&conv) && self.end_waits(id).is_none();
         // A project's goes to where its parent is with its next worker, once
         // it is at rest: until then its work waits, and nothing it runs ends.
         let away = self.away(&session) && self.moving(&sid).is_none();
         if away {
-            self.restarts.insert(sid.clone());
+            self.restarts.entry(sid.clone()).or_insert(true);
         }
-        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) || changes || away {
+        if self.held(&conv.id, &sid) || self.restart_first(id, &sid) || changes || away {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {

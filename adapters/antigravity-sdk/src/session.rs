@@ -464,11 +464,10 @@ impl Session {
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.refusal = None;
         // A newer model, once nothing runs: a new process ends its tasks.
-        let runs = self.runs();
         let wanted = Self::option(kit, "model").unwrap_or(config::DEFAULT_MODEL);
-        if runs.works.is_none()
-            && runs.background.is_empty()
-            && wanted != self.model
+        let rests = || self.runs().still(kit.left_running(true, |_| false));
+        if wanted != self.model
+            && rests().is_none()
             && let Some(mut p) = self.proc.take()
         {
             p.finish(2_000);
