@@ -6,7 +6,7 @@ use std::time::Duration;
 use daimon_core::contract::{
     Capabilities, ControllerOp, ControllerRefusal, ControllerReply, DURING_TURN, InterruptSupport,
 };
-use daimon_core::ids::{ConversationId, HarnessName, HumanId, Timestamp};
+use daimon_core::ids::{ConversationId, HarnessName, HumanId, OriginalId, Timestamp};
 use daimon_core::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, DeliveryKind, Embodiment,
     GoalStatus, HoldScope, InputKind, ResolveAction, Surface, TurnResult,
@@ -356,6 +356,73 @@ fn uncertain_after_crash(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome 
     Ok(())
 }
 
+/// Waits for the recorded result of a turn of this original that was refused
+/// before work. That it is retained lasts only until its retry, which can
+/// begin before anybody looks.
+fn wait_refused(x: &mut Ctx, id: &OriginalId) -> Outcome {
+    x.wait("refused before work", Duration::from_secs(10), |o| {
+        o.turns.iter().any(|t| {
+            t.originals.contains(id)
+                && matches!(t.result, Some(TurnResult::RefusedBeforeWork { .. }))
+        })
+    })
+}
+
+/// The recorded phases and attempts of an original that was refused once: it
+/// was retained, then sent once more, and never uncertain.
+fn retained_then_sent_once(x: &mut Ctx, id: &OriginalId) -> Outcome {
+    let events = x
+        .core()
+        .store()
+        .events_after(0, 100_000)
+        .map_err(|e| e.to_string())?;
+    let phases: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match &e.kind {
+            daimon_core::events::EventKind::PhaseChanged { original, phase } if original == id => {
+                Some(phase.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let retained = phases.iter().filter(|p| **p == "retained_unsent").count();
+    ensure!(
+        retained == 1
+            && phases.last() == Some(&"settled")
+            && phases
+                .iter()
+                .all(|p| matches!(*p, "queued" | "in_flight" | "retained_unsent" | "settled")),
+        "not retained once and then settled: {phases:?}"
+    );
+    let o = x.obs();
+    let refused: Vec<_> = o
+        .turns
+        .iter()
+        .filter(|t| {
+            t.originals.contains(id)
+                && matches!(t.result, Some(TurnResult::RefusedBeforeWork { .. }))
+        })
+        .map(|t| &t.id)
+        .collect();
+    let view = x.original(id);
+    let (first, last) = (view.attempts.first(), view.attempts.last());
+    ensure!(
+        refused.len() == 1
+            && first.is_some_and(|a| a.turn == *refused[0] && a.state == AttemptState::NotSent)
+            && last.is_some_and(|a| a.state == AttemptState::Incorporated)
+            && view
+                .attempts
+                .iter()
+                .filter(|a| a.state != AttemptState::NotSent)
+                .count()
+                == 1,
+        "not refused and then sent once: {:?}",
+        view.attempts
+    );
+    ensure!(view.answers == 1, "answers {}", view.answers);
+    Ok(())
+}
+
 fn quota_refused(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let before = x
@@ -365,14 +432,8 @@ fn quota_refused(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .find(|c| c.id.as_str() == "c1")
         .map(|c| (c.harness.clone(), c.revision, c.session.clone()));
     let id = x.say("c1", "Needs quota [fixture:quota_once]")?;
-    x.wait_outcome(&id, "retained_unsent")?;
+    wait_refused(&mut x, &id)?;
     let o = x.obs();
-    ensure!(
-        o.turns
-            .iter()
-            .any(|t| matches!(t.result, Some(TurnResult::RefusedBeforeWork { .. }))),
-        "no refused_before_work result"
-    );
     ensure!(
         o.deliveries
             .iter()
@@ -390,7 +451,7 @@ fn quota_refused(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         before == after,
         "provider or session changed: {before:?} -> {after:?}"
     );
-    ensure!(x.original(&id).answers == 1, "answers");
+    retained_then_sent_once(&mut x, &id)?;
     // The refusal is proven before work: either the prompt never reached
     // the harness (an adapter that knows the quota at prepare, like the
     // reference), or the harness refused it before any work and the core
@@ -434,28 +495,21 @@ fn quota_after_work(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
 fn retained_unsent(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let id = x.say("c1", "Busy first [fixture:busy_once]")?;
-    x.wait_outcome(&id, "retained_unsent")?;
+    wait_refused(&mut x, &id)?;
     // A worker that goes away now must not relabel the proven fact (F10).
-    let sid = x
-        .obs()
-        .conversations
-        .iter()
-        .find(|c| c.id.as_str() == "c1")
-        .and_then(|c| c.session.clone())
-        .ok_or("session")?;
-    x.host().crash_worker(&sid);
-    x.idle(150)?;
-    let phase = x.original(&id).outcome;
-    ensure!(
-        phase == "retained_unsent"
-            || phase == "settled"
-            || phase == "in_flight"
-            || phase == "queued",
-        "relabeled to {phase}"
-    );
+    // Once its retry is under way, that would cut the retry instead.
+    if x.original(&id).outcome == "retained_unsent" {
+        let sid = x
+            .obs()
+            .conversations
+            .iter()
+            .find(|c| c.id.as_str() == "c1")
+            .and_then(|c| c.session.clone())
+            .ok_or("session")?;
+        x.host().crash_worker(&sid);
+    }
     x.wait_outcome(&id, "settled")?;
-    ensure!(x.original(&id).answers == 1, "answers");
-    Ok(())
+    retained_then_sent_once(&mut x, &id)
 }
 
 fn restart_recovery(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
@@ -745,9 +799,9 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .find(|t| t.originals.contains(&two))
         .ok_or("turn two")?;
     ensure!(
-        t2.state == "running",
-        "the other conversation's turn was touched: {}",
-        t2.state
+        matches!(t2.result, None | Some(TurnResult::Completed { .. })),
+        "the other conversation's turn was touched: {:?}",
+        t2.result
     );
     // Once the harness says that nothing else runs either (1.15).
     x.wait(
