@@ -95,8 +95,14 @@ pub(super) fn turn_telegram(shared: &Arc<AppShared>, local: Option<i64>) -> Tele
     })
 }
 
+/// [`owner_read`] off the async threads: it waits for the store and reads it.
+pub(super) async fn owner_view(app: &App, human: i64, args: &str) -> Result<serde_json::Value> {
+    let (app, args) = (app.clone(), args.to_owned());
+    tokio::task::spawn_blocking(move || owner_read(&app, human, &args)).await?
+}
+
 /// Read-only receiver presentation; no native/model/Telegram operation.
-pub(super) fn owner_read(app: &App, human: i64, args: &str) -> Result<serde_json::Value> {
+fn owner_read(app: &App, human: i64, args: &str) -> Result<serde_json::Value> {
     let cfg = app
         .shared
         .config

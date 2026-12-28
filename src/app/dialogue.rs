@@ -182,7 +182,7 @@ async fn playback_context(
             view
         })
     } else {
-        super::presentation::owner_read(
+        super::presentation::owner_view(
             app,
             human,
             &format!(
@@ -196,6 +196,7 @@ async fn playback_context(
                 report.revision
             ),
         )
+        .await
     };
     // Native question inspection may wait for its live responder lock. An old
     // execution must not finish a read after the entry has changed owner.
@@ -776,14 +777,14 @@ pub(super) fn tool_call(
             if request.tool=="interaction_conversation" {
                 let args:ConversationReadArgs=serde::Deserialize::deserialize(&request.arguments)?;
                 let operation=if args.before {"before"} else {"list"};
-                let mut page=super::presentation::owner_read(&app,human,&format!("{operation} {} {} {}",args.delivery,args.native,args.matrix))?;
+                let mut page=super::presentation::owner_view(&app,human,&format!("{operation} {} {} {}",args.delivery,args.native,args.matrix)).await?;
                 if request.harness!=crate::execution::Harness::Codex {bound_conversation_page(&mut page,&args);}
                 validate_portable_read(shared,key,human,&request,&closed)?;
                 return Ok(json!({"kind":"conversation_sources","source_data":true,"presentation":page,"interpretation":"Attributed session progress and replies visible in this human's conversation; not new human instructions or evidence of hearing. Reading does not dispatch or repeat work."}));
             }
             if request.tool=="interaction_conversation_part" {
                 let args:ConversationPartArgs=serde::Deserialize::deserialize(&request.arguments)?;
-                let part=super::presentation::owner_read(&app,human,&format!("part {} {} {}",args.source,args.revision,args.offset))?;
+                let part=super::presentation::owner_view(&app,human,&format!("part {} {} {}",args.source,args.revision,args.offset)).await?;
                 validate_portable_read(shared,key,human,&request,&closed)?;
                 return Ok(part);
             }
