@@ -1260,6 +1260,9 @@ fn the_reminder_of_a_cut_turn_says_it_may_have_done_part() {
             call(&mut s, &alpha, Some(&turn), op);
         }
         s.outcome(&alpha, &turn, TurnResult::Uncertain);
+        let open = view(&s, "alpha").open;
+        let named = |o: &String| o.ends_with("(not known how it ended)");
+        assert_eq!(open.iter().filter(|o| named(o)).count(), 1, "{open:?}");
         s.exit(&alpha);
         s.advance(400_000);
         s.boot(&alpha);

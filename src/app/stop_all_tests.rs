@@ -426,7 +426,7 @@ fn one_whose_release_does_not_read_it_is_told_as_not_reached() {
 /// to end it.
 #[test]
 fn what_goes_on_beside_an_answer_is_said() {
-    let (app, _db, _dir, _flag) = app(true);
+    let (mut app, _db, _dir, _flag) = app(true);
     let answers = |detail: &str| PauseAnswer {
         conversation: ConversationKey::topic(100, 8),
         name: "Topic".into(),
@@ -441,19 +441,30 @@ fn what_goes_on_beside_an_answer_is_said() {
             && text.contains("/stop in that Topic"),
         "{text}"
     );
-    // What a project of the Topic left, beside that or alone, and what is not known of it.
-    let not_said = "project beta: not known whether its harness runs something by itself";
-    for detail in [
+    // What a project of the Topic left, beside that or alone, and what is not
+    // known of it: the line claims no work where there may be none.
+    let details = [
         "project alpha: make",
         "review the docs, project alpha: make",
-        not_said,
-    ] {
-        let text = told(&app.shared, &[answers(detail)], false);
-        let line = format!(
-            "\nTheir harness also goes on there with what it had in the background (/stop in that Topic ends its subagents; a background command goes on): #Topic ({detail})."
-        );
-        assert!(text.contains(&line), "{text}");
-    }
-    let text = told(&app.shared, &[answers("")], false);
-    assert!(!text.contains("in the background"), "{text}");
+        "project beta: not known whether its harness runs something by itself",
+    ];
+    let whole = |app: &App, heading: &str| {
+        for detail in details {
+            let text = told(&app.shared, &[answers(detail)], false);
+            let line = format!("{heading}: #Topic ({detail}).");
+            assert!(text.lines().any(|l| l == line), "{text}");
+        }
+        let text = told(&app.shared, &[answers("")], false);
+        assert!(!text.contains(heading), "{text}");
+    };
+    whole(
+        &app,
+        "Background work, and what could not be confirmed (/stop in that Topic ends its subagents, not a background command)",
+    );
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::Es;
+    whole(
+        &app,
+        "Trabajo de fondo y lo que no se pudo confirmar (/stop en ese Topic termina sus subagentes, no un comando de fondo)",
+    );
 }

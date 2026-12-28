@@ -564,8 +564,8 @@ fn told_with(shared: &AppShared, all: &[PauseAnswer], silent: &Silent) -> String
     );
     let beside = on(S::Answering).filter(|a| a.said.as_ref().is_some_and(|(_, d)| !d.is_empty()));
     line(
-        "Ahí su harness sigue además con lo que tenía de fondo (/stop en ese Topic termina sus subagentes; un comando de fondo sigue)",
-        "Their harness also goes on there with what it had in the background (/stop in that Topic ends its subagents; a background command goes on)",
+        "Trabajo de fondo y lo que no se pudo confirmar (/stop en ese Topic termina sus subagentes, no un comando de fondo)",
+        "Background work, and what could not be confirmed (/stop in that Topic ends its subagents, not a background command)",
         names(beside, true),
     );
     line(
