@@ -333,6 +333,10 @@ fn waits() -> [(&'static str, String); 2] {
 /// How long the end of a native turn may follow its Stop hook.
 const NATIVE_END: Duration = Duration::from_secs(10);
 
+/// How long a Claude at rest may take to end before its history is copied: it
+/// writes its last lines.
+const LAST_LINES_MS: u64 = 2_000;
+
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
 
@@ -717,6 +721,7 @@ impl Sdk {
             workspace: &self.workspace,
             started: self.started,
             idle,
+            alive: self.proc.is_some(),
             busy,
             human: kit.from_person,
         };
@@ -728,6 +733,14 @@ impl Sdk {
         let cut_generation = &mut self.cut_generation;
         let mut outgoing = None;
         let cut = |c: &Cut| {
+            if idle {
+                // Nothing is cut. It ends by itself, so that what it writes to
+                // its history as it does goes along with the session.
+                if let Some(mut p) = proc.take() {
+                    p.finish(LAST_LINES_MS);
+                }
+                return Ok(());
+            }
             // What ran is kept on the disk first, from the list of background
             // tasks Claude gave (#1798), each as not settled yet: the new
             // Claude is told of it whenever it starts, by this worker or the

@@ -866,8 +866,20 @@ class Sdk(Harness):
             self.emit({'type': 'assistant', 'error': 'rate_limit', 'parent_tool_use_id': None,
                        'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': 'Claude AI usage limit reached'}]}})
             self.result(subtype='success', is_error=True, api_error_status=429, result='limit')
+            if (self.state / 'closes').exists():
+                threading.Thread(target=self.closing_lines, daemon=True).start()
         else:
             self.result(subtype='success', is_error=True, api_error_status=529, result='Overloaded')
+
+    def closing_lines(self):
+        """With a file `closes` in the state directory: lines of its own, with
+        no work, that it writes to its history from the end of the turn until
+        its process is over (seen with 2.1.354 behind the bridge)."""
+        while True:
+            for kind in ('last-prompt', 'mode', 'cost-state'):
+                with self.transcript.open('a') as f:
+                    f.write(json.dumps({'type': kind, 'sessionId': self.session}) + '\n')
+            time.sleep(0.005)
 
     def nap(self, ms, deaf=False):
         """Its own turn works for this long; true once it is interrupted. A

@@ -322,6 +322,33 @@ def worker_dies(p):
                 os.kill(pid, signal.SIGKILL)
 
 
+def returns(p):
+    """A session goes back at once to a seat it left: Claude wrote lines of its
+    own there as it ended, and they went with it. No copy is set aside, and
+    the history has every turn."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t0', 'First'))
+    (w.state / 'closes').touch()
+    been = [p.pin(native)]
+    for n in range(4):
+        p.limit(been[-1], 600)
+        assert texts(w.run(f'm{n}', f'Move {n} [fixture:reply=Served {n}]')) == [f'Served {n}']
+        been.append(p.pin(native))
+        assert been[-1] != been[-2], been
+        (p.seat(been[-2]) / 'limit.json').unlink()
+        with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('DELETE FROM limits')
+            db.execute('DELETE FROM usage')
+    assert len(set(been)) < len(been), been
+    asked = p.prompts(been[-1], native)
+    assert all(any(f'Move {n}' in said for said in asked) for n in range(4)) and 'First' in asked[0], asked
+    assert not list(p.root.glob('pool/**/*.diverged-*')), 'a copy was set aside'
+    [now] = p.seat(been[-1]).glob(f'projects/*/{native}.jsonl')
+    for left in p.root.glob(f'pool/s?/projects/*/{native}.jsonl'):
+        assert now.read_bytes().startswith(left.read_bytes()), f'{left} has lines that the session lost'
+
+
 def every_seat(p):
     """Two seats are out and nobody knew: the third one runs it."""
     w = p.worker()
@@ -1376,6 +1403,7 @@ CHECKS = [
     ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),
+    ('a session goes back at once to a seat it left, with its whole history', returns),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
     ('a session keeps its seat, also across a restart', stays),
