@@ -1,9 +1,10 @@
 use std::io::{Read as _, Write as _};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Instant;
 
 use serde_json::json;
 
-use super::{Proxy, digest, held};
+use super::{Proxy, WAIT, digest, held};
 use daimon_adapter_kit::Args;
 
 fn args(options: &[(&str, &str)], env: &[(&str, &str)]) -> Args {
@@ -164,6 +165,52 @@ fn a_message_waits_for_what_the_proxy_says() {
             json!({ "session": "n", "textSha256": digest("hi"), "origin": origin })
         );
     }
+}
+
+/// One that listens and hangs: with its queue full, where connecting itself
+/// waits; with room in it, where nobody answers; and one that says a byte now
+/// and then. Each takes one wait in all, and neither message goes.
+#[test]
+fn one_that_hangs_cannot_be_reached_and_takes_one_wait() {
+    let dir = std::env::temp_dir().join(format!("seat-proxy-hung-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let told = |socket: &std::path::Path| {
+        let at = socket.display().to_string();
+        let env = [("ANTHROPIC_UNIX_SOCKET", &*at), URL, PLAN];
+        let proxy = Proxy::configured(&args(&[ON], &env)).unwrap().unwrap();
+        for human in [true, false] {
+            let began = Instant::now();
+            let e = proxy.announce("n", "hi", human).unwrap_err();
+            assert_eq!(e, "the seat proxy cannot be reached: timed out");
+            let took = began.elapsed();
+            assert!(took >= WAIT && took < WAIT + WAIT / 2, "{took:?}");
+        }
+    };
+    let full = dir.join("full.sock");
+    let listener = UnixListener::bind(&full).unwrap();
+    rustix::net::listen(&listener, 0).unwrap();
+    let _first = UnixStream::connect(&full).unwrap(); // the one it has room for
+    let silent = dir.join("silent.sock");
+    let _silent = UnixListener::bind(&silent).unwrap();
+    let slow = dir.join("slow.sock");
+    let drips = UnixListener::bind(&slow).unwrap();
+    std::thread::spawn(move || {
+        for line in drips.incoming() {
+            let mut line = line.unwrap();
+            for byte in b"HTTP/1.1 204" {
+                std::thread::sleep(WAIT / 4);
+                if line.write_all(&[*byte]).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    std::thread::scope(|s| {
+        for socket in [&full, &silent, &slow] {
+            s.spawn(|| told(socket));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

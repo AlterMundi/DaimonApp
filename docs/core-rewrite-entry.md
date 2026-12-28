@@ -2149,7 +2149,8 @@ as the entry starts, and so is the socket without `seat-proxy=on`.
   started and when it is sent again, and gives it again. One that would join a
   turn waits for the next. An automatic turn goes on after any answer, since
   it counts the same; with nobody behind the socket it is refused before work
-  too.
+  too. So it is with a proxy, or its bridge, that listens and hangs: connecting,
+  writing and reading have three seconds in all.
 - **No seat has quota** (429). Claude asks again for three minutes before it
   says so, as 2.1.354 was seen to do, since the proxy names no window of the
   plan. The adapter stops the turn at the first refusal, and it ends as with

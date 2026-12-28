@@ -21,13 +21,14 @@
 //!   knows. Until then it is refused before any work: the core keeps it, says
 //!   so to the person and gives it again;
 //! - an automatic turn goes also where the proxy answered something else: it
-//!   counts the same. It waits only where no proxy can be reached, since no
-//!   request of Claude's could be either.
+//!   counts the same. It waits only where no proxy can be reached, or one
+//!   that hangs says nothing in time, since no request of Claude's would be
+//!   served either.
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::Args;
 use serde_json::{Value, json};
@@ -41,7 +42,7 @@ const SUBSCRIPTION: &str = "CLAUDE_CODE_SUBSCRIPTION_TYPE";
 /// What the old engine gives in place of a credential. It is none.
 const PLACEHOLDER: &str = "seat-proxy-placeholder-not-a-credential";
 const SUBSCRIPTIONS: [&str; 4] = ["pro", "max", "team", "enterprise"];
-/// How long each step of telling the proxy may take, as in the old engine.
+/// How long telling the proxy may take in all: connecting, writing and reading.
 const WAIT: Duration = Duration::from_secs(3);
 /// How the proxy's answer begins once it has recorded what it was told.
 const RECORDED: &[u8] = b"HTTP/1.1 204";
@@ -52,9 +53,10 @@ const HELD: &str = "claude_pool_session_held";
 /// Why the proxy was not told who began a turn.
 #[derive(Debug, PartialEq, Eq)]
 enum Untold {
-    /// Nothing listens there.
+    /// Nothing listens there, or what does hangs: it took no connection, or
+    /// said nothing, within the wait.
     Unreachable(ErrorKind),
-    /// It did not confirm it: it said something else, or nothing.
+    /// It did not confirm it: it said something else, or closed the line.
     Unconfirmed,
 }
 
@@ -158,33 +160,73 @@ impl Proxy {
         let body = json!({ "session": native, "textSha256": digest(text),
                            "origin": if human { "human" } else { "automatic" } })
         .to_string();
-        let mut line =
-            UnixStream::connect(&self.socket).map_err(|e| Untold::Unreachable(e.kind()))?;
-        let mut said = Vec::new();
-        let asked = line
-            .set_read_timeout(Some(WAIT))
-            .and_then(|()| line.set_write_timeout(Some(WAIT)))
-            .and_then(|()| {
-                line.write_all(
-                    format!(
-                        "POST /daimon/turn-origin HTTP/1.1\r\nHost: localhost\r\n\
-                         Content-Type: application/json\r\nConnection: close\r\n\
-                         Content-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-            })
-            .and_then(|()| {
-                line.take(RECORDED.len() as u64)
-                    .read_to_end(&mut said)
-                    .map(|_| ())
-            });
-        match asked {
-            Ok(()) if said == RECORDED => Ok(()),
+        let request = format!(
+            "POST /daimon/turn-origin HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let until = Instant::now() + WAIT;
+        let mut line = left(until)
+            .and_then(|left| connect(&self.socket, left))
+            .map_err(|e| {
+                Untold::Unreachable(if over(&e) {
+                    ErrorKind::TimedOut
+                } else {
+                    e.kind()
+                })
+            })?;
+        match exchange(&mut line, request.as_bytes(), until) {
+            Ok(true) => Ok(()),
+            Err(e) if over(&e) => Err(Untold::Unreachable(ErrorKind::TimedOut)),
             _ => Err(Untold::Unconfirmed),
         }
     }
+}
+
+/// Connects to a socket of this host within that time. Where nobody takes
+/// connections and the queue is full, connecting waits, and a timeout set on the
+/// connected stream comes too late.
+///
+/// # Errors
+/// Nobody listens there, or the time is over (`WouldBlock`).
+fn connect(socket: &Path, within: Duration) -> std::io::Result<UnixStream> {
+    use rustix::net::{self, AddressFamily, SocketFlags, SocketType, sockopt};
+    let of = net::SocketAddrUnix::new(socket)?;
+    let (unix, stream) = (AddressFamily::UNIX, SocketType::STREAM);
+    let fd = net::socket_with(unix, stream, SocketFlags::CLOEXEC, None)?;
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(within))?;
+    net::connect(&fd, &of)?;
+    Ok(fd.into())
+}
+
+/// The time was over: a socket with a timeout says it as `WouldBlock`.
+fn over(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+/// What is left until then; an error once it is over, since no time at all
+/// would mean to wait for ever.
+fn left(until: Instant) -> std::io::Result<Duration> {
+    let left = until.saturating_duration_since(Instant::now());
+    let over = left.is_zero().then_some(ErrorKind::TimedOut);
+    over.map_or(Ok(left), |over| Err(over.into()))
+}
+
+/// Writes the request and reads the start of its answer until then: whether
+/// the proxy recorded it. A write of so few bytes is one step.
+fn exchange(line: &mut UnixStream, request: &[u8], until: Instant) -> std::io::Result<bool> {
+    line.set_write_timeout(Some(left(until)?))?;
+    line.write_all(request)?;
+    let (mut said, mut part) = (Vec::new(), [0; 64]);
+    while said.len() < RECORDED.len() {
+        line.set_read_timeout(Some(left(until)?))?;
+        match line.read(&mut part)? {
+            0 => break,
+            n => said.extend_from_slice(&part[..n]),
+        }
+    }
+    Ok(said.starts_with(RECORDED))
 }
 
 /// The proxy holds the session: the request was refused before any work, and a

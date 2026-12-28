@@ -1402,6 +1402,23 @@ def far_broken_socket():
         assert p.counted()[1] == 0, 'the person counted as automatic'
 
 
+def far_proxy_hangs():
+    """The proxy listens and takes nobody: its queue is full."""
+    with far_topic(automatic_limit=1, human_goal_limit=1) as (p, x):
+        x.say('First work')
+        wait('its answer', lambda: settled(x, 'First work'))
+        with p.hung():
+            since = time.time()
+            x.say('Second work')
+            refused_and_kept(x, 'Second work', 'harness unavailable')
+            assert time.time() - since < 10, f'told after {time.time() - since:.0f} s'
+            assert given(x, 'Second work') == 0, 'given to Claude with nobody to serve it'
+        p.up()
+        wait('it is answered', lambda: settled(x, 'Second work'), 60)
+        assert given(x, 'Second work') == p.asked('Second work') == 1, history(x)
+        assert p.counted()[1] == 0 and not x.texts('cannot confirm'), 'the person counted as automatic'
+
+
 def far_proxy_again():
     with far_topic() as (p, x):
         for n, what in enumerate(('First', 'Second', 'Third')):
@@ -1921,6 +1938,7 @@ if __name__ == '__main__':
          ("P Claude through the seat proxy: a person's turn counts as theirs and what comes by itself does not", whose_turn),
          ('P Claude through the seat proxy: with no quota the person is told once, and the message is answered once', far_without_quota),
          ('P Claude through the seat proxy: with a broken socket the message is kept, and answered once', far_broken_socket),
+         ('P Claude through the seat proxy: with one that hangs the message is kept, and answered once', far_proxy_hangs),
          ('P Claude through the seat proxy: started again between turns, it serves the same session', far_proxy_again),
          ('T Claude: a server that does not connect is told to the model each turn and shown in /status', lambda: server_down('claude-agent-sdk')),
          ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),

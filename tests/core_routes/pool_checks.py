@@ -21,6 +21,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -206,6 +207,29 @@ class Proxied(Pool):
             self.p.kill()
             self.p.wait(10)
             self.p = None
+
+    @contextlib.contextmanager
+    def hung(self, full=True):
+        """A proxy that listens and takes nobody: its queue is full, so
+        connecting itself waits; or not `full`, and nobody answers."""
+        self.down()
+        self.sock.unlink(missing_ok=True)
+        waiting = []
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(self.sock))
+            listener.listen(0 if full else 64)
+            while full:
+                waiting.append(socket.socket(socket.AF_UNIX))
+                waiting[-1].setblocking(False)
+                try:
+                    waiting[-1].connect(str(self.sock))
+                except BlockingIOError:
+                    break
+            try:
+                yield
+            finally:
+                for one in waiting:
+                    one.close()
 
     @contextlib.contextmanager
     def instead(self, handler):
@@ -1688,6 +1712,27 @@ def session_held(p):
     assert p.rows('SELECT held_at FROM breaker') == [(None,)]
 
 
+def hung_proxy(p):
+    """It listens and takes nobody. Neither message goes to Claude, and each
+    is refused within one short wait; once it answers, both are served once."""
+    w = p.worker()
+    w.opened()
+    texts(w.run('t1', 'First'))
+    for full in (True, False):
+        with p.hung(full):
+            for tid, what in (('t2', turn('t2', 'Second')), ('a2', automatic('a2', 'By itself'))):
+                began = time.time()
+                w.send(*what)
+                assert w.wait('outcome', 10, turn=tid)['result'] == UNSENT, (full, tid)
+                assert time.time() - began < 5, f'{tid} took {time.time() - began:.1f} s'
+            assert times(w, 'Second') == times(w, 'By itself') == 0, w.history()
+    p.up()
+    texts(w.run('t3', 'Second'))
+    w.send(*automatic('a3', 'By itself'))
+    texts(w.wait('outcome', 15, turn='a3')['result'])
+    assert times(w, 'Second') == times(w, 'By itself') == 1 and p.counted()[1] == 1, (w.history(), p.counted())
+
+
 def broken_socket(p):
     """Nobody behind the socket: no turn is given to Claude, and each can be
     given again; once the proxy is back the same Claude serves them once."""
@@ -1837,12 +1882,13 @@ CHECKS = [
     ('through the seat proxy: with no login that serves the turn is refused before work', seats_logged_out),
     ('through the seat proxy: a held session refuses what comes by itself, and a person ends the hold', session_held),
     ('through the seat proxy: with a broken socket nothing is given, and the same Claude goes on after', broken_socket),
+    ('through the seat proxy: with one that hangs nothing is given, and each is served once it answers', hung_proxy),
     ('through the seat proxy: a person\'s message waits where its origin is not confirmed', origin_unconfirmed),
     ('through the seat proxy: a request cut half way is uncertain, and is not given again', cut_line),
     ('the seat proxy and the local pool exclude each other', one_way_to_pay),
 ]
 
-PROXIED = (through_the_proxy, joined, without_quota, stopped_without_quota, seats_logged_out, session_held, broken_socket,
+PROXIED = (through_the_proxy, joined, without_quota, stopped_without_quota, seats_logged_out, session_held, broken_socket, hung_proxy,
            origin_unconfirmed, cut_line, one_way_to_pay)
 
 # With the pool's early moves on, as the owner's pool has them (Refactor).
