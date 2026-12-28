@@ -2128,6 +2128,272 @@ async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
     assert_eq!(spoken(None)["client"], json!({"surface": "voice"}));
 }
 
+/// A general of this engine whose transcriber works only when the person asked
+/// for a new attempt, and one clip of it that failed (#2045).
+#[cfg(unix)]
+struct FailedClip {
+    app: App,
+    _db: NamedTempFile,
+    dir: TempDir,
+    driver: FlagStore,
+    clip: std::path::PathBuf,
+    /// What the client sends for it, but `asked`.
+    request: Value,
+}
+
+#[cfg(unix)]
+impl FailedClip {
+    async fn new(profile: Option<&str>) -> Self {
+        use sha2::Digest;
+        use std::os::unix::fs::PermissionsExt;
+        let (mut app, db, dir, driver) = general_on(Engine::Old);
+        let at = |name: &str| dir.path().join(name).display().to_string();
+        let words = r#"echo '{"text":"lo que dije","final":true}'"#;
+        let file = format!(
+            r#"echo call >> '{}'
+[ "$DAIMON_VOICE_NEW_ATTEMPT" = 1 ] || {{ echo '{{"cause":"network"}}'; exit 1; }}
+[ -e '{}' ] && {{ echo '{{"cause":"quota"}}'; exit 1; }}
+{words}"#,
+            at("calls"),
+            at("fails")
+        );
+        // The reader of a live session's receipt, which comes late.
+        let late = format!("[ -e '{}' ] && {words}", at("receipt"));
+        let shell = |script: &str| json!(["/bin/sh", "-c", script, "voice"]);
+        Arc::get_mut(&mut app.shared).unwrap().config.voice = Some(
+            serde_json::from_value(json!({"transcription_command": shell(&file),
+            "transcriber_label": "fixture", "transcription_profiles": {
+                "openai": {"transcription_command": shell(&file), "transcriber_label": "file"},
+                "openai-live": {"transcription_command": ["/bin/false"],
+                    "transcriber_label": "live",
+                    "completed_transcription_command": shell(&late)}}}))
+            .unwrap(),
+        );
+        let id = uuid::Uuid::now_v7().to_string();
+        let kept = std::path::PathBuf::from(format!("{}.voice", db.path().display()));
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let clip = kept.join(&id);
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.2"])
+            .args(["-f", "wav"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::set_permissions(&clip, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let digest = format!("{:x}", sha2::Sha256::digest(std::fs::read(&clip).unwrap()));
+        let binding = page_binding(&app);
+        let mut submit =
+            json!({"binding": binding, "id": id, "audio_sha256": digest, "mime": "audio/wav"});
+        if let Some(profile) = profile {
+            submit["transcription_profile"] = json!(profile);
+        }
+        let request = json!({"binding": binding, "id": id, "again": true, "audio_sha256": digest});
+        let failed = Self {
+            app,
+            _db: db,
+            dir,
+            driver,
+            clip,
+            request,
+        };
+        failed
+            .command(format!("voice submit {submit}"))
+            .await
+            .unwrap();
+        assert_eq!(failed.settled().await["phase"], "preparation_unconfirmed");
+        failed
+    }
+
+    async fn command(&self, text: String) -> Result<Value> {
+        conversation_inputs::command_input(&self.app, 100, &text).await
+    }
+
+    async fn again(&self, asked: u32) -> Result<Value> {
+        let mut request = self.request.clone();
+        request["asked"] = json!(asked);
+        self.command(format!("voice recover {request}")).await
+    }
+
+    async fn settled(&self) -> Value {
+        let id = self.request["id"].as_str().unwrap();
+        for _ in 0..200 {
+            let status = self.command(format!("status {id}")).await.unwrap();
+            if status["phase"] != "preparing" {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the preparation did not end");
+    }
+
+    /// How often a file transcriber ran.
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("calls"))
+            .map_or(0, |calls| calls.lines().count())
+    }
+
+    /// The new core has the conversation, behind a door that says whether it
+    /// takes work, or that it does not know the question.
+    fn move_to_new_core(&mut self, takes: Arc<StdMutex<Option<bool>>>) {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt;
+        let door = self.dir.path().join("door.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&door).unwrap();
+        std::fs::set_permissions(&door, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut line = String::new();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = reader.read_line(&mut line);
+                let answer = match *takes.lock().unwrap() {
+                    Some(takes) if line.trim() == r#"{"takes_work":"100:7"}"# => {
+                        json!({"takes_work": takes})
+                    }
+                    _ => json!({"refused": "a request has instruction, text"}),
+                };
+                let _ = writeln!(stream, "{answer}");
+            }
+        });
+        self.driver.assign(&key(A), Engine::New, now()).unwrap();
+        self.doors([(key(A).as_str().to_owned(), door)].into());
+    }
+
+    fn doors(&mut self, doors: std::collections::BTreeMap<String, std::path::PathBuf>) {
+        let shared = Arc::get_mut(&mut self.app.shared).unwrap();
+        shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+            store: self.dir.path().join("flag.sqlite"),
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors,
+            old_engine_off: false,
+            new_topic_door: None,
+            global_stop: None,
+        }))
+        .unwrap()
+        .into();
+    }
+}
+
+/// #2045: a clip that failed while this engine had the conversation, and that
+/// the person asks to transcribe again once the new core has it: one call, one
+/// message there, whatever they press.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_clip_transcribed_again_reaches_the_engine_that_has_the_conversation_once() {
+    let mut f = FailedClip::new(None).await;
+    assert_eq!(
+        f.settled().await["voice_again"],
+        json!({"offered": true, "why_not": null, "asked": 0,
+            "failure": {"class": "network", "exit_status": 1}})
+    );
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+    let digest = f.request["audio_sha256"].take();
+    f.request["audio_sha256"] = json!("0".repeat(64));
+    assert!(f.again(0).await.is_err());
+    f.request["audio_sha256"] = digest;
+    let (one, two) = tokio::join!(f.again(0), f.again(0));
+    for answer in [one, two].into_iter().flatten() {
+        assert_eq!(answer["id"], f.request["id"]);
+    }
+    let done = f.settled().await;
+    assert_eq!(done["phase"], "journaled", "{done}");
+    assert_eq!(done["text"], "lo que dije");
+    assert!(done.get("voice_again").is_none() && !f.clip.exists());
+    f.again(0).await.unwrap();
+    f.again(1).await.unwrap();
+    let journal = f.driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0].payload["text"], "lo que dije");
+    assert_eq!(f.calls(), 2);
+}
+
+/// SabioAstra on #2045, 1: the request names the failure the person saw. Sent
+/// again after that attempt failed too, it starts nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_press_is_one_call_also_when_its_request_comes_again_after_a_failure() {
+    let f = FailedClip::new(None).await;
+    let fails = f.dir.path().join("fails");
+    std::fs::write(&fails, "").unwrap();
+    f.again(0).await.unwrap();
+    let expected = json!({"offered": true, "why_not": null, "asked": 1,
+        "failure": {"class": "quota", "exit_status": 1}});
+    assert_eq!(f.settled().await["voice_again"], expected);
+    for _ in 0..2 {
+        let repeated = f.again(0).await.unwrap();
+        assert_eq!(repeated["phase"], "preparation_unconfirmed");
+        assert_eq!(repeated["voice_again"], expected);
+    }
+    assert_eq!(f.calls(), 2);
+    std::fs::remove_file(&fails).unwrap();
+    f.again(1).await.unwrap();
+    assert_eq!(f.settled().await["text"], "lo que dije");
+    assert_eq!(f.calls(), 3);
+    let unnamed = f.command(format!("voice recover {}", f.request)).await;
+    assert!(unnamed.is_err(), "it names no failure");
+}
+
+/// SabioAstra on #2045, 2: nothing but its own session's completed receipt
+/// gives the words of a live clip, also when its provider's file transcriber is
+/// configured.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_clip_is_only_read_from_its_own_receipt() {
+    let f = FailedClip::new(Some("openai-live")).await;
+    let missing = |asked| {
+        json!({"offered": false, "why_not": "live_receipt_missing", "asked": asked,
+            "failure": {"class": "other", "exit_status": 1}})
+    };
+    assert_eq!(f.settled().await["voice_again"], missing(0));
+    f.again(0).await.unwrap();
+    assert_eq!(f.settled().await["voice_again"], missing(1));
+    std::fs::write(f.dir.path().join("receipt"), "").unwrap();
+    f.again(1).await.unwrap();
+    let done = f.settled().await;
+    assert_eq!(done["text"], "lo que dije", "{done}");
+    let by = &done["voice"]["transcription"]["configured_transcriber"];
+    assert_eq!(by, "live");
+    assert_eq!(f.calls(), 0, "no file transcriber");
+}
+
+/// SabioAstra on #2045, 5: the engine that has the conversation says first
+/// whether it takes work: stopped there with no fence here, moving, or not
+/// readable, nothing is called and the press is not used up.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_is_transcribed_while_the_owner_takes_no_work_or_cannot_be_read() {
+    let mut f = FailedClip::new(None).await;
+    let refused = async |f: &FailedClip, why: &str| {
+        let answer = f.again(0).await.unwrap();
+        assert_eq!(answer["phase"], "preparation_unconfirmed", "{why}");
+        let state = &answer["voice_again"];
+        assert_eq!(state["offered"], false, "{why}");
+        assert_eq!(state["why_not"], why);
+        assert_eq!(state["asked"], 0, "{why}");
+        assert_eq!(f.calls(), 1, "{why}");
+    };
+    let lease = now() + 60_000;
+    let moving = f.driver.begin(&key(A), Engine::New, now(), lease).unwrap();
+    refused(&f, "moving").await;
+    f.driver.abort(&moving.id, "test", now()).unwrap();
+    let takes = Arc::new(StdMutex::new(Some(false)));
+    f.move_to_new_core(takes.clone());
+    refused(&f, "held").await;
+    // An entry of an earlier release does not know the question.
+    *takes.lock().unwrap() = None;
+    refused(&f, "owner_unreadable").await;
+    f.doors(Default::default());
+    refused(&f, "owner_unreadable").await;
+    let door = f.dir.path().join("door.sock");
+    f.doors([(key(A).as_str().to_owned(), door)].into());
+    *takes.lock().unwrap() = Some(true);
+    f.again(0).await.unwrap();
+    assert_eq!(f.settled().await["phase"], "journaled");
+    assert_eq!(f.calls(), 2);
+}
+
 /// SabioAstra r6 #1797-1: a control whose selection names no conversation
 /// (a typo) changes none: the general stays stopped, nothing is journaled,
 /// and the person is told.

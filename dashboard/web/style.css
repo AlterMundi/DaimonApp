@@ -545,13 +545,13 @@ main > #conversation { overflow: auto; overscroll-behavior: contain; }
    received it, the harness natively accepted it and the model is preparing
    its reply, then its answer is done, its turn failed, or it is held unsent
    until capacity or a usage window allows it. */
-.session-messages .human-message[data-receipt] > h3::after { content: "✓" / "Received"; margin-inline-start: .5em; font-weight: 400; opacity: .55; }
-.session-messages .human-message[data-receipt="working"] > h3::after { content: "✍" / "Model working"; opacity: .85; animation: receipt-working 1.6s ease-in-out infinite; }
-.session-messages .human-message[data-receipt="done"] > h3::after { content: "✅" / "Answered"; opacity: .7; }
-.session-messages .human-message[data-receipt="failed"] > h3::after { content: "❌" / "Not answered: the turn failed"; opacity: .9; }
-.session-messages .human-message[data-receipt="held"] > h3::after { content: "⏳" / "Held until capacity returns"; opacity: .85; }
+:is(#conversation-timeline,.session-messages) .human-message[data-receipt] > h3::after { content: "✓" / "Received"; margin-inline-start: .5em; font-weight: 400; opacity: .55; }
+:is(#conversation-timeline,.session-messages) .human-message[data-receipt="working"] > h3::after { content: "✍" / "Model working"; opacity: .85; animation: receipt-working 1.6s ease-in-out infinite; }
+:is(#conversation-timeline,.session-messages) .human-message[data-receipt="done"] > h3::after { content: "✅" / "Answered"; opacity: .7; }
+:is(#conversation-timeline,.session-messages) .human-message[data-receipt="failed"] > h3::after { content: "❌" / "Not answered: the turn failed"; opacity: .9; }
+:is(#conversation-timeline,.session-messages) .human-message[data-receipt="held"] > h3::after { content: "⏳" / "Held until capacity returns"; opacity: .85; }
 @keyframes receipt-working { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .session-messages .human-message[data-receipt="working"] > h3::after { animation: none; } }
+@media (prefers-reduced-motion: reduce) { :is(#conversation-timeline,.session-messages) .human-message[data-receipt="working"] > h3::after { animation: none; } }
 
 #conversation-timeline:empty { display: none; }
 

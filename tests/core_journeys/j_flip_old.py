@@ -685,7 +685,14 @@ def queued_instruction_runs_once_back_on_the_old_engine(stopped=False):
             assert not j.packets.get('native-topic-8'), j.packets.get('native-topic-8')
             assert j.instructions(8)[0][1] != 'accepted', j.instructions(8)
             # The human lifts Beta's stop there (no continuation is started).
+            # Its session takes a second to open: the engine flag's pass (each
+            # 250 ms) sees the instruction still queued several times.
+            j.block_binding = True
             j.admit(f'/stop release {ops[0][0]}', topic=8)
+            j.wait(j.binding_held.is_set)
+            time.sleep(1)
+            j.block_binding = False
+            j.release_binding.set()
         # The old engine runs it under its own id; Beta answers there once.
         j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
         assert [r[0] for r in j.instructions(8)] == [instruction], j.instructions(8)

@@ -948,6 +948,22 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         await authorize_async(request)
         return result
 
+    @app.post('/api/interaction/inputs/{ident}/voice-again')
+    async def conversation_voice_again(request: Request, ident: str):
+        session = await authorize_async(request)
+        if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
+            raise HTTPException(403, 'Action token missing')
+        try:
+            body = await request.json()
+            from starlette.concurrency import run_in_threadpool
+            result = await run_in_threadpool(provider.conversation_voice_again, ident, body)
+        except (ValueError, UnicodeError):
+            raise HTTPException(400, 'Select one saved recording and the failure it is for') from None
+        except (ProviderUnavailable, OSError):
+            raise HTTPException(409, 'New transcription unconfirmed. The same request can be repeated; it never transcribes twice') from None
+        await authorize_async(request)
+        return result
+
     @app.post('/api/interaction/files')
     async def conversation_file_upload(request: Request):
         session=await authorize_async(request)

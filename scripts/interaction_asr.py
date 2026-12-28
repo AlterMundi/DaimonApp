@@ -32,7 +32,18 @@ PREPARED_RECORD = 65536
 # An unknown provider outcome is retained without automatic replay. Once no
 # process holds its identity lock and it is older than this, its disposable
 # preparation media is retired; the outcome record itself stays.
+EARLIER = 'earlier-preparation'
 UNKNOWN_OUTCOME_MAX_AGE = 7 * 24 * 3600
+# What recognized a clip of a provider this adapter calls or reads itself: part
+# of the retained result's identity, and so of its job and lock path. It is not
+# the digest of this file, so an edit elsewhere never hides a finished result;
+# give it another value only when the recognition itself changes. This one is
+# what gateway-2026.12.25.1 and the release before this constant wrote (their
+# own digest), so both find and lock the same jobs.
+RECOGNITION = 'e4a58a7db96fd71349ea3ad92bfa4bbf0f3768c4809e6711f66a604d5065a5f4'
+# The Gateway sets this for one call, when the person asked for a new
+# transcription of the clip. It never overrides a completed-only reader.
+NEW_ATTEMPT = 'DAIMON_VOICE_NEW_ATTEMPT'
 LIVE_MODELS = ('qwen-audio-3.0-realtime-plus', 'gemini-3.5-transcribe-live',
                'gemini-3.8-live', 'gpt-live-transcribe')
 
@@ -178,6 +189,57 @@ def verified_state(state, identity):
     return state
 
 
+def retained_state(path, identity, new_attempt):
+    """This clip's retained result, or None when a call may start.
+
+    An unknown outcome is never replayed, unless the person asked for a new
+    transcription. The caller holds the identity lock, so no call is running.
+    """
+    if not (path.exists() or path.is_symlink()):
+        return None
+    state = json.loads(private_bytes(path, 2*1024*1024))
+    if new_attempt and unknown_outcome(state, identity):
+        return None
+    return verified_state(state, identity)
+
+
+def unknown_outcome(state, identity):
+    return (isinstance(state, dict) and state.get('phase') in ('intent', 'unconfirmed')
+            and all(state.get(k) == v for k, v in identity.items()))
+
+
+def earlier_attempts(path):
+    """The unknown outcomes a new call follows: kept in its own state."""
+    if not path.exists():
+        return {}
+    state = json.loads(private_bytes(path, 2*1024*1024))
+    earlier = state.pop('earlier_attempts', [])
+    return {'earlier_attempts': (earlier + [state])[-8:]}
+
+
+def failure_cause(error):
+    """A fixed class for the caller; never a provider's words or a path."""
+    seen = []
+    while error is not None and error not in seen and len(seen) < 8:
+        seen.append(error)
+        error = error.__cause__ or error.__context__
+    for error in seen:
+        status = next((value for value in (getattr(error, name, None)
+            for name in ('status', 'status_code', 'code')) if type(value) is int), None)
+        if status in (402, 429):
+            return 'quota'
+        if status in (408, 504):
+            return 'timeout'
+        if status is not None and 400 <= status < 500:
+            return 'refusal'
+    names = {kind.__name__ for error in seen for kind in type(error).__mro__}
+    if names & {'TimeoutError', 'TimeoutExpired', 'TimeoutException'}:
+        return 'timeout'
+    if names & {'ConnectionError', 'URLError', 'TransportError', 'gaierror'}:
+        return 'network'
+    return 'other'
+
+
 def final_result(state, preparation_deleted, include_retention):
     result = {'text': state['result']['text'], 'final': True}
     if state.get('preparation_kind') == 'streaming':
@@ -205,10 +267,13 @@ def expire_unknown_preparation(job, now=None):
     caller's original stay, so the outcome is still never replayed.
     """
     state_path = job / 'state.json'
-    preparation = job / 'preparation'
     info = state_path.lstat()
     if (time.time() if now is None else now) - info.st_mtime < UNKNOWN_OUTCOME_MAX_AGE:
         return False
+    return any([remove_preparation(job / name) for name in ('preparation', EARLIER)])
+
+
+def remove_preparation(preparation):
     try:
         checked_directory(preparation)
     except FileNotFoundError:
@@ -220,7 +285,7 @@ def expire_unknown_preparation(job, now=None):
         else:
             path.unlink()
     preparation.rmdir()
-    sync_directory(job)
+    sync_directory(preparation.parent)
     return True
 
 
@@ -316,19 +381,18 @@ def openai_recognizer(key_file):
     return OriginalTranscription(key_file)
 
 
-def process_openai(source, binding, cfg, include_retention, completed_only):
+def process_openai(source, binding, cfg, include_retention, completed_only, new_attempt=False):
     binding_bytes = private_bytes(binding, 16384)
     source_hash = digest(private_bytes(source, MAX_SOURCE))
     identity = {'schema': 'telecodex.interaction-asr-result/v1',
                 'source_sha256': source_hash, 'route_sha256': digest(binding_bytes),
-                'helper_sha256': digest(Path(__file__).read_bytes())}
+                'helper_sha256': RECOGNITION}
     root = directory(cfg['cache_root'])
     job = directory(root / digest(canonical(identity)))
     state_path = job / 'state.json'
     with lock(job / '.lock'):
-        if state_path.exists() or state_path.is_symlink():
-            state = verified_state(json.loads(private_bytes(state_path, 2*1024*1024)), identity)
-        else:
+        state = retained_state(state_path, identity, new_attempt and not completed_only)
+        if state is None:
             if completed_only:
                 raise RenderError('no-completed-transcript-no-asr-attempted')
             recognizer = openai_recognizer(cfg['key_file'])
@@ -346,7 +410,8 @@ def process_openai(source, binding, cfg, include_retention, completed_only):
             # No derivative audio is written. Preserve the caller's exact raw
             # original, its intent and outcome under the existing cache quota.
             state = {**identity, 'phase': 'intent', 'preparation_kind': 'openai',
-                     'model': cfg['model'], 'audio_millis': len(pcm)*1000//32000}
+                     'model': cfg['model'], 'audio_millis': len(pcm)*1000//32000,
+                     **earlier_attempts(state_path)}
             reserve(root, job, state, cfg.get('max_cache_bytes', DEFAULT_BUDGET))
             started = time.monotonic()
             try:
@@ -377,7 +442,7 @@ def process_live_result(source, binding, cfg, include_retention):
     source_hash=digest(private_bytes(source,MAX_SOURCE))
     identity={'schema':'telecodex.interaction-asr-result/v1',
               'source_sha256':source_hash,'route_sha256':digest(binding_bytes),
-              'helper_sha256':digest(Path(__file__).read_bytes())}
+              'helper_sha256':RECOGNITION}
     root=directory(cfg['cache_root']);job=directory(root/digest(canonical(identity)))
     with lock(job/'.lock'):
         state_path=job/'state.json'
@@ -395,7 +460,7 @@ def process_live_result(source, binding, cfg, include_retention):
         return final_result(state,True,include_retention)
 
 
-def process(source, binding, include_retention=False, completed_only=False):
+def process(source, binding, include_retention=False, completed_only=False, new_attempt=False):
     cfg = config(binding)
     # Hot owner retirement preserves the same cache identity and source bytes.
     # It can only restrict the existing completed-only reader, never re-enable
@@ -404,7 +469,7 @@ def process(source, binding, include_retention=False, completed_only=False):
     if cfg.get('provider')=='live-result':
         return process_live_result(source,binding,cfg,include_retention)
     if cfg.get('provider') == 'openai':
-        return process_openai(source, binding, cfg, include_retention, completed_only)
+        return process_openai(source, binding, cfg, include_retention, completed_only, new_attempt)
     source_hash = digest(private_bytes(source, MAX_SOURCE))
     route_bytes = private_bytes(cfg['route_binding'], 16384)
     selected_route = json.loads(route_bytes)
@@ -430,16 +495,14 @@ def process(source, binding, include_retention=False, completed_only=False):
         # still establishes its namespace/intent durably in process_cached().
         with lock(legacy_job / '.lock'):
             state_path = legacy_job / 'state.json'
-            legacy_uncertain = False
+            uncertain = False
             if state_path.exists() or state_path.is_symlink():
                 previous = json.loads(private_bytes(state_path, 2*1024*1024))
-                # An explicit completed-only read may adopt a late streaming
-                # receipt without retrying or rewriting the uncertain provider job.
-                legacy_uncertain = (completed_only and isinstance(previous, dict)
-                    and previous.get('phase') == 'unconfirmed'
-                    and all(previous.get(k) == v for k, v in identity.items()))
-                if not legacy_uncertain:
-                    return process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only, locked=True)
+                # Whatever is asked, a late streaming receipt of this clip is
+                # adopted first, without rewriting the uncertain provider job.
+                uncertain = unknown_outcome(previous, identity)
+                if not uncertain:
+                    return process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only, locked=True, new_attempt=new_attempt)
             prepared_root = directory(cfg['streaming_cache_root'])
             mirror = prepared_root / ('asr-' + key + '.json')
             retained = mirror.exists() or mirror.is_symlink()
@@ -447,7 +510,7 @@ def process(source, binding, include_retention=False, completed_only=False):
                 state = verified_state(json.loads(private_bytes(mirror, PREPARED_RECORD)), identity)
                 if state.get('preparation_kind') != 'streaming':
                     raise RenderError('invalid-completed-streaming-transcript')
-                return final_result(state, not legacy_uncertain, include_retention)
+                return final_result(state, not uncertain, include_retention)
             prepared = streaming_result(cfg, source, source_hash)
             if prepared is not None:
                 state = {**identity, 'phase':'completed', 'preparation_kind':'streaming',
@@ -458,21 +521,20 @@ def process(source, binding, include_retention=False, completed_only=False):
                 with lock(prepared_root / '.lock'):
                     prepared_capacity(prepared_root)
                     atomic(mirror, data)
-                return final_result(state, not legacy_uncertain, include_retention)
-            return process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only, locked=True)
-    return process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only)
+                return final_result(state, not uncertain, include_retention)
+            return process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only, locked=True, new_attempt=new_attempt)
+    return process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only, new_attempt=new_attempt)
 
 
-def process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only, locked=False):
+def process_cached(source, cfg, identity, route_bytes, helper, include_retention, completed_only, locked=False, new_attempt=False):
     source_hash, helper_hash = identity['source_sha256'], identity['helper_sha256']
     selected_route = json.loads(route_bytes)
     root = directory(cfg['cache_root'])
     job = directory(root / digest(canonical(identity)))
     state_path = job / 'state.json'
     with nullcontext() if locked else lock(job / '.lock'):
-        if state_path.exists() or state_path.is_symlink():
-            state = verified_state(json.loads(private_bytes(state_path, 2*1024*1024)), identity)
-        else:
+        state = retained_state(state_path, identity, new_attempt and not completed_only)
+        if state is None:
             prepared = streaming_result(cfg,source,source_hash)
             if prepared is not None:
                 state = {**identity, 'phase':'completed', 'preparation_kind':'streaming',
@@ -482,8 +544,14 @@ def process_cached(source, cfg, identity, route_bytes, helper, include_retention
                 if completed_only:
                     raise RenderError("no-completed-transcript-no-asr-attempted")
                 _, pcm = probe_duration(source)
-                state = {**identity, 'phase': 'intent'}
+                state = {**identity, 'phase': 'intent', **earlier_attempts(state_path)}
                 reserve(root, job, state, cfg.get('max_cache_bytes', DEFAULT_BUDGET))
+                if (job / 'preparation').exists():
+                    # What the unknown attempt before this one left; it is
+                    # retired once an outcome is known, or with this one's.
+                    remove_preparation(job / EARLIER)
+                    (job / 'preparation').rename(job / EARLIER)
+                    sync_directory(job)
                 preparation = directory(job / 'preparation')
                 helper_source = Path(source)
                 if pcm is not None:
@@ -526,6 +594,7 @@ def process_cached(source, cfg, identity, route_bytes, helper, include_retention
         preparation_deleted = False
         try:
             retire_preparation(job, state)
+            remove_preparation(job / EARLIER)
             preparation_deleted = True
         except (OSError, ValueError, KeyError, TypeError, RenderError):
             # Durable text remains usable; a later exact read can finish cleanup.
@@ -542,10 +611,11 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        print(json.dumps(process(args.source, args.binding, include_retention=args.retention_receipt, completed_only=args.completed_only), ensure_ascii=False))
+        print(json.dumps(process(args.source, args.binding, include_retention=args.retention_receipt,
+                                 completed_only=args.completed_only, new_attempt=os.environ.get(NEW_ATTEMPT) == '1'), ensure_ascii=False))
         return 0
-    except (OSError, ValueError, KeyError, TypeError, RenderError, subprocess.SubprocessError):
-        print(json.dumps({'ok': False, 'error': 'interaction-asr-unavailable', 'automatic_retry': False}))
+    except (OSError, ValueError, KeyError, TypeError, RenderError, subprocess.SubprocessError) as error:
+        print(json.dumps({'ok': False, 'error': 'interaction-asr-unavailable', 'cause': failure_cause(error), 'automatic_retry': False}))
         return 1
 
 

@@ -194,6 +194,8 @@
       if (turn && event.source !== "topic_publications" && answers) { item.turn = turn; replyTurns.add(turn); }
       // What a turn of the new core says while it runs answers nothing yet.
       if (turn && event.source === "core_deliveries" && d.kind === "progress") saidTurns.add(turn);
+      // The item under which Gateway presents this same delivery, if it does.
+      if (event.source === "core_deliveries" && d.conversation && d.delivery) item.native_item = `newcore:${d.conversation}:${d.delivery}`;
       if (d.console === true) item.console = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;
@@ -460,6 +462,20 @@
       if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic), instructions); entry.threadVersion = entry.version; }
       return entry.thread;
     }
+    // The latest messages of the new core in one topic. It writes there what
+    // was said in Telegram, which the integrating conversation's own reads do
+    // not have. Read back from the newest event, so a long history costs nothing,
+    // and in the order it was recorded: what still waits is not the newest.
+    function core(topic, count) {
+      const all = events(topic), found = [];
+      let messages = 0;
+      for (let at = all.length - 1; at >= 0 && messages < count; at--) {
+        if (!all[at].source.startsWith("core_")) continue;
+        found.push(all[at]);
+        if (all[at].kind !== "status") messages++;
+      }
+      return thread(found.reverse()).sort((a, b) => a.seq - b.seq);
+    }
     function reset() {
       generation++;
       topics.clear();
@@ -473,7 +489,7 @@
       loading = following = backfilling = undefined;
     }
     return {
-      initial, backfill, follow, more, events, thread: topicThread, reset, ingest,
+      initial, backfill, follow, more, events, core, thread: topicThread, reset, ingest,
       subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
       get state() { return state; },
       // A transient first-page failure may be read again after 30 s.

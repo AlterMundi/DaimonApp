@@ -110,7 +110,14 @@ transcription behavior, the original input API or the supplied recording.
 
 The final transcript and its helper result survive before verified manifest-listed
 source/chunk copies are removed. A later exact audio/route/helper lookup returns
-that final text without calling the helper again. Cleanup interrupted after the
+that final text without calling the helper again. For the providers the adapter
+reads itself, the identity carries a fixed recognition id (`RECOGNITION`), which
+changes only when recognition does: an edit of the script hides no result. In every
+mode a verified completed text (result, mirror, late streaming receipt) is looked
+for before an unknown outcome is reported or called again, and the record of that
+outcome is kept. An unknown outcome is called once
+more only under `DAIMON_VOICE_NEW_ATTEMPT=1`, set by the Gateway for a new
+transcription the person asked for; a failed run answers a fixed `cause`. Cleanup interrupted after the
 completed receipt can finish on the same lookup. Changed bytes, unsafe paths and
 unconfirmed operations cannot become disposable audio or automatic provider
 retries. The adapter does not recursively clear the generic transcription cache
@@ -141,15 +148,20 @@ Unresolved browser/companion uploads share a 256 MiB / 128-file receiving limit.
 filesystem lock serializes admission across web processes, counting protected and
 interrupted files before retaining a new original. Exact retained retries need no
 additional copy even when full. Capacity never expires or removes uncertain input;
-new audio is refused while text remains available. Committed transcript cleanup
-releases bytes through the existing path.
+new audio is refused while text remains available. A clip whose words are stored
+leaves when they are committed. One that was left then goes when its status is read
+or the entry is listed; when the store is busy, a later read does it. One
+[held for an archive](scoped-original-audio.md) also needs its matching receipt. A
+clip without words stays until it is transcribed again.
 
 Telegram integrating-entry recordings use a separate private receiving directory
 with the same 256 MiB / 128-file limit. Admission reserves the maximum 20 MiB
 download while holding a filesystem lock only through media publication, releasing
 it before STT. Completed transcript commit removes that exact file. Failed or
-uncertain clips remain counted, including interrupted temporary files; new voice
-is refused before download when capacity is unavailable. General conversation
+uncertain clips remain counted, including interrupted temporary files. Nothing
+reads them again and Telegram keeps the original, so the oldest of more than an
+hour make room for a new one; new voice is refused before download only when
+newer ones fill the store. General conversation
 attachments and historical inbox recordings are outside this directory.
 
 The optional `interaction_asr.py --retention-receipt` flag adds
@@ -190,7 +202,10 @@ transcript validation/commit and native admission. A command-stage failure is no
 proof that a provider accepted a request; existing provider intent/result receipts
 remain authoritative.
 
-The first diagnostic is retained across restart and completed-result recovery.
+The first diagnostic is retained across restart and completed-result recovery. A
+new transcription the person asks for ([Transcribe again](interaction-v02.md#transcribe-again))
+moves it to the audit log and records its own. Beside it, `voice_failure_cause`
+holds the command's exit status and a fixed class, also given in `voice_again`.
 It never overwrites the original bytes, digest, transcript, native outcome, owner
 or phase uncertainty. Its size is bounded by fixed enums and two booleans in one
 existing row; no separate log, queue or growing error history is introduced. No

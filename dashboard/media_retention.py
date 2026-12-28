@@ -102,6 +102,17 @@ class MediaRetention:
         original.append(data)
         return original.finish(complete=True)
 
+    @storage_error
+    def has(self, receipt):
+        """Whether this handoff is still here, by its record and size; no bytes are compared."""
+        info = {k: v for k, v in receipt.items() if k != 'receipt'}
+        try:
+            media = (self.root / info['audio_sha256']).lstat()
+            return (stat.S_ISREG(media.st_mode) and media.st_size == info['audio_bytes']
+                    and read_json(self.root / (receipt['receipt'] + '.json')) == info)
+        except FileNotFoundError:
+            return False
+
     def _usage(self):
         total = 0
         entries = list(self.root.iterdir())
