@@ -400,7 +400,8 @@ def closed(route):
         ask(alpha, 'Judge', 'alpha-net', 'slow=600000+reply=Second')
         wait('the ruling', lambda: live(judge) == {f'{judge.key}#alpha-net'}, 40)
         assert f'{judge.key}#alpha-net' in holds(judge)
-        running = subprocess.run([str(BIN / 'daimon-entry'), 'close-projects', str(judge.root / 'entry.json'), '--reason', 'x'], capture_output=True, text=True, timeout=60)
+        # It gives whoever has the place of the entry a minute to let go, and is then refused.
+        running = subprocess.run([str(BIN / 'daimon-entry'), 'close-projects', str(judge.root / 'entry.json'), '--reason', 'x'], capture_output=True, text=True, timeout=120)
         assert running.returncode == 1 and 'stop its entry first' in running.stderr, running
         stop(judge)
         # A pause of everything besides (#1831), which a release that says 2 reads. No end by itself is said: the project's work has none.

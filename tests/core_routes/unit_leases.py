@@ -135,6 +135,7 @@ def owned(route):
         nested = f"systemd-run --user --collect --unit={h.tag}-nested sleep 300"
         said = h.shell(x, f"""
 PATH=$HARNESS_PATH python3 -c 'import subprocess; subprocess.run(["systemd-run", "--user", "--collect", "--unit={name}", "--description=A bench", "sleep", "300"])'
+echo "a program finds $(type -P systemd-run)"
 python3 -c 'import subprocess; subprocess.run(["systemd-run", "--user", "--collect", "--unit={h.tag}-login", "sleep", "300"])'
 export PATH=$HOME/.local/bin:/usr/bin:$PATH
 systemd-run --user --collect sh -c 'exec sleep 300' --token=hidden
@@ -146,7 +147,8 @@ systemd-run --user --collect --unit={h.tag}-outer sh -c '{nested}; exec sleep 30
         for lease in (plain, *others):
             assert lease['owner'] == x.key and lease['expires_at'] - lease['made_at'] == 86_400_000, (lease, said)
             assert active(lease['unit']), (lease, said)
-        assert active(f'{h.tag}-login.service') and h.lease(f'{h.tag}-login.service') is None, h.leases()
+        login = f'{h.tag}-login.service'  # where /etc/profile leaves PATH as it was there is no such limit
+        assert active(login) and (h.lease(login) is None) == (f'a program finds {SHIMS}/systemd-run' not in said), (said, h.leases())
         assert plain['purpose'] == 'runs sh; no purpose was given' and others[0]['purpose'] == 'A bench', (plain, others)
 
 
