@@ -48,11 +48,11 @@ function server(events,reads=[],told){
     if(query.has('instructions'))return {schema:'daimon.gateway-stream/v1',instructions:named(new Set(query.get('instructions').split(',')))};
     if(query.has('before')){
       const before=Number(query.get('before'));
-      const older=events.filter(event=>before===0||event.seq<before);
+      const topic=query.get('topic'),older=events.filter(event=>(before===0||event.seq<before)&&(!topic||event.topic===topic));
       const items=older.slice(-page);
       const newest=items.at(-1)?.seq??Math.max(before-1,0);
       return {schema:'daimon.gateway-stream/v1',items,instructions:instructions(items),after:newest,more:events.some(event=>event.seq>newest),
-        before:items[0]?.seq??before,earlier:older.length>items.length};
+        before:items[0]?.seq??before,earlier:older.length>items.length,...(topic?{topic}:{})};
     }
     const after=Number(query.get('after')||0),newer=events.filter(event=>event.seq>after);
     const items=newer.slice(0,page);
@@ -312,15 +312,18 @@ if(require.main===module)(async()=>{
   const live=boot({portableDeliveryText:label,streamPages:server(big.events)});
   await live.control.refresh('binding');await settle(4000);
   const readsBefore=live.reads.length;
+  assert.deepEqual(live.reads.filter(route=>route.includes('v1/stream')).map(route=>route.replace(/(topic=).*/,'$1')),
+    ['gateway/v1/stream?before=0','gateway/v1/stream?before=49745&topic='],'Opening reads the newest page and what the timeline draws, never the history');
   const switches=[];
   for(const title of ['Busy work','Earlier work','Busy work','Earlier work','Busy work']){
     live.byLabel('Back to the conversation')?.click();
     const start=performance.now();
     live.byText(title).click();
     switches.push(performance.now()-start);
-    assert(log(live).children.length>0);
+    assert(log(live).children.length>0);await settle();
+    assert.equal(log(live).children.length,60);
   }
-  assert.equal(live.reads.length,readsBefore,'No network read on selection');
+  assert.equal(live.reads.length,readsBefore+2,'Each topic reads once what is missing of it, and nothing when it is opened again');
   const filter=[];
   for(let n=0;n<5;n++){const start=performance.now();topicThread(big.events.filter(event=>event.topic==='b'));filter.push(performance.now()-start);}
   assert.equal(rendered(live).at(-1)[1].split('\n')[0],`Answer ${Math.floor((total/4-1)/10)*10}`);
@@ -328,6 +331,51 @@ if(require.main===module)(async()=>{
   console.log(JSON.stringify({events:total,selected_topic_events:inTopic,switch_ms:switches.map(ms=>+ms.toFixed(2)),
     uncached_filter_ms:filter.map(ms=>+ms.toFixed(2))}));
   assert(Math.max(...switches)<100,`Topic switch rendered in ${Math.max(...switches)} ms`);
+  // Only what is seen is read: the newest page, what the timeline draws, a quiet
+  // topic when it is opened, and more of it as the person scrolls up.
+  {
+    const j=journal(),streams=v=>v.reads.filter(route=>route.includes('v1/stream?before=')).map(route=>route.replace('gateway/v1/stream?before=',''));
+    for(let n=0;n<700;n++)j.reply('b',9000+n,`Old ${n}`);
+    for(let n=0;n<300;n++)j.add('entry','reply','core_deliveries',`w-${n}`,`Said ${n}`,{delivery:`w-${n}`,kind:'answer',local_turn:`w-${n}`});
+    for(let n=0;n<20000;n++)j.reply('a',20000+n,`Busy ${n}`);
+    const serve=server(j.events),told=[];let fail,plan;
+    const v=boot({portableDeliveryText:label,onEntry:items=>told.push(items),onRead:()=>plan?.settled(),
+      streamPages:route=>{if(fail&&route.includes('topic='))throw fail;return serve(route);}});
+    plan=v.live.rereader({read:()=>v.control.refresh('binding'),standing:()=>v.control.standing(),hidden:()=>false});
+    await v.control.refresh('binding');await settle();
+    assert.equal(told.at(-1).length,240,'What the general draws is read, however far back it is');
+    assert.equal(streams(v).length,2,'Opening reads the newest page and the general, not the history');
+    const [b]=j.events.filter(event=>event.topic==='b').slice(-1);
+    fail=Object.assign(Error('Gateway busy'),{status:503});
+    v.byText('Busy work').click();await settle();
+    assert.equal(rendered(v).length,0);assert.equal(v.control.standing().failed,true,'A topic that could not be read is read again');
+    fail=undefined;v.advance(1000);await settle();
+    assert.equal(v.control.standing().failed,false);assert.equal(v.control.standing().reading,false);
+    assert.equal(rendered(v).length,60);assert.equal(rendered(v).at(-1)[1],'Old 699','A quiet topic shows its latest messages');
+    const opened=streams(v).length;assert(b.seq<j.events.length-20000&&opened===4,'one lost read and one that came: '+streams(v));
+    v.advance(60000);await v.control.refresh('binding');await settle();
+    assert.equal(streams(v).length,opened,'Nothing more is read while nobody scrolls');
+    // Up to the first message: from memory, then a page of this topic at a time.
+    const messages=log(v);
+    for(let n=0;n<60&&rendered(v)[0][1]!=='Old 0';n++){messages.scrollTop=0;messages.events.wheel({deltaY:-40,deltaX:0});await settle();}
+    assert.equal(rendered(v)[0][1],'Old 0','The first message is reached');
+    const more=streams(v).slice(opened);
+    assert(more.length===2&&more.every(route=>route.includes('topic=')),'Only this topic is read: '+more);
+    // A server that does not know the filter is not taken for an answer.
+    const old=IntegratorStream.create({api:async route=>serve(route.replace(/&topic=.*/,''))});
+    await old.initial();assert.equal(await old.more('b'),false);
+    assert.equal(old.failureIn('b').status,501);assert.equal(old.events('b').length,0);
+    j.reply('b',99999,'Newest of the stream');
+    const w=boot({portableDeliveryText:label,streamPages:route=>serve(route.replace(/&topic=.*/,''))});
+    await w.control.refresh('binding');await settle();
+    for(const time of ['first','again']){
+      const from=w.reads.length;w.byText('Busy work').click();await settle();
+      assert(w.reads.slice(from).some(route=>route.startsWith('interaction/sessions/')),'Its history is read instead: '+time);
+      assert.equal(w.reads.slice(from).filter(route=>route.includes('topic=')).length,time==='first'?1:0);
+      assert.equal(rendered(w).filter(row=>row[1]==='Newest of the stream').length,0,'One source at a time');
+      assert.equal(w.control.standing().failed,false);w.byLabel('Back to the conversation').click();
+    }
+  }
   // A topic shows the request another topic sent it (an encargo), once, and
   // the requesting topic shows the request it sent.
   {
@@ -441,7 +489,7 @@ if(require.main===module)(async()=>{
       });
       const page=IntegratorStream.create({api:async route=>JSON.parse(JSON.stringify(server(j.events,[],told)(route)))});
       const all=thread=>Object.fromEntries(thread.filter(item=>/^e\d/.test(item.text)).map(item=>[item.text,[item.portable_phase,item.receipt,item.unconfirmed]]));
-      await page.initial();await page.backfill();
+      await page.initial();while(await page.more('b'));
       const before=all(page.thread('b'));
       assert.equal(Object.keys(before).length,entries.length);
       const later=[
@@ -485,16 +533,16 @@ if(require.main===module)(async()=>{
         if(/before=[1-9]/.test(route)){held();await wait;}
         return page;
       }});
-      await late.initial();await entered;
+      await late.initial();const older=late.more('b');await entered;
       j.instruction('b','old',word);told['i-old']={status:word};await late.follow();
-      release();await late.backfill();
+      release();await older;
       assert.deepEqual(status(late.thread('b')),{old:said},'The older page arrives last: '+word);
     }
     // Many waiting: one bounded read at a time, the longest unread first.
     const many=journal(),asked=[];
     for(let n=0;n<300;n++){many.original('b','m'+n,'m'+n);many.instruction('b','m'+n,'queued');}
     const wide=IntegratorStream.create({api:async route=>{if(route.includes('instructions'))asked.push(route.split('=')[1].split(','));return server(many.events)(route);}});
-    await wide.initial();await wide.backfill();now=clock();Date.now=()=>now;
+    await wide.initial();while(await wide.more('b'));now=clock();Date.now=()=>now;
     for(let n=0;n<3;n++){now+=30000;await wide.follow();}
     Date.now=clock;
     assert.deepEqual(asked.map(ids=>ids.length),[128,128,128]);assert.equal(new Set(asked.flat()).size,300);
@@ -606,5 +654,5 @@ if(require.main===module)(async()=>{
     v.failWorkspace(false);const reads=v.reads.length;v.advance(1000);await settle();
     assert(v.reads.length>reads,'The lost list is read again after Back');assert.equal(v.control.standing().failed,false);
   }
-  console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
+  console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; a topic reads only what is seen of it; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});

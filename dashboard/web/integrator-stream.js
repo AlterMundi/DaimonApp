@@ -53,9 +53,9 @@
 
   // The web adapter's stream.events routes (gateway-client.js) when loaded.
   const adapter = () => (typeof window !== "undefined" ? window : globalThis).GatewayClientV1;
-  const route = (direction, cursor) => {
+  const route = (direction, cursor, topic) => {
     const client = adapter();
-    if (direction === "before") return client?.streamBefore ? client.streamBefore(cursor) : `gateway/v1/stream?before=${cursor}`;
+    if (direction === "before") return client?.streamBefore ? client.streamBefore(cursor, topic) : `gateway/v1/stream?before=${cursor}` + (topic ? `&topic=${encodeURIComponent(topic)}` : "");
     return client?.stream && cursor ? client.stream(cursor) : `gateway/v1/stream?after=${cursor}`;
   };
   const unavailable = (message, status) => Object.assign(Error(message), { status });
@@ -281,14 +281,14 @@
   }
 
   // In-memory per-topic index of the owner's stream. Pages are read with the
-  // caller's api(); initial() reads the newest window and then earlier pages
-  // up to a bound (the stream is delivered once), follow() reads what was
-  // recorded since the last read.
-  function create({ api, initialEvents = 4096, maxEvents = 131072, maxFollowPages = 16,
+  // caller's api(): initial() reads the newest page of all topics, follow() what
+  // was recorded since the last read, and more(topic) the page of one topic
+  // before what is held of it, which nothing but that topic's view asks for.
+  function create({ api, maxFollowPages = 16,
     visible = () => typeof document === "undefined" || !document.hidden } = {}) {
     const topics = new Map(), listeners = new Set();
-    let first = 0, last = 0, total = 0, earlier = false, state = "idle", generation = 0, failedAt = 0, permanent = false;
-    let loading, following, backfilling, failure;
+    let first = 0, last = 0, earlier = false, paging = 0, state = "idle", generation = 0, failedAt = 0, permanent = false;
+    let loading, following, failure;
     // One status per instruction, replaced by each read that names it unless
     // that read started before the one it has, and the topic that shows it. The unsettled ones are read again now and then, the
     // longest unread first.
@@ -311,7 +311,7 @@
     }
     function index(topic) {
       let entry = topics.get(topic);
-      if (!entry) { entry = { head: [], tail: [], flat: [], dirty: false, version: 0, thread: undefined, threadVersion: -1 }; topics.set(topic, entry); }
+      if (!entry) { entry = { from: undefined, earlier: undefined, paging: undefined, failure: undefined, head: [], tail: [], flat: [], dirty: false, version: 0, thread: undefined, threadVersion: -1 }; topics.set(topic, entry); }
       return entry;
     }
     function valid(page) {
@@ -334,16 +334,13 @@
       if (direction === "before") {
         for (let i = items.length - 1; i >= 0; i--) {
           const event = items[i];
-          if (first && event.seq >= first) continue;
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.head.push(event); entry.dirty = true; changed.add(event.topic); }
-          total++;
         }
-        if (items.length) { first = first ? Math.min(first, items[0].seq) : items[0].seq; last = Math.max(last, items.at(-1).seq); }
+        if (items.length) last = Math.max(last, items.at(-1).seq);
       } else {
         for (const event of items) {
           if (event.seq <= last) continue;
           if (typeof event.topic === "string") { const entry = index(event.topic); entry.tail.push(event); entry.dirty = true; changed.add(event.topic); }
-          total++;
           last = event.seq;
           if (!first) first = event.seq;
         }
@@ -353,27 +350,44 @@
       if (changed.size) for (const listener of listeners) listener(changed);
       return changed;
     }
-    async function read(direction, cursor, owned) {
-      const at = ++reads, page = valid(await api(route(direction, cursor)));
+    async function read(direction, cursor, owned, topic) {
+      const at = ++reads, page = valid(await api(route(direction, cursor, topic)));
       if (owned !== generation) throw unavailable("Integrator stream reset");
+      if (direction === "before" && !Object.hasOwn(page, "earlier")) throw unavailable("Integrator stream cannot read earlier events", 501);
       return { ...page, at };
     }
-    async function earlierPage(owned) {
-      const page = await read("before", first || 0, owned);
-      if (!Object.hasOwn(page, "earlier")) throw unavailable("Integrator stream cannot read earlier events", 501);
-      earlier = page.earlier === true && page.items.length > 0;
-      ingest(page, "before");
-      return page;
+    // Every topic is held from the newest page on, and from its own earlier
+    // pages once they are read.
+    const hasEarlier = (topic) => state === "ready" && (topics.get(topic)?.earlier ?? earlier);
+    function more(topic) {
+      if (!hasEarlier(topic)) return Promise.resolve(false);
+      const entry = index(topic), owned = generation;
+      if (entry.paging) return entry.paging;
+      paging++;
+      return entry.paging = (async () => {
+        try {
+          const before = entry.from ?? first, page = await read("before", before, owned, topic);
+          if (page.topic !== topic || page.items.some((event) => event.topic !== topic || event.seq >= before))
+            throw unavailable("Integrator stream cannot read one topic", 501);
+          entry.failure = undefined;
+          entry.earlier = page.earlier === true && page.items.length > 0;
+          if (page.items.length) entry.from = page.items[0].seq;
+          ingest(page, "before");
+          return true;
+        } catch (error) { entry.failure = error; return false; }
+        finally { entry.paging = undefined; if (owned === generation) paging--; }
+      })();
     }
-    // The newest window, then earlier pages until the bound; only the first
-    // page decides availability.
     function initial() {
       if (loading) return loading;
       const owned = generation;
       state = "loading";
       loading = (async () => {
         try {
-          await earlierPage(owned);
+          const page = await read("before", 0, owned);
+          earlier = page.earlier === true && page.items.length > 0;
+          first = page.items[0]?.seq ?? 0;
+          ingest(page, "before");
           state = "ready";
           failure = undefined;
           checkedAt = Date.now();
@@ -389,29 +403,9 @@
           }
           return false;
         }
-        backfilling = (async () => {
-          try {
-            while (owned === generation && earlier && total < initialEvents) await earlierPage(owned);
-          } catch { /* Kept as read; earlier() can resume. */ }
-        })();
         return true;
       })();
       return loading;
-    }
-    // Delivered once: after the initial window, continue reading earlier
-    // pages up to the memory bound, one page at a time.
-    async function backfill() {
-      const owned = generation;
-      await backfilling;
-      try {
-        while (owned === generation && earlier && total < maxEvents) await earlierPage(owned);
-      } catch { return false; }
-      return true;
-    }
-    async function more() {
-      if (state !== "ready" || !earlier) return false;
-      const owned = generation;
-      try { return (await earlierPage(owned)).items.length > 0; } catch { return false; }
     }
     async function check(owned) {
       const changed = new Set();
@@ -486,22 +480,22 @@
       shownIn.clear();
       open.clear();
       checkedAt = 0;
-      first = last = total = 0;
+      first = last = paging = 0;
       earlier = false;
       state = "idle";
-      loading = following = backfilling = failure = undefined;
+      loading = following = failure = undefined;
     }
     return {
-      initial, backfill, follow, more, events, core, thread: topicThread, reset, ingest,
+      initial, follow, more, hasEarlier, events, core, thread: topicThread, reset, ingest,
       subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
       get state() { return state; },
-      get reading() { return state === "loading" || !!following; },
+      get reading() { return state === "loading" || !!following || paging > 0; },
       // Why the last read did not end, unless it never will.
       get failure() { return state === "unavailable" && permanent ? undefined : failure; },
+      // Why the last read of one topic's earlier events did not end.
+      failureIn(topic) { return topics.get(topic)?.failure; },
       // A transient first-page failure may be read again after 30 s.
       get retryable() { return state === "unavailable" && !permanent && Date.now() - failedAt >= 30000; },
-      get hasEarlier() { return earlier; },
-      get size() { return total; },
       get last() { return last; },
     };
   }

@@ -307,7 +307,7 @@
       renderSelection();syncAudio();
     }
     function resetBinding(next){
-      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;loadReviewed();restoreChecked=false;
+      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();filled.clear();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;loadReviewed();restoreChecked=false;
       // A saved selection holds the input until the sessions are read, or until
       // the person picks another destination. It is read only here: after that
       // the choices of this view count, whatever the storage says.
@@ -327,13 +327,13 @@
       if(telling)return;telling=true;
       Promise.resolve().then(()=>{telling=false;onRead();});
     }
-    const follow=()=>stream.follow().then(tell);
+    const follow=()=>stream.follow().then(()=>{fillSeen();tell();});
     const unanswered=item=>item.role==='user'&&(item.receipt==='working'||item.receipt==='received')
       &&item.phase!=='taken'&&item.phase!=='carried'&&waits(item.timestamp);
     function standing(){
       const topic=allowed&&expanded&&!expanded.is_entry&&!technical?expanded:undefined,streamed=!!topic&&streamTopic===topic.id;
       return {reading:loading||historyBusy||!!stream?.reading,
-        failed:listFailed||lost(stream?.failure)||!!topic&&!streamed&&historyFailed,
+        failed:listFailed||lost(stream?.failure)||[entryId(),streamed?topic.id:undefined].some(id=>id&&lost(stream?.failureIn(id)))||!!topic&&!streamed&&historyFailed,
         waiting:allowed&&(entryItems.some(unanswered)||!!topic&&([...localSubmissions.values()].some(item=>waits(item.at))
           ||(streamed?stream.thread(topic.id).some(unanswered)
             :[...entries.children].some(box=>box.dataset.pending&&box.dataset.role==='user'&&waits(box.dataset.timestamp)))))};
@@ -429,7 +429,7 @@
       }};
     }
     function revoke(){
-      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
+      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();filled.clear();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
       shell.hidden=false;rail.hidden=true;toolbar.hidden=hosted||!selected();
       status.textContent=selected()?'Session workspace access is unavailable. Return the input to the conversation, or restore access.':'';
       onReady(false);
@@ -639,24 +639,58 @@
       return box;
     }
     // The selected topic is a filter over the integrating conversation's
-    // stream, already in memory: selecting it renders at once, without a read.
-    const STREAM_WINDOW=60,STREAM_STEP=40,STREAM_MAX=240;
+    // stream: selecting it renders at once what is in memory, and reads of its
+    // own events what is missing of the messages drawn.
+    const STREAM_WINDOW=60,STREAM_STEP=40,STREAM_MAX=240,STREAM_READS=8;
     function syncStream(){
       if(!stream)return;
-      if(stream.retryable)stream.reset();
+      if(stream.retryable){stream.reset();filled.clear();}
       if(stream.state==='idle'){
         void stream.initial().then(ready=>{
-          if(ready)void stream.backfill();
+          if(ready)fillSeen();
           else if(expanded&&!expanded.is_entry&&!view.hidden&&!technical&&!activeHistory&&!historyBusy){streamTopic=undefined;void history();}
           tell();
         });
       }else if(stream.state==='ready')void follow();
     }
+    const entryId=()=>[...inventory.values()].find(row=>row.is_entry)?.id;
+    // Reads back one topic until what is seen of it is there: once, and bounded
+    // unless nothing of it can be shown yet. A read that failed leaves it to be
+    // asked again. More than that is read as the person scrolls (streamPage).
+    const filled=new Set(),filling=new Set();
+    // A provider that cannot read one topic: its history is read instead, as
+    // without the stream.
+    const unfiltered=topic=>stream.failureIn(topic)?.status===501;
+    async function fill(topic,seen,enough,shown=()=>true){
+      if(filled.has(topic)||filling.has(topic)||stream.state!=='ready'||unfiltered(topic))return;
+      filling.add(topic);
+      try{
+        for(let n=0;stream.hasEarlier(topic)&&(n<STREAM_READS||!shown())&&!enough(n);n++)
+          if(!await stream.more(topic)||!seen())return;
+        if(stream.state==='ready')filled.add(topic);
+      }finally{
+        filling.delete(topic);
+        if(streamTopic!==topic||!seen())tell();
+        else if(unfiltered(topic)){clearHistory();void history();}
+        else renderStream();
+      }
+    }
+    function fillSeen(){
+      if(stream?.state!=='ready')return;
+      const entry=entryId();
+      if(entry){
+        // An older engine writes there nothing that this timeline draws.
+        const written=()=>stream.events(entry).filter(event=>event.source.startsWith('core_')&&event.kind!=='status').length;
+        void fill(entry,()=>entryId()===entry,n=>written()>=STREAM_MAX||n>0&&!written());
+      }
+      const topic=streamTopic,seen=()=>!!topic&&!!expanded&&expanded.id===topic&&streamTopic===topic&&!view.hidden&&!technical;
+      if(seen())void fill(topic,seen,()=>stream.thread(topic).length>=STREAM_WINDOW,()=>stream.thread(topic).length>0);
+    }
     // The integrating conversation keeps its own timeline: it is told what the
     // new core wrote there, when the newest of it or how far back it goes changes.
     let entryTold;
     function tellEntry(changed){
-      const id=[...inventory.values()].find(row=>row.is_entry)?.id;
+      const id=entryId();
       // Without that conversation in the whole list, nothing of it stays.
       if(id?stream?.state!=='ready'||changed.size&&!changed.has(id):!complete)return;
       const items=id?stream.core(id,STREAM_MAX):[],told=JSON.stringify(items);
@@ -672,7 +706,7 @@
       Promise.resolve().then(()=>{streamQueued=false;if(!view.hidden&&expanded&&!expanded.is_entry&&!technical)renderStream(streamTopic!==expanded.id);});
     });
     function show(opening=false){
-      if(!technical&&stream&&stream.state!=='unavailable')renderStream(opening);
+      if(!technical&&stream&&stream.state!=='unavailable'&&!unfiltered(expanded.id))renderStream(opening);
       else void history();
     }
     function streamItems(topic){
@@ -689,8 +723,8 @@
         else {historyStatus.textContent='Reading…';if(stream.state==='idle')syncStream();}
         return;
       }
-      const topic=expanded.id;
-      if(streamTopic!==topic){streamTopic=topic;streamFrom=streamTo=undefined;opening=true;}
+      const topic=expanded.id,first=streamTopic!==topic;
+      if(first){streamTopic=topic;streamFrom=streamTo=undefined;opening=true;}
       const items=streamItems(topic);
       let end=streamTo===undefined?items.length:items.findIndex(item=>item.id===streamTo)+1;
       if(end<=0){end=items.length;streamTo=undefined;}
@@ -717,13 +751,13 @@
         for(const [button,owner] of listenButtons)if(owner.box===box)listenButtons.delete(button);
         box.remove();
       }
-      historyStatus.textContent=shown.length?'':stream.hasEarlier?'Reading earlier messages…':'No messages yet.';
+      historyStatus.textContent=shown.length?'':stream.hasEarlier(topic)?'Reading earlier messages…':'No messages yet.';
       retryHistory.hidden=true;
       if(opening)openAtLatest();
       else if(followLatest&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
       else if(anchor&&anchor.parentNode===entries)entries.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
       historyScrollTop=entries.scrollTop;
-      onReady(true);tell();
+      onReady(true);if(first)fillSeen();tell();
     }
     // Earlier and later windows come from memory; only a topic whose earlier
     // events are not in this page yet reads earlier stream pages.
@@ -745,14 +779,14 @@
         if(end-from>STREAM_MAX)streamTo=items[from+STREAM_MAX-1].id;
         renderStream();return;
       }
-      if(!stream.hasEarlier)return;
+      if(!stream.hasEarlier(streamTopic))return;
       streamPaging=true;const owned=historyEpoch,topic=streamTopic,before=items.length;
       // A status line above the messages would move them while the reader
       // scrolls; it is shown only while there is nothing to read yet.
       if(!entries.children.length)historyStatus.textContent='Reading earlier messages…';
       try{
-        for(let n=0;n<8&&stream.hasEarlier&&streamItems(topic).length===before;n++)await stream.more();
-      }finally{if(owned===historyEpoch)streamPaging=false;}
+        for(let n=0;n<STREAM_READS&&stream.hasEarlier(topic)&&streamItems(topic).length===before;n++)if(!await stream.more(topic))break;
+      }finally{if(owned===historyEpoch)streamPaging=false;tell();}
       if(owned!==historyEpoch||streamTopic!==topic)return;
       const after=streamItems(topic),at=after.findIndex(item=>item.id===streamFrom);
       if(at>0)streamFrom=after[Math.max(0,at-STREAM_STEP)].id;

@@ -1104,7 +1104,7 @@ class Provider:
             return {}
         return told
 
-    def integrator_stream(self, after=0, limit=STREAM_PAGE, before=None):
+    def integrator_stream(self, after=0, limit=STREAM_PAGE, before=None, topic=None):
         """stream.events: the paired owner's integrator stream after a sequence.
 
         Gateway records every original, reply and status of every topic in one
@@ -1117,6 +1117,8 @@ class Provider:
         sequence (before=0: the newest events), still oldest first; its
         before is the page's first sequence and earlier tells whether older
         events exist. after and more keep their meaning for following.
+        With before, topic (the owner's topic identity) keeps only the events
+        of that topic, and the page names it.
 
         instructions tells where the instructions the page names stand now;
         the events are the history and stay as recorded.
@@ -1130,6 +1132,10 @@ class Provider:
         if not self.authorized(self.human):
             raise ProviderUnavailable('Integrator stream is not available for this account')
         topics = {row['id']: self.identity(row) for row in self.bindings()}
+        if topic is not None:
+            only = next((session for session, identity in topics.items() if identity == topic), None)
+            if before is None or only is None:
+                raise ValueError('Invalid stream topic')
         with closing(readonly(self.receiver['db_path'])) as db:
             try:
                 if before is None:
@@ -1137,9 +1143,10 @@ class Provider:
                         FROM integrator_stream WHERE human_id=? AND seq>? ORDER BY seq LIMIT ?''',
                         (self.human, after, limit + 1)).fetchall()
                 else:
-                    rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
-                        FROM integrator_stream WHERE human_id=? AND (?=0 OR seq<?) ORDER BY seq DESC LIMIT ?''',
-                        (self.human, before, before, limit + 1)).fetchall()
+                    rows = db.execute(f'''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                        FROM integrator_stream WHERE human_id=? AND seq<?{'' if topic is None else ' AND session_id=?'}
+                        ORDER BY seq DESC LIMIT ?''',
+                        (self.human, before or 2**63 - 1, *(() if topic is None else (only,)), limit + 1)).fetchall()
                     earlier = len(rows) > limit
                     rows = rows[:limit][::-1]
                     newest = rows[-1]['seq'] if rows else max(before - 1, 0)
@@ -1163,7 +1170,8 @@ class Provider:
                           'doc': docs[row['seq']]})
         if before is not None:
             return {'schema': self.STREAM, 'items': items, 'instructions': now, 'after': newest, 'more': later,
-                    'before': items[0]['seq'] if items else before, 'earlier': earlier}
+                    'before': items[0]['seq'] if items else before, 'earlier': earlier,
+                    **({} if topic is None else {'topic': topic})}
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
 
