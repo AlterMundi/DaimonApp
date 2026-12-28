@@ -150,6 +150,11 @@ def check(node, reads=0):
     return asked_back(node, reads)['blockers']
 
 
+def knows_projects(program_dir):
+    """Of an earlier release: one from before the projects is not given their work, and what is open of it is waited for."""
+    return b'close-projects' in (program_dir / 'daimon-entry').read_bytes()
+
+
 def left(node):
     """What is there for an earlier release only."""
     with sqlite3.connect(f'file:{node.root}/entry/core.sqlite?mode=ro', uri=True) as db:
