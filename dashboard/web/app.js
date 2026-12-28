@@ -366,9 +366,11 @@ function receipt(op) {
   for (const [state, count] of Object.entries(counts))
     $("#receipt").append(el("p", `${count} ${state}`));
 }
-// Offered only where it works now, as the Gateway says: an earlier one says nothing.
+const isStale = () => !snapshot || Date.now() / 1000 - snapshot.observed_at > 30;
+// Offered only where it works now, as the Gateway says: an earlier one says
+// nothing, and neither does a read that failed or an old one.
 function offerStop(op) {
-  $("#stop-all").hidden = op.global_stop !== true;
+  $("#stop-all").hidden = op?.global_stop !== true || isStale();
   $("#stop-one").hidden = !$("#stop-all").hidden;
 }
 // Nothing here stops everything: only the person's `/stop all` in Telegram does.
@@ -529,7 +531,7 @@ async function refreshConversationAlerts() {
 function render() {
   csrf = snapshot.csrf;
   $("#provider").textContent = snapshot.provider;
-  const stale = Date.now() / 1000 - snapshot.observed_at > 30;
+  const stale = isStale();
   $("#freshness").textContent =
     `${stale ? "Stale · " : ""}${new Date(snapshot.observed_at * 1000).toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })} AR`;
   $("#feedback").textContent = stale
@@ -610,6 +612,7 @@ async function refresh(force = false, readAlerts = true) {
   refreshing = true;
   $("#refresh").disabled = true;
   if (!snapshot) $("#overview").textContent = "Reading native state…";
+  else if (isStale()) offerStop();
   // This request remains independent of native Codex availability.
   const operations = api("alerts").then((data) => {
     csrf = data.csrf;
@@ -626,8 +629,9 @@ async function refresh(force = false, readAlerts = true) {
     render();
   } catch (e) {
     $("#feedback").textContent = e.message;
+    offerStop();
     if (!snapshot) $("#overview").textContent = "State unavailable";
-    if (snapshot && Date.now() / 1000 - snapshot.observed_at > 30)
+    if (snapshot && isStale())
       $("#freshness").textContent = "Stale observation";
     $("#resume").disabled = true;
   } finally {

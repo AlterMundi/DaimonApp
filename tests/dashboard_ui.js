@@ -16,7 +16,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
     addEventListener(name, handler) { this.handlers[name] = handler; },
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
-    close() {}, showModal() {},
+    close() {}, showModal() {}, querySelectorAll() { return []; },
   });
   const document = {
     hidden: true,
@@ -293,9 +293,27 @@ const hung = (options) => new Promise((resolve, reject) => {
   }
 
   // `/stop all` is offered only where the running Gateway says that it is on.
-  for (const [told, offered] of [[true, true], [false, false], [undefined, false], ["true", false]]) {
-    vm.runInContext(`offerStop(${JSON.stringify({state:"no_operation",global_stop:told})})`, resume.context);
-    assert.deepEqual([resume.nodes.get("#stop-all").hidden, resume.nodes.get("#stop-one").hidden], [!offered, offered], String(told));
+  // now: neither a read that failed nor an old observation offers it.
+  {
+    const lost = () => Promise.resolve({ok:false, status:503, json:async () => ({detail:"Receiving metadata unavailable"})});
+    let answer = lost;
+    const page = boot((route) => route === "api/session" ? ok() : route === "api/state" ? answer() : unavailable());
+    const state = (told, age = 0) => () => Promise.resolve({ok:true, json:async () => ({csrf:"fixture-csrf", provider:"fixture",
+      observed_at:Date.now() / 1000 - age, sessions:[], host:{}, stop:{state:"no_operation", global_stop:told}})});
+    const read = async (next) => { answer = next; await vm.runInContext("refresh(true)", page.context); await settle();
+      return [page.nodes.get("#stop-all").hidden, page.nodes.get("#stop-one").hidden]; };
+    await settle();
+    for (const [name, next, offered] of [["on", state(true), true], ["off", state(false), false], ["an earlier Gateway", state(), false],
+      ["not a yes", state("true"), false], ["on again", state(true), true], ["a failed read", lost, false], ["a second one", lost, false],
+      ["recovered", state(true), true], ["an old observation", state(true, 60), false], ["a fresh one", state(true), true]])
+      assert.deepEqual(await read(next), [!offered, offered], `${name}: ${page.nodes.get("#feedback").textContent}`);
+    assert.equal(page.nodes.get("#feedback").textContent, "");
+    // Back after a while: not offered while the state is being read again.
+    vm.runInContext("snapshot.observed_at -= 60", page.context);
+    let release; answer = () => new Promise((done) => { release = () => done(state(true)()); });
+    const again = vm.runInContext("refresh(true)", page.context); await settle();
+    assert.equal(page.nodes.get("#stop-all").hidden, true, "Not from what was read long ago");
+    release(); await again; assert.equal(page.nodes.get("#stop-all").hidden, false);
   }
 
   // An unavailable native probe cannot suppress operational incidents/controls.

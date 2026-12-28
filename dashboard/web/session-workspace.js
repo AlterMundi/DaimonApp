@@ -804,6 +804,7 @@
       if(!entries.children.length)historyStatus.textContent='Reading earlier messages…';
       for(let n=0;n<STREAM_READS&&stream.hasEarlier(topic)&&streamItems(topic).length===before;n++)
         if(!await stream.more(topic)){failed=true;break;}
+        else if(owned!==historyEpoch)break;
       tell();
       if(owned!==historyEpoch||streamTopic!==topic)return;
       streamPaging=false;
