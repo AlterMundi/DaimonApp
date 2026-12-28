@@ -160,9 +160,16 @@ A Gateway deploy runs these steps in order:
 `daimon-deploy gateway rollback --launch` selects `previous` through the same
 selector, watches it and swaps the links.
 
-It refuses, before it changes anything, when a profile of `previous` names a DMK
-binding whose schema that release's adapters do not read (DMK v4 converts the
-bindings in place): those turns would end with no answer. The order back is
+It refuses, before it changes anything, when it is not known that `previous`
+reads the DMK bindings that it would serve (DMK v4 converts the bindings in
+place): those turns would end with no answer. It takes each profile that a
+`worker_command` of its `gateway.toml` names, and asks the reader of that same
+worker. That configuration, a profile, a reader or a binding that is there and
+cannot be read refuses too, with the file and the reason, never what it holds.
+A binding that is not there does not refuse: no release serves it, the present
+one neither; it is said in the output. A topic on the
+[Code Mode worker](../adapters/claude/README.md#code-mode-terminal-adapter-candidate)
+keeps its session only while its own profile stays byte for byte. The order back is
 `step3 --back` of the host script of the DMK change, this rollback, then
 `gateway --back`. `--force` goes back anyway. The automatic rollback of a deploy
 does not ask: a Gateway that does not serve is worse.

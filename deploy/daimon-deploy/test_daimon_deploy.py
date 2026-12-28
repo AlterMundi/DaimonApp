@@ -1,4 +1,5 @@
 """Unit tests for daimon-deploy (standard library only)."""
+import contextlib
 import datetime
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import uuid
 from pathlib import Path
@@ -1566,42 +1568,120 @@ class WatchAndRollback(unittest.TestCase):
             self.assertEqual(dd.link_target(releases, "current"), candidate)
             self.assertEqual(dd.link_target(releases, "previous"), rollback)
 
-    def test_a_rollback_to_a_release_that_does_not_read_the_bindings_is_refused(self):
+    @contextlib.contextmanager
+    def rollback_to_a_release_with_bindings(self):
+        """A `previous` as a deploy renders it: a Claude and an ACP worker, each with its profile, its reader and its binding."""
         with tempfile.TemporaryDirectory() as tmp:
-            releases = Path(tmp).resolve() / "releases"
+            home = Path(tmp).resolve()
+            releases = home / "releases"
             serving, previous = releases / "gateway-2", releases / "gateway-1"
             for release in (serving, previous):
-                (release / "adapters" / "claude").mkdir(parents=True)
+                for part in ("claude", "acp"):
+                    (release / "adapters" / part).mkdir(parents=True)
                 (release / "daimon-gateway").write_text("")
             dd.set_link(releases, "current", serving)
             dd.set_link(releases, "previous", previous)
-            binding, worker = Path(tmp) / "binding.json", previous / dd.BINDING_READERS[0]
-            worker.write_text("if (binding.schema !== 'dmk.binding/v1') throw new Error('no');")
-            (previous / "claude-owner-profile.json").write_text(json.dumps(
-                {"sharedDmk": {"command": ["dmk"], "bindingFile": str(binding), "bodyRef": "b"}}))
-            (previous / "acp.json").write_text(json.dumps({"bodies": [{"sharedMemory": {"bindingFile": str(binding)}}]}))
-            (previous / "broken.json").write_text("{")
-            (previous / "gone.json").write_text(json.dumps({"bindingFile": str(Path(tmp) / "gone")}))
+            at = types.SimpleNamespace(home=home, previous=previous, selected=[], force=False)
+            at.claude, at.qwen = previous / "claude-owner-profile.json", previous / "qwen-owner-profile.json"
+            at.readers = {"claude": previous / "adapters/claude/gateway-worker.mjs", "acp": previous / "adapters/acp/shared-memory.mjs"}
+            at.bindings = {name: home / f"binding.{name}.json" for name in ("claude", "acp")}
+            at.config = previous / "gateway.toml"
+            at.config.write_text(f"""
+[interaction.claude_foreground]
+worker_command = ["/usr/bin/node", "{at.readers['claude']}", "--profile", "{at.claude}", "--topic-models-v1"]
+worker_preflight_command = ["/usr/bin/node", "{at.readers['claude']}", "--check-profile", "{at.claude}"]
+[interaction.qwen_foreground]
+worker_command = ["/usr/bin/node", "{previous}/adapters/acp/qwen-gateway-worker.mjs", "--profile", "{at.qwen}"]
+[interaction.goose_foreground]
+worker_command = ["/usr/bin/python3", "-B", "{previous}/canary.py"]
+""")
+            at.reads = lambda name, *schemas: at.readers[name].write_text(f"if (![{', '.join(map(repr, schemas))}].includes(x.schema)) throw 0;")
+            at.binds = lambda name, schema: at.bindings[name].write_text(json.dumps({"schema": schema, "being_ref": "private-being"}))
+            for name in at.readers:
+                at.reads(name, self.V3)
+                at.binds(name, self.V3)
+            at.claude.write_text(json.dumps({"sharedDmk": {"command": ["dmk"], "bindingFile": str(at.bindings["claude"]), "bodyRef": "b"}}))
+            at.qwen.write_text(json.dumps({"sharedMemory": {"bindingFile": str(at.bindings["acp"])}}))
             gateway = dd.Gateway({"releases": str(releases), "repo": tmp, "unit": "gateway.service"})
             gateway.live = lambda: {"exe": str(serving / "daimon-gateway")}
-            selected = []
-            gateway.select_rollback = lambda release, sha: selected.append(Path(release).name)  # None: it failed
+            gateway.select_rollback = lambda release, sha: at.selected.append(Path(release).name)  # None: it failed
 
             def rollback(**how):
+                """What it said, and whether it had begun to go back."""
+                before = len(at.selected)
                 with mock.patch.object(dd, "refuse_inside"), self.assertRaises(dd.Refused) as refused:
                     gateway.rollback(0, **how)
-                return str(refused.exception)
-            binding.write_text(json.dumps({"schema": "dmk.binding/v2"}))
-            text = rollback()
-            self.assertEqual(selected, [])
-            self.assertIn("(acp.json: dmk.binding/v2, claude-owner-profile.json: dmk.binding/v2)", text)
+                return str(refused.exception), len(at.selected) > before
+            at.rollback = rollback
+            yield at
+
+    V3, V4 = ("hmk" + ".deep-recall.binding/v1", "dmk.deep-recall.binding/v1")
+
+    def test_a_rollback_to_a_release_that_does_not_read_the_bindings_is_refused(self):
+        with self.rollback_to_a_release_with_bindings() as at:
+            self.assertTrue(at.rollback()[1])
+            for name in at.bindings:
+                at.binds(name, self.V4)
+            text, began = at.rollback()
+            self.assertFalse(began)
+            for said in (*at.bindings.values(), at.claude, at.qwen, *at.readers.values()):
+                self.assertIn(str(said), text)
             order = [text.index(step) for step in ("`step3 --back`", "this rollback", "`gateway --back`")]
             self.assertEqual(order, sorted(order))
-            # The operator may insist, and a binding that the release reads refuses nothing.
-            self.assertIn("rollback selection failed", rollback(force=True))
-            binding.write_text(json.dumps({"schema": "dmk.binding/v1"}))
-            self.assertIn("rollback selection failed", rollback())
-            self.assertEqual(selected, ["gateway-1", "gateway-1"])
+            self.assertTrue(at.rollback(force=True)[1])
+            # What the reader of one harness reads says nothing of another's.
+            for new, old in (("acp", "claude"), ("claude", "acp")):
+                at.reads(new, self.V3, self.V4)
+                at.reads(old, self.V3)
+                text, began = at.rollback()
+                self.assertFalse(began, new)
+                self.assertIn(f"{at.bindings[old]} of", text)
+                self.assertNotIn(f"{at.bindings[new]} of", text)
+            at.reads("acp", self.V3, self.V4)
+            self.assertTrue(at.rollback()[1])
+
+    def test_a_rollback_is_refused_where_the_bindings_cannot_be_looked_at(self):
+        with self.rollback_to_a_release_with_bindings() as at:
+            # What no worker command names is not of the bindings, whatever it holds.
+            (at.previous / "broken.json").write_text("{")
+            (at.previous / "receipt.json").write_text(json.dumps({"bindingFile": str(at.home)}))
+            self.assertTrue(at.rollback()[1])
+            needed = (at.config, at.claude, at.qwen, at.readers["claude"], at.readers["acp"], *at.bindings.values())
+            for file in needed:
+                whole = file.read_text()
+                spoilt = [None] if file in at.readers.values() else ['{"secret-word', "[]", '"secret-word"']
+                if file in at.bindings.values():
+                    spoilt = [*spoilt, "{}", '{"schema": 1}', '{"schema": "secret-word/v1"}']
+                for text in spoilt:
+                    file.unlink()
+                    if text is None:
+                        file.mkdir()  # there, and no file
+                    elif not (file == at.config and text == "[]"):
+                        file.write_text(text)
+                    said, began = at.rollback()
+                    self.assertFalse(began, (file.name, text))
+                    self.assertIn(str(file), said)
+                    self.assertNotIn("secret-word", said)
+                    self.assertNotIn("private-being", said)
+                    self.assertTrue(at.rollback(force=True)[1])
+                    file.rmdir() if text is None else file.unlink(missing_ok=True)
+                    file.write_text(whole)
+            for file in (at.claude, at.readers["acp"]):
+                whole = file.read_text()
+                file.unlink()
+                self.assertFalse(at.rollback()[1], file.name)
+                file.write_text(whole)
+            # A binding that is not there serves neither release: it keeps nobody from going back. A link to nowhere is there.
+            at.bindings["acp"].unlink()
+            self.assertTrue(at.rollback()[1])
+            at.bindings["acp"].symlink_to(at.home / "nowhere")
+            self.assertFalse(at.rollback()[1])
+            at.bindings["acp"].unlink()
+            # A worker whose reader is not known, with a binding.
+            at.config.write_text(at.config.read_text().replace("qwen-gateway-worker", "another-worker"))
+            text, began = at.rollback()
+            self.assertFalse(began)
+            self.assertIn("another-worker.mjs", text)
 
 
 class NativeObservation(unittest.TestCase):
