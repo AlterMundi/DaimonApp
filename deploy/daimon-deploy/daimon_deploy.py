@@ -867,6 +867,8 @@ BINDING_READERS = {"adapters/claude/gateway-worker.mjs": "adapters/claude/gatewa
                    "adapters/acp/minimax-gateway-worker.mjs": "adapters/acp/shared-memory.mjs",
                    "adapters/acp/qwen-gateway-worker.mjs": "adapters/acp/shared-memory.mjs"}
 WORKER_COMMANDS = ("worker_command", "worker_preflight_command")
+# The schemas of a DMK binding, of v3 and of v4. A reader's file names those of other protocols too.
+BINDING_SCHEMAS = ("hmk.deep-recall.binding/v1", "dmk.deep-recall.binding/v1")
 
 
 def serving_profiles(value):
@@ -896,7 +898,7 @@ def unread_bindings(release):
     Each profile that `gateway.toml` gives to a worker is asked of the reader of that same worker. An adapter that meets
     a binding it does not read ends its turn with no answer. A configuration, a profile, a reader or a binding that is
     there and cannot be read is a reason too. A binding that is *not there* is none: no release serves it, the one that
-    serves now neither. No reason has a value of a file in it. What no worker command names is not looked at."""
+    serves now neither. Only the system's word that there is no such file says so: an error in looking is a reason. No reason has a value of a file in it. What no worker command names is not looked at."""
     class Unknown(Exception):
         pass
 
@@ -925,12 +927,18 @@ def unread_bindings(release):
         for binding in named:
             if not isinstance(binding, str) or not os.path.isabs(binding):
                 raise Unknown(f"the profile {profile} names a DMK binding by no absolute path")
-            if not os.path.lexists(binding):
+            try:
+                os.lstat(binding)
+            except FileNotFoundError:
                 log(f"the DMK binding {binding} of {profile} is not there: no release serves it")
                 continue
+            except (OSError, ValueError) as e:
+                raise Unknown(f"the DMK binding {binding} of {profile} cannot be looked at ({getattr(e, 'strerror', None) or type(e).__name__})") from None
             schema = read(binding, an_object, "the DMK binding").get("schema")
             if not isinstance(schema, str) or not schema:
                 raise Unknown(f"the DMK binding {binding} of {profile} says no schema")
+            if schema not in BINDING_SCHEMAS:
+                raise Unknown(f"the DMK binding {binding} of {profile} does not have the schema of one")
             if f"'{schema}'" not in text and f'"{schema}"' not in text:
                 raise Unknown(f"the DMK binding {binding} of {profile} has a schema that {reader} does not read")
 

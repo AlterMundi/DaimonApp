@@ -451,8 +451,9 @@ const RECALL_V4: &str = "dmk.deep-recall.binding/v1";
 /// One that is *not there*, at that path, blocks nothing: it serves no
 /// release, this one neither. One that is there and is not a binding that a
 /// release serves is an error, as is a list that is not one: it is not known
-/// what the earlier release would be left with. An error names the file and
-/// what is wrong, never what the file holds.
+/// what the earlier release would be left with. It is not all that the adapters
+/// check: what both releases refuse alike is not lost by going back. An error
+/// names the file and what is wrong, never what the file holds.
 fn only_v4(list: &Path) -> Result<Vec<PathBuf>, String> {
     let of = |file: &Path, why: &str| format!("{}: {why}", file.display());
     let body = regular(list)?.ok_or_else(|| of(list, "it is not there"))?;

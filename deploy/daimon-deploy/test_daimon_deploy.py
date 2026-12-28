@@ -1677,7 +1677,30 @@ worker_command = ["/usr/bin/python3", "-B", "{previous}/canary.py"]
             at.bindings["acp"].symlink_to(at.home / "nowhere")
             self.assertFalse(at.rollback()[1])
             at.bindings["acp"].unlink()
+            # One that cannot be looked at is not one that is not there.
+            at.binds("acp", self.V4)
+            lstat = os.lstat
+
+            def denied(path, *rest, **how):
+                if str(path) == str(at.bindings["acp"]):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return lstat(path, *rest, **how)
+            with mock.patch.object(dd.os, "lstat", denied):
+                text, began = at.rollback()
+                self.assertFalse(began)
+                self.assertIn(f"{at.bindings['acp']} of", text)
+                self.assertIn("Permission denied", text)
+            # The reader's file names the schema of another protocol, and that is no DMK binding.
+            at.reads("acp", self.V3, "dm.agent-chat.binding/v1")
+            at.binds("acp", "dm.agent-chat.binding/v1")
+            text, began = at.rollback()
+            self.assertFalse(began)
+            self.assertIn(f"{at.bindings['acp']} of", text)
+            at.binds("acp", self.V3)
+            self.assertTrue(at.rollback()[1])
+            at.bindings["acp"].unlink()
             # A worker whose reader is not known, with a binding.
+            at.binds("acp", self.V3)
             at.config.write_text(at.config.read_text().replace("qwen-gateway-worker", "another-worker"))
             text, began = at.rollback()
             self.assertFalse(began)
