@@ -48,6 +48,7 @@ PAUSE_MAX_SECONDS = 1800
 
 # Exit codes (kept from the 2026-12-05 coordinator so existing readers keep working).
 EXIT_OK, EXIT_PRECONDITION = 0, 2
+EXIT_BODY = 1                   # fleet: a body is not where it was asked to be; the result says which
 EXIT_IN_GATEWAY_CGROUP = 64
 EXIT_SELECTION_FAILED = 70      # selector failed and restored the predecessor itself
 EXIT_ROLLED_BACK = 71           # a probe failed after selection; previous is serving
@@ -1200,8 +1201,11 @@ class Gateway:
     # -- deploy
     def deploy(self, tag, drain_minutes, watch_minutes, dry_run=False, previous=None):
         refuse_inside(self.unit)
-        meta = self.build(tag)
-        release = self.releases / tag
+        release = self.releases / str(tag)
+        # A dry run looks at what is built: it fetches, builds and writes nothing.
+        meta = read_json(release / "release.json") if dry_run else self.build(tag)
+        if not meta:
+            raise Refused(f"{tag} is not built, and a dry run does not build it: daimon-deploy gateway build --tag {tag}")
         if sha256(release / "daimon-gateway") != meta["sha256"]:
             raise Refused("release binary differs from its release.json")
         live = self.live()
@@ -1487,10 +1491,6 @@ class Core:
         commit = self.commit(value)
         name = core_release.name_of(commit)
         archive, meta = self.packages / f"{name}.tgz", self.packages / f"{name}.json"
-        if (done := read_json(meta)) and not only_build:
-            if done.get("commit") != commit or not archive.is_file() or sha256(archive) != done.get("sha256"):
-                raise Refused(f"{archive} is not what {meta} says; packages are never edited")
-            return done
         if reviewed:
             if git(self.repo, "merge-base", "--is-ancestor", reviewed, commit, check=False).returncode:
                 raise Refused(f"{commit[:8]} does not hold the reviewed {reviewed[:8]}")
@@ -1500,6 +1500,10 @@ class Core:
         before = self.served()
         if before and git(self.repo, "merge-base", "--is-ancestor", before, commit, check=False).returncode:
             raise Refused(f"{commit[:8]} does not hold what serves ({before[:8]})")
+        if (done := read_json(meta)) and not only_build:  # what was asked holds of this commit: only now one from before does
+            if done.get("commit") != commit or not archive.is_file() or sha256(archive) != done.get("sha256"):
+                raise Refused(f"{archive} is not what {meta} says; packages are never edited")
+            return done
         tree, target = Path(self.cfg["build_worktree"]), Path(self.cfg["cargo_target"])
         ok, free, floor = free_enough(target.parent if target.parent.exists() else "/")
         if not ok:
@@ -1512,7 +1516,11 @@ class Core:
         gate = [sys.executable, "-B", str(tree / "scripts/v1_acceptance.py"), "--release", commit]
         # The record of a whole green run comes first; a build ahead of it packs nothing.
         record = None if only_build else json.loads(run(gate, cwd=str(tree), timeout=600).stdout)
-        env = {"CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0"}
+        # The programs go to other bodies: no folder of this host stays in them, and pack refuses one that has any.
+        private = {Path.home(): "/builder", target: "/target", tree: "/source"}  # the last one that fits is used
+        env = {"CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0",
+               "RUSTFLAGS": " ".join(f"--remap-path-prefix={at}={name}" for at, name in private.items()),
+               **{flags: " ".join(f"-ffile-prefix-map={at}={name}" for at, name in private.items()) for flags in ("CFLAGS", "CXXFLAGS")}}
         if self.toolchain:
             env["PATH"] = self.toolchain + os.pathsep + os.environ.get("PATH", "")
         if self.cfg.get("jobs"):
@@ -1532,12 +1540,12 @@ class Core:
         version = (f"{name}\n\nSource: {commit}, tree {git(self.repo, 'rev-parse', commit + '^{tree}').stdout.strip()}\n"
                    f"{rustc}, cargo build --release --locked\nTopics follow `current`: scripts/topic/daimon-release\n")
         try:
-            digest = core_release.pack(tree, target / "release", record, version, archive, when)
+            digest = core_release.pack(self.repo, commit, target / "release", record, version, archive, when, private)
         except core_release.Refused as error:
             raise Refused(str(error)) from None
         out = {"name": name, "commit": commit, "sha256": digest, "size": archive.stat().st_size, "built_at": now_iso(), "rustc": rustc}
         if before:  # a script or an adapter may need one of these
-            packed = {str(p.relative_to(tree)) for p in core_release.tree_files(tree).values()}
+            packed = {of for of, _ in core_release.tree_files(self.repo, commit).values()}
             added = git(self.repo, "diff", "--name-only", "--diff-filter=A", before, commit, "--", "adapters", "scripts").stdout.split()
             out["new_and_not_packed"] = [f for f in added if f not in packed and not re.search(r"(^|/)tests?/|test|\.rs$", f)]
         write_json(meta, out)
@@ -1638,13 +1646,13 @@ def launch(argv, unit_name):
 
 
 def fleet_command(cfg, gateway, args):
-    """fleet status | check | update | rollback, the last two with --body NAME or --all; see fleet.py."""
+    """fleet status | check | update | rollback; see fleet.py."""
     import fleet as fleet_module  # beside this file in every release
     section = cfg.get("fleet")
     if not section or not section.get("bodies"):
         raise Refused("no [[fleet.bodies]] in the host configuration")
-    if args.action not in ("status", "check", "update", "rollback"):
-        raise Refused(f"fleet has no {args.action}")
+    if "auto" in section:
+        log("[fleet] auto is not read any more: a body is updated without being named when its own entry has automatic = true")
     publish = None
     if section.get("alerts") and args.action != "status" and not args.dry_run:
         try:
@@ -1658,39 +1666,56 @@ def fleet_command(cfg, gateway, args):
         return fleet.status()
     names = [b["name"] for b in fleet.bodies]
     if args.action != "check":
-        if bool(args.body) == args.all:
-            raise Refused(f"fleet {args.action} takes either --body NAME or --all, which is {', '.join(names)}")
+        if (bool(args.body), args.all, args.automatic).count(True) != 1:
+            raise Refused(f"fleet {args.action} takes --body NAME" + (
+                f", --all, which is {', '.join(names)}, or --automatic, which is {', '.join(fleet.automatic()) or 'none'}" if args.action == "update" else
+                ": each goes back to its own release before"))
         if unknown := sorted(set(args.body) - set(names)):
             raise Refused(f"no fleet body {', '.join(unknown)}: there are {', '.join(names)}")
-        if args.action == "rollback" and args.all:
-            raise Refused("fleet rollback takes --body NAME: each goes back to its own release before")
+        if args.force and not args.body:
+            raise Refused("--force is of a body that is named: --body NAME")
         if args.tag and args.tag != fleet.target()["tag"]:
             raise Refused(f"the fleet follows what this host serves, {fleet.target()['tag']}, and not {args.tag}")
-    elif args.body or args.all:
-        raise Refused("fleet check looks at every body; fleet update --body NAME updates one")
+    only = args.body or (fleet.automatic() if args.automatic else names)
     if args.dry_run:
-        return fleet.plan(args.action, args.body or None, args.force)
+        return fleet.plan(args.action, only, args.force)
     try:
         with fleet_module.fleet_lock(fleet.state_dir):
-            if args.action == "rollback":
-                return fleet.rollback(args.body)
-            return fleet.run(only=args.body or None, force=args.force)
+            if args.action == "check":
+                return fleet.check()
+            return fleet.rollback(only) if args.action == "rollback" else fleet.run(only, args.force)
     except RuntimeError as error:
         raise Refused(str(error), EXIT_LOCKED) from None
 
 
-def trigger_fleet(cfg, out):
-    """After a serving deploy: start the fleet unit so every body follows this release."""
-    fleet = cfg.get("fleet") or {}
-    if isinstance(out, dict) and out.get("serving") and fleet.get("auto") and fleet.get("bodies"):
-        unit = fleet.get("unit", "daimon-deploy-fleet.service")
-        started = run(["systemctl", "--user", "start", "--no-block", unit], env=user_env(), check=False, timeout=30)
-        out["fleet"] = {"unit": unit, "started": started.returncode == 0}
-        log("fleet propagation:", unit, "started" if started.returncode == 0 else started.stderr.strip()[-200:])
-    return out
+def fleet_not_done(args, out):
+    """The bodies for which the act did not do what was asked. A body that is only read, or updated without being named, may wait for its turn."""
+    done = {"rollback": {"went_back", "would_go_back"}}.get(args.action, {"serving", "current", "would_update", "would_resume"})
+    if args.action == "check" or args.automatic:
+        done |= {"behind", "held", "halted", "deferred_busy", "in_progress", "went_back"}
+    return [name for name, body in out.get("bodies", {}).items() if args.action != "status" and body["outcome"] not in done]
 
 
-DRY_RUNS = {("gateway", "deploy"), ("teledaimon", "deploy"), ("fleet", "check"), ("fleet", "update"), ("fleet", "rollback")}
+# What each act takes, beside its name. Any other option is refused: one that is typed and not used says what does not happen.
+ACTS = {
+    "status": {"status": ""},
+    "gateway": {"status": "", "tag": "push", "adopt": "rebase_from apply", "build": "tag", "gc": "apply", "tidy": "apply", "rehearse": "", "canary": "",
+                "deploy": "tag drain_minutes watch_minutes dry_run launch", "rollback": "watch_minutes force launch"},
+    "teledaimon": {"status": "", "tidy": "apply", "deploy": "tag watch_minutes dry_run launch"},
+    "core": {"status": "", "build": "commit reviewed force only_build", "install": "commit"},
+    "fleet": {"status": "", "check": "", "update": "body all automatic tag force dry_run", "rollback": "body dry_run"},
+}
+
+
+def refuse_unused(parser, args):
+    if args.action not in ACTS[args.component]:
+        raise Refused(f"{args.component} has no {args.action}")
+    takes = ACTS[args.component][args.action].split()
+    given = [k for k, v in vars(args).items() if k not in ("component", "action") and v != parser.get_default(k)]
+    if unused := [f"--{k.replace('_', '-')}" for k in given if k not in takes]:
+        raise Refused(f"{args.component} {args.action} has no {', '.join(unused)}")
+    if args.dry_run and getattr(args, "launch", False):
+        raise Refused("a --dry-run restarts nothing: it needs no --launch")
 
 
 def main(argv=None):
@@ -1711,6 +1736,7 @@ def main(argv=None):
     parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
     parser.add_argument("--body", action="append", default=[], help="fleet update, rollback: only these bodies")
     parser.add_argument("--all", action="store_true", help="fleet update: every body")
+    parser.add_argument("--automatic", action="store_true", help="fleet update: the bodies whose own entry has automatic = true")
     parser.add_argument("--commit", help="core build, install: the commit, or a tag")
     parser.add_argument("--reviewed", help="core build: the reviewed head, whose tree the commit must have")
     parser.add_argument("--only-build", action="store_true", help="core build: ahead of the commit's run; it packs nothing")
@@ -1721,8 +1747,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
-        if args.dry_run and (args.component, args.action) not in DRY_RUNS:
-            raise Refused(f"{args.component} {args.action} has no --dry-run")
+        refuse_unused(parser, args)
         cfg = load_config()
         gateway = Gateway(cfg["gateway"])
         if args.component == "status":
@@ -1737,7 +1762,7 @@ def main(argv=None):
                 raise Refused("--commit is required")
             out = {"status": core.status, "install": lambda: core.install(args.commit),
                    "build": lambda: core.locked_build(args.commit, args.reviewed, args.force, args.only_build),
-                   }.get(args.action, lambda: (_ for _ in ()).throw(Refused(f"core has no {args.action}")))()
+                   }[args.action]()
         elif args.launch and args.action in ("deploy", "rollback"):
             out = launch(argv, f"daimon-deploy-{args.component}-{args.action}-{int(time.time())}")
         elif args.component == "gateway":
@@ -1746,7 +1771,7 @@ def main(argv=None):
             out = {"status": gateway.status, "tag": lambda: gateway.tag(args.push),
                    "adopt": lambda: gateway.adopt(args.rebase_from, args.apply),
                    "build": lambda: locked_build(gateway, args.tag),
-                   "deploy": lambda: trigger_fleet(cfg, gateway.deploy(args.tag, drain_m, watch_m, args.dry_run)),
+                   "deploy": lambda: gateway.deploy(args.tag, drain_m, watch_m, args.dry_run),
                    "rollback": lambda: gateway.rollback(watch_m, args.force),
                    "gc": lambda: gc(gateway.releases, args.apply, consoles=gateway.cfg.get("consoles")),
                    "tidy": lambda: tidy(gateway.unit, args.apply),
@@ -1754,18 +1779,19 @@ def main(argv=None):
                                                                 or Path(gateway.live()["binary"]).parent),
                    "canary": lambda: canary(gateway.live()["binary"], gateway.live()["profile"],
                                             cfg["gateway"].get("canary")),
-                   }.get(args.action, lambda: (_ for _ in ()).throw(Refused(f"gateway has no {args.action}")))()
+                   }[args.action]()
         else:
             td = TeleDaimon(cfg.get("teledaimon", {}), cfg["gateway"])
             watch_m = args.watch_minutes if args.watch_minutes is not None else cfg.get("teledaimon", {}).get("watch_minutes", 3)
             out = {"status": td.status, "deploy": lambda: td.deploy(args.tag, watch_m, args.dry_run),
-                   "tidy": lambda: tidy(td.unit, args.apply)}.get(args.action, lambda: (_ for _ in ()).throw(
-                       Refused(f"teledaimon has no {args.action}")))()
+                   "tidy": lambda: tidy(td.unit, args.apply)}[args.action]()
     except (Refused, core_release.Refused) as refusal:
         log("REFUSED:", refusal)
         return getattr(refusal, "code", EXIT_PRECONDITION)
+    if left := fleet_not_done(args, out) if args.component == "fleet" else []:
+        log("NOT DONE:", ", ".join(f"{name}: {out['bodies'][name]['outcome']}" for name in left))
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
-    return EXIT_OK
+    return EXIT_BODY if left else EXIT_OK
 
 
 if __name__ == "__main__":

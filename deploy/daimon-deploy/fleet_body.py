@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Update one fleet body to a Gateway release, inside the body, as root.
 
-  fleet_body.py status SPEC_JSON          read-only: serving tags, units, disk
+  fleet_body.py status SPEC_JSON          read-only: serving tags, units, disk, the last operation
   fleet_body.py update KIT_DIR            stage, back up, select, restart, verify;
                                           roll back this body on a failed verification
-  fleet_body.py rollback KIT_DIR          back to what the body served before the update of KIT_DIR,
-                                          by the same steps from 2 on
+  fleet_body.py rollback SPEC_JSON        back to what the body served before its last update, by the same steps from 2 on
+  fleet_body.py resume SPEC_JSON          the operation that was cut, to its end
   fleet_body.py verify SPEC_JSON          read-only verification of the serving release
 
 daimon-deploy (fleet.py) builds KIT_DIR on the pool host from the release that
@@ -30,21 +30,30 @@ the procedure of the 2026-12-10 fleet updates (up17.sh) made release-agnostic:
 
 The core of the same commit (core.tgz, for a body with core_releases) is put beside the
 releases of the core by the body's own user before step 2, and serves from after step 6
-by `daimon-release use` (core_release.py of the staged release). A failed Gateway leaves
-the core as it was. Going back puts both back; the journal and what the Topics wrote stay.
+by `daimon-release use` (core_release.py of the staged release).
+
+An update and a rollback are one operation between two ends, each a Gateway and a core (or
+that none serves). OPERATION says both ends before anything changes. It is done when both
+halves are seen at the new end. If one half refuses, the other is put back; if that cannot
+be, the operation stays pending, and so it does when it is cut. The next act goes on from
+what OPERATION says, whatever serves by then. Going back changes programs: the journal and
+what the Topics wrote stay (SCOPE).
 
 Never sends input, replays work, pauses goals or triggers a global Stop.
 Standard library only.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import fcntl
 import hashlib
 import json
 import os
 import pwd
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -56,11 +65,15 @@ SCHEMA = "daimon-deploy.fleet-body/v1"
 REL_ROOT = Path("/opt/daimon-gateway/releases")
 CONV_ROOT = Path("/var/lib/daimon-app")
 KIT = "/root/fleet-{tag}"  # REMOTE_KIT of fleet.py
+OPERATION = Path("/root/fleet-operation.json")  # the last operation of this body, or the one that is not at its end
+DONE = ("serving", "went_back")  # outcomes of an operation that reached its new end
+SCOPE = ("This changes programs. What was written stays as it is: the journal of the Gateway and what the Topics wrote. "
+         "That the older version reads it is not guaranteed.")
 TAG_RE = re.compile(r"^gateway-\d{4}\.\d{2}\.\d{2}\.\d+$")
 TERMINAL = {"completed", "failed", "cancelled", "canceled", "interrupted", "aborted", "superseded", "rejected",
             "expired", "abandoned", "not_submitted", "refused"}
 EXIT_OK, EXIT_RESTORED, EXIT_USAGE = 0, 1, 2
-EXIT_ROLLED_BACK, EXIT_ROLLBACK_FAILED, EXIT_BUSY = 71, 72, 75
+EXIT_ROLLED_BACK, EXIT_PENDING, EXIT_BUSY = 71, 72, 75
 MAX_SCAN_BYTES = 4 << 20
 
 GATE_CODE = """
@@ -77,6 +90,10 @@ print(d.execute('select count(*) from turns').fetchone()[0],d.execute('pragma in
 
 
 class Failed(Exception):
+    pass
+
+
+class Running(Failed):
     pass
 
 
@@ -321,23 +338,94 @@ def core_act(spec, tag, act, *args, archive=None):
     return value
 
 
-def way_back(kit):
-    """{"tag", "core"} that the update of KIT replaced; what it did not replace is not there."""
-    kit = Path(kit)
+# ---------------------------------------------------------------- the operation
+
+@contextlib.contextmanager
+def one_at_a_time(wait=5.0):
+    """One operation at a time in this body: the one of a connection that was lost can still go on."""
+    with open(OPERATION.with_suffix(".lock"), "a") as lock:
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > until:
+                    raise Running("another operation goes on in this body") from None
+            time.sleep(0.2)
+        yield
+
+
+def goes_on():
     try:
-        return json.loads((kit / "way-back.json").read_text())
+        with open(OPERATION.with_suffix(".lock")) as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except FileNotFoundError:
-        pass
-    try:  # a kit from before way-back.json
-        last = json.loads((kit / "receipt.json").read_text())
-        old = (last.get("before") or {}).get("tag")
-        return {"tag": old} if last.get("outcome") == "serving" and old and old != last.get("tag") else {}
-    except (OSError, ValueError):
-        return {}
+        return False
+    except BlockingIOError:
+        return True
+    return False
 
 
-def replaced(kit, **what):
-    (Path(kit) / "way-back.json").write_text(json.dumps({**way_back(kit), **what}))
+def read_operation():
+    try:
+        return json.loads(OPERATION.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise Failed(f"{OPERATION} cannot be read, and says what was going on here: {type(error).__name__}") from error
+
+
+def write_operation(op):
+    new = OPERATION.with_suffix(".new")
+    with open(new, "w") as out:
+        os.fchmod(out.fileno(), 0o600)
+        json.dump(op, out, indent=1)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(new, OPERATION)
+    directory = os.open(OPERATION.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def pending(op):
+    return bool(op) and not op.get("outcome")
+
+
+def observed(spec):
+    """What serves now: the Gateway and, in a body that takes it, the core (None: none is selected)."""
+    return {"gateway": serving(spec)["tag"], **({"core": core_serving(spec)} if spec.get("core_releases") else {})}
+
+
+def reached(op):
+    """The last operation that got to its new end: OP, or the one before when OP changed nothing."""
+    return op if op and op.get("outcome") in DONE else (op or {}).get("previous")
+
+
+def way_back(op, now):
+    """(the end that a rollback goes to, None), or (None, why there is none)."""
+    if pending(op):
+        return (op["from"] if op["direction"] == "update" else op["to"]), None
+    last = reached(op)
+    if not last:  # the last update was by a tool from before OPERATION, and only of the Gateway
+        try:
+            kit = json.loads((Path(KIT.format(tag=now["gateway"])) / "receipt.json").read_text())
+            old = (kit.get("before") or {}).get("tag") if kit.get("outcome") == "serving" else None
+        except (OSError, ValueError):
+            old = None
+        return ({**now, "gateway": old}, None) if old and old != now["gateway"] else (None, "its last update left no way back")
+    if last["direction"] == "rollback":
+        return None, f"it went back already, from {ends(last['from'])}"
+    if any(now.get(half) != name for half, name in last["to"].items()):
+        return None, f"it serves {ends(now)}, and not what its last update left, {ends(last['to'])}"
+    return {**now, **last["from"]}, None
+
+
+def ends(end):
+    return f"{end['gateway']}" + (f" with {end['core'] or 'no core'}" if "core" in end else "")
 
 
 def free_gb(path="/"):
@@ -658,12 +746,22 @@ def live_files_matching(spec, regex):
 
 # ---------------------------------------------------------------- commands
 
+def last_operation(spec, tag):
+    try:
+        op = read_operation()
+    except Failed as error:
+        return {"operation": {"error": str(error)}, "before": None, "running": goes_on()}
+    before, why = way_back(op, {**observed(spec), "gateway": tag})
+    return {"operation": {k: v for k, v in op.items() if k not in ("receipt", "previous")} if op else None,
+            "before": before, **({"no_way_back": why} if why else {}), "running": goes_on()}
+
+
 def status(spec):
     state = serving(spec)
     return {"schema": SCHEMA, "at": now_iso(), **state, "drift": drift(spec, state["tag"]),
             "units": {u: show(u, "ActiveState") for u in [spec["gateway_unit"], *spec["watch_units"]]},
             **({"core": {"serving": core_serving(spec)}} if spec.get("core_releases") else {}),
-            "before": way_back(KIT.format(tag=state["tag"])) or None,
+            **last_operation(spec, state["tag"]),
             "free_gb": free_gb(), "staged": sorted(p.name for p in REL_ROOT.iterdir() if TAG_RE.match(p.name))
             if REL_ROOT.is_dir() else []}
 
@@ -688,98 +786,200 @@ def rollback(spec, backup_root, old):
     return state["tag"] == old and healthy and readable, {**state, "config_readable": readable}
 
 
-def begin(kit, spec, name):
-    """The receipt of an act, and how it ends: written in KIT/NAME and printed."""
-    receipt = {"schema": SCHEMA, "body": spec.get("name"), "tag": spec["tag"], "started_at": now_iso()}
+def say(receipt, outcome, reason=None):
+    receipt.update(outcome=outcome, finished_at=now_iso(), **({"reason": reason} if reason else {}))
+    print(json.dumps(receipt, indent=1))
 
-    def finish(outcome, code, **extra):
-        receipt.update(outcome=outcome, finished_at=now_iso(), **extra)
-        (kit / name).write_text(json.dumps(receipt, indent=1))
-        print(json.dumps(receipt, indent=1))
-        return code
-    return receipt, finish
+
+def receipt_of(spec, op=None):
+    return {"schema": SCHEMA, "body": spec.get("name"), "started_at": now_iso(), **({"before": serving(spec)} if not op else {})}
 
 
 def update(kit):
+    """The release of KIT, with its core; or, first of all, the end of an operation that was cut."""
     kit = Path(kit)
     spec = load_spec(str(kit / "body.json"))
     new, core = spec["tag"], spec.get("core")
     if not TAG_RE.match(new):
         raise Failed(f"invalid tag {new}")
-    receipt, finish = begin(kit, spec, "receipt.json")
-    before = serving(spec)
-    old = before["tag"]
-    receipt["before"] = before
-    if not old:
-        return finish("refused", EXIT_USAGE, reason=f"the Gateway does not run from {REL_ROOT}: {before['exe']}")
+    if pending(op := read_operation()):
+        return carry_out(spec, op)
+    receipt, before = {**receipt_of(spec), "tag": new}, observed(spec)
+    if not before["gateway"]:
+        say(receipt, "refused", f"the Gateway does not run from {REL_ROOT}: {receipt['before']['exe']}")
+        return EXIT_USAGE
     if free_gb() < spec["min_free_gb"]:
-        return finish("refused", EXIT_USAGE, reason=f"only {free_gb()} GB free")
-    receipt["stage"] = stage(kit, spec, new)
-    if core:
-        receipt["core"] = {"before": core_serving(spec)}
-        try:
-            receipt["core"].update(core_act(spec, new, "install", core["name"], core["sha256"], archive=kit / "core.tgz"))
-        except (Failed, OSError, subprocess.SubprocessError) as error:
-            return finish("prep_failed", EXIT_RESTORED, reason=str(error)[:500], serving=before)
-    if old == new:
+        say(receipt, "refused", f"only {free_gb()} GB free")
+        return EXIT_USAGE
+    try:
+        receipt["stage"] = stage(kit, spec, new)
+        if core:
+            receipt["core_install"] = core_act(spec, new, "install", core["name"], core["sha256"], archive=kit / "core.tgz")
+    except (Failed, OSError, subprocess.SubprocessError) as error:
+        receipt.update(after=serving(spec), observed=observed(spec))
+        say(receipt, "prep_failed", str(error)[:500])
+        return EXIT_RESTORED
+    to = {**before, "gateway": new, **({"core": core["name"]} if core else {})}
+    if to == before:
         ok, checks = verify(spec, new)
-        receipt.update(checks=checks, note="already serving; verified only")
-        if not ok:
-            return finish("verify_failed", EXIT_RESTORED)
-        receipt["after"] = serving(spec)
-        replaced(kit)
-    elif ended := switch(spec, old, new, receipt):
-        outcome, code, reason, more = ended
-        return finish(outcome, code, reason=reason, **more)
-    else:
-        replaced(kit, tag=old)
-    if core:
-        try:
-            receipt["core"].update(core_act(spec, new, "use", core["name"]))
-        except (Failed, OSError, subprocess.SubprocessError) as error:
-            return finish("core_failed", EXIT_RESTORED, reason=f"the Gateway serves {new}, and the core stays as it was: {error}"[:500])
-        if receipt["core"]["used"] == "new":
-            replaced(kit, core=receipt["core"]["before"])
+        receipt.update(checks=checks, note="already serving; verified only", after=serving(spec), observed=observed(spec))
+        say(receipt, "serving" if ok else "verify_failed")
+        return EXIT_OK if ok else EXIT_RESTORED
+    code = carry_out(spec, begin("update", spec, before, to, new, op), receipt)
+    if code == EXIT_OK:
         (kit / "core.tgz").unlink(missing_ok=True)
-    return finish("serving", EXIT_OK)
+    return code
 
 
-def go_back(kit):
-    """What the update of KIT replaced, back: the Gateway by the steps of an update, then the core by `daimon-release use`."""
-    kit = Path(kit)
-    spec = load_spec(str(kit / "body.json"))
-    receipt, finish = begin(kit, spec, "rollback.json")
-    now, back = serving(spec), way_back(kit)
-    receipt.update(before=now, to=back)
-    if now["tag"] != spec["tag"] or not back:
-        return finish("refused", EXIT_USAGE, reason=f"the body serves {now['tag']}; the last update of {spec['tag']} left {back or 'no way back'}")
-    if old := back.get("tag"):
-        if gone := [str(p) for p in (REL_ROOT / old, CONV_ROOT / f"{old}-conversation") if not p.is_dir()]:
-            return finish("refused", EXIT_USAGE, reason=f"not in the body any more: {', '.join(gone)}")
-        if ended := switch(spec, spec["tag"], old, receipt):
-            outcome, code, reason, more = ended
-            # what the switch put back is what the body serves now
-            return finish({"rolled_back": "stayed", "prep_failed": "stayed"}.get(outcome, outcome), code, reason=reason, **more)
-    if back.get("core"):
-        try:
-            receipt["core"] = core_act(spec, spec["tag"], "use", back["core"])
-        except (Failed, OSError, subprocess.SubprocessError) as error:
-            return finish("core_failed", EXIT_RESTORED, reason=f"the Gateway serves {serving(spec)['tag']}, and the core stays as it was: {error}"[:500])
-    elif "core" in back:
-        receipt["core"] = {"name": core_serving(spec), "used": "stays: this body had none before"}
-    return finish("went_back", EXIT_OK, after=serving(spec))
+def go_back(spec):
+    """To what the body served before its last update; or, where that update did not get to its end, before it."""
+    op, now = read_operation(), observed(spec)
+    to, why = way_back(op, now)
+    if not to:
+        receipt = {**receipt_of(spec), "scope": SCOPE, "observed": now}
+        say(receipt, "refused", why)
+        return EXIT_USAGE
+    if pending(op):
+        if op["direction"] == "update":  # its ends the other way around; what it left half done is still told
+            op.update(direction="rollback", to=op["from"], **{"from": op["to"]})
+        op.update(id=spec.get("request"), goal="to")
+        op.pop("failed", None)
+    else:
+        op = begin("rollback", spec, now, to, now["gateway"], op)
+    return carry_out(spec, op)
 
 
-def switch(spec, old, new, receipt):
-    """From OLD to NEW, both staged: None when NEW serves, or (outcome, exit code, reason, more of the receipt), with OLD back."""
+def resume(spec):
+    if not pending(op := read_operation()):
+        say({**receipt_of(spec), "observed": observed(spec)}, "refused", "no operation is pending in this body")
+        return EXIT_USAGE
+    return carry_out(spec, op)
+
+
+def begin(direction, spec, before, to, tool, last):
+    """An operation that changed nothing yet. TOOL is the Gateway release whose core_release.py acts, staged here."""
+    was = reached(last)
+    return {"schema": SCHEMA, "id": spec.get("request"), "direction": direction, "from": before, "to": to, "goal": "to", "step": "begun",
+            "tool": tool, "at": now_iso(), "previous": {k: v for k, v in was.items() if k not in ("receipt", "previous")} if was else None}
+
+
+def carry_out(spec, op, receipt=None):
+    """OP as far as it goes, and what is said of it, here and to whoever asked."""
+    if "core" in op["to"] and not spec.get("core_releases"):
+        raise Failed(f"{OPERATION} has a core, and core_releases of this body does not say where")
+    receipt = receipt or receipt_of(spec, op)
+    if op["step"] != "begun":
+        receipt["resumed"] = {k: op.get(k) for k in ("direction", "at", "step", "goal")}
+    outcome, code, reason = operate(spec, op, receipt)
+    if outcome == "pending":
+        op["last_try"] = {"at": now_iso(), "reason": reason}
+    else:
+        op.update(outcome=outcome, reason=reason, step="done")
+    receipt.update(after=serving(spec), observed=observed(spec), operation={k: op[k] for k in ("id", "direction", "from", "to")},
+                   **({"scope": SCOPE} if op["direction"] == "rollback" else {}))
+    op["receipt"] = {**receipt, "outcome": outcome, "reason": reason}
+    write_operation(op)
+    say(receipt, outcome, reason)
+    return code
+
+
+def operate(spec, op, receipt):
+    """Both halves at the new end of OP, or both back at the old one: (outcome, exit code, reason), by what is seen."""
+    if op["goal"] == "to":
+        write_operation(op)
+        failed = reach(spec, op, "from", "to", receipt)
+        if not failed:
+            return ("serving" if op["direction"] == "update" else "went_back"), EXIT_OK, None
+        if op["direction"] == "rollback" and failed[0] != "deferred_busy":
+            failed = ("stayed", *failed[1:])
+        now = observed(spec)
+        if "backup" not in op and all(now.get(half) == name for half, name in op["from"].items()):
+            return failed
+        op.update(goal="from", failed=failed)
+        write_operation(op)
+    undone = reach(spec, op, "to", "from", receipt)
+    if not undone:
+        return tuple(op["failed"])
+    return "pending", EXIT_PENDING, f"{op['failed'][2]}; and it serves {ends(observed(spec))}, which could not be put back: {undone[2]}"[:1000]
+
+
+def reach(spec, op, old, new, receipt):
+    """From the end OLD of OP to its end NEW, whatever part of it is there: None when both halves are seen there, and the Gateway
+    verified; or (outcome, exit code, why)."""
+    old, new = op[old], op[new]
+    try:
+        settle(spec, op)
+        now = observed(spec)
+        if now["gateway"] not in (old["gateway"], new["gateway"]):
+            raise Failed(f"the Gateway serves {now['gateway']}, which is neither end of this operation")
+        core = "core" in new and now["core"] != new["core"]
+        if core:  # known before the Gateway changes
+            try:
+                core_act(spec, op["tool"], "ready", new["core"] or "none")
+            except (Failed, OSError, subprocess.SubprocessError) as error:
+                return "core_failed", EXIT_RESTORED, str(error)[:500]
+        failed = switch(spec, op, now["gateway"], new["gateway"], receipt) if now["gateway"] != new["gateway"] else confirm(spec, op, new["gateway"], receipt)
+        if failed:
+            return failed
+        op.pop("backup", None)
+        op["step"] = "core"
+        write_operation(op)
+        if core:
+            said = None
+            try:
+                receipt["core"] = core_act(spec, op["tool"], "use", new["core"] or "none")
+            except (Failed, OSError, subprocess.SubprocessError) as error:
+                said = str(error)[:500]
+            if core_serving(spec) != new["core"]:  # what serves says it, and not the answer
+                return "core_failed", EXIT_RESTORED, said or "the core did not change"
+        now = observed(spec)
+        if any(now.get(half) != name for half, name in new.items()):
+            raise Failed(f"it serves {ends(now)}, and not {ends(new)}")
+    except (Failed, OSError, subprocess.SubprocessError) as error:
+        return "prep_failed", EXIT_RESTORED, str(error)[:500]
+    return None
+
+
+def settle(spec, op):
+    """A change of the Gateway that was cut half way: its files and its release as before it, unless the new one already runs with all of its own."""
+    if not (left := op.get("backup")):
+        return
+    now = serving(spec)["tag"]
+    if left["state"] == "restarting" and now == left["to"]:
+        return
+    if left["state"] != "restoring" and now == left["from"]:
+        restore_files(spec, left["root"])
+        daemon_reload(spec)
+    else:
+        put_back(spec, op)
+    op.pop("backup", None)
+    write_operation(op)
+
+
+def put_back(spec, op):
+    left = op["backup"]
+    left["state"] = "restoring"
+    write_operation(op)
+    restored, state = rollback(spec, left["root"], left["from"])
+    if not restored:
+        raise Failed(f"{left['from']} was put back and does not serve as it did: {json.dumps(state)}"[:500])
+
+
+def switch(spec, op, old, new, receipt):
+    """The Gateway from OLD to NEW, both staged: None when NEW serves, or (outcome, exit code, reason), with OLD back. While op["backup"] is there
+    the files are of one, of the other or of both."""
+    if gone := [str(p) for p in (REL_ROOT / new, CONV_ROOT / f"{new}-conversation") if not p.is_dir()]:
+        raise Failed(f"not in the body: {', '.join(gone)}")
     quiet = wait_quiet(spec, spec["gate_minutes"])
     receipt["gate_before"] = quiet
     if quiet["nonterminal"]:
-        return "deferred_busy", EXIT_BUSY, f"{quiet['nonterminal']} non-terminal turns; nothing changed", {}
+        return "deferred_busy", EXIT_BUSY, f"{quiet['nonterminal']} non-terminal turns"
     files = live_files(spec, old)
     links = adapter_links(spec)
     root, journal = backup(spec, files, new, links)
     receipt.update(backup=str(root), journal_backup=journal, files=len(files), links=len(links))
+    op.update(step="gateway", backup={"root": str(root), "from": old, "to": new, "state": "rewriting"})
+    write_operation(op)
     release = REL_ROOT / new
     try:
         rewrite(files, old, new)
@@ -796,36 +996,46 @@ def switch(spec, old, new, receipt):
         if quiet["nonterminal"]:
             raise Failed(f"busy at restart: {quiet['nonterminal']} non-terminal turns")
     except (Failed, OSError, subprocess.SubprocessError) as error:
-        restore_files(spec, root)
-        daemon_reload(spec)
+        settle(spec, op)
         busy = str(error).startswith("busy")
-        return ("deferred_busy" if busy else "prep_failed", EXIT_BUSY if busy else EXIT_RESTORED, str(error)[:500],
-                {"restored": True, "serving": serving(spec)})
+        return ("deferred_busy" if busy else "prep_failed", EXIT_BUSY if busy else EXIT_RESTORED, str(error)[:500])
+    op["backup"]["state"] = "restarting"
+    write_operation(op)
     receipt["restart_at"] = now_iso()
     run(["systemctl", "restart", spec["gateway_unit"]], timeout=300)
     time.sleep(8)
-    ok, checks = verify(spec, new)
+    return confirm(spec, op, new, receipt)
+
+
+def confirm(spec, op, tag, receipt):
+    """None when the Gateway serves TAG and passes its checks; or why not, with what was there before the change put back."""
+    ok, checks = verify(spec, tag)
     receipt["checks"] = checks
     if ok:
-        receipt["after"] = serving(spec)
         return None
     reason = ", ".join(f"{c['check']} ({c.get('detail', '')})" for c in checks if not c["ok"])[:500]
-    restored, state = rollback(spec, root, old)
-    return ("rolled_back" if restored else "rollback_failed",
-            EXIT_ROLLED_BACK if restored else EXIT_ROLLBACK_FAILED, reason, {"after": state})
+    if "backup" not in op:
+        return "verify_failed", EXIT_RESTORED, reason
+    try:
+        put_back(spec, op)
+        op.pop("backup")
+        write_operation(op)
+    except Failed as error:  # op["backup"] stays, and with it this is not at an end
+        reason = f"{reason}; {error}"[:900]
+    return "rolled_back", EXIT_ROLLED_BACK, reason
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     os.umask(0o022)
-    if len(argv) != 2 or argv[0] not in ("status", "update", "rollback", "verify"):
+    if len(argv) != 2 or argv[0] not in ("status", "update", "rollback", "resume", "verify"):
         print(__doc__, file=sys.stderr)
         return EXIT_USAGE
     try:
-        if argv[0] == "update":
-            return update(argv[1])
-        if argv[0] == "rollback":
-            return go_back(argv[1])
+        if argv[0] in ("update", "rollback", "resume"):
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)  # a lost connection does not cut it
+            with one_at_a_time():
+                return update(argv[1]) if argv[0] == "update" else {"rollback": go_back, "resume": resume}[argv[0]](load_spec(argv[1]))
         spec = load_spec(argv[1])
         if argv[0] == "status":
             print(json.dumps(status(spec)))
@@ -834,6 +1044,9 @@ def main(argv=None):
         ok, checks = verify(spec, tag)
         print(json.dumps({"schema": SCHEMA, "tag": tag, "ok": ok, "checks": checks}))
         return EXIT_OK if ok else EXIT_RESTORED
+    except Running as error:
+        print(json.dumps({"schema": SCHEMA, "outcome": "in_progress", "reason": str(error)}))
+        return EXIT_BUSY
     except Failed as error:
         print(json.dumps({"schema": SCHEMA, "outcome": "refused", "reason": str(error)[:500]}))
         return EXIT_USAGE

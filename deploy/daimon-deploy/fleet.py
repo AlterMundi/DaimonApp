@@ -1,12 +1,10 @@
-"""Fleet propagation for daimon-deploy: every Gateway release the pool host serves, with
-the core of the same commit where the body takes it, reaches every fleet body through that body's own maintenance route, with a
+"""Fleet propagation for daimon-deploy: the Gateway release that the pool host serves, with
+the core of the same commit where the body takes it, to a fleet body through that body's own maintenance route, with a
 per-body verification and an alert while a body is behind or failing.
 
 Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
 
     [fleet]
-    auto = true                     # gateway deploy starts the fleet unit after "serving"
-    unit = "daimon-deploy-fleet.service"
     state_dir = "~/.local/state/daimon-deploy/fleet"
     alerts = "~/.config/compaii-telegram/goal-recovery-alerts.json"   # existing producer binding
     behind_grace_minutes = 30
@@ -17,23 +15,28 @@ Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
     command = ["sudo", "-n", "incus", "exec", "dm-oliva", "--"]   # run as root in the body
     # ssh = ["-o", "BatchMode=yes", ..., "root@host"]            # optional: through ssh first
     gateway_unit = "daimon-onboarding-telegram"
+    automatic = true                                              # optional: updated without being named. Absent: no
     core_releases = "/home/agent/releases/daimon-core"            # optional: this body takes the core too
     ...                                                           # see fleet_body.py load_spec
 
-'fleet check' (the timer and the post-deploy trigger) reads every body, updates
-each body behind the serving tag in configuration order, verifies it and
-publishes or resolves its alert. A body whose update failed for a tag (rolled
-back, rollback failed, preparation failed) halts automatic updates of that tag
-for the rest of the fleet until an operator runs 'fleet update --body NAME';
-a busy body (non-terminal turns) is deferred to the next run.
+'fleet check' (the timer) reads every body and publishes or resolves its alert. It updates
+none. 'fleet update' updates the bodies that are behind, in configuration order, and
+verifies each: those named with --body, every one with --all, or with --automatic those
+whose own entry has automatic = true. A body whose update failed for a tag, that went back
+from it, or that did not answer halts the updates of that tag until an operator runs
+'fleet update --body NAME --force'; a busy body (non-terminal turns) is left for later.
+
+What is asked of a body is written in state.json before it is sent. While the answer is
+not known the body is not asked for anything new: the next reading of the body, which
+keeps the operation itself (fleet_body.py OPERATION), says how it ended.
 
 A body with core_releases gets the Gateway and the core of one commit, or neither: it
 waits while the package of that core ([core] packages, 'daimon-deploy core build') is
-not there. Without core_releases nothing of the core is sent.
+not there. Without core_releases nothing of the core is sent. An operation that did not get
+to its end is 'pending': the next update or rollback of that body goes on with it.
 
 'fleet rollback --body NAME' puts back the Gateway and the core that the body served
-before its last update (outcome went_back; "stayed" when that did not serve). Automatic
-updates of that tag halt, as after a failure.
+before its last update (outcome went_back; "stayed" when that did not serve).
 """
 from __future__ import annotations
 
@@ -49,13 +52,18 @@ import subprocess
 import sys
 import tarfile
 import time
+import uuid
 from pathlib import Path
+
+from fleet_body import SCOPE  # noqa: E402  (beside this file in every release)
 
 HERE = Path(__file__).resolve().parent
 BODY_SCRIPT = HERE / "fleet_body.py"
 PACKAGE_TREES = ("adapters", "dashboard", "deploy", "scripts")
 CONVERSATION_TREES = ("dashboard", "scripts")
-FAILED = {"rolled_back", "rollback_failed", "prep_failed", "verify_failed", "core_failed", "went_back"}
+# No new update of that tag by itself after one of these: it failed, or somebody asked to go back,
+FAILED = {"rolled_back", "rollback_failed", "prep_failed", "verify_failed", "core_failed", "went_back", "pending", "back_not_begun"}
+UNCERTAIN = {"sent", "unknown"}  # or what was asked has no answer yet
 REMOTE_KIT = "/root/fleet-{tag}"
 
 
@@ -89,13 +97,34 @@ def route_argv(body, argv):
     return inner
 
 
-def body_spec(body, tag=None, core=None):
-    spec = {k: v for k, v in body.items() if k not in ("command", "ssh", "hold")}
+def body_spec(body, tag=None, core=None, request=None):
+    spec = {k: v for k, v in body.items() if k not in ("command", "ssh", "hold", "automatic")}
     if tag:
         spec["tag"] = tag
+    if request:
+        spec["request"] = request
     if core:
         spec["core"] = {k: core[k] for k in ("name", "sha256")}
     return spec
+
+
+def unfinished(seen):
+    """Whether the body keeps an operation that did not get to its end."""
+    op = seen.get("operation")
+    return bool(op) and not op.get("outcome")
+
+
+def halves(seen):
+    """Both components as they were seen."""
+    return {"serving": seen.get("tag"), **({"core": seen["core"].get("serving")} if seen.get("core") else {})}
+
+
+def newer(seen):
+    """The Gateway tag that a body leaves by going back: of its operation while that is not at its end, or the one it serves."""
+    op = seen.get("operation") or {}
+    if unfinished(seen) and "to" in op:
+        return op["to" if op["direction"] == "update" else "from"]["gateway"]
+    return seen.get("tag")
 
 
 class Route:
@@ -105,8 +134,11 @@ class Route:
         self.timeout = timeout
 
     def __call__(self, body, argv, stdin=None, timeout=None):
-        result = subprocess.run(route_argv(body, argv), input=stdin, capture_output=True,
-                                timeout=timeout or self.timeout)
+        timeout = timeout or self.timeout
+        try:
+            result = subprocess.run(route_argv(body, argv), input=stdin, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 255, "", f"no answer in {timeout} s"
         return result.returncode, result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace")
 
 
@@ -194,7 +226,7 @@ def _append(data, staging, lines):
     return buffer.getvalue()
 
 
-def kit_tar(package_dir, body, tag, core=None):
+def kit_tar(package_dir, body, tag, core=None, request=None):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name in ("rel.tgz", "conv.tgz", "rel.manifest", "conv.manifest"):
@@ -202,7 +234,7 @@ def kit_tar(package_dir, body, tag, core=None):
         archive.add(str(BODY_SCRIPT), "fleet_body.py")
         if core:
             archive.add(core["archive"], "core.tgz")
-        spec = json.dumps(body_spec(body, tag, core), indent=1).encode()
+        spec = json.dumps(body_spec(body, tag, core, request), indent=1).encode()
         info = tarfile.TarInfo("body.json")
         info.size, info.mode = len(spec), 0o600
         archive.addfile(info, io.BytesIO(spec))
@@ -214,8 +246,8 @@ def kit_tar(package_dir, body, tag, core=None):
 class Fleet:
     def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now,
                  core_packages=None):
-        # A body with hold = "reason" (or true) is observed and alerted but never updated
-        # automatically; 'fleet update --body NAME --force' still reaches it explicitly.
+        # A body with hold = "reason" (or true) is observed and alerted but not updated;
+        # 'fleet update --body NAME --force' still reaches it explicitly.
         self.cfg = cfg
         self.bodies = cfg.get("bodies", [])
         names = [b.get("name") for b in self.bodies]
@@ -272,7 +304,7 @@ class Fleet:
             value = json.loads(out.strip().splitlines()[-1])
         except (ValueError, IndexError):
             return {"reachable": False, "error": (err or out).strip()[-300:] or f"exit {code}"}
-        return {"reachable": code == 0 and bool(value.get("tag")), **value}
+        return {"reachable": code == 0 and bool(value.get("tag") or unfinished(value)), **value}
 
     def status(self):
         target = self.target()
@@ -285,16 +317,57 @@ class Fleet:
                                            **({"core": seen["core"]} if "core" in seen else {}),
                                            "drift": seen.get("drift") or {},
                                            "reachable": seen["reachable"], "current": not self.behind(body, seen, target),
-                                           "last": last, **({"error": seen["error"]} if "error" in seen else {})}
+                                           **({"operation": seen["operation"]} if unfinished(seen) else {}), "last": last, **({"error": seen["error"]} if "error" in seen else {})}
         return out
 
     def behind(self, body, seen, target):
         core = (seen.get("core") or {}).get("serving")
-        return seen.get("tag") != target["tag"] or \
+        return unfinished(seen) or seen.get("tag") != target["tag"] or \
             bool(body.get("core_releases")) and core != f"core-{(target['commit'] or '')[:8]}"
 
-    # -- updates
-    def update_body(self, body, target):
+    # -- what is asked of a body
+    def ask(self, state, body, act, tag, send, request=None):
+        """SEND(request) with what is asked kept before it goes, and what is known of it after."""
+        name = body["name"]
+        was = state["bodies"].get(name) or {}
+        request = request or uuid.uuid4().hex
+        state["bodies"][name] = {"tag": tag, "act": act, "id": request, "outcome": "sent", "at": self.clock(),
+                                 "was": {k: v for k, v in was.items() if k != "was"}}
+        self.save(state)
+        receipt = send(request)
+        self.settle(state, name, receipt.get("outcome") or "unknown", receipt.get("reason"))
+        self.history({"component": "fleet", "body": name, "tag": tag, "act": act, "outcome": receipt.get("outcome"),
+                      "reason": receipt.get("reason")})
+        return receipt
+
+    def settle(self, state, name, outcome, reason):
+        """How what was asked of a body ended. A going back that changed nothing, and an act that was not taken up, leave what was known before."""
+        last = state["bodies"][name]
+        was = last.get("was") or {}
+        if outcome == "in_progress" or last["act"] == "rollback" and outcome not in FAILED | UNCERTAIN:
+            state["bodies"].pop(name)
+            if was:
+                state["bodies"][name] = was
+        else:
+            last.update(outcome=outcome, reason=reason, at=self.clock())
+            if outcome not in UNCERTAIN:
+                last.pop("was", None)
+        self.save(state)
+
+    def reconcile(self, state, body, seen):
+        """What was asked with no answer, by what the body itself keeps of it."""
+        name = body["name"]
+        last, op = state["bodies"].get(name) or {}, seen.get("operation") or {}
+        if last.get("outcome") not in UNCERTAIN or not last.get("id") or not seen["reachable"] or seen.get("running") or op.get("error"):
+            return
+        if op.get("id") == last["id"]:
+            self.settle(state, name, op.get("outcome") or "pending", op.get("reason") or (op.get("last_try") or {}).get("reason"))
+        elif last["act"] == "rollback":
+            self.settle(state, name, "back_not_begun", "it was asked to go back, and the body did not begin")
+        else:
+            self.settle(state, name, "not_begun", "the body did not begin what was asked")
+
+    def update_body(self, body, target, request=None):
         tag = target["tag"]
         package_dir = self.state_dir / "packages" / tag
         meta = package(target["release"], package_dir)
@@ -304,68 +377,75 @@ class Fleet:
         core, why = self.core(body, target)
         if why:
             raise ValueError(why)
-        kit = kit_tar(package_dir, body, tag, core)
+        kit = kit_tar(package_dir, body, tag, core, request)
         steps = [(["mkdir", "-p", "-m", "700", remote], None), (["dd", f"of={remote}/kit.tar", "status=none"], kit),
                  (["tar", "-xf", f"{remote}/kit.tar", "-C", remote], None), (["rm", "-f", f"{remote}/kit.tar"], None)]
         for argv, data in steps:
             code, out, err = self.route(body, argv, stdin=data, timeout=600)
             if code:
                 return {"outcome": "unreachable", "reason": f"{argv[0]}: {(err or '').strip()[-300:]}"}
-        return self.in_body(body, "update", tag, f"{body['name']}.json")
+        return self.in_body(body, "update", remote, tag)
 
-    def in_body(self, body, act, tag, receipt_name):
-        remote = REMOTE_KIT.format(tag=tag)
-        # by this release's own script, also over a kit that an earlier one left
-        code, out, err = self.route(body, ["python3", "-I", "-", act, remote], stdin=BODY_SCRIPT.read_bytes())
+    def in_body(self, body, act, what, tag):
+        # by this release's own script, also over what an earlier one left
+        code, out, err = self.route(body, ["python3", "-I", "-", act, what], stdin=BODY_SCRIPT.read_bytes())
         try:
             receipt = json.loads(out[out.index("{"):])
         except ValueError:
             receipt = {"outcome": "unknown", "reason": f"exit {code}: {(err or out).strip()[-400:]}"}
         receipt["exit"] = code
-        _write_json(self.state_dir / "receipts" / tag / receipt_name, receipt)
+        _write_json(self.state_dir / "receipts" / str(tag) / f"{body['name']}{'' if act == 'update' else '.' + act}.json", receipt)
         return receipt
 
+    def act_on(self, state, body, act, seen):
+        """rollback or resume, which need nothing sent but the word."""
+        tag = newer(seen)
+        request = (seen["operation"].get("id") if act == "resume" else None) or uuid.uuid4().hex
+        kind = seen["operation"].get("direction") if act == "resume" else act
+        return self.ask(state, body, kind, tag, lambda request: self.in_body(body, act, json.dumps(body_spec(body, request=request)), tag), request)
+
+    def after(self, body, receipt):
+        """What the body serves once it was asked, seen again and not told: the fields of its result."""
+        seen = self.observe(body)
+        return seen, {"outcome": receipt.get("outcome"), "reason": receipt.get("reason"), **halves(seen),
+                      **{k: receipt[k] for k in ("checks", "resumed") if receipt.get(k)}}
+
     def rollback(self, only):
-        """Each body of ONLY back to what it served before its last update, by the kit of that update, which stays in the body."""
-        state, result = self.state(), {"bodies": {}}
+        """Each body of ONLY back to what it served before its last update, which the body itself knows."""
+        state, result = self.state(), {"scope": SCOPE, "bodies": {}}
         for body in self.bodies:
             name = body["name"]
             if name not in only:
                 continue
             seen = self.observe(body)
-            tag = seen.get("tag")
-            if not seen["reachable"] or not tag:
-                result["bodies"][name] = {"outcome": "unreachable", "reason": seen.get("error")}
+            self.reconcile(state, body, seen)
+            if not seen["reachable"] or seen.get("running"):
+                result["bodies"][name] = {**halves(seen), "outcome": "in_progress" if seen["reachable"] else "unreachable", "reason": seen.get("error")}
                 continue
-            receipt = self.in_body(body, "rollback", tag, f"{name}.rollback.json")
-            entry = {k: receipt.get(k) for k in ("outcome", "reason", "core", "checks")}
-            result["bodies"][name] = {**entry, "from": tag, "serving": (receipt.get("after") or {}).get("tag")}
-            if receipt.get("outcome") in FAILED:  # any other changed nothing
-                state["bodies"][name] = {"tag": tag, "outcome": receipt.get("outcome"), "at": self.clock(), "from": tag,
-                                         "reason": receipt.get("reason") or "by the operator"}
-            self.history({"component": "fleet", "body": name, "tag": result["bodies"][name]["serving"], "from": tag,
-                          "outcome": receipt.get("outcome"), "reason": receipt.get("reason") or "by the operator"})
-        self.save(state)
+            receipt = self.act_on(state, body, "rollback", seen)
+            result["bodies"][name] = {"from": halves(seen), **self.after(body, receipt)[1]}
         return result
 
-    def plan(self, action, only=None, force=False):
-        """What `run` or `rollback` would do now. It reads the bodies; it writes, sends and publishes nothing."""
+    def plan(self, action, only, force=False):
+        """What `update` or `rollback` would do now. It reads the bodies; it writes, sends and publishes nothing."""
         target, state = self.target(), self.state()
-        result = {"dry_run": True, "target": target, "bodies": {}}
+        result = {"dry_run": True, "target": target, **({"scope": SCOPE} if action == "rollback" else {}), "bodies": {}}
         for body in self.bodies:
-            if only and body["name"] not in only:
+            if body["name"] not in only:
                 continue
             seen = self.observe(body)
-            entry = {"serving": seen.get("tag"), "reachable": seen["reachable"], **({"core": seen["core"]} if "core" in seen else {})}
+            entry = halves(seen)
             if action == "rollback":
                 before = seen.get("before")
                 entry.update({"outcome": "would_go_back", "to": before} if before else
-                             {"outcome": "refused", "reason": seen.get("error") or "its last update left no way back"})
+                             {"outcome": "refused", "reason": seen.get("error") or seen.get("no_way_back")})
             else:
-                outcome, why = self.decide(body, seen, target, state, only, force)
-                if outcome is None:
+                outcome, why = self.decide(body, seen, target, state, force)
+                if outcome is None and unfinished(seen):
+                    outcome, entry["operation"] = "would_resume", seen["operation"]
+                elif outcome is None:
                     core = self.core(body, target)[0]
-                    entry["to"] = {"tag": target["tag"], **({"core": core["name"]} if core else {})}
+                    entry["to"] = {"gateway": target["tag"], **({"core": core["name"]} if core else {})}
                 entry.update(outcome=outcome or "would_update", reason=why)
             result["bodies"][body["name"]] = entry
         return result
@@ -376,30 +456,45 @@ class Fleet:
             return f"canary of {target['tag']} on the pool host is {target['canary']}, not verified"
         return None
 
-    def decide(self, body, seen, target, state, only, force):
-        """(outcome, reason) of a body that is not updated now; (None, None) of one that is."""
+    def decide(self, body, seen, target, state, force):
+        """(outcome, reason) of a body that is not updated now; (None, None) of one that is. FORCE is of an operator, who named it."""
         last = state["bodies"].get(body["name"], {})
         halted = next((name for name, was in state["bodies"].items()
-                       if was.get("tag") == target["tag"] and was.get("outcome") in FAILED), None)
+                       if was.get("tag") == target["tag"] and was.get("outcome") in FAILED | UNCERTAIN), None)
         if not seen["reachable"]:
             return "unreachable", seen.get("error")
+        if seen.get("running"):
+            return "in_progress", "an operation goes on in the body"
         if not self.behind(body, seen, target):
             return "current", None
+        if body.get("hold") and not force:
+            # Operator hold: its lag stays alerted.
+            return "held", "hold: " + (body["hold"] if isinstance(body["hold"], str) else "set in [fleet.bodies]")
+        if unfinished(seen):
+            return None, None  # it goes on to its end, whatever serves by now
         if self.held(target):
             return "behind", None
-        if body.get("hold") and not (force and only):
-            # Operator hold: never updated automatically; its lag stays alerted.
-            return "held", "hold: " + (body["hold"] if isinstance(body["hold"], str) else "set in [fleet.bodies]")
-        if last.get("tag") == target["tag"] and last.get("outcome") in FAILED and not force:
+        if last.get("tag") == target["tag"] and last.get("outcome") in FAILED | UNCERTAIN and not force:
             return last["outcome"], last.get("reason")  # needs an operator
-        if halted and not (force and only):
-            return "halted", f"automatic updates of {target['tag']} halted after {halted} failed"
+        if halted and not force:
+            return "halted", f"updates of {target['tag']} halted after {halted}: {state['bodies'][halted]['outcome']}"
         if lacks := self.core(body, target)[1]:
             return "core_missing", lacks
         return None, None
 
-    def run(self, only=None, force=False):
-        """One pass: update behind bodies in order, then alerts. Returns the per-body result."""
+    def automatic(self):
+        """The bodies whose own entry says that they are updated without being named."""
+        return [b["name"] for b in self.bodies if b.get("automatic") is True]
+
+    def check(self):
+        """Every body read, and the alerts. No body is asked for anything."""
+        return self._pass([b["name"] for b in self.bodies], False, False)
+
+    def run(self, only, force=False):
+        """The bodies of ONLY that are behind updated in order, then the alerts. Returns the per-body result."""
+        return self._pass(only, True, force)
+
+    def _pass(self, only, act, force):
         target = self.target()
         state = self.state()
         result = {"target": target, "bodies": {}}
@@ -409,32 +504,32 @@ class Fleet:
             result["held"] = why
         for body in self.bodies:
             name = body["name"]
-            if only and name not in only:
+            if name not in only:
                 continue
             seen = self.observe(body)
-            entry = {"serving": seen.get("tag"), "reachable": seen["reachable"]}
-            if any((seen.get("drift") or {}).values()):
-                entry["drift"] = seen["drift"]
-            outcome, why = self.decide(body, seen, target, state, only, force)
+            self.reconcile(state, body, seen)
+            entry = {**halves(seen), "reachable": seen["reachable"]}
+            outcome, why = self.decide(body, seen, target, state, force)
             if outcome:
                 entry["outcome"] = outcome
                 if why or outcome == "unreachable":
                     entry["reason"] = why
+            elif not act:
+                entry["outcome"] = "pending" if unfinished(seen) else "behind"
+                if unfinished(seen):
+                    entry["reason"] = (seen["operation"].get("last_try") or {}).get("reason") or seen["operation"].get("error") or "it was cut"
             else:
-                receipt = self.update_body(body, target)
-                entry.update(outcome=receipt.get("outcome"), reason=receipt.get("reason"),
-                             serving=(receipt.get("after") or {}).get("tag") or seen.get("tag"),
-                             checks=receipt.get("checks"), **({"core": receipt["core"]} if "core" in receipt else {}))
-                state["bodies"][name] = {"tag": target["tag"], "outcome": receipt.get("outcome"), "at": self.clock(),
-                                         "from": seen.get("tag"), "reason": receipt.get("reason")}
-                self.history({"component": "fleet", "body": name, "tag": target["tag"], "from": seen.get("tag"),
-                              "outcome": receipt.get("outcome"), "reason": receipt.get("reason")})
-                after = self.observe(body)
-                entry.pop("drift", None)
-                if any((after.get("drift") or {}).values()):
-                    entry["drift"] = after["drift"]
+                if resumed := unfinished(seen):
+                    receipt = self.act_on(state, body, "resume", seen)
+                else:
+                    receipt = self.ask(state, body, "update", target["tag"], lambda request: self.update_body(body, target, request))
+                seen, more = self.after(body, receipt)
+                entry.update(more)
+                if resumed and entry["outcome"] == "serving" and self.behind(body, seen, target):
+                    entry.update(outcome="behind", reason="the update that was pending got to its end; this one was not begun")
+            if any((seen.get("drift") or {}).values()):
+                entry["drift"] = seen["drift"]
             result["bodies"][name] = entry
-        self.save(state)
         result["alerts"] = self.alerts(target, result["bodies"])
         return result
 
@@ -463,10 +558,10 @@ class Fleet:
                     except Exception as error:  # noqa: BLE001 - retried next run
                         failures.append(f"{name}: {type(error).__name__}")
                 continue
-            failed = outcome in FAILED or outcome == "unknown"
+            failed = outcome in FAILED | UNCERTAIN
             if not failed and outcome != "unreachable" and self.clock() - serving_since < grace:
                 continue
-            severity, code = (("critical", "worker_stopped") if outcome == "rollback_failed" else
+            severity, code = (("critical", "worker_stopped") if outcome == "pending" and not entry.get("serving") else
                               ("error", "service_unavailable") if failed else
                               ("warning", "observation_unreadable") if outcome == "unreachable" else
                               ("warning", "observation_stale"))
@@ -482,7 +577,8 @@ class Fleet:
                      "summary": summary,
                      "action": ("Inspect the body's fleet receipt (daimon-deploy fleet status) and its maintenance "
                                 "route. A rolled-back body keeps its previous release, profile and work; update it "
-                                "again with 'daimon-deploy fleet update --body NAME' once the cause is fixed."),
+                                "again with 'daimon-deploy fleet update --body NAME --force' once the cause is fixed. "
+                                "A pending one goes on with 'fleet update --body NAME', or back with 'fleet rollback'."),
                      "source_at": open_["payload"]["source_at"] if open_ else self.clock(),
                      "updated_at": self.clock(), "processing_state": "open", "work_preserved": True}
             try:

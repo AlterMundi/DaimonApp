@@ -42,8 +42,6 @@ cargo_target = "/srv/build/daimon-core-target"
 
 [fleet]
 # Fleet propagation (docs/daimon-deploy.md#fleet-propagation)
-auto = true                                   # gateway deploy starts the fleet unit after "serving"
-unit = "daimon-deploy-fleet.service"
 state_dir = "~/.local/state/daimon-deploy/fleet"
 alerts = "~/.config/compaii-telegram/goal-recovery-alerts.json"   # existing producer binding
 behind_grace_minutes = 30
@@ -59,6 +57,7 @@ app_unit = "telecodex-interaction"
 journal_db = "/home/agent/.local/state/daimon-onboarding/telegram/telegram.sqlite3"
 backups = "/home/agent/.local/state/daimon-onboarding/telegram/backups"
 user_units = true
+# automatic = true                                     # updated by `fleet update --automatic`, without being named; absent: no
 # core_releases = "/home/agent/releases/daimon-core"   # this body takes the core too, in the folder of its own user
 node = "/usr/bin/node"
 consoles = ["default-1.json"]

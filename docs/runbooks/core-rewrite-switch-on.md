@@ -34,8 +34,8 @@ daimon-deploy core install --commit $C    # beside the releases that serve; docs
 PKG=/srv/development/debian/releases/daimon-core/core-${C:0:8}
 ```
 
-The seed of a Topic is of this host and not of the package: put it in `$PKG/seed/` by hand
-once. The next installs carry it over.
+The seed of a Topic is of this host and not of the package: put it in `$PKG/seed/`, which is
+one folder for every release here.
 
 ## 2. Create the topic (the human's original is required)
 

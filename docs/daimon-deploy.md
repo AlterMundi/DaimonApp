@@ -302,16 +302,26 @@ pool host and inside every fleet body. `[core]` in the host configuration names 
   its digest. It refuses a commit that is not on the default branch, does not hold what
   serves here, or has no whole green run (`scripts/v1_acceptance.py --release`), and programs
   that do not say that commit. With `--reviewed` the tree has to be that of the reviewed
-  head; `--force` goes on after the difference was read. `--only-build` builds while the
-  commit's run goes on, and packs nothing.
-- The package has only what comes of the commit: the programs, the files of
-  `scripts/topic/release-files.txt`, those that `core_release.py` names, the acceptance
-  record and `release.sha256`. What a body has of its own (`seed/`, `runtime/`) is never
-  packed. An install carries it over from the release that serves in that body; the first
-  time it is put there by hand.
+  head; `--force` goes on after the difference was read. These conditions hold for a package
+  that is there already too. `--only-build` builds while the commit's run goes on, and packs
+  nothing.
+- The package has only what comes of the commit, read from git and not from a disk: the files
+  of `scripts/topic/release-files.txt`, those that `core_release.py` names, the programs, the
+  acceptance record and `release.sha256`. The folders of the host that builds are given other
+  names in the programs (`/builder`, `/source`, `/target`), and a program that still has one
+  is not packed.
+- What a body has of its own, `seed/` and `runtime/`, is never packed. It is in one place,
+  `<releases>/own/`, and `seed` and `runtime` of every release are links to it: what is put or
+  changed there is the same for the release that serves, the next one and those before. The
+  first install moves there what the serving release has, each folder in one act, so that
+  whoever reads it finds it at every moment. Of the older releases it adds the files that
+  were missing there and keeps their folders in `own/before/`. The digests of these files leave
+  `release.sha256`, as they are not of the release.
 - `core install --commit COMMIT|TAG` checks the digest, every file, the record and the
-  commit of the programs, and that no file which a live Topic, its units or its lists of
-  servers name is missing. Then it puts the release beside the others. What serves stays.
+  commit of the programs, and puts the release beside the others. What serves stays. It says
+  when a file is missing that a live Topic, its units or its lists of servers name. In a fleet
+  body that is looked at again before the Gateway changes and when the core is chosen, in both
+  directions.
 - What serves is chosen as before: `daimon-release use core-COMMIT8`. The way back is the
   same act with the release before.
 
@@ -319,12 +329,14 @@ Both are done by the user whose Topics follow the folder, and refuse root. They 
 conversation, write no entry and start no unit.
 
 A release of the pool host is, in this order: `gateway tag`, `gateway build`, `core build`,
-`core install`, `gateway deploy`, `teledaimon deploy`, `daimon-release use`. With
-`[fleet] auto`, `gateway deploy` starts the fleet, so the core of that commit is built first.
+`core install`, `gateway deploy`, `teledaimon deploy`, `daimon-release use`. The fleet
+follows when it is told to: `fleet update`.
 
 ## Fleet propagation
 
-Every release the pool host serves reaches every fleet body (Nicolás, 2026-12-13).
+Every release the pool host serves is for every fleet body (Nicolás, 2026-12-13). Looking and
+updating are different acts, and a body changes only when it is named, or when its own entry
+says that it need not be.
 `daimon-deploy fleet` reads `[fleet]` and its `[[fleet.bodies]]` from the host
 configuration: one entry per body with its maintenance route (`command`, a prefix
 that runs a command as root inside the body, optionally through `ssh`), its units,
@@ -333,31 +345,34 @@ infrastructure capability map and resource records, never from a historical labe
 
 - `fleet status`: read-only; the tag each body serves (Gateway binary and App
   working directory) against the pool host's serving tag.
-- `fleet check`: one pass. Each body behind the serving tag is updated in
-  configuration order, then verified. Runs from `daimon-deploy-fleet.service`
-  (a oneshot of the current release's `daimon_deploy.py fleet check`), which a
-  timer starts periodically and `gateway deploy` starts right after `serving`
-  when `[fleet] auto = true`. Updates wait for a verified pool-host canary of
-  that tag (`require_canary`, default true).
-- `fleet update --body NAME|--all [--force]`: the same pass for the bodies that are named.
-  Without either it is refused, and so is a `--tag` that this host does not serve.
-  `--force` retries a body whose update of this tag failed, or that went back.
+- `fleet check`: reads every body and publishes or resolves its alert. It updates none.
+  `daimon-deploy-fleet.service` (a oneshot of the current release's `daimon_deploy.py fleet
+  check`) runs it, started by a timer. `gateway deploy` starts nothing in the fleet.
+- `fleet update --body NAME [--force]`, `--all` or `--automatic`: the bodies that are behind
+  are updated in configuration order, each one verified. `--automatic` is those whose own
+  entry has `automatic = true`; without that key a body is never updated without being named.
+  To have it done by itself, a timer runs `fleet update --automatic`. Without one of the three
+  the act is refused, and so is a `--tag` that this host does not serve. Updates wait for a
+  verified pool-host canary of that tag (`require_canary`, default true). `--force` retries a
+  body whose update of this tag failed, or that went back.
 - `fleet rollback --body NAME`: the Gateway and the core that the body served before its
-  last update, again. It takes the steps of an update with the releases that are still in
-  the body, so what was configured since stays; the core goes back by `daimon-release use`.
-  The journal and what the Topics wrote stay as they are. Outcome `went_back`, or `stayed`
-  when the one before did not serve and the body goes on in the one it had. Automatic
-  updates of that tag halt, as after a failure.
-- `--dry-run` with `check`, `update` or `rollback` reads the bodies and says what would be
-  done; it changes and publishes nothing. An act that has no dry run refuses the option.
+  last update, again; also when it had no core selected. It takes the steps of an update with
+  the releases that are still in the body, so what was configured since stays. It changes
+  programs: the journal and what the Topics wrote stay as they are, and that the older version
+  reads it is not guaranteed. Outcome `went_back`, or `stayed` when the one before did not
+  serve and the body goes on in the one it had. Updates of that tag halt, as after a failure.
+- `--dry-run` with `update` or `rollback` reads the bodies and says what would be done; it
+  changes and publishes nothing. An act refuses every option that it does not use.
+- The exit code is 0 only when every body that was named is where it was asked to be. The
+  result says of each one the Gateway and the core that were seen in it after the act.
 - Drift: `fleet status` and `fleet check` also report what a fleet update does not
   carry: live configuration naming another release, hand-installed copies of files
   the serving release ships, and console adapter links off the serving release
   (`drift_ignore` lists deliberate pins). Each drifting body has one warning
   incident until it is cleared. Oliva drifted this way (2026-12-13): relocation-time
   hand installs that no update route ever touched.
-- `hold = "reason"` in a body's `[[fleet.bodies]]` entry keeps it out of automatic
-  passes (for example during that body's own maintenance). It is still read and its
+- `hold = "reason"` in a body's `[[fleet.bodies]]` entry keeps it from being updated
+  (for example during that body's own maintenance). It is still read and its
   lag stays alerted (outcome `held`); `fleet update --body NAME --force` reaches
   it explicitly.
 
@@ -379,25 +394,35 @@ A body with `core_releases` in its entry takes the core too; without it nothing 
 is sent. The Gateway and the core are of one commit: while the package of that core is not
 on the pool host the body is not updated (`core_missing`). The package travels in the kit
 with its digest. The body's own user installs it before the Gateway is touched, and uses it
-once the new Gateway passed its checks. If the Gateway fails, the core stays as it was. If
-only the core refuses, the Gateway stays on the new release and the outcome is
-`core_failed`: `fleet rollback` puts both back, `fleet update --force` tries again. In a
-body with no Topic on the core, nothing reads what was installed.
+once the new Gateway passed its checks. In a body with no Topic on the core, nothing reads
+what was installed.
+
+**The two halves go together.** An update and a rollback are one operation between two ends,
+each a Gateway and a core, or that no core is selected. `/root/fleet-operation.json` in the
+body says both ends, the direction and the step before anything changes. It is done when both
+halves are seen at the new end. If one refuses, the other is put back and the outcome says why
+(`core_failed`, `rolled_back`, `prep_failed`). If that cannot be, or if it is cut, the operation is `pending`
+and says what serves. The next `fleet update --body NAME` goes on with it, whatever serves by
+then; `fleet rollback --body NAME` takes both halves to what served before it. No store is deleted.
+
+**What is asked is kept before it is sent.** While the fleet has no answer (`unknown`), it
+asks for nothing new: the next reading of the body tells how the operation ended. A
+body that went back is not updated again to that tag because its answer was lost.
 
 Profiles,
 identities, goals and journals are otherwise untouched; no input is sent or
 replayed and no global Stop is involved.
 
-A body whose update of a tag failed (`rolled_back`, `rollback_failed`,
-`prep_failed`, `core_failed`) or that went back halts automatic updates of that tag for the remaining bodies
+A body whose update of a tag failed (`rolled_back`, `prep_failed`, `core_failed`, `pending`),
+that went back or that did not answer halts the updates of that tag for the remaining bodies
 until an operator runs `fleet update --body NAME --force`. Each body behind or failing
 has one Daimon Alerts incident through the existing producer binding
 (`[fleet] alerts`, as `loop-guard-alerts.py`): `observation_stale` after
 `behind_grace_minutes`, `observation_unreadable` when the route fails,
 `service_unavailable` (error) after a rolled-back update and
-`worker_stopped` (critical) when the rollback failed. The incident is resolved
+`worker_stopped` (critical) when it is pending and no Gateway serves. The incident is resolved
 when a later pass reads the serving tag on that body. Receipts:
-`<state_dir>/receipts/<tag>/<body>.json` and `/root/fleet-<tag>/receipt.json` in
+`<state_dir>/receipts/<tag>/<body>.json` and `/root/fleet-operation.json` in
 the body; history lines carry `"component": "fleet"`.
 
 ## Hot fixes and drift

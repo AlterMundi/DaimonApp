@@ -1,6 +1,7 @@
 """Unit tests for daimon-deploy (standard library only)."""
 import contextlib
 import datetime
+import io
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -19,7 +21,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_release  # noqa: E402
 import daimon_deploy as dd  # noqa: E402
+import fleet  # noqa: E402
+import fleet_body  # noqa: E402
 
 
 class Tags(unittest.TestCase):
@@ -899,12 +904,6 @@ class Canary(unittest.TestCase):
 
 # ---------------------------------------------------------------- fleet propagation
 
-import io  # noqa: E402
-import tarfile  # noqa: E402
-import fleet  # noqa: E402
-import fleet_body  # noqa: E402
-import core_release  # noqa: E402
-
 
 def _release(root, tag, canary="verified"):
     releases = Path(root) / "releases"
@@ -949,7 +948,7 @@ class FakeFleet:
             return 255, "", "ssh: connect to host: Connection timed out"
         return 0, json.dumps({"tag": self.serving[name], "drift": getattr(self, "drift", {}).get(name, {})}) + "\n", ""
 
-    def update(self, body, target):
+    def update(self, body, target, request=None):
         name = body["name"]
         self.updated.append(name)
         outcome = self.outcomes.get(name, "serving")
@@ -966,6 +965,10 @@ def _fleet(tmp, fake, published, clock=None, **cfg):
                            clock=clock or (lambda: 2_000_000_000))
     instance.update_body = fake.update
     return instance
+
+
+def _all(instance):
+    return instance.run([b["name"] for b in instance.bodies])
 
 
 class FleetRoutes(unittest.TestCase):
@@ -1024,7 +1027,7 @@ class FleetPropagation(unittest.TestCase):
             fake = FakeFleet({"oliva": "gateway-2026.12.10.17", "eko": "gateway-2026.12.13.4",
                               "pixin": "gateway-2026.12.10.17"})
             published = []
-            result = _fleet(tmp, fake, published).run()
+            result = _all(_fleet(tmp, fake, published))
             self.assertEqual(fake.updated, ["oliva", "pixin"])
             self.assertEqual({n: b["outcome"] for n, b in result["bodies"].items()},
                              {"oliva": "serving", "eko": "current", "pixin": "serving"})
@@ -1036,7 +1039,7 @@ class FleetPropagation(unittest.TestCase):
             fake = FakeFleet({"oliva": "gateway-2026.12.10.17", "eko": "gateway-2026.12.10.17"},
                              outcomes={"oliva": "rolled_back"})
             published = []
-            first = _fleet(tmp, fake, published).run()
+            first = _all(_fleet(tmp, fake, published))
             self.assertEqual(fake.updated, ["oliva"])  # eko is not attempted after the failure
             self.assertEqual(first["bodies"]["eko"]["outcome"], "halted")
             oliva = [p for p in published if p["summary"].startswith("Fleet body oliva ")]
@@ -1046,14 +1049,14 @@ class FleetPropagation(unittest.TestCase):
             self.assertTrue(oliva[0]["work_preserved"])
             # the next automatic pass does not retry the failed body
             fake.outcomes = {}
-            _fleet(tmp, fake, published).run()
+            _all(_fleet(tmp, fake, published))
             self.assertEqual(fake.updated, ["oliva"])
             # an operator retry of that body succeeds; its incident resolves, the halt lifts
             _fleet(tmp, fake, published).run(only=["oliva"], force=True)
             self.assertEqual(fake.updated, ["oliva", "oliva"])
             resolved = [p for p in published if p["incident_id"] == oliva[0]["incident_id"]][-1]
             self.assertEqual((resolved["processing_state"], resolved["revision"]), ("resolved", 2))
-            third = _fleet(tmp, fake, published).run()
+            third = _all(_fleet(tmp, fake, published))
             self.assertEqual(fake.updated, ["oliva", "oliva", "eko"])
             self.assertEqual(third["alerts"]["open"], [])
 
@@ -1064,12 +1067,12 @@ class FleetPropagation(unittest.TestCase):
             published = []
             instance = _fleet(tmp, fake, published, behind_grace_minutes=0)
             instance.bodies[1]["hold"] = "matrix transport maintenance"
-            result = instance.run()
+            result = _all(instance)
             self.assertEqual(fake.updated, ["eko"])  # the held body is skipped, the others proceed
             self.assertEqual(result["bodies"]["oliva"]["outcome"], "held")
             self.assertEqual(result["alerts"]["open"], ["oliva"])
             self.assertIn("hold: matrix transport maintenance", published[-1]["summary"])
-            instance.run()
+            _all(instance)
             self.assertEqual(fake.updated, ["eko"])
             self.assertEqual(len(published), 1)  # unchanged: no new revision
             # an explicit operator update still reaches it; the alert then closes
@@ -1085,14 +1088,14 @@ class FleetPropagation(unittest.TestCase):
             fake.drift = {"oliva": {"release_owned_copies": {"/home/agent/x/matrix_operator.py": ["~/.config/g.toml"]},
                                     "other_releases": {}, "stale_adapter_links": {}}}
             published = []
-            result = _fleet(tmp, fake, published).run()
+            result = _all(_fleet(tmp, fake, published))
             self.assertEqual(result["alerts"]["open"], ["oliva:drift"])
             self.assertEqual((published[-1]["phase"], published[-1]["severity"]), ("fleet_drift", "warning"))
             self.assertIn("matrix_operator.py", published[-1]["summary"])
-            _fleet(tmp, fake, published).run()
+            _all(_fleet(tmp, fake, published))
             self.assertEqual(len(published), 1)
             fake.drift = {}
-            result = _fleet(tmp, fake, published).run()
+            result = _all(_fleet(tmp, fake, published))
             self.assertEqual(published[-1]["processing_state"], "resolved")
             self.assertEqual(result["alerts"]["open"], [])
 
@@ -1143,10 +1146,10 @@ class FleetPropagation(unittest.TestCase):
             _release(tmp, "gateway-2026.12.13.4")
             fake = FakeFleet({"oliva": "gateway-2026.12.10.17", "eko": "gateway-2026.12.10.17"},
                              outcomes={"oliva": "deferred_busy"})
-            _fleet(tmp, fake, []).run()
+            _all(_fleet(tmp, fake, []))
             self.assertEqual(fake.updated, ["oliva", "eko"])
             fake.outcomes = {}
-            _fleet(tmp, fake, []).run()  # retried on the next pass
+            _all(_fleet(tmp, fake, []))  # retried on the next pass
             self.assertEqual(fake.updated, ["oliva", "eko", "oliva"])
 
     def test_behind_alert_waits_for_the_grace_and_closes_on_catch_up(self):
@@ -1156,7 +1159,7 @@ class FleetPropagation(unittest.TestCase):
             fake = FakeFleet({"eko": "gateway-2026.12.10.17"}, reachable={"eko": False})
             published = []
             now = [served + 60]
-            run = lambda: _fleet(tmp, fake, published, clock=lambda: now[0], behind_grace_minutes=30).run()  # noqa: E731
+            run = lambda: _all(_fleet(tmp, fake, published, clock=lambda: now[0], behind_grace_minutes=30))  # noqa: E731
             run()
             self.assertEqual([p["problem_code"] for p in published], ["observation_unreadable"])
             fake.reachable = {}
@@ -1189,25 +1192,10 @@ class FleetPropagation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _release(tmp, "gateway-2026.12.13.4", canary="failed")
             fake = FakeFleet({"oliva": "gateway-2026.12.10.17"})
-            result = _fleet(tmp, fake, []).run()
+            result = _all(_fleet(tmp, fake, []))
             self.assertEqual(fake.updated, [])
             self.assertIn("not verified", result["held"])
             self.assertEqual(result["bodies"]["oliva"]["outcome"], "behind")
-
-    def test_a_serving_deploy_starts_the_fleet_unit(self):
-        started = []
-        original = dd.run
-        dd.run = lambda argv, **kw: started.append(argv) or type("R", (), {"returncode": 0, "stderr": ""})()
-        try:
-            cfg = {"fleet": {"auto": True, "bodies": [{"name": "x"}]}}
-            out = dd.trigger_fleet(cfg, {"serving": "gateway-2026.12.13.4"})
-            self.assertEqual(started, [["systemctl", "--user", "start", "--no-block", "daimon-deploy-fleet.service"]])
-            self.assertTrue(out["fleet"]["started"])
-            dd.trigger_fleet({"fleet": {"auto": False, "bodies": [{"name": "x"}]}}, {"serving": "t"})
-            dd.trigger_fleet(cfg, {"dry_run": True})
-            self.assertEqual(len(started), 1)
-        finally:
-            dd.run = original
 
 
 class FleetBody(unittest.TestCase):
@@ -1728,121 +1716,406 @@ class FleetActs(unittest.TestCase):
         self.releases = _release(self.tmp, "gateway-2026.12.13.4")
         self.fake = FakeFleet({"eko": "gateway-2026.12.10.1", "oliva": "gateway-2026.12.10.1"})
         self.asked = []
-        self.cfg = {"fleet": {"bodies": [{"name": "eko"}, {"name": "oliva"}], "state_dir": str(self.tmp / "state")}}
+        self.cfg = {"fleet": {"auto": True, "bodies": [{"name": "eko"}, {"name": "oliva"}], "state_dir": str(self.tmp / "state")}}
 
-    def act(self, action, **given):
-        args = types.SimpleNamespace(**{"action": action, "body": [], "all": False, "tag": None, "dry_run": False, "force": False, **given})
-
+    def main(self, *argv):
+        """(exit code, what was printed) of the whole command."""
         def route(_, body, argv, stdin=None, timeout=None):
             self.asked.append((body["name"], argv[3]))
             return self.fake.route(body, argv)
-        with mock.patch.object(fleet.Route, "__call__", route), \
-                mock.patch.object(fleet.Fleet, "update_body", lambda _, body, target: self.fake.update(body, target)):
-            return dd.fleet_command(self.cfg, types.SimpleNamespace(releases=self.releases), args)
+        out = io.StringIO()
+        with mock.patch.object(fleet.Route, "__call__", route), mock.patch.object(dd, "load_config", lambda: {**self.cfg, "gateway": {}}), \
+                mock.patch.object(dd, "Gateway", lambda _: types.SimpleNamespace(releases=self.releases)), contextlib.redirect_stdout(out), \
+                mock.patch.object(fleet.Fleet, "update_body", lambda _, body, target, request=None: self.fake.update(body, target)):
+            code = dd.main(["fleet", *argv])
+        said = out.getvalue()
+        return code, json.loads(said[said.index("\n{") if "\n{" in said else 0:] if "{\n" in said else "{}")
 
-    def test_an_update_names_its_bodies_or_all(self):
-        for given in ({}, {"body": ["eko"], "all": True}, {"body": ["ekko"]}, {"body": ["eko"], "tag": "gateway-2026.12.10.1"}):
-            with self.assertRaises(dd.Refused, msg=given):
-                self.act("update", **given)
-        for action, given in (("rollback", {}), ("rollback", {"all": True}), ("check", {"body": ["eko"]})):
-            with self.assertRaises(dd.Refused, msg=action):
-                self.act(action, **given)
+    def test_an_update_names_its_bodies(self):
+        for wrong in ("update", "update --body eko --all", "update --all --automatic", "update --body ekko", "update --body eko --tag gateway-2026.12.10.1",
+                      "update --all --force", "rollback", "rollback --all", "rollback --body eko --force", "check --body eko", "check --all"):
+            self.assertEqual(self.main(*wrong.split()), (dd.EXIT_PRECONDITION, {}), wrong)
         self.assertEqual((self.asked, self.fake.updated), ([], []))
-        self.act("update", body=["oliva"], tag="gateway-2026.12.13.4")
+        self.main("update", "--body", "oliva", "--tag", "gateway-2026.12.13.4")
         self.assertEqual(self.fake.updated, ["oliva"])
-        self.act("update", all=True)
+        self.main("update", "--all")
         self.assertEqual(self.fake.updated, ["oliva", "eko"])
+
+    def test_nobody_is_updated_by_looking_nor_without_saying_so_in_its_own_entry(self):
+        code, out = self.main("check")
+        self.assertEqual((code, {b["outcome"] for b in out["bodies"].values()}), (0, {"behind"}))
+        self.main("update", "--automatic")
+        self.assertEqual((self.fake.updated, {act for _, act in self.asked}), ([], {"status"}))
+        self.cfg["fleet"]["bodies"][1]["automatic"] = True
+        self.main("check")
+        self.assertEqual(self.fake.updated, [])
+        self.main("update", "--automatic")
+        self.assertEqual(self.fake.updated, ["oliva"])
+
+    def test_the_exit_code_says_that_a_body_failed(self):
+        self.fake.outcomes = {"oliva": "rolled_back"}
+        code, out = self.main("update", "--all")
+        self.assertEqual((code, out["bodies"]["eko"]["outcome"], out["bodies"]["oliva"]["outcome"]), (dd.EXIT_BODY, "serving", "rolled_back"))
+        self.fake.reachable = {"eko": False}
+        self.assertEqual(self.main("check")[0], dd.EXIT_BODY)
+        self.assertEqual(self.main("update", "--body", "oliva")[0], dd.EXIT_BODY)  # not tried again without --force
 
     def test_a_dry_run_changes_nothing(self):
         def there():
             return {str(p): (p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() else b"") for p in self.tmp.rglob("*")}
         before = there()
-        for action, given in (("update", {"all": True}), ("update", {"body": ["eko"]}), ("check", {}), ("rollback", {"body": ["eko"]})):
-            out = self.act(action, dry_run=True, **given)
-            self.assertTrue(out["dry_run"])
-        self.assertEqual(out["bodies"]["eko"]["outcome"], "refused")  # nothing was updated: there is no way back
-        out = self.act("update", all=True, dry_run=True)
-        self.assertEqual({n: (b["outcome"], b["to"]["tag"]) for n, b in out["bodies"].items()},
+        self.main("update", "--body", "eko", "--dry-run")
+        code, out = self.main("rollback", "--body", "eko", "--dry-run")
+        self.assertEqual((code, out["bodies"]["eko"]["outcome"]), (dd.EXIT_BODY, "refused"))  # nothing was updated: there is no way back
+        self.assertIn("What was written stays", out["scope"])
+        code, out = self.main("update", "--all", "--dry-run")
+        self.assertEqual({n: (b["outcome"], b["to"]["gateway"]) for n, b in out["bodies"].items()},
                          dict.fromkeys(("eko", "oliva"), ("would_update", "gateway-2026.12.13.4")))
         self.assertEqual({act for _, act in self.asked}, {"status"})
-        self.assertEqual((there(), self.fake.updated), (before, []))
+        self.assertEqual((there(), self.fake.updated, code), (before, [], 0))
 
-    def test_an_act_without_a_dry_run_refuses_it(self):
-        self.assertEqual([dd.main([*argv, "--dry-run"]) for argv in (["gateway", "rollback"], ["gateway", "gc", "--apply"], ["core", "install"])],
-                         [dd.EXIT_PRECONDITION] * 3)
+
+class Options(unittest.TestCase):
+    """An option that would not be used is refused, and a dry run is decided before anything is built, fetched or launched."""
+
+    def main(self, *argv, cfg=None):
+        self.ran = []
+        with mock.patch.object(dd, "load_config", lambda: cfg or {"gateway": {}}), mock.patch.object(dd, "Gateway", lambda _: None), \
+                mock.patch.object(dd, "run", lambda *a, **k: self.ran.append(a)), mock.patch.object(dd, "git", lambda *a, **k: self.ran.append(a)):
+            return dd.main(argv)
+
+    def test_what_is_not_used_is_refused(self):
+        for argv in ("gateway deploy --tag gateway-2026.12.13.4 --body eko", "gateway rollback --dry-run", "gateway gc --apply --dry-run",
+                     "core install --commit x --dry-run", "core build --commit x --launch", "gateway update", "fleet check --dry-run",
+                     "teledaimon deploy --launch --dry-run", "gateway deploy --tag gateway-2026.12.13.4 --launch --dry-run", "teledaimon rollback"):
+            self.assertEqual((self.main(*argv.split()), self.ran), (dd.EXIT_PRECONDITION, []), argv)
+
+    def test_a_dry_deploy_of_what_is_not_built_does_not_build_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = dd.Gateway.__new__(dd.Gateway)
+            gateway.releases, gateway.unit = Path(tmp), "x"
+            with mock.patch.object(dd, "refuse_inside", lambda _: None), mock.patch.object(gateway, "build", lambda _: self.fail("it builds")), \
+                    self.assertRaisesRegex(dd.Refused, "is not built"):
+                gateway.deploy("gateway-2026.12.13.4", 1, 1, dry_run=True)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+OLD, NEW = "gateway-2026.12.10.1", "gateway-2026.12.13.4"
 
 
 class FleetCore(unittest.TestCase):
-    """The Gateway and the core of one commit, or neither."""
+    """The Gateway and the core of one commit, or neither; and what is asked of a body, kept until it is known how it ended."""
 
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _release(self.tmp, "gateway-2026.12.13.4")
+        _release(self.tmp, NEW)
         self.packages = self.tmp / "packages"
         self.packages.mkdir()
-        self.serving = {"tag": "gateway-2026.12.10.1", "core": {"serving": None}}
-        self.acts, self.receipt = [], {"outcome": "serving", "after": {"tag": "gateway-2026.12.13.4"}}
+        self.serves(OLD, None)
+        self.acts, self.answers = [], {"update": (NEW, "core-cccccccc", "serving"), "rollback": (OLD, None, "went_back")}
+        self.lost = set()  # acts that are done and whose answer does not arrive
 
         def route(body, argv, stdin=None, timeout=None):
-            self.acts.append(argv[3] if argv[0] == "python3" else argv[0])
-            if argv[0] == "dd":
+            act = argv[3] if argv[0] == "python3" else argv[0]
+            self.acts.append(act)
+            if act == "dd":
                 with tarfile.open(fileobj=io.BytesIO(stdin)) as kit:
                     self.kit = {m.name: kit.extractfile(m).read() for m in kit.getmembers()}
-            return 0, json.dumps(self.serving if argv[3:4] == ["status"] else self.receipt) + "\n", ""
+            if act == "status":
+                return 0, json.dumps(self.serving) + "\n", ""
+            if act not in ("update", "rollback", "resume"):
+                return 0, "", ""
+            spec = json.loads(self.kit["body.json"] if act == "update" else argv[4])
+            kept = json.loads((self.tmp / "state/state.json").read_text())["bodies"]["eko"]
+            self.assertEqual((kept["outcome"], kept["id"]), ("sent", spec["request"]))  # before it goes
+            if act == "resume":
+                act = self.serving["operation"]["direction"]
+            tag, core, outcome = self.answers[act]
+            self.serves(tag, core, {"id": spec["request"], "direction": act, "outcome": outcome})
+            return (255, "", "connection lost") if act in self.lost else (0, json.dumps({"outcome": outcome}), "")
+        self.route = route
         self.fleet = fleet.Fleet({"bodies": [{"name": "eko", "core_releases": "/home/agent/releases/daimon-core"}], "state_dir": str(self.tmp / "state")},
-                                 self.tmp / "releases", route=route, clock=lambda: 2_000_000_000, core_packages=str(self.packages))
+                                 self.tmp / "releases", route=lambda *a, **k: self.route(*a, **k), clock=lambda: 2_000_000_000, core_packages=str(self.packages))
+
+    def serves(self, tag, core, operation=None):
+        self.serving = {"tag": tag, "core": {"serving": core}, "operation": operation}
 
     def package(self, commit="c" * 40):
         (self.packages / "core-cccccccc.tgz").write_bytes(b"the core")
         (self.packages / "core-cccccccc.json").write_text(json.dumps({"name": "core-cccccccc", "commit": commit, "sha256": "d" * 64}))
 
+    def update(self, force=False):
+        self.acts.clear()
+        entry = self.fleet.run(["eko"], force)["bodies"]["eko"]
+        return entry["outcome"], entry["serving"], entry["core"], [a for a in self.acts if a in ("update", "rollback", "resume")]
+
     def test_a_body_that_takes_the_core_waits_for_its_package(self):
         for package in (lambda: None, lambda: self.package("c" * 39 + "d")):  # none, and one of another commit
             package()
-            entry = self.fleet.run()["bodies"]["eko"]
-            self.assertEqual((entry["outcome"], set(self.acts)), ("core_missing", {"status"}))
+            self.assertEqual(self.update(), ("core_missing", OLD, None, []))
         self.package()
-        self.assertEqual(self.fleet.run()["bodies"]["eko"]["outcome"], "serving")
+        self.assertEqual(self.update(), ("serving", NEW, "core-cccccccc", ["update"]))
         self.assertEqual(self.kit["core.tgz"], b"the core")
         self.assertEqual(json.loads(self.kit["body.json"])["core"], {"name": "core-cccccccc", "sha256": "d" * 64})
 
     def test_a_body_behind_only_in_the_core_is_behind(self):
-        self.package()
         target = self.fleet.target()
-        for tag, core, behind in (("13.4", None, True), ("13.4", "core-cccccccc", False), ("10.1", "core-cccccccc", True)):
-            seen = {"tag": f"gateway-2026.12.{tag}", "core": {"serving": core}}
+        for tag, core, behind in ((NEW, None, True), (NEW, "core-cccccccc", False), (OLD, "core-cccccccc", True)):
+            seen = {"tag": tag, "core": {"serving": core}}
             self.assertEqual(self.fleet.behind(self.fleet.bodies[0], seen, target), behind, seen)
-        self.assertFalse(self.fleet.behind({"name": "x"}, {"tag": "gateway-2026.12.13.4"}, target))  # one that takes no core
+        self.assertFalse(self.fleet.behind({"name": "x"}, {"tag": NEW}, target))  # one that takes no core
 
-    def test_one_that_went_back_is_not_updated_again_by_itself(self):
+    def test_one_that_went_back_is_not_updated_again_by_itself_also_when_its_answer_was_lost(self):
         self.package()
-        self.fleet.run()
-        self.serving, self.receipt = {"tag": "gateway-2026.12.13.4", "core": {"serving": "core-cccccccc"}}, \
-            {"outcome": "went_back", "after": {"tag": "gateway-2026.12.10.1"}}
-        self.assertEqual(self.fleet.rollback(["eko"])["bodies"]["eko"]["serving"], "gateway-2026.12.10.1")
-        self.serving = {"tag": "gateway-2026.12.10.1", "core": {"serving": None}}
-        self.acts.clear()
-        self.assertEqual(self.fleet.run()["bodies"]["eko"]["outcome"], "went_back")
-        self.assertEqual(self.acts, ["status"])
+        for lost in (set(), {"rollback"}):
+            self.assertEqual(self.update(force=True)[0], "serving")
+            self.lost = lost
+            out = self.fleet.rollback(["eko"])
+            self.assertEqual((out["bodies"]["eko"]["serving"], out["bodies"]["eko"]["core"]), (OLD, None))
+            self.assertEqual(out["bodies"]["eko"]["outcome"], "unknown" if lost else "went_back")
+            self.assertIn("What was written stays", out["scope"])
+            self.assertEqual(self.update(), ("went_back", OLD, None, []))
+
+    def test_a_cut_of_the_fleet_itself_leaves_the_brake(self):
+        self.package()
+        self.update()
+        self.route, route = lambda body, argv, **k: route(body, argv, **k) if argv[3:4] == ["status"] else (_ for _ in ()).throw(KeyboardInterrupt), self.route
+        with self.assertRaises(KeyboardInterrupt):
+            self.fleet.rollback(["eko"])
+        self.serves(OLD, None)  # it went back, and does not say by what
+        self.assertEqual(self.update(), ("back_not_begun", OLD, None, []))
+
+    def test_what_has_no_answer_is_asked_to_the_body_before_anything_new(self):
+        self.package()
+        self.lost = {"update"}
+        self.assertEqual(self.update()[0], "unknown")
+        self.assertEqual(self.update(), ("current", NEW, "core-cccccccc", []))
+        self.serves(OLD, None)  # nothing kept there: it did not begin
+        self.fleet.save({"bodies": {"eko": {"tag": NEW, "act": "update", "id": "1", "outcome": "sent"}}})
+        self.serving["running"] = True
+        self.assertEqual(self.update(), ("in_progress", OLD, None, []))
+        self.serving["running"] = False
+        self.assertEqual(self.update()[3], ["update"])
+
+    def test_a_pending_operation_is_taken_up_also_when_both_halves_look_right(self):
+        self.package()
+        self.serves(NEW, "core-cccccccc", {"id": "1", "direction": "update", "from": {"gateway": OLD}, "to": {"gateway": NEW}})
+        self.assertEqual(self.fleet.check()["bodies"]["eko"]["outcome"], "pending")
+        self.assertFalse(self.fleet.status()["bodies"]["eko"]["current"])
+        self.assertEqual(self.update(), ("serving", NEW, "core-cccccccc", ["resume"]))
+        self.assertEqual(self.update(), ("current", NEW, "core-cccccccc", []))
+        self.serves(OLD, None, {"id": "2", "direction": "rollback", "from": {"gateway": NEW}, "to": {"gateway": OLD}})
+        self.assertEqual(self.update(), ("went_back", OLD, None, ["resume"]))
+        self.assertEqual(self.update(), ("went_back", OLD, None, []))
 
 
-class WayBack(unittest.TestCase):
-    def test_what_an_update_replaced_is_kept_through_the_next_ones(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            kit, receipt = Path(tmp), Path(tmp) / "receipt.json"
-            self.assertEqual(fleet_body.way_back(kit), {})
-            receipt.write_text(json.dumps({"outcome": "rolled_back", "tag": "gateway-2", "before": {"tag": "gateway-1"}}))
-            self.assertEqual(fleet_body.way_back(kit), {})
-            receipt.write_text(json.dumps({"outcome": "serving", "tag": "gateway-2", "before": {"tag": "gateway-1"}}))
-            self.assertEqual(fleet_body.way_back(kit), {"tag": "gateway-1"})  # an update of before this file
-            fleet_body.replaced(kit)
-            receipt.write_text(json.dumps({"outcome": "serving", "tag": "gateway-2", "before": {"tag": "gateway-2"}}))
-            fleet_body.replaced(kit, core=None)
-            self.assertEqual(fleet_body.way_back(kit), {"tag": "gateway-1", "core": None})
+class Cut(BaseException):
+    """The process, or the machine, ends here."""
+
+
+class BodyOperation(unittest.TestCase):
+    """An update and a rollback in a body whose units are simulated and whose files, links and record are real."""
+
+    def setUp(self):
+        tmp = self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.releases, self.config = tmp / "core", tmp / "gateway.toml"
+        self.releases.mkdir()
+        for tag in ("gateway-2026.12.01.1", "gateway-2026.12.01.2", "gateway-2026.12.01.3"):
+            (tmp / "rel" / tag).mkdir(parents=True)
+            (tmp / "conv" / f"{tag}-conversation").mkdir(parents=True)
+        self.runs, self.bad, self.busy, self.refuses, self.backups = "gateway-2026.12.01.1", set(), 0, set(), 0
+        self.config.write_text(f"{self.runs}\nset = 1\n")
+        self.spec = {"name": "x", "core_releases": str(self.releases), "min_free_gb": 0, "gate_minutes": 0, "gateway_unit": "g", "stop_units": ["g"],
+                     "config": str(self.config), "service_user": "root"}
+        self.left = None  # how many more steps before the cut
+        self.enterContext(mock.patch.multiple(
+            fleet_body, REL_ROOT=tmp / "rel", CONV_ROOT=tmp / "conv", OPERATION=tmp / "operation.json", KIT=str(tmp / "kit-{tag}"),
+            load_spec=lambda value: json.loads(Path(value).read_text() if not value.startswith("{") else value),
+            serving=lambda _: {"tag": self.runs, "exe": "x"}, stage=lambda *_: [], live_files=lambda _, tag: [str(self.config)] if tag in self.config.read_text() else [],
+            adapter_links=lambda _: {}, wait_quiet=lambda *_: {"nonterminal": self.busy}, backup=self.backup, daemon_reload=lambda _: [0],
+            candidate_checks=lambda *_: [], core_act=self.core_act, run=self.unit, show=lambda *_: "active" if self.runs else "failed",
+            restore_files=lambda _, root: self.step(lambda: shutil.copy2(root, self.config)), as_user=lambda _, argv: argv,
+            rewrite=lambda files, old, new, real=fleet_body.rewrite: self.step(lambda: real(files, old, new)),
+            write_operation=lambda op, real=fleet_body.write_operation: self.step(lambda: real(op)),
+            verify=lambda _, tag: ((ok := self.runs == tag and tag in self.config.read_text()), [{"check": "serves", "ok": ok}])))
+        self.enterContext(mock.patch.object(fleet_body.time, "sleep", lambda _: None))
+
+    def step(self, act):
+        if self.left is not None:
+            self.left -= 1
+            if self.left < 0:
+                raise Cut
+        return act()
+
+    def backup(self, *_):
+        self.backups += 1
+        shutil.copy2(self.config, root := self.tmp / f"backup-{self.backups}")
+        return root, "ok"
+
+    def unit(self, argv, **_):
+        def restart():
+            tag = self.config.read_text().split("\n")[0]
+            self.runs = None if tag in self.bad or argv[1] == "stop" else tag
+        if argv[0] == "systemctl" and argv[1] in ("restart", "stop", "start"):
+            self.step(restart)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def core_act(self, _, tag, act, name, *__, archive=None):
+        if act == "install":
+            (self.releases / name).mkdir(exist_ok=True)
+        elif name in self.refuses and (act == "ready") is ("ready" in self.refuses):
+            raise fleet_body.Failed("a Topic cannot be read")
+        elif act == "use":
+            def flip():
+                (self.releases / "current").unlink(missing_ok=True)
+                if name != "none":
+                    (self.releases / "current").symlink_to(name)
+            self.step(flip)
+            if "after" in self.refuses:
+                raise fleet_body.Failed("the answer is lost")
+        return {"name": name}
+
+    def main(self, act, number=None):
+        """(what is said, exit code) of one act; None where it was cut."""
+        spec, out = {**self.spec, "request": f"{act}{number}"}, io.StringIO()
+        if act == "update":
+            tag = f"gateway-2026.12.01.{number}"
+            kit = self.tmp / f"kit-{tag}"
+            kit.mkdir(exist_ok=True)
+            (kit / "body.json").write_text(json.dumps({**spec, "tag": tag, "core": {"name": f"core-{number}", "sha256": ""}}))
+        try:
+            with contextlib.redirect_stdout(out):
+                code = fleet_body.main([act, str(kit) if act == "update" else json.dumps(spec)])
+        except Cut:
+            return None
+        return json.loads(out.getvalue()) | {"exit": code}
+
+    def now(self):
+        """What serves, when no half says other than the rest of it."""
+        self.assertEqual(self.runs, self.config.read_text().split("\n")[0])
+        core = fleet_body.core_serving(self.spec)
+        return int(self.runs[-1]), int(core[-1]) if core else None
+
+    def until_done(self, *act):
+        self.left = None
+        for _ in range(3):
+            if not fleet_body.pending(fleet_body.read_operation()):
+                return
+            self.main(*act)
+        self.fail("it does not end")
+
+    def reset(self):
+        fleet_body.OPERATION.unlink(missing_ok=True)
+        (self.releases / "current").unlink(missing_ok=True)
+        self.runs, self.left = "gateway-2026.12.01.1", None
+        self.config.write_text(f"{self.runs}\nset = 1\n")
+
+    def test_there_and_back_to_none(self):
+        out = self.main("update", 2)
+        self.assertEqual((out["outcome"], self.now(), out["observed"]), ("serving", (2, 2), {"gateway": "gateway-2026.12.01.2", "core": "core-2"}))
+        self.main("update", 3)
+        self.config.write_text(self.config.read_text() + "set since\n")
+        out = self.main("rollback")
+        self.assertEqual((out["outcome"], self.now(), out["exit"]), ("went_back", (2, 2), 0))
+        self.assertIn("What was written stays", out["scope"])
+        self.assertIn("set since", self.config.read_text())
+        out = self.main("rollback")  # one update back, and not one more each time it is asked
+        self.assertEqual((out["outcome"], self.now()), ("refused", (2, 2)))
+        self.reset()
+        self.main("update", 2)
+        self.assertEqual((self.main("rollback")["outcome"], self.now(), (self.releases / "core-2").is_dir()), ("went_back", (1, None), True))
+
+    def test_a_cut_at_any_step_is_taken_up_by_any_act(self):
+        """Of an update and of a rollback: the same act again, the resume that the fleet sends, or the way back."""
+        for first, retry, end in ((("update", 2), ("update", 2), (2, 2)), (("update", 2), ("resume",), (2, 2)), (("update", 2), ("rollback",), (1, None)),
+                                  (("rollback",), ("rollback",), (1, None)), (("rollback",), ("update", 3), (1, None))):
+            cuts = 0
+            for steps in range(100):
+                self.reset()
+                if first[0] == "rollback":
+                    self.main("update", 2)
+                self.left = steps
+                out = self.main(*first)
+                if out:
+                    break
+                cuts += 1
+                with self.subTest(first=first, retry=retry, steps=steps):
+                    if not fleet_body.pending(fleet_body.read_operation()):  # before its record: nothing changed
+                        self.assertEqual(self.now(), (1, None) if first[0] == "update" else (2, 2))
+                        continue
+                    self.until_done(*retry)
+                    self.assertEqual(self.now(), end)
+                    if end == (2, 2):
+                        self.main("rollback")
+                        self.assertEqual(self.now(), (1, None))
+            self.assertGreaterEqual(cuts, 6)
+
+    def test_one_half_that_refuses_puts_the_other_back_also_through_a_cut(self):
+        self.refuses = {"core-3"}
+        for steps in (None, *range(16)):
+            with self.subTest(steps=steps):
+                self.reset()
+                self.main("update", 2)
+                self.left = steps
+                out = self.main("update", 3)
+                if steps is None:
+                    self.assertEqual((out["outcome"], out["exit"], out["observed"]["gateway"]), ("core_failed", 1, "gateway-2026.12.01.2"))
+                self.until_done("resume")
+                self.assertEqual(self.now(), (2, 2))
+                self.assertEqual((self.main("rollback")["outcome"], self.now()), ("went_back", (1, None)))  # the way back of before is still there
+
+    def test_what_is_refused_before_leaves_all_as_it_was(self):
+        self.refuses = {"ready", "core-2"}
+        out = self.main("update", 2)
+        self.assertEqual((out["outcome"], self.now(), self.backups), ("core_failed", (1, None), 0))
+        self.refuses, self.bad = set(), {"gateway-2026.12.01.2"}
+        out = self.main("update", 2)
+        self.assertEqual((out["outcome"], self.now(), out["observed"]), ("rolled_back", (1, None), {"gateway": "gateway-2026.12.01.1", "core": None}))
+        self.bad, self.busy = set(), 1
+        self.assertEqual((self.main("update", 2)["outcome"], self.now()), ("deferred_busy", (1, None)))
+
+    def test_what_cannot_be_put_back_stays_pending_and_says_what_serves(self):
+        self.main("update", 2)
+        self.refuses = {"core-3"}
+        with mock.patch.object(fleet_body, "wait_quiet", lambda *_: {"nonterminal": int(self.runs[-1] == "3")}):  # work came in, and does not end
+            out = self.main("update", 3)
+            self.assertEqual((out["outcome"], out["exit"], out["observed"]), ("pending", 72, {"gateway": "gateway-2026.12.01.3", "core": "core-2"}))
+            self.assertIn("gateway-2026.12.01.3 with core-2", out["reason"])
+            self.assertEqual(self.main("resume")["outcome"], "pending")
+        self.assertEqual((self.main("resume")["outcome"], self.now()), ("core_failed", (2, 2)))
+
+    def test_what_serves_says_it_and_not_the_answer(self):
+        self.refuses = {"after"}
+        self.assertEqual((self.main("update", 2)["outcome"], self.now()), ("serving", (2, 2)))
+        self.assertEqual((self.main("rollback")["outcome"], self.now()), ("went_back", (1, None)))
+
+    def test_a_going_back_that_does_not_serve_stays(self):
+        self.main("update", 2)
+        self.bad = {"gateway-2026.12.01.1"}
+        self.assertEqual((self.main("rollback")["outcome"], self.now()), ("stayed", (2, 2)))
+        self.bad = set()
+        self.assertEqual((self.main("rollback")["outcome"], self.now()), ("went_back", (1, None)))
+
+    def test_only_one_goes_on(self):
+        with fleet_body.one_at_a_time():
+            self.assertTrue(fleet_body.goes_on())
+            with mock.patch.object(fleet_body.one_at_a_time, "__defaults__", (0.0,)), \
+                    mock.patch.object(fleet_body, "one_at_a_time", lambda real=fleet_body.one_at_a_time: real(0.0)):
+                self.assertEqual(self.main("update", 2)["outcome"], "in_progress")
+        self.assertFalse(fleet_body.goes_on())
+        self.assertEqual(self.now(), (1, None))
+
+    def test_the_last_update_of_a_tool_from_before_can_go_back(self):
+        kit = self.tmp / "kit-gateway-2026.12.01.2"
+        kit.mkdir()
+        now = {"gateway": "gateway-2026.12.01.2", "core": "core-2"}
+        for outcome, back in (("rolled_back", None), ("serving", {"gateway": "gateway-2026.12.01.1", "core": "core-2"})):
+            (kit / "receipt.json").write_text(json.dumps({"outcome": outcome, "tag": now["gateway"], "before": {"tag": "gateway-2026.12.01.1"}}))
+            self.assertEqual(fleet_body.way_back(None, now)[0], back)
 
 
 class CoreRelease(unittest.TestCase):
-    """Packed from this very tree with stand-ins for the programs, installed and used by its own daimon-release."""
+    """Packed from this very commit with stand-ins for the programs, installed and used by its own daimon-release."""
     REPO = Path(__file__).resolve().parents[2]
 
     def setUp(self):
@@ -1851,33 +2124,140 @@ class CoreRelease(unittest.TestCase):
         self.home.mkdir()
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home)}))
 
-    def pack(self, letter, complete=True):
+    def pack(self, letter, complete=True, repo=REPO, more="", private=()):
         commit, programs = letter * 40, self.tmp / f"bin-{letter}"
         programs.mkdir(exist_ok=True)
         for name in core_release.PROGRAMS:
-            (programs / name).write_text(f"#!/bin/sh\necho '{{\"commit\": \"{commit}\"}}'\n")
+            (programs / name).write_text(f"#!/bin/sh\necho '{{\"commit\": \"{commit}\"}}'\n{more}")
         out = self.tmp / f"{letter}.tgz"
-        digest = core_release.pack(self.REPO, programs, {"commit": commit, "complete": complete}, f"{letter}\n", out, 1)
+        digest = core_release.pack(repo, "HEAD", programs, {"commit": commit, "complete": complete}, f"{letter}\n", out, 1, private)
         return core_release.name_of(commit), digest, out
 
-    def test_two_installs_and_the_way_back_leave_nothing_but_releases(self):
+    def by_hand(self, name, **files):
+        """A release as the scripts of before left it: with its own seed/ and runtime/, which release.sha256 lists."""
+        at = self.releases / name
+        with open(at / core_release.SUMS, "a") as sums:
+            for own in core_release.HOST_OWN:
+                (at / own).unlink()
+                (at / own).mkdir()
+                (at / own / "a").write_text(files.get(own, own))
+                sums.write(f"{core_release.sha256(at / own / 'a')}  {own}/a\n")
+        for path, text in files.items():
+            if path not in core_release.HOST_OWN:
+                (at / "seed" / path).write_text(text)
+
+    def topic(self, file, serves=True):
+        entry = self.home / ".local/state/daimon-t1/entry.json"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(json.dumps({"conversation": {}, "adapter": {"command": [f"{{release}}/{file}"]}}))
+        if serves:
+            (entry.parent / "core").mkdir(exist_ok=True)
+            (entry.parent / "core/core.sqlite").touch()
+            unit = self.home / ".config/systemd/user/daimon-t1.service"
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.touch()
+
+    def test_there_and_back_leaves_nothing_but_releases(self):
         one, two = self.pack("a"), self.pack("b")
         self.assertEqual(self.pack("a"), one)  # the same bytes again
         self.assertEqual(core_release.install(self.releases, *one)["installed"], "new")
         self.assertIsNone(core_release.serving(self.releases))
         self.assertIsNone(core_release.use(self.releases, one[0])["before"])
-        (self.releases / one[0] / "seed").mkdir()  # by hand, of this body
-        (self.releases / one[0] / "seed/x.md").write_text("x")
         self.assertEqual(core_release.install(self.releases, *one)["installed"], "already")
-        out = core_release.install(self.releases, *two)
-        self.assertEqual((out["carried"], core_release.serving(self.releases)), (["seed"], one[0]))
-        self.assertIn("seed/x.md", core_release.listed(self.releases / two[0]))
+        core_release.install(self.releases, *two)
+        self.assertEqual(core_release.serving(self.releases), one[0])
         self.assertEqual(core_release.use(self.releases, two[0])["before"], one[0])
-        self.assertEqual(core_release.install(self.releases, *two)["installed"], "already")
-        shutil.rmtree(self.releases / one[0] / "seed")
         self.assertEqual(core_release.use(self.releases, one[0])["used"], "new")
-        self.assertEqual(core_release.status(self.releases), {"serving": one[0], "installed": [one[0], two[0]]})
+        self.assertEqual(core_release.use(self.releases, "none"), {"name": None, "used": "new", "before": one[0]})
+        self.assertEqual(core_release.use(self.releases, "none")["used"], "already")
+        self.assertEqual(core_release.status(self.releases), {"serving": None, "installed": [one[0], two[0]]})
         self.assertEqual(list(self.home.rglob("*")), [])
+
+    def test_none_does_not_leave_a_topic_without_its_release(self):
+        name = self.pack("a")[0]
+        core_release.install(self.releases, *self.pack("a"))
+        core_release.use(self.releases, name)
+        self.topic("bin/daimon-claude-adapter")
+        for act in (core_release.ready, core_release.use):
+            with self.assertRaisesRegex(core_release.Refused, "t1 would have no release"):
+                act(self.releases, "none")
+        self.assertEqual(core_release.serving(self.releases), name)
+
+    def test_what_is_of_the_body_is_one_in_every_release(self):
+        one, two, three = (self.pack(x) for x in "abc")
+        core_release.install(self.releases, *one)
+        core_release.install(self.releases, *two)
+        self.by_hand(one[0], seed="older", only_here="x")
+        self.by_hand(two[0], seed="now")
+        (self.releases / "current").symlink_to(two[0])
+        out = core_release.install(self.releases, *three)
+        self.assertEqual(out["own_moved"], [f"{two[0]}/runtime", f"{one[0]}/runtime", f"{two[0]}/seed", f"{one[0]}/seed"])
+        self.assertEqual((self.releases / "own/before" / one[0] / "seed/a").read_text(), "older")
+        (self.releases / one[0] / "seed/a").write_text("edited")
+        (self.releases / two[0] / "seed/new").write_text("new")
+        self.assertEqual(core_release.install(self.releases, *three)["own_moved"], [])
+        for name in (one[0], two[0], three[0]):
+            at = self.releases / name
+            self.assertEqual([(at / f).read_text() for f in ("seed/a", "seed/new", "seed/only_here", "runtime/a")], ["edited", "new", "x", "runtime"])
+            self.assertEqual(core_release.use(self.releases, name)["name"], name)  # whole for daimon-release too
+        shutil.copytree(self.releases / "own/seed", at / "its")
+        (at / "seed").unlink()
+        (at / "its").rename(at / "seed")
+        with self.assertRaisesRegex(core_release.Refused, "not the one of this body"):
+            core_release.check(at, three[0])
+
+    def test_the_first_move_cut_at_any_step_leaves_every_release_with_its_files(self):
+        one, two = self.pack("a"), self.pack("b")
+        core_release.install(self.releases, *one)
+        core_release.install(self.releases, *two)
+        (self.releases / "current").symlink_to(two[0])
+        real, cuts = core_release._exchange, 0
+        for cut in range(10):
+            shutil.rmtree(self.releases / "own")
+            for name in (one[0], two[0]):
+                for own in core_release.HOST_OWN:
+                    if not (self.releases / name / own).is_symlink():
+                        shutil.rmtree(self.releases / name / own)
+                        (self.releases / name / own).symlink_to("x")
+            self.by_hand(one[0], only_here="x")
+            self.by_hand(two[0])
+            left = [cut // 2]
+
+            def exchange(a, b):
+                if left[0] == 0 and cut % 2:
+                    raise Cut
+                real(a, b)
+                left[0] -= 1
+                if left[0] < 0:
+                    raise Cut
+            try:
+                with mock.patch.object(core_release, "_exchange", exchange):
+                    core_release.share(self.releases)
+            except Cut:
+                cuts += 1
+            for name in (one[0], two[0]):
+                self.assertEqual([(self.releases / name / own / "a").read_text() for own in core_release.HOST_OWN], ["runtime", "seed"], cut)
+            core_release.share(self.releases)
+            for name in (one[0], two[0]):
+                core_release.check(self.releases / name, name)
+                self.assertEqual((self.releases / name / "seed/only_here").read_text(), "x")
+        self.assertGreater(cuts, 5)
+
+    def test_what_a_topic_names_is_looked_for_when_it_is_chosen_both_ways(self):
+        one, two = self.pack("a"), self.pack("b")
+        core_release.install(self.releases, *one)
+        core_release.use(self.releases, one[0])
+        self.topic("seed/t1.md", serves=False)
+        with self.assertRaisesRegex(core_release.Refused, "it lacks seed/t1.md, which t1 names"):
+            core_release.install(self.releases, *two)
+        for act in (core_release.ready, core_release.use):
+            self.assertRaises(core_release.Refused, act, self.releases, two[0])
+        self.assertEqual(core_release.serving(self.releases), one[0])
+        (self.releases / "own/seed/t1.md").write_text("x")
+        self.assertEqual(core_release.install(self.releases, *two)["live_files"], 1)
+        core_release.use(self.releases, two[0])
+        (self.releases / "own/seed/t1.md").unlink()
+        self.assertRaises(core_release.Refused, core_release.use, self.releases, one[0])
 
     def test_what_is_not_whole_or_not_accepted_does_not_come_in(self):
         name, digest, archive = self.pack("a")
@@ -1891,7 +2271,7 @@ class CoreRelease(unittest.TestCase):
             out.write("#")
         with self.assertRaisesRegex(core_release.Refused, "not whole: scripts/topic/releases.py"):
             core_release.install(self.releases, name, digest, archive)
-        self.assertEqual([p.name for p in self.releases.iterdir() if p.is_dir()], [name])
+        self.assertEqual([p.name for p in self.releases.glob("core-*") if p.is_dir()], [name])
 
     def test_root_installs_nothing(self):
         with mock.patch.object(os, "geteuid", return_value=0):
@@ -1899,17 +2279,58 @@ class CoreRelease(unittest.TestCase):
                 self.assertRaisesRegex(core_release.Refused, "not by root", act)
         self.assertFalse(self.releases.exists())
 
-    def test_a_package_that_lacks_what_a_topic_names_is_refused(self):
-        package, entry = self.pack("a"), self.home / ".local/state/daimon-t1/entry.json"
-        entry.parent.mkdir(parents=True)
-        for file, fits in (("bin/daimon-claude-adapter", True), ("seed/t1.md", False)):
-            entry.write_text(json.dumps({"conversation": {}, "adapter": {"command": [f"{{release}}/{file}"]}}))
-            if fits:
-                self.assertEqual(core_release.install(self.releases, *package)["live_files"], 1)
-                shutil.rmtree(self.releases)
-            else:
-                with self.assertRaisesRegex(core_release.Refused, "it lacks seed/t1.md, which t1 names"):
-                    core_release.install(self.releases, *package)
+    def test_the_package_has_what_the_commit_has(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x", *args], check=True, capture_output=True)
+        repo = self.tmp / "repo"
+        for path in (core_release.LISTED, *(of for of, _ in core_release.tree_files(self.REPO, "HEAD").values())):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(self.REPO / path, repo / path)
+        (repo / ".gitignore").write_text(".env\n")
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "x")
+        before = self.pack("a", repo=repo)[1]
+        (repo / "adapters/claude/identity-first/.env").write_text("MARK")
+        (repo / "scripts/topic/releases.py").write_text("not of the commit")
+        name, digest, out = self.pack("a", repo=repo)
+        self.assertEqual(digest, before)
+        with tarfile.open(out) as archive:
+            self.assertFalse([n for n in archive.getnames() if ".env" in n])
+        with self.assertRaisesRegex(core_release.Refused, "/home/builder in it"):
+            self.pack("a", repo=repo, more="# /home/builder/.cargo/registry", private=["/home/builder"])
+
+
+class CoreBuild(unittest.TestCase):
+    def test_the_conditions_of_the_request_come_before_a_package_that_is_there(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, packages = Path(tmp) / "repo", Path(tmp) / "packages"
+            repo.mkdir()
+            packages.mkdir()
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x", *args], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+            git("init", "-qb", "master")
+            git("remote", "add", "origin", str(repo))
+            commits = []
+            for text in "ab":
+                (repo / "f").write_text(text)
+                git("add", ".")
+                git("commit", "-qm", text)
+                commits.append(git("rev-parse", "HEAD"))
+            core = dd.Core({"releases": f"{tmp}/releases", "packages": str(packages)}, {"repo": str(repo)})
+            for commit in commits:
+                name = core_release.name_of(commit)
+                (packages / f"{name}.tgz").write_bytes(b"x")
+                (packages / f"{name}.json").write_text(json.dumps({"commit": commit, "sha256": core_release.sha256(packages / f"{name}.tgz")}))
+            self.assertEqual(core.build(commits[1])["commit"], commits[1])
+            self.assertEqual(core.build(commits[1], reviewed=commits[1])["commit"], commits[1])
+            for reviewed, why in (("f" * 40, "does not hold the reviewed"), (commits[0], "is not the tree that was reviewed")):
+                with self.assertRaisesRegex(dd.Refused, why):
+                    core.build(commits[1], reviewed=reviewed)
+            with mock.patch.object(core, "served", lambda: commits[1]), self.assertRaisesRegex(dd.Refused, "does not hold what serves"):
+                core.build(commits[0])
 
 
 if __name__ == "__main__":

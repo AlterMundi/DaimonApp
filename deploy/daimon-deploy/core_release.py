@@ -2,22 +2,27 @@
 """The package of the Daimon core: packing it, putting it beside the releases that serve, and going to one or back.
 
   core_release.py install RELEASES NAME SHA256 < NAME.tgz   put it beside the others, whole and checked; what serves stays
-  core_release.py use RELEASES NAME                         `daimon-release use NAME`; the way back is the same with the one before
+  core_release.py ready RELEASES NAME|none                  whether NAME could serve now; read only
+  core_release.py use RELEASES NAME|none                    `daimon-release use NAME`; the way back is the same with the one before.
+                                                            `none`: none serves again, as before the first one, while no Topic follows it
   core_release.py status RELEASES                           what is there and what serves
 
 One installer for every body: daimon_deploy.py runs it here and fleet_body.py runs it inside a fleet body, always as the user whose Topics
 follow RELEASES/current (scripts/topic/releases.py) and never as root. It moves no conversation, writes no entry and starts no unit: with
 no Topic on the core nothing reads what it installs.
 
-A package is NAME/ (core-COMMIT8) with only what comes of its commit. What a body has of its own and is of no commit (HOST_OWN: the seeds
-of its Topics, a runtime put there by hand) is never packed: an install carries it over from the release that serves in that body.
+A package is NAME/ (core-COMMIT8) with only what its commit has, read from git, and its programs. What a body has of its own and is of no
+commit (HOST_OWN: the seeds of its Topics, a runtime put there by hand) is never packed. It is in one place, RELEASES/own, and every release
+reaches it by a link where it always was: what is put or changed there is the same for the release that serves and for those before.
 Standard library only.
 """
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import datetime
 import fcntl
+import fnmatch
 import gzip
 import hashlib
 import importlib.util
@@ -37,6 +42,8 @@ NAME_RE = re.compile(r"^core-[0-9a-f]{8}$")
 RECORD = "v1-acceptance-record.json"
 SUMS = "release.sha256"
 HOST_OWN = ("runtime", "seed")
+OWN = "own"  # RELEASES/own/{runtime,seed}: the one place of HOST_OWN
+NONE = "none"  # in place of a name: that none serves
 PROGRAMS = ("daimon-entry", "daimon-engine-flag", "daimon-claude-adapter", "daimon-codex-adapter", "daimon-acp-adapter",
             "daimon-agy-sdk-adapter", "daimon-reference-adapter")
 # Files of the tree, beside those of scripts/topic/release-files.txt: {path in the tree: path in the package}.
@@ -48,7 +55,7 @@ IDENTITIES = "adapters/*/identity-first/*"
 
 
 class Refused(Exception):
-    """Nothing changed, and why."""
+    """What was asked was not done, and why. What serves is what `serving` says."""
 
 
 def sha256(path):
@@ -68,20 +75,35 @@ def serving(releases):
 
 # ---------------------------------------------------------------- packing
 
-def tree_files(tree):
-    """{path in the package: path in TREE} of what a release takes of the checkout TREE."""
-    tree = Path(tree)
-    found = {to: tree / of for of, to in FILES.items()}
-    found.update((n, tree / n) for n in (tree / LISTED).read_text().split() if n != RECORD)
-    found.update((str(p.relative_to(tree)), p) for p in tree.glob(IDENTITIES) if p.is_file())
-    if gone := sorted(to for to, of in found.items() if not of.is_file()):
-        raise Refused(f"{tree} lacks files of the package: {', '.join(gone)}")
-    return found
+def git(repo, *args, input=None):
+    done = subprocess.run(["git", "-C", str(repo), *args], input=input, capture_output=True, timeout=300)
+    if done.returncode:
+        raise Refused(f"git {args[0]}: {done.stderr.decode(errors='replace').strip()[-300:]}")
+    return done.stdout
 
 
-def pack(tree, programs, record, version, out, when):
-    """OUT, a tar.gz of the release: the same bytes for the same content. PROGRAMS is the folder of the built ones; RECORD its acceptance."""
-    content = {to: (of.read_bytes(), bool(of.stat().st_mode & 0o100)) for to, of in tree_files(tree).items()}
+def tree_files(repo, commit):
+    """{path in the package: (path in COMMIT, whether it is a program)} of what a release takes. Of the commit, and never of a disk: a checkout
+    can have files that git ignores."""
+    there = {}
+    for line in git(repo, "ls-tree", "-r", "-z", commit).decode().split("\0")[:-1]:
+        about, path = line.split("\t", 1)
+        there[path] = about.split()[0]
+    found = {to: of for of, to in FILES.items()}
+    found.update((n, n) for n in git(repo, "show", f"{commit}:{LISTED}").decode().split() if n != RECORD)
+    found.update((p, p) for p in there if fnmatch.fnmatchcase(p, IDENTITIES))
+    if gone := sorted(of for of in found.values() if there.get(of) not in ("100644", "100755")):
+        raise Refused(f"{commit[:8]} lacks files of the package: {', '.join(gone)}")
+    return {to: (of, there[of] == "100755") for to, of in found.items()}
+
+
+def pack(repo, commit, programs, record, version, out, when, private=()):
+    """OUT, a tar.gz of the release: the same bytes for the same content. PROGRAMS is the folder of the built ones; RECORD its acceptance. A
+    program with one of PRIVATE in it, the folders of who built it, is refused."""
+    content = {to: (git(repo, "show", f"{commit}:{of}"), program) for to, (of, program) in tree_files(repo, commit).items()}
+    for name, where in ((p, str(w)) for p in PROGRAMS for w in private):
+        if where.encode() in (Path(programs) / name).read_bytes():
+            raise Refused(f"{name} has {where} in it, which is of the host that built it")
     content.update((f"bin/{p}", ((Path(programs) / p).read_bytes(), True)) for p in PROGRAMS)
     content[RECORD] = (json.dumps(record, indent=1).encode() + b"\n", False)
     content["VERSION"] = (version.encode(), False)
@@ -112,8 +134,9 @@ def check(at, name):
     try:
         sums = listed(at)
         there = {str(p.relative_to(at)) for p in at.rglob("*") if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts}
-        extra = {n for n in there - set(sums) if n.split("/")[0] not in HOST_OWN}  # those may be put there by hand
-        wrong = sorted((extra | set(sums) - there) - {SUMS}) or sorted(n for n, digest in sums.items() if sha256(at / n) != digest)
+        if apart := [own for own in HOST_OWN if not (at / own).is_symlink() or os.readlink(at / own) != f"../{OWN}/{own}"]:
+            raise Refused(f"{apart[0]}/ of {name} is not the one of this body, {OWN}/{apart[0]}: an install of any release puts that right")
+        wrong = sorted((there - set(HOST_OWN) - {SUMS}) ^ set(sums)) or sorted(n for n, digest in sums.items() if sha256(at / n) != digest)
         if wrong:
             raise Refused(f"{name} is not whole: {', '.join(wrong[:5])}")
         record = json.loads((at / RECORD).read_text())
@@ -127,17 +150,23 @@ def check(at, name):
     return built
 
 
-def named_files(package, releases):
-    """Refuses PACKAGE when it lacks a file that a Topic of this user names (its entry, its lists of servers, its units, the opener's), as it
-    will be named once the Topic follows `current`. Read only, with the package's own releases.py. How many live files were read."""
+def topics_of(package, releases):
+    """releases.py of PACKAGE, which knows the Topics of this user, over RELEASES."""
     releases, was_env = str(Path(releases).resolve()), os.environ.get("DAIMON_CORE_RELEASES")
     os.environ["DAIMON_CORE_RELEASES"] = releases
     try:
         spec = importlib.util.spec_from_file_location("packaged_releases", Path(package) / "scripts/topic/releases.py")
         of = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(of)
+        return of
     finally:
         os.environ.pop("DAIMON_CORE_RELEASES") if was_env is None else os.environ.update(DAIMON_CORE_RELEASES=was_env)
+
+
+def named_files(package, releases):
+    """Refuses PACKAGE when it lacks a file that a Topic of this user names (its entry, its lists of servers, its units, the opener's), as it
+    will be named once the Topic follows `current`. Read only, with the package's own releases.py. How many live files were read."""
+    releases, of = str(Path(releases).resolve()), topics_of(package, releases)
     marked = re.compile(r"\{release\}/([^\s\"\\,:;']+)")
     here = re.compile(re.escape(releases) + r"/([^/\s\"]+)/([^\s\"\\,:;']+)")
     named, was, read, wrong = {}, {}, 0, []
@@ -180,7 +209,7 @@ def _one_at_a_time(releases):
 
 
 def _extract(archive, name, digest, into):
-    """The release of ARCHIVE in INTO, whose digest and content were checked."""
+    """The release of ARCHIVE in INTO, whose digest and content were checked, with its links to what is of this body."""
     if (got := sha256(archive)) != digest:
         raise Refused(f"what arrived of {name} is not what was sent: its digest is {got[:12]}, not {digest[:12]}")
     try:
@@ -196,8 +225,65 @@ def _extract(archive, name, digest, into):
     at = into / name
     if own := [n for n in HOST_OWN if (at / n).exists()]:
         raise Refused(f"the package of {name} brings {own[0]}/, which is of each body")
+    for own in HOST_OWN:
+        (at / own).symlink_to(f"../{OWN}/{own}")
     check(at, name)
     return at
+
+
+def _exchange(one, other):
+    """The two paths, each in the place of the other, at once: whoever reads finds one or the other, and never nothing."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(one), -100, os.fsencode(other), 2):  # AT_FDCWD, RENAME_EXCHANGE
+        code = ctypes.get_errno()
+        raise Refused(f"{one} cannot be exchanged for a link in one act: {os.strerror(code)}")
+
+
+def share(releases):
+    """HOST_OWN of every release here in the one place, with a link where each was. The folder of the release that serves is that place from now
+    on. Of another release, the files that it lacks are put in it, so that release finds all that it named; what differs is of the one that
+    serves, and the other folder is kept whole in own/before/RELEASE. Their digests leave release.sha256: what is of the body changes, and the
+    release is whole all the same. Again, or after a cut, it does what is left. Which folders it took."""
+    place, first, took = releases / OWN, serving(releases), []
+    there = sorted((p for p in releases.iterdir() if NAME_RE.match(p.name) and p.is_dir() and not p.is_symlink()),
+                   key=lambda p: (p.name != first, -p.stat().st_mtime))
+    place.mkdir(mode=0o700, exist_ok=True)
+    for own in HOST_OWN:
+        for at in (p / own for p in there):
+            if at.is_symlink() or not at.exists():
+                continue
+            sums = at.parent / SUMS
+            lines = sums.read_text().splitlines(keepends=True) if sums.exists() else []
+            if (others := [line for line in lines if not line.partition("  ")[2].startswith(f"{own}/")]) != lines:
+                new = place / f".{SUMS}.new"
+                new.write_text("".join(others))
+                shutil.copymode(sums, new)
+                new.replace(sums)
+            to = place / own
+            if to.is_dir():
+                for path in sorted(p for p in at.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+                    if not os.path.lexists(missing := to / path.relative_to(at)):
+                        missing.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(path, part := place / ".part")
+                        part.replace(missing)
+                to = place / "before" / at.parent.name / own
+                to.parent.mkdir(parents=True, exist_ok=True)
+            if not to.is_symlink():
+                to.symlink_to(f"../{OWN}/{own}")
+            _exchange(at, to)
+            took.append(f"{at.parent.name}/{own}")
+        if (place / own).is_symlink():  # of a cut, where there is no folder to put there any more
+            (place / own).unlink()
+        (place / own).mkdir(exist_ok=True)
+        for at in (p / own for p in there):
+            if not at.is_symlink():
+                at.symlink_to(f"../{OWN}/{own}")
+    return took
+
+
+def _name(name):
+    if not NAME_RE.match(name):
+        raise Refused(f"{name!r} is no name of a core release")
 
 
 def install(releases, name, digest, archive):
@@ -205,48 +291,64 @@ def install(releases, name, digest, archive):
     releases, archive = Path(releases), Path(archive)
     if os.geteuid() == 0:
         raise Refused("the core is installed by the user whose Topics follow it, not by root")
-    if not NAME_RE.match(name):
-        raise Refused(f"{name!r} is no name of a core release")
+    _name(name)
     releases.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _one_at_a_time(releases), tempfile.TemporaryDirectory(prefix=".installing-", dir=releases) as tmp:
-        dest, before = releases / name, serving(releases)
-        if dest.exists():
-            check(dest, name)
-            return {"name": name, "installed": "already", "live_files": named_files(dest, releases)}
-        at = _extract(archive, name, digest, Path(tmp))
-        carried = []
-        for own in HOST_OWN:
-            if before and (releases / before / own).is_dir():
-                shutil.copytree(releases / before / own, at / own, symlinks=False, ignore=shutil.ignore_patterns("__pycache__"))
-                carried.append(own)
-        with open(at / SUMS, "a") as sums:
-            sums.writelines(f"{sha256(p)}  {p.relative_to(at)}\n" for own in carried for p in sorted((at / own).rglob("*")) if p.is_file())
-        check(at, name)
-        read = named_files(at, releases)
-        subprocess.run(["sync", "-f", str(at)], check=False)
-        at.rename(dest)
-        with open(releases / "deploy-log.txt", "a") as log:
-            log.write(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} installed {name}, not serving\n")
-        return {"name": name, "installed": "new", "carried": carried, "live_files": read}
+        dest, was = releases / name, "already"
+        at = None if dest.exists() else _extract(archive, name, digest, Path(tmp))
+        took = share(releases)
+        if at:
+            subprocess.run(["sync", "-f", str(at)], check=False)
+            at.rename(dest)
+            was = "new"
+            with open(releases / "deploy-log.txt", "a") as log:
+                log.write(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} installed {name}, not serving\n")
+        try:
+            read = ready(releases, name)["live_files"]
+        except Refused as why:
+            raise Refused(f"{name} is in {releases} and cannot serve: {why}") from None
+        return {"name": name, "installed": was, "own_moved": took, "live_files": read}
+
+
+def ready(releases, name):
+    """Refuses what could not serve in this body now: a release that is not whole, or lacks a file that a Topic names; or that none serves,
+    where a Topic follows the one that does."""
+    releases = Path(releases)
+    if name == NONE:
+        before = serving(releases)
+        if before and (topics := [n for n, _ in topics_of(releases / before, releases).topics()]):
+            raise Refused(f"{', '.join(topics)} would have no release to follow")
+        return {"name": None, "live_files": 0}
+    _name(name)
+    if not (releases / name).is_dir():
+        raise Refused(f"{name} is not installed in {releases}")
+    check(releases / name, name)
+    return {"name": name, "live_files": named_files(releases / name, releases)}
 
 
 def use(releases, name):
-    """`daimon-release use NAME`, by the release that serves, or by NAME itself where none does yet."""
+    """`daimon-release use NAME`, by the release that serves, or by NAME itself where none does yet; or none, which that act does not know."""
     releases = Path(releases)
     if os.geteuid() == 0:
         raise Refused("what serves is chosen by the user whose Topics follow it, not by root")
     before = serving(releases)
-    if before == name:
-        return {"name": name, "used": "already", "before": before}
-    program = releases / (before or name) / "scripts/topic/daimon-release"
-    if not NAME_RE.match(name) or not program.is_file():
-        raise Refused(f"{name} is not installed in {releases}")
-    done = subprocess.run([sys.executable, "-B", str(program), "use", name], capture_output=True, text=True,
-                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    if (before or NONE) == name:
+        return {"name": before, "used": "already", "before": before}
+    if name == NONE:
+        with open(releases / "use.lock", "a") as lock:  # of daimon-release
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            ready(releases, name)
+            (releases / "current").unlink()
+            with open(releases / "deploy-log.txt", "a") as log:
+                log.write(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} current: {before} -> none\n")
+        return {"name": None, "used": "new", "before": before}
+    ready(releases, name)
+    done = subprocess.run([sys.executable, "-B", str(releases / (before or name) / "scripts/topic/daimon-release"), "use", name],
+                          capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     said = (done.stdout + done.stderr).strip()[-2000:]
-    if done.returncode or serving(releases) != name:
+    if serving(releases) != name:
         raise Refused(said or f"daimon-release ended with {done.returncode}")
-    return {"name": name, "used": "new", "before": before, "said": said}
+    return {"name": name, "used": "new", "before": before, "said": said, **({"exit": done.returncode} if done.returncode else {})}
 
 
 def status(releases):
@@ -265,6 +367,8 @@ def main(argv):
                     shutil.copyfileobj(sys.stdin.buffer, archive)
                     archive.flush()
                     out = install(releases, name, digest, archive.name)
+            case ["ready", releases, name]:
+                out = ready(releases, name)
             case ["use", releases, name]:
                 out = use(releases, name)
             case ["status", releases]:
