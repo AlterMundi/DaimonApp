@@ -6,6 +6,8 @@ release with its `work-scope`, and the harness is the stand-in of routes.py, whi
      while they live and the health does too
      Its group is killed, as systemd-oomd and the kernel do: the turn answers and so does the next one, and what the model read is what its harness says (SAYS)
   G2 no group can be made: the command works in the Topic's, the health and one alert say why, and the alert ends with the first that gets its group
+  G4 the same where one gets its group at once, before any look of the entry: the alert opens once for all that had none, and ends; and an entry killed when
+     its alert is written and what opened it is still there opens no other
   G3 a close with a command in progress waits, the command goes on, and once it ended the Topic closes
 It kills units, so it runs on a systemd manager of its own.
 
@@ -358,6 +360,46 @@ def g2(route):
         return first[0]['summary']
 
 
+def g4(route):
+    with topic(route, bus=False) as e:
+        run, there = e.root / 'run', pathlib.Path(os.environ['XDG_RUNTIME_DIR'])
+        run.mkdir(exist_ok=True)
+        for name in ('bus', 'systemd'):
+            (run / name).symlink_to(there / name)
+        journeys.answered(e, e.asks('true', 'first'))  # that of the start had no group
+        e.wait('the alert of the start is over', lambda: not e.told() or e.told()[-1]['processing_state'] == 'resolved')
+        time.sleep(6)
+        before = len(e.told())
+        [report] = e.root.rglob('commands.json')
+        left, kept = report.with_name('commands-not-made.json'), e.root / 'kept.json'
+        nested = f"DAIMON_COMMANDS_REPORT={json.loads(report.read_text())['harness']}={report} {pathlib.Path(journeys.TARGET).parent}/scripts/topic/work-scope"
+
+        def fails_and_is_back(name):
+            (run / 'bus').unlink()
+            journeys.answered(e, e.asks(f'sed s/^0::// /proc/self/cgroup; {nested} true; {nested} true; ln -f {left} {kept}; ln -s {there}/bus {run}/bus; {nested} true; cat {report}', name))
+            assert e.health()['commands']['state'] == 'own_group'
+        states = lambda: [(a['incident_id'], a['processing_state']) for a in e.told()[before:]]  # noqa: E731
+        fails_and_is_back('quick')
+        e.wait('its end', lambda: len(states()) > 1)
+        [(one, opened), (same, ended)] = states()
+        assert (one, opened, ended) == (same, 'open', 'resolved') and 'no user bus' in e.told()[before]['summary'] and not left.exists(), e.told()
+        # An entry that dies between its two writes: its alert is written, and what opened it is there.
+        fails_and_is_back('killed')
+        e.wait('it is taken', lambda: len(states()) > 2 and not left.exists())
+        os.kill(e.proc.pid, signal.SIGKILL)
+        assert states()[-1][1] == 'open', states()
+        os.link(kept, left)
+        (e.root / 'ready.json').unlink()
+        ctl('reset-failed', e.unit)
+        e.start()
+        e.wait('its end', lambda: states()[-1][1] == 'resolved')
+        time.sleep(11)  # two looks more
+        two = states()[2][0]
+        assert set(states()[2:]) == {(two, 'open'), (two, 'resolved')} and two != one and states()[-1][1] == 'resolved' and not left.exists(), states()
+        journeys.answered(e, e.asks('echo it goes on', 'after'))
+        return f'{len(states())} given'
+
+
 @contextlib.contextmanager
 def named_as_helpers():
     """The gate of a stop knows a harness and its helpers by their command lines, and the stand-ins have none of those: here all have a path that it takes for
@@ -403,9 +445,11 @@ CASES = [
     ('claude', 'G1 Claude: a command is killed in its own group, its harness says what it says of it, and the conversation goes on', g1),
     ('claude', 'G2 Claude: with no group to be made the command works, and one alert says it until one is', g2),
     ('claude', 'G3 Claude: a close waits for the command in progress, which goes on', g3),
+    ('claude', 'G4 Claude: one with no group is told though the next has it at once, in one alert that ends, also where the entry dies', g4),
     ('agy', 'G1 Antigravity: a command is killed in its own group, its harness says what it says of it, and the conversation goes on', g1),
     ('agy', 'G2 Antigravity: with no group to be made the command works, and one alert says it until one is', g2),
     ('agy', 'G3 Antigravity: a close waits for the command in progress, which goes on', g3),
+    ('agy', 'G4 Antigravity: one with no group is told though the next has it at once, in one alert that ends, also where the entry dies', g4),
 ]
 
 

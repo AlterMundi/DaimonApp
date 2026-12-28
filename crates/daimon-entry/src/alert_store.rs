@@ -116,6 +116,14 @@ fn write(path: &Path, stored: &Stored) -> Result<(), String> {
     write().map_err(|e| e.to_string())
 }
 
+/// Takes away what an episode that is written was opened for. Synced: it does
+/// not come back after the episode ended.
+pub(crate) fn taken(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)?;
+    path.parent()
+        .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
+}
+
 /// The kinds in `alerts.json` that an earlier entry may not know: a build
 /// from before `alerts-later.json` left them there. An entry moves them as it
 /// starts.

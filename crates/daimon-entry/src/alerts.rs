@@ -509,8 +509,17 @@ pub(crate) fn version(report: Option<&Value>, state: &State, on: Option<&str>) -
 }
 
 /// Why the commands of the model did not go to a group of their own, from the
-/// `report` of the adapter. With none since it started, an open episode stays.
-pub(crate) fn commands_group(report: Option<&Value>, state: &State) -> Option<String> {
+/// `report` of the adapter, which is of the last one; `left` is what one
+/// before it left, and is told first. With no report since the adapter
+/// started, an open episode stays.
+pub(crate) fn commands_group(
+    report: Option<&Value>,
+    left: Option<String>,
+    state: &State,
+) -> Option<String> {
+    if left.is_some() {
+        return left;
+    }
     let Some(report) = report else {
         return state.active.get(&Kind::CommandsGroup)?.reason.clone();
     };
@@ -1106,7 +1115,10 @@ pub(crate) fn run(
         if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
             found.insert(Kind::HarnessVersion, why);
         }
-        let commands = commands_group(reports.latest(crate::COMMANDS).as_ref(), &next);
+        // First what was left: one that is left after this look is for the next.
+        let left = reports.not_made();
+        let why = left.first().map(|(_, why)| why.clone());
+        let commands = commands_group(reports.latest(crate::COMMANDS).as_ref(), why, &next);
         found.extend(commands.map(|why| (Kind::CommandsGroup, why)));
         let open = (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.as_deref());
         let body = (reports.body.lock().ok())
@@ -1142,6 +1154,16 @@ pub(crate) fn run(
                 continue;
             }
             dirty = false;
+        }
+        // The episode is written: what opened it is taken away. An episode ends
+        // only at a look that finds nothing left, so what a death here leaves
+        // is found while it is open, and never opens it again.
+        if state.active.contains_key(&Kind::CommandsGroup) {
+            for (path, _) in &left {
+                if let Err(e) = alert_store::taken(path) {
+                    eprintln!("daimon-entry: {} stays: {e}", path.display());
+                }
+            }
         }
         tell_person(handle, config, &state);
         let mut unwritten = false;

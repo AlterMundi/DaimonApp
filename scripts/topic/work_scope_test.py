@@ -39,6 +39,7 @@ class Scope(unittest.TestCase):
         held = tempfile.TemporaryDirectory()
         self.addCleanup(held.cleanup)
         self.at = pathlib.Path(held.name)
+        self.left = self.at / 'commands-not-made.json'
         self.report, self.env = self.at / 'commands.json', {**os.environ, 'DAIMON_COMMANDS_REPORT': f'h={self.at}/commands.json'}
 
     def run_(self, *command, **more):
@@ -142,17 +143,31 @@ class Scope(unittest.TestCase):
     def test_what_it_reports_is_where_it_is(self):
         for does, seconds, state in (('lost before', 0, 'not_made'), ('lost after', 0, 'own_group'), ('slow', 7, 'own_group')):
             with self.subTest(does=does):
-                for left in ('bus', 'effect', 'commands.json'):
+                for left in ('bus', 'effect', 'commands.json', 'commands-not-made.json'):
                     (self.at / left).unlink(missing_ok=True)
                 self.bus(does, seconds)
                 times, at = self.counted()
-                self.assertEqual((times, self.said()['state']), (1, state))
+                self.assertEqual((times, self.said()['state'], self.left.exists()), (1, state, state == 'not_made'))
                 self.assertRegex(at, OWN if state == 'own_group' else f'/{UNIT}.service$')
         # The next one that gets its group says so.
         self.report.write_text('{"harness":"h","state":"not_made","reason":"x"}\n')
         self.env['DBUS_SESSION_BUS_ADDRESS'] = os.environ['DBUS_SESSION_BUS_ADDRESS']
         self.counted()
         self.assertEqual(self.said()['state'], 'own_group')
+
+    def test_the_first_that_has_no_group_stays_told(self):
+        there = self.env['DBUS_SESSION_BUS_ADDRESS']
+        self.env['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={self.at}/none'
+        self.assertEqual((self.run_('--check').returncode, self.left.exists()), (1, False))  # no command ran
+        self.assertEqual(self.run_(f'cat {self.left}').stdout, self.left.read_text())  # before it runs
+        first = self.left.read_text()
+        self.assertIn('no scope: ', json.loads(first)['reason'])
+        self.env['XDG_RUNTIME_DIR'], self.env['DBUS_SESSION_BUS_ADDRESS'] = str(self.at), f'unix:path={self.at}/bus'
+        self.run_('true')  # for another reason
+        self.env['XDG_RUNTIME_DIR'], self.env['DBUS_SESSION_BUS_ADDRESS'] = os.environ['XDG_RUNTIME_DIR'], there
+        self.run_('true')
+        self.assertEqual((self.said()['state'], self.left.read_text()), ('own_group', first))
+        self.assertEqual(sorted(p.name for p in self.at.iterdir()), ['commands-not-made.json', 'commands.json'])
 
     def test_one_that_comes_late_goes_on_and_is_not_said_to_have_been_apart(self):
         """Its shell goes to the scope while it runs, and what that had started does not: `not_made` is what it was."""

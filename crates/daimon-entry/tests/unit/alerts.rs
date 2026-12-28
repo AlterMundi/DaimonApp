@@ -1108,7 +1108,7 @@ fn a_group_that_is_not_made_is_one_episode_until_one_is() {
     let mut at = 1_000;
     let mut look = |state: &mut State, r: Option<Value>| {
         at += 1_000;
-        let found = commands_group(r.as_ref(), state).map(|why| (Kind::CommandsGroup, why));
+        let found = commands_group(r.as_ref(), None, state).map(|why| (Kind::CommandsGroup, why));
         let found = found.into_iter().collect();
         decide(&alerts(), &topic(), state, &found, None, at);
         state.outbox.len()
@@ -1122,6 +1122,34 @@ fn a_group_that_is_not_made_is_one_episode_until_one_is() {
     let said = open["summary"].as_str().unwrap_or_default();
     assert!(said.contains("no user bus"), "{open}");
     assert_eq!(look(&mut state, Some(json!({ "state": "own_group" }))), 2);
+}
+
+/// What a command left is told whatever the next one reports, once: while it is
+/// there its episode does not end, so one that a dead entry left opens nothing.
+#[test]
+fn a_command_that_had_no_group_is_told_though_the_next_one_has_it() {
+    let mut state = State::default();
+    let mut at = 1_000;
+    let mut look = |state: &mut State, left: Option<&str>| {
+        at += 1_000;
+        let own = json!({ "state": "own_group" });
+        let why = commands_group(Some(&own), left.map(str::to_string), state);
+        let found = why.map(|why| (Kind::CommandsGroup, why));
+        let found = found.into_iter().collect();
+        decide(&alerts(), &topic(), state, &found, None, at);
+        let told = state.outbox.iter().map(|p| (p.stage, p.incident.clone()));
+        told.collect::<Vec<_>>()
+    };
+    let first = look(&mut state, Some("no user bus"));
+    let [(Stage::Open, incident)] = &first[..] else {
+        panic!("{first:?}");
+    };
+    // The entry died before it took it, or it could not: the same one.
+    state = serde_json::from_value(json!(state)).expect("as it is read again");
+    assert_eq!(look(&mut state, Some("no user bus")), first);
+    let ended = [first[0].clone(), (Stage::Resolved, incident.clone())];
+    assert_eq!(look(&mut state, None), ended);
+    assert_eq!(look(&mut state, None), ended);
 }
 
 /// Another version opens one episode, says what to do to operations and ends

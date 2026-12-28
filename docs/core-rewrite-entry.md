@@ -1626,6 +1626,8 @@ terminal; `N` is read from the group that it is started in. The Topic is in `wor
 whatever its harness and its release, and no unit changes its slice: what is apart is the
 command. `scripts/topic/releases.py` (`follows`) marks the units of every Topic that is opened
 with `ManagedOOMPreference=avoid`, and a command has no mark.
+It marks the units that it makes and does not migrate those that are there: they keep what
+the owner set by hand (`systemctl --user set-property`), or have none.
 
 systemd-oomd watches `work.slice`. What it may take (257, `src/oom`) are the groups with no other
 inside. It sorts them by that mark first, and only among equals by how much each was reclaimed
@@ -1645,8 +1647,12 @@ has set on both while they live: `topic` is `avoid`, and `commands` has `none`.
   Topic, at the latest after 40 seconds with no answer of systemd. Which of the two it was is
   read by the command of its own cgroup, and nothing else says it: in `commands` of
   `/v1/health` (`own_group`, `not_made` with the reason, or `with_topic` where the harness has
-  no way), and in `commands_group`, an alert until a command gets its group. One that systemd
-  moves later, while it runs, stays `not_made`: what it had started by then is not with it.
+  no way), and in `commands_group`, an alert until a command gets its group. That report is of
+  the last command; one that had no group leaves its reason too (`commands-not-made.json`, the
+  first stays), which the entry takes away only once the alert is written: so it is told though
+  the next command gets its group at once, and while it is there the alert does not end. One
+  that systemd moves later, while it runs, stays `not_made`: what it had started by then is not
+  with it.
 - **What the model reads** of a command that was killed is what its harness says. Nothing of
   ours says anything of it, as a status proves no cause. Antigravity says `The command exited
   with code 137.`, and Claude Code `Exit code 1` where the whole group is killed, as

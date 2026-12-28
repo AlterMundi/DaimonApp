@@ -734,6 +734,8 @@ pub(crate) struct Reports {
 /// Whether the commands of the model go each to a group of its own
 /// (`adapters/kit/src/commands.rs`).
 pub(crate) const COMMANDS: &str = "commands.json";
+/// What a command that got none leaves beside it, whatever the next ones do.
+const NOT_MADE: &str = "commands-not-made.json";
 
 /// What systemd has set for systemd-oomd (`ManagedOOMPreference=`) on the live
 /// group of this entry, and on those of the commands of its model that run now
@@ -804,6 +806,22 @@ impl Reports {
     pub fn latest(&self, file: &str) -> Option<serde_json::Value> {
         let (harness, since, adapter) = self.running()?;
         Self::read(&adapter.state.join(file), &harness, since)
+    }
+
+    /// What commands with no group of their own left, and why, until it is
+    /// taken: of whatever harness, and from before its adapter started too.
+    pub fn not_made(&self) -> Vec<(PathBuf, String)> {
+        let at: std::collections::BTreeSet<_> =
+            (self.adapters.values().map(|a| a.state.join(NOT_MADE))).collect();
+        let why = |path: &Path| {
+            let said = std::fs::read(path).ok()?;
+            let said: serde_json::Value = serde_json::from_slice(&said).unwrap_or_default();
+            let why = said["reason"].as_str().unwrap_or("no reason given");
+            Some(why.to_string())
+        };
+        at.into_iter()
+            .filter_map(|path| why(&path).map(|why| (path, why)))
+            .collect()
     }
 
     /// Whether the adapter started last, or any before one is, has the
@@ -1919,6 +1937,14 @@ mod tests {
             health(),
             json!({"mcp_servers": theirs, "skills": skills, "commands": apart})
         );
+        // What a command left is there whatever the adapter, until it is taken.
+        assert!(reports.not_made().is_empty());
+        let before = SystemTime::now() - Duration::from_hours(1);
+        write(&own, NOT_MADE, json!({"reason": "no bus"}), before);
+        let left = own.join(NOT_MADE);
+        assert_eq!(reports.not_made(), [(left.clone(), "no bus".to_string())]);
+        alert_store::taken(&left).unwrap_or_else(|e| panic!("{e}"));
+        assert!(reports.not_made().is_empty());
         // In one directory, what another harness wrote is not this one's.
         let mine = json!({"harness": "h", "servers": []});
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());

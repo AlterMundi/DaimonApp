@@ -8,7 +8,8 @@
 # is, ever. What is in such a scope already stays. No memory limit is set, here or there: oomd kills when the host is short, and one command.
 # If it is not in its group in time the command runs where it is: work is never blocked. Only the group that it reads of itself says which of the two it is.
 # That is written, once, in the report of the adapter (DAIMON_COMMANDS_REPORT=HARNESS=FILE), which the entry gives in /v1/health and by its alerts; without
-# one, where work-scope-alert looks.
+# one, where work-scope-alert looks. The report is of the last command: one that has no group is also left in FILE-not-made.json (commands-not-made.json),
+# before it runs. The first stays, and only the entry takes it away, once its alert has it.
 # The marked servers of a harness (DAIMON_NO_WORK_SCOPE) are not commands of its model, and stay in the group of the Topic.
 [ "$#" -gt 0 ] || exit 0
 # The names are long because an exported variable of the caller would change with ours.
@@ -48,6 +49,10 @@ put() { mkdir -p "${1%/*}" && printf '%s\n' "$2" >"$1.$$" && mv -f "$1.$$" "$1";
 if [ -n "$_ws_report" ]; then
   _ws_file=${_ws_report#*=} _ws_was=
   [ -n "$_ws_check" ] || IFS= read -r _ws_was 2>/dev/null <"$_ws_file"
+  _ws_left=${_ws_file%.json}-not-made.json
+  if [ -n "$_ws_cause" ] && [ -z "$_ws_check" ] && [ ! -e "$_ws_left" ]; then  # whole, and never over another
+    put "$_ws_left.$$" "{\"reason\":\"$_ws_cause\"}"; ln "$_ws_left.$$" "$_ws_left" 2>/dev/null; rm -f "$_ws_left.$$"
+  fi
   case "$_ws_cause|$_ws_was" in
     '|'*'"own_group"'* | ?*'|'*'"not_made"'*) ;;
     '|'*) put "$_ws_file" "{\"harness\":\"${_ws_report%%=*}\",\"state\":\"own_group\"}" ;;
