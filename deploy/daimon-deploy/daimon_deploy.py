@@ -859,25 +859,18 @@ def account_switch_rehearsal(release):
 
 # ---------------------------------------------------------------- components
 
-# The worker of a harness, and the file of it that opens the DMK binding of its profile and refuses a schema that
-# it does not name. (console-worker.py passes the binding on, whatever its schema: it is not one.)
-BINDING_READERS = {"adapters/claude/gateway-worker.mjs": "adapters/claude/gateway-worker.mjs",
-                   "adapters/claude/code-mode-worker.py": "adapters/claude/code-mode-worker.py",
-                   "adapters/acp/gateway-worker.mjs": "adapters/acp/shared-memory.mjs",
-                   "adapters/acp/minimax-gateway-worker.mjs": "adapters/acp/shared-memory.mjs",
-                   "adapters/acp/qwen-gateway-worker.mjs": "adapters/acp/shared-memory.mjs"}
 WORKER_COMMANDS = ("worker_command", "worker_preflight_command")
-# The schemas of a DMK binding, of v3 and of v4. A reader's file names those of other protocols too.
-BINDING_SCHEMAS = ("hmk.deep-recall.binding/v1", "dmk.deep-recall.binding/v1")
+# The schema of a DMK binding before DMK v4 converts it: every release so far reads it.
+OLD_BINDING = "hmk.deep-recall.binding/v1"
 
 
 def serving_profiles(value):
-    """The (worker, profile) of each worker command of a Gateway configuration that names a profile."""
+    """The profile that each worker command of a Gateway configuration names, where it names one."""
     for key, item in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
         if key in WORKER_COMMANDS and isinstance(item, list) and all(isinstance(word, str) for word in item):
             for flag in ("--profile", "--check-profile"):
                 if flag in item[1:-1]:
-                    yield item[item.index(flag) - 1], item[item.index(flag) + 1]
+                    yield item[item.index(flag) + 1]
         else:
             yield from serving_profiles(item)
 
@@ -892,13 +885,14 @@ def binding_files(value):
             yield from binding_files(item)
 
 
-def unread_bindings(release):
-    """Why the DMK bindings that a release's Gateway serves are not known to be read by it: [reason], each with its file.
+def bindings_in_the_way(release):
+    """Why a release's Gateway may not be able to serve the DMK bindings of its profiles: [reason], each with its file.
 
-    Each profile that `gateway.toml` gives to a worker is asked of the reader of that same worker. An adapter that meets
-    a binding it does not read ends its turn with no answer. A configuration, a profile, a reader or a binding that is
-    there and cannot be read is a reason too. A binding that is *not there* is none: no release serves it, the one that
-    serves now neither. Only the system's word that there is no such file says so: an error in looking is a reason. No reason has a value of a file in it. What no worker command names is not looked at."""
+    Every binding of a profile that a worker command of `gateway.toml` names has to have been read and to have the
+    schema from before DMK v4. Which releases read the new one is not asked: whoever goes back knows, and forces it. A
+    configuration, a profile or a binding that is there and cannot be read is a reason too. A binding that is *not there*
+    is none: no release serves it, the one that serves now neither. Only the system's word that there is no such file
+    says so. This looks at the schema and at nothing else of a binding. No reason has a value of a file in it."""
     class Unknown(Exception):
         pass
 
@@ -915,16 +909,8 @@ def unread_bindings(release):
             raise ValueError
         return value
 
-    def look(worker, profile):
-        named = list(binding_files(read(profile, an_object, "the profile")))
-        if not named:
-            return
-        name = next((name for name in BINDING_READERS if worker.endswith("/" + name)), None)
-        if not name:
-            raise Unknown(f"the profile {profile} has a DMK binding, and it is not known how {worker} reads it")
-        reader = Path(worker[:-len(name)]) / BINDING_READERS[name]
-        text = read(reader, str, "the reader")
-        for binding in named:
+    def look(profile):
+        for binding in binding_files(read(profile, an_object, "the profile")):
             if not isinstance(binding, str) or not os.path.isabs(binding):
                 raise Unknown(f"the profile {profile} names a DMK binding by no absolute path")
             try:
@@ -934,22 +920,17 @@ def unread_bindings(release):
                 continue
             except (OSError, ValueError) as e:
                 raise Unknown(f"the DMK binding {binding} of {profile} cannot be looked at ({getattr(e, 'strerror', None) or type(e).__name__})") from None
-            schema = read(binding, an_object, "the DMK binding").get("schema")
-            if not isinstance(schema, str) or not schema:
-                raise Unknown(f"the DMK binding {binding} of {profile} says no schema")
-            if schema not in BINDING_SCHEMAS:
-                raise Unknown(f"the DMK binding {binding} of {profile} does not have the schema of one")
-            if f"'{schema}'" not in text and f'"{schema}"' not in text:
-                raise Unknown(f"the DMK binding {binding} of {profile} has a schema that {reader} does not read")
+            if read(binding, an_object, "the DMK binding").get("schema") != OLD_BINDING:
+                raise Unknown(f"the DMK binding {binding} of {profile} does not have the schema from before DMK v4")
 
     try:
         config = read(Path(release) / "gateway.toml", tomllib.loads, "the configuration")
     except Unknown as e:
         return [str(e)]
     out = set()
-    for worker, profile in set(serving_profiles(config)):
+    for profile in set(serving_profiles(config)):
         try:
-            look(worker, profile)
+            look(profile)
         except Unknown as e:
             out.add(str(e))
     return sorted(out)
@@ -1328,12 +1309,12 @@ class Gateway:
         live = self.live()
         if Path(live["exe"]).parent != current:
             raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
-        unread = [] if force else unread_bindings(previous)
-        if unread:
-            raise Refused(f"{previous.name} is not known to read the DMK bindings of its profiles: {'; '.join(unread)}. Their "
-                          "turns would end with no answer. If DMK v4 converted them, in this order, with the host script of "
-                          "the DMK change: `step3 --back` (the bindings), this rollback, `gateway --back` (the profiles). "
-                          "--force goes back anyway")
+        found = [] if force else bindings_in_the_way(previous)
+        if found:
+            raise Refused(f"{previous.name} may not read the DMK bindings of its profiles: {'; '.join(found)}. With a release "
+                          "that does not, their turns end with no answer. If DMK v4 converted them: to a release that reads both "
+                          "names, going back is safe with --force. To an earlier one, in this order, with the host script of "
+                          "the DMK change: `step3 --back` (the bindings), this rollback, `gateway --back` (the profiles)")
         with component_lock(self.releases, self.name, "rollback", self.cfg.get("legacy_locks", [])):
             sha = sha256(previous / "daimon-gateway")
             if not self.select_rollback(previous, sha):
@@ -1597,7 +1578,7 @@ def main(argv=None):
     parser.add_argument("--body", action="append", default=[], help="fleet update: only these bodies")
     parser.add_argument("--force", action="store_true",
                         help="fleet update --body: retry a body whose update of this tag failed; "
-                             "gateway rollback: also to a release that does not read the present DMK bindings")
+                             "gateway rollback: also with DMK bindings that DMK v4 converted, or that could not be read")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
