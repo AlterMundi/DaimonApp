@@ -74,7 +74,7 @@ window.Conversation = (() => {
           !voiceMode?.active&&!microphone?.ownsSend?.()&&!attachedFiles?.hasFiles();
         const result=await workspace?.selectHostedTopic?.(room,binding,allowed);
         if(!result)return null;
-        hostedTopic=room||undefined;
+        hostedTopic=room||undefined;rereads?.settled();
         voiceContext=undefined;
         draftState?.setTopic(hostedTopic);
         return result;
@@ -1079,6 +1079,9 @@ window.Conversation = (() => {
       syncComposerRecovery();
     }
     const claudeReplied = phase => ["matrix_replied","claude_replied"].includes(phase);
+    // The phases of an original that is on its way, or that Claude has.
+    const SENDING=["retained","queued","preparing","sending","steering","submitting"];
+    const CLAUDE_UNDER_WAY=["retained","sending","matrix_received","claude_preparing","claude_running"];
     const claudeFailure = phase => ["claude_rejected","claude_unconfirmed"].includes(phase);
     const savedWaiting=value=>value.routing ? statusOf(value.routing)==="queued" : ["retained","queued"].includes(value.phase);
     const contextUnavailable=route=>statusOf(route)==="retained_unsent" && route.context_unavailable;
@@ -1220,7 +1223,8 @@ window.Conversation = (() => {
       $("#conversation-focus-label").textContent=`Reply to ${label}`;$("#conversation-focus").hidden=false;
       draft.focus?.();compose.scrollIntoView?.({block:"nearest"});
     }
-    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,portableDeliveryText,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
+    let rereads;
+    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,onRead:()=>rereads?.settled(),portableDeliveryText,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
       onTarget:()=>{clearFocus();syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},
       focusComposer:()=>draft.focus?.({preventScroll:true}),onReply:selectFocus,
       audio:row=>{const key=workspaceAudioKey(row);return {muted:mutedSessions.has(key),solo:soloSessions.has(key),filtered:mutedSessions.size>0||soloSessions.size>0};},
@@ -1421,7 +1425,7 @@ window.Conversation = (() => {
       if (value.retired || ['accepted','received','taken','carried','answered','cancelled','rejected'].includes(phase))
         avatarVoiceAdmissions.delete(value.id);
       else {
-        const waiting = ['retained','queued','preparing','sending','steering','submitting'].includes(phase);
+        const waiting = SENDING.includes(phase);
         avatarVoiceAdmissions.set(value.id, waiting ? 'waiting' : 'review');
         if(avatarVoiceAdmissions.size > 128)avatarVoiceAdmissions.delete(avatarVoiceAdmissions.keys().next().value);
       }
@@ -1592,7 +1596,7 @@ window.Conversation = (() => {
       // Native acceptance and retirement cannot be undone by a late snapshot.
       if (["answered","matrix_requested","retained_unsent"].includes(card.value.phase) || claudeReplied(card.value.phase) ||
           (card.value.phase==="accepted" && !["answered","matrix_requested"].includes(value.phase))) value = {...value,phase:card.value.phase};
-      if (claudeFailure(card.value.phase) && ["retained","sending","matrix_received","claude_preparing","claude_running"].includes(value.phase)) {
+      if (claudeFailure(card.value.phase) && CLAUDE_UNDER_WAY.includes(value.phase)) {
         value = {...value,phase:card.value.phase};
       }
       if(card.value.routing) {
@@ -1692,9 +1696,10 @@ window.Conversation = (() => {
           for(let n=0;n<4 && more;n++){const page=await telegramPage(telegramNewest,"after");more=!!page?.more;if(n===3 && more)refreshAgain=true;}
           if(owned===inputGeneration)await telegramPage();
         }
+        failures.telegram=false;
         if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order.";
-      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";if(e.status===401)failed(e);}
-      finally{telegramReading=false;}
+      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=owned===inputGeneration&&lost(e);if(e.status===401)failed(e);}
+      finally{telegramReading=false;rereads?.settled();}
     }
     $("#conversation-sent").addEventListener("toggle",()=>refreshTelegram());
     draft.addEventListener("keydown", event => {
@@ -2531,6 +2536,29 @@ window.Conversation = (() => {
       return value;
     }
     let refreshAgain = false, questionRefreshPending = false, inputRefresh;
+    // The page of a conversation has no poller: it reads after a notice. What
+    // failed or still waits is read again without one (live.js).
+    const lost=error=>window.InteractionLive?.lost(error)??false;
+    const failures={page:false,inputs:false,telegram:false};
+    const UNDER_WAY=new Set(["requested",...SENDING,...CLAUDE_UNDER_WAY,...gatewayClient().UNDER_WAY]);
+    // A hosted page without a Topic does not read them: nor do they count.
+    const readsTopics=()=>!hostSurface||!!hostedTopic;
+    function unanswered({value}){
+      if(value.retired||!window.InteractionLive.waits(value.received_at))return false;
+      if(value.origin_kind==="telegram"){
+        const route={instruction:value.instruction,phase:value.portable_phase};
+        return UNDER_WAY.has(statusOf(route));
+      }
+      if(value.routing)return UNDER_WAY.has(statusOf(value.routing));
+      return UNDER_WAY.has(value.phase)||value.phase==="accepted";
+    }
+    if(standalone)rereads=window.InteractionLive?.rereader({read:()=>refresh(true),standing(){
+      if(!enabled||!ready)return;
+      const topics=readsTopics()?workspace?.standing?.():undefined;
+      return {reading:reading||!!inputRefresh||telegramReading||!!topics?.reading,
+        failed:Object.values(failures).some(Boolean)||!!topics?.failed,
+        waiting:[...inputs.values()].some(unanswered)||!!topics?.waiting};
+    }});
     // Newer messages push a recording off the page read above: one still being
     // transcribed is read by its id until it settles, a few at a time.
     async function readPreparing(seen,owned) {
@@ -2563,10 +2591,12 @@ window.Conversation = (() => {
               await readPreparing(seen,owned);
             }
           }
+          failures.inputs=false;
         }catch(error){
+          failures.inputs=owned===inputGeneration&&lost(error);
           if(owned===inputGeneration && [401,403].includes(error.status))failed(error);
         }
-      })().finally(()=>{inputRefresh=undefined;});
+      })().finally(()=>{inputRefresh=undefined;rereads?.settled();});
       return inputRefresh;
     }
     async function refresh(force = false) {
@@ -2582,7 +2612,7 @@ window.Conversation = (() => {
       $("#conversation-refresh").disabled = true;
       try {
         const previousBinding=binding;
-        if(previousBinding&&(!hostSurface||hostedTopic))void workspace?.refresh(previousBinding);
+        if(previousBinding&&readsTopics())void workspace?.refresh(previousBinding);
         if (!initialized) {
           newest = {delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0};
           await page({delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0}, "before");
@@ -2600,7 +2630,7 @@ window.Conversation = (() => {
         // Saved input receipts and transcripts have their own bounded reader.
         // Sound, questions and presentation must not hold their readback.
         saved ||= refreshSavedInputs();
-        if(binding!==previousBinding&&(!hostSurface||hostedTopic))void workspace?.refresh(binding);
+        if(binding!==previousBinding&&readsTopics())void workspace?.refresh(binding);
         // Resolve current questions before starting newly observed speech. Input
         // history, Telegram and inspector reads do not gate useful playback.
         const questionsCurrent=readOnly || await requestControls.refresh();
@@ -2629,10 +2659,11 @@ window.Conversation = (() => {
         if(!readOnly){await taskControls?.refresh();await internalControls?.refresh();}
         await refreshTelegram();
         for(const card of inputs.values())if(card.trace.open)await readTrace(card);
-        drainVoice();
-      } catch (e) { failed(e); }
+        drainVoice();failures.page=false;
+      } catch (e) { failures.page=lost(e);failed(e); }
       finally { reading = false; $("#conversation-refresh").disabled = false;
         if(refreshAgain){refreshAgain=false;setTimeout(()=>refresh(true),0);}
+        rereads?.settled();
       }
       await saved;
     }

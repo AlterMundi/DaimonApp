@@ -15,7 +15,7 @@ class Element{
   getBoundingClientRect(){return {top:0,bottom:0};}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows,lang,onEntry}={}){
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows,lang,onEntry,onRead}={}){
   const document={createElement:tag=>new Element(tag)},window={navigator:lang?{language:lang}:undefined,localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
   let observer;
   window.IntersectionObserver=class{
@@ -48,15 +48,16 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   vm.runInNewContext(fs.readFileSync('dashboard/web/gateway-client.js','utf8'),{window,Object,encodeURIComponent});
   if(streamPages)vm.runInNewContext(fs.readFileSync('dashboard/web/integrator-stream.js','utf8'),{window,Promise,Map,Set,JSON,Number,Error,Object,Math,Array,String});
   if(sessionRows)sessions=sessionRows(row);
+  vm.runInNewContext(fs.readFileSync('dashboard/web/live.js','utf8'),{window,document,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
-  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,onEntry,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
+  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,onEntry,onRead,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
     audio:row=>({muted:mutes.has(row.id),solo:solos.has(row.id),filtered:mutes.size+solos.size>0}),
     onAudio:(action,row)=>{audioCalls.push([action,row?.id]);if(action==='mute'){if(mutes.has(row.id))mutes.delete(row.id);else mutes.add(row.id);}if(action==='solo'){if(solos.has(row.id))solos.delete(row.id);else solos.add(row.id);}if(action==='reset'){mutes.clear();solos.clear();}control.syncAudio();}});
   const all=()=>{const result=[];const visit=n=>{result.push(n);n.children.forEach(visit);};visit(root);return result;};
   const byText=text=>all().find(n=>n.tag==='button'&&n.textContent===text);
   const byLabel=text=>all().find(n=>n.attrs['aria-label']===text);
   const rows=()=>all().filter(n=>n.className==='session-row');
-  return {storage,root,timeline,control,noticePanel,reads,targets,replies,focuses,audioCalls,rows,all,byText,byLabel,reference,
+  return {storage,root,timeline,control,live:window.InteractionLive,noticePanel,reads,targets,replies,focuses,audioCalls,rows,all,byText,byLabel,reference,
     failHistory:value=>{failHistory=value;},failOnce:status=>historyFailures.push(status),advance:ms=>{now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}},scanPage:value=>{scanPage=value;},failWorkspace:value=>{failWorkspace=value;},setSessions:value=>{sessions=value;},setTruncated:value=>{truncated=value;},getSessions:()=>sessions,deny:()=>{deny=true;},
     resultHistory:value=>{resultRevision=value;},pending:value=>{pendingItems=value;},completed:value=>{completedItems=value;},acknowledgements:value=>{acknowledgementItems=value;},consoleReplies:value=>{consoleReplies=value;},unconfirmed:value=>{unconfirmedItems=value;},
     showResult(visible=true){observer.callback([...observer.nodes].map(target=>({

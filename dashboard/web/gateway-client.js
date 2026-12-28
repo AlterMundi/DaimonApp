@@ -24,6 +24,9 @@
   // The words of instructionStatus in the contract.
   const STATUSES = Object.freeze(["taken", "carried", "received", "queued", "submitting", "steering", "retained_unsent",
     "accepted", "uncertain", "rejected", "cancelled"]);
+  // Those of an original on its way to its session or being worked on there.
+  // One held unsent is not: only capacity or the person moves it.
+  const UNDER_WAY = Object.freeze(["received", "queued", "submitting", "steering"]);
   // The status every place shows for an original: what the provider says of its
   // instruction. Its route's own phase is read here only, and only while no
   // read has named that instruction. A word this page does not know is unknown.
@@ -50,6 +53,7 @@
     routes,
     client,
     STATUSES,
+    UNDER_WAY,
     status,
     // original.list; without a window it is the newest page.
     list(window) {
