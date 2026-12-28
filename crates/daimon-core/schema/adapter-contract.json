@@ -2318,8 +2318,11 @@
           "type": "boolean"
         },
         "unwritten": {
-          "description": "It has something it could not write yet, which its end would lose.",
-          "type": "boolean"
+          "description": "Whether it has something it could not write yet, which its end would\nlose. Yes since it said so, also while it answers no more. No only while\nit says so and does nothing. Absent: not known.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

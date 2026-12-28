@@ -493,6 +493,33 @@ pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> V
     .collect()
 }
 
+const LOSES: &str = "It has an answer that it could not write, and its end loses it";
+
+/// What is known of a holder before anybody ends it, and what its end takes.
+fn by_whom(by: &daimon_core::contract::Holder) -> String {
+    let (stopped, loses) = (by.stopped, by.unwritten == Some(true));
+    let mut said = Vec::new();
+    if stopped {
+        said.push("It is stopped: somebody paused it.".to_string());
+    }
+    match by.unwritten {
+        Some(true) => said.push(format!(
+            "{LOSES}: once its disk can be written it leaves by itself, if it runs."
+        )),
+        Some(false) => {}
+        None => {
+            said.push("Whether it has an answer that it could not write is not known.".into());
+        }
+    }
+    said.push(match (stopped, loses) {
+        (false, false) => "See first whether it is at work. If it is hung, end it:".into(),
+        (true, false) => "Only with a person's word, and with --stopped too:".into(),
+        (false, true) => "Only with a person's word, and with --unwritten too:".into(),
+        (true, true) => "Only with a person's word, and with --stopped and --unwritten too:".into(),
+    });
+    said.join(" ")
+}
+
 /// A session that a process still has when it was tried twice, as its person
 /// is told: which process, the command that ends it, and what to look at
 /// before. What was told goes on after a restart, until a worker opens that
@@ -501,13 +528,7 @@ fn held(obs: &Observation, conversation: &str, config: &Path, state: &State) -> 
     let all = sessions(obs, conversation);
     let mut now = all.iter().filter(|s| s.failed_opens >= 2);
     if let Some((s, by)) = now.find_map(|s| Some((s, s.held_by?))) {
-        let first = if by.stopped {
-            "It is stopped: somebody paused it. Only with a person's word, and with --stopped too:"
-        } else if by.unwritten {
-            "It has an answer it cannot write: make room on its disk, and it leaves by itself. This ends it and loses that answer:"
-        } else {
-            "See first whether it is at work. If it is hung, end it:"
-        };
+        let first = by_whom(by);
         let end = crate::leftover::command(config, by).map_or_else(
             || {
                 format!(
@@ -831,13 +852,14 @@ pub(crate) fn decide(
     changed
 }
 
-/// Another process has the session: the episode of the first is over, as its
-/// command ends nobody now.
+/// Another process has the session, or it turns out that its end loses an
+/// answer: the episode of before is over, as its action is not right now.
 fn replaced(state: &State, now: &Failing, kind: Kind) -> bool {
+    let had = state.active.get(&kind).and_then(|a| a.reason.as_ref());
+    let has = now.get(&kind);
     let process = |why: Option<&String>| why?.lines().next().map(str::to_string);
-    kind == Kind::SessionHeld
-        && process(state.active.get(&kind).and_then(|a| a.reason.as_ref()))
-            != process(now.get(&kind))
+    let loses = |why: Option<&String>| why.is_some_and(|why| why.contains(LOSES));
+    kind == Kind::SessionHeld && (process(had) != process(has) || loses(has) && !loses(had))
 }
 
 /// A stage owed: to the service, and to `general` (the incident's).

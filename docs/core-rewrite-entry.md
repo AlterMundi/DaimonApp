@@ -2217,14 +2217,11 @@ record above. The entry forgets, with the records, the files of processes that
 do not run. Only an empty regular file counts. Anything else with that name is
 left as it is: it ends nobody, and an end asked for goes on and says it.
 
-The next worker of a session ends the one that has its lock only for a fact,
-bound to what that fact names. Right before, it reads again who has the lock,
-their turn and whether they are stopped; what cannot be read ends nobody.
-
-| Fact | Bound to |
-|---|---|
-| Its end was begun (above) | That process |
-| It said that it has no core, and still has the turn it had then, which nobody waits for | That process and that turn of the same session: 7 s in which it runs and does not leave. Not one with an answer that it could not write yet |
+Only the owner of a session decides its own end, as nobody else knows what it
+has not written. The next worker asks it and waits. By force two things end one,
+and nothing else: the mark of an end that was begun (above), and somebody with
+`end-leftover` (below). An owner without a core leaves by itself once it has
+nothing more to write.
 
 The interrupt of a turn is passed on to whoever has it, and forces nothing. The
 request says which turn it is of, or that nobody waits (`leave`), and the worker
@@ -2233,9 +2230,15 @@ that turn, running or ended and not written yet, and `leave` never gives up an
 answer that is not written. It looks again when the time it gave itself is over:
 if its end would then lose anything but the outcome of that very turn, it stays
 until the disk writes again, and is said meanwhile (`holder.unwritten`).
-Silence is no fact, however long. A worker that hangs, or that somebody paused,
-keeps its session until somebody ends it (`end-leftover`, below). After 8 s its
-next worker says which process it is (`open_failed`, `holder`).
+What an owner said of itself holds for that moment only: it is no reason to end
+it later. A worker that hangs, or that somebody paused, keeps its session, also
+where it said that it has no core. After 8 s its next worker says which process
+it is and what is known of it (`open_failed`, `holder`): whether it is stopped,
+and `unwritten`. Once it said that it has an answer it could not write, that is
+kept in the empty file `DIR/adapter/unwritten-PID-START-BOOT` until it says
+otherwise or is gone, whoever asks and whatever it answers meanwhile. Without
+that word nobody knows, and that is what is told: that nothing is lost is said
+only of one that answers so and does nothing.
 
 One rule holds for what a record names, for the entry and for the next worker
 of the session:
@@ -2263,18 +2266,22 @@ A session that waits, for either reason, has three ways on:
   model, and opens the session when it ends.
 - Meanwhile what is written waits, unsent. From the second try the person reads
   once in the conversation that an earlier session still has it, in which
-  process, and that somebody must end it. `held` in the health and the alert
+  process, what is known of an answer it has not saved, and that somebody must
+  end it. `held` in the health and the alert
   `session_held` have the exact command, and `processes` shows with `left` one
   that is not proven. The command names the session that the process's record is
   of, also where another one waits for it; without that there is none, and it
-  says why. When another process has the session, that alert is resolved and
-  opened again, with its command.
+  says why. When another process has the session, or it turns out that its end
+  loses an answer, that alert is resolved and opened again, with the action that
+  is right now.
 - Whoever sees that the process may be ended does it by name; the entry may be
   running or not: `daimon-entry end-leftover <config.json> --session ID --pid N
-  --start N --by WHO --reason TEXT [--stopped]`. It ends that process, with all
+  --start N --by WHO --reason TEXT [--stopped] [--unwritten]`. It ends that process, with all
   below it, and nothing else; if another one has the session by then, it ends
   nobody and says which. One that is stopped was paused by somebody: it is ended
-  only with `--stopped`, on a person's word. Who asked and why is written in
+  only with `--stopped`, on a person's word. So is one that is known to have an
+  answer it could not write, with `--unwritten`. It says before what is known:
+  stopped or not, and that answer, or that it is not known. Who asked and why is written in
   `DIR/end-leftover.jsonl` before the process is touched, and what came of it
   after. Nothing calls it by itself.
 

@@ -188,7 +188,7 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
         start: 99,
         stopped: true,
         session: Some(sid.clone()),
-        unwritten: false,
+        unwritten: None,
     };
     let fails = |s: &mut Sim| {
         up(s, &sid);
@@ -226,6 +226,7 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     for inside in ["/", "start", "stopped", "end-leftover", sid.as_str()] {
         assert!(!told[0].contains(inside), "{inside}: {told:?}");
     }
+    assert!(told[0].contains("It is not known") && !told[0].contains("Nothing is lost"));
     let held = |s: &Sim| s.obs().conversations[0].held_by.clone();
     assert_eq!(held(&s), Some(by.clone()));
     s.event(
@@ -260,7 +261,7 @@ fn a_person_who_stopped_it_is_told_too_who_has_the_session() {
         start: 99,
         stopped: true,
         session: Some(sid.clone()),
-        unwritten: false,
+        unwritten: None,
     });
     s.event(
         &sid,

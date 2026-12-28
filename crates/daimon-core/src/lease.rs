@@ -167,12 +167,37 @@ impl Lease {
 }
 
 const ENDING: &str = "ending-";
+const UNWRITTEN: &str = "unwritten-";
 
 /// Where it is said that this exact process is being ended. The name says all
 /// of it, so there is no half-written one, and none for whoever has the number
 /// next. It need not reach the disk: a boot ends the process too.
 fn ending(dir: &Path, p: &ProcessId) -> PathBuf {
-    dir.join(format!("{ENDING}{}-{}-{}", p.pid, p.start, p.boot))
+    named(dir, ENDING, p)
+}
+
+fn named(dir: &Path, what: &str, p: &ProcessId) -> PathBuf {
+    dir.join(format!("{what}{}-{}-{}", p.pid, p.start, p.boot))
+}
+
+/// Whether this very process said that it has an answer it could not write, and
+/// not since that it has none. No is not known, not that nothing would be lost.
+#[must_use]
+pub fn unwritten(dir: &Path, p: &ProcessId) -> bool {
+    says(&named(dir, UNWRITTEN, p))
+}
+
+/// Keeps what that process said of it ([`unwritten`]) for whoever comes when it
+/// answers no more.
+pub fn say_unwritten(dir: &Path, p: &ProcessId, has: bool) {
+    let file = named(dir, UNWRITTEN, p);
+    if !has {
+        unsaid(&file);
+    } else if !says(&file)
+        && let Err(e) = File::options().write(true).create_new(true).open(&file)
+    {
+        eprintln!("{}: {e}", file.display());
+    }
 }
 
 /// Only an empty file of its own says so: anything else that has the name was
@@ -212,15 +237,19 @@ pub fn end(dir: Option<&Path>, worker: &ProcessId, within: Duration) -> bool {
 
 /// The ends begun in `dir`: where each is said, and of whom.
 fn ends(dir: &Path) -> Vec<(PathBuf, ProcessId)> {
+    all_named(dir, ENDING)
+}
+
+fn all_named(dir: &Path, what: &str) -> Vec<(PathBuf, ProcessId)> {
     let of = |file: PathBuf| {
-        let named = file.file_name()?.to_str()?.strip_prefix(ENDING)?;
-        let mut parts = named.splitn(3, '-');
+        let name = file.file_name()?.to_str()?.strip_prefix(what)?;
+        let mut parts = name.splitn(3, '-');
         let p = ProcessId {
             pid: parts.next()?.parse().ok()?,
             start: parts.next()?.parse().ok()?,
             boot: parts.next()?.to_owned(),
         };
-        (ending(dir, &p) == file && says(&file)).then_some((file, p))
+        (named(dir, what, &p) == file && says(&file)).then_some((file, p))
     };
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     files.filter_map(|f| of(f.path())).collect()
@@ -255,9 +284,11 @@ fn finished(dir: &Path, p: &ProcessId, within: Duration) {
     }
 }
 
-/// Forgets the ends that nobody was there to see.
+/// Forgets what was said of processes that do not run: the ends that nobody was
+/// there to see, and what they had not written.
 fn forget_ended(dir: &Path) {
-    for (file, p) in ends(dir) {
+    let all = [ENDING, UNWRITTEN].map(|what| all_named(dir, what));
+    for (file, p) in all.into_iter().flatten() {
         if !p.runs() {
             unsaid(&file);
         }

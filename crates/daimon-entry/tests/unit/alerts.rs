@@ -360,7 +360,7 @@ fn a_session_that_a_process_has_is_its_own_episode() {
             stopped,
             // Of another session with the same native one.
             session: Some(SessionId::new("held")),
-            unwritten: false,
+            unwritten: None,
         });
         o
     };
@@ -398,14 +398,20 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     let why = held(&at(2, Some(true), false), KEY, config, &State::default());
     let why = why.unwrap_or_default();
     assert!(why.contains("with --stopped too") && why.contains(ends));
+    assert!(why.contains("not known") && !why.contains("loses it"));
     // Its answer would be lost, and a record without its session has no command.
     let mut o = at(2, Some(false), false);
     let by = |o: &mut Observation, change: fn(&mut Holder)| {
         o.conversations[0].held_by.as_mut().map(change);
     };
-    by(&mut o, |h| h.unwritten = true);
+    by(&mut o, |h| h.unwritten = Some(true));
     let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
-    assert!(why.contains("loses that answer") && why.contains(ends));
+    assert!(why.contains("loses it") && why.contains("--unwritten too") && why.contains(ends));
+    // That it is stopped does not hide it.
+    by(&mut o, |h| h.stopped = true);
+    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
+    assert!(why.contains("somebody paused it") && why.contains("loses it"));
+    assert!(why.contains("--stopped and --unwritten too"));
     by(&mut o, |h| h.session = None);
     let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
     assert!(why.contains("no command") && !why.contains("end-leftover"));
@@ -441,6 +447,11 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     ];
     assert_eq!(open(&o), all);
     assert_eq!(open(&o), all);
+    // It turns out that its end loses an answer; that is not taken back.
+    by(&mut o, |h| h.unwritten = Some(true));
+    assert_eq!(open(&o).len(), 5);
+    by(&mut o, |h| h.unwritten = None);
+    assert_eq!(open(&o).len(), 5);
     // It does not open for another reason now.
     assert!(held(&at(2, None, false), KEY, config, &state).is_none());
     let [shown] = &holders(&at(1, Some(true), false), KEY, config)[..] else {

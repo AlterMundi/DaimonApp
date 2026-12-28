@@ -8,7 +8,9 @@ use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use daimon_core::ids::SessionId;
-use daimon_core::lease::{Lease, Place, alive, being_ended, end, finish, holder, left, reap};
+use daimon_core::lease::{
+    Lease, Place, alive, being_ended, end, finish, holder, left, reap, say_unwritten, unwritten,
+};
 use daimon_core::process::ProcessId;
 
 const WITHIN: Duration = Duration::from_secs(5);
@@ -346,6 +348,29 @@ fn an_end_is_written_before_the_first_stop_and_until_it_was_seen() {
     std::fs::write(dir.0.join(name), "").unwrap();
     pass(&dir.0);
     assert!(!being_ended(&dir.0, &worker));
+}
+
+/// What a process said that it could not write is known until it says that it
+/// did, or is gone.
+#[test]
+fn an_answer_not_written_is_known_of_that_process_only() {
+    let dir = Dir::new("unwritten-of");
+    let mut child = spawned(Command::new("sleep").arg("60"));
+    let worker = ProcessId::of_child(&child).unwrap().unwrap();
+    let before = ProcessId {
+        start: worker.start - 1,
+        ..worker.clone()
+    };
+    for has in [true, true, false, false, true] {
+        say_unwritten(&dir.0, &worker, has);
+        assert_eq!(unwritten(&dir.0, &worker), has);
+        assert!(!unwritten(&dir.0, &before) && !being_ended(&dir.0, &worker));
+    }
+    pass(&dir.0);
+    assert!(unwritten(&dir.0, &worker));
+    assert!(end(None, &worker, WITHIN) && !child.wait().unwrap().success());
+    pass(&dir.0);
+    assert!(!unwritten(&dir.0, &worker));
 }
 
 /// Without a place to write it, a Stop still ends the worker.

@@ -1117,9 +1117,11 @@ pub struct Holder {
     /// native session. Absent: the record names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
-    /// It has something it could not write yet, which its end would lose.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unwritten: bool,
+    /// Whether it has something it could not write yet, which its end would
+    /// lose. Yes since it said so, also while it answers no more. No only while
+    /// it says so and does nothing. Absent: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwritten: Option<bool>,
 }
 
 /// Adapter → Gateway.

@@ -1,13 +1,15 @@
 //! `daimon-entry end-leftover <config.json> --session ID --pid N --start N
-//! --by WHO --reason TEXT [--stopped]` (#1893, #2080): the way on for a session
-//! that does not open because a process still has it. Nothing here ends that
+//! --by WHO --reason TEXT [--stopped] [--unwritten]` (#1893, #2080): the way on
+//! for a session that does not open because a process still has it. Nothing here ends that
 //! process unasked, and nothing calls this by itself. The health and the alert
 //! name the process.
 //!
 //! It ends exactly that process, with all below it, as any other end
 //! ([`lease::end`]): half done, the next worker of the session finishes it.
 //! The session then opens by itself. A process that is stopped was paused by
-//! somebody, and is ended only with `--stopped`. Who asked and why is on the
+//! somebody, and is ended only with `--stopped`; one that said that it has an
+//! answer it could not write, only with `--unwritten`: both take a person's
+//! word. What is known of it is said before it is ended. Who asked and why is on the
 //! disk, in `end-leftover.jsonl` of the entry's directory, before the process
 //! is touched, and what came of it after. The entry may be running or not.
 //! Exit 0 ended, 1 refused, 2 a bad invocation.
@@ -25,14 +27,14 @@ use serde_json::{Value, json};
 
 use crate::{Config, EntryLauncher, now, state_dir};
 
-const USAGE: &str = "usage: daimon-entry end-leftover <config.json> --session ID --pid N --start N --by WHO --reason TEXT [--stopped]";
+const USAGE: &str = "usage: daimon-entry end-leftover <config.json> --session ID --pid N --start N --by WHO --reason TEXT [--stopped] [--unwritten]";
 const WITHIN: Duration = Duration::from_secs(10);
 /// Who asked for an end, why and what came of it, one per line.
 const RECORD: &str = "end-leftover.jsonl";
 
 /// The command that ends this holder of a session, for whoever keeps the host
-/// to fill in. That a paused one needs `--stopped` is not in it: that takes a
-/// person's word.
+/// to fill in. That it needs `--stopped` or `--unwritten` is not in it: that
+/// takes a person's word.
 /// The session is the one that the holder's record is of; none without it.
 pub(crate) fn command(config: &Path, holder: &Holder) -> Option<String> {
     let entry = std::env::current_exe().unwrap_or_else(|_| "daimon-entry".into());
@@ -69,16 +71,53 @@ struct Asked {
     by: String,
     reason: String,
     stopped: bool,
+    unwritten: bool,
+}
+
+/// What is known of the process that is to be ended.
+#[derive(Clone, Copy)]
+struct Known {
+    stopped: bool,
+    /// It said that it has an answer it could not write. No is not known.
+    unwritten: bool,
+}
+
+impl Known {
+    fn of(dir: &Path, p: &ProcessId) -> Self {
+        Self {
+            stopped: !p.goes_on(),
+            unwritten: lease::unwritten(dir, p),
+        }
+    }
+
+    fn text(self) -> String {
+        let runs = if self.stopped {
+            "is stopped: somebody paused it, and may want it to go on"
+        } else {
+            "runs"
+        };
+        let answer = if self.unwritten {
+            "it has an answer that it could not write, and its end loses it"
+        } else {
+            "whether it has an answer that it could not write is not known"
+        };
+        format!("{runs}; {answer}")
+    }
 }
 
 impl Asked {
     fn of(args: &[String]) -> Option<Self> {
         let (mut session, mut pid, mut start) = (None, None, None);
-        let (mut by, mut reason, mut stopped) = (None, None, false);
+        let (mut by, mut reason) = (None, None);
+        let (mut stopped, mut unwritten) = (false, false);
         let mut args = args.iter();
         while let Some(flag) = args.next() {
             if flag == "--stopped" {
                 stopped = true;
+                continue;
+            }
+            if flag == "--unwritten" {
+                unwritten = true;
                 continue;
             }
             let value = args.next()?;
@@ -99,24 +138,34 @@ impl Asked {
             by: by?.into(),
             reason: reason?.into(),
             stopped,
+            unwritten,
         })
     }
 
     /// The process it names, in the state directory whose record says so, or
     /// why it is not to be ended now.
-    fn find(&self, dirs: &BTreeSet<PathBuf>) -> Result<(PathBuf, ProcessId), String> {
+    fn find(&self, dirs: &BTreeSet<PathBuf>) -> Result<(PathBuf, ProcessId, Known), String> {
         for dir in dirs {
             let Some(p) = lease::left(dir, &self.session, self.pid, self.start)? else {
                 continue;
             };
-            // A stop that is of an end begun is nobody's pause.
-            if !p.goes_on() && !self.stopped && !lease::being_ended(dir, &p) {
+            let known = Known::of(dir, &p);
+            let needs = [
+                ("--stopped", known.stopped && !self.stopped),
+                ("--unwritten", known.unwritten && !self.unwritten),
+            ];
+            let needs = needs.iter().filter(|(_, needed)| *needed);
+            let needs: Vec<&str> = needs.map(|(flag, _)| *flag).collect();
+            // An end begun was decided: its stop is nobody's pause.
+            if !needs.is_empty() && !lease::being_ended(dir, &p) {
                 return Err(format!(
-                    "process {} is stopped: somebody paused it, and may want it to go on. With their word, or a person's, ask again with --stopped",
-                    p.pid
+                    "process {} {}. With a person's word, ask again with {}",
+                    p.pid,
+                    known.text(),
+                    needs.join(" and ")
                 ));
             }
-            return Ok((dir.clone(), p));
+            return Ok((dir.clone(), p, known));
         }
         let has = dirs.iter().find_map(|d| lease::holder(d, &self.session));
         let has = has.map_or_else(String::new, |p| {
@@ -132,9 +181,10 @@ impl Asked {
     }
 }
 
-fn record(dir: &Path, asked: &Asked, was_stopped: bool, state: &str) -> std::io::Result<()> {
+fn record(dir: &Path, asked: &Asked, known: Known, state: &str) -> std::io::Result<()> {
     let line = json!({ "at": now(), "state": state, "by": asked.by, "reason": asked.reason,
-        "session": asked.session, "pid": asked.pid, "start": asked.start, "stopped": was_stopped });
+        "session": asked.session, "pid": asked.pid, "start": asked.start,
+        "stopped": known.stopped, "unwritten": known.unwritten.then_some(true) });
     let mut file = std::fs::File::options()
         .create(true)
         .append(true)
@@ -159,12 +209,12 @@ fn end(args: &[String]) -> Result<Value, (i32, String)> {
         state_dir(&command)
     }));
     let refused = |e| (1, e);
-    let (_, p) = asked.find(&dirs).map_err(refused)?;
-    let stopped = !p.goes_on();
+    let (_, p, known) = asked.find(&dirs).map_err(refused)?;
     let unwritten = |e| refused(format!("who asks for it cannot be written: {e}"));
-    record(&config.dir, &asked, stopped, "asked").map_err(unwritten)?;
+    record(&config.dir, &asked, known, "asked").map_err(unwritten)?;
+    eprintln!("process {} {}", p.pid, known.text());
     // Writing it took time.
-    let ended = asked.find(&dirs).and_then(|(dir, p)| {
+    let ended = asked.find(&dirs).and_then(|(dir, p, _)| {
         if lease::end(Some(&dir), &p, WITHIN) {
             Ok(())
         } else {
@@ -172,7 +222,7 @@ fn end(args: &[String]) -> Result<Value, (i32, String)> {
         }
     });
     let state = ended.as_ref().map_or_else(String::as_str, |()| "ended");
-    if let Err(e) = record(&config.dir, &asked, stopped, state) {
+    if let Err(e) = record(&config.dir, &asked, known, state) {
         eprintln!("daimon-entry end-leftover: what came of it is not written: {e}");
     }
     ended.map_err(refused)?;

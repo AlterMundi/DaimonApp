@@ -2208,14 +2208,22 @@ fn held(by: &crate::contract::Holder, project: bool) -> String {
             "What you write here has no answer for now",
         )
     };
-    if by.unwritten {
+    if by.unwritten == Some(true) {
         return format!(
             "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), con una respuesta que no puede guardar, y alguien tiene que ver por qué. Lo que se escriba espera, y se contesta cuando termine.\n\n\
              {en}: an earlier session of this Topic still has it (process {pid}), with an answer that it cannot write down, and somebody must see why. What is written waits, and is answered once that ends."
         );
     }
+    let (espera, waits) = if by.unwritten == Some(false) {
+        ("No se pierde nada: espera", "Nothing is lost: it waits")
+    } else {
+        (
+            "No se sabe si tiene una respuesta sin guardar. Lo que se escriba espera",
+            "It is not known whether it has an answer that is not saved. What is written waits",
+        )
+    };
     format!(
-        "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), y alguien tiene que terminarla. No se pierde nada: espera, y se contesta cuando termine.\n\n\
-         {en}: an earlier session of this Topic still has it (process {pid}), and somebody must end it. Nothing is lost: it waits, and is answered once that ends."
+        "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), y alguien tiene que terminarla. {espera}, y se contesta cuando termine.\n\n\
+         {en}: an earlier session of this Topic still has it (process {pid}), and somebody must end it. {waits}, and is answered once that ends."
     )
 }

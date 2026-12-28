@@ -1706,7 +1706,7 @@ impl<B: Backend> Driver<B> {
             .as_ref()
             .is_some_and(|a| a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none());
         if due && self.tools.is_empty() && self.b.at_rest() {
-            self.stop_running();
+            self.stop_turn(owner::Stop::Leave);
         }
     }
 

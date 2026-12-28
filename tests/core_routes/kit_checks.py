@@ -84,7 +84,8 @@ K25 A turn's outcome that the journal cannot take stays with its worker, also
     when its core is gone: the answer is recovered once the disk writes again.
     Where it never does, the interrupt of that very turn still ends that worker,
     which says what is lost; the interrupt of another turn does not, nor a core
-    that waits for none: that one is told who has the session, and why.
+    that waits for none, nor the silence of the worker: whoever waits is told who
+    has the session, and what is known of it.
 K26 Antigravity gets the standing identity at system rank at every start, resume
     and workspace change, never in a prompt; one that cannot take it there is
     not opened (#1629).
@@ -2045,8 +2046,9 @@ def in_state(pid):
 
 
 def k112_killed(route):
-    """The one that ends a worker is itself killed, after the first STOP and
-    before the last KILL: the session opens again."""
+    """The next worker, which finishes the end of another that was begun, is
+    itself killed after the first STOP and before the last KILL: the session
+    opens again."""
     seen = []
 
     def body(a, tree, following, state):
@@ -2054,21 +2056,7 @@ def k112_killed(route):
         time.sleep(1)
         tree = [tree[0], *below(a.p.pid)]
         a.p.stdin.close()
-        # It says that it has no core, and never hears that nobody waits for its
-        # turn: it does not leave, and is ended for that.
-        at, door = state.parent / 'q.sock', socket.socket(socket.AF_UNIX)
-        asked_at(state, at)
-        door.bind(str(at))
-        door.listen()
-
-        def answers():
-            with contextlib.suppress(OSError):
-                while True:
-                    who, _ = door.accept()
-                    with who:
-                        who.makefile().readline()
-                        who.sendall(b'{"ok": true, "attached": false, "working": true, "unsaved": false}\n')
-        threading.Thread(target=answers, daemon=True).start()
+        (state / f'ending-{tree[0][0]}-{tree[0][1]}-{BOOT}').touch()
         b = following()
         end = time.time() + 20
         while time.time() < end:
@@ -2821,6 +2809,54 @@ def k25_another(route):
         return run
     for stop in (True, False):
         rested(route, body(stop))
+
+
+def k25_unheard(route):
+    """Whoever waits heard the worker say that it has no core, and hears nothing
+    more: before its answer could not be written, or after. It keeps the only copy
+    of that answer and is not ended for its silence. What it said against its end
+    is known all the same, also to the worker after that one."""
+    def body(when):
+        def run(a, following, state):
+            state = pathlib.Path(state)
+            path, record = said_of(state)
+            [journal] = state.glob('adapter-*.json')
+            tmp, door = journal.with_suffix('.tmp'), pathlib.Path(record['socket'])
+            a.p.stdin.close()
+            b, seen = following([]), []
+            time.sleep(1)
+            if when == 'before':
+                door.rename(door.with_suffix('.away'))
+            end = time.time() + 15
+            while not tmp.is_dir():
+                with contextlib.suppress(FileExistsError):
+                    tmp.mkdir()
+                assert time.time() < end, 'the journal is never at rest'
+            while not ends(state):
+                assert time.time() < end, 'the turn did not end'
+                time.sleep(0.05)
+            time.sleep(1.5)
+            assert outcome_kept(state, 't1') is None, 'it was written'
+            if when == 'after':
+                door.rename(door.with_suffix('.away'))
+            assert b.wait('opened', 14, seen) is None and a.p.poll() is None, f'the answer was given up: {a.p.poll()}'
+            assert not endings(state), endings(state)
+            heard = True if when != 'before' else None
+            assert said_kept(b, a.p.pid, started_at(a.p.pid), seen).get('unwritten') is heard, seen
+            if when == 'after':
+                b.p.kill()
+                b.p.wait()
+                every([(a.p.pid, None)], signal.SIGSTOP)
+                b = following([])
+                holder = said_kept(b, a.p.pid, started_at(a.p.pid))
+                assert holder['stopped'] and holder.get('unwritten') is True, holder
+                every([(a.p.pid, None)], signal.SIGCONT)
+            tmp.rmdir()
+            assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+            assert 'The kept answer' in json.dumps(outcome_kept(state, 't1')), outcome_kept(state, 't1')
+        return run
+    for when in ('before', 'after', 'never'):
+        left_turn(route, 'Work [fixture:slow=2500,soak=journal,deaf,reply=The kept answer]', body(when))
 
 
 def k25_short():
@@ -5836,6 +5872,7 @@ def main():
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
                      ('K25 an answer the journal cannot take stays with its worker until it can, or its interrupt', k25),
                      ('K25 the late interrupt of a turn does not cost the answer of the next one', lambda: k25_another('codex')),
+                     ('K25 a worker that is not heard any more keeps its answer, and what it said of it', lambda: k25_unheard('codex')),
                      ('K25 a worker that could not finish writing who it is can still be ended', k25_short),
                      ('K31 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k31),
                      ('K31 nothing is granted before the session is set up', k31_early),

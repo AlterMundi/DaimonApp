@@ -7,10 +7,10 @@
 //! only. Only its end gives up the lock: the core hears nothing of the turn
 //! before.
 //!
-//! An owner is ended by force only for a fact, bound to what that fact names
-//! ([`Owner::seen`]): its end was begun already; or it said itself that it has no
-//! core, and does not leave in time. Nothing is concluded from silence. Whoever keeps the session for none of these keeps
-//! it, that is said ([`Holder`]), and somebody ends it with
+//! Only the owner decides its own end ([`Driver::may_end`]): nobody else knows
+//! what it has not written. The next worker asks and waits, and then says who
+//! keeps the session and what is known of it ([`Holder`]). It ends one only
+//! where that end was begun already ([`lease::finish`]); somebody else does with
 //! `daimon-entry end-leftover`.
 //! An outcome the journal cannot take keeps its worker too, which tries again
 //! until it can or a stop comes.
@@ -33,14 +33,11 @@ use crate::journal::safe;
 const STOP_WAIT: Duration = Duration::from_secs(4);
 /// How often the owner is asked, and how long it has to answer.
 const ASK: Duration = Duration::from_millis(500);
-/// What an owner that answers has beyond its own wait, to leave in order; and
-/// how long whoever stands in the way of a session has before that is said.
+/// How long whoever stands in the way of a session has before that is said.
 const LEAVE: Duration = Duration::from_secs(3);
 /// How long an owner may keep the session, neither at the turn the core waits
-/// for nor about to leave, before that is said.
+/// for nor gone, before that is said.
 const KEPT: Duration = Duration::from_secs(8);
-/// Two looks further apart are none: whoever looks was stopped meanwhile.
-const GAP: Duration = Duration::from_secs(2);
 /// A turn that shows nothing for this long, with no core asking for it, is
 /// stopped: no deadline but this one applies to it (the core's default).
 const ORPHAN: Duration = Duration::from_secs(30 * 60);
@@ -75,135 +72,46 @@ pub(super) enum Stop {
     Leave,
 }
 
-/// The turn a journal has at work. One that cannot be read is not none.
-#[derive(Clone, PartialEq, Eq)]
-enum Work {
-    Unknown,
-    None,
-    Turn(TurnId),
+/// What the next worker of a session sees in one look at who has it.
+struct Look {
+    /// It says that it is at the turn this core waits for, has no core of its
+    /// own and nothing that it could not write.
+    follows: bool,
+    /// Whether it has something it could not write, if it answered.
+    unwritten: Option<bool>,
 }
 
-impl Work {
-    fn of(state: &Path, native: &str) -> Self {
-        match Journal::load(&Journal::path(state, native)) {
-            Ok(journal) => journal.and_then(|j| j.busy).map_or(Self::None, Self::Turn),
-            Err(_) => Self::Unknown,
-        }
-    }
-
-    fn turn(&self) -> Option<&TurnId> {
-        match self {
-            Self::Turn(turn) => Some(turn),
-            _ => None,
-        }
-    }
-}
-
-/// What the next worker of a session sees in one look at who has it. All but
-/// the answer is read after the question.
-struct Look<'a> {
-    /// Whether it has a core, if it said that.
-    attached: Option<bool>,
-    /// What it keeps is not written, as it said.
-    unsaved: bool,
-    /// Its turn, the same before and after the question.
-    work: Work,
-    /// It was seen to run, and not to be stopped.
-    goes_on: bool,
-    /// The turn the core waits for, and whether its interrupt came.
-    awaited: Option<&'a TurnId>,
-    interrupted: bool,
-    /// Its record is of the session that waits. Whether somebody waits for a
-    /// turn of another one is not known here.
-    same_session: bool,
-}
-
-/// What follows from a look.
-#[derive(Debug, PartialEq, Eq)]
-enum Then {
-    Wait,
-    /// It keeps the session, and nothing says that it is to end.
-    Keeps,
-    End,
-}
-
-/// What is known of one exact process that has the session. It is kept while
-/// the wait lasts, whatever could not be seen in between.
+/// What is known of one exact process that has the session.
 struct Owner {
     process: ProcessId,
-    /// It said that it has no core, with this turn, and whether what it keeps
-    /// was not written.
-    gone: Option<(Work, bool)>,
-    /// How long it was seen to have what is for nobody, and not leave.
-    due: Option<Duration>,
-    looked: Instant,
-    /// The last time that it was at the turn the core waits for, or leaving.
+    /// It said that it has something it could not write, and never since that it
+    /// has not. Silence does not take that back.
+    unwritten: bool,
+    /// The last time that it was at the turn the core waits for.
     expected: Instant,
 }
 
 impl Owner {
-    fn new(process: &ProcessId, now: Instant) -> Self {
-        Self {
-            process: process.clone(),
-            gone: None,
-            due: None,
-            looked: now,
-            expected: now,
-        }
-    }
-
-    /// What to do about it, with this look at it.
-    fn seen(&mut self, look: &Look<'_>, now: Instant) -> Then {
-        let said = match look.attached {
-            Some(false) if look.work != Work::Unknown => Some((look.work.clone(), look.unsaved)),
-            Some(true) => None,
-            _ => self.gone.clone(),
-        };
-        if self.gone != said {
-            (self.gone, self.due) = (said, None);
-        }
-        // What it does is for nobody: it has no core, still has the turn it had
-        // when it said so, and no core asks for one. An answer that it could
-        // not write yet is no reason to end it, but one not to.
-        let unwanted = look.awaited.is_none()
-            && look.same_session
-            && (self.gone.as_ref()).is_some_and(|(work, unsaved)| {
-                *work == look.work && work.turn().is_some() && !unsaved
-            });
-        // One that is stopped cannot leave.
-        let leaves = unwanted && look.goes_on;
-        // Only the time between two looks that both saw the reason counts.
-        let since = now.duration_since(self.looked);
-        let more = if since > GAP { Duration::ZERO } else { since };
-        self.looked = now;
-        self.due = leaves.then(|| self.due.map_or(Duration::ZERO, |had| had + more));
-        // Its core is gone: it is at the turn that is waited for, or leaves by
-        // itself.
-        let follows = match look.work {
-            Work::Unknown => false,
-            Work::None => true,
-            Work::Turn(_) => look.awaited.is_some() && !look.interrupted && look.same_session,
-        };
-        if self.due.is_some() || follows && look.attached == Some(false) && !look.unsaved {
+    /// Whether it is to be said now that it keeps the session. Nothing that is
+    /// seen of it, nor its silence, is a reason to end it.
+    fn seen(&mut self, look: &Look, now: Instant) -> bool {
+        self.unwritten = look.unwritten.unwrap_or(self.unwritten);
+        if look.follows {
             self.expected = now;
         }
-        match self.due {
-            Some(had) if had > STOP_WAIT + LEAVE => Then::End,
-            None if now.duration_since(self.expected) > KEPT => Then::Keeps,
-            _ => Then::Wait,
-        }
+        now.duration_since(self.expected) > KEPT
     }
 }
 
 /// Why a session does not open beside a process that this record names, and
 /// which it is.
-fn in_the_way(p: &ProcessId, of: &Lease, why: &str) -> (String, Option<Holder>) {
+fn in_the_way(state: &Path, p: &ProcessId, of: &Lease, why: &str) -> (String, Option<Holder>) {
     let holder = Holder {
         pid: p.pid,
         start: p.start,
         stopped: !p.goes_on(),
         session: of.session.clone(),
-        unwritten: false,
+        unwritten: lease::unwritten(state, p).then_some(true),
     };
     let why = format!(
         "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
@@ -243,12 +151,13 @@ impl<B: Backend> Driver<B> {
         // This turn's interrupt came: a person stopped it, or the core did as
         // its time was over.
         let mut interrupted = false;
-        let mut known: Vec<Owner> = Vec::new();
+        let mut known = None;
         let mut kept = VecDeque::new();
         // Of the state directory, before it can be moved or replaced.
         let place = Place::of(&state)?;
         let started = Instant::now();
-        let mut said = false;
+        // Whether what was said has that something is not written.
+        let mut said = None;
         let taken = loop {
             // Who may still write this session, and is not followed or ended.
             let blocked;
@@ -260,8 +169,8 @@ impl<B: Backend> Driver<B> {
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
                     let runs = left.settle(&state).into_iter().next();
-                    blocked =
-                        runs.map(|p| in_the_way(p, &left, self::left(left.proves(&state, p))));
+                    blocked = runs
+                        .map(|p| in_the_way(&state, p, &left, self::left(left.proves(&state, p))));
                     if blocked.is_none() {
                         break true;
                     }
@@ -277,31 +186,28 @@ impl<B: Backend> Driver<B> {
                         Ok(owner) if owner.holds(&state, &lock) => {
                             self.look(&owner, &lock, native, req, awaited, interrupted, &mut known)
                         }
-                        other => {
-                            // Who has it is not known now: no time passes.
-                            for owner in &mut known {
-                                owner.due = None;
-                            }
-                            Some(match other {
-                                Ok(other) => other.running().next().map_or_else(
-                                    || {
-                                        let why = "a process its record does not name has its lock";
-                                        (why.into(), None)
-                                    },
-                                    |p| in_the_way(p, &other, left(other.proves(&state, p))),
-                                ),
-                                Err(e) => (e.to_string(), None),
-                            })
-                        }
+                        other => Some(match other {
+                            Ok(other) => other.running().next().map_or_else(
+                                || {
+                                    let why = "a process its record does not name has its lock";
+                                    (why.into(), None)
+                                },
+                                |p| in_the_way(&state, p, &other, left(other.proves(&state, p))),
+                            ),
+                            Err(e) => (e.to_string(), None),
+                        }),
                     };
                 }
                 Err(TryLockError::Error(e)) => return Err(e),
             }
-            // Said once; the session opens here as soon as nobody is in the way.
-            let due = !said && started.elapsed() > LEAVE;
-            if let Some((why, holder)) = blocked.filter(|_| due) {
-                said = true;
-                self.tell_unopened(why, true, holder);
+            // Said once, and again if something turns out not to be written; the
+            // session opens here as soon as nobody is in the way.
+            if let Some((why, holder)) = blocked.filter(|_| started.elapsed() > LEAVE) {
+                let unwritten = holder.as_ref().is_some_and(|h| h.unwritten == Some(true));
+                if said.is_none_or(|had: bool| unwritten && !had) {
+                    said = Some(unwritten);
+                    self.tell_unopened(why, true, holder);
+                }
             }
             if let Some(turn) = awaited {
                 self.alive(Some(turn));
@@ -342,9 +248,9 @@ impl<B: Backend> Driver<B> {
         Ok(taken)
     }
 
-    /// One look at the owner that has the lock: asks it, ends it if there is a
-    /// fact for that, and returns why the session is still not open where that
-    /// is to be said.
+    /// One look at the owner that has the lock: asks it to leave where that is
+    /// due, and returns why the session is still not open where that is to be
+    /// said.
     #[allow(clippy::too_many_arguments)]
     fn look(
         &mut self,
@@ -354,60 +260,60 @@ impl<B: Backend> Driver<B> {
         req: &OpenReq,
         awaited: Option<&TurnId>,
         interrupted: bool,
-        known: &mut Vec<Owner>,
+        known: &mut Option<Owner>,
     ) -> Option<(String, Option<Holder>)> {
         let state = self.kit.args.state_dir.clone();
         let worker = owner.worker.as_ref()?;
-        let at = known.iter().position(|k| k.process == *worker);
-        let at = at.unwrap_or_else(|| {
-            known.push(Owner::new(worker, Instant::now()));
-            known.len() - 1
-        });
-        let known = known.get_mut(at)?;
-        let before = Work::of(&state, native);
+        let known = match known {
+            Some(known) if known.process == *worker => known,
+            other => other.insert(Owner {
+                process: worker.clone(),
+                unwritten: lease::unwritten(&state, worker),
+                expected: Instant::now(),
+            }),
+        };
+        let journal = Journal::load(&Journal::path(&state, native));
+        let work = journal.map(|j| j.and_then(|j| j.busy));
+        let rests = matches!(work, Ok(None));
+        let work = work.ok().flatten();
         // Nobody waits for the turn it runs, or ran.
-        let kept = before.turn().is_some() || known.gone.as_ref().is_some_and(|(_, u)| *u);
-        let stop = interrupted || awaited.is_none() && kept;
+        let stop = interrupted || awaited.is_none() && (work.is_some() || known.unwritten);
         // `leave` tells the interrupt of that turn from a worker nobody waits
         // for: whoever gets it does not stop another turn's work for either.
         let ask = json!({ "kind": "writer", "session": req.session,
-            "turn": awaited.or(before.turn()), "stop": stop, "leave": awaited.is_none() });
+            "turn": awaited.or(work.as_ref()), "stop": stop, "leave": awaited.is_none() });
         let said = bridge::ask(&owner.socket, &ask, ASK).ok();
-        let says = |what: &str| said.as_ref().is_some_and(|said| said[what] == true);
-        self.busy |= says("working");
-        // The question took time: whoever has the session now, its turn and
-        // whether it is stopped are read after it, and nothing else between
-        // that and its end.
-        let same = Lease::read(&lock.with_extension("owner"));
-        let same = same.ok().flatten();
-        let same = same.is_some_and(|s| s.worker == owner.worker && s.holds(&state, lock));
-        let work = Work::of(&state, native);
-        let sight = Look {
-            attached: said.as_ref().and_then(|said| said["attached"].as_bool()),
-            unsaved: says("unsaved"),
-            work: if work == before { work } else { Work::Unknown },
-            goes_on: worker.goes_on(),
-            awaited,
-            interrupted,
-            same_session: owner.session.as_ref() == Some(&req.session),
-        };
-        let unwritten = sight.unsaved;
-        if !same {
-            known.due = None;
+        let says = |what: &str| said.as_ref().and_then(|said| said[what].as_bool());
+        self.busy |= says("working") == Some(true);
+        // The question took time: another may have the session now.
+        let same = Lease::read(&lock.with_extension("owner")).ok().flatten();
+        if !same.is_some_and(|s| s.worker == owner.worker && s.holds(&state, lock)) {
             return None;
         }
-        match known.seen(&sight, Instant::now()) {
-            Then::Wait => None,
-            Then::Keeps if unwritten => {
-                let why = "has an answer it cannot write yet";
-                let (why, holder) = in_the_way(worker, owner, why);
-                let holder = holder.map(|h| Holder { unwritten, ..h });
-                Some((why, holder))
-            }
-            Then::Keeps => Some(in_the_way(worker, owner, "keeps it")),
-            Then::End if lease::end(Some(&state), worker, END) => None,
-            Then::End => Some(in_the_way(worker, owner, left(true))),
+        let (alone, unwritten) = (says("attached") == Some(false), says("unsaved"));
+        if let Some(has) = unwritten {
+            lease::say_unwritten(&state, worker, has);
         }
+        let ours = awaited.is_some() && work.as_ref() == awaited;
+        let sight = Look {
+            follows: alone
+                && ours
+                && !interrupted
+                && unwritten != Some(true)
+                && owner.session.as_ref() == Some(&req.session),
+            unwritten,
+        };
+        if !known.seen(&sight, Instant::now()) {
+            return None;
+        }
+        // That nothing is lost is known only while it says so, and does nothing
+        // more that it may come to lose.
+        let nothing = alone && rests && unwritten == Some(false);
+        let unwritten = known.unwritten.then_some(true);
+        let why = unwritten.map_or("keeps it", |_| "has an answer it cannot write yet");
+        let (why, holder) = in_the_way(&state, worker, owner, why);
+        let unwritten = unwritten.or(nothing.then_some(false));
+        Some((why, holder.map(|h| Holder { unwritten, ..h })))
     }
 
     /// Where the next worker asks for this one.
@@ -442,7 +348,7 @@ impl<B: Backend> Driver<B> {
                 Some(a) => request["turn"].as_str() == Some(a.id.0.as_str()),
                 None => self.unsaved.is_some(),
             };
-        let unsaved = orphan && self.unsaved.is_some();
+        let unsaved = self.unsaved.is_some();
         let mut working = false;
         if ours {
             self.sign_at = Instant::now();
@@ -478,12 +384,6 @@ impl<B: Backend> Driver<B> {
         };
         let unwritten = self.journal.unwritten(path);
         unwritten.is_ok_and(|u| u.iter().all(|turn| turn.as_ref().is_some_and(of)))
-    }
-
-    /// Stops the turn that runs, on this worker's own account.
-    pub(super) fn stop_running(&mut self) {
-        let turn = self.turn.as_ref().map(|a| a.id.clone());
-        self.stop_turn(turn.map_or(Stop::Leave, Stop::Turn));
     }
 
     /// Asks the harness to stop the running turn, if any, and bounds the wait
@@ -522,7 +422,7 @@ impl<B: Backend> Driver<B> {
                 return Some(self.fence());
             }
             if running && self.sign_at.elapsed() > ORPHAN && self.stop_by.is_none() {
-                self.stop_running();
+                self.stop_turn(Stop::Leave);
             }
         }
         let (_, by) = self.stop_by.take_if(|(at, _)| Instant::now() >= *at)?;
