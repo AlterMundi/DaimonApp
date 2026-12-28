@@ -29,8 +29,8 @@ async function api(route){
   window.reads.push(route);
   if(route==='interaction/sessions')return {schema:'daimon.session-workspace/v1',sessions:rows,truncated:false};
   const query=new URL(route,location.href).searchParams;
-  if(query.has('before')){const before=Number(query.get('before'));const older=before?events.filter(e=>e.seq<before):events;const items=older.slice(-256);
-    return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1).seq,more:items.at(-1).seq<seq,before:items[0].seq,earlier:older.length>items.length};}
+  if(query.has('before')){const before=Number(query.get('before'));const topic=query.get('topic'),older=events.filter(e=>(!before||e.seq<before)&&(!topic||e.topic===topic));const items=older.slice(-256);
+    return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??0,more:(items.at(-1)?.seq??0)<seq,before:items[0]?.seq??before,earlier:older.length>items.length,...(topic?{topic}:{})};}
   const after=Number(query.get('after')||0),items=events.filter(e=>e.seq>after).slice(0,256);
   return {schema:'daimon.gateway-stream/v1',items,after:items.at(-1)?.seq??after,more:false};
 }
@@ -54,7 +54,7 @@ const server=http.createServer((request,response)=>{
   try{
     const tab=await browser.newPage({viewport:{width:390,height:844}});
     await tab.goto(`http://127.0.0.1:${server.address().port}/`);
-    await tab.waitForFunction(()=>window.store?.size===window.total,null,{timeout:60000});
+    await tab.waitForFunction(()=>window.store?.state==='ready',null,{timeout:60000});
     const result=await tab.evaluate(async()=>{
       const name=title=>[...document.querySelectorAll('.session-name')].find(node=>node.textContent===title);
       const back=document.querySelector('[aria-label="Back to the conversation"]');
@@ -72,7 +72,7 @@ const server=http.createServer((request,response)=>{
       return {events:window.total,selected_topic_events:window.inTopic,reads_on_selection:window.reads.length-before,runs};
     });
     console.log(JSON.stringify(result));
-    assert.equal(result.reads_on_selection,0);
+    assert.equal(result.reads_on_selection,2,'Each topic reads once what is missing of it');
     assert(result.runs.every(run=>run.entries>0));
     assert(Math.max(...result.runs.map(run=>run.dom_ms))<100,'Topic switch renders in under 100 ms');
   }finally{await browser.close();server.close();}

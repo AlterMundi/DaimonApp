@@ -378,6 +378,22 @@ fn it_stays_off_while_a_release_that_could_serve_does_not_read_it() {
     }
 }
 
+/// What the app reads to offer it or not: how it is, not how it is configured.
+#[tokio::test]
+async fn the_owner_socket_says_whether_it_is_on() {
+    let serves =
+        r#"{"read": ["core-now"], "do_not_read": [], "not_known": [], "cannot_serve": {}}"#;
+    let kept = r#"{"read": ["core-now"], "do_not_read": ["core-old"], "not_known": [], "cannot_serve": {}}"#;
+    for (says, on) in [(Some(serves), true), (None, false), (Some(kept), false)] {
+        let (mut app, _db, _dir, _flag) = app_where(says);
+        // Where the owner socket answers for Stop at all.
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.codex.shared_app_server = true;
+        let status = stopping::command(&app, 100, "status", None).await.unwrap();
+        assert_eq!(status, json!({"state": "no_operation", "global_stop": on}));
+    }
+}
+
 /// One of an earlier release is told as not reached, with that release; one
 /// that reads the order and is silent, or of which that is not known, is not.
 #[test]

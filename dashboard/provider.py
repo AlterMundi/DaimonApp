@@ -113,7 +113,7 @@ def receiving_authority(receiver, *, legacy_native_helpers=False):
     }, sort_keys=True, separators=(',', ':')).encode()
 
 
-def control(path, nonce=None, command=None, *, envelope=None, extra=None):
+def control(path, nonce=None, command=None, *, envelope=None, extra=None, timeout=12):
     """One bounded connect-only request; a lost acknowledgement is not retried.
 
     The command is always explicit, never a default. A Stop of everything is none:
@@ -124,7 +124,7 @@ def control(path, nonce=None, command=None, *, envelope=None, extra=None):
     if envelope is None and command.strip() in ('all', 'stop all'):
         raise ValueError('Everything is stopped only by /stop all in Telegram. Nothing was sent.')
     with socket.socket(socket.AF_UNIX) as stream:
-        stream.settimeout(12)
+        stream.settimeout(timeout)
         try:
             meta = Path(path).lstat()
             parent = Path(path).parent.lstat()
@@ -1104,7 +1104,7 @@ class Provider:
             return {}
         return told
 
-    def integrator_stream(self, after=0, limit=STREAM_PAGE, before=None):
+    def integrator_stream(self, after=0, limit=STREAM_PAGE, before=None, topic=None):
         """stream.events: the paired owner's integrator stream after a sequence.
 
         Gateway records every original, reply and status of every topic in one
@@ -1117,6 +1117,8 @@ class Provider:
         sequence (before=0: the newest events), still oldest first; its
         before is the page's first sequence and earlier tells whether older
         events exist. after and more keep their meaning for following.
+        With before, topic (the owner's topic identity) keeps only the events
+        of that topic, and the page names it.
 
         instructions tells where the instructions the page names stand now;
         the events are the history and stay as recorded.
@@ -1130,6 +1132,10 @@ class Provider:
         if not self.authorized(self.human):
             raise ProviderUnavailable('Integrator stream is not available for this account')
         topics = {row['id']: self.identity(row) for row in self.bindings()}
+        if topic is not None:
+            only = next((session for session, identity in topics.items() if identity == topic), None)
+            if before is None or only is None:
+                raise ValueError('Invalid stream topic')
         with closing(readonly(self.receiver['db_path'])) as db:
             try:
                 if before is None:
@@ -1137,9 +1143,10 @@ class Provider:
                         FROM integrator_stream WHERE human_id=? AND seq>? ORDER BY seq LIMIT ?''',
                         (self.human, after, limit + 1)).fetchall()
                 else:
-                    rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
-                        FROM integrator_stream WHERE human_id=? AND (?=0 OR seq<?) ORDER BY seq DESC LIMIT ?''',
-                        (self.human, before, before, limit + 1)).fetchall()
+                    rows = db.execute(f'''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                        FROM integrator_stream WHERE human_id=? AND seq<?{'' if topic is None else ' AND session_id=?'}
+                        ORDER BY seq DESC LIMIT ?''',
+                        (self.human, before or 2**63 - 1, *(() if topic is None else (only,)), limit + 1)).fetchall()
                     earlier = len(rows) > limit
                     rows = rows[:limit][::-1]
                     newest = rows[-1]['seq'] if rows else max(before - 1, 0)
@@ -1163,7 +1170,8 @@ class Provider:
                           'doc': docs[row['seq']]})
         if before is not None:
             return {'schema': self.STREAM, 'items': items, 'instructions': now, 'after': newest, 'more': later,
-                    'before': items[0]['seq'] if items else before, 'earlier': earlier}
+                    'before': items[0]['seq'] if items else before, 'earlier': earlier,
+                    **({} if topic is None else {'topic': topic})}
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
 
@@ -2077,6 +2085,15 @@ class Provider:
         return hashlib.sha256(json.dumps([row['id'], row['chat_id'], row['thread_id'],
                                           row['codex_thread_id']]).encode()).hexdigest()[:24]
 
+    def global_stop(self):
+        """Whether `/stop all` pauses anything here, as the running Gateway says.
+        Its configuration only says that it was asked for."""
+        try:
+            told = control(self.receiver['session_control']['socket_path'], None, 'status', timeout=3)
+        except (ProviderUnavailable, OSError, KeyError, ValueError):
+            return False
+        return isinstance(told, dict) and told.get('global_stop') is True
+
     def stop_status(self):
         with closing(readonly(self.receiver['db_path'])) as db:
             row = db.execute('''SELECT id,phase,document FROM stop_operations WHERE human=?
@@ -2132,7 +2149,7 @@ class Provider:
                 raise ProviderUnavailable('Session bindings changed; refresh again')
             result = {'schema': 'telecodex.sessions-dashboard/v1', 'observed_at': time.time(),
                       'provider': self.config.get('label', 'This receiving bot'), 'sessions': sessions,
-                      'host': self.host.sample(), 'stop': self.stop_status(), '_scope': scope}
+                      'host': self.host.sample(), 'stop': {**self.stop_status(), 'global_stop': self.global_stop()}, '_scope': scope}
             self.cache = result
             self.readers = {key: reader for key, reader in self.readers.items()
                             if key in {row['codex_thread_id'] for row in rows}}

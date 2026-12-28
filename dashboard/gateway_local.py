@@ -103,16 +103,17 @@ class LocalClient:
             raise Refusal(409, "original_foreign")
         return self.receipt(original)
 
-    def stream(self, after=0, before=None):
+    def stream(self, after=0, before=None, topic=None):
         """stream.events: the paired owner's integrator stream after a sequence.
 
         Every original, reply and status of every topic, recorded by Gateway at
         ingest time, oldest first; resume with the returned after. With before
-        (0: the newest), the page is the latest events before that sequence.
+        (0: the newest), the page is the latest events before that sequence,
+        of one of the owner's topics if it is named.
         """
-        if before is None:
+        if before is None and topic is None:
             return self.provider.integrator_stream(after)
-        return self.provider.integrator_stream(after, before=before)
+        return self.provider.integrator_stream(after, before=before, topic=topic)
 
     def trace(self, original):
         """original.trace: the saved routing observation of one original."""

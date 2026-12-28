@@ -536,6 +536,10 @@
         "earlier": {
           "description": "Additive: present on a read with before; older events exist.",
           "type": "boolean"
+        },
+        "topic": {
+          "description": "Additive: present on a read with before and topic; the only topic of its events. before and earlier are then that topic's.",
+          "$ref": "#/$defs/topic"
         }
       },
       "required": [
