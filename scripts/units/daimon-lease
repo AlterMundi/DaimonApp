@@ -1,0 +1,3 @@
+#!/bin/sh
+# daimon-lease list | renew UNIT [3d]: docs/process-leases.md.
+exec "$DAIMON_ENTRY" leases "$@"

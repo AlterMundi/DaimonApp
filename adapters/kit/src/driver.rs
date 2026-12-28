@@ -682,13 +682,18 @@ impl Kit {
     fn start(&mut self, extra: &[String], cwd: &Path, tree: bool) -> Result<crate::Proc, String> {
         let given = self.native_args();
         let program = given.native.ok_or("no --native program")?;
+        let mut env = given.env;
+        // Whose the units are that its tools start (docs/process-leases.md).
+        if let Some(c) = &self.composer {
+            env.push(("DAIMON_CONVERSATION".into(), c.conversation.clone()));
+        }
         let mut argv = given.native_args;
         argv.extend_from_slice(extra);
         self.generation += 1;
         crate::Proc::spawn(
             &program,
             &argv,
-            &given.env,
+            &env,
             cwd,
             &self.args.state_dir.join("native-stderr.log"),
             self.tx.clone(),
@@ -2041,6 +2046,7 @@ impl<B: Backend> Driver<B> {
             workspace: req.workspace.clone(),
             daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
             skills: !self.kit.args.plugins.is_empty(),
+            leases: self.kit.args.env.iter().any(|(k, _)| k == "DAIMON_LEASES"),
             checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
             project: crate::context::project(Path::new(&req.workspace)),
             taken,
@@ -3480,7 +3486,10 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
         R::NoAuthority => {
             "You can tell them: \"I did not change that goal, because this conversation is not acting on my paired human's words alone; their next message here, in a turn with nobody else's, clears it.\""
         }
-        R::InvalidArguments => "Fix the arguments and call again.",
+        // The only word that a wait gets for a unit whose stop has begun.
+        R::InvalidArguments => {
+            "Nothing was done. Fix the arguments and call again. If they are right and name a unit of this user, no wait was taken because that unit is being stopped now, as its lease is over (or it could not be known whether it is): look at it in a minute (systemctl --user status UNIT). If it still runs, call again; if it ended and is still needed, start it again."
+        }
         R::PrivateMessage => {
             "Only the person who wrote that message may see it, so no other conversation gets it. Answer it here, or ask them to write for everyone what is to go there."
         }

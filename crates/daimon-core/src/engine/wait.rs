@@ -31,7 +31,7 @@
 //! restart; what only a gone worker could have woken is checked again on a
 //! timer, and a wait for background work always has a deadline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -49,6 +49,10 @@ use crate::model::{
     CommissionState, Consultation, ConsultationState, Goal, GoalStatus, GoalWake, Turn, TurnKind,
     TurnResult, Wait, WaitBy, WakeOn,
 };
+
+/// Notes that a unit of the user's manager is about to be waited for; false:
+/// it could not.
+pub type UnitNoted = Box<dyn Fn(&str) -> bool + Send>;
 
 /// How often a polled condition is checked when the call does not say.
 const EVERY: u64 = 30_000;
@@ -839,6 +843,30 @@ impl Core {
         self.commission_waits();
     }
 
+    /// Whom to tell of each unit of the user's manager before a wait for it is
+    /// taken; one it cannot note is refused.
+    pub fn before_unit_wait(&mut self, note: UnitNoted) {
+        self.unit_noted = Some(note);
+    }
+
+    /// The units of the user's manager that an open wait here is for.
+    pub fn awaited_units(&self) -> BTreeSet<String> {
+        let goals = self.state.goals.values();
+        let goals = goals.filter(|g| g.status == GoalStatus::Active);
+        let goals = goals.filter_map(|g| g.waiting.as_ref());
+        let asked = self.state.idx.asked.iter();
+        asked
+            .filter_map(|id| self.state.consultations.get(id))
+            .filter_map(Consultation::wait)
+            .chain(goals)
+            .flat_map(Wait::conditions)
+            .filter_map(|(_, on)| match on {
+                WakeOn::Unit { unit, user: true } => Some(unit.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The waits of the conversations themselves, by the same reading.
     fn commission_waits(&mut self) {
         let now = self.now;
@@ -1139,7 +1167,13 @@ impl Core {
                     at: self.now.plus(after_ms),
                 }
             }
-            WaitCondition::Unit { unit, user } if unit_name(&unit) => WakeOn::Unit { unit, user },
+            WaitCondition::Unit { unit, user } if unit_name(&unit) => {
+                let note = self.unit_noted.as_ref().filter(|_| user);
+                if note.is_some_and(|note| !note(&unit)) {
+                    return None;
+                }
+                WakeOn::Unit { unit, user }
+            }
             WaitCondition::File { path } if plain(&path) && Path::new(&path).is_absolute() => {
                 WakeOn::File { path }
             }

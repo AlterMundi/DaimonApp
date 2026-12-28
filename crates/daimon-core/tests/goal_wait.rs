@@ -447,6 +447,35 @@ fn goal_wait_needs_an_active_goal_and_sane_arguments() {
     assert_eq!(s.obs().goals[0].paused_by, None);
 }
 
+/// Whoever stops units is asked before a wait for one is taken, alone or as one
+/// of several: with its no, none is.
+#[test]
+fn a_unit_that_is_being_stopped_is_not_waited_for() {
+    let (mut s, _) = with_goal();
+    s.core
+        .before_unit_wait(Box::new(|unit| unit != "ends.service"));
+    let unit = |name: &str, user| WaitCondition::Unit {
+        unit: name.into(),
+        user,
+    };
+    let time = WaitCondition::Time { after_ms: 60_000 };
+    let any = WaitCondition::Any {
+        of: vec![time, unit("ends.service", true)],
+    };
+    for on in [unit("ends.service", true), any] {
+        let reply = wait(&mut s, on, None);
+        let ControllerReply::Refused { reason } = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(reason, ControllerRefusal::InvalidArguments);
+        assert_eq!(waiting(&s), None);
+    }
+    assert!(s.core.awaited_units().is_empty());
+    // One of the system is of nobody here.
+    let reply = wait(&mut s, unit("ends.service", false), None);
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
 /// A pause ends the wait (the human decides what comes next); so does the
 /// human's resume of a waiting goal, which goes on at once.
 #[test]

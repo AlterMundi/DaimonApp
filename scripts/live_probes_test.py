@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import live_probes  # noqa: E402
@@ -100,14 +101,15 @@ class Probes(unittest.TestCase):
             self.assertIn('not the owner', rows['heartbeat_mailbox']['detail'])
 
     def test_reaper_health(self):
-        old = live_probes.datetime.fromtimestamp(time.time() - 3600).astimezone().isoformat()
-        fresh = live_probes.datetime.fromtimestamp(time.time() - 60).astimezone().isoformat()
-        with tempfile.TemporaryDirectory() as tmp:
-            for report, ok in (({'would_stop': [], 'failed': [], 'unknown': []}, True),
-                               ({'would_stop': [{'unit': 'u', 'reap_after': fresh}]}, True),
-                               ({'would_stop': [{'unit': 'u', 'reap_after': old}]}, False),
-                               ({'unknown': [{'id': 'x'}]}, False)):
-                _, rows = results({'reaper_health': {'script': script(tmp, report)}})
+        now, hour = int(time.time() * 1000), 3_600_000
+        lease = {'unit': 'u.service', 'expires_at': now - 30 * hour, 'told_at': None}
+        for record, active, ok in ((json.dumps(lease), True, False), (json.dumps(lease), False, True),
+                                   (json.dumps({**lease, 'looked_at': now - hour}), True, True),
+                                   (json.dumps({**lease, 'looked_at': now, 'stopped_at': now - 3 * hour}), True, False), ('{', True, False)):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                    live_probes.subprocess, 'run', return_value=mock.Mock(returncode=0 if active else 3)):
+                (pathlib.Path(tmp) / 'a.json').write_text(record)
+                _, rows = results({'reaper_health': {'dir': tmp}})
                 self.assertEqual(rows['reaper_health']['state'], 'ok' if ok else 'failed', rows)
 
     def test_signin_reachability(self):

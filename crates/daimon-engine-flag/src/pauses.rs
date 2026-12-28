@@ -192,6 +192,23 @@ impl FlagStore {
         newest(&self.conn)
     }
 
+    /// Whether a pause holds a conversation now: the newest one does, and the
+    /// person did not take this conversation out of it. From the moment it is
+    /// written, when no time of it went by.
+    pub fn pause_holds(&self, key: &ConversationKey, now: u64) -> Result<bool, FlagError> {
+        // Both of the same moment.
+        let read = self.conn.unchecked_transaction()?;
+        let Some(row) = newest(&read)?.filter(|row| row.holds(now)) else {
+            return Ok(false);
+        };
+        let lifted: bool = read.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pause_receipts WHERE pause = ?1 AND conversation = ?2 AND state = 'lifted')",
+            params![row.id, key.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(!lifted)
+    }
+
     /// How long a conversation stood paused between two moments, in
     /// milliseconds: by the rows, each until its date, the person's word or the
     /// one that took its place, and by what its entry said when the person took

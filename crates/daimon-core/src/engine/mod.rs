@@ -78,7 +78,7 @@ pub use module::{
 pub use pause::{PauseRow, Paused, PausedMs};
 pub use queue::{Incoming, Received};
 pub use turns::people_time;
-pub use wait::{Watch, look};
+pub use wait::{UnitNoted, Watch, look};
 
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
@@ -743,6 +743,8 @@ pub struct Core {
     wake: std::sync::Arc<Wake>,
     /// Who knows how long everything was paused ([`Core::ask_paused`]).
     paused_ms: Option<PausedMs>,
+    /// Who notes the units that are waited for ([`Core::before_unit_wait`]).
+    unit_noted: Option<UnitNoted>,
 }
 
 /// The key of the listened clock in the store.
@@ -940,6 +942,7 @@ impl Core {
             volatile: false,
             wake: std::sync::Arc::default(),
             paused_ms: None,
+            unit_noted: None,
         };
         core.see_all_taken_out();
         core.run(now, |core| {
