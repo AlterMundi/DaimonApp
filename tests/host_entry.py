@@ -82,6 +82,20 @@ CHOSEN = {OTHER: "UPDATE sessions SET selection_harness='claude', selection_mode
           HARNESS: "UPDATE sessions SET model='chosen-there', reasoning_effort='low' WHERE thread_id=60"}
 
 
+def went_on(path, root, *asked_and_said, goal=None, apart=False):
+    """A session of OTHER went on after a copy of it was made under `root`, which is newer all the same. With a goal, and with `apart` the copy went on too."""
+    text = path.read_text()
+    copy = root / path.parent.name / path.name
+    line = lambda **more: json.dumps({'sessionId': path.stem, 'timestamp': '2026-12-28T11:00:00Z', **more}) + '\n'  # noqa: E731
+    pair = lambda asked, said: ''.join(line(type=role, message={'role': role, 'content': [{'type': 'text', 'text': words}]}) for role, words in (('user', asked), ('assistant', said)))  # noqa: E731
+    more = pair(*asked_and_said)
+    if goal:
+        more += line(type='attachment', uuid='g', attachment={'type': 'goal_status', 'sentinel': True, 'met': False, 'condition': goal})
+    private(path, text + more)
+    private(copy, text + (pair('And the hedge?', 'Cut.') if apart else ''))
+    os.utime(path, (1, 1))
+
+
 def goes_on_in_other(text, home, topics):
     """A gateway.toml that has the next turn of these Topics in OTHER, whatever their last one ran on. Its worker has a profile, and its sessions no console."""
     private(home / '.config/dm-claude-console/topics.json', {})

@@ -123,6 +123,14 @@ V36. its last turn was in the Gateway's own harness and the Gateway has it go on
     those of that harness are. One whose transcript is not there does not move, and
     it says so. One that goes on where it was opens as before.
 V37. the reverse: its last turn was in the other, and the Gateway has it go on in its own.
+V38. with the old engine off, one that never had a turn and that the Gateway has in the
+    other harness: with a model of its own that runs on another it does not open, and
+    with the right one it opens there, with the model that the Gateway says, and the
+    memory looks for it where that harness keeps its own.
+V39. its last session has two copies, and the newest lacks its end: what is handed over
+    is the whole one. A goal that only that one has holds the Topic. With copies that
+    say different things it does not move. An effort that the Gateway does not set
+    is not set.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1560,7 +1568,7 @@ def opened(x, h, thread):
     chosen = dict(a.split('=', 1) for a in entry['adapter']['args'] if '=' in a)
     source = json.loads(h.profile.read_text())['inventory'][0]
     before = next(iter(at.glob('handover-*.previous.md')), None)
-    return {'harness': entry['conversation']['harness'], 'model': [chosen['model'], chosen['effort']], 'answers': len(posts(x, thread, 'the word is tamarind')), 'old': old(x, thread),
+    return {'harness': entry['conversation']['harness'], 'model': [chosen.get('model'), chosen.get('effort')], 'answers': len(posts(x, thread, 'the word is tamarind')), 'old': old(x, thread),
             'seeded': 'Remember the word tamarind' in seed, 'told_of_it': before is not None and str(before) in seed, 'word_for_word': before.read_text() if before else None, 'seed': seed,
             'enrolled': str(at / 'entry.json') in [e['entry'] for e in source['entries']], 'roots': source.get('transcript_roots')}
 
@@ -1638,7 +1646,52 @@ def v37():
     elsewhere((61,), host_entry.OTHER, host_entry.HARNESS, ['chosen-there', 'low'], 'V37 the reverse: it opens there with its history')
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37}
+def v38():
+    with moving() as (x, h):
+        x.j.admit(None, topic=62, message_fields={'forum_topic_created': {'name': 'Meadow', 'icon_color': 7322096}})
+        wait('it is known', lambda: x.j.row('SELECT 1 FROM sessions WHERE thread_id=62'), 30)
+        both(x, h, 62)
+        h.conf['gateway_program'] = OLD
+        sleeps(x)
+        h.configure(moves={**h.moves, 'models': {**h.moves['models'], f'{x.chat}:62': 'model'}})
+        x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
+        refused = why(x, h, 62, 'which is named as the model of it')
+        kept = [cli(x.store, 'owner', f'{x.chat}:62')['engine'], json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots')]
+        h.configure(moves=h.moves)
+        wait('it answers', lambda: posts(x, 62, 'the meadow is here'), 300)
+        entry = json.loads((h.state / 'daimon-t62/entry.json').read_text())
+        chosen = dict(a.split('=', 1) for a in entry['adapter']['args'] if '=' in a)
+        counts = {'refused': f'runs on {host_entry.HARNESS}' in refused, 'kept': kept, 'harness': entry['conversation']['harness'], 'model': [chosen.get('model'), chosen.get('effort')],
+                  'roots': json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), 'answers': len(posts(x, 62, 'the meadow is here'))}
+        assert counts == {'refused': True, 'kept': ['old', None], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
+                          'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1}, counts
+        report('V38 one that never had a turn opens on the harness that the Gateway has for it, and the memory looks there', counts)
+
+
+def v39():
+    with moving() as (x, h):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard'), (62, 'Meadow')):
+            topic(x, thread, name)
+        both(x, h)
+        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        root, second = h.native[host_entry.OTHER], h.home / 'another-account'
+        h.moves['transcripts'][host_entry.OTHER].append(str(second))
+        for thread, more in ((60, {}), (61, {'goal': 'Prune every tree'}), (62, {'apart': True})):
+            session = last_turn(x, h, thread, host_entry.OTHER, 'I keep it.')
+            host_entry.went_on(next(root.rglob(f'{session}.jsonl')), second, 'And where is the well?', 'Behind the barn.', **more)
+        sql(x, "UPDATE sessions SET model='chosen-there', reasoning_effort=NULL WHERE thread_id=60")
+        h.configure(moves=h.moves)
+        held, apart = why(x, h, 61, 'goal'), why(x, h, 62, 'neither has the other whole')
+        garden = opened(x, h, 60)
+        counts = {'harness': garden['harness'], 'model': garden['model'], 'answers': garden['answers'], 'whole': 'Behind the barn.' in (garden['word_for_word'] or ''), 'held': 'Prune' not in held, 'apart': str(second) in apart,
+                  'owners': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (61, 62)]}
+        assert counts == {'harness': host_entry.HARNESS, 'model': ['chosen-there', None], 'answers': 1, 'whole': True, 'held': True, 'apart': True, 'owners': ['old', 'old']}, counts
+        report('V39 of the copies of its last session the whole one is read, for its goal and for its history', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)

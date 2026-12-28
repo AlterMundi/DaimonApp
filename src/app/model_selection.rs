@@ -62,33 +62,53 @@ fn sent(launch: &crate::store::model_activation::ModelLaunch) -> (Option<&str>, 
     )
 }
 
-/// `(model, effort, turns left of a temporary model)` of the next turn of a
-/// topic of this worker, read with nothing running: what [`turn_selection`]
-/// would send, else what the worker's own profile says.
+/// What the next turn of a topic runs with. No model or effort is the
+/// harness's own default, unless `unread` says that it could not be read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NextModel {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// The turns left of a temporary model.
+    pub temporary: Option<i64>,
+    pub unread: Option<String>,
+}
+
+/// The next turn of a topic of this worker, read with nothing running: what
+/// [`turn_selection`] would send, else what the worker's own profile says.
 pub(crate) fn next_turn_on(
     conn: &rusqlite::Connection,
     engine: ForegroundEngine,
     config: &ForegroundConfig,
     session: i64,
-) -> Result<(Option<String>, Option<String>, Option<i64>)> {
-    let own = execution_status::worker_runtime(engine, config)
-        .0
-        .for_topic(Some(session));
-    let own = |field: &str| own[field].as_str().map(str::to_owned);
-    if per_turn_efforts(engine, config).is_none() {
-        return Ok((own("model"), own("effort"), None));
-    }
-    let launch = crate::store::model_activation::launch_on(conn, session)?;
-    let (model, effort) = sent(&launch);
-    Ok((
-        model.map(str::to_owned).or_else(|| own("model")),
-        effort.map(str::to_owned).or_else(|| own("effort")),
-        launch
+) -> Result<NextModel> {
+    let (runtime, read) = execution_status::worker_runtime(engine, config);
+    let own = runtime.for_topic(Some(session));
+    let mut next = NextModel::default();
+    if per_turn_efforts(engine, config).is_some() {
+        let launch = crate::store::model_activation::launch_on(conn, session)?;
+        let (model, effort) = sent(&launch);
+        next.model = model.map(str::to_owned);
+        next.effort = effort.map(str::to_owned);
+        next.temporary = launch
             .activation
             .as_ref()
             .map(|a| a.remaining)
-            .filter(|left| *left > 0),
-    ))
+            .filter(|left| *left > 0);
+    }
+    for (field, value) in [("model", &mut next.model), ("effort", &mut next.effort)] {
+        if value.is_some() {
+            continue;
+        }
+        *value = own[field].as_str().map(str::to_owned);
+        let why = match &read {
+            _ if value.is_some() => continue,
+            Some((_, _, profile)) if profile[field].is_null() => continue,
+            Some(_) => format!("the {field} in the profile of its worker is no name"),
+            None => "the profile of its worker cannot be read".to_owned(),
+        };
+        next.unread = Some(why);
+    }
+    Ok(next)
 }
 
 /// The selection the Gateway sends with the next turn, as `{model?, effort?}`.
@@ -515,6 +535,40 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No model is one thing, and a profile that does not say it another.
+    #[test]
+    fn the_next_model_tells_a_default_from_a_profile_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("worker.json");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let worker = |named: bool| -> ForegroundConfig {
+            let mut command = vec!["/bin/true".to_owned()];
+            if named {
+                command.extend(["--profile".to_owned(), profile.display().to_string()]);
+            }
+            serde_json::from_value(json!({"transport":{"command":["/bin/true"],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+                "worker_command":command,"interaction_direct":true}))
+            .unwrap()
+        };
+        let next =
+            |named| next_turn_on(&conn, ForegroundEngine::Claude, &worker(named), 1).unwrap();
+        assert!(next(true).unread.is_some(), "it is not there");
+        assert!(next(false).unread.is_some(), "it names none");
+        for (text, model, unread) in [
+            ("{", None, true),
+            (r#"{"effort":"low"}"#, None, false),
+            (r#"{"model":"opus","effort":"low"}"#, Some("opus"), false),
+            (r#"{"model":7,"effort":"low"}"#, None, true),
+        ] {
+            std::fs::write(&profile, text).unwrap();
+            let read = next(true);
+            assert_eq!(read.model.as_deref(), model, "{text}");
+            assert_eq!(read.unread.is_some(), unread, "{text}");
+        }
+    }
 
     #[test]
     fn fable_alias_resolves_one_catalog_row_with_a_context_variant() {

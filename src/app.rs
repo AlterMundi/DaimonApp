@@ -59,7 +59,7 @@ mod matrix;
 mod merging;
 mod model_selection;
 mod rollout_continuation;
-pub(crate) use model_selection::{next_turn_on, valid_model_label};
+pub(crate) use model_selection::{NextModel, next_turn_on, valid_model_label};
 mod late_originals;
 #[cfg(unix)]
 mod native_account;

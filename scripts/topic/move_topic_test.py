@@ -847,7 +847,7 @@ class Which(unittest.TestCase):
         self.fail('it is not found')
 
     def crossing(self, last='codex', session='s1', **more):
-        n = {'harness': 'claude', 'model': 'opus', 'effort': None, 'temporary': None, 'seed': None, **more}
+        n = {'harness': 'claude', 'model': 'opus', 'effort': None, 'temporary': None, 'seed': None, 'unread': None, **more}
         self.moves.next = lambda _: n
         return self.moves.opens(KEY, last, session)
 
@@ -876,7 +876,7 @@ class Which(unittest.TestCase):
         at.parent.mkdir(parents=True)
         at.touch()
         harness, model, crosses = self.crossing(seed='prepared')
-        self.assertEqual((harness, model.entry['adapter']['args']), ('claude', ['--option', 'model=theirs', '--option', 'model=opus']))
+        self.assertEqual((harness, model.entry['adapter']['args']), ('claude', ['--option', 'model=opus']))
         self.assertEqual(crosses, {'last': 'codex', 'session': 's1', 'source': str(at), 'seed': 'prepared'})
         self.assertEqual(entry['adapter']['args'], ['--option', 'model=theirs'], 'the model itself is not touched')
         project = self.at / 'claude/project'
@@ -892,6 +892,135 @@ class Which(unittest.TestCase):
         self.moves.conf['models']['claude'] = 'codexs'
         with self.assertRaisesRegex(Stays, 'codexs, which is named as the model of it .moves.models., runs on codex'):
             self.crossing()
+
+    def named(self, *models, off=False):
+        """Topics that others are made like: (its name, its harness, the arguments of its adapter)."""
+        made = {name: {'conversation': {'harness': harness}, 'adapter': {'program': 'p', 'args': list(args)}} for name, harness, *args in models}
+        patched = mock.patch.object(open_topic, 'Model', lambda name: type('M', (), {'name': name, 'entry': made[name]})())
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.moves.off = off
+        return made
+
+    def test_of_several_copies_the_one_that_has_the_others_whole_is_taken_and_never_the_newest_for_that(self):
+        """The goal and the history are of the same one."""
+        row = lambda n, **more: json.dumps({'sessionId': 's1', 'n': n, **more}) + '\n'  # noqa: E731
+        whole, start, other = ''.join(map(row, range(4))), ''.join(map(row, range(2))), row(0) + row(9)
+        asked = []
+        for last, name in (('claude', 'project/s1.jsonl'), ('codex', '2026/12/28/rollout-x-s1.jsonl')):
+            roots = [self.at / f'{last}-{n}' for n in 'abc']
+            self.moves.known['transcripts'][last] = [str(root) for root in roots]
+
+            def put(*texts, roots=roots, name=name):
+                for n, (root, text) in enumerate(zip(roots, texts, strict=False)):
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                    os.utime(path, (1000 + n, 1000 + n))  # the last one is the newest
+                return [root / name for root in roots]
+            for texts, at in (((whole, start), 0), ((start, whole), 1), ((whole, start + '{"sess'), 0), ((whole, row(0) + row(2)), 0)):
+                paths = put(*texts)
+                self.assertEqual(self.moves.source('turned', last, 's1'), paths[at], (last, texts))
+            self.assertEqual(self.moves.source('turned', last, 's1').read_text(), put(whole, whole)[0].read_text(), 'the same twice is one')
+            for texts in ((whole, other), (other, whole), (whole, start, other)):
+                put(*texts)
+                with self.assertRaisesRegex(Stays, 'copies of the transcript.*neither has the other whole'):
+                    self.moves.source('turned', last, 's1')
+        # The goal: read where the history is, and not at all where nobody knows which one that is.
+        self.gateway()
+        self.moves.known['transcripts']['claude'] = [str(self.at / f'claude-{n}') for n in 'ab']
+        self.moves.continuity = lambda *_: {'gateway': None, 'native': {'harness': 'claude', 'session': 's1'}, 'reads': {}, 'unread': 'x', 'sessions': ['s1']}
+        self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: asked.append(a[4]) or done(0, json.dumps({'s1': {'goal': None}})))})
+        for n, text in (('a', whole), ('b', start)):
+            (self.at / f'claude-{n}/project/s1.jsonl').write_text(text)
+        os.utime(self.at / 'claude-b/project/s1.jsonl')
+        os.utime(self.at / 'claude-a/project/s1.jsonl', (1, 1))
+        self.moves.goals(KEY)
+        self.assertEqual(asked, [self.at / 'claude-a'])
+        (self.at / 'claude-b/project/s1.jsonl').write_text(other)
+        with self.assertRaisesRegex(Stays, 'neither has the other whole'):
+            self.moves.goals(KEY)
+        self.assertEqual(len(asked), 1)
+
+    GIVEN = ('--option', 'model=theirs', '--option', 'effort=high', '--option', 'pool=x', '--plugin', 'y')
+
+    def two(self):
+        made = self.named(('of-claude', 'claude', *self.GIVEN), ('of-codex', 'codex', *self.GIVEN), off=True)
+        self.host.entry, self.host.conf['model'] = {'conversation': {'harness': 'claude'}}, 'of-claude'
+        self.moves.conf['models'].update({'claude': 'of-claude', 'codex': 'of-codex'})
+        return made, self.moves.conf['models']
+
+    def test_it_opens_on_no_other_harness_than_the_one_the_memory_is_told(self):
+        made, models = self.two()
+        models[KEY] = 'of-codex'
+        # Its own template runs on another harness: it would open there, and be looked for by the memory here.
+        for last in (None, 'claude'):
+            with self.assertRaisesRegex(Stays, 'of-codex, which is named as the model of it .moves.models., runs on codex'):
+                self.crossing(last, None if last is None else 's1')
+        del models[KEY]
+        harness, model, crosses = self.crossing(None, None, effort='medium')
+        self.assertEqual((harness, model.entry['conversation']['harness'], crosses), ('claude', 'claude', None))
+
+    def test_the_model_and_the_effort_are_what_the_gateway_says_and_nothing_where_it_says_nothing(self):
+        made, _ = self.two()
+        rollout = self.at / 'sessions/rollout-x-s1.jsonl'
+        rollout.parent.mkdir()
+        rollout.touch()
+        self.moves.known['transcripts']['codex'] = [str(rollout.parent)]
+        self.assertEqual(self.crossing()[1].entry['adapter']['args'], ['--option', 'pool=x', '--plugin', 'y', '--option', 'model=opus'], 'also of one that crosses')
+        model = self.crossing(None, None, effort='medium')[1]
+        self.assertEqual(model.entry['adapter']['args'], ['--option', 'pool=x', '--plugin', 'y', '--option', 'model=opus', '--option', 'effort=medium'])
+        # What the Gateway does not set is not set, and what it could not read is not taken for that.
+        self.assertEqual(self.crossing(None, None, model=None)[1].entry['adapter']['args'], ['--option', 'pool=x', '--plugin', 'y'])
+        with self.assertRaisesRegex(Stays, 'the profile of its worker'):
+            self.crossing(None, None, unread='the profile of its worker cannot be read')
+        with self.assertRaisesRegex(Stays, 'some turns only'):
+            self.crossing(None, None, temporary=3)
+        self.assertEqual(made['of-claude']['adapter']['args'], list(self.GIVEN), 'the model itself is not touched')
+        # The same harness as its last turn: nothing of that is asked, and its settings are those of its model.
+        self.assertEqual(self.crossing('claude', unread='x', temporary=3)[1].entry, made['of-claude'])
+
+    def test_without_a_model_named_only_one_that_never_had_a_turn_opens_like_a_new_one(self):
+        made, models = self.two()
+        models.clear()
+        self.host.entry, self.host.conf['model'] = {'conversation': {'harness': 'codex'}}, 'of-codex'
+        harness, model, _ = self.crossing(None, None)
+        self.assertEqual((harness, model.entry), ('codex', made['of-codex']))
+        with self.assertRaisesRegex(Stays, 'no Topic is named as the model of one of codex'):
+            self.crossing('claude', harness='codex')
+
+    def test_what_a_move_exported_is_there_after_an_end_that_was_cut_and_after_another_move_fails(self):
+        r = self.record(60, state='moving', scenario=None, cleared=False, added=[], steps=[], why=None, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
+        at, reasons = self.at / 'daimon-t60', {'hv': 'cut', 'hw': 'cut'}
+        self.moves.after = lambda *_: None
+        flagged = self.host.flagged
+        self.host.flagged = lambda what, *a: [{'id': i, 'state': 'aborted', 'reason': w} for i, w in reasons.items()] if what == 'moves' else flagged(what, *a)
+
+        def left(id):
+            (at / f'handover-{id}.previous.md').write_text(f'said before {id}')
+            (at / f'handover-{id}.goals').write_text(f'goals {id}')
+            (at / 'core').mkdir()
+            (at / 'core/core.sqlite').write_text(id)
+            (at / 'entry.json').write_text(id)
+        left('hv')
+        keep, self.moves.keep = self.moves.keep, mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.moves.ends(dict(r), 't60', at, None)
+        self.moves.keep = keep
+        self.moves.ends(json.loads((at / 'move.json').read_text()), 't60', at, None)
+        self.assertEqual(json.loads((at / 'move.json').read_text())['state'], 'aborted')
+        self.assertEqual((at / 'aborted/handover-hv.previous.md').read_text(), 'said before hv')
+        self.assertEqual((at / 'aborted/core/core.sqlite').read_text(), 'hv')
+        # Another one fails: its entry takes the place of that one's, and no export is lost.
+        left('hw')
+        self.moves.ends({**r, 'id': 'hw'}, 't60', at, None)
+        self.assertEqual({p.name: p.read_text() for p in (at / 'aborted').glob('handover-*')},
+                         {f'handover-{i}.{k}': v.format(i) for i in reasons for k, v in (('previous.md', 'said before {}'), ('goals', 'goals {}'))})
+        self.assertEqual([(at / f'aborted/{n}').read_text() for n in ('core/core.sqlite', 'entry.json')], ['hw', 'hw'])
+        # The same name again, of an end cut half way, is no reason to write over what is there.
+        (at / 'handover-hw.previous.md').write_text('something else')
+        self.moves.ends({**r, 'id': 'hw'}, 't60', at, None)
+        self.assertEqual({p.read_text() for p in (at / 'aborted').glob('handover-hw.previous.md*')}, {'said before hw', 'something else'})
 
     def test_a_history_that_does_not_come_out_whole_holds_it_and_the_words_name_where_it_is(self):
         source, out = self.at / 'rollout.jsonl', self.at / 'previous.md'

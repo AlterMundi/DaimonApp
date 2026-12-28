@@ -10,8 +10,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 /// `{harness, model: NAME | null, effort: NAME | null, temporary: the turns
-/// left of a model chosen for some turns only | null, seed: TEXT | null}`.
-/// A null model or effort is the harness's own default. `seed` is the history
+/// left of a model chosen for some turns only | null, unread: why the model or
+/// the effort is not known | null, seed: TEXT | null}`. A null model or effort
+/// is the harness's own default, when `unread` is null too. `seed` is the history
 /// that the next turn would carry to the harness it goes to, if one is staged:
 /// words of the conversation, never for a log.
 pub(super) fn read(args: &Args) -> Result<Value> {
@@ -35,13 +36,17 @@ fn on(conn: &Connection, config: &crate::config::Config, key: SessionKey) -> Res
         .optional()?
         .context("no such conversation")?;
     let (harness, worker) = crate::store::next_harness_on(conn, profile, key)?;
-    let (model, effort, temporary) = match worker {
+    let next = match worker {
         Some((engine, worker)) => crate::app::next_turn_on(conn, engine, worker, session)?,
         None => {
             let (model, effort) = goals::codex(config)
                 .with_session_profiles(config.codex.session_profiles.clone())
                 .next_model(key, model.as_deref(), effort)?;
-            (model, effort, None)
+            crate::app::NextModel {
+                model,
+                effort,
+                ..Default::default()
+            }
         }
     };
     let seed = match harness {
@@ -51,7 +56,7 @@ fn on(conn: &Connection, config: &crate::config::Config, key: SessionKey) -> Res
         _ => None,
     };
     Ok(
-        json!({"harness": harness.name(), "model": model, "effort": effort,
-        "temporary": temporary, "seed": seed}),
+        json!({"harness": harness.name(), "model": next.model, "effort": next.effort,
+        "temporary": next.temporary, "unread": next.unread, "seed": seed}),
     )
 }

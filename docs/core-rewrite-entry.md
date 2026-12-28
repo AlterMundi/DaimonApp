@@ -1905,8 +1905,12 @@ history crosses: its seed has the last turns, as in any move, what was prepared 
 continuity seed waits, and the path of `handover-ID.previous.md`, all that its last session was given and
 answered, word for word (`scripts/core_native_transcript.py`, as when an entry changes its harness). It
 does not move, and says why, when that last session is not of Codex or Claude, its transcript is not in
-`moves.transcripts` or does not read back whole, a model was chosen for some turns only
-(`/model keep` or `/model return`), or no topic of that harness is named in `moves.models`. A Gateway from before
+`moves.transcripts` or does not read back whole, the model or effort of its worker cannot be read, a model was chosen for some turns only
+(`/model keep` or `/model return`), or no topic of that harness is named in `moves.models`.
+Of several copies of a session (one in each account or directory it went through) the one that has
+the others whole is read, for the goal and for the history, whatever their dates; where none has, the topic
+does not move. A model or effort that the Gateway does not set is not set in the entry either: it is the
+harness's default, not the one of the model topic. A Gateway from before
 `continuity next` cannot say it: no topic moves until it is updated.
 
 What belongs to the release of the Gateway (`adapters/claude/goal-read.py`) is looked for beside its program:
