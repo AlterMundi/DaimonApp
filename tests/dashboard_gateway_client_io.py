@@ -143,6 +143,31 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(self.local.list(), {k: v for k, v in legacy.json().items() if k != 'csrf'})
         self.assertEqual([i['text'] for i in self.local.list()['items']], ['Second', 'First'])
 
+    def test_a_saved_recording_is_transcribed_again_once_for_the_failure_seen(self):
+        ident,sha,binding=str(uuid.uuid4()),'c'*64,'b'*64
+        commands,gateway=[],{'voice_again':'v1'}
+        def presentation(command):
+            commands.append(command)
+            if command=='input voice capabilities':return dict(gateway)
+            return {'id':ident,'phase':'preparing','voice':{'audio_sha256':sha},'voice_again':{'offered':False,'why_not':'preparing','asked':3,'failure':None}}
+        self.journey.stop();self.journey=patch.object(self.provider,'presentation',side_effect=presentation);self.journey.start()
+        route='/api/interaction/inputs/'+ident+'/voice-again'
+        body={'binding':binding,'audio_sha256':sha,'asked':2}
+        self.assertEqual(self.client.post(route,json=body,headers={**self.owner,'x-dashboard-csrf':'wrong'}).status_code,403)
+        for wrong in [{},{**body,'asked':-1},{**body,'asked':True},{**body,'asked':'2'},{**body,'audio_sha256':'c'},{**body,'again':False}]:
+            self.assertEqual(self.client.post(route,json=wrong,headers=self.owner).status_code,400,wrong)
+        self.assertEqual(commands,[])
+        response=self.client.post(route,json=body,headers=self.owner)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['voice_again']['asked'],3)
+        name,sent=commands[1].split('{',1)
+        self.assertEqual((commands[0],name),('input voice capabilities','input voice recover '))
+        self.assertEqual(json.loads('{'+sent),{**body,'id':ident,'again':True})
+        # A Gateway that does not know it would read the request as an ordinary recovery.
+        gateway.clear();commands.clear()
+        self.assertEqual(self.client.post(route,json=body,headers=self.owner).status_code,409)
+        self.assertEqual(commands,['input voice capabilities'])
+
     def test_trace_and_updates_routes(self):
         body = self.original()
         self.client.post('/api/gateway/v1/originals', json=body, headers=self.owner)

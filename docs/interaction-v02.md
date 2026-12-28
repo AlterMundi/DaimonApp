@@ -293,7 +293,7 @@ existing refresh behavior. Voice-on/background intent remains independent.
 
 A failed preparation retains the original audio UUID, digest and ingress order.
 The owner control `input voice recover` accepts that exact UUID and current entry
-binding. It claims only `preparation_unconfirmed` under the existing ingress lock;
+binding. Without `again` (below) it claims only `preparation_unconfirmed` under the existing ingress lock;
 already active/completed originals are observed without repeating work. The
 optional `voice.completed_transcription_command` must be a completed-result reader,
 never a transcription command. The maintained adapter's `--completed-only` mode
@@ -301,10 +301,107 @@ checks the source, route, helper and completed result digest without probing or
 calling a provider. Missing or uncertain results remain unconfirmed. Normal
 upload retries continue to observe existing captures without restarting ASR.
 
+#### Transcribe again
+
+A clip whose words could not be written down (`preparation_unconfirmed`) keeps
+its sound in `<database>.voice/ID` until there is a transcript. The person can
+ask for one new transcription at a time of that same original, through the same
+control. Nothing asks by itself: not a restart, a repeated upload or a read.
+
+Offer it only when `input voice capabilities` says `voice_again: "v1"`; an older
+Gateway refuses the request below and changes nothing.
+
+Request:
+
+```
+input voice recover {"binding":BINDING,"id":ID,"again":true,"audio_sha256":SHA256,"asked":N}
+```
+
+`binding` is the current one of the entry (`input list`), `id` and
+`audio_sha256` those of the clip. `asked` is the `voice_again.asked` the person saw
+when they pressed (0 the first time): it names the failure they answer. Without
+`again` the control stays what it was: the reader of a completed transcript.
+
+One press is one call at most. The Gateway compares `asked` and counts it up in
+the transaction that takes the clip. The count is that of the clip's
+`conversation_voice_again` audit rows and nowhere else, so an earlier release that
+writes the clip in between does not lose it. The same request again, also after a
+restart or after the new attempt failed too, answers the current status and starts
+nothing; another press needs the new `asked`. So a client that got no answer, or
+an error, does not know whether the attempt started: it may send the same request
+again, or read `input status ID`, and never raises `asked` by itself. A request
+without `asked`, or with another binding, digest or owner, is an error, and so is
+one that finds every preparation place taken.
+
+The answer is the ordinary one of `input status ID`, given at once and not at
+the end; read that status until `phase` leaves `preparing`. While the clip has no
+words, the answer and each item of `input list` carry:
+
+```json
+"voice_again": {"offered": true, "why_not": null, "asked": 0,
+                "failure": {"class": "network", "exit_status": 1}}
+```
+
+| `phase` | `voice.transcription` | `voice_again` | What the client does |
+|---|---|---|---|
+| `preparing` | absent | `offered: false`, `why_not: "preparing"` | Wait |
+| `preparation_unconfirmed` | absent | `offered: true` | Offer "Transcribe again" |
+| `preparation_unconfirmed` | absent | `offered: false` and a reason | Say the reason |
+| any other | present | absent | There is a transcript; `phase` tells the delivery |
+
+`why_not`: `silence` (the clip carries no sound, and the same bytes would give
+the same), `original_missing` (the Gateway has no sound of it),
+`conversation_changed` (a new conversation or a changed grant since),
+`held` (a Stop or a maintenance holds the conversation now: offer it later),
+`moving` (it is being handed to the other engine: offer it later),
+`owner_unreadable` (the engine that has the conversation cannot be asked whether
+it takes work: no door, no answer, or an entry of an earlier release),
+`not_configured` (no transcriber for this clip), `attachment_missing` (a picture
+or file sent with it is gone), `live_receipt_missing` (see below) and
+`live_voice` (a clip of the Avatar, which has its own recovery). A refused request
+answers with the same words.
+
+Before anything is called, the request asks the engine that has the conversation
+then whether it takes work, its own Stop included. Status and list do not ask the
+new core, so they can say `offered: true` and the answer to the request `held` or
+`owner_unreadable`. Such an answer uses nothing up: `asked` stays, and the same
+request may be sent when the person presses again.
+
+`live_receipt_missing`: the clip was transcribed live, and only that session's
+own completed receipt gives its words. No file transcriber is called for it, so
+the client does not offer a new transcription. A request with the current `asked`
+only reads that receipt again, and counts as any other.
+
+`failure` is the last attempt's: `class` is `timeout`, `network`, `quota`,
+`refusal`, `silence` or `other`; `silence` is the same whether the Gateway or the
+command found it, and is not offered again; `exit_status` is the command's own, or null when
+it did not end by itself. `failure: null` means nothing was recorded, as after a
+restart. `asked` counts the new transcriptions asked for. The Gateway ends a
+command at its limit as `timeout`; the other classes come from the command, which
+may answer a failure with `{"cause": CLASS}` on its output, as
+`scripts/interaction_asr.py` does. Nothing else of what it said is kept.
+
+One request takes the clip; a second one finds it `preparing`. The transcript is
+committed once and then delivered as that of any clip, to the engine that has the
+conversation then: the new core takes it under `web:ID`. If that delivery is not
+confirmed, the words are kept and the clip is not transcribed again. A Stop that
+ended before the request does not hold it. The original keeps its place in the order.
+
+The command runs with `DAIMON_VOICE_NEW_ATTEMPT=1`, for this one call.
+`scripts/interaction_asr.py` first looks for a verified completed text (its own
+result, the mirror, a streaming receipt that came late) and returns it; only then,
+where it holds an unknown earlier outcome, it makes one new call. The earlier call
+may have been charged; its record is kept in the new one. The transcriber is
+always the one frozen with the clip. The reason of the earlier failure goes to the
+audit log (`conversation_voice_again`).
+
+#### Operator recovery
+
 For operator recovery, inspect the adapter journal before doing anything. A job
 with no intent and only its lock precedes the maintained adapter's provider call;
 an explicitly requested recovery may finish that preparation once. A retained
-provider intent/uncertain outcome cannot be retried this way. Once completed text
+provider intent/uncertain outcome cannot be retried this way: only the person's
+own request above makes a new call. Once completed text
 exists, recover the same original through owner control, not a fabricated text
 input or direct database mutation. Commit precedes audio retirement and routing;
 all original authorship, corrections and receiving grants remain applicable.

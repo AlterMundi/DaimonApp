@@ -131,6 +131,13 @@ function boot(readOnly=false,standalone=false,options={}) {
       if(options.loseRecovery){options.loseRecovery=false;throw new TypeError("Lost recovery acknowledgment");}
       return value;
     }
+    if (url.pathname.endsWith("/voice-again") && body) {
+      const id=url.pathname.split("/").at(-2);recoveryPosts.push({id,...body});
+      if(options.loseRecovery){options.loseRecovery=false;throw new TypeError("Lost recovery acknowledgment");}
+      if(options.holdAgain){const answer={...originals.get(id),...options.voiceAgain};await options.holdAgain;return answer;}
+      if(options.voiceAgain)originals.set(id,{...originals.get(id),...options.voiceAgain});
+      return originals.get(id);
+    }
     if (url.pathname.endsWith("/route") && body) {
       const id=url.pathname.split("/").at(-2);
       const value={...originals.get(id),phase:"routed",routing:{target:{thread_id:7},label:"Alpha",instruction:"instruction-1",phase:routePhase},continuation:{source:`input:${id}`,revision:"a".repeat(64)}};
@@ -148,7 +155,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       const rows=[...originals.values()].filter(v=>direction==="after"?v.sequence>before:!before||v.sequence<before);
       rows.sort((a,b)=>direction==="after"?a.sequence-b.sequence:b.sequence-a.sequence);
       const selected=rows.slice(0,8);
-      const snapshot={binding:"fixture",csrf:"synthetic",instructions:Object.fromEntries(selected.filter(v=>v.stands).map(v=>[v.routing.instruction,v.stands])),routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
+      const snapshot={binding:"fixture",...(options.inputEntryBinding?{entry_binding:options.inputEntryBinding}:{}),csrf:"synthetic",instructions:Object.fromEntries(selected.filter(v=>v.stands).map(v=>[v.routing.instruction,v.stands])),routing_choices:[{selector:"t7",label:"Alpha"},{selector:"t8",label:"Beta"}],items:selected.map(v=>options.inputPreviews?{...v,text:undefined,preview:Array.from(v.text).slice(0,1000).join('')}:{...v}),cursor:selected.at(-1)?.sequence||0,newest:Math.max(0,...selected.map(v=>v.sequence)),more:rows.length>8};
       if (heldInputs && (!heldInputs.direction || heldInputs.direction===direction)) {const held=heldInputs;heldInputs=undefined;held.started();await held.promise;}
       return snapshot;
     }
@@ -1684,6 +1691,60 @@ function boot(readOnly=false,standalone=false,options={}) {
   assert.doesNotMatch(untakenStatus('untaken-limit','claude_replied'),/before sending it again|Send it again/);
   assert(untaken.requests.every(r=>r.body===undefined),'Showing it sends nothing');untaken.ui.stop();
 
+  // What the new core has of this conversation comes from the stream: what was
+  // said in Telegram, on both sides.
+  {
+    const options={workspace:{refresh(){},reset(){},syncAudio(){},pinState(){},capture(){}}},general=boot(false,true,options);
+    const at=second=>`2024-01-01T00:01:0${second}.000Z`,lane=general.nodes.get('#conversation-timeline');
+    general.telegramOriginals.set('telegram:50',{id:'telegram:50',preview:'With its card',phase:'journaled',portable_phase:null,sequence:50,capture_order:600,received_at:at(2),origin_kind:'telegram',read_only:true});
+    await general.ui.refresh();
+    const drawn=()=>lane.children.filter(box=>/^(stream:|input:telegram:)/.test(box.dataset.timelineKey)).map(box=>
+      [box.dataset.event??box.dataset.timelineKey,box.children[1].className==='reply-text'?box.children[1].textContent:null,box.dataset.receipt,box.children.find(child=>child.className==='reply-status').textContent]);
+    const older={id:'stream:1',role:'user',input_id:'telegram:49',text:'Without its card',timestamp:at(1),receipt:'done'},
+      asked={id:'stream:2',role:'user',input_id:'telegram:50',text:'With its card',timestamp:at(2),receipt:'working'},
+      answer={id:'stream:3',role:'assistant',text:'Answered in Telegram',timestamp:at(3)},long={id:'stream:4',role:'assistant',text:'Long',timestamp:at(4),cut:true};
+    options.workspace.hooks.onEntry([older,asked,answer,long]);
+    assert.deepEqual(drawn().map(([key,,receipt,status])=>[key,receipt,status]),[['stream:1','done',''],['input:telegram:50','working',''],['stream:3',undefined,''],['stream:4',undefined,'']]);
+    const shown=key=>lane.children.find(box=>(box.dataset.event??box.dataset.timelineKey)===key);
+    assert.deepEqual(['stream:1','stream:3'].map(key=>[shown(key).children[0].textContent,shown(key).children[1].textContent]),[['You','Without its card'],['Conversation','Answered in Telegram']]);
+    assert(shown('stream:4').children.some(child=>child.textContent==='This answer is cut here. The rest cannot be read here yet.'));
+    // Its own answer settles it, and a doubt of the new core is told on the card.
+    options.workspace.hooks.onEntry([older,{...asked,receipt:'done'},answer,long]);
+    assert.equal(shown('input:telegram:50').dataset.receipt,'done');assert.equal(lane.children.filter(box=>box.dataset.event==='stream:3').length,1);
+    options.workspace.hooks.onEntry([older,{...asked,receipt:undefined,portable_phase:'uncertain'},answer]);
+    assert.deepEqual(drawn().find(row=>row[0]==='input:telegram:50').slice(2),[undefined,'Saved · delivery unconfirmed']);
+    assert.equal(shown('stream:4'),undefined,'What leaves the window goes');
+    // Its card arrives later: the message is there once.
+    general.telegramOriginals.set('telegram:49',{id:'telegram:49',preview:'Without its card',phase:'journaled',portable_phase:null,sequence:49,capture_order:599,received_at:at(1),origin_kind:'telegram',read_only:true});
+    await general.ui.refresh();
+    assert.deepEqual(drawn().map(row=>row[0]),['input:telegram:49','input:telegram:50','stream:3']);
+    assert.equal(shown('input:telegram:49').dataset.receipt,'done');
+    // Sixty are drawn, and one further back still settles the card it has.
+    const many=Array.from({length:70},(_,n)=>({id:`stream:${100+n}`,role:'assistant',text:`Said ${n}`,timestamp:at(5)}));
+    options.workspace.hooks.onEntry([{...older,receipt:'failed'},...many]);
+    assert.equal(shown('input:telegram:49').dataset.receipt,'failed');
+    assert.deepEqual([drawn().filter(row=>row[0].startsWith('stream:')).length,!!shown('stream:109'),!!shown('stream:110')],[60,false,true]);
+    const note=()=>lane.children.find(box=>box.textContent==='Older Telegram messages are not shown here.');
+    assert.equal(lane.children[lane.children.indexOf(note())+1],shown('stream:110'),'What is not drawn is told where it would be');
+    options.workspace.hooks.onEntry(many.slice(0,60));assert.equal(note(),undefined);
+    // Of the same instant, in the order of the stream.
+    options.workspace.hooks.onEntry([9,10,11].map(n=>({id:`stream:${n}`,role:'assistant',text:`Said ${n}`,timestamp:at(5)})));
+    assert.deepEqual(drawn().filter(row=>row[0].startsWith('stream:')).map(row=>row[0]),['stream:9','stream:10','stream:11']);
+    // What was said of a card goes with what said it: out of the window, or without the grant.
+    for(const after of [many,[]])for(const state of [{receipt:'working'},{receipt:'failed'},{portable_phase:'uncertain'}]){
+      const card=()=>[shown('input:telegram:50').dataset.receipt,shown('input:telegram:50').children.find(child=>child.className==='reply-status').textContent];
+      options.workspace.hooks.onEntry([{...asked,receipt:undefined,...state}]);assert.notDeepEqual(card(),[undefined,'']);
+      options.workspace.hooks.onEntry(after);assert.deepEqual(card(),[undefined,'']);
+    }
+    // One that arrives both ways is shown once, whichever comes first.
+    const known=lane.children.findLast(box=>/^native:/.test(box.dataset.sourceId)).dataset.sourceId,reply=()=>lane.children.filter(box=>box.dataset.sourceId===known),both={id:'stream:300',role:'assistant',text:'Both ways',timestamp:at(6),native_item:'newcore:1:1:d-1'};
+    assert.equal(reply().length,1);options.workspace.hooks.onEntry([both]);assert(shown('stream:300'));
+    general.overrideSource(Number(known.slice(7)),{native_item:'newcore:1:1:d-1'});await general.ui.refresh();
+    assert.equal(shown('stream:300'),undefined);assert.equal(reply().length,1);
+    options.workspace.hooks.onEntry([both,answer]);assert.equal(shown('stream:300'),undefined);assert(shown('stream:3'));
+    options.workspace.hooks.onEntry([]);assert.deepEqual(drawn().map(row=>row[0]),['input:telegram:49','input:telegram:50']);
+    general.ui.stop();
+  }
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
   const retainedReplies=telegramDenied.nodes.get('#conversation-timeline').children.length;
@@ -2131,6 +2192,83 @@ function boot(readOnly=false,standalone=false,options={}) {
   const readonlyRecovery=boot(true);seedRecovery(readonlyRecovery);await readonlyRecovery.ui.refresh();
   const deniedRetry=findButton(readonlyRecovery.nodes.get('#conversation-inputs'),'Try again with #Alpha');assert(deniedRetry.hidden);await deniedRetry.handlers.click();assert.equal(readonlyRecovery.recoveryPosts.length,0);readonlyRecovery.ui.stop();
 
+  // A recording without words: why, in plain words, and one press asks again.
+  const wordless=(again,phase="preparation_unconfirmed")=>({id:"clip",phase,native_binding_current:true,sequence:1,voice:{audio_sha256:"c".repeat(64)},...(again?{voice_again:again}:{})});
+  const failedOnce={offered:true,why_not:null,asked:2,failure:{class:"network",exit_status:1}};
+  const clipOf=fixture=>{const list=fixture.nodes.get("#conversation-inputs");return {card:list.children[0],again:findButton(list,"Transcribe again"),status:()=>list.children[0].children[1].textContent};};
+  {
+    const options={loseRecovery:true,voiceAgain:{phase:"preparing",voice_again:{...failedOnce,offered:false,why_not:"preparing",asked:3}}};
+    const page=boot(false,false,options);page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();
+    const clip=clipOf(page);assert.equal(clip.again.hidden,false);
+    assert.equal(clip.status(),"Your recording is saved, but it was not sent: it has no words yet. The transcription service could not be reached.");
+    await clip.again.handlers.click();assert.match(clip.status(),/not confirmed. You can press again: it is not transcribed twice/);assert.equal(clip.again.hidden,false);
+    await clip.again.handlers.click();
+    const asked={id:"clip",binding:"fixture",audio_sha256:"c".repeat(64),asked:2};
+    assert.deepEqual(JSON.parse(JSON.stringify(page.recoveryPosts)),[asked,asked],"The page never raises the failure it asks for");
+    assert.equal(clip.status(),"Confirming transcript…");assert.equal(clip.again.hidden,true);await clip.again.handlers.click();assert.equal(page.recoveryPosts.length,2);
+    page.originals.set("clip",{...wordless(undefined,"accepted"),text:"The words"});await page.ui.refresh();
+    assert.equal(clip.again.hidden,true);assert.doesNotMatch(clip.status(),/no words/);
+    page.ui.stop();
+  }
+  for(const [again,said] of [[{offered:false,why_not:"held",asked:0,failure:null},/could not be transcribed\. Transcribing is on hold for now/],
+      [{offered:false,why_not:"original_missing",asked:0,failure:{class:"timeout",exit_status:null}},/^This recording was not sent: it has no words\. The transcription took too long\. Its audio is no longer on the server\. To send it, record it again/],
+      [{offered:false,why_not:"live_receipt_missing",asked:0,failure:null},/cannot be transcribed again/],
+      [{offered:false,why_not:"a_later_reason",asked:0,failure:{class:"a_later_class"}},/could not be transcribed\. It cannot be transcribed again now/],
+      [undefined,/^Recording saved; transcription unconfirmed/]]){
+    const page=boot();page.originals.set("clip",wordless(again));await page.ui.refresh();
+    const clip=clipOf(page);assert.match(clip.status(),said);assert.equal(clip.again.hidden,true);
+    await clip.again.handlers.click();assert.equal(page.recoveryPosts.length,0);page.ui.stop();
+  }
+  // The entry of a clip is the page's, or the one its receipt names; never another's.
+  for(const [shape,shown] of [[{native_binding_current:false},false],[{native_binding_current:undefined},false],
+      [{native_binding_current:undefined,entry_binding:["100",{chat_id:1,thread_id:null},1,"n"]},true],
+      [{native_binding_current:undefined,entry_binding:["100",{chat_id:1,thread_id:null},1,"other"]},false]]){
+    const page=boot(false,false,{inputEntryBinding:["100",{chat_id:1,thread_id:null},1,"n"]});
+    page.originals.set("clip",{...wordless(failedOnce),...shape});await page.ui.refresh();
+    assert.equal(clipOf(page).again.hidden,!shown);page.ui.stop();
+  }
+  // Said also for a recording meant for Claude Code: nobody received it yet.
+  {
+    const page=boot();page.originals.set("clip",{...wordless(failedOnce),target:"claude"});await page.ui.refresh();
+    const clip=clipOf(page);assert.match(clip.status(),/service could not be reached/);assert.equal(clip.again.hidden,false);
+    page.originals.set("clip",{...wordless({offered:false,why_not:"original_missing",asked:2,failure:null}),target:"claude"});await page.ui.refresh();assert.match(clip.status(),/record it again/);
+    page.originals.set("clip",{...wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"),target:"claude"});await page.ui.refresh();
+    assert.equal(clip.status(),"Confirming transcript…");page.ui.stop();
+  }
+  // Attempts keep their order, whichever read arrives last.
+  {
+    let answer;const options={holdAgain:new Promise(resolve=>{answer=resolve;}),voiceAgain:{phase:"preparing",voice_again:{...failedOnce,offered:false,why_not:"preparing",asked:3}}};
+    const page=boot(false,false,options);page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();const clip=clipOf(page);
+    const press=clip.again.handlers.click();await page.ui.refresh();answer();await press;
+    assert.equal(clip.status(),"Confirming transcript…","A read that began later saw the earlier failure");assert.equal(clip.again.hidden,true);
+    await page.ui.refresh();assert.equal(clip.status(),"Confirming transcript…");assert.equal(clip.again.hidden,true);
+    page.originals.set("clip",wordless({...failedOnce,asked:3,failure:{class:"quota",exit_status:1}}));await page.ui.refresh();
+    assert.match(clip.status(),/usage limit/);assert.equal(clip.again.hidden,false);
+    page.originals.set("clip",wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing"));await page.ui.refresh();
+    assert.match(clip.status(),/usage limit/,"A settled failure is past the preparation of its own attempt");page.ui.stop();
+  }
+  // Newer messages push it off the page: it is still followed until it settles.
+  {
+    const page=boot(),preparing=wordless({...failedOnce,offered:false,why_not:"preparing",asked:3},"preparing");
+    page.originals.set("clip",preparing);await page.ui.refresh();
+    for(let n=2;n<14;n++)page.originals.set("later-"+n,{id:"later-"+n,text:"Later "+n,phase:"accepted",sequence:n});
+    await page.ui.refresh();const list=page.nodes.get("#conversation-inputs"),card=list.children.find(box=>box.dataset.inputId==="clip");
+    assert.equal(card.children[1].textContent,"Confirming transcript…");
+    page.originals.set("clip",wordless({...failedOnce,asked:3}));await page.ui.refresh();
+    assert.match(card.children[1].textContent,/could not be reached/);const read=page.statusReads.length;
+    await page.ui.refresh();assert.equal(page.statusReads.length,read,"A settled one is not read again");
+    assert.equal(page.recoveryPosts.length,0,"Following it asks for nothing");page.ui.stop();
+  }
+  // Offered in the list, refused when asked: the reason shows and nothing was used up.
+  {
+    const page=boot(false,false,{voiceAgain:{voice_again:{...failedOnce,offered:false,why_not:"owner_unreadable"}}});
+    page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();const clip=clipOf(page);
+    await clip.again.handlers.click();assert.match(clip.status(),/cannot take it right now/);assert.equal(clip.again.hidden,true);
+    page.originals.set("clip",wordless(failedOnce));await page.ui.refresh();assert.equal(clip.again.hidden,false);page.ui.stop();
+    const reader=boot(true);reader.originals.set("clip",wordless(failedOnce));await reader.ui.refresh();
+    assert.equal(clipOf(reader).again.hidden,true);reader.ui.stop();
+  }
+
   const release=sending.holdPost(); draft.value="Next message";
   const pending=form.handlers.submit({preventDefault(){}});
   await Promise.resolve(); assert(sending.posting());
@@ -2472,6 +2610,8 @@ function boot(readOnly=false,standalone=false,options={}) {
       "conversation.js":["const known=instructions.get(id);",
         "const statusOf=route=>gatewayClient().status(instructions.get(route?.instruction),route);",
         "const route={instruction:value.instruction,phase:value.portable_phase};",
+        'box.children[2].textContent=portableDeliveryText(item.portable_phase)??"";',
+        /^const phaseText = value => .* telegramText\(value\) \?\? portableDeliveryText\(writtenOf\(value\.id\)\?\.portable_phase\) \?\? retainedText\(value\.phase\) :/,
         /^if\(value\.routing && \(!card\.value\.routing \|\| \(value\.routing\.phase==="accepted" && /,
         /^else if\(card\.value\.routing\.phase==="accepted"\)value=/],
     };

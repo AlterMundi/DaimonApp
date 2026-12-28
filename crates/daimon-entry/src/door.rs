@@ -20,12 +20,13 @@ use std::time::Duration;
 
 use daimon_core::contract::TopicGoalChange;
 use daimon_core::host::HostHandle;
+use daimon_core::ids::ConversationId;
 use daimon_core::model::HumanParent;
 use daimon_engine_flag::{ConversationKey, Engine, request_content};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, Flag, ingress, now};
+use crate::{Config, Flag, call, ingress, now};
 
 /// A request's text is at most 16,000 bytes in the old engine.
 const REQUEST_LIMIT: u64 = 256 * 1024;
@@ -114,7 +115,7 @@ pub(crate) fn serve(
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || {
             let answer = match exchange(&stream, &handle, &config, &flag) {
-                Ok(original) => json!({ "accepted": original }),
+                Ok(answer) => answer,
                 Err(why) => json!({ "refused": why }),
             };
             let _ = writeln!(&stream, "{answer}");
@@ -156,7 +157,7 @@ fn exchange(
     handle: &HostHandle,
     config: &Config,
     flag: &Flag,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     admit_peer(
         rustix::net::sockopt::socket_peercred(stream)
             .ok()
@@ -169,8 +170,41 @@ fn exchange(
     BufReader::new(stream.take(REQUEST_LIMIT))
         .read_line(&mut line)
         .map_err(|_| "the request did not arrive whole")?;
+    if let Ok(asked) = serde_json::from_str::<TakesWork>(&line) {
+        let takes = takes_work(handle, config, flag, &asked.takes_work)?;
+        return Ok(json!({ "takes_work": takes }));
+    }
     let request = read(&line)?;
-    take(handle, config, flag, &request)
+    take(handle, config, flag, &request).map(|original| json!({ "accepted": original }))
+}
+
+/// The old engine asks, before it pays for something this conversation would
+/// receive, whether work is taken now. Nothing is admitted or recorded.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TakesWork {
+    takes_work: String,
+}
+
+/// No while the human's Stop holds the conversation, an earlier item waits in
+/// its journal (it may be a Stop) or it is being moved.
+fn takes_work(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    conversation: &str,
+) -> Result<bool, String> {
+    if conversation != config.conversation.id {
+        return Err("the question is not for this conversation".into());
+    }
+    let key = ConversationKey::new(conversation);
+    let _admission = match flag.with(|s| s.try_direct(&key, Engine::New, now())) {
+        Some(Ok(Some(id))) => Admission(flag, id),
+        Some(Ok(None)) => return Ok(false),
+        _ => return Err("the ledger cannot be read now".into()),
+    };
+    let id = ConversationId::new(conversation);
+    call(handle, move |core, _| !core.stopped(&id)).ok_or("the core did not answer".into())
 }
 
 /// Takes a request the ledger holds for this conversation, from the door or
@@ -648,6 +682,50 @@ mod tests {
         // No admission is left: a handover reaches rest.
         let move_ = dir.ledger(|s| s.begin(&home, Engine::Old, now(), lease));
         dir.ledger(|s| s.at_rest(&move_.id, now()));
+        entry.end();
+    }
+
+    /// Whether work is taken is the core's to say: its own Stop, what waits in
+    /// the journal and a handover say no, and the question leaves nothing.
+    #[test]
+    fn a_stopped_conversation_says_that_it_takes_no_work() {
+        use daimon_engine_flag::{EntryPoint, IngressKind};
+        let dir = Dir::new("takes");
+        let entry = Entry::start(&dir);
+        let home = ConversationKey::new("100:8");
+        let takes = || entry.ask(&json!({"takes_work": "100:8"}));
+        assert_eq!(takes(), json!({"takes_work": true}));
+        assert!(entry.ask(&json!({"takes_work": "100:9"}))["refused"].is_string());
+        crate::call(&entry.handle, |core, now| {
+            let by = Author::Human {
+                id: daimon_core::ids::HumanId::new("100"),
+            };
+            core.stop(now, &ConversationId::new("100:8"), &by)
+        })
+        .unwrap_or_else(|| panic!("host"))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(takes(), json!({"takes_work": false}));
+        crate::call(&entry.handle, |core, now| {
+            core.resume(now, &ConversationId::new("100:8"))
+        })
+        .unwrap_or_else(|| panic!("host"))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(takes(), json!({"takes_work": true}));
+        let (web, stop) = (EntryPoint::Web, IngressKind::Control);
+        let op = json!({"op": "stop"});
+        dir.ledger(|s| s.admit(&home, Engine::Old, web, stop, "stop", &op, 2));
+        assert_eq!(
+            takes(),
+            json!({"takes_work": false}),
+            "it waits in the journal"
+        );
+        let waiting = dir.ledger(|s| s.claim_conversation(Engine::New, &home, 3, 50));
+        dir.ledger(|s| s.ack(Engine::New, waiting[0].seq));
+        assert_eq!(takes(), json!({"takes_work": true}));
+        let move_ = dir.ledger(|s| s.begin(&home, Engine::Old, now(), now() + 60_000));
+        assert_eq!(takes(), json!({"takes_work": false}), "it is being moved");
+        dir.ledger(|s| s.at_rest(&move_.id, now()));
+        assert!(entry.observe().originals.is_empty());
         entry.end();
     }
 
