@@ -622,7 +622,10 @@ class SeatProxyTest(unittest.TestCase):
         stored = b""
         for path in self.root.rglob("*"):
             if path.is_file() and "config" not in path.parts:
-                stored += path.read_bytes()
+                try:
+                    stored += path.read_bytes()
+                except FileNotFoundError:
+                    pass  # SQLite removed its journal between the listing and the read.
         self.assertNotIn(b"BODY-A-PRIVATE-MARKER", stored)
         self.assertNotIn(b"BODY-B-MARKER", stored)
         # (3) the same native session ID from two bodies is two leases, never one.

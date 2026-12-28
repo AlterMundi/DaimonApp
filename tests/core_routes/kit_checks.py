@@ -825,11 +825,22 @@ def k9():
                              ('copied', 'body of another harness')):
             assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
         assert str(root) not in json.dumps(report), f'a reason repeats a path: {got}'
-        kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
+        kept = [p for p, text in file_texts([*state.rglob('*'), root / 'stderr']) if TOKEN in text]
         assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def file_texts(paths):
+    """What each of these files has. A live harness replaces its files: one that
+    is gone between the listing and the read is skipped, and only that."""
+    for p in paths:
+        try:
+            if p.is_file():
+                yield p, p.read_text(errors='replace')
+        except FileNotFoundError:
+            pass
 
 
 def claude_own(root, *places):
@@ -880,7 +891,7 @@ def k72():
                         got = states(state)
                         assert got['elsewhere'] == 'not_selected' and {n for n, s in got.items() if s == 'left_out'} == {
                             'exposed', 'secretless', 'stuck', 'gone'}, got
-                    kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
+                    kept = [p for p, text in file_texts([*state.rglob('*'), root / 'stderr']) if TOKEN in text]
                     assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
                     # The secret goes away: the next start leaves its servers out.
                     (root / 'token').rename(root / 'taken')
@@ -3492,9 +3503,9 @@ def k77():
 
             def seen(words='In the gap'):
                 """What the harness keeps that has these words."""
-                return [(p.name, line) for p in sorted(state.rglob('*'))
-                        if p.is_file() and not p.name.startswith('adapter-')
-                        for line in p.read_text(errors='replace').splitlines() if words in line]
+                return [(p.name, line) for p, text in file_texts(sorted(state.rglob('*')))
+                        if not p.name.startswith('adapter-')
+                        for line in text.splitlines() if words in line]
 
             def told_first(text):
                 """The prompt with this text says what was before it, and who
@@ -3606,8 +3617,7 @@ fi
         native.chmod(0o755)
 
         def sleepers():
-            lines = [p.read_bytes() for p in pathlib.Path('/proc').glob('[0-9]*/cmdline') if p.parent.exists()]
-            return sum(line == f'sh\0{sleeper}\0'.encode() for line in lines)
+            return sum(line == f'sh\0{sleeper}\0' for _, line in file_texts(pathlib.Path('/proc').glob('[0-9]*/cmdline')))
         try:
             a = Worker(route, str(state), 'h', ['--native', str(native)])
             workers.append(a)

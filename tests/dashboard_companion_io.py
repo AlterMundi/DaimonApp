@@ -1,5 +1,6 @@
 """Explicit device grants through actual private files, HTTP and speech cache."""
 import copy
+from contextlib import closing
 import asyncio
 import threading
 import httpx
@@ -1199,6 +1200,9 @@ class CaptureRetention(unittest.TestCase):
         self.value = {'id':self.ident,'text':'Committed words','phase':'preparing',
             'voice':{'audio_sha256':digest,'transcription':{'audio_sha256':digest,
                 'capture_id':self.ident,'committed_at':'2026-10-18T00:00:00Z'}}}
+        with closing(sqlite3.connect(self.provider.receiver['db_path'])) as db:
+            db.execute('CREATE TABLE conversation_inputs(id TEXT,phase TEXT,doc TEXT)')
+            db.execute('INSERT INTO conversation_inputs VALUES(?,?,?)',(self.ident,'preparing',json.dumps(self.value)));db.commit()
     def tearDown(self):self.temp.cleanup()
     def test_confirmed_clip_removed_but_text_and_identity_survive(self):
         original = copy.deepcopy(self.value)
