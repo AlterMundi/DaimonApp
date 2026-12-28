@@ -413,6 +413,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     @app.get('/api/interaction/events')
     async def interaction_events(request: Request):
         session = await authorize_async(request)
+        from starlette.concurrency import run_in_threadpool
         from .live import changes
         paths = [Path(provider.receiver['db_path'])]
         if config.get('activity_state_dir'):
@@ -423,23 +424,42 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if alert_subscribe:
             subscriptions['alerts'] = alert_subscribe
         async def stream():
-            checked = time.monotonic()
-            async for changed in changes(paths, subscriptions=subscriptions):
-                if await request.is_disconnected():
-                    break
-                try:
-                    if time.monotonic() - checked >= 15 or time.time() >= session['expires']:
-                        current = await authorize_async(request)
-                        checked = time.monotonic()
-                        if current['human'] != session['human']:
-                            break
-                except HTTPException:
-                    yield 'event: expired\ndata: {}\n\n'
-                    break
-                if changed:
-                    yield f'data: {json.dumps({"changes": sorted(changed)})}\n\n'
-                else:
-                    yield ': keepalive\n\n'
+            checked, commits, newest = time.monotonic(), None, None
+            look = provider.stream_look() if hasattr(provider, 'stream_look') else None
+            try:
+                async for changed in changes(paths, subscriptions=subscriptions):
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        if time.monotonic() - checked >= 15 or time.time() >= session['expires']:
+                            current = await authorize_async(request)
+                            checked = time.monotonic()
+                            if current['human'] != session['human']:
+                                break
+                    except HTTPException:
+                        yield 'event: expired\ndata: {}\n\n'
+                        break
+                    if look:
+                        # Only a notice that names the stream has something of it
+                        # to follow. A commit can show after the notice of its
+                        # write: a heartbeat that finds one tells it then.
+                        try:
+                            seen, latest = await run_in_threadpool(look)
+                        except (sqlite3.Error, OSError):
+                            pass  # The next heartbeat looks again.
+                        else:
+                            if seen != commits:
+                                changed.add('conversation')
+                            if latest != newest:
+                                changed.add('stream')
+                            commits, newest = seen, latest
+                    if changed:
+                        yield f'data: {json.dumps({"changes": sorted(changed)})}\n\n'
+                    else:
+                        yield ': keepalive\n\n'
+            finally:
+                if look:
+                    look.close()
         return StreamingResponse(stream(), media_type='text/event-stream',
             headers={'Cache-Control':'no-store', 'X-Accel-Buffering':'no'})
 
