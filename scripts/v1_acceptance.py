@@ -20,10 +20,11 @@ requires, unless SKIPS says why not.
       the catalog alone: every table line well formed, every named file
       present and the case written in it, each status the one its cells give.
       With --base-ref, also compared with that revision's catalog (compare()).
-  python3 -B scripts/v1_acceptance.py --ran RAN... [--not-run SUITE,...] [--record OUT]
+  python3 -B scripts/v1_acceptance.py --ran RAN... [--without-text] [--record OUT]
       and every named case passed in this run: RAN are the files of
-      scripts/v1_ran.py, written from the runners' own output. --not-run
-      names suites whose job did not run (skipped by the path filter).
+      scripts/v1_ran.py, written from the runners' own output. With
+      --without-text, the suites of the jobs that only a change to `text`
+      runs are not asked for: text_suites() reads them from the workflow.
       --record writes this commit's acceptance record, only when nothing was
       skipped and nothing failed.
   python3 -B scripts/v1_acceptance.py --release COMMIT [--bin DIR]
@@ -42,6 +43,9 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CATALOG = ROOT / 'docs' / 'ecosystem-capability-catalog.md'
+WORKFLOW = ROOT / '.github' / 'workflows' / 'ci.yml'
+# The whole condition of a job that runs only when a change touches `text`.
+TEXT_JOB = "    if: needs.scope.outputs.text == 'true'"
 CLASSES = {'keep', 'drop', 'transition', 'doubt', 'next-stage', 'out-of-scope'}
 BASES = {'N', 'R', 'P'}
 GATES = {'core', 'ecosystem'}
@@ -285,6 +289,16 @@ def on_production(path, case, sources):
     if starts(text, path.rsplit('/', 1)[0]):
         return True
     return f'{path} target/debug/daimon-entry ' in source('.github/workflows/ci.yml')
+
+
+def text_suites(workflow):
+    """The suites this workflow records only in jobs that a change to `text`
+    runs (TEXT_JOB). A suite another job records too is always asked for."""
+    conditioned, always = set(), set()
+    for job in re.split(r'(?m)^  (?=[\w-]+:$)', workflow.split('\njobs:\n', 1)[1]):
+        suites = re.findall(r'(?m)^[^#\n]*scripts/v1_ran\.py "[^"]+" (\w+)', job)
+        (conditioned if TEXT_JOB in job.splitlines() else always).update(suites)
+    return conditioned - always
 
 
 def check(ran=None, not_run=(), text=None):
@@ -573,7 +587,7 @@ def main():
         except (ValueError, OSError, subprocess.CalledProcessError) as e:
             sys.exit(f'not releasable: {e}')
         return
-    not_run = {s for s in (option('--not-run') or '').split(',') if s}
+    not_run = text_suites(WORKFLOW.read_text()) if '--without-text' in args else ()
     base, out = option('--base-ref'), option('--record')
     ran = None
     if '--ran' in args:

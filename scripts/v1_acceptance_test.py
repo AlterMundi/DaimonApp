@@ -3,6 +3,7 @@
 its recorder (scripts/v1_ran.py): each rule fails when it is broken."""
 import json
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -276,6 +277,35 @@ class Base(unittest.TestCase):
         self.assertEqual(gate.compare(old, row(TEST) + '\n' + row(rid='r2')), [])
         for lost in (row(), row(TEST, cls='drop'), row(TEST, rid='r2')):
             self.assertTrue(gate.compare(old, lost))
+
+
+class TextSuites(unittest.TestCase):
+    """What a change that does not touch `text` is not asked for."""
+    JOBS = ("on: x\njobs:\n  scope:\n    runs-on: x\n"
+            "  text-io-a:\n    needs: scope\n    if: needs.scope.outputs.text == 'true'\n    steps:\n"
+            '      - run: a 2>&1 | python3 -B scripts/v1_ran.py "$T/a.txt" j_a\n'
+            '      - run: b 2>&1 | python3 -B scripts/v1_ran.py "$T/a.txt" both\n'
+            "  core:\n    steps:\n"
+            '      - run: b 2>&1 | python3 -B scripts/v1_ran.py "$T/c.txt" both\n'
+            '      - run: c 2>&1 | python3 -B scripts/v1_ran.py "$T/c.txt" j_c\n')
+
+    def test_only_what_no_other_job_records_is_left_out(self):
+        self.assertEqual(gate.text_suites(self.JOBS), {'j_a'})
+
+    def test_another_condition_leaves_nothing_out(self):
+        for other in ("needs.scope.outputs.text == 'true' && x", "needs.scope.outputs.audio == 'true'", 'always()'):
+            self.assertEqual(gate.text_suites(self.JOBS.replace("needs.scope.outputs.text == 'true'", other)), set())
+
+    def test_a_suite_added_to_a_text_job_is_left_out_by_itself(self):
+        found = gate.text_suites(gate.WORKFLOW.read_text())
+        self.assertIn('j_stop_all', found)
+        self.assertFalse(found & {'cargo', 'conformance', 'journeys', 'claude_checks', 'pool_checks', 'dashboard_alerts_io'})
+
+    def test_the_gate_waits_for_every_job_that_records(self):
+        text = gate.WORKFLOW.read_text()
+        jobs = {j.split(':', 1)[0]: j for j in re.split(r'(?m)^  (?=[\w-]+:$)', text.split('\njobs:\n', 1)[1])}
+        needs = set(re.search(r'(?m)^    needs: \[(.+)\]$', jobs['v1-acceptance'])[1].split(', '))
+        self.assertLessEqual({n for n, j in jobs.items() if 'scripts/v1_ran.py "' in j}, needs)
 
 
 class Record(unittest.TestCase):

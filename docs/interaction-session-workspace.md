@@ -70,8 +70,9 @@ message and status keeps it closed. A new message or a changed status can show
 a new notice. The message's own status check remains available in the history.
 Dismissing the notice does not send or withdraw the message.
 
-The authorized inventory retains all owned sessions within the existing128-session
-bound. The rail shows sessions active within24hours, with fresh running/tool/active-
+The authorized inventory retains all owned sessions within the existing 512-session
+bound. What Gateway says is running never refuses the list: broken, its rows say
+that their state is unknown. The rail shows sessions active within24hours, with fresh running/tool/active-
 goal sessions first, then recent conversation activity. A fresh currently working
 session counts as active now even if its last conversational message is older.
 An old hidden row does not clear an explicit pin, recording or draft. Observer

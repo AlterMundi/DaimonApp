@@ -532,5 +532,79 @@ if(require.main===module)(async()=>{
     assert.deepEqual(rendered(v).map(r=>r[1]),['Question in core','Core answer stays visible']);
     assert.equal(v.timeline.hidden,true,'History view remains open after state read failure');
   }
+  // What this view tells the page, to read again without a notice: only while
+  // the open Topic (of either engine) waits, or after a read that failed.
+  for(const engine of ['old','new']){
+    const c=journal(),topic='b',at=ms=>new Date(Date.now()+ms).toISOString();
+    let fail,ended=0;const serve=server(c.events);
+    const v=boot({portableDeliveryText:label,onRead:()=>{ended++;},streamPages:route=>{if(fail)throw fail;return serve(route);}});
+    const add=(...args)=>{c.add(...args);c.events.at(-1).at=at(0);};
+    const told=()=>{const {reading,failed,waiting}=v.control.standing();return [reading,failed,waiting];};
+    const read=async()=>{await v.control.refresh('binding');await settle();return told();};
+    assert.deepEqual(await read(),[false,false,false]);assert(ended>0,'The end of a read is told');
+    v.byText('Busy work').click();await settle();
+    const phase=(value,doc={})=>engine==='new'
+      ?add(topic,'status','core_originals','o-1:'+value,null,{input_id:'o-1',phase:value,local_turn:'t-1',...doc})
+      :add(topic,'status','interaction_instructions','i-1:'+value,null,{input_id:'o-1',instruction:'i-1',phase:value,local_turn:'t-1'});
+    const turn=status=>add(topic,'status',engine==='new'?'core_turns':'turns','t-1:'+status,null,{local_turn:'t-1',status});
+    add(topic,'original',engine==='new'?'core_originals':'interaction_sources','o-1','Are you there?',{channel:'telegram:9',role:'human',input_id:'o-1'});
+    phase('queued');assert.deepEqual(await read(),[false,false,true],engine+': a queued message waits');
+    phase('accepted');turn('running');assert.deepEqual(await read(),[false,false,true],engine+': one being answered waits');
+    fail=new TypeError('Synthetic lost read');assert.deepEqual(await read(),[false,true,true],engine+': a lost read is told');
+    fail=undefined;v.advance(31*60000);assert.deepEqual(await read(),[false,false,false],engine+': not for ever');v.advance(-31*60000);
+    assert.deepEqual(await read(),[false,false,true]);
+    v.byLabel('Back to the conversation').click();assert.deepEqual(told(),[false,false,false],'Another Topic is not what the person looks at');
+    v.byText('Busy work').click();await settle();assert.equal(told()[2],true);
+    const kept=c.events.length;
+    turn(engine==='new'?'interrupted':'cancelled');assert.deepEqual(await read(),[false,false,false],engine+': a stopped one is over');
+    c.events.length=kept;v.control.reset();
+    const w=boot({portableDeliveryText:label,streamPages:server(c.events)});
+    await w.control.refresh('binding');w.byText('Busy work').click();await settle();assert.equal(w.control.standing().waiting,true);
+    turn('failed');await w.control.refresh('binding');await settle();assert.equal(w.control.standing().waiting,false,engine+': a failed one is over');
+    c.events.length=kept;
+    const x=boot({portableDeliveryText:label,streamPages:server(c.events)});
+    await x.control.refresh('binding');x.byText('Busy work').click();await settle();assert.equal(x.control.standing().waiting,true);
+    add(topic,'reply',engine==='new'?'core_deliveries':'interaction_native_messages','d-1','Here',{kind:'answer',local_turn:'t-1',delivery:'d-1'});
+    phase(engine==='new'?'answered':'accepted',{published:true});turn('completed');
+    await x.control.refresh('binding');await settle();assert.equal(x.control.standing().waiting,false,engine+': an answered one is over');
+    // The only read after the notice of the answer is lost: read again, it is shown.
+    c.events.length=kept;fail=undefined;let plan;
+    const y=boot({portableDeliveryText:label,onRead:()=>plan?.settled(),streamPages:route=>{if(fail)throw fail;return serve(route);}});
+    plan=y.live.rereader({read:()=>y.control.refresh('binding'),standing:()=>y.control.standing(),hidden:()=>false});
+    await y.control.refresh('binding');y.byText('Busy work').click();await settle();
+    add(topic,'reply',engine==='new'?'core_deliveries':'interaction_native_messages','d-1','Here I am',{kind:'answer',local_turn:'t-1',delivery:'d-1'});
+    phase(engine==='new'?'answered':'accepted',{published:true});turn('completed');
+    const said=()=>rendered(y).some(row=>row[1]==='Here I am');
+    fail=new TypeError('Synthetic lost read');await y.control.refresh('binding');await settle();assert.equal(said(),false);
+    fail=undefined;y.advance(1000);await settle();assert.equal(said(),true,engine+': a lost read of a Topic is read again');
+    const quiet=y.reads.length;y.advance(60000);await settle();assert.equal(y.reads.length,quiet,'And nothing more once answered');
+    // What the person looks at decides, also when nothing is read for it:
+    // opening a waiting Topic plans, leaving it plans nothing.
+    c.events.length=kept;let views;
+    const z=boot({portableDeliveryText:label,onRead:()=>views?.settled(),streamPages:serve});
+    views=z.live.rereader({read:()=>z.control.refresh('binding'),standing:()=>z.control.standing(),hidden:()=>false});
+    await z.control.refresh('binding');await settle();
+    let reads=z.reads.length;const later=async()=>{z.advance(10000);await settle();const more=z.reads.length-reads;reads=z.reads.length;return more;};
+    assert.equal(await later(),0,engine+': the general conversation does not wait for a Topic');
+    z.byText('Busy work').click();await settle();assert.equal(z.reads.length,reads,'Opened from memory');
+    assert(await later()>0,engine+': an opened Topic that waits is read again');
+    z.byLabel('Back to the conversation').click();await settle();assert.equal(await later(),0,engine+': one left is not');
+    // The list of sessions failing is a lost read too; a refusal is an answer.
+    x.failWorkspace(true);await x.control.refresh('binding');await settle();assert.equal(x.control.standing().failed,true);
+    x.failWorkspace(false);await x.control.refresh('binding');await settle();assert.equal(x.control.standing().failed,false);
+  }
+  // A list that failed while a history was under way is read again although
+  // the person leaves before that history comes.
+  {
+    let plan;const v=boot({onRead:()=>plan?.settled()});
+    plan=v.live.rereader({read:()=>v.control.refresh('binding'),standing:()=>v.control.standing(),hidden:()=>false});
+    await v.control.refresh('binding');await settle();
+    const release=v.holdHistory();v.byText('Busy work').click();await settle();
+    v.failWorkspace(true);await v.control.refresh('binding');await settle();
+    assert.deepEqual([v.control.standing().reading,v.control.standing().failed],[true,true]);
+    v.byLabel('Back to the conversation').click();await settle();release({});await settle();
+    v.failWorkspace(false);const reads=v.reads.length;v.advance(1000);await settle();
+    assert(v.reads.length>reads,'The lost list is read again after Back');assert.equal(v.control.standing().failed,false);
+  }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});

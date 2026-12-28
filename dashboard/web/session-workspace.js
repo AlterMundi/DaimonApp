@@ -20,7 +20,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},onEntry=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},onEntry=()=>{},onRead=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -234,7 +234,7 @@
     }
     function pinSource(source){return setPin(sourceRow(source));}
     function leave(){historyEpoch++;historyBusy=false;view.hidden=true;timeline.hidden=false;clearHistory();renderSelection();}
-    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;followLatest=true;historyStatus.textContent='';retryHistory.hidden=true;}
+    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;followLatest=true;historyStatus.textContent='';retryHistory.hidden=true;historyFailed=false;tell();}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
@@ -307,7 +307,7 @@
       renderSelection();syncAudio();
     }
     function resetBinding(next){
-      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();entryTold=undefined;loadReviewed();restoreChecked=false;
+      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;loadReviewed();restoreChecked=false;
       // A saved selection holds the input until the sessions are read, or until
       // the person picks another destination. It is read only here: after that
       // the choices of this view count, whatever the storage says.
@@ -316,6 +316,28 @@
       allowed=false;complete=false;shell.hidden=false;toolbar.hidden=hosted||!selected();status.textContent='';retryStatus.hidden=true;onReady(false);onTarget();
     }
     let refreshFlight;
+    // How this view's own reads are, for the page to read again by itself
+    // (InteractionLive.rereader); onRead says that one ended.
+    let listFailed=false,historyFailed=false,entryItems=[];
+    const lost=error=>window.InteractionLive?.lost(error)??false,waits=at=>window.InteractionLive?.waits(at)??false;
+    let telling=false;
+    // Also what the person looks at decides which reads matter: said once the
+    // change is whole, whether or not anything is read for it.
+    function tell(){
+      if(telling)return;telling=true;
+      Promise.resolve().then(()=>{telling=false;onRead();});
+    }
+    const follow=()=>stream.follow().then(tell);
+    const unanswered=item=>item.role==='user'&&(item.receipt==='working'||item.receipt==='received')
+      &&item.phase!=='taken'&&item.phase!=='carried'&&waits(item.timestamp);
+    function standing(){
+      const topic=allowed&&expanded&&!expanded.is_entry&&!technical?expanded:undefined,streamed=!!topic&&streamTopic===topic.id;
+      return {reading:loading||historyBusy||!!stream?.reading,
+        failed:listFailed||lost(stream?.failure)||!!topic&&!streamed&&historyFailed,
+        waiting:allowed&&(entryItems.some(unanswered)||!!topic&&([...localSubmissions.values()].some(item=>waits(item.at))
+          ||(streamed?stream.thread(topic.id).some(unanswered)
+            :[...entries.children].some(box=>box.dataset.pending&&box.dataset.role==='user'&&waits(box.dataset.timestamp)))))};
+    }
     function refresh(nextBinding){
       if(binding!==nextBinding)resetBinding(nextBinding);
       if(loading)return refreshFlight;
@@ -328,7 +350,7 @@
       try{
         const value=await api('interaction/sessions');if(owned!==epoch)return;
         if(value.schema!=='daimon.session-workspace/v1'||!Array.isArray(value.sessions))throw Error('Session workspace unavailable');
-        clearStatusFailure();observedAt=Number.isFinite(value.observed_at)&&value.observed_at>0?value.observed_at:Date.now()/1000;
+        clearStatusFailure();listFailed=false;observedAt=Number.isFinite(value.observed_at)&&value.observed_at>0?value.observed_at:Date.now()/1000;
         inventory=new Map(value.sessions.map(row=>[row.id,row.is_entry?{...row,title:typeof daimonName==='string'&&daimonName.trim()?daimonName.trim():'Daimon'}:row]));complete=value.truncated!==true;allowed=true;shell.hidden=false;toolbar.hidden=hosted;status.textContent='';retryStatus.hidden=true;if(docked&&!railFolded&&rail.hidden)setRail(true);
         // Never silently redirect a selected target after grant/binding loss.
         if(restoreChecked)for(const selection of [pin,expanded].filter(value=>value&&!value.is_entry)){
@@ -358,8 +380,8 @@
         if(owned!==epoch)return;
         if(error.status===403||error.status===401){
           revoke();
-        }else observeStatusFailure();
-      }finally{if(owned===epoch)loading=false;}
+        }else {observeStatusFailure();listFailed=lost(error);}
+      }finally{if(owned===epoch){loading=false;tell();}}
     }
     async function selectHostedTopic(room,nextBinding,maySelect=()=>true){
       if(!hosted||!nextBinding||!maySelect())return null;
@@ -407,7 +429,7 @@
       }};
     }
     function revoke(){
-      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();entryTold=undefined;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
+      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;stream?.reset();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
       shell.hidden=false;rail.hidden=true;toolbar.hidden=hosted||!selected();
       status.textContent=selected()?'Session workspace access is unavailable. Return the input to the conversation, or restore access.':'';
       onReady(false);
@@ -418,7 +440,7 @@
     }
     function observeSubmission(reference){
       if(!matchesDestination(reference))return;
-      if(streamTopic===expanded.id){void stream.follow();return;}
+      if(streamTopic===expanded.id){void follow();return;}
       if(historyBusy){refreshAfterRead=true;return;}
       void history(activeHistory?'after':undefined);
     }
@@ -426,7 +448,7 @@
       const streamed=streamTopic===expanded?.id;
       if(!matchesDestination(reference)||!streamed&&!activeHistory?.linksInputIds||technical||!text.trim())return;
       if(localSubmissions.size>=8)return;
-      const item={id:'original:'+id,input_id:id,kind:'message',role:'user',text,pending:true,local:true};
+      const item={id:'original:'+id,input_id:id,kind:'message',role:'user',text,pending:true,local:true,at:Date.now()};
       localSubmissions.set(id,item);
       if(streamed)renderStream();else appendItem(item);
       followLatest=true;entries.scrollTop=entries.scrollHeight;
@@ -626,8 +648,9 @@
         void stream.initial().then(ready=>{
           if(ready)void stream.backfill();
           else if(expanded&&!expanded.is_entry&&!view.hidden&&!technical&&!activeHistory&&!historyBusy){streamTopic=undefined;void history();}
+          tell();
         });
-      }else if(stream.state==='ready')void stream.follow();
+      }else if(stream.state==='ready')void follow();
     }
     // The integrating conversation keeps its own timeline: it is told what the
     // new core wrote there, when the newest of it or how far back it goes changes.
@@ -638,7 +661,7 @@
       if(id?stream?.state!=='ready'||changed.size&&!changed.has(id):!complete)return;
       const items=id?stream.core(id,STREAM_MAX):[],told=JSON.stringify(items);
       if(told===entryTold)return;
-      entryTold=told;onEntry(items);
+      entryTold=told;entryItems=items;onEntry(items);
     }
     stream?.subscribe(tellEntry);
     let streamQueued=false;
@@ -700,7 +723,7 @@
       else if(followLatest&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
       else if(anchor&&anchor.parentNode===entries)entries.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
       historyScrollTop=entries.scrollTop;
-      onReady(true);
+      onReady(true);tell();
     }
     // Earlier and later windows come from memory; only a topic whose earlier
     // events are not in this page yet reads earlier stream pages.
@@ -815,7 +838,7 @@
         if(direction==='before')entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
         else if(!direction)openAtLatest();
         else if(direction==='after'&&followLatest)entries.scrollTop=entries.scrollHeight;
-        historyScrollTop=entries.scrollTop;
+        historyScrollTop=entries.scrollTop;historyFailed=false;
         onReady(true);
       }catch(error){
         if(owned===historyEpoch){
@@ -823,7 +846,7 @@
           else {
             if(error.status===409)clearHistory();
             if(error.status===409&&!recovered)return history(undefined,true);
-            retryDirection=error.status===409?undefined:direction;
+            historyFailed=lost(error);retryDirection=error.status===409?undefined:direction;
             historyStatus.textContent=error.status===409
               ? say('This conversation changed. Retry reading to refresh.','Esta conversación cambió. Volvé a leer para actualizar.')
               : entries.children.length
@@ -837,6 +860,7 @@
         if(owned===historyEpoch){
           historyBusy=false;
           if(refreshAfterRead){refreshAfterRead=false;void history(activeHistory?'after':undefined);}
+          tell();
         }
       }
     }
@@ -859,7 +883,7 @@
       if(row?.destination?.revision===current.destination?.revision &&
           row?.destination?.source===current.destination?.source)return row?.runtime;
     }
-    return {refresh,syncListen,selectHostedTopic,hostedRoom,readHostedResult,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
+    return {refresh,standing,syncListen,selectHostedTopic,hostedRoom,readHostedResult,observeSubmission,previewSubmission,settlePreview,capture,syncAudio,pinState,pinSource,audioScope,runtime,reset:()=>resetBinding(undefined),get active(){return allowed;},
       canSend(){const value=selected();if(!value||value.is_entry)return true;const row=inventory.get(value.id);return !!(allowed&&value.destination&&row?.destination?.source===value.destination.source&&row.destination.revision===value.destination.revision);}};
   }
   window.SessionWorkspace={mount};
