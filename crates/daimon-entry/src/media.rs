@@ -859,23 +859,28 @@ pub(crate) fn owner_secret(path: &Path, what: &str) -> Result<String, String> {
 /// one that is done with a file given as is, with speech, or with nothing.
 /// Not a file downloaded and not yet decided (that entry gives up a document
 /// it has the bytes of, and downloads sound again under its old limit), one
-/// being written down, one kept for the session, nor one that cannot be read.
-pub(crate) fn earlier_reads(receipt: &Path) -> bool {
-    match step(receipt) {
-        Ok(Some(Step::Done(Got::File(file)))) => file.kept_at.is_none(),
-        Ok(Some(Step::Done(Got::Speech(_, file)))) => file.is_none_or(|f| f.kept_at.is_none()),
-        Ok(None | Some(Step::Asked | Step::Done(Got::Nothing(_)))) => true,
-        Ok(Some(
-            Step::Kept(_) | Step::AskedWith(_) | Step::Done(Got::Kept { .. } | Got::Unkept { .. }),
-        ))
-        | Err(_) => false,
-    }
+/// being written down, nor one kept for the session. An error where the
+/// receipt cannot be read: that is not known, and no answer of either.
+pub(crate) fn earlier_reads(receipt: &Path) -> Result<bool, String> {
+    Ok(
+        match step(receipt).map_err(|e| format!("{}: {e}", receipt.display()))? {
+            Some(Step::Done(Got::File(file))) => file.kept_at.is_none(),
+            Some(Step::Done(Got::Speech(_, file))) => file.is_none_or(|f| f.kept_at.is_none()),
+            None | Some(Step::Asked | Step::Done(Got::Nothing(_))) => true,
+            Some(
+                Step::Kept(_)
+                | Step::AskedWith(_)
+                | Step::Done(Got::Kept { .. } | Got::Unkept { .. }),
+            ) => false,
+        },
+    )
 }
 
 /// Whether an entry before #1844 finds this item finished in its receipt:
 /// done with a file given as is, with speech, or with nothing.
-pub(crate) fn earlier_finished(receipt: &Path) -> bool {
-    matches!(step(receipt), Ok(Some(Step::Done(_)))) && earlier_reads(receipt)
+pub(crate) fn earlier_finished(receipt: &Path) -> Result<bool, String> {
+    let done = matches!(step(receipt), Ok(Some(Step::Done(_))));
+    Ok(earlier_reads(receipt)? && done)
 }
 
 /// The step an item reached; an error when there is one that cannot be read.

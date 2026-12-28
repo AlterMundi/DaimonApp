@@ -554,7 +554,7 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         ),
         Kind::ReleaseRefused => (
             format!("The new-core topic {name} is not on the release that serves the others: {reason}."),
-            "Look at the log of its unit. `daimon-release status` says whether it goes on with the release before or is stopped. It is tried again when `daimon-release use` sets a release again.".into(),
+            "Look at the log of its unit. `daimon-release status` says whether it goes on with the release before or no release can take it. That last is asked again by itself every ten minutes, and ends when what is named is repaired. One that did not open is tried again when `daimon-release use` sets a release again.".into(),
         ),
         Kind::RelayDown => (
             format!("The relay of the new-core topic {name} does not listen ({reason}): nothing reaches Telegram from it. The topic goes on, in the app and with its goal."),
@@ -562,7 +562,7 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         ),
         Kind::EntryEnds => (
             format!("The entry of the new-core topic {name} keeps ending and is started again each time: {reason}. What runs when it ends is cut."),
-            "Look at the log of its unit, daimon-NAME. The way back for all is `daimon-release use` of the release before. This ends once it has not happened so often for an hour.".into(),
+            "Look at the log of its unit, daimon-NAME. The way out for all is `daimon-release use` of another release, as the one before. This ends once it has not happened so often for an hour.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal: {}.", reason.lines().next().unwrap_or_default()),
@@ -1169,8 +1169,8 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, wh
     unserved(config, a, flag, Kind::Identity, why);
 }
 
-/// `daimon-entry not-opened CONFIG WHY`: `start-topic` leaves the Topic
-/// stopped, as no release can take it, and nothing else would say so.
+/// `daimon-entry not-opened CONFIG WHY`: `start-topic` starts nothing,
+/// as no release can take the Topic, and nothing else would say so.
 /// `daimon-entry keeps-ending CONFIG WHY`: it starts it once more, and the
 /// entry may not live to say it.
 pub(crate) fn told_by_start(kind: Kind, args: &[String]) -> i32 {

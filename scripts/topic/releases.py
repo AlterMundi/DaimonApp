@@ -1,22 +1,30 @@
 """The release that serves each Topic. `current`, the link beside the releases, is the only place that names the one to serve; what a Topic has
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
-tried, one that did not open and is not tried again until `current` is set again, and when the last starts were (`starts`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
+(`starts`), and that nothing could start and why (`silent`), and what was said of that (`said`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+import http.client
 import json
 import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 HOME = pathlib.Path.home()
 STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
+ANSWERS = 60  # seconds for an answer (docs/core-rewrite-entry.md, One pointer, has the measure)
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
 WAITS = 10  # seconds between two questions, while only time is in the way
+TOLD = {False: 'The person was not told yet', True: 'The person was told', 'unknown': 'It is not known whether the person was told',
+        'refused': 'The person was NOT told: Telegram refuses it'}  # of a Topic that is down with no release that answers (`silent`)
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
@@ -28,7 +36,7 @@ def current():
 
 def topics():
     """[(name, directory)] of every Topic that has served: one that runs, was closed or is down. A model, which is files that others are made from,
-    never did, nor did one that did not open yet, which is of whoever opens it. One that was left stopped before any release opened here is one."""
+    never did, nor did one that did not open yet, which is of whoever opens it. One that no release could take before any opened here is one."""
     found = []
     for path in sorted(STATE.glob('daimon-*/entry.json')):
         at, name = path.parent, path.parent.name.removeprefix('daimon-')
@@ -37,7 +45,7 @@ def topics():
             kept = record(at)
         except (OSError, ValueError, KeyError):
             here, kept = (UNITS / f'{at.name}.service').exists(), None
-        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened') or kept.get('refused') or (at / 'before-current').exists()):
+        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened') or kept.get('refused') or kept.get('silent')):
             found.append((name, at))
     return found
 
@@ -108,32 +116,85 @@ def entry(release, *args, tmp=None, seconds=300):
     return subprocess.run([str(RELEASES / release / 'bin/daimon-entry'), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
 
 
-def left_by(wrote, at, state, tmp):
-    """What `wrote` says that it left."""
-    done = entry(wrote, 'rollback-check', at / 'entry.json', '--for', state, tmp=tmp)
-    return json.loads(done.stdout), done
+class Silent(Exception):
+    """Not known: a release gave no answer in time, could not run or look, or said what is none. It is no refusal, and is asked again."""
 
 
-def not_taken(release, at, wrote=None, tmp=None):
-    """Why `release` cannot serve this Topic as it is, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
-    until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped. Where only time
-    is in the way (`until`: the person paused everything), it is waited for: that is no reason to give up a release."""
+def says(release, what, at, *args, tmp=None):
+    """(why not, or None; its answer): one question to a release about a Topic, whose answer is whole or none. That a release
+    could not look is not known: only what it proved says no, which is `incompatible` with its error, or the list of what it left there."""
     try:
-        done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
+        done = entry(release, what, at / 'entry.json', *args, tmp=tmp, seconds=ANSWERS)
         said = json.loads(done.stdout)
-        if done.returncode or not said['ok']:
-            return f'{release} does not read this Topic: {said["error"]}'
-        if wrote and wrote != release:
-            state = said['state']
-            said, done = left_by(wrote, at, state, tmp)
-            while 'until' in said:  # also one that is over by now: that is another answer
-                time.sleep(min(WAITS, max(0.1, said['until'] / 1000 - time.time())))
-                said, done = left_by(wrote, at, state, tmp)
-            if done.returncode or not said['ok']:
-                return f'{wrote} left what {release} cannot take: ' + (said.get('error') or '; '.join(said['blockers']))
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
-        return f'whether {release} takes this Topic cannot be known: {type(e).__name__}'
-    return None
+        problem = said.get('error') or 'what it says is no answer'
+        if what == 'takes-over':
+            no = said['ok'] is False
+            left, known = [said['error']] if no else [], type(said['state']) is int and (said.get('incompatible') is True if no else not said.get('error'))
+            if no and 'incompatible' not in said:
+                # A bridge: releases from before that field give a busy store and a real no alike. It goes away when none that is installed is older
+                # than the one that writes the field; without it such an answer is malformed, which is not known either.
+                problem = f'{problem}. It is of before a release said whether that is for good'
+        else:
+            left, known = said.get('blockers'), not said.get('error') and type(said.get('until', 0)) is int
+        if known and type(left) is list and all(type(w) is str and w.strip() for w in left) and said['ok'] is (done.returncode == 0) is (not left):
+            return '; '.join(left) or None, said
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+        problem = type(e).__name__
+    raise Silent(f'{release} does not answer whether this Topic can go to another release ({what}: {problem})')
+
+
+def takes(release, at, wrote=None, tmp=None):
+    """(why `release` cannot serve this Topic as it is, or None; which of the two says so). It reads the Topic itself, and starts nothing. `wrote`,
+    the release that served it until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry
+    stopped, or where only what stays there counts. `Silent` where one of them does not say. Where only time is in the way (`until`: the person paused
+    everything), it is waited for: that is no reason to give up a release."""
+    why, said = says(release, 'takes-over', at, tmp=tmp)
+    if why:
+        return f'{release} does not read this Topic: {why}', release
+    if wrote and wrote != release:
+        why, left = says(wrote, 'rollback-check', at, '--for', said['state'], tmp=tmp)
+        while 'until' in left:  # also one that is over by now: that is another answer
+            time.sleep(min(WAITS, max(0.1, left['until'] / 1000 - time.time())))
+            why, left = says(wrote, 'rollback-check', at, '--for', said['state'], tmp=tmp)
+        if why:
+            return f'{wrote} left what {release} cannot take: {why}', wrote
+    return None, None
+
+
+def not_taken(release, at, tmp=None):
+    """Why it is not known that `release` can serve this Topic, for whoever changes nothing then."""
+    try:
+        return takes(release, at, tmp=tmp)[0]
+    except Silent as e:
+        return str(e)
+
+
+def not_begun(code, body):
+    """Whether the relay of an entry says that nothing of it was sent (telegram_relay.py). Only its own word for it, as the entry reads it (telegram.rs,
+    `refused`): any other 502 may have arrived."""
+    try:
+        return code == 502 and json.loads(body)['relay'] == 'not_sent'
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def send(ask, relay=False):
+    """(whether it was sent, the code of the answer, its text) of one message for a Topic. `None` for the first where the answer was lost or is of one
+    that cannot know: it may have arrived, and nobody sends it again. Only what surely was not sent, or was refused, is `False`. `relay`: it goes by the
+    relay of an entry, and not to Telegram itself, which has no such word."""
+    try:
+        with urllib.request.urlopen(ask, timeout=20):
+            return True, 200, b''
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+        except (OSError, http.client.HTTPException):
+            body = b''
+        return (None if e.code >= 500 and not (relay and not_begun(e.code, body)) else False), e.code, body
+    except urllib.error.URLError as e:
+        return (False if isinstance(e.reason, (ConnectionRefusedError, socket.gaierror)) else None), None, b''
+    except (OSError, http.client.HTTPException):
+        return None, None, b''
 
 
 def held_until(release, at, tmp=None):
@@ -143,9 +204,10 @@ def held_until(release, at, tmp=None):
         ran = kept.get('ran') or kept.get('opened')
         if ran in (None, release):
             return None
-        said, _ = left_by(ran, at, json.loads(entry(release, 'takes-over', at / 'entry.json', tmp=tmp).stdout)['state'], tmp)
-        return said['until'] / 1000 if 'until' in said else None
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        state = says(release, 'takes-over', at, tmp=tmp)[1]['state']
+        left = says(ran, 'rollback-check', at, '--for', state, tmp=tmp)[1]
+        return left['until'] / 1000 if 'until' in left else None
+    except (OSError, ValueError, Silent):
         return None  # `status` says what each one waits for
 
 

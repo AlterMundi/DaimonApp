@@ -210,13 +210,12 @@ fn a_release_given_up_for_a_pause_is_taken_back() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("release.json");
     let paused = "core-new left what core-old cannot take: everything is paused until 2026-12-27 21:00 UTC: wait for it, or the person sends /resume all";
-    for (why, stopped, back) in [
-        (paused.to_string(), false, true),
-        (paused.to_string(), true, false),
-        (format!("{paused}; remove `x`"), false, false),
-        ("it did not stay open in 3 tries".to_string(), false, false),
+    for (why, back) in [
+        (paused.to_string(), true),
+        (format!("{paused}; remove `x`"), false),
+        ("it did not stay open in 3 tries".to_string(), false),
     ] {
-        let refused = json!({ "release": "core-old", "since": 7, "why": why, "stopped": stopped });
+        let refused = json!({ "release": "core-old", "since": 7, "why": why });
         let kept = json!({ "opened": "core-new", "ran": "core-new", "refused": refused });
         std::fs::write(&record, kept.to_string()).unwrap();
         assert_eq!(super::refused(&record).unwrap().is_none(), back, "{why}");
@@ -227,4 +226,27 @@ fn a_release_given_up_for_a_pause_is_taken_back() {
         let now: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
         assert_eq!(now, left);
     }
+}
+
+/// What `start-topic` left of a time when no release could take it: the alert
+/// stays while this one is tried, and what was said until it is seen open,
+/// also by one that had opened before.
+#[test]
+fn one_that_no_release_could_take_is_not_over_until_it_opens() {
+    let record = |opened: &str, no: bool, times: u64| -> Record {
+        let silent = json!({ "no": no, "why": "w", "at": 7, "times": times });
+        serde_json::from_value(json!({ "opened": opened, "silent": silent })).unwrap()
+    };
+    let why = Some("w".to_string());
+    assert_eq!(nobody(&record("old", true, 1), "new", true), why);
+    assert_eq!(nobody(&record("new", true, 1), "new", true), None);
+    assert_eq!(nobody(&record("old", false, 5), "new", true), None);
+    assert_eq!(nobody(&record("old", false, 5), "new", false), why);
+    assert_eq!(nobody(&record("old", false, 4), "new", false), None);
+    assert_eq!(nobody(&Record::default(), "new", true), None);
+    let said = |opened: &str| -> Record {
+        serde_json::from_value(json!({ "opened": opened, "said": { "no": true } })).unwrap()
+    };
+    assert!(watched(&said("old"), "new") && watched(&said("new"), "new"));
+    assert!(watched(&record("old", true, 1), "new") && !watched(&record("new", true, 1), "new"));
 }
