@@ -2077,6 +2077,89 @@ def k112_killed(route):
     raise AssertionError('it was never killed between the two')
 
 
+def k112_unpublished(route):
+    """The end of one that has the lock and has not yet said so in the record
+    was begun, and whoever began it is gone, also before the first STOP: the next
+    worker finishes it, and then ends what the record before names."""
+    def body(stopped):
+        def run(a, tree, following, state):
+            path, record = said_of(state)
+            a.p.stdin.close()
+            assert a.p.wait(15) == 0, a.p.poll()
+            # Whoever writes its record waits here for a reader.
+            door = path.with_suffix('.owner-tmp')
+            os.mkfifo(door)
+            b, lock = following(), open(path.with_suffix('.lock'), 'rb')
+            end = time.time() + 10
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    break
+                assert time.time() < end, 'it never took the lock'
+                time.sleep(0.1)
+            lock.close()
+            time.sleep(0.5)
+            assert b.p.poll() is None and said_of(state)[1] == record, 'it wrote its record'
+            # The harness of the worker that the record still names.
+            other = subprocess.Popen(['sleep', '300'])
+            native = {**record['worker'], 'pid': other.pid, 'start': int(started_at(other.pid))}
+            path.write_text(json.dumps({**record, 'natives': [native]}))
+            mark = state / f'ending-{b.p.pid}-{started_at(b.p.pid)}-{BOOT}'
+            mark.touch()
+            if stopped:
+                b.p.send_signal(signal.SIGSTOP)
+            door.unlink()
+            try:
+                assert following().wait('opened', 15), 'did not open'
+                assert b.p.wait(1) == -signal.SIGKILL and not mark.exists(), b.p.poll()
+                assert other.wait(1) == -signal.SIGKILL, 'the record before was lost'
+            finally:
+                other.kill()
+                other.wait()
+        return run
+
+    def waits(a, tree, following, state):
+        """One that only waits for the lock is ended too, and not who has it."""
+        b = following()
+        assert b.wait('opened', 2) is None
+        (state / f'ending-{b.p.pid}-{started_at(b.p.pid)}-{BOOT}').touch()
+        b.p.send_signal(signal.SIGSTOP)
+        c = following()
+        assert c.wait('opened', 4) is None, 'opened beside the one that has it'
+        assert b.p.poll() == -signal.SIGKILL and a.p.poll() is None, (b.p.poll(), a.p.poll())
+        a.p.stdin.close()
+        assert c.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+    for run in (body(True), body(False), waits):
+        rested(route, run)
+
+
+def k112_not_a_mark(route):
+    """What has the name of such a file and is not one, empty and its own, ends
+    nobody and stays as it is."""
+    def linked(state, at):
+        os.link(state.with_name('kept'), at)
+
+    def followed(state, at):
+        state.with_name('empty').touch()
+        at.symlink_to(state.with_name('empty'))
+
+    for take in (linked, followed, lambda state, at: at.mkdir()):
+        def body(a, tree, following, state, take=take):
+            kept = state.with_name('kept')
+            kept.write_text('kept')
+            at = state / f'ending-{a.p.pid}-{started_at(a.p.pid)}-{BOOT}'
+            take(state, at)
+            b = following()
+            assert b.wait('opened', 6) is None, 'opened beside a healthy worker'
+            assert a.p.poll() is None and len(left(tree)) == len(tree), 'a healthy worker was ended'
+            assert kept.read_text() == 'kept' and os.path.lexists(at), 'it was emptied or removed'
+            a.p.stdin.close()
+            assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+        rested(route, body)
+
+
 def k22_copy():
     """#1893: on a copy of a state directory, wherever it is and however it was
     made, a worker neither ends what the record of the original names nor
@@ -5443,7 +5526,9 @@ def main():
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
                      *((f'K112 {r}: {what}', lambda r=r, fn=fn: fn(r)) for what, fn in (
                          ('a worker whose end was begun is ended by the next one, and no other is', k112),
-                         ('a session opens after the one that ended its worker was killed in between', k112_killed))
+                         ('a session opens after the one that ended its worker was killed in between', k112_killed),
+                         ('the end of a worker its record does not name yet is finished too', k112_unpublished),
+                         ('what is no mark of an end ends nobody and is left as it is', k112_not_a_mark))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),

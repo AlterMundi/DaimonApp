@@ -2198,12 +2198,18 @@ in `processes` what is alive: conversation, session, number, start and worker.
 A worker is stopped with all below it before it is killed, so that none starts
 another meanwhile. Whoever ends one, the host or the next worker, first makes an
 empty file `DIR/adapter/ending-PID-START-BOOT`, and removes it once the end was
-seen. If they go away in between, or give up, the worker stays stopped and does
-nothing more; nobody lets it go on. The next worker of its session finds the
-file of exactly the process that is proven to have the lock, and ends it at once.
-Until the session is opened again, it stays there. If somebody else kills only
-that worker, the harness it leaves is ended by the record above. The entry
-forgets, with the records, the files of processes that do not run.
+seen. That file is the decision to end exactly that process, and the reason to
+finish it, whoever began it and why: they may have gone away before the first
+stop, and then the process still runs. One that was stopped does nothing more,
+and nobody lets it go on. While somebody has the lock of its session, the next
+worker ends at once each process that such a file names and that has that lock
+file open, in this directory: the one that has the lock, also before its record
+says so, or one that waits for it. Then the record tells what else is to end.
+Until the session is opened again, the process and the file stay there. If
+somebody else kills only that worker, the harness it leaves is ended by the
+record above. The entry forgets, with the records, the files of processes that
+do not run. Only an empty regular file counts. Anything else with that name is
+left as it is: it ends nobody, and an end asked for goes on and says it.
 
 One rule holds for what a record names, for the entry and for the next worker
 of the session:

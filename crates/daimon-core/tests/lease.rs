@@ -8,8 +8,10 @@ use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use daimon_core::ids::SessionId;
-use daimon_core::lease::{Lease, Place, alive, being_ended, end, end_left, reap};
+use daimon_core::lease::{Lease, Place, alive, being_ended, end, end_left, finish, reap};
 use daimon_core::process::ProcessId;
+
+const WITHIN: Duration = Duration::from_secs(5);
 
 struct Dir(PathBuf);
 
@@ -354,4 +356,50 @@ fn an_end_that_cannot_be_written_is_carried_out() {
         assert!(end(state.as_deref(), &worker, Duration::from_secs(5)));
         assert!(!child.wait().unwrap().success());
     }
+}
+
+/// Only an empty file says that an end was begun. What else has that name is
+/// neither believed, followed, emptied nor removed, and the end goes on.
+#[test]
+fn what_is_not_a_mark_of_an_end_is_left_as_it_is() {
+    let dir = Dir::new("ending-taken");
+    let kept = dir.0.join("kept");
+    std::fs::write(&kept, "kept").unwrap();
+    std::fs::write(dir.0.join("empty"), "").unwrap();
+    let take: [fn(&Path, &Path); 3] = [
+        |dir, at| std::fs::hard_link(dir.join("kept"), at).unwrap(),
+        |dir, at| std::os::unix::fs::symlink(dir.join("empty"), at).unwrap(),
+        |_, at| std::fs::create_dir(at).unwrap(),
+    ];
+    let mark = |p: &ProcessId| {
+        let name = format!("ending-{}-{}-{}", p.pid, p.start, p.boot);
+        dir.0.join(name)
+    };
+    for take in take {
+        let mut child = spawned(Command::new("sleep").arg("60").stdout(dir.lock()));
+        let worker = ProcessId::of_child(&child).unwrap().unwrap();
+        let at = mark(&worker);
+        take(&dir.0, &at);
+        assert!(!being_ended(&dir.0, &worker));
+        assert!(!finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN));
+        assert!(runs(&mut child));
+        assert!(end(Some(&dir.0), &worker, WITHIN));
+        assert!(!child.wait().unwrap().success());
+        pass(&dir.0);
+        assert!(std::fs::symlink_metadata(&at).is_ok());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+    }
+    // One that a copy made of links has too is the original's all the same.
+    let mut child = spawned(Command::new("sleep").arg("60").stdout(dir.lock()));
+    let worker = ProcessId::of_child(&child).unwrap().unwrap();
+    std::fs::write(mark(&worker), "").unwrap();
+    let copy = Dir::new("ending-taken-copy");
+    let copied = copy.0.join(mark(&worker).file_name().unwrap());
+    std::fs::hard_link(mark(&worker), &copied).unwrap();
+    std::fs::hard_link(dir.0.join("adapter-x.lock"), copy.0.join("adapter-x.lock")).unwrap();
+    assert!(!finish(&copy.0, &copy.0.join("adapter-x.lock"), WITHIN));
+    assert!(!finish(&dir.0, &dir.0.join("adapter-y.lock"), WITHIN));
+    assert!(runs(&mut child) && being_ended(&dir.0, &worker));
+    assert!(finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN));
+    assert!(!child.wait().unwrap().success() && !being_ended(&dir.0, &worker));
 }

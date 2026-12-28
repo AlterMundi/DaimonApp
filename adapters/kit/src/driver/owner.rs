@@ -83,7 +83,8 @@ impl<B: Backend> Driver<B> {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        let path = path.with_extension("owner");
+        let lock = path;
+        let path = lock.with_extension("owner");
         let awaited = recovering.first();
         let mut stop: Option<Instant> = None;
         let mut answered: Option<Instant> = None;
@@ -110,11 +111,15 @@ impl<B: Backend> Driver<B> {
                     // was copied from, whose next worker needs it.
                     file.unlock()?;
                 }
+                // Its end was begun: whoever did it is gone, or not done yet.
+                // What it left is found by the record, once the lock is free.
+                Err(TryLockError::WouldBlock) if lease::finish(&state, &lock, END) => {
+                    blocked = None;
+                }
                 Err(TryLockError::WouldBlock) => {
                     // One that cannot be asked is waited for, and so is one
                     // that is not proven to be of this directory with this
                     // very lock: it is not asked, stopped or ended.
-                    let lock = path.with_extension("lock");
                     let mut owner = Lease::default();
                     blocked = match Lease::read(&path).map(Option::unwrap_or_default) {
                         Ok(named) if named.holds(&state, &lock) => {
@@ -127,13 +132,6 @@ impl<B: Backend> Driver<B> {
                         )),
                         Err(e) => Some(e.to_string()),
                     };
-                    // Its end was begun: whoever did it is gone, or not done yet.
-                    if let Some(worker) = &owner.worker
-                        && lease::being_ended(&state, worker)
-                        && !lease::end(Some(&state), worker, END)
-                    {
-                        eprintln!("the previous worker does not end");
-                    }
                     let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
                     let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {

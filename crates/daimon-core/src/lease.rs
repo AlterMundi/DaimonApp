@@ -19,7 +19,7 @@
 //! A worker is stopped, with all below it, before it is killed. Whoever ends
 //! one writes first, in the state directory, that this exact process is being
 //! ended ([`end`]). If they go away before it ended, the next worker of its
-//! session reads that and finishes the end.
+//! session reads that and finishes the end ([`finish`]).
 
 use std::fs::File;
 use std::io::{Error, ErrorKind};
@@ -158,6 +158,8 @@ impl Lease {
     }
 }
 
+const ENDING: &str = "ending-";
+
 /// Where it is said that this exact process is being ended. The name says all
 /// of it, so there is no half-written one, and none for whoever has the number
 /// next. It need not reach the disk: a boot ends the process too.
@@ -165,7 +167,18 @@ fn ending(dir: &Path, p: &ProcessId) -> PathBuf {
     dir.join(format!("{ENDING}{}-{}-{}", p.pid, p.start, p.boot))
 }
 
-const ENDING: &str = "ending-";
+/// Only an empty file of its own says so: anything else that has the name was
+/// not made here, and is neither followed, emptied nor removed. Another
+/// directory may have the same file, as a copy made of links does.
+fn says(file: &Path) -> bool {
+    std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() == 0)
+}
+
+fn unsaid(file: &Path) {
+    if says(file) {
+        let _ = std::fs::remove_file(file);
+    }
+}
 
 /// Ends a worker with all below it ([`ProcessId::terminate`]), and says so in
 /// its state directory before it touches it, until the end was seen. One not
@@ -174,41 +187,72 @@ const ENDING: &str = "ending-";
 pub fn end(dir: Option<&Path>, worker: &ProcessId, within: Duration) -> bool {
     let said = dir.map(|dir| ending(dir, worker));
     if let Some(said) = said.as_ref().filter(|_| worker.runs())
-        && let Err(e) = File::create(said)
+        && let Err(e) = File::options().write(true).create_new(true).open(said)
         // Without the directory it holds no session there.
         && e.kind() != ErrorKind::NotFound
+        && !says(said)
     {
         // A full disk does not keep a person's Stop from ending it.
         eprintln!("{}: {e}; process {} is ended", said.display(), worker.pid);
     }
     let ended = worker.terminate(within);
     if let Some(said) = said.filter(|_| ended) {
-        let _ = std::fs::remove_file(said);
+        unsaid(&said);
     }
     ended
+}
+
+/// The ends begun in `dir`: where each is said, and of whom.
+fn ends(dir: &Path) -> Vec<(PathBuf, ProcessId)> {
+    let of = |file: PathBuf| {
+        let named = file.file_name()?.to_str()?.strip_prefix(ENDING)?;
+        let mut parts = named.splitn(3, '-');
+        let p = ProcessId {
+            pid: parts.next()?.parse().ok()?,
+            start: parts.next()?.parse().ok()?,
+            boot: parts.next()?.to_owned(),
+        };
+        (ending(dir, &p) == file && says(&file)).then_some((file, p))
+    };
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter_map(|f| of(f.path())).collect()
 }
 
 /// Whether somebody began to end this very process ([`end`]).
 #[must_use]
 pub fn being_ended(dir: &Path, worker: &ProcessId) -> bool {
-    ending(dir, worker).exists()
+    says(&ending(dir, worker))
+}
+
+/// Finishes the ends begun in `dir` of whoever has this very lock file of it
+/// open: the one that holds it, also before it says so in the record, or one
+/// that waits for it. That each is to end was decided, so which of the two it
+/// is does not matter. True when there were any and all were seen to end.
+#[must_use]
+pub fn finish(dir: &Path, lock: &Path, within: Duration) -> bool {
+    let has = |p: &ProcessId| {
+        let mut open = p.writes_in(dir).into_iter();
+        open.any(|at| at.file_name() == lock.file_name())
+    };
+    let begun = ends(dir).into_iter().map(|(_, p)| p);
+    let ended: Vec<bool> = begun
+        .filter(|p| p.pid != std::process::id() && p.runs() && has(p))
+        .map(|p| {
+            let ended = end(Some(dir), &p, within);
+            if !ended {
+                eprintln!("process {} does not end", p.pid);
+            }
+            ended
+        })
+        .collect();
+    !ended.is_empty() && ended.into_iter().all(|ended| ended)
 }
 
 /// Forgets the ends that nobody was there to see.
 fn forget_ended(dir: &Path) {
-    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = file.file_name();
-        let Some(named) = name.to_str().and_then(|n| n.strip_prefix(ENDING)) else {
-            continue;
-        };
-        let mut parts = named.splitn(3, '-');
-        let mut number = || parts.next()?.parse::<u64>().ok();
-        let (Some(pid), Some(start)) = (number().and_then(|n| n.try_into().ok()), number()) else {
-            continue;
-        };
-        let boot = parts.next().unwrap_or_default().to_owned();
-        if !(ProcessId { pid, start, boot }).runs() {
-            let _ = std::fs::remove_file(file.path());
+    for (file, p) in ends(dir) {
+        if !p.runs() {
+            unsaid(&file);
         }
     }
 }
