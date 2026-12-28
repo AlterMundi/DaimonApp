@@ -1356,6 +1356,21 @@ Two limits of this engine, as the person sees them:
   with its notice (the app can show it as retained, not sent). It is not run
   again: whoever still wants it sends it again.
 
+In a conversation of the new core, what a person writes from the app and from
+Telegram goes in two queues, each in strict order of arrival:
+
+- Into the running turn: what is written at the place where that turn answers
+  (its surface and audience). It goes in at once, also while an earlier message
+  for another place waits. Antigravity over ACP takes nothing into a running
+  turn, so there everything goes in the second queue.
+- Into the next turn: everything else, of both surfaces. Between turns no
+  message passes an earlier one.
+
+A message that waits runs in a turn of its place, and is given with what the
+person wrote after it that was already read. In Telegram it shows 👀 while it
+waits and ✍ once a turn has it. `/stop` and the stop words never wait in either
+queue, from either surface.
+
 `#Name /interrupt` selects that listener-owned turn only. `/interaction` displays
 transport state and instruction IDs. `/interaction cancel ID` withdraws only
 known-unsent input; `/interaction retry ID` selects retained known-unsent input

@@ -663,15 +663,17 @@ execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
 quoted reply, voice transcript, file; an adapter whose steer can carry no file
 declines one with files, and the next turn takes it, #1554); only the turn's
-own outcome closes it to steering (F13), and a queued message of a person that
-must wait for another turn, because it is answered at another place or for
-another audience. *What people write in a conversation is read in the order it
-was admitted*, whatever surface it came by: no later message of a person passes
-that one, into the running turn or into the next. It holds until its own turn,
-the next one that can take it. A message whose file is still read holds the
-later ones before they are admitted; one that is retained, uncertain, or
-declined by the running turn holds nothing, and what no person wrote neither
-holds nor is held. *Result*: `completed`,
+own outcome closes it to steering (F13). *What people write in a conversation
+goes in two queues, each in the order it was admitted.* Into the running turn:
+what is written where that turn answers (surface and audience), at once, also
+while an earlier message for another place waits. Into the next turn: everything
+else, of every surface, and between turns no message of a person passes an
+earlier one. Where the adapter declares no `steer` there is only the second. A
+message that waited is given with a note of what the person wrote after it and
+was read before it, so that the later word is known as such. A message whose
+file is still read holds the later ones, of both queues, before they are
+admitted; one that is retained, uncertain, or declined by the running turn holds
+nothing, and what no person wrote neither holds nor is held. *Result*: `completed`,
 `refused_before_work(reason, reset?)`, `interrupted` or `uncertain`, written
 once; no later writer replaces a proven result with `uncertain` (F10). The
 result describes the harness only. Its text is kept, returned, exported and

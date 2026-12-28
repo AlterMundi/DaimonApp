@@ -57,8 +57,15 @@ E. what a message replies to is told also where it carries a file, or where
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 U. one person writes in the app and in Telegram by turns, while no turn runs,
-   while one opens, runs or ends: the harness gets every message once and in
-   the order received, and each is answered where it was written.
+   while one opens, runs or ends: the harness gets every message once, and each
+   is answered where it was written. What is written where the turn at work
+   answers joins it at once and in order, also past an earlier one for the
+   other place, which shows meanwhile that it waits; the rest goes in the order
+   received, and is told what came after it and was read before. Antigravity
+   (ACP) takes nothing into a turn: there all goes in the order received.
+I. with a message for the other place waiting, /stop and a stop in words reach
+   the turn at work at once, from Telegram and from the app; the one that
+   waited runs once afterwards (after a Stop, once resumed).
 Z. a correction is offered to a turn that fails before the harness reads it.
    Proven not read (Codex refuses it, Antigravity was never given it), it runs
    once afterwards. Where nobody can say, because the harness died with it, or
@@ -1533,44 +1540,123 @@ def by_turns(route):
                     x.say('Good morning')
                     wait('the first answer', lambda: settled(x, 'Good morning'))
                 for n, case in enumerate(some):
-                    if got := written_by_turns(x, f'c{n}', *case):
+                    if got := written_by_turns(x, route != 'acp-antigravity', f'c{n}', *case):
                         wrong.append((case, got))
     assert not wrong, '\n'.join(map(str, wrong))
 
 
-def written_by_turns(x, tag, moment, lead, places):
+def write(x, place, name, text):
+    """One message of the person: `T` in Telegram, `A` in the app, `s` and `/`
+    as in BY_TURNS. The id of the one in Telegram."""
+    if place == 's':
+        return x.send(name, f'{text}|2'.encode())
+    if place == 'T':
+        return x.say(text)
+    x.flag('admit', x.key, 'old', 'web', 'human', f'web:{name}', json.dumps({
+        'client_id': name, 'text': f'/readme {text}' if place == '/' else text, 'author': '100',
+        'return': {'surface': 'web', 'conversation': x.key, 'message': name}}))
+    return None
+
+
+def original(x, name):
+    return next((o for o in x.observe()['originals'] if name in o['text']), None)
+
+
+def waits(x, name, message, seen=False):
+    """Whether it is queued, and Telegram shows no more than that. `seen`: it
+    shows it; after many messages in a minute it may be left out (#1776)."""
+    o = original(x, name)
+    return o and o['phase']['phase'] == 'queued' and (message is None or shown(x, message) in (['👀'], *([] if seen else [[]])))
+
+
+QUOTED = re.compile(r'^ *>.*$', re.M)
+
+
+def in_two_queues(messages, at_work):
+    """The order they are read in: `messages`, (name, place) as written, and
+    the place where the turn at work answers, or None."""
+    read, left = [], list(messages)
+    while left:
+        at_work = at_work or left[0][1]
+        read += [name for name, place in left if place == at_work]
+        left, at_work = [m for m in left if m[1] != at_work], None
+    return read
+
+
+def written_by_turns(x, steers, tag, moment, lead, places):
     """What was not as it should; nothing when all was."""
-    def write(place, name, text):
-        if place == 's':
-            x.send(name, f'{text}|2'.encode())
-        elif place == 'T':
-            x.say(text)
-        else:
-            x.flag('admit', x.key, 'old', 'web', 'human', f'web:{name}', json.dumps({
-                'client_id': name, 'text': f'/readme {text}' if place == '/' else text, 'author': '100',
-                'return': {'surface': 'web', 'conversation': x.key, 'message': name}}))
     if lead:
-        slow = 4000 if moment == 'one runs' else 1000
-        write(lead, f'{tag}lead', f'{tag}lead [fixture:slow={slow}]')
+        slow = 6000 if moment == 'one runs' else 1000
+        write(x, lead, f'{tag}lead', f'{tag}lead [fixture:slow={slow}]')
         wait('the turn at work', lambda: given(x, f'{tag}lead'))
         time.sleep(0.75 if moment == 'one ends' else 0)
     if moment == 'none runs':
         x.entry.kill()
         x.entry.wait(10)
     names = [f'{tag}n{n}' for n in range(len(places))]
-    for name, place in zip(names, places, strict=True):
-        write(place, name, f'{name} is ready')
+    # Long enough for the ones after it to find its turn at work.
+    ids = [write(x, place, name, f'{name} is ready [fixture:slow=1500]') for name, place in zip(names, places, strict=True)]
     if moment == 'none runs':
         x.start()
+    messages = [(name, 'T' if place in 'Ts' else 'A') for name, place in zip(names, places, strict=True)]
+    if moment == 'one runs':
+        joins = [name for name, place in messages if steers and place == lead]
+        wait('those of its place in the turn', lambda: all(given(x, name) for name in joins))
+        others = [(name, i) for name, i in zip(names, ids, strict=True) if name not in joins]
+        wait('the others queued', lambda: all(waits(x, *o) for o in others), 4)
+        assert not settled(x, f'{tag}lead'), 'the turn at work ended before: this shows nothing'
     wait('all answered', lambda: all(settled(x, name) for name in names), 40)
 
-    wait('the answers in Telegram', lambda: all(x.texts(n) for n, p in zip(names, places, strict=True) if p in 'Ts'))
-    text = '\n'.join(history(x))
+    def answered(name):
+        return any(name in QUOTED.sub('', t) for t in x.texts(name))
+    wait('the answers in Telegram', lambda: all(answered(name) for name, place in messages if place == 'T'))
+    whole = '\n'.join(history(x))
+    text = QUOTED.sub('', whole)
     order, times = sorted(names, key=text.find), [text.count(n) for n in names]
-    astray = [n for n, p in zip(names, places, strict=True) if p in 'A/' and x.texts(n)]
-    if (order, times, astray) != (names, [1] * len(names), []):
-        return {'read in the order': order, 'times': times, 'of the app, answered in Telegram': astray}
+    told = [whole.count(n) - text.count(n) for n in names]
+    astray = [name for name, place in messages if place == 'A' and answered(name)]
+    # One that ends takes the first of them, or none any more.
+    allowed = [names] if not steers else [in_two_queues(messages, lead), *([in_two_queues(messages, None)] if moment == 'one ends' else [])]
+    # Each is told once to the one before it that was read after it.
+    passed = [int(any(order.index(e) > order.index(n) for e in names[:i])) for i, n in enumerate(names)]
+    if order not in allowed or (times, told, astray) != ([1] * len(names), passed, []):
+        return {'read in the order': order, 'expected': allowed, 'times': times, 'told to one that waited': told,
+                'of the app, answered in Telegram': astray}
     return None
+
+
+def stopped_past_one_that_waits(route):
+    def by_the_app(name, item):
+        x.flag('admit', x.key, 'old', 'web', 'control', f'web:{name}:control', json.dumps({**item, 'client_id': name, 'author': '100'}))
+    # In words the app interrupts the turn alone; the others stop the conversation.
+    ways = {'/stop in Telegram': lambda name: x.say('/stop', control={'command': '/stop', 'args': ''}),
+            'words in Telegram': lambda name: x.say('pará', kind='control', control={'stop_phrase': True}),
+            '/stop in the app': lambda name: by_the_app(name, {'op': 'stop'}),
+            'words in the app': lambda name: by_the_app(name, {'op': 'interrupt', 'asked_at': int(time.time() * 1000)})}
+    with topic(route) as x:
+        x.say('Good morning')
+        wait('the first answer', lambda: settled(x, 'Good morning'))
+
+        def stopped():
+            return x.observe()['conversations'][0]['stopped']
+        for n, (lead, (way, stop)) in enumerate((lead, w) for lead in 'AT' for w in ways.items()):
+            work, waiting, case = f'work{n}x', f'waiting{n}x', f'{way}, at work for {lead}'
+            write(x, lead, work, f'{work} [fixture:slow=60000]')
+            wait(f'{case}: the turn at work', lambda: given(x, work))
+            message = write(x, 'A' if lead == 'T' else 'T', waiting, f'{waiting} is ready')
+            wait(f'{case}: the other one waits', lambda: waits(x, waiting, message, seen=n == 0))
+            turn = next(t for t in x.observe()['turns'] if t['state'] == 'running')
+            stop(f'stop{n}')
+            result = wait(f'{case}: the turn ends', lambda: next(t for t in x.observe()['turns'] if t['id'] == turn['id'])['result'], 15)
+            assert result['result'] == 'interrupted', f'{case}: {result}'
+            if way != 'words in the app':
+                wait(f'{case}: nothing more runs', stopped)
+                time.sleep(1)
+                assert not given(x, waiting), f'{case}: it ran in a stopped conversation'
+                x.say('/resume', control={'command': '/resume', 'args': ''})
+            wait(f'{case}: the one that waited is answered', lambda: settled(x, waiting), 40)
+            assert (given(x, work), given(x, waiting)) == (1, 1), case
+        assert not given(x, 'pará'), 'an order to stop was given to the model'
 
 
 def failed_before_reading(route, how, runs):
@@ -1694,10 +1780,14 @@ if __name__ == '__main__':
          ('O Antigravity: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-antigravity')),
          ('O Antigravity SDK: a question is answered once, and so is the turn the entry died in', lambda: answered_once('agy-sdk')),
          ('O Muse: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-muse')),
-         ('U Claude: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('claude-agent-sdk')),
-         ('U Codex: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('codex')),
-         ('U Antigravity: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('acp-antigravity')),
-         ('U Antigravity SDK: what a person writes in the app and in Telegram by turns is read once and in its order', lambda: by_turns('agy-sdk')),
+         ('U Claude: what a person writes in the app and in Telegram by turns is read once, in the order of its two queues', lambda: by_turns('claude-agent-sdk')),
+         ('U Codex: what a person writes in the app and in Telegram by turns is read once, in the order of its two queues', lambda: by_turns('codex')),
+         ('U Antigravity: what a person writes in the app and in Telegram by turns is read once, in the order of its two queues', lambda: by_turns('acp-antigravity')),
+         ('U Antigravity SDK: what a person writes in the app and in Telegram by turns is read once, in the order of its two queues', lambda: by_turns('agy-sdk')),
+         ('I Claude: a Stop from Telegram or the app reaches the turn at once past a message that waits', lambda: stopped_past_one_that_waits('claude-agent-sdk')),
+         ('I Codex: a Stop from Telegram or the app reaches the turn at once past a message that waits', lambda: stopped_past_one_that_waits('codex')),
+         ('I Antigravity: a Stop from Telegram or the app reaches the turn at once past a message that waits', lambda: stopped_past_one_that_waits('acp-antigravity')),
+         ('I Antigravity SDK: a Stop from Telegram or the app reaches the turn at once past a message that waits', lambda: stopped_past_one_that_waits('agy-sdk')),
          ('Z Claude: a correction refused with its turn for quota is told once, and not given again by itself',
           lambda: failed_before_reading('claude-agent-sdk', 'quota', runs=False)),
          ('Z Claude: a correction its harness died before reading is uncertain: told once, and not given again by itself',

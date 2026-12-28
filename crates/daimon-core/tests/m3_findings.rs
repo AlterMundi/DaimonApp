@@ -216,7 +216,6 @@ fn continuation_audience_fixed_before_first_ack() {
     let seven = Audience::Human {
         id: daimon_core::ids::HumanId::new("7"),
     };
-    let public = s.say("c1", "for everyone");
     let private = s.say_as(
         "c1",
         "for 7 only",
@@ -225,6 +224,7 @@ fn continuation_audience_fixed_before_first_ack() {
         common::human(),
         seven.clone(),
     );
+    let public = s.say("c1", "for everyone");
     let mut steered = Vec::new();
     while let Some(Request::Steer { input, .. }) =
         s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
@@ -343,12 +343,14 @@ fn originals_for_two_destinations_never_share_a_turn() {
     }
 }
 
-/// The messages of a person are read in the order they were admitted, by
-/// submit and by steer, whatever surface they came by: one that has to wait for
-/// another turn holds the later ones. What no person wrote neither holds nor is
-/// held, and a message that is not queued any more holds nothing.
+/// What a person writes goes in two queues, each in the order admitted. Into
+/// the running turn, at once, what is written where it answers, also while an
+/// earlier one for another place waits. Everything else, of every surface, into
+/// the next turns, where none passes an earlier one. One that waited is told
+/// what came after it and was read before. A message that is not queued any
+/// more holds nothing.
 #[test]
-fn a_persons_messages_are_read_in_their_order() {
+fn a_persons_messages_go_in_two_queues() {
     use daimon_core::model::{Audience, InputKind, RefusalReason, Surface, TurnResult};
     let web = |s: &mut Sim, text: &str| {
         let (kind, by) = (InputKind::Text, common::human());
@@ -357,81 +359,100 @@ fn a_persons_messages_are_read_in_their_order() {
     let inputs = |i: &[daimon_core::contract::TurnInput]| -> Vec<_> {
         i.iter().map(|i| i.original.clone()).collect()
     };
-    let steers = |s: &mut Sim, sid: &_| {
+    // What the running turn is offered, each answered with `ack`.
+    let steers = |s: &mut Sim, sid: &_, ack: SteerAck| {
         let mut given = Vec::new();
         while let Some(Request::Steer { input, .. }) =
             s.take_request(sid, |r| matches!(r, Request::Steer { .. }))
         {
-            given.push((input.original, input.attempt));
+            let attempt = input.attempt;
+            let unread = false;
+            s.event(
+                sid,
+                AdapterEvent::Steered {
+                    attempt,
+                    ack,
+                    unread,
+                },
+            );
+            given.push(input.original);
         }
         given
     };
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
-    // Queued together: one turn each, in order.
+    // Queued together: the turn has the place of the first one, and what waits
+    // for that place joins it as soon as it runs.
     let first = web(&mut s, "app 1");
     let second = s.say("c1", "telegram 2");
     let third = web(&mut s, "app 3");
     let (turn, given) = s.start(&sid);
     assert_eq!(inputs(&given), [first]);
-    // While it runs, nothing passes the one that waits.
+    assert_eq!(steers(&mut s, &sid, SteerAck::Incorporated), [third]);
+    // So does one written now, with the other still waiting.
     let fourth = web(&mut s, "app 4");
-    assert!(
-        steers(&mut s, &sid).is_empty(),
-        "it passed the one before it"
-    );
+    assert_eq!(steers(&mut s, &sid, SteerAck::Incorporated), [fourth]);
+    // Declined by this turn, one does not close it to what follows (F13).
+    let declined = web(&mut s, "app 5");
+    assert_eq!(steers(&mut s, &sid, SteerAck::Declined), [declined.clone()]);
+    let sixth = web(&mut s, "app 6");
+    assert_eq!(steers(&mut s, &sid, SteerAck::Incorporated), [sixth]);
     s.complete(&sid, &turn, "one");
+    // The next turn is the one that waited, not a later one. It is told what
+    // was read before it, and only that.
     let (turn, given) = s.start(&sid);
     assert_eq!(inputs(&given), [second]);
+    let text = &given[0].text;
+    let said: Vec<&str> = text.lines().filter(|l| l.starts_with('>')).collect();
+    assert!(text.starts_with("telegram 2\n[core: "), "{text}");
+    assert_eq!(said, ["> app 3", "> app 4", "> app 6"]);
     s.complete(&sid, &turn, "two");
     let (turn, given) = s.start(&sid);
-    assert_eq!(inputs(&given), [third, fourth]);
-    // One that this turn declines does not close it to what follows (F13).
-    let declined = web(&mut s, "app 5");
-    let [(original, attempt)] = &steers(&mut s, &sid)[..] else {
-        panic!("not steered");
-    };
-    assert_eq!(original, &declined);
-    s.event(
-        &sid,
-        AdapterEvent::Steered {
-            attempt: attempt.clone(),
-            ack: SteerAck::Declined,
-            unread: false,
-        },
-    );
-    let after = web(&mut s, "app 6");
-    let [(original, attempt)] = &steers(&mut s, &sid)[..] else {
-        panic!("a declined one held it");
-    };
-    assert_eq!(original, &after);
-    s.event(
-        &sid,
-        AdapterEvent::Steered {
-            attempt: attempt.clone(),
-            ack: SteerAck::Incorporated,
-            unread: false,
-        },
-    );
-    s.complete(&sid, &turn, "three");
-    let (turn, given) = s.start(&sid);
     assert_eq!(inputs(&given), [declined]);
-    // One retained is not in the queue: what is written after it goes on.
-    s.event(
+    assert!(given[0].text.ends_with("> app 6"), "{}", given[0].text);
+    // One retained is not in the queue: what is written after it goes on, with
+    // nothing to be told.
+    s.outcome(
         &sid,
-        AdapterEvent::Outcome {
-            turn,
-            result: TurnResult::RefusedBeforeWork {
-                reason: RefusalReason::Quota,
-                reset: None,
-            },
-            ran_tool: None,
-            stopped_early: None,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Quota,
+            reset: None,
         },
     );
     let later = s.say("c1", "telegram 7");
     let (_, given) = s.start(&sid);
     assert_eq!(inputs(&given), [later]);
+    assert_eq!(given[0].text, "telegram 7");
+}
+
+/// Between turns, no message passes an earlier one: here the harness takes
+/// nothing into a running turn.
+#[test]
+fn between_turns_no_message_passes_an_earlier_one() {
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let mut s = Sim::new();
+    s.default_caps.steer = false;
+    let sid = s.conversation("c1", "alpha");
+    let mut written = Vec::new();
+    for (n, place) in "ATAAT".chars().enumerate() {
+        let surface = match place {
+            'A' => Surface::Web,
+            _ => Surface::Telegram,
+        };
+        let (text, kind) = (format!("message {n}"), InputKind::Text);
+        let everyone = Audience::Everyone;
+        written.push(s.say_as("c1", &text, surface, kind, common::human(), everyone));
+    }
+    let mut read = Vec::new();
+    // One turn each, but the two of the app together.
+    for _ in 0..4 {
+        let (turn, given) = s.start(&sid);
+        assert!(given.iter().all(|i| !i.text.contains("[core: ")));
+        read.extend(given.into_iter().map(|i| i.original));
+        s.complete(&sid, &turn, "done");
+    }
+    assert_eq!(read, written);
 }
 
 /// `SabioAstra` r4 #1797-2: a continuation starts with no originals. A web and

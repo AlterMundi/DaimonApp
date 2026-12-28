@@ -76,12 +76,12 @@ fn destination(o: &Original) -> (Surface, &str) {
     )
 }
 
-/// What of the queue, in admission order, joins a turn: what `joins` lets, but
-/// no message of a person after one of a person that has to wait for another
-/// turn. They are read in the order they were admitted, whatever surface they
-/// came by. Only a queued one holds, until its own turn. One retained or
-/// uncertain is not in the queue, one given again was read in its place
-/// already, and what no person wrote neither holds nor is held.
+/// What of the queue, in admission order, joins the next turn: what `joins`
+/// lets, but no message of a person after one of a person that has to wait for
+/// another turn, whatever surface they came by. Only a queued one holds. One
+/// retained or uncertain is not in the queue, one given again was read in its
+/// place already, and what no person wrote neither holds nor is held. The turn
+/// that runs has a queue of its own (`offer_steers`).
 fn in_order(joins: impl Fn(&Original) -> bool) -> impl FnMut(&&Original) -> bool {
     let mut held = false;
     move |o| {
@@ -125,8 +125,24 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
 /// What the model reads after a message of a person's that is given again.
 const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, call goal_resume now with `conversation` (goal_get is refused here, and not needed) and say what came of it. If it does not, resume nothing. Do nothing else of it again, with any tool.]";
 
-/// How much of what a person wrote after a message given again goes with it.
+/// How much of what a person wrote after a message goes with it.
 const SINCE: usize = 16 * 1024;
+
+/// The texts of these messages, oldest first, as far as [`SINCE`] goes.
+fn quoted(messages: &mut [&Original]) -> Option<String> {
+    messages.sort_by_key(|o| std::cmp::Reverse(admission(o)));
+    let (mut said, mut size) = (Vec::new(), 0);
+    for o in messages {
+        size += o.text.len();
+        if size > SINCE {
+            said.push("> [earlier or longer ones are left out here]".into());
+            break;
+        }
+        said.push(format!("> {}", o.text.replace('\n', "\n> ")));
+    }
+    said.reverse();
+    (!said.is_empty()).then(|| said.join("\n\n"))
+}
 
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
@@ -510,7 +526,8 @@ impl Core {
                 .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
-    /// The next turn's originals.
+    /// The next turn's originals: everything the running turn did not take, of
+    /// every surface, in the order admitted.
     fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
         let mut queued: Vec<&Original> = self
             .queued_of(conv)
@@ -682,7 +699,7 @@ impl Core {
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();
-        for oid in batch {
+        for (n, oid) in batch.iter().enumerate() {
             let Some(mut o) = self.state.originals.get(oid).cloned() else {
                 continue;
             };
@@ -706,6 +723,9 @@ impl Core {
             }
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
+            }
+            if let Some(later) = self.read_before(&o, batch.get(n + 1)) {
+                input.text.push_str(&later);
             }
             inputs.push(input);
             o.attempts.push(aid);
@@ -795,6 +815,8 @@ impl Core {
     /// The one steer rule (F13): a first-class original for a session with a
     /// running turn is offered through `steer` when the adapter declares it,
     /// whatever its kind or surface. Exposure is recorded before the offer.
+    /// What is written where the turn answers is a queue of its own, in order:
+    /// one that waits for a turn at another place does not hold it.
     fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
         if !self.link(sid).caps().steer {
             return;
@@ -844,31 +866,42 @@ impl Core {
                 .filter_map(|a| self.state.originals.get(&a.original))
                 .min_by(|a, b| admission(a).cmp(&admission(b)))
         };
-        let joins = |o: &Original| {
-            o.again.is_none()
-                && !self.waits_for_input(o)
-                && !self.waits_on_failures(o)
-                && o.audience == turn_audience
-                && !self.answered_elsewhere(turn, o)
-        };
-        let mut queued: Vec<&Original> = self
+        let mut turn_destination = lead.or_else(first_offered).map(|o| {
+            let (surface, conversation) = destination(o);
+            (surface, conversation.to_owned())
+        });
+        let mut candidates: Vec<Original> = self
             .queued_of(conv)
-            .filter(|o| &o.conversation == conv && o.phase == Phase::Queued && first_class(o))
-            // It waits for the next turn, and does not close this one to what
-            // comes after it (F13).
-            .filter(|o| !self.declined(o, &turn.id))
-            .collect();
-        queued.sort_by(|a, b| admission(a).cmp(&admission(b)));
-        let first = || queued.iter().copied().find(|o| joins(o));
-        let turn_destination = lead.or_else(first_offered).or_else(first).map(destination);
-        let candidates: Vec<Original> = queued
-            .iter()
-            .copied()
-            .filter(in_order(|o| {
-                joins(o) && Some(destination(o)) == turn_destination
-            }))
+            .filter(|o| {
+                &o.conversation == conv
+                    && o.phase == Phase::Queued
+                    && first_class(o)
+                    && o.again.is_none()
+                    && !self.waits_for_input(o)
+                    && !self.waits_on_failures(o)
+                    && o.audience == turn_audience
+                    && !self.answered_elsewhere(turn, o)
+                    && turn_destination
+                        .as_ref()
+                        .is_none_or(|(surface, conversation)| {
+                            destination(o) == (*surface, conversation.as_str())
+                        })
+                    && !self.declined(o, &turn.id)
+            })
             .cloned()
             .collect();
+        candidates.sort_by(|a, b| admission(a).cmp(&admission(b)));
+        if turn_destination.is_none() {
+            turn_destination = candidates.first().map(|o| {
+                let (surface, conversation) = destination(o);
+                (surface, conversation.to_owned())
+            });
+            candidates.retain(|o| {
+                turn_destination
+                    .as_ref()
+                    .is_some_and(|(s, c)| destination(o) == (*s, c.as_str()))
+            });
+        }
         for mut o in candidates {
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {
@@ -926,21 +959,33 @@ impl Core {
             .filter(|o| admission(o) > admission(first) && self.human_authority(o))
             .filter(|o| given.iter().all(|g| g.id != o.id))
             .collect();
-        since.sort_by_key(|o| std::cmp::Reverse(admission(o)));
-        let (mut said, mut size) = (Vec::new(), 0);
-        for o in &since {
-            size += o.text.len();
-            if size > SINCE {
-                said.push("> [earlier or longer ones are left out here]".into());
-                break;
-            }
-            said.push(format!("> {}", o.text.replace('\n', "\n> ")));
-        }
-        said.reverse();
-        (!said.is_empty()).then(|| {
+        quoted(&mut since).map(|said| {
             format!(
-                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{}",
-                said.join("\n\n")
+                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{said}"
+            )
+        })
+    }
+
+    /// What the person wrote after a message of theirs that waited for this
+    /// turn, and the harness read before it: the running turn takes what is
+    /// written where it answers at once. Without this, its history would tell
+    /// it that the later one came first. `next`: the message this turn reads
+    /// after this one, which is told of what came after it.
+    fn read_before(&self, o: &Original, next: Option<&OriginalId>) -> Option<String> {
+        if o.again.is_some() || !self.human_authority(o) {
+            return None;
+        }
+        let next = next.and_then(|n| self.state.originals.get(n));
+        let mut later: Vec<&Original> = (self.state.originals.values())
+            .filter(|l| l.conversation == o.conversation && l.audience == o.audience)
+            .filter(|l| l.receipts.incorporation.is_some() && l.again.is_none())
+            .filter(|l| admission(l) > admission(o))
+            .filter(|l| next.is_none_or(|n| admission(l) < admission(n)))
+            .filter(|l| self.human_authority(l))
+            .collect();
+        quoted(&mut later).map(|said| {
+            format!(
+                "\n[core: this message waited for a turn of its own. After it they wrote what is quoted here, oldest first, and that was read already, in an earlier turn: do not do it again. Where it changes what this message asks, it is their later word.]\n{said}"
             )
         })
     }
