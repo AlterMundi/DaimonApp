@@ -1175,6 +1175,11 @@ class Provider:
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
 
+    def stream_newest(self):
+        """The sequence of the paired owner's newest stream event."""
+        with closing(readonly(self.receiver['db_path'])) as db:
+            return db.execute('SELECT MAX(seq) FROM integrator_stream WHERE human_id=?', (self.human,)).fetchone()[0]
+
     def stream_instructions(self, named):
         """stream.events for instructions already read: only where they stand now."""
         if not named or len(named) > self.INSTRUCTION_READ:

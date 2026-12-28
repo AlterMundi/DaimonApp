@@ -435,8 +435,8 @@
               for (const topic of ingest(page, "after")) changed.add(topic);
               if (!page.more) break;
             }
+            for (const topic of await check(owned)) changed.add(topic);
           } while (flight.again && owned === generation);
-          for (const topic of await check(owned)) changed.add(topic);
           if (owned === generation) failure = undefined;
         } catch (error) { if (owned === generation) failure = error; /* The next follow reads again from the same cursor. */ }
         finally { if (following === flight) following = undefined; }

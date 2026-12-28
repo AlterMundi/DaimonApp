@@ -413,6 +413,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     @app.get('/api/interaction/events')
     async def interaction_events(request: Request):
         session = await authorize_async(request)
+        from starlette.concurrency import run_in_threadpool
         from .live import changes
         paths = [Path(provider.receiver['db_path'])]
         if config.get('activity_state_dir'):
@@ -423,7 +424,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if alert_subscribe:
             subscriptions['alerts'] = alert_subscribe
         async def stream():
-            checked = time.monotonic()
+            checked, newest = time.monotonic(), None
             async for changed in changes(paths, subscriptions=subscriptions):
                 if await request.is_disconnected():
                     break
@@ -436,6 +437,16 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 except HTTPException:
                     yield 'event: expired\ndata: {}\n\n'
                     break
+                if 'conversation' in changed:
+                    # The store changes far more often than its stream: only a
+                    # notice that names the stream has something to follow.
+                    try:
+                        latest = await run_in_threadpool(provider.stream_newest)
+                    except (AttributeError, sqlite3.Error, ProviderUnavailable, OSError):
+                        latest = newest
+                    if latest != newest:
+                        newest = latest
+                        changed.add('stream')
                 if changed:
                     yield f'data: {json.dumps({"changes": sorted(changed)})}\n\n'
                 else:
