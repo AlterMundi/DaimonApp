@@ -1239,6 +1239,7 @@ def v27():
         x.j.stop()  # and once more with the Gateway started again
         x.j.start()
         time.sleep(8)
+        wait('a look finds it served', lambda: opening(h, 60)['state'] == 'served', 60)  # when the next look comes depends on the load
         counts = {'left': {k: move_of(h, 60)['left'][k] for k in ('asked', 'cut')}, 'told': len(notice(h, 60)), 'crossed': len(notice(h, 60, 'asked this at')), 'in_all': '2 in all' in told,
                   'never': [l.count('(never started)') for l in told.splitlines()[1:]], 'read': len(posts(x, 60, 'the bed is looked at')), 'state': opening(h, 60)['state'],
                   'said': len(posts(x, 60, 'does not answer yet')), 'alerts': h.told(), 'woken': len(woken(x)), 'scenario': move_of(h, 60)['scenario']}
