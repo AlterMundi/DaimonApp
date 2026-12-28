@@ -1498,9 +1498,9 @@ jobs:
         env:
           TEXT: ${{ needs.scope.outputs.text }}
         run: |
-          not_run=
-          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_integradora_duties,j_matrix,j_shutdown,j_reverse_door,j_unattended_asks,j_topic_open,j_one_update,one_update,j_topic_moves,j_harvest_move; fi
-          python3 -B scripts/v1_acceptance.py --summary --not-run "$not_run" --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
+          without_text=
+          if [ "$TEXT" != true ]; then without_text=--without-text; fi
+          python3 -B scripts/v1_acceptance.py --summary $without_text --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
       # What a release and a topic's move ask for (scripts/v1_acceptance.py
       # --release, scripts/topic_acceptance.py): only a complete run writes it.
       - name: The acceptance record of this commit
