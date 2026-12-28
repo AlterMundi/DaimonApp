@@ -905,6 +905,23 @@ class State(unittest.TestCase):
             with self.subTest(active=active, pid=pid, job=job, code=code), mock.patch.object(releases.subprocess, 'run', return_value=done):
                 self.assertEqual(releases.state('daimon-t60'), says)
 
+    def test_what_goes_on_is_said_by_a_whole_answer_alone(self):
+        def says(code, out):
+            with tempfile.TemporaryDirectory() as at:
+                program = pathlib.Path(at) / 'daimon-entry'
+                program.write_text(f"#!/bin/sh\ncat <<'E'\n{out}\nE\nexit {code}\n")
+                program.chmod(0o755)
+                with mock.patch.object(releases, 'PROGRAM', program):
+                    return releases.left('daimon-t60')
+        self.assertEqual(says(0, '{"ok": true, "left": []}'), [])
+        self.assertEqual(says(0, '{"ok": true, "left": ["PID 7 goes on"]}'), ['PID 7 goes on'])
+        for code, out in ((1, '{"ok": true, "left": []}'), (0, ''), (0, '[]'), (0, '{"ok": true}'), (0, '{"ok": false, "left": []}'), (0, '{"ok": true, "left": "x"}'),
+                          (0, '{"ok": true, "left": [""]}'), (0, '{"ok": true, "left": ["PID 7 a\\nb"]}'), (0, '{"ok": true, "left": []} and more')):
+            with self.subTest(code=code, out=out), self.assertRaises((ValueError, subprocess.SubprocessError)):
+                says(code, out)
+        with mock.patch.object(releases, 'PROGRAM', pathlib.Path('/nowhere/daimon-entry')), self.assertRaises(OSError):
+            releases.left('daimon-t60')
+
 
 if __name__ == '__main__':
     unittest.main()

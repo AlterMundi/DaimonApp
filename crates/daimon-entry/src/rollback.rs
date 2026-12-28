@@ -359,7 +359,7 @@ pub(crate) struct Found {
 /// A command that goes on with nobody to answer for it ([`left`]) is in the way
 /// of any release, whatever that one reads.
 pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, String> {
-    let left = left::here(None)?.into_iter();
+    let left = left::of_config(path)?.into_iter();
     let mut blockers: Vec<_> = left
         .map(|l| format!("{l}; {GOES_BACK_BY_ITSELF}"))
         .collect();
@@ -731,7 +731,7 @@ fn private_dir() -> Result<PathBuf, String> {
         .map_or(0, |d| d.as_nanos());
     for n in 0..64 {
         let dir = base.join(format!(
-            "daimon-rollback-check-{}-{nanos}-{n}",
+            "rollback-check-of-{}-{nanos}-{n}",
             std::process::id()
         ));
         let mut new = std::fs::DirBuilder::new();

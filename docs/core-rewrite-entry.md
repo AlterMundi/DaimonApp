@@ -1662,7 +1662,11 @@ has set on both while they live: `topic` is `avoid`, and `commands` has `none`.
   crossing, and `start-topic`, which leaves the Topic on the release that ran. Nobody ends one for
   it: its group says whose it was, and not that it is to end. A stop of the unit
   (`systemctl --user stop daimon-N`) ends the entry alone, and none of these. Only the server
-  of `sccache` does not count. `crates/daimon-entry/src/left.rs` and `left` of `scripts/topic/releases.py`.
+  of `sccache` does not count. One program reads it, `crates/daimon-entry/src/left.rs`: the entry for
+  itself, `rollback-check` for the Topic of the configuration it is asked about, whoever asks, and
+  `daimon-entry left UNIT` for `deploy-topic.sh`, which asks the entry of its own release. A stop that finds
+  one only once the entry has ended has it running again before it says so (exit 3), or keeps what it
+  owes (`STATE/stopping`) and says that it is not known (5).
 - **What the model reads** of a command that was killed is what its harness says. Nothing of
   ours says anything of it, as a status proves no cause. Antigravity says `The command exited
   with code 137.`, and Claude Code `Exit code 1` where the whole group is killed, as

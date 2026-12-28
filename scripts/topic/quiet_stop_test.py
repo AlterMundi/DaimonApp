@@ -26,6 +26,8 @@ import own_manager  # noqa: E402
 
 if __name__ == '__main__':
     own_manager.own()
+# The real one: deploy-topic.sh asks it what goes on in the groups of the commands.
+PROGRAM = pathlib.Path(os.environ.get('DAIMON_TEST_BIN') or HERE.parent.parent / 'target/debug').resolve() / 'daimon-entry'
 UNITS = pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / 'systemd/user'
 ENTRY = r'''
 import http.server, json, os, pathlib, signal, socketserver, sqlite3, subprocess, sys, threading, time
@@ -55,6 +57,9 @@ adapter = None if (at / 'no-adapter').exists() else subprocess.Popen([str(at / '
 while True:
     time.sleep(0.005)
     if deaf and not (at / 'deaf').exists(): deaf = signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM]) and False
+    if (at / 'command-below').exists():
+        (at / 'command-below').unlink()
+        subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=work.slice', f'--unit=run-{at.name}.below', 'sleep', '1000'])
     if (at / 'begin').exists():
         kind, first, last = WORKS[(at / 'begin').read_text()]
         (at / 'begin').unlink()
@@ -116,6 +121,8 @@ class Case(unittest.TestCase):
         for d in ('core', 'bin'):
             (self.at / d).mkdir(parents=True)
         (self.home / 'releases').mkdir()
+        self.release = self.home / 'release'
+        self.released(self.release)
         (self.at / 'entry.json').write_text(json.dumps({'status': f'127.0.0.1:{20000 + os.getpid() % 10000}', 'conversation': {'id': 'c'}}))
         (self.at / 'bin/daimon-entry').write_text(ENTRY)
         (self.at / 'looks.py').write_text(LOOKS % str(self.at))
@@ -135,6 +142,15 @@ class Case(unittest.TestCase):
         self.restarts('on-failure', 0.1)
         ctl('enable', self.unit, self.relay)
         self.start()
+
+    def released(self, at):
+        """The scripts of a release, with its program beside them."""
+        shutil.copytree(HERE, at / 'scripts/topic', ignore=shutil.ignore_patterns('__pycache__'))
+        (at / 'bin').mkdir()
+        (at / 'bin/daimon-entry').symlink_to(PROGRAM)
+        self.script = self.script or at / 'scripts/topic/deploy-topic.sh'
+
+    script = None
 
     def restarts(self, when, seconds, limit=0):
         (UNITS / f'{self.unit}.service').write_text(f'[Unit]\nStartLimitIntervalSec=60\nStartLimitBurst={limit or 1000}\n[Service]\nExecStart={sys.executable} {self.at}/bin/daimon-entry {self.at}/entry.json\n'
@@ -202,7 +218,7 @@ class Case(unittest.TestCase):
         return {**os.environ, 'HOME': str(self.home), 'DAIMON_CORE_RELEASES': str(self.home / 'releases'), 'DAIMON_TOPIC_UNFINISHED': str(self.at / 'looks.py')}
 
     def deploy(self, what):
-        done = subprocess.run(['/bin/bash', str(HERE / 'deploy-topic.sh'), what, self.name], capture_output=True, text=True, env=self.env(), timeout=120)
+        done = subprocess.run(['/bin/bash', str(self.script), what, self.name], capture_output=True, text=True, env=self.env(), timeout=120)
         return done.returncode, done.stdout + done.stderr
 
     def doc(self, kind, body):
@@ -255,19 +271,29 @@ class Case(unittest.TestCase):
                 self.assertIs(self.stopped(), False)
         self.nothing_is_left()
 
-    def test_the_commands_in_their_own_group_are_stopped_with_it_and_go_on(self):
-        # One that left its parent and its session, as Codex starts them: nothing but its group says whose it is.
-        # It has the name of the helper of builds, the only one that keeps no Topic, until it is told to have another.
+    def command(self):
+        """(its PID, its state) of a command that left its parent and its session, as Codex starts them: nothing but its group says whose it is.
+        It has the name of the helper of builds, the only one that keeps no Topic, until it is told by a signal to have another."""
         (self.at / 'sccache').symlink_to(sys.executable)
         code = 'import os, signal, time\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\n' \
                'signal.signal(signal.SIGUSR1, lambda *_: open("/proc/self/comm", "w").write("work"))\n' f'open({str(self.at / "command")!r}, "w").write(str(os.getpid()))\ntime.sleep(1000)\n'
-        subprocess.run(['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=work.slice', f'--unit=run-daimon-{self.name}.1', '--', self.at / 'sccache', '-c', code], check=True, timeout=30)
+        self.scope = f'run-daimon-{self.name}.1.scope'
+        subprocess.run(['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=work.slice', f'--unit={self.scope}', '--', self.at / 'sccache', '-c', code], check=True, timeout=30)
         pid = until(lambda: (self.at / 'command').exists() and (self.at / 'command').read_text())
-        self.addCleanup(ctl, 'stop', f'run-daimon-{self.name}.1.scope')
+        self.addCleanup(ctl, 'stop', self.scope)
+        self.assertIn(f'/work.slice/{self.scope}', pathlib.Path(f'/proc/{pid}/cgroup').read_text())
+        return pid, lambda: pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1][0]
 
-        def state():
-            return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1][0]
-        self.assertIn(f'/work.slice/run-daimon-{self.name}.1.scope', pathlib.Path(f'/proc/{pid}/cgroup').read_text())
+    def told_at_the_last_look(self, pid, more=''):
+        """Its signal comes while it is stopped: so it is found only once the entry has ended."""
+        (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + f'import os, signal\nif stopped:\n    os.kill({pid}, signal.SIGUSR1)\n    {more or "pass"}\nprint(0)\n')
+
+    def unattended(self, pid):
+        os.kill(int(pid), signal.SIGUSR1)
+        until(lambda: pathlib.Path(f'/proc/{pid}/comm').read_text() == 'work\n')
+
+    def test_the_commands_in_their_own_group_are_stopped_with_it_and_go_on(self):
+        pid, state = self.command()
         (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + f'if stopped: (at / "seen").write_text(pathlib.Path("/proc/{pid}/stat").read_text())\n'
                                           'print(int(stopped and (at / "busy").exists()))\n')
         (self.at / 'busy').touch()
@@ -276,27 +302,126 @@ class Case(unittest.TestCase):
         code, said = self.deploy('--halt')
         self.assertEqual((code, (self.at / 'seen').read_text().rsplit(') ', 1)[1][0], until(lambda: state() == 'S'), self.pids()), (3, 'T', True, before), said)
         (self.at / 'busy').unlink()
-        # Told while it is stopped, it is found only once the entry has ended: that runs again, and nothing is owed.
-        (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + f'import os, signal\nif stopped: os.kill({pid}, signal.SIGUSR1)\nprint(0)\n')
-        code, said = self.deploy('--halt')
-        self.assertEqual((code, f'PID {pid} goes on' in said, state(), '0' in self.pids(), (self.at / 'stopping').exists()), (3, True, 'S', False, False), said)
-        self.assertNotEqual(self.pids()[0], before[0], said)
-        before = self.pids()
+        self.unattended(pid)
         (self.at / 'looks.py').write_text('print(0)\n')
         # Nothing that runs answers for it: that alone keeps the Topic, whoever closes it, and says which it is and how a person ends it.
         for act in ('--close', '--halt'):
             code, said = self.deploy(act)
             self.assertEqual((code, self.pids(), state()), (3, before, 'S'), said)
             self.assertIn(f'PID {pid} goes on', said)
-            self.assertIn(f'systemctl --user stop run-daimon-{self.name}.1.scope', said)
-        ctl('stop', self.unit)  # and with the entry down, or gone meanwhile
+            self.assertIn(f'systemctl --user stop {self.scope}', said)
+        ctl('stop', self.unit)  # and with the entry down
         code, said = self.deploy('--halt')
         self.assertEqual((code, f'PID {pid} goes on' in said, state()), (3, True, 'S'), said)
-        ctl('stop', f'run-daimon-{self.name}.1.scope')
+        ctl('stop', self.scope)
         self.start()
         self.assertEqual(self.deploy('--close')[0], 0)
         self.down()
         self.nothing_is_left()
+
+    def did_not_open(self):
+        """An opening of the one that runs finds it open, and that no release can take it: it stops it."""
+        (self.at / 'release.json').write_text(json.dumps({'silent': {'no': True, 'at': int(time.time()) + 1000}}))
+
+    def test_what_is_found_only_once_it_has_ended_has_it_running_again(self):
+        for act in ('--halt', '--open'):
+            with self.subTest(act):
+                pid, state = self.command()
+                self.did_not_open()
+                before = self.pids()
+                self.told_at_the_last_look(pid)
+                code, said = self.deploy(act)
+                self.assertEqual((code, f'PID {pid} goes on' in said, state(), '0' in self.pids(), (self.at / 'stopping').exists()), (3, True, 'S', False, False), said)
+                self.assertNotEqual(self.pids()[0], before[0], said)
+                ctl('stop', self.scope)
+                for name in ('sccache', 'command'):
+                    (self.at / name).unlink()
+
+    def test_one_that_ends_by_itself_at_a_look_is_looked_at_again(self):
+        """As an opening whose entry keeps ending: it is between two starts when what looked at it goes."""
+        self.restarts('on-failure', 3)
+        (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + 'import os, signal\nonce = at / "once"\nif stopped and not once.exists():\n    once.touch()\n'
+                                          '    os.kill(int((at / "up").read_text()), signal.SIGKILL)\n    print(1)\nelse: print(0)\n')
+        code, said = self.deploy('--halt')
+        self.assertEqual((code, (self.at / 'once').exists(), self.pids(), (self.at / 'stopping').exists()), (0, True, ['0', '0'], False), said)
+        self.nothing_is_left()
+
+    def test_an_opening_that_keeps_ending_owes_no_start(self):
+        """It was told nothing, and its opener tries it again: a start that is owed would be done at each tick, and nobody would hear that it failed."""
+        self.restarts('on-failure', 3)
+        self.did_not_open()
+        self.tool('sed', 'if [[ "$*" = *SigCgt* ]]; then kill -KILL $(cat AT/up); exit 1; fi; exec REAL "$@"\n')
+        code, said = self.deploy('--open')
+        self.assertEqual((code, (self.at / 'stopping').exists()), (1, False), said)
+        until(lambda: self.active() == 'active')
+        self.nothing_is_left()
+
+    def test_what_was_not_seen_to_run_again_is_owed_and_not_said_to_go_on(self):
+        for act in ('--halt', '--open'):
+            with self.subTest(act):
+                pid, state = self.command()
+                self.did_not_open()
+                self.told_at_the_last_look(pid, '(at / "bin/daimon-entry").write_text("raise SystemExit(1)")')
+                code, said = self.deploy(act)
+                self.assertEqual((code, state(), (self.at / 'stopping').read_text()), (5, 'S', 'restart\n'), said)
+                (self.at / 'bin/daimon-entry').write_text(ENTRY)
+                ctl('reset-failed', self.unit)
+                self.assertEqual(self.deploy('--again')[0], 0)
+                self.assertEqual(('0' in self.pids(), (self.at / 'stopping').exists(), state()), (False, False, 'S'))
+                ctl('stop', self.scope)
+                for name in ('sccache', 'command'):
+                    (self.at / name).unlink()
+
+    def test_a_group_that_cannot_be_listed_is_not_an_empty_one(self):
+        pid, state = self.command()
+        self.unattended(pid)
+        (self.at / 'looks.py').write_text('print(0)\n')
+        group = pathlib.Path('/sys/fs/cgroup' + pathlib.Path(f'/proc/{pid}/cgroup').read_text().strip().removeprefix('0::'))
+        before, mode = self.pids(), group.stat().st_mode
+        for at in (group, group.parent):  # the search in it, and in the slice of all
+            was = at.stat().st_mode
+            at.chmod(0o300)
+            try:
+                for act in ('--close', '--halt'):
+                    with self.subTest(at=at.name, act=act):
+                        code, said = self.deploy(act)
+                        self.assertEqual((code, 'cannot be read' in said, self.pids(), state()), (3, True, before, 'S'), said)
+            finally:
+                at.chmod(was)
+        self.assertEqual(group.stat().st_mode, mode)
+
+    def test_a_reader_that_says_no_whole_answer_does_not_say_none(self):
+        before, program = self.pids(), self.release / 'bin/daimon-entry'
+        for text in ('exit 1', 'kill -9 $$', 'echo \'{"ok": true, "left": []}\'; exit 1', '', 'echo "[]"', 'echo \'{"ok": true}\'', 'echo \'{"ok": true, "left": [""]}\''):
+            with self.subTest(text):
+                program.unlink()
+                program.write_text(f'#!/bin/bash\n{text}\n')
+                program.chmod(0o755)
+                code, said = self.deploy('--close')
+                self.assertEqual((code, 'cannot be read' in said, self.pids()), (3, True, before), said)
+
+    def test_a_look_is_of_the_topic_asked_about_whoever_asks(self):
+        self.addCleanup(ctl, 'stop', f'run-{self.unit}.below.scope', f'run-daimon-asks{self.name}.own.scope')
+        (self.at / 'command-below').touch()  # one of the entry that runs
+        until(lambda: ctl('is-active', f'run-{self.unit}.below.scope') == 'active')
+        look = [str(PROGRAM), 'rollback-check', str(self.at / 'entry.json'), '--for', '999', '--look']
+        by = self.home / 'by-another-topic'
+        by.write_text(f"""#!/bin/bash
+systemd-run --user --scope --quiet --collect --slice=work.slice --unit=run-daimon-asks{self.name}.own sleep 1000 &
+until [ "$(systemctl --user is-active run-daimon-asks{self.name}.own.scope)" = active ]; do sleep 0.05; done
+{' '.join(look)} >{by}.said
+""")
+
+        def asked():
+            outside = subprocess.run(look, capture_output=True, text=True, timeout=60).stdout
+            ctl('stop', f'run-daimon-asks{self.name}.own.scope')
+            subprocess.run(['/usr/bin/systemd-run', '--user', '--wait', '--collect', '--quiet', f'--unit=daimon-asks{self.name}', '/bin/bash', str(by)], check=False, timeout=60)
+            return [json.loads(said)['blockers'] for said in (outside, pathlib.Path(f'{by}.said').read_text())]
+        self.assertEqual(asked(), [[], []])
+        pid, _ = self.command()
+        self.unattended(pid)
+        for blockers in asked():
+            self.assertEqual([f'PID {pid} goes on' in b for b in blockers], [True], blockers)
 
     def test_it_goes_on_whoever_is_killed(self):
         (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + 'if stopped:\n    (at / "held").touch()\n    time.sleep(60)\nprint(0)\n')
@@ -304,7 +429,7 @@ class Case(unittest.TestCase):
         for who in ('its unit', 'who asked'):
             with self.subTest(killed=who):
                 (self.at / 'held').unlink(missing_ok=True)
-                p = subprocess.Popen(['/bin/bash', str(HERE / 'deploy-topic.sh'), '--close', self.name], env=self.env(), stdout=subprocess.DEVNULL, start_new_session=True)
+                p = subprocess.Popen(['/bin/bash', str(self.script), '--close', self.name], env=self.env(), stdout=subprocess.DEVNULL, start_new_session=True)
                 until((self.at / 'held').exists)
                 if who == 'who asked':
                     os.killpg(p.pid, signal.SIGKILL)
@@ -328,10 +453,10 @@ class Case(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def asked(self, what, script=HERE / 'deploy-topic.sh'):
+    def asked(self, what, script=None):
         out = open(self.at / 'said', 'w+')  # noqa: SIM115
         self.addCleanup(out.close)
-        p = subprocess.Popen(['/bin/bash', str(script), what, self.name], env=self.env(), stdout=out, stderr=out, start_new_session=True)
+        p = subprocess.Popen(['/bin/bash', str(script or self.script), what, self.name], env=self.env(), stdout=out, stderr=out, start_new_session=True)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         return p
 
@@ -373,8 +498,8 @@ exec REAL "$@"
 
     def test_what_another_stop_stopped_is_not_let_go_by_who_could_make_none(self):
         """The other one comes after the first check of this one. With its bound over, it is not known: exit 5, and the next act finds out."""
-        copy = self.home / 'copy/topic'
-        shutil.copytree(HERE, copy)
+        self.released(self.home / 'copy')
+        copy = self.home / 'copy/scripts/topic'
         script = (copy / 'deploy-topic.sh').read_text()
         self.assertEqual(script.count('SECONDS + 200'), 1)
         (copy / 'deploy-topic.sh').write_text(script.replace('SECONDS + 200', 'SECONDS + 4'))

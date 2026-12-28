@@ -2,8 +2,6 @@
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
 tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
 (`starts`), and that nothing could start and why (`silent`), and what was said of that (`said`). Read by start-topic, daimon-release and the scripts that open a Topic."""
-import contextlib
-import errno
 import http.client
 import json
 import os
@@ -22,6 +20,7 @@ STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
+PROGRAM = pathlib.Path(__file__).resolve().parents[2] / 'bin/daimon-entry'  # of the release of this file
 ANSWERS = 60  # seconds for an answer (docs/core-rewrite-entry.md, One pointer, has the measure)
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
 LOOKS = 3  # PROJECTS of crates/daimon-entry/src/rollback.rs: the first number whose `rollback-check` may write, and takes `--look`
@@ -110,51 +109,13 @@ def state(unit):
 
 
 def left(unit):
-    """[words] of each command that goes on in a group of its own (work-scope) of this Topic with nothing that runs now to answer for it: its worker died
-    first, or it left its parents. It is work in hand, whatever the entry does. Nobody ends it for that. An error where it cannot be read."""
-    def show(what, *of):
-        return subprocess.run(['systemctl', '--user', 'show', '-p', what, '--value', *of], capture_output=True, text=True, timeout=60, check=True).stdout.strip()
-
-    def parent(pid):
-        """None of one that ended."""
-        try:
-            state, above = pathlib.Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].split()[:2]
-        except (FileNotFoundError, ProcessLookupError):
-            return None
-        return None if state in (b'Z', b'X') else int(above)
-
-    def ours(pid):
-        while pid and pid != main:
-            pid = parent(pid)
-        return bool(pid)
-    main, manager, said = int(show('MainPID', unit) or 0), show('ControlGroup'), []
-    if not manager:
-        raise OSError('systemd does not say its group')
-    try:
-        scopes = sorted(n for n in os.listdir(f'/sys/fs/cgroup{manager}/work.slice') if n.startswith(f'run-{unit}.') and n.endswith('.scope'))
-    except FileNotFoundError:
-        return []  # none was ever made
-    for scope in scopes:
-        pids = []
-        for at, _, _ in os.walk(f'/sys/fs/cgroup{manager}/work.slice/{scope}'):
-            try:
-                pids += map(int, pathlib.Path(at, 'cgroup.procs').read_text().split())
-            except OSError as e:
-                if e.errno not in (errno.ENOENT, errno.ENODEV):  # it ended
-                    raise
-        alone = []
-        for pid in pids:
-            if parent(pid) is None:
-                continue
-            if main and ours(pid):
-                break
-            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                line = pathlib.Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
-                if pathlib.Path(f'/proc/{pid}/comm').read_text().strip() != 'sccache':  # a helper of builds, as for the gate of a stop
-                    alone.append(f'PID {pid} goes on unattended until it ends, or: systemctl --user stop {scope} (`{" ".join(line.split())[:60]}`)')
-        else:
-            said += alone[:1]
-    return said
+    """[words] of each command that goes on in a group of its own (work-scope) of this Topic with nothing that runs now to answer for it, as the entry of
+    this same release reads it (crates/daimon-entry/src/left.rs), the only one that does. An error for any other answer than a whole one."""
+    done = subprocess.run([str(PROGRAM), 'left', unit], capture_output=True, text=True, timeout=ANSWERS, check=True)
+    said = json.loads(done.stdout)
+    if type(said) is not dict or said.get('ok') is not True or type(said.get('left')) is not list or not all(type(w) is str and re.fullmatch(r'PID [0-9]+ .+', w) for w in said['left']):
+        raise ValueError('what it says is no answer')
+    return said['left']
 
 
 def names(what, now):

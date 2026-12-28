@@ -67,13 +67,18 @@ def fixture():
             how = case.split()[1]
             tools = self.home / 'tools'
             tools.mkdir()
-            real = {name: shutil.which(name) for name in (*COMMANDS, 'sleep')}
+            real = {name: shutil.which(name) for name in (*COMMANDS, 'sleep', 'true')}
             for name in real:
                 text = SHIM.replace('REAL', real[name]).replace('AT', str(self.at)).replace('UNIT', self.unit)
                 for word, program in (('CTL', 'systemctl'), ('HEAD', 'head'), ('RM ', 'rm'), ('GREP', 'grep'), ('SLEEP', 'sleep'), ('MV ', 'mv'), ('FLOCK', 'flock')):
                     text = text.replace(word, real[program] + ' ' * word.endswith(' '))
                 (tools / name).write_text(text)
                 (tools / name).chmod(0o755)
+            # Its own program, by its path and not by its name.
+            program = self.release / 'bin/daimon-entry'
+            program.unlink()
+            program.write_text((tools / 'true').read_text().replace(real['true'], str(q.PROGRAM)))
+            program.chmod(0o755)
             self.tools = tools
             if how in ('dies', 'between'):
                 self.restarts('always' if how == 'dies' else 'on-failure', 2)
@@ -145,7 +150,7 @@ def fixture():
             env = {**self.env(), 'PATH': f'{self.tools}:{os.environ["PATH"]}'}
             # It says its own PID, as the shell that is killed, and not one below it.
             with open(self.at / 'said', 'w') as out:
-                p = subprocess.Popen(['/bin/bash', '-c', 'echo $$ >"$0"; exec /bin/bash "$@"', str(self.at / 'asker'), str(q.HERE / 'deploy-topic.sh'), self.act, self.name],
+                p = subprocess.Popen(['/bin/bash', '-c', 'echo $$ >"$0"; exec /bin/bash "$@"', str(self.at / 'asker'), str(self.script), self.act, self.name],
                                      env=env, stdout=out, stderr=out, start_new_session=True)
                 code = p.wait(timeout=240)
             (self.at / 'fault').unlink(missing_ok=True)
@@ -181,7 +186,7 @@ def fixture():
                 self.assertTrue(self.act == '--halt' or self.enabled() == [False, False], said)
             elif code == 0 and self.act == '--again':
                 self.assertTrue('0' not in up and self.told is None and all(self.enabled()) and not (self.at / 'stopping').exists(), said)
-            elif code in (1, 3) and self.act != '--open':  # it goes on, and owes nothing
+            elif code == 3 or code == 1 and self.act != '--open':  # it goes on, and owes nothing
                 self.assertFalse((self.at / 'stopping').exists(), said)
                 q.until(lambda: '0' not in self.pids())
             self.quiet()

@@ -249,7 +249,7 @@ impl Crossing {
         self.current().filter(|(to, _)| *to != self.own)?;
         let mut last = lock(&self.left);
         if last.as_ref().is_none_or(|(at, _)| at.elapsed() >= LOOKS) {
-            let found = left::here(Some(std::process::id())).unwrap_or_else(|e| vec![e]);
+            let found = left::here().unwrap_or_else(|e| vec![e]);
             *last = (!found.is_empty()).then(|| (Instant::now(), found.join("; ")));
         }
         last.as_ref().map(|(_, found)| found.clone())

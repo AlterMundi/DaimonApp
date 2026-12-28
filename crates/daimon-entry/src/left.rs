@@ -2,41 +2,116 @@
 //! (`scripts/topic/work-scope`) with nothing that runs now to answer for them:
 //! the worker that began them died first, or they left their parents. That is
 //! work of the conversation: it does not go to another release meanwhile, and
-//! `deploy-topic.sh` asks the same (`releases.py`, `left`). Nobody ends one for
-//! it, as its group says whose it was and not that it is to end.
+//! `deploy-topic.sh` asks this same (`daimon-entry left UNIT`). Nobody ends one
+//! for it, as its group says whose it was and not that it is to end.
 
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use daimon_core::process;
+use serde_json::json;
 
-/// The words of each one of the Topic whose unit this process is in, each with
-/// its PID, its group and how a person ends it. `answers` has below it what is
-/// not one of them. What cannot be read is an error, and not none.
-pub(crate) fn here(answers: Option<u32>) -> Result<Vec<String>, String> {
+const GROUPS: &str = "/sys/fs/cgroup";
+
+/// The words of each one of the Topic whose entry this process is, each with
+/// its PID, its group and how a person ends it. What cannot be read is an
+/// error, and not none.
+pub(crate) fn here() -> Result<Vec<String>, String> {
     let own = std::fs::read_to_string("/proc/self/cgroup");
-    own.and_then(|own| of(Path::new("/sys/fs/cgroup"), &own, answers))
-        .map_err(|e| format!("what goes on in the groups of its commands cannot be read: {e}"))
+    own.and_then(|own| of_own(Path::new(GROUPS), &own, std::process::id()))
+        .map_err(unread)
 }
 
-fn of(root: &Path, own: &str, answers: Option<u32>) -> io::Result<Vec<String>> {
+/// The same of the Topic whose configuration this is, whoever asks: its unit
+/// has the name of the directory of its state (`scripts/topic/releases.py`).
+pub(crate) fn of_config(config: &Path) -> Result<Vec<String>, String> {
+    match unit_of(config).map_err(unread)? {
+        Some(unit) => of_unit(&unit).map_err(unread),
+        None => Ok(Vec::new()), // Of no Topic: its commands are nobody's by name.
+    }
+}
+
+/// `daimon-entry left UNIT`: `{"ok": true, "left": [WORDS]}`, or its error.
+pub(crate) fn cli(args: &[String]) -> i32 {
+    let [unit] = args else {
+        eprintln!("usage: daimon-entry left daimon-NAME");
+        return 2;
+    };
+    let read = of_unit(unit);
+    let ok = read.is_ok();
+    let said = match read {
+        Ok(left) => json!({ "ok": true, "left": left }),
+        Err(e) => json!({ "ok": false, "error": unread(e) }),
+    };
+    println!("{said}");
+    i32::from(!ok)
+}
+
+#[allow(clippy::needless_pass_by_value, reason = "for map_err")]
+fn unread(e: io::Error) -> String {
+    format!("what goes on in the groups of its commands cannot be read: {e}")
+}
+
+fn unit_of(config: &Path) -> io::Result<Option<String>> {
+    let at = std::path::absolute(config)?;
+    let name = at.parent().and_then(Path::file_name);
+    let name = name.and_then(|n| n.to_str()).unwrap_or_default();
+    Ok(name.starts_with("daimon-").then(|| name.to_owned()))
+}
+
+/// By what systemd says now of it and of its own group.
+fn of_unit(unit: &str) -> io::Result<Vec<String>> {
+    let main = show("MainPID", Some(unit))?;
+    let main: u32 = main.parse().map_err(io::Error::other)?;
+    let manager = show("ControlGroup", None)?;
+    let manager = manager
+        .strip_prefix('/')
+        .ok_or_else(|| io::Error::other("systemd does not say its group"))?;
+    let all = Path::new(GROUPS).join(manager).join("work.slice");
+    among(&all, unit, (main != 0).then_some(main)).map(Option::unwrap_or_default)
+}
+
+fn show(what: &str, of: Option<&str>) -> io::Result<String> {
+    let said = Command::new("systemctl")
+        .args(["--user", "show", "-p", what, "--value"])
+        .args(of)
+        .output()?;
+    if !said.status.success() {
+        return Err(io::Error::other(format!(
+            "systemctl ended with {}",
+            said.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&said.stdout).trim().to_owned())
+}
+
+/// By the group that the entry reads of itself, as it looks often.
+fn of_own(root: &Path, own: &str, main: u32) -> io::Result<Vec<String>> {
     let own = root.join(own.trim().trim_start_matches("0::/"));
     let unit = own.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some(unit) = (unit.strip_suffix(".service")).filter(|u| u.starts_with("daimon-")) else {
-        return Ok(Vec::new()); // It is no unit of a Topic: its commands are nobody's by name.
+        return Ok(Vec::new()); // It is no unit of a Topic.
     };
-    let above = own
-        .ancestors()
-        .skip(1)
-        .take_while(|at| at.starts_with(root));
-    let mut slices = above.map(|at| at.join("work.slice"));
-    let Some(all) = slices.find(|at| at.is_dir()) else {
-        return Ok(Vec::new()); // None was ever made.
+    let above = own.ancestors().skip(1);
+    for at in above.take_while(|at| at.starts_with(root)) {
+        if let Some(said) = among(&at.join("work.slice"), unit, Some(main))? {
+            return Ok(said);
+        }
+    }
+    Ok(Vec::new()) // None was ever made.
+}
+
+/// Those of `unit` in this slice, or None where there is no such slice. What
+/// has `answers` above it is not one of them.
+fn among(slice: &Path, unit: &str, answers: Option<u32>) -> io::Result<Option<Vec<String>>> {
+    let Some(scopes) = there(std::fs::read_dir(slice))? else {
+        return Ok(None);
     };
     let of_it = format!("run-{unit}.");
     let mut said = Vec::new();
-    for scope in std::fs::read_dir(all)? {
-        let scope = scope?;
+    for scope in scopes {
+        let Some(scope) = there(scope)? else { continue };
         let name = scope.file_name().to_string_lossy().into_owned();
         if name.starts_with(&of_it) && name.strip_suffix(".scope").is_some() {
             said.extend(alone(&scope.path(), answers)?.map(|(pid, line)| {
@@ -45,7 +120,7 @@ fn of(root: &Path, own: &str, answers: Option<u32>) -> io::Result<Vec<String>> {
         }
     }
     said.sort();
-    Ok(said)
+    Ok(Some(said))
 }
 
 /// One that goes on in this group, where nothing in it is below `answers`.
@@ -64,8 +139,8 @@ fn alone(scope: &Path, answers: Option<u32>) -> io::Result<Option<(u32, String)>
             }
         }
         for below in there(std::fs::read_dir(&group))?.into_iter().flatten() {
-            let below = below?;
-            if below.file_type()?.is_dir() {
+            let Some(below) = there(below)? else { continue };
+            if there(below.file_type())?.is_some_and(|t| t.is_dir()) {
                 groups.push(below.path());
             }
         }

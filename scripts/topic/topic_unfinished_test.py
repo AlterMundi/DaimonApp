@@ -178,6 +178,11 @@ class Case(unittest.TestCase):
         (state / 'entry.json').write_text(json.dumps({'status': '127.0.0.1:1', 'conversation': {'id': '100:60'}}))
         self.kept(state, 'antigravity')
         (self.root / 'other.py').write_text('print(0)\n')
+        release = self.root / 'release'
+        shutil.copytree(HERE, release / 'scripts/topic')
+        (release / 'bin').mkdir()
+        (release / 'bin/daimon-entry').write_text('#!/bin/sh\n[ "$*" = "left daimon-t60" ] && echo \'{"ok": true, "left": []}\'\n')
+        (release / 'bin/daimon-entry').chmod(0o755)
         run = '''import subprocess, sys
 own = [subprocess.Popen(a, executable=e) for a, e in eval(sys.argv[2])]
 print(*[p.pid for p in own], flush=True); sys.stdin.read(); [p.kill() for p in own]'''
@@ -197,7 +202,7 @@ print(*[p.pid for p in own], flush=True); sys.stdin.read(); [p.kill() for p in o
             for name, says in (('curl', json.dumps(seen)), ('systemctl', entry.pid)):
                 (tools / name).write_text(f"#!/bin/sh\necho '{says}'\n")
                 (tools / name).chmod(0o755)
-            done = subprocess.run(['bash', HERE / 'deploy-topic.sh', '--close', 't60'], env=env, capture_output=True, text=True, timeout=60)
+            done = subprocess.run(['bash', release / 'scripts/topic/deploy-topic.sh', '--close', 't60'], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(done.stdout.split(), ['turns+deliveries=0', f'processes={processes}', f'native={native}', 'left=0', 'unfinished=0'], done.stderr)
 
 
