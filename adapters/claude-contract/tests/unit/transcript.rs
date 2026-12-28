@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::{Before, before, find, set_aside};
+use super::{Aside, Before, Refused, before, find};
 
 #[test]
 fn the_record_of_a_session_is_found_wherever_it_worked() {
@@ -136,7 +136,18 @@ fn a_session_begins_again_only_where_nothing_was_served() {
     assert_eq!(before(&only, &refused), Some(Before::Nothing));
     // Its history is kept, and is no session's.
     let name = only.display().to_string();
-    assert!(set_aside(&name, ".refused-1") && !only.exists() && !set_aside(&name, ".refused-1"));
+    let aside = Aside::of(&name);
+    assert!(aside.put() && !only.exists() && !aside.put());
+    // It comes back, but over nothing that was asked since.
+    assert!(aside.back() && only.exists() && aside.put());
+    let since = history("first", &[("r2", user("x"))]);
+    assert!(aside.back() && std::fs::read_to_string(&since).is_ok_and(|t| t.contains("r2")));
+    // That one says all that it did, so it is gone; where not, it is kept.
+    assert!(!PathBuf::from(&aside.kept).exists());
+    assert!(aside.put());
+    let other = history("first", &[("r3", user("y"))]);
+    assert!(aside.back() && PathBuf::from(&aside.kept).exists());
+    let _ = std::fs::remove_file(other);
     let kept = std::env::temp_dir().read_dir().into_iter().flatten();
     let kept: Vec<PathBuf> = kept
         .flatten()
@@ -154,4 +165,30 @@ fn a_session_begins_again_only_where_nothing_was_served() {
     let lost = history("lost", &[("a1", answer()), ("r1", root), ("e", refusal())]);
     assert_eq!(before(&lost, &refused), None);
     let _ = std::fs::remove_file(lost);
+}
+
+#[test]
+fn a_prompt_leaves_out_only_what_it_says_whole() {
+    let refused = |text: &str, of: &[&str]| Refused {
+        id: "r1".into(),
+        text: text.into(),
+        of: of.iter().map(ToString::to_string).collect(),
+    };
+    let one = refused(
+        "[Now: 2026-01-01T00:00:00.5+00:00. Place: here.]\n\nana: Yes",
+        &["o1"],
+    );
+    let given = |of: &[&str]| of.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert!(one.comes_with(&given(&["o1"])) && one.comes_with(&given(&["o1", "o2"])));
+    assert!(!one.comes_with(&given(&["o2"])) && !one.comes_with(&[]));
+    assert!(!refused("Go on", &[]).comes_with(&given(&["o1"])));
+    // When it was given is all that may differ.
+    assert!(
+        one.is_in("[Now: 2026-01-02T00:00:00.5+00:00. Place: here.]\n\nana: Yes\nana: And more")
+    );
+    assert!(!one.is_in("[Now: 2026-01-02T00:00:00.5+00:00. Place: there.]\n\nana: Yes"));
+    let twice = refused("ana: Yes\nana: Yes", &["o1", "o2"]);
+    assert!(twice.is_in("ana: Yes\nana: No\nana: Yes") && !twice.is_in("ana: Yes\nana: No"));
+    // The step of a goal, as a Stop hook gave it and as a prompt.
+    assert!(refused("Stop hook feedback:\nGo on", &[]).is_in("Go on"));
 }

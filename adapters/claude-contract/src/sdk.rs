@@ -17,7 +17,7 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 use crate::pool::{self, Cut, Pool, Refusal, Session, Taken};
-use crate::transcript::{self, Before};
+use crate::transcript::{self, Aside, Before, Refused};
 use crate::trial::{self, Trials};
 
 /// The background work a prompt of the harness's own reports: one wake for
@@ -214,9 +214,19 @@ pub struct Sdk {
     wakes_file: Option<PathBuf>,
     /// The prompts that were refused before any work, which Claude keeps in
     /// its history: a session goes on from what came before them
-    /// (`transcript::before`). Kept in a file for the next worker.
-    refused: Vec<String>,
+    /// (`transcript::before`) only for a prompt that says all that they did.
+    /// Kept in a file for the next worker, with the history that was set
+    /// aside where they opened the session.
+    refused: Vec<Refused>,
+    aside: Option<Aside>,
+    /// The session has timers of `CronCreate`, which wake any Claude of it.
+    timers: bool,
     refused_file: Option<PathBuf>,
+    /// Those of them that this Claude does not have, until it reads the prompt
+    /// they are given again with: for any other one it is of no use.
+    left_out: Vec<Refused>,
+    /// The latest prompt, and its originals.
+    asked: (String, Vec<String>),
     /// The latest prompt was the reason a Stop hook gave, as Claude keeps it.
     hook_said: Option<String>,
     ended_wakes: Vec<Value>,
@@ -348,10 +358,11 @@ impl Sdk {
     /// once Claude answered the start (its `initialize`), refused included.
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
         let mut started = self.spawn(kit, workspace);
-        if started.is_err() && !self.refused.is_empty() {
+        if started.is_err() && !self.left_out.is_empty() {
             // A second copy of a message is better than one nobody serves.
             eprintln!("Claude does not go on from before what was refused: its copy stays");
-            self.forget_refused();
+            self.refused.clear();
+            self.bring_back();
             started = self.spawn(kit, workspace);
         }
         let sent = self
@@ -389,6 +400,7 @@ impl Sdk {
         self.working = false;
         (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
+        self.left_out.clear();
         let mut extra = vec![
             "-p".into(),
             "--input-format".into(),
@@ -463,11 +475,16 @@ impl Sdk {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
         let mut record = transcript::find(&kit.args.env, &self.native)?;
-        let before = record.as_deref().filter(|_| !self.refused.is_empty());
-        let before = before.and_then(|at| transcript::before(Path::new(at), &self.refused));
-        if before == Some(Before::Nothing) && self.set_aside(record.as_deref().unwrap_or_default())
-        {
+        let again = self.given_again(kit);
+        let ids: Vec<String> = again.iter().map(|r| r.id.clone()).collect();
+        let before = record.as_deref().filter(|_| !ids.is_empty());
+        let before = before.and_then(|at| transcript::before(Path::new(at), &ids));
+        let begins = before == Some(Before::Nothing);
+        if begins && self.set_aside(record.as_deref().unwrap_or_default()) {
             (record, self.started) = (None, false);
+            self.left_out = again;
+        } else if matches!(before, Some(Before::Entry(_))) {
+            self.left_out = again;
         }
         self.resuming = self.started || record.is_some();
         if self.resuming {
@@ -579,7 +596,7 @@ impl Sdk {
     /// goes now. Where a Stop ended that native turn, the held prompt never
     /// went: its turn ends interrupted, and no other.
     fn woke(&mut self, v: &Value) -> Vec<Native> {
-        let told = self.waking.take();
+        self.waking = None;
         self.limited = false;
         let heard = v["terminal_reason"] == "hook_stopped"
             || (v["is_error"] != true && v["subtype"] == "success");
@@ -590,7 +607,6 @@ impl Sdk {
             }
             out.extend(self.said(&v["result"]));
         } else {
-            self.refuse(told);
             eprintln!("Claude did not hear what the move cut; it is told with the next prompt");
         }
         if let Some(pool) = self.pool.as_mut() {
@@ -623,6 +639,7 @@ impl Sdk {
         let (Some(file), Some(listed)) = (&self.wakes_file, listed.as_array()) else {
             return; // It does not say: what was kept stays.
         };
+        self.timers = listed.iter().any(|c| c["loop"] != true);
         let wakes: Vec<_> = listed.iter().filter(|c| c["loop"] == true).collect();
         let done = if wakes.is_empty() {
             match std::fs::remove_file(file) {
@@ -711,7 +728,7 @@ impl Sdk {
             daimon_adapter_kit::journal::safe(&native)
         )));
         let refused = self.refused_file.as_ref().map(std::fs::read);
-        self.refused = refused
+        (self.refused, self.aside, self.timers) = refused
             .and_then(|kept| serde_json::from_slice(&kept.ok()?).ok())
             .unwrap_or_default();
         self.wakes_file = Some(kit.args.state_dir.join(format!(
@@ -725,6 +742,7 @@ impl Sdk {
             self.workspace = PathBuf::from(&req.workspace);
             return Ok(native);
         }
+        self.bring_back();
         self.start(kit, &PathBuf::from(&req.workspace))?;
         Ok(native)
     }
@@ -966,34 +984,103 @@ impl Sdk {
             .collect()
     }
 
-    /// A prompt that nobody served stays in Claude's history: the core gives
-    /// it again.
-    fn refuse(&mut self, prompt: Option<String>) {
-        self.refused.extend(prompt);
+    /// The turn's prompt, that nobody served, stays in Claude's history. Whether
+    /// it comes again is not known here.
+    fn refuse(&mut self) {
+        if !self.background.is_empty() {
+            // The next Claude is told of that work, or has some of it left: a
+            // turn of its own, which would go on without what it left out.
+            return self.forget_refused();
+        }
+        let (text, of) = self.asked.clone();
+        let id = self
+            .hook_said
+            .clone()
+            .unwrap_or_else(|| self.prompt.clone());
+        self.refused.push(Refused { id, text, of });
         self.keep_refused();
     }
 
-    /// The session begins again: its history so far, also in the seats it
-    /// left, gets a name that nobody takes for a session.
-    fn set_aside(&self, history: &str) -> bool {
-        let suffix = format!(".refused-{}", crate::new_id());
+    /// Those that were refused and that the prompt which is about to go may
+    /// have, by its originals: `fits` looks at its words. None where Claude may
+    /// begin with a turn of its own.
+    fn given_again(&self, kit: &Kit) -> Vec<Refused> {
+        if self.timers || self.cut_file.as_deref().is_some_and(Path::exists) {
+            return Vec::new();
+        }
+        let refused = self.refused.iter();
+        refused
+            .filter(|r| r.comes_with(&kit.giving))
+            .cloned()
+            .collect()
+    }
+
+    /// The prompt that goes now has all that this Claude was not given of the
+    /// history. If not, another one takes its place, with the whole history:
+    /// what a person wrote is never left out of it.
+    pub fn fits(&mut self, kit: &mut Kit, prompt: &str) -> Result<bool, String> {
+        let missing = |r: &Refused| !r.is_in(prompt);
+        if !self.left_out.iter().any(missing) {
+            return Ok(true);
+        }
+        eprintln!("what was refused is not all given again: it stays in the history");
+        self.refused.retain(|r| !missing(r));
+        self.proc = None;
+        self.bring_back();
+        self.revive_here(kit)?;
+        self.servers(kit);
+        Ok(false)
+    }
+
+    /// The session begins again: its history so far gets a name that nobody
+    /// takes for a session, written down first, and the seats it left keep
+    /// nothing of it.
+    fn set_aside(&mut self, history: &str) -> bool {
         let pool = self.pool.as_ref();
-        pool.is_none_or(|p| p.set_aside(&self.native, history, &suffix))
-            && transcript::set_aside(history, &suffix)
+        if pool.is_some_and(|p| !p.remove_copies(&self.native, history)) {
+            return false;
+        }
+        let aside = Aside::of(history);
+        let older = self.aside.replace(aside.clone());
+        let put = self.keep_refused() && aside.put();
+        if let Some(older) = older.filter(|_| put) {
+            older.gone_into(&aside.kept);
+        }
+        put
+    }
+
+    /// The history that was set aside is the session's again: no prompt that
+    /// says all of it was read. Before the session takes a seat.
+    fn bring_back(&mut self) {
+        if self.aside.as_ref().is_some_and(Aside::back) {
+            (self.started, self.aside) = (true, None);
+        }
+        self.left_out.clear();
+        self.keep_refused();
     }
 
     fn forget_refused(&mut self) {
         self.refused.clear();
+        if let Some(aside) = self.aside.take() {
+            aside.gone_into(&aside.history);
+        }
         self.keep_refused();
     }
 
-    fn keep_refused(&self) {
+    /// False where it could not.
+    fn keep_refused(&self) -> bool {
         let Some(file) = &self.refused_file else {
-            return;
+            return false;
         };
-        if let Err(e) = std::fs::write(file, json!(self.refused).to_string()) {
-            eprintln!("the prompts that were refused are not kept: {e}");
+        if self.refused.is_empty() && self.aside.is_none() && !file.exists() {
+            return true;
         }
+        std::fs::write(
+            file,
+            json!([self.refused, self.aside, self.timers]).to_string(),
+        )
+        .inspect_err(|e| eprintln!("the prompts that were refused are not kept: {e}"))
+        .is_ok()
     }
 
     /// The model answers: the turn's prompt is served.
@@ -1001,6 +1088,7 @@ impl Sdk {
         if !self.refused.is_empty() {
             self.forget_refused();
         }
+        self.left_out.clear();
         self.unserved = false;
         self.working = true;
     }
@@ -1019,8 +1107,15 @@ impl Sdk {
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
+        let again = self.given_again(kit);
+        if !self.left_out.is_empty() && self.left_out != again {
+            self.proc = None; // what it was brought for does not come
+        }
+        if self.proc.is_none() {
+            self.bring_back();
+        }
         self.sit(kit, false)?;
-        if !self.refused.is_empty() && self.idle() {
+        if !again.is_empty() && self.left_out.is_empty() && self.idle() {
             self.proc = None; // the next one goes on from before them
         }
         self.follow_model(kit);
@@ -1121,8 +1216,9 @@ impl Sdk {
         Ok(())
     }
 
-    pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+    pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
+        self.asked = (text.into(), kit.giving.clone());
         self.hook_said = None;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
@@ -1163,6 +1259,9 @@ impl Sdk {
         self.started |= ran;
         if id == self.prompt {
             self.reached |= ran;
+            if ran {
+                self.left_out.clear(); // it has them now
+            }
             return Some(if ran {
                 Native::Echoed
             } else {
@@ -1262,7 +1361,9 @@ impl Sdk {
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
         if let Some(prompt) = prompt {
-            self.hook_said = Some(format!("Stop hook feedback:\n{prompt}"));
+            let said = format!("Stop hook feedback:\n{prompt}");
+            self.asked = (said.clone(), Vec::new());
+            self.hook_said = Some(said);
             self.last.clear(); // the continuation answers for itself
             (self.unserved, self.reached) = (true, true);
         }
@@ -1588,7 +1689,7 @@ impl Sdk {
                     && self.reached
                     && !self.interrupting
                 {
-                    self.refuse(self.hook_said.clone().or(Some(self.prompt.clone())));
+                    self.refuse();
                 }
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
                     transcript::hook_stopped()

@@ -329,7 +329,7 @@ KEPT = 'Kept for later'
 
 def read(w):
     """What the model read of the user in the request that was served last."""
-    [record] = w.state.glob('native-*.json')
+    record = max(w.state.glob('native-*.json'), key=lambda r: r.stat().st_mtime)
     return json.loads(record.read_text())['read']
 
 
@@ -341,6 +341,120 @@ def once(w, *before, pictures=0):
     assert len(kept) == 1 and kept[0][1] == pictures, kept
 
 
+def ask(w, tid, *messages, wait=True):
+    """A turn with these messages, each the same original whenever it comes."""
+    prepare, commit = turn(tid, '')
+    [first] = prepare['inputs']
+    prepare['inputs'] = [{**first, 'original': f'o:{m}', 'attempt': f'a:{tid}:{n}', 'text': m} for n, m in enumerate(messages)]
+    w.send(prepare, commit)
+    return w.wait('outcome', 30, turn=tid)['result'] if wait else None
+
+
+def no_quota(p, w, tid, *messages):
+    """No seat serves the turn; then they all would."""
+    for s in ('s1', 's2', 's3'):
+        p.limit(s, 600)
+    refused = ask(w, tid, *messages)
+    assert (refused['result'], refused.get('reason')) == ('refused_before_work', 'quota'), refused
+    quota_back(p)
+
+
+def quota_back(p):
+    for s in ('s1', 's2', 's3'):
+        (p.seat(s) / 'limit.json').unlink(missing_ok=True)
+    with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+        db.execute('DELETE FROM limits')
+        db.execute('DELETE FROM usage')
+
+
+def reads(w, **times):
+    """How often the model read each message in the request served last."""
+    said = '\n'.join(text for text, _ in read(w))
+    found = {what: said.count(what.replace('_', ' ')) for what in times}
+    assert found == times, (found, said)
+
+
+def has_seat(p, native, slot):
+    """Without touching the broker's file before the broker made it."""
+    made = (p.root / 'pool' / 'state' / 'rotation.sqlite3').exists()
+    return made and p.rows('SELECT 1 FROM pins WHERE native=? AND email LIKE ?', native, f'{slot}@%') != []
+
+
+def not_given_again(p, how, opened, again):
+    """What a person wrote was refused and is not given again: it is stopped
+    while the seat changes or the new Claude starts, or never comes back. The
+    model reads it all the same, once, also in a session opened again."""
+    w = p.worker()
+    native, before = w.opened(), {}
+    if opened:
+        texts(ask(w, 't1', 'Before it'))
+        before = {'Before_it': 1}
+    words = 'Blue boat', 'Green house'
+    if how == 'never comes back':
+        no_quota(p, w, 't2', *words)
+    else:
+        for s in ('s1', 's2'):
+            p.limit(s, 600)
+        (p.seat('s3') / 'slow-start').write_text('2')
+        if how == 'the seat changes':
+            words = 'Blue boat [fixture:slow=1500]', 'Green house'
+            ask(w, 't2', *words, wait=False)
+            until('the prompt did not arrive', lambda: times(w, 'Blue boat'))
+            with p.held() as asked:
+                asked()
+                w.send({'op': 'interrupt', 'turn': 't2'})
+        else:
+            ask(w, 't2', *words, wait=False)
+            until('the turn did not get there', lambda: has_seat(p, native, 's3'), 20)
+            w.send({'op': 'interrupt', 'turn': 't2'})
+        assert w.wait('outcome', 30, turn='t2')['result']['result'] == 'interrupted'
+        quota_back(p)
+    if again:
+        w.close()
+        w = p.worker(native=native)
+        w.opened()
+    texts(ask(w, 't3', 'What was it'))
+    reads(w, Blue_boat=1, Green_house=1, What_was_it=1, **before)
+    texts(ask(w, 't4', 'And now'))
+    reads(w, Blue_boat=1, Green_house=1, What_was_it=1, And_now=1, **before)
+
+
+def given_in_part(p, opened):
+    """One of two comes again: the other one is not lost. Then the first
+    comes with a third: it is read once more by its copy, and no more."""
+    w = p.worker()
+    w.opened()
+    if opened:
+        texts(ask(w, 't1', 'Before it'))
+    no_quota(p, w, 't2', 'Blue boat', 'Green house')
+    texts(ask(w, 't3', 'Blue boat'))
+    reads(w, Blue_boat=2, Green_house=1)
+
+
+def given_with_more(p, opened):
+    """It comes again with another message, after one that never came back."""
+    w = p.worker()
+    w.opened()
+    if opened:
+        texts(ask(w, 't1', 'Before it'))
+    no_quota(p, w, 't2', 'Green house')
+    no_quota(p, w, 't3', 'Blue boat')
+    texts(ask(w, 't4', 'Blue boat', 'Red car'))
+    reads(w, Green_house=1, Blue_boat=1, Red_car=1)
+
+
+def same_words(p):
+    """Two messages with the same words are two, though one never came back."""
+    w = p.worker()
+    w.opened()
+    texts(ask(w, 't1', 'Before it'))
+    no_quota(p, w, 't2', 'Yes, that')
+    prepare, commit = turn('t3', 'Yes, that')
+    w.send(prepare, commit)
+    texts(w.wait('outcome', 30, turn='t3')['result'])
+    reads(w, **{'Yes,_that': 2})
+
+
 def given_again(p, opened, times, again=False, resumes=True):
     """No seat serves a message, `times` in a row, and the core gives it
     again: the model reads it once, with its picture, and the session goes on."""
@@ -348,8 +462,9 @@ def given_again(p, opened, times, again=False, resumes=True):
     (p.root / picture).write_bytes(b'a picture')
     options = [*p.options(), f'attachments={p.root}']
 
-    def ask(tid):
+    def again_as(tid):
         prepare, commit = turn(tid, KEPT)
+        prepare['inputs'][0]['original'] = 'o:kept'
         prepare['inputs'][0]['attachments'] = [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 9, 'digest': f'sha256:{picture}'}]
         w.send(prepare, commit)
         return w.wait('outcome', 30, turn=tid)['result']
@@ -361,7 +476,7 @@ def given_again(p, opened, times, again=False, resumes=True):
     for n in range(times):
         for s in ('s1', 's2', 's3'):
             p.limit(s, 600)
-        refused = ask(f'r{n}')
+        refused = again_as(f'r{n}')
         assert (refused['result'], refused['reason']) == ('refused_before_work', 'quota'), refused
         for s in ('s1', 's2', 's3'):
             (p.seat(s) / 'limit.json').unlink()
@@ -377,12 +492,12 @@ def given_again(p, opened, times, again=False, resumes=True):
         [kept] = (p.root / 'state').glob('refused-*.json')
         [history] = p.seat(p.pin(native)).glob(f'projects/*/{native}.jsonl')
         rows = [json.loads(x) for x in history.read_text().splitlines()]
-        [asked] = [r for r in rows if r.get('uuid') == json.loads(kept.read_text())[-1]]
+        [asked] = [r for r in rows if r.get('uuid') == json.loads(kept.read_text())[0][-1]['id']]
         asked['parentUuid'] = 'gone'
         history.write_text(''.join(json.dumps(r) + '\n' for r in rows))
         w = p.worker(native=native, options=options)
         w.opened()
-    texts(ask('last'))
+    texts(again_as('last'))
     if not resumes:
         assert [KEPT in text for text, _ in read(w)] == [True, True], read(w)  # with its copy
         return
@@ -390,6 +505,8 @@ def given_again(p, opened, times, again=False, resumes=True):
     texts(w.run('after', 'After it'))
     said = [text for text, _ in read(w)]
     assert sum(KEPT in s for s in said) == 1 and 'After it' in said[-1] and len(said) == len(before) + 2, said
+    aside = list(p.root.glob('pool/**/*.refused-*'))
+    assert len(aside) <= 1, aside  # the last holds all that the ones before it did
 
 
 def every_seat(p):
@@ -1301,6 +1418,7 @@ def stopped(p):
         texts(w.run('t3', f'Third {wait}'))
         assert times(w, f'Second {wait}') == 1, (wait, w.history())  # on the seat that refused it
         assert p.pin(native) != origin and times(w, f'Third {wait}') == 1, (wait, w.history())
+        reads(w, First=1, **{f'Second_{wait}': 1, f'Third_{wait}': 1})
         w.close()
         (p.seat(origin) / 'limit.json').unlink()
 
@@ -1451,6 +1569,12 @@ CHECKS = [
     *[(f'{"a later" if opened else "the first"} message refused {times} times is read once{", over restarts" if again else ""}',
        functools.partial(given_again, opened=opened, times=times, again=again))
       for opened in (False, True) for times in (1, 3) for again in (False, True)],
+    *[(f'... and is never lost: {"a later" if opened else "the first"} one, {how}{", over a restart" if again else ""}',
+       functools.partial(not_given_again, how=how, opened=opened, again=again))
+      for how in ('the seat changes', 'its new Claude starts', 'never comes back') for opened in (False, True) for again in (False, True)],
+    *[(f'... {what}, {"later" if opened else "first"} in the session', functools.partial(fn, opened=opened))
+      for what, fn in (('one of two comes again', given_in_part), ('it comes with another', given_with_more)) for opened in (False, True)],
+    ('... the same words twice are two messages', same_words),
     ('where the session cannot go on from before it, the message is served all the same',
      functools.partial(given_again, opened=True, times=1, resumes=False)),
     ('after work nothing runs again', after_work),

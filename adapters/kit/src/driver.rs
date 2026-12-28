@@ -391,6 +391,12 @@ pub trait Backend {
     fn show(&mut self, _text: &str, _pictures: Vec<Picture>, _steer: bool) -> Result<(), String> {
         Ok(())
     }
+    /// Before that prompt is written: false where another process had to
+    /// take the place of the one that was brought for it (then it is composed
+    /// again).
+    fn fits(&mut self, _kit: &mut Kit, _text: &str) -> Result<bool, String> {
+        Ok(true)
+    }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// The harness says when the model reads a steer it joined
@@ -581,6 +587,8 @@ pub struct Kit {
     pub version: String,
     /// The latest turn answers a person.
     pub from_person: bool,
+    /// The originals of the latest turn: none of a goal's step.
+    pub giving: Vec<String>,
     /// What the subagents of the turn that runs are given of its project
     /// (1.30, #1914).
     pub project: Option<String>,
@@ -1206,6 +1214,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seq: 0,
         version: String::new(),
         from_person: false,
+        giving: Vec::new(),
         project: None,
         history_gone: false,
         prepared: std::sync::Mutex::new(None),
@@ -2270,6 +2279,7 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
+        self.kit.giving = inputs.iter().map(|i| i.original.0.clone()).collect();
         let named = project.is_some();
         let content = match self.ready(&mut inputs, continuity, project) {
             Ok(content) => content,
@@ -2392,7 +2402,7 @@ impl<B: Backend> Driver<B> {
             return;
         };
         a.committed = true;
-        let prompt = match self.composed(true) {
+        let prompt = match self.composed_to_go(true) {
             Ok(prompt) => prompt,
             Err(e) => {
                 eprintln!("native unavailable: {e}");
@@ -2489,6 +2499,16 @@ impl<B: Backend> Driver<B> {
         }
         self.b.show(&text, pictures, !first)?;
         Ok(text)
+    }
+
+    /// The same, once the process that is there is the one for it.
+    fn composed_to_go(&mut self, first: bool) -> Result<String, String> {
+        let text = self.composed(first)?;
+        if self.b.fits(&mut self.kit, &text)? {
+            return Ok(text);
+        }
+        self.record_natives().map_err(|e| format!("lock: {e}"))?;
+        self.composed(first)
     }
 
     /// Names the files of each message in its text, for a model that opens
@@ -3126,7 +3146,7 @@ impl<B: Backend> Driver<B> {
             Due::Submit if !current => End::Unavailable,
             Due::Submit => {
                 let known = self.record_natives().map_err(|e| format!("lock: {e}"));
-                let prompt = known.and_then(|()| self.composed(false));
+                let prompt = known.and_then(|()| self.composed_to_go(false));
                 let Err(e) = prompt.and_then(|p| self.b.submit(&mut self.kit, &p)) else {
                     return;
                 };
@@ -3445,6 +3465,7 @@ impl<B: Backend> Driver<B> {
                 a.granted = Some(revision);
                 self.turn = Some(a);
                 self.kit.from_person = false;
+                self.kit.giving.clear();
                 if !self.save() {
                     // No continuation reaches the harness without its journal
                     // entry: the hook is released without a prompt.

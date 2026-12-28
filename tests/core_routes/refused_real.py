@@ -2,7 +2,8 @@
 """What the installed Claude Code gives the model after a refusal for quota,
 by hand (the simulated Claude shows the same in `pool_checks.py`): in the
 request that is served, the message is there once, with its picture, and no
-interrupt that nobody asked for; the history before it is whole. By the local
+interrupt that nobody asked for; the history before it is whole. One that
+does not come again, or not all of it, is there all the same. By the local
 pool, where another seat takes the turn or none does, on both profiles, for
 the first message of a session and a later one, after one refusal and three,
 and with the adapter started again before the message is given again. The
@@ -57,6 +58,7 @@ STOPPED = '[Request interrupted by user'
 class Answers(Model):
     """Refuses a limited seat as the provider refuses the plan's quota."""
     served, refused, count, works, slow, limited = [], 0, 0, False, 0, set()
+    knocks = 0  # requests that came to a limited seat, each refused 1.5 s later while `slow`
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get('Content-Length') or 0))
@@ -65,6 +67,8 @@ class Answers(Model):
         if 'count_tokens' in self.path:
             return self.out('application/json', b'{"input_tokens":10}')
         if self.headers.get('authorization') in Answers.limited:
+            Answers.knocks += 1
+            time.sleep(1.5 if Answers.slow else 0)
             Answers.refused += 1
             said, at = b'{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}', str(int(time.time()) + 3000)
             self.send_response(429)
@@ -101,6 +105,7 @@ class Real(Pool):
         run = self.root / 'claude-real'
         run.write_text(f'''#!/bin/sh
 [ "$1" = --version ] && exec {claude} --version
+[ -e "$CLAUDE_CONFIG_DIR/slow-start" ] && sleep 3
 export ANTHROPIC_BASE_URL=http://127.0.0.1:{self.provider.server_address[1]} CLAUDE_CODE_OAUTH_TOKEN=token-$(basename "$CLAUDE_CONFIG_DIR")
 exec {claude} "$@"
 ''')
@@ -137,12 +142,17 @@ exec {claude} "$@"
         self.provider.server_close()
 
 
-def ask(w, tid, said, picture=False):
-    prepare, commit = turn(tid, said)
+def ask(w, tid, *said, picture=False, wait=True):
+    """Each message is the same original whenever it comes."""
+    prepare, commit = turn(tid, '')
+    [one] = prepare['inputs']
+    prepare['inputs'] = [{**one, 'original': f'o:{s}', 'attempt': f'a:{tid}:{n}', 'text': s} for n, s in enumerate(said)]
     if picture:
         prepare['inputs'][0]['attachments'] = [{'name': 'photo.png', 'media_type': 'image/png', 'bytes': len(PICTURE),
                                                 'digest': 'sha256:' + hashlib.sha256(PICTURE).hexdigest()}]
     w.send(prepare, commit)
+    if not wait:
+        return None
     out = w.wait('outcome', 90, turn=tid)
     assert out, f'no outcome of {tid}: {w.seen[-4:]}'
     return out['result']
@@ -163,7 +173,7 @@ def refusals(p, opened, times, again, picture):
         before = ('Before it', f'Answer number {Answers.count}')
     for n in range(times):
         p.refuse()
-        result = ask(w, f'r{n}', 'KEPT-MESSAGE', picture)
+        result = ask(w, f'r{n}', 'KEPT-MESSAGE', picture=picture)
         assert (result['result'], result.get('reason')) == ('refused_before_work', 'quota'), result
         p.serve_again()
         if again:
@@ -171,7 +181,7 @@ def refusals(p, opened, times, again, picture):
             w = p.worker(native=native)
             w.opened()
     assert Answers.refused >= times
-    texts(ask(w, 'last', 'KEPT-MESSAGE', picture))
+    texts(ask(w, 'last', 'KEPT-MESSAGE', picture=picture))
     answer = f'Answer number {Answers.count}'
     once(Answers.served[-1], 'KEPT-MESSAGE', before, int(picture))
     texts(ask(w, 'after', 'After it'))
@@ -189,12 +199,69 @@ def moves(p, opened, times, picture):
         p.refuse([first, *(s for s in ('s1', 's2', 's3') if s != first)][:times])
     else:
         p.refuse(['s1', 's2'][:times])
-    texts(ask(w, 't1', 'KEPT-MESSAGE', picture))
+    texts(ask(w, 't1', 'KEPT-MESSAGE', picture=picture))
     assert Answers.refused, 'nobody refused it'
     once(Answers.served[-1], 'KEPT-MESSAGE', before, int(picture))
     p.serve_again()
     texts(ask(w, 'after', 'After it'))
     once(Answers.served[-1], 'KEPT-MESSAGE', (*before, 'After it'), int(picture))
+
+
+def not_given_again(p, how, opened, again):
+    """Two messages in one prompt are refused and do not come again: a Stop
+    while the pool is asked for another seat, or while Claude starts there, or
+    the core gives something else. The model reads each of them once."""
+    w = p.worker()
+    native, before = w.opened(), ()
+    if opened:
+        texts(ask(w, 't1', 'BEFORE-THEM'))
+        before = ('BEFORE-THEM',)
+    if how == 'never comes back':
+        p.refuse()
+        assert ask(w, 't2', 'BLUE-BOAT', 'GREEN-HOUSE')['result'] == 'refused_before_work'
+    else:
+        out = [p.pin(native)] if opened else ['s1']
+        p.refuse(out)
+        Answers.slow = 1
+        if how == 'the new Claude starts':
+            for s in {'s1', 's2', 's3'} - set(out):
+                (p.seat(s) / 'slow-start').touch()
+        ask(w, 't2', 'BLUE-BOAT', 'GREEN-HOUSE', wait=False)
+        claude_checks.until('nobody asked', lambda: Answers.knocks, 60)
+        if how == 'the new Claude starts':
+            claude_checks.until('it did not move', lambda: p.pin(native) not in out, 60)
+            w.send({'op': 'interrupt', 'turn': 't2'})
+        else:
+            with p.held() as there:
+                there()
+                w.send({'op': 'interrupt', 'turn': 't2'})
+        result = w.wait('outcome', 90, turn='t2')
+        assert result and result['result']['result'] == 'interrupted', result
+        Answers.slow = 0
+    assert len(Answers.served) == len(before), 'it was served'
+    p.serve_again()
+    if again:
+        w.close()
+        w = p.worker(native=native)
+        w.opened()
+    texts(ask(w, 't3', 'WHAT-WAS-IT'))
+    for last in ('WHAT-WAS-IT', 'AND-NOW'):
+        given, _ = read(Answers.served[-1])
+        counts = {what: given.count(what) for what in ('BLUE-BOAT', 'GREEN-HOUSE', 'WHAT-WAS-IT', *before)}
+        assert set(counts.values()) == {1} and last in given, f'the model read {counts}'
+        texts(ask(w, 't4', 'AND-NOW')) if last == 'WHAT-WAS-IT' else None
+
+
+def in_part(p):
+    """One of the two comes again: the other one is not lost."""
+    w = p.worker()
+    w.opened()
+    p.refuse()
+    assert ask(w, 't1', 'BLUE-BOAT', 'GREEN-HOUSE')['result'] == 'refused_before_work'
+    p.serve_again()
+    texts(ask(w, 't2', 'GREEN-HOUSE'))
+    given, _ = read(Answers.served[-1])
+    assert (given.count('BLUE-BOAT'), given.count('GREEN-HOUSE')) == (1, 2), given
 
 
 def goal_step(p):
@@ -225,7 +292,7 @@ def lost(p):
     [history] = p.seat(p.pin(native)).glob(f'projects/*/{native}.jsonl')
     rows = [json.loads(x) for x in history.read_text().splitlines()]
     for r in rows:
-        if r.get('uuid') == json.loads(kept.read_text())[-1]:
+        if r.get('uuid') == json.loads(kept.read_text())[0][-1]['id']:
             r['parentUuid'] = '00000000-0000-4000-8000-000000000000'
     history.write_text(''.join(json.dumps(r) + '\n' for r in rows))
     w = p.worker(native=native)
@@ -266,7 +333,7 @@ def stopped(p):
     p.serve_again()
     Answers.slow = 5
     n = len(Answers.served)
-    w.send(*turn('t1', 'KEPT-MESSAGE'))
+    ask(w, 't1', 'KEPT-MESSAGE', wait=False)
     claude_checks.until('it was not asked', lambda: len(Answers.served) > n, 30)
     w.send({'op': 'interrupt', 'turn': 't1'})
     out = w.wait('outcome', 30, turn='t1')
@@ -281,6 +348,10 @@ def main():
     target, claude, module = (str(pathlib.Path(a).resolve()) for a in sys.argv[1:4])
     only, failed = (sys.argv[4:] or [''])[0], 0
     cases = [('work had begun', worked), ('a Stop', stopped), ('a step of a goal, another seat', goal_step), ('the entry before it is not known', lost)]
+    cases.append(('one of two comes again', in_part))
+    for how, opened, again in itertools.product(('the seat changes', 'the new Claude starts', 'never comes back'), (False, True), (False, True)):
+        cases.append((f'not given again, {how}, {"later" if opened else "first"}{", the adapter again" if again else ""}',
+                      lambda p, h=how, o=opened, a=again: not_given_again(p, h, o, a)))
     for opened, times in itertools.product((False, True), (1, 3)):
         what = f'{"a later" if opened else "the first"} message, refused {times} times'
         cases += [(what, lambda p, o=opened, t=times: refusals(p, o, t, False, False)),
@@ -293,7 +364,7 @@ def main():
         name = f'{route}: {what}'
         if only not in name:
             continue
-        Answers.served, Answers.refused, Answers.works, Answers.slow, Answers.limited = [], 0, False, 0, set()
+        Answers.served, Answers.refused, Answers.works, Answers.slow, Answers.limited, Answers.knocks = [], 0, False, 0, set(), 0
         p = Real(target, route, claude, module)
         try:
             run(p)

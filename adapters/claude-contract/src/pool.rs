@@ -326,10 +326,10 @@ impl Pool {
         }
     }
 
-    /// Gives another name to the copies of this history in the other seats.
-    /// False where the pool could not.
-    pub fn set_aside(&self, native: &str, history: &str, suffix: &str) -> bool {
-        let aside = json!({ "aside": { "native": native, "history": history, "home": self.home, "suffix": suffix } });
+    /// Removes the copies of this history that the session left in the other
+    /// seats. False where the pool could not.
+    pub fn remove_copies(&self, native: &str, history: &str) -> bool {
+        let aside = json!({ "aside": { "native": native, "history": history, "home": self.home } });
         ask(&self.broker, &self.file, &aside).is_some()
     }
 

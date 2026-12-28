@@ -303,6 +303,9 @@ impl Backend for Claude {
     fn show(&mut self, text: &str, pictures: Vec<Picture>, steer: bool) -> Result<(), String> {
         self.0.show(text, &pictures, steer)
     }
+    fn fits(&mut self, kit: &mut Kit, text: &str) -> Result<bool, String> {
+        self.0.fits(kit, text)
+    }
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.0.submit(kit, text)
     }

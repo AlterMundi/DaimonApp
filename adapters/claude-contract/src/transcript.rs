@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use daimon_adapter_kit::End;
 use daimon_core::model::EarlyStop;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A tool's hook ended the turn (`continue: false`, as a loop guard does):
@@ -72,6 +73,121 @@ pub fn resume(args: &mut [String]) {
     if let Some(a) = args.iter_mut().find(|a| *a == "--session-id") {
         *a = "--resume".into();
     }
+}
+
+/// A prompt that was refused before any work, which Claude keeps in its
+/// history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    /// Its identity, or the whole text of one that a Stop hook gave.
+    pub id: String,
+    pub text: String,
+    /// The originals it had: none of a goal's step.
+    pub of: Vec<String>,
+}
+
+impl Refused {
+    /// Whether it may be given again with these originals.
+    pub fn comes_with(&self, giving: &[String]) -> bool {
+        self.of.iter().all(|o| giving.contains(o)) && self.of.is_empty() == giving.is_empty()
+    }
+
+    /// Whether all that it said is in this prompt.
+    pub fn is_in(&self, prompt: &str) -> bool {
+        let mut there = said(prompt);
+        said(&self.text)
+            .iter()
+            .all(|line| match there.iter().position(|l| l == line) {
+                Some(at) => {
+                    there.swap_remove(at);
+                    true
+                }
+                None => false,
+            })
+    }
+}
+
+/// The lines of a prompt, but for when it was given and how a Stop hook's
+/// begins in the history.
+fn said(prompt: &str) -> Vec<&str> {
+    let lines = prompt.lines().map(str::trim);
+    lines
+        .filter(|l| !l.is_empty() && *l != "Stop hook feedback:")
+        .map(|l| {
+            let now = l.strip_prefix("[Now: ").and_then(|l| l.split_once(". "));
+            now.map_or(l, |(_, rest)| rest)
+        })
+        .collect()
+}
+
+/// A history that holds nothing but refused prompts and is kept under a name
+/// that nobody takes for a session, so that the session can begin again: where
+/// it was and where it is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Aside {
+    pub history: String,
+    pub kept: String,
+}
+
+impl Aside {
+    pub fn of(history: &str) -> Self {
+        Self {
+            history: history.into(),
+            kept: format!("{history}.refused-{}", crate::new_id()),
+        }
+    }
+
+    /// Sets it aside. False where it could not.
+    pub fn put(&self) -> bool {
+        std::fs::rename(&self.history, &self.kept)
+            .inspect_err(|e| eprintln!("the refused prompts stay in the history: {e}"))
+            .is_ok()
+    }
+
+    /// Gives it its name again, unless the session has a prompt there since,
+    /// which said all that this one has. False where it could not.
+    pub fn back(&self) -> bool {
+        if !prompts(&self.history).is_empty() {
+            self.gone_into(&self.history);
+            return true;
+        }
+        std::fs::rename(&self.kept, &self.history)
+            .inspect_err(|e| eprintln!("the history that was set aside stays there: {e}"))
+            .is_ok()
+    }
+
+    /// Removes it where that history has every prompt of it, whole.
+    pub fn gone_into(&self, history: &str) {
+        let there = prompts(history);
+        let mine = prompts(&self.kept);
+        let has = |(said, pictures): &(Refused, usize)| {
+            let mut there = there.iter();
+            there.any(|(t, shown)| said.is_in(&t.text) && shown >= pictures)
+        };
+        if !mine.is_empty() && mine.iter().all(has) {
+            let _ = std::fs::remove_file(&self.kept);
+        }
+    }
+}
+
+/// The prompts of a history, each with how many pictures it has.
+fn prompts(history: &str) -> Vec<(Refused, usize)> {
+    let rows = std::fs::read_to_string(history).unwrap_or_default();
+    let rows = rows
+        .lines()
+        .filter_map(|row| serde_json::from_str::<Value>(row).ok());
+    rows.filter(|row| row["type"] == "user" && row["turnCompanion"] != true)
+        .map(|row| {
+            let content = &row["message"]["content"];
+            let blocks = content.as_array().into_iter().flatten();
+            let prompt = Refused {
+                id: String::new(),
+                text: text(content),
+                of: Vec::new(),
+            };
+            (prompt, blocks.filter(|b| b["type"] == "image").count())
+        })
+        .collect()
 }
 
 /// What came before the prompts that were refused.
@@ -152,15 +268,6 @@ fn comes_anew(row: &Value) -> bool {
         .any(|kind| row["attachment"]["type"] == *kind),
         _ => false,
     }
-}
-
-/// Keeps a history that holds nothing but refused prompts under a name that
-/// nobody takes for a session, so that the session can begin again. False
-/// where it could not.
-pub fn set_aside(history: &str, suffix: &str) -> bool {
-    std::fs::rename(history, format!("{history}{suffix}"))
-        .inspect_err(|e| eprintln!("the refused prompts stay in the history: {e}"))
-        .is_ok()
 }
 
 /// Moves a transcript into the project directory of another workspace

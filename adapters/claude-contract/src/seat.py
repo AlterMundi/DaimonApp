@@ -44,18 +44,19 @@ def exclude(broker, pool, *, account, until):
     return True
 
 
-def set_aside(broker, pool, *, native, history, home, suffix):
-    """The session begins again where `history` is, which holds nothing but
-    refused prompts: the copies of it that other seats have from when it moved
-    get another name too. The broker would take them for another history, and
-    refuse to move the session there. A copy that is not of it is left."""
+def set_aside(broker, pool, *, native, history, home):
+    """The session begins again where `history` is, which is kept under another
+    name and holds nothing but refused prompts: the copies of it that other
+    seats have from when it moved go. The broker would take them for another
+    history, and refuse to move the session there. One that is not the
+    beginning of it, byte for byte, is left."""
     history = Path(history)
     for account in pool["accounts"]:
         projects = broker.config_root(account["configurationDirectory"], home) / "projects"
         for copy in projects.glob(f"*/{native}.jsonl"):
             if copy.is_file() and not copy.samefile(history) and (
                     broker.digest(copy) == broker.digest(history, copy.stat().st_size)):
-                copy.rename(f"{copy}{suffix}")
+                copy.unlink()
 
 
 def tell(count):

@@ -2070,22 +2070,32 @@ or today's quota refusal with its reset.
   refused try leaves its prompt and the refusal in the native history's file.
 - **What was refused is read once.** Claude keeps a refused prompt and would
   give it to the model with the one that comes again: two or more copies of
-  one message. So Claude goes on from the last entry before what was refused
-  (`--resume-session-at`, `resumeSessionAt` of the SDK): after a move, and
-  before a later turn. It counts for a refusal for quota or a busy provider,
-  before any work, of a message or a goal's step. The adapter keeps which
-  prompts were refused (`refused-NATIVE.json` in its state directory) until
-  the model answers, also for the next worker.
+  one message. So, for a prompt that says all of what was refused, Claude goes
+  on from the last entry before it (`--resume-session-at`, `resumeSessionAt` of
+  the SDK): after a move, and before a later turn. It counts for a refusal for
+  quota or a busy provider, before any work, of a message or a goal's step.
+  The adapter keeps which prompts were refused (`refused-NATIVE.json` in its
+  state directory) until the model answers, also for the next worker.
+  - A refusal does not prove that a message comes back: a person may stop the
+    turn while its seat changes, or the core may give something else. Whether
+    a copy is left out is decided for the prompt that goes, by its originals as
+    its Claude is brought and by its words just before it is written: every
+    line, but for the time. What is not in it stays in the history. A Claude
+    that was brought for a prompt that did not go is ended, and the next one
+    has the whole history.
   - Nothing is taken out of the file: what reads it as a file (the memory's
     harvest, the pool, the goal's reading) sees every try, as before.
   - Only refused prompts at the end of the history are left out, with what
     Claude writes beside each prompt. After anything else (work, another
     message, a notice of a task, a compaction, a Stop) the history stays whole.
   - A session whose first message was refused has nothing before it: it begins
-    again with the same id. Its file, and the copies of it in other seats, are
-    kept as `NATIVE.jsonl.refused-ID`, which nothing takes for a session.
-  - No work is cut for this: while Claude runs something in the background, it
-    is not started again, and the copy stays.
+    again with the same id. Its file is kept as `NATIVE.jsonl.refused-ID`, which
+    nothing takes for a session, and gets its name back if the message does not
+    come again. It is removed only once another file has every prompt of it
+    whole, as the copies that other seats have from a move are.
+  - No work is cut for this, and the copy stays where Claude could begin with a
+    turn of its own: with something in the background when it was refused, cut
+    work to be told, or timers of `CronCreate`.
   - If Claude cannot go on from there, it starts with the whole history and
     the message goes with its copy.
 - **A goal's continuation** asks for the seat too, before Claude gets it. If
