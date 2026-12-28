@@ -404,13 +404,19 @@ def closed(route):
         assert running.returncode == 1 and 'stop its entry first' in running.stderr, running
         stop(judge)
         # A pause of everything besides (#1831), which a release that says 2 reads. No end by itself is said: the project's work has none.
-        with contextlib.closing(sqlite3.connect(judge.flag_path, timeout=30)) as db, db:
-            now = int(time.time() * 1000)
-            db.execute("INSERT INTO pauses(id, person, at, number, until, since) VALUES('here', '100', ?, 0, ?, ?)", (now, now + 600_000, now))
+        # In a store that only this question reads: the other topic goes on.
+        config = judge.root / 'entry.json'
+        kept, apart = config.read_text(), judge.root / 'paused.db'
+        now = int(time.time() * 1000)
+        with contextlib.closing(sqlite3.connect(judge.flag_path, timeout=30)) as db, contextlib.closing(sqlite3.connect(apart)) as to:
+            db.backup(to)
+            to.execute("INSERT INTO pauses(id, person, at, number, until, since) VALUES('here', '100', ?, 0, ?, ?)", (now, now + 600_000, now))
+            to.commit()
+        assert str(judge.flag_path) in kept
+        config.write_text(kept.replace(str(judge.flag_path), str(apart)))
         both = asked_back(judge, 1)
         assert [b.split()[0] for b in both['blockers']] == ['everything', 'conversation'] and 'until' not in both and len(check(judge, 2)) == 1, both
-        with contextlib.closing(sqlite3.connect(judge.flag_path, timeout=30)) as db, db:
-            db.execute("DELETE FROM pauses WHERE id = 'here'")
+        config.write_text(kept)
         assert list(close(judge, 'it does not end')) == [f'{judge.key}#alpha-net']
         assert check(judge, 1) == [] and close(judge, 'again') == {}
         [told] = wait('who asked is told', lambda: returns(alpha, 'Closed before its end') or [

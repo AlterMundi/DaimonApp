@@ -470,6 +470,8 @@ def tried_with_a_project(route):
         # `later` is tried again first, which may outlast what waits for it to run.
         assert done.returncode == 0 or 'its projects were closed' in done.stderr, done
         topic.serves('earlier')
+        # In a turn of its own: the next words would have one answer with it.
+        wait('it is told', lambda: any('the new one does not open' in t for t in given(judge)), 60)
         judge.say('And now [fixture:reply=after it]')
         wait('its answer', lambda: 'after it' in given(judge), 60)
         said = [o['text'] for o in judge.observe()['originals'] if 'the new one does not open' in o['text']]
