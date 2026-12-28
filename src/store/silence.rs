@@ -11,6 +11,38 @@ pub(crate) fn human_channel(channel: &str) -> bool {
     channel == "conversation" || channel == "telegram" || channel.starts_with("telegram:")
 }
 
+/// The instruction `i` was not taken, nobody was told of it and the owner did
+/// not settle it.
+const UNTOLD: &str = "COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
+    AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
+    AND NOT EXISTS(SELECT 1 FROM original_silence_settled x WHERE x.instruction=i.id)";
+
+/// No crossing to the new core has it: one that has tells the person of it.
+const NOT_CROSSING: &str = "json_type(i.doc,'$.moved') IS NULL";
+
+/// The instruction `i` of the source `s` that the owner may settle: a
+/// person's, that ended without being taken and without a status.
+fn settleable() -> String {
+    format!(
+        "{HUMAN_CHANNEL} AND i.phase IN ('retained_unsent','uncertain','rejected') AND {UNTOLD}"
+    )
+}
+
+fn settled_on(conn: &Connection, instruction: &str, human: i64) -> Result<Option<(String, i64)>> {
+    Ok(conn
+        .query_row(
+            "SELECT reason,at FROM original_silence_settled WHERE instruction=?1 AND human_id=?2",
+            params![instruction, human],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// [`human_channel`] of the source `s`, for a query with a limit: one that
+/// filters its rows afterwards sees no person behind enough other rows.
+const HUMAN_CHANNEL: &str =
+    "(s.channel IN ('conversation','telegram') OR substr(s.channel,1,9)='telegram:')";
+
 /// A failure cause comparable across attempts: identifiers, numbers and
 /// whitespace never make two otherwise equal failures distinct.
 pub(crate) fn normalize_cause(raw: &str) -> String {
@@ -272,6 +304,7 @@ pub(crate) struct WaitingOriginal {
 }
 
 const CUTOFF_KEY: &str = "silence_supervision:activated_at";
+const NOTICE_SINCE_KEY: &str = "silence_supervision:notice_since";
 
 fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CircuitIncident> {
     Ok(CircuitIncident {
@@ -443,6 +476,9 @@ impl Store {
                     ON turn_circuit_incidents(chat_id,thread_id) WHERE resolved_at IS NULL;
                  CREATE TABLE IF NOT EXISTS original_supervision_status(
                     instruction TEXT PRIMARY KEY,human_id INTEGER NOT NULL,kind TEXT NOT NULL,
+                    at INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS original_silence_settled(
+                    instruction TEXT PRIMARY KEY,human_id INTEGER NOT NULL,reason TEXT NOT NULL,
                     at INTEGER NOT NULL);
                  CREATE TABLE IF NOT EXISTS original_status_lines(
                     chat_id INTEGER NOT NULL,origin_message INTEGER NOT NULL,
@@ -626,7 +662,9 @@ impl Store {
     /// silent: its reactions there (👀, then ✍) already show it, so the topic
     /// gets no text notice quoting it. It is listed again if it is retained,
     /// uncertain or rejected. An original relayed from another conversation
-    /// keeps its notice where the human wrote it.
+    /// keeps its notice where the human wrote it. Nor does one that the crossing
+    /// to the new core found begun get a line: the crossing tells the person of
+    /// it. That it did is not known here, so it stays counted until settled.
     pub(crate) fn silent_originals(
         &self,
         human: i64,
@@ -636,28 +674,27 @@ impl Store {
         reactions_suffice: bool,
     ) -> Result<Vec<SilentOriginal>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut q = conn.prepare(
+        let mut q = conn.prepare(&format!(
             "SELECT i.id,i.phase,s.created_at,s.origin_message,json_extract(i.doc,'$.target.chat_id'),
-                    json_extract(i.doc,'$.target.thread_id'),s.channel
+                    json_extract(i.doc,'$.target.thread_id')
              FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
-             WHERE s.human_id=?1 AND julianday(s.created_at)>=julianday(?2)
+             WHERE s.human_id=?1 AND {HUMAN_CHANNEL} AND julianday(s.created_at)>=julianday(?2)
                AND julianday(s.created_at)<=julianday(?3)
                AND i.phase IN ('queued','submitting','steering','retained_unsent','uncertain','rejected')
-               AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
-               AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
+               AND {UNTOLD} AND (NOT ?5 OR {NOT_CROSSING})
                AND NOT (?5 AND i.phase IN ('queued','submitting','steering')
                  AND json_extract(i.doc,'$.origin.chat_id')=json_extract(i.doc,'$.target.chat_id')
                  AND COALESCE(json_extract(i.doc,'$.origin.thread_id'),0)
                      =COALESCE(json_extract(i.doc,'$.target.thread_id'),0))
-             ORDER BY s.created_at,i.rowid LIMIT ?4",
-        )?;
+             ORDER BY s.created_at,i.rowid LIMIT ?4"
+        ))?;
         let rows = q
             .query_map(
                 params![
                     human,
                     captured_since,
                     captured_before,
-                    limit as i64 * 4,
+                    limit as i64,
                     reactions_suffice
                 ],
                 |r| {
@@ -668,27 +705,22 @@ impl Store {
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, Option<i64>>(4)?,
                         r.get::<_, Option<i64>>(5)?,
-                        r.get::<_, String>(6)?,
                     ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows
             .into_iter()
-            .filter(|row| human_channel(&row.6))
-            .filter_map(
-                |(id, phase, captured_at, origin_message, chat, thread, _)| {
-                    Some(SilentOriginal {
-                        id,
-                        human_id: human,
-                        target: SessionKey::new(chat?, thread),
-                        phase,
-                        captured_at,
-                        origin_message,
-                    })
-                },
-            )
-            .take(limit)
+            .filter_map(|(id, phase, captured_at, origin_message, chat, thread)| {
+                Some(SilentOriginal {
+                    id,
+                    human_id: human,
+                    target: SessionKey::new(chat?, thread),
+                    phase,
+                    captured_at,
+                    origin_message,
+                })
+            })
             .collect())
     }
 
@@ -703,20 +735,20 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<WaitingOriginal>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut q = conn.prepare(
+        let mut q = conn.prepare(&format!(
             "SELECT i.id,s.created_at,json_extract(i.doc,'$.target.chat_id'),
-                    json_extract(i.doc,'$.target.thread_id'),s.channel,i.phase,
+                    json_extract(i.doc,'$.target.thread_id'),i.phase,
                     (SELECT ss.id FROM sessions ss
                       WHERE ss.chat_id=json_extract(i.doc,'$.target.chat_id')
                         AND ss.thread_id=COALESCE(json_extract(i.doc,'$.target.thread_id'),0))
              FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
-             WHERE s.human_id=?1 AND julianday(s.created_at)>=julianday(?2)
+             WHERE s.human_id=?1 AND {HUMAN_CHANNEL} AND julianday(s.created_at)>=julianday(?2)
                AND julianday(s.created_at)>=julianday(?3)
                AND i.phase IN ('queued','submitting','steering','retained_unsent')
                AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
                AND json_type(i.doc,'$.late_context') IS NULL
-             ORDER BY s.created_at,i.rowid LIMIT ?4",
-        )?;
+             ORDER BY s.created_at,i.rowid LIMIT ?4"
+        ))?;
         let rows = q
             .query_map(
                 params![human, captured_since, not_before, limit as i64],
@@ -727,16 +759,14 @@ impl Store {
                         r.get::<_, Option<i64>>(2)?,
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows
             .into_iter()
-            .filter(|row| human_channel(&row.4))
-            .filter_map(|(id, captured_at, chat, thread, _, phase, session)| {
+            .filter_map(|(id, captured_at, chat, thread, phase, session)| {
                 let at = chrono::DateTime::parse_from_rfc3339(&captured_at).ok()?;
                 Some(WaitingOriginal {
                     id,
@@ -749,18 +779,124 @@ impl Store {
             .collect())
     }
 
-    /// Durable claim that one original's status is (being) made visible.
+    /// Since when a silent original still gets its line, for a supervisor that
+    /// started at `cutoff`. The supervisor could not see the person's messages
+    /// for a time ([`HUMAN_CHANNEL`]): what it had missed until a day before it
+    /// first started with that repaired stays counted, for the owner to settle
+    /// ([`Self::silent_settle`]), and gets no line weeks late. Set once: a
+    /// message captured before a later outage gets its line, however long.
+    pub(crate) fn silence_notice_since(&self, cutoff: &str) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO bot_state(key,value) VALUES(?1,?2)",
+            params![
+                NOTICE_SINCE_KEY,
+                (Utc::now() - chrono::Duration::days(1)).to_rfc3339()
+            ],
+        )?;
+        Ok(conn.query_row(
+            "SELECT CASE WHEN julianday(value)>julianday(?2) THEN value ELSE ?2 END
+             FROM bot_state WHERE key=?1",
+            params![NOTICE_SINCE_KEY, cutoff],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The owner says, with a reason, that one original without a status needs
+    /// none: it stops counting as silent. It is not a status shown to the
+    /// person, nothing is sent, and its delivery stays as it is. Refused for
+    /// one that is unknown, still on its way, served or already told.
+    pub(crate) fn silent_settle(
+        &self,
+        human: i64,
+        instruction: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let reason = reason.trim();
+        anyhow::ensure!(
+            !reason.is_empty() && reason.len() <= 512,
+            "A reason of at most 512 bytes is required"
+        );
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let settled = conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO original_silence_settled(instruction,human_id,reason,at)
+                 SELECT i.id,s.human_id,?3,?4
+                 FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
+                 WHERE i.id=?1 AND s.human_id=?2 AND {}",
+                settleable()
+            ),
+            params![instruction, human, reason, now],
+        )? == 1;
+        let (reason, at) = settled_on(&conn, instruction, human)?
+            .context("No original of yours without a status has this ID")?;
+        Ok(
+            json!({"instruction": instruction, "settled": settled, "reason": reason,
+            "settled_at": at, "resent": false}),
+        )
+    }
+
+    /// The oldest originals the owner may settle, without their text. `crossing`
+    /// names the move that took one: its own record says whether the person was
+    /// told. Settling some shows the next.
+    pub(crate) fn silent_settleable(&self, human: i64, limit: usize) -> Result<Vec<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let cutoff = conn
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [CUTOFF_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let mut q = conn.prepare(&format!(
+            "SELECT i.id,json_extract(i.doc,'$.target.thread_id'),i.phase,s.created_at,
+                    json_extract(i.doc,'$.moved.act')
+             FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
+             WHERE s.human_id=?1 AND julianday(s.created_at)>=julianday(?2) AND {}
+             ORDER BY s.created_at,i.rowid LIMIT ?3",
+            settleable()
+        ))?;
+        let rows = q.query_map(params![human, cutoff, limit as i64], |r| {
+            Ok(
+                json!({"instruction": r.get::<_, String>(0)?, "topic": r.get::<_, Option<i64>>(1)?,
+                "phase": r.get::<_, String>(2)?, "captured_at": r.get::<_, String>(3)?,
+                "crossing": r.get::<_, Option<String>>(4)?}),
+            )
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Why the owner settled one original without a status, and when.
+    pub(crate) fn silent_settled(
+        &self,
+        human: i64,
+        instruction: &str,
+    ) -> Result<Option<(String, i64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        settled_on(&conn, instruction, human)
+    }
+
+    /// Durable claim that one original's status is (being) made visible. Lost
+    /// for one that is not as it was found, in the `phase` its line would speak
+    /// of: taken, ended, settled by the owner, or closed or taken over by a
+    /// crossing. The next pass looks at it again.
     pub(crate) fn original_status_claim(
         &self,
         instruction: &str,
         human: i64,
+        phase: &str,
         kind: &str,
         now: i64,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
-            "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at) VALUES(?1,?2,?3,?4)",
-            params![instruction, human, kind, now],
+            &format!(
+                "INSERT OR IGNORE INTO original_supervision_status(instruction,human_id,kind,at)
+                 SELECT i.id,?2,?3,?4 FROM interaction_instructions i
+                 WHERE i.id=?1 AND i.phase=?5 AND {UNTOLD} AND {NOT_CROSSING}"
+            ),
+            params![instruction, human, kind, now, phase],
         )? == 1)
     }
 
@@ -1072,6 +1208,167 @@ mod tests {
         );
         // The observer still counts every original without a status.
         assert_eq!(ids(false)?.len(), 5);
+        Ok(())
+    }
+
+    fn original_phase(store: &Store, id: &str) -> Result<String> {
+        Ok(store.conn.lock().unwrap().query_row(
+            "SELECT phase FROM interaction_instructions WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// 2026-12-28: some 250 retained inputs between sessions came before each
+    /// message of the person, so the limit was reached without one of theirs.
+    /// Those missed until then get no line weeks late: they stay counted until
+    /// the owner settles each with a reason.
+    #[test]
+    fn the_person_is_seen_behind_any_number_of_inputs_and_only_the_owner_settles() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults())?;
+        let ago = |hours: i64| (Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let cutoff = ago(1000);
+        let add = |id: &str, channel: &str, phase: &str, at: String| -> Result<()> {
+            let doc = json!({"origin":{"chat_id":100,"thread_id":7,"message_id":1},
+                "target":{"chat_id":100,"thread_id":7}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at)
+                 VALUES(?1,100,?2,?1,100,7,1,'{}',?3)",
+                params![format!("source-{id}"), channel, at],
+            )?;
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES(?1,?2,1,(SELECT COUNT(*) FROM interaction_instructions),?3,?4,'fixture')",
+                params![id, format!("source-{id}"), phase, doc.to_string()],
+            )?;
+            Ok(())
+        };
+        for n in 0..299 {
+            add(
+                &format!("peer-{n}"),
+                "local-session",
+                "retained_unsent",
+                ago(900),
+            )?;
+        }
+        for n in 0..32 {
+            add(&format!("old-{n}"), "telegram:123", "rejected", ago(500))?;
+        }
+        add("recent", "telegram:123", "retained_unsent", ago(2))?;
+        add("moving", "telegram:123", "queued", ago(2))?;
+        let now = ago(0);
+        let since = store.silence_notice_since(&cutoff)?;
+        let lines = |since: &str| -> Result<Vec<String>> {
+            let found = store.silent_originals(100, since, &now, 16, true)?;
+            Ok(found.into_iter().map(|original| original.id).collect())
+        };
+        let counted = || -> Result<Value> {
+            Ok(store.supervision_projection(100, &cutoff, &now, 0)?["silent_originals"].clone())
+        };
+        // What was missed holds back no line, and is not forgotten either.
+        assert_eq!(lines(&since)?, ["recent"]);
+        assert_eq!(counted()?, 34);
+        // The boundary does not follow the clock: a supervisor back after days
+        // still tells of what came before its outage. A new one starts at its cutoff.
+        assert_eq!(store.silence_notice_since(&cutoff)?, since);
+        assert_eq!(store.silence_notice_since(&now)?, now);
+
+        for (id, reason) in [
+            ("unknown", "read"),
+            ("peer-0", "read"),
+            ("moving", "read"),
+            ("old-0", "  "),
+        ] {
+            assert!(store.silent_settle(100, id, reason, 5).is_err(), "{id}");
+        }
+        assert!(store.silent_settle(7, "old-0", "read", 5).is_err());
+        let first = store.silent_settle(100, "old-0", "Answered later in the topic", 5)?;
+        assert_eq!(first["settled"], true);
+        let again = store.silent_settle(100, "old-0", "another reason", 6)?;
+        assert_eq!(again["settled"], false);
+        assert_eq!(again["reason"], "Answered later in the topic");
+        assert_eq!(again["settled_at"], 5);
+        assert_eq!(counted()?, 33);
+        // Neither told to the person nor retired: only that it needs no status.
+        assert_eq!(store.original_status("old-0")?, None);
+        let status = store.original_delivery_status("old-0", 100, None)?;
+        assert!(status.get("supervision").is_none());
+        assert_eq!(status["silence_settled"]["at"], 5);
+        assert_eq!(status["incorporation"]["phase"], "rejected");
+        // Found silent, then settled: its claim is lost, and no line goes out.
+        assert_eq!(lines(&since)?, ["recent"]);
+        add("raced", "telegram:123", "retained_unsent", ago(1))?;
+        assert_eq!(lines(&since)?, ["recent", "raced"]);
+        store.silent_settle(100, "raced", "read", 5)?;
+        assert!(!store.original_status_claim("raced", 100, "retained_unsent", "retained", 6)?);
+        assert_eq!(store.original_status("raced")?, None);
+        // Found silent, then closed or taken: nothing is said of a retry.
+        for (set, id) in [
+            ("phase='cancelled'", "closed"),
+            ("phase='accepted'", "taken"),
+            ("phase='uncertain'", "changed"),
+            ("doc=json_set(doc,'$.native_input_accepted',1)", "reached"),
+        ] {
+            add(id, "telegram:123", "retained_unsent", ago(1))?;
+            assert_eq!(lines(&since)?, ["recent", id]);
+            store.conn.lock().unwrap().execute(
+                &format!("UPDATE interaction_instructions SET {set} WHERE id=?1"),
+                [id],
+            )?;
+            let claimed = store.original_status_claim(id, 100, "retained_unsent", "retained", 6)?;
+            assert!(!claimed, "{id}");
+            assert_eq!(store.original_status(id)?, None);
+            let phase = |phase: &str| {
+                store.conn.lock().unwrap().execute(
+                    "UPDATE interaction_instructions SET phase=?2 WHERE id=?1",
+                    [id, phase],
+                )
+            };
+            // As it was before a move that is undone: eligible again.
+            if id == "closed" {
+                phase("retained_unsent")?;
+                assert_eq!(lines(&since)?, ["recent", id]);
+            }
+            phase("cancelled")?;
+        }
+        // One that a crossing found begun: the crossing tells the person, and
+        // whether it did is for the owner to say. Its move undone, it is like any other.
+        add("cut", "telegram:123", "uncertain", ago(1))?;
+        let cut = |set: &str| -> Result<()> {
+            store.conn.lock().unwrap().execute(
+                &format!("UPDATE interaction_instructions SET doc={set} WHERE id='cut'"),
+                [],
+            )?;
+            Ok(())
+        };
+        cut("json_set(doc,'$.moved',json_object('act','m1','at',1,'as','cut'))")?;
+        assert_eq!(lines(&since)?, ["recent"]);
+        assert!(!store.original_status_claim("cut", 100, "uncertain", "uncertain", 6)?);
+        assert_eq!(counted()?, 34);
+        cut("json_remove(doc,'$.moved')")?;
+        assert_eq!(lines(&since)?, ["recent", "cut"]);
+        cut("json_set(doc,'$.moved',json_object('act','m1','at',1,'as','cut'))")?;
+        // What waits to be sent does not hide what can be settled.
+        for n in 0..70 {
+            add(&format!("waits-{n}"), "telegram:123", "queued", ago(600))?;
+        }
+        store.supervision_cutoff()?;
+        store.conn.lock().unwrap().execute(
+            "UPDATE bot_state SET value=?2 WHERE key=?1",
+            params![CUTOFF_KEY, cutoff],
+        )?;
+        let all = store.silent_settleable(100, 64)?;
+        assert_eq!(all.len(), 33);
+        assert_eq!(all[0]["instruction"], "old-1");
+        assert_eq!(all[32]["instruction"], "cut");
+        assert_eq!(all[32]["crossing"], "m1");
+        store.silent_settle(100, "cut", "Told by the crossing m1", 7)?;
+        assert_eq!(store.silent_settleable(100, 64)?.len(), 32);
+        // One already told needs no settling.
+        assert!(store.original_status_claim("recent", 100, "retained_unsent", "retained", 7)?);
+        assert!(store.silent_settle(100, "recent", "read", 8).is_err());
         Ok(())
     }
 
@@ -1542,8 +1839,20 @@ mod tests {
                 )?;
                 assert_eq!(silent.len(), 2, "{silent:?}");
                 for original in [&first, &second] {
-                    assert!(s.original_status_claim(&original.id, 100, "circuit_open", at)?);
-                    assert!(!s.original_status_claim(&original.id, 100, "circuit_open", at)?);
+                    assert!(s.original_status_claim(
+                        &original.id,
+                        100,
+                        &original_phase(s, &original.id)?,
+                        "circuit_open",
+                        at
+                    )?);
+                    assert!(!s.original_status_claim(
+                        &original.id,
+                        100,
+                        &original_phase(s, &original.id)?,
+                        "circuit_open",
+                        at
+                    )?);
                 }
             }
         }
