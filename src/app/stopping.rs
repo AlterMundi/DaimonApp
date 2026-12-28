@@ -576,7 +576,8 @@ pub(super) async fn command(
         return boxed(|| matrix::owner(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("presentation ") {
-        return presentation::owner_view(app, human, selected).await;
+        return presentation::owner_view(app, human, presentation::Reader::Person, selected)
+            .await?;
     }
     if let Some(selected) = args.strip_prefix("requests ") {
         return boxed(|| conversation_requests::command(app, human, selected)).await;
