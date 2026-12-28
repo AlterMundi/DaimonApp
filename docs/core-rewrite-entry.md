@@ -2282,8 +2282,10 @@ A session that waits, for either reason, has three ways on:
   nobody and says which. One that is stopped was paused by somebody: it is ended
   only with `--stopped`. `--unwritten` accepts that an answer that is not
   written is lost: it is needed where there is one, and also where that is not
-  known. Both take a person's word; `needs` in the health and the action of the
-  alert say which ones it takes. The command asks the worker itself first. Only
+  known. One that is stopped, or known to have such an answer, is ended only on a
+  person's word. Where that is not known, whoever keeps the host may give the
+  flag, once they saw that it is hung. `needs` in the health and the action of the
+  alert say which of these it is. The command asks the worker itself first. Only
   its answer that it has nothing unwritten and runs no turn takes the second need
   away. If it does not say, a warning from before stands: the file beside its
   record, or the alert that the entry keeps in its own directory, as a disk that

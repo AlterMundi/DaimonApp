@@ -10,8 +10,10 @@
 //! somebody, and is ended only with `--stopped`. `--unwritten` accepts that an
 //! answer is lost that it could not write: it is needed where that is known, and
 //! where it is not known whether there is one. Only the worker itself, asked now,
-//! takes that need away. Both take a person's word. What is known of it is said
-//! before it is ended. Who asked and why is on the disk, in `end-leftover.jsonl`
+//! takes that need away. A process that is stopped, or known to have such an
+//! answer, is ended only on a person's word. Where that is not known, whoever
+//! keeps the host may give the flag once they saw that it is hung. What is known
+//! of it is said before it is ended. Who asked and why is on the disk, in `end-leftover.jsonl`
 //! of the entry's directory, before the process is touched, and what came of it
 //! after. The entry may be running or not.
 //! Exit 0 ended, 1 refused, 2 a bad invocation.
@@ -60,7 +62,15 @@ pub(crate) fn needs(holder: &Holder) -> Option<String> {
         unwritten: holder.unwritten,
     };
     let flags = known.flags().join(" and ");
-    (!flags.is_empty()).then(|| format!("only with a person's word, and with {flags} too"))
+    if flags.is_empty() {
+        None
+    } else if known.takes_a_person() {
+        Some(format!("only with a person's word, and with {flags} too"))
+    } else {
+        Some(format!(
+            "with {flags} too, by whoever keeps the host, once seen that it is hung: an answer may be lost"
+        ))
+    }
 }
 
 /// Why there is none.
@@ -117,6 +127,12 @@ impl Known {
         let stopped = self.stopped.then_some(STOPPED);
         let loses = (self.unwritten != Some(false)).then_some(UNWRITTEN);
         stopped.into_iter().chain(loses).collect()
+    }
+
+    /// Somebody paused it, or an answer is known to be lost. That it is not known
+    /// is no dead end: whoever keeps the host looks, and decides.
+    fn takes_a_person(self) -> bool {
+        self.stopped || self.unwritten == Some(true)
     }
 
     fn text(self) -> String {
@@ -190,8 +206,13 @@ impl Asked {
             needs.retain(|flag| !given.contains(&(*flag, true)));
             // An end begun was decided: its stop is nobody's pause.
             if !needs.is_empty() && !lease::being_ended(dir, &p) {
+                let who = if known.takes_a_person() {
+                    "Only with a person's word,"
+                } else {
+                    "Whoever keeps the host may, once seen that it is hung,"
+                };
                 return Err(format!(
-                    "process {} {}. With a person's word, ask again with {}",
+                    "process {} {}. {who} ask again with {}",
                     p.pid,
                     known.text(),
                     needs.join(" and ")

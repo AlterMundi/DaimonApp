@@ -421,6 +421,28 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     let needs = |o: &Observation| holders(o, KEY, config)[0]["needs"].clone();
     let word = |flags: &str| json!(format!("only with a person's word, and with {flags} too"));
     let mut o = at(2, Some(false), false);
+    // With paths as long as the ones in use, the command is not cut.
+    let exe = std::env::current_exe().map_or(0, |e| e.display().to_string().len());
+    let long = format!("/{}", "x".repeat(150usize.saturating_sub(exe)));
+    for stopped in [false, true] {
+        for unwritten in [None, Some(true)] {
+            let mut o = at(2, Some(stopped), false);
+            if let Some(h) = o.conversations[0].held_by.as_mut() {
+                h.unwritten = unwritten;
+            }
+            let why = held(&o, KEY, Path::new(&long), &State::default()).unwrap_or_default();
+            let (_, action) = summary(Kind::SessionHeld, &why, "x");
+            assert!(within(&action, 470).ends_with("--reason WHY"), "{action}");
+        }
+    }
+    // Where it is not known, whoever keeps the host decides, once they looked.
+    let host = "with --unwritten too, by whoever keeps the host, once seen that it is hung: an answer may be lost";
+    assert_eq!(needs(&o), json!(host));
+    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
+    assert!(why.contains(host) && !why.contains("a person's word"));
+    by(&mut o, |h| h.stopped = true);
+    assert_eq!(needs(&o), word("--stopped and --unwritten"));
+    by(&mut o, |h| (h.stopped, h.unwritten) = (false, Some(true)));
     assert_eq!(needs(&o), word("--unwritten"));
     by(&mut o, |h| h.unwritten = Some(false));
     assert_eq!(needs(&o), json!(null));

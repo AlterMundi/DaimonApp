@@ -496,14 +496,16 @@ pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> V
 
 const LOSES: &str = "It has an answer that it could not write, and its end loses it";
 
-/// What is known of a holder before anybody ends it, and what its end takes.
+/// What is known of a holder before anybody ends it. Short: with what its end
+/// takes and the command, the alert's action has 500 characters ([`within`]),
+/// and the command comes last.
 fn known(by: &Holder) -> String {
     let stopped = by
         .stopped
         .then_some("It is stopped: somebody paused it.".to_string());
     let answer = match by.unwritten {
         Some(true) => Some(format!(
-            "{LOSES}: once its disk can be written it leaves by itself, if it runs."
+            "{LOSES}; it leaves by itself once its disk takes it."
         )),
         Some(false) => None,
         None => Some("Whether it has an answer that it could not write is not known.".into()),
@@ -542,7 +544,7 @@ fn held(obs: &Observation, conversation: &str, config: &Path, state: &State) -> 
             |command| {
                 let how = crate::leftover::needs(by).map_or_else(
                     || "See first whether it is at work. If it is hung, end it:".into(),
-                    |needs| format!("See first whether it is at work. It is ended {needs}:"),
+                    |needs| format!("It is ended {needs}. The command:"),
                 );
                 format!("{how} {command}")
             },

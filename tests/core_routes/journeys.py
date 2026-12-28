@@ -895,7 +895,8 @@ def j30_held(route, paused, stop=False):
         [told] = e.wait('the alert', published, 30)
         command = f'end-leftover {e.root / "entry.json"} --session {session} --pid {pid} --start {start} --by WHO --reason WHY'
         assert told['phase'] == 'session_held' and command in told['action'], told
-        needs = "only with a person's word, and with " + '--stopped and ' * paused + '--unwritten too'
+        needs = ("only with a person's word, and with --stopped and --unwritten too" if paused else
+                 'with --unwritten too, by whoever keeps the host, once seen that it is hung: an answer may be lost')
         assert needs in told['action'], told
         [shown] = health()
         assert (shown['pid'], shown['start'], shown['stopped']) == (pid, start, paused) and command in shown['ends_it'], shown
@@ -907,6 +908,7 @@ def j30_held(route, paused, stop=False):
         assert end_leftover(e, session, pid, start + 1).returncode == 1 and end_leftover(e, session, pid, start, reason='').returncode == 2
         no = end_leftover(e, session, pid, start, *['--stopped'] * paused)
         assert no.returncode == 1 and 'is not known' in no.stderr and no.stderr.rstrip().endswith('with --unwritten'), no
+        assert ("Only with a person's word" in no.stderr) == paused and ('Whoever keeps the host' in no.stderr) != paused, no
         if paused:
             no = end_leftover(e, session, pid, start, '--unwritten')
             assert no.returncode == 1 and 'is stopped' in no.stderr, no
