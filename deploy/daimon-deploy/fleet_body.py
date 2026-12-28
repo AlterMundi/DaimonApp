@@ -830,7 +830,8 @@ def way_back():
     to, worked = (going() or [None])[0], link("current")
     if to and worked and to != worked:
         return min(to, worked, key=tag_key)
-    return link("previous") or (to and worked)
+    before = link("previous")
+    return before if before and before != worked else to and worked
 
 
 def serve(spec, tag):
@@ -882,9 +883,11 @@ def serve(spec, tag):
     receipt["only_have_its_name"] = live_files(spec, re.compile(tag_pattern(can[0]).pattern.encode()))  # in no path that is run: not of this act
     why = go(spec, tag, receipt)
     if not why:
-        if tag != worked:
-            name_as("previous", worked if tag_key(worked) < tag_key(tag) else None)
+        if tag_key(worked) < tag_key(tag):
+            name_as("previous", worked)
         name_as("current", tag)
+        if link("previous") and tag_key(link("previous")) >= tag_key(tag):  # after `current`: a cut before it does not forget the way back
+            name_as("previous", None)
         go_to([])
         return end("serving", EXIT_OK)
     if worked == tag:

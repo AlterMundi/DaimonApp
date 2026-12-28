@@ -1959,6 +1959,23 @@ class NeverANewCoreWithAnEarlierGateway:
             self.left = None
         return False
 
+    def test_the_way_back_is_known_after_a_cut_of_it_and_the_later_one_again(self):
+        for steps in range(60):
+            self.reset()
+            self.go(TWO)
+            self.use("a")
+            was_cut = self.cut(ONE, steps)
+            with self.subTest(steps=steps):
+                self.go(TWO)
+                self.assertEqual((self.runs, self.links()), (TWO, (2, 1, None)))
+                self.back()
+                self.assertEqual((self.runs, self.links()), (ONE, (1, None, None)))
+                with self.assertRaises(self.Refused):
+                    self.back()
+            if not was_cut:
+                break
+        self.assertGreaterEqual(steps, 4)
+
     def test_two_cuts_in_a_row_and_what_starts_by_itself_then(self):
         """SabioAstra 3.3: what a change left for the next start is still named after the change that came upon it was cut too."""
         for first, second in ((ONE, TWO), (TWO, ONE), (ONE, THREE)):

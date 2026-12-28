@@ -1366,7 +1366,8 @@ class Gateway:
         to, worked = self.going()[:1], link_target(self.releases, "current")
         if to and worked and to != [worked]:
             return min(*to, worked, key=release_order)
-        return link_target(self.releases, "previous") or (worked if to else None)
+        before = link_target(self.releases, "previous")
+        return before if before and before != worked else worked if to else None
 
     def rollback(self, watch_minutes, force=False, at_rest=False, drain_minutes=0):
         """To the last one that worked. It waits for nothing unless it is asked for rest: a Gateway that answers nothing never records that its turns ended."""
@@ -1480,9 +1481,12 @@ class Gateway:
             entry["cpu_after"] = percent(used, cpu_seconds(pid), time.monotonic() - since)
             if reason:
                 self.come_back(action, release, worked, reason, entry, receipts)
-            if release != worked:
-                self.link("previous", worked if release_order(worked) < release_order(release) else None)
+            if release_order(worked) < release_order(release):
+                self.link("previous", worked)
             self.link("current", release)
+            before = link_target(self.releases, "previous")
+            if before and release_order(before) >= release_order(release):  # after `current`: a cut before it does not forget the way back
+                self.link("previous", None)
             self.go_to([])
             adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, release)
             log("console adapters repointed:", adapters)
