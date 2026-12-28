@@ -311,6 +311,9 @@ K109 Through the production entry, a Stop while the next worker cannot open: it 
     knows; once it can open, the Stop is confirmed and /resume goes on. Where
     that worker has the session to itself, or nothing ran before in it, the Stop
     is confirmed at once.
+K111 A turn that outlives its core is told the truth by its tools: of a call that
+    was sent, that it may have been done; of one made later, that it was not, and
+    that no other is answered in that turn.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -327,6 +330,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -2057,6 +2061,46 @@ def k24():
                     w.close()
             own_processes.end(state)
             shutil.rmtree(root, ignore_errors=True)
+
+
+def k111(route):
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k111-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker(route, state, route)
+
+    def call(tool, **args):
+        """As the helper of the harness does (bridge.rs)."""
+        [path] = [*pathlib.Path(state).glob('b-*.sock')] or [*pathlib.Path(tempfile.gettempdir()).glob('daimon-adapter-b-*.sock')]
+        to = socket.socket(socket.AF_UNIX)
+        to.settimeout(15)
+        to.connect(str(path))
+        to.sendall(json.dumps({'kind': 'tool', 'tool': tool, 'args': args}).encode() + b'\n')
+        return to
+
+    def said(to):
+        with to, to.makefile() as f:
+            return json.loads(f.readline())
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        submit(w, 't1', 'Build [fixture:slow=5000]')
+        assert w.wait('accepted', 10), 'not accepted'
+        sent = call('report', commission='c1', state='done', text='Built')
+        assert w.wait('controller_call', 10), 'the call was not sent'
+        w.p.stdin.close()
+        got = said(sent)
+        assert got['ok'] is False and 'it may or may not have done this' in got['text'], got
+        for tool, args in (('report', {'commission': 'c1', 'state': 'done', 'text': 'Built'}), ('history', {}), ('consult', {'to': 'Beta', 'question': 'go'})):
+            got = said(call(tool, **args))
+            assert got['ok'] is False and got['text'].startswith('this was not done') and 'until this turn ends' in got['text'], (tool, got)
+        assert w.p.poll() is None, 'the turn had ended: this shows nothing'
+        assert w.wait('controller_call', 1) is None, 'a later call was sent'
+        assert w.p.wait(20) == 0, w.p.returncode
+    finally:
+        w.close()
+        own_processes.end(state)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def k25():
@@ -5191,6 +5235,8 @@ def main():
                      ('K108 the same for a new session', k108_new),
                      *((f'K109 {r}: a Stop is confirmed once what kept the next worker from opening is gone',
                         lambda r=r: k109(r)) for r in ('codex', 'claude-agent-sdk', 'acp-antigravity')),
+                     *((f'K111 {r}: a turn that outlives its core is told what became of its calls', lambda r=r: k111(r))
+                       for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
