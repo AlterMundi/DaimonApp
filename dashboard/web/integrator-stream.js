@@ -1,8 +1,9 @@
 "use strict";
 // The paired human's integrator stream in this page: one chronological event
-// stream (Gateway client API v1 stream.events) read once and followed
-// incrementally, kept in memory and indexed by topic. A topic view is a pure
-// filter over it (thread), so selecting a topic needs no network read. The
+// stream (Gateway client API v1 stream.events): its newest page is read once and
+// followed incrementally, kept in memory and indexed by topic. A topic view is a
+// pure filter over it (thread): selecting a topic draws what is held of it at
+// once, and what is missing of it is read then, for that topic alone (more). The
 // caller's api() keeps credentials, CSRF, timeouts and error handling; this
 // module adds no timer, poller or service: the caller asks it to follow.
 (function (root, factory) {

@@ -376,6 +376,75 @@ if(require.main===module)(async()=>{
       assert.equal(w.control.standing().failed,false);w.byLabel('Back to the conversation').click();
     }
   }
+  // Pages of the general that hold only statuses of the new core are not the end
+  // of what it said: its messages and receipts are further back.
+  for(const pairs of [127,128,300]){
+    const j=journal(),told=[],core=(kind,source,key,text,doc)=>j.add('entry',kind,source,key,text,doc);
+    for(let n=0;n<238;n++)core('reply','core_deliveries',`p-${n}`,`Said ${n}`,{delivery:`p-${n}`,kind:'answer',local_turn:`p-${n}`});
+    core('original','core_originals','o-1','Question in Telegram',{channel:'telegram:1:1',role:'human',input_id:'o-1',update_id:4});
+    core('reply','core_deliveries','d-1','Answer in Telegram',{delivery:'d-1',kind:'answer',local_turn:'t-1'});
+    core('status','core_originals','o-1:answered:t-1',null,{input_id:'o-1',phase:'answered',local_turn:'t-1',published:true});
+    for(let n=0;n<pairs;n++)for(const status of ['running','completed'])core('status','core_turns',`c-${n}:${status}`,null,{local_turn:`c-${n}`,status});
+    for(let n=0;n<300;n++)j.reply('a',20000+n,`Busy ${n}`);
+    const v=boot({streamPages:server(j.events),onEntry:items=>told.push(items)});
+    await v.control.refresh('binding');await settle();
+    assert.equal(told.at(-1).length,240,`${pairs} turns without a message hide nothing`);
+    assert.deepEqual([...told.at(-1)].slice(-2).map(item=>[item.text,item.receipt]),[['Question in Telegram','done'],['Answer in Telegram',undefined]]);
+  }
+  // Reading back while scrolling: a read that fails, a server that ignores the
+  // filter, and leaving meanwhile.
+  {
+    const j=journal();
+    for(let n=0;n<700;n++)j.reply('b',9000+n,`Old ${n}`);
+    for(let n=0;n<500;n++)j.reply('a',20000+n,`Busy ${n}`);
+    const serve=server(j.events),topicReads=v=>v.reads.filter(route=>route.includes('topic=b'));
+    const scrollUp=async v=>{log(v).scrollTop=0;log(v).events.wheel({deltaY:-40,deltaX:0});await settle();};
+    const start=async pages=>{let plan;
+      const v=boot({portableDeliveryText:label,onRead:()=>plan?.settled(),streamPages:pages});
+      plan=v.live.rereader({read:()=>v.control.refresh('binding'),standing:()=>v.control.standing(),hidden:()=>false});
+      await v.control.refresh('binding');await settle();v.byText('Busy work').click();await settle();return v;};
+    let fail=false,failed=0;
+    const flaky=route=>{if(fail&&route.includes('topic=b')){failed++;throw Object.assign(Error('Gateway busy'),{status:503});}return serve(route);};
+    const lose=async v=>{fail=true;failed=0;for(let n=0;n<20&&!failed;n++)await scrollUp(v);assert.equal(failed,1);};
+    const v=await start(flaky);await lose(v);
+    const top=rendered(v)[0][1];assert.equal(v.control.standing().failed,true);
+    v.advance(1000);await settle();assert.equal(failed,2,'The same page is asked again');assert.equal(rendered(v)[0][1],top);
+    fail=false;v.advance(2000);await settle();
+    assert.equal(v.control.standing().failed,false);
+    assert.equal(rendered(v)[0][1],'Old '+(Number(top.slice(4))-40),'The page that was lost is shown without another gesture');
+    const quiet=v.reads.length;v.advance(60000);await settle();assert.equal(v.reads.length,quiet,'And nothing more is read');
+    // Whoever leaves no longer waits for it; it is read again when asked for.
+    const u=await start(flaky);await lose(u);
+    u.byLabel('Back to the conversation').click();await settle();assert.equal(u.control.standing().failed,false);
+    u.byText('Busy work').click();await settle();assert.equal(u.control.standing().failed,false);
+    let reads=topicReads(u).length;fail=false;u.advance(60000);await settle();assert.equal(topicReads(u).length,reads);
+    for(let n=0;n<60&&rendered(u)[0][1]!=='Old 0';n++)await scrollUp(u);
+    assert.equal(rendered(u)[0][1],'Old 0');
+    // The newest page was enough to open it: the filter is found ignored later.
+    const k=journal();
+    for(let n=0;n<700;n++)k.reply('b',9000+n,`Old ${n}`);
+    const only=server(k.events),ignoring=route=>only(route.replace(/&topic=.*/,''));
+    const histories=v=>v.reads.filter(route=>route.startsWith('interaction/sessions/')).length;
+    const w=await start(ignoring);assert.equal(histories(w),0);
+    for(let n=0;n<12&&!histories(w);n++)await scrollUp(w);
+    assert.equal(histories(w),1,'Its history is read instead');assert.equal(topicReads(w).length,1);
+    assert.equal(rendered(w).filter(row=>row[1].startsWith('Old ')).length,0,'One source at a time');
+    // Left while that read is pending: nothing is read for a view that is gone.
+    let release;
+    const x=await start(route=>route.includes('topic=b')?new Promise(done=>{release=()=>done(ignoring(route));}):only(route));
+    for(let n=0;n<12&&!release;n++)await scrollUp(x);
+    x.byLabel('Back to the conversation').click();release();await settle();
+    assert.equal(histories(x),0);assert.equal(x.timeline.hidden,false);
+    x.byText('Busy work').click();await settle();assert.equal(histories(x),1,'Opened again, its history is read');
+    // A read from before a reset neither holds nor repaints what is read since.
+    const held=[];let hold=true;
+    const y=await start(route=>hold&&route.includes('topic=b')?new Promise(done=>held.push(()=>done(serve(route)))):serve(route));
+    assert.equal(held.length,1);y.control.reset();hold=false;
+    await y.control.refresh('binding');await settle();y.byText('Busy work').click();await settle();
+    assert.equal(rendered(y).length,60,'The topic is read again after a reset');
+    const drawn=JSON.stringify(rendered(y));held[0]();await settle();
+    assert.equal(JSON.stringify(rendered(y)),drawn);assert.equal(y.control.standing().reading,false);
+  }
   // A topic shows the request another topic sent it (an encargo), once, and
   // the requesting topic shows the request it sent.
   {
