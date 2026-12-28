@@ -240,8 +240,13 @@ class Topic:
         return at
 
     def serves(self, release, seconds=120):
-        """This release serves, and has opened."""
+        """This release serves, and has opened. One that start-topic refuses for its relay again and again will not."""
+        refused = f'start-topic: the relay of {release} does not listen'
+        log = self.at / 'entry.log'
+        before = log.read_text().count(refused) if log.exists() else 0
+
         def there():
+            assert not log.exists() or log.read_text().count(refused) < before + 3, f'{release} does not serve: its relay did not listen in 3 starts'
             with contextlib.suppress(OSError, ValueError):
                 return self.health().get('running') == release and self.record().get('opened') == release
         wait(f'{release} serves', there, seconds)
