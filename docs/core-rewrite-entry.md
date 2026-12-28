@@ -2224,9 +2224,15 @@ their turn and whether they are stopped; what cannot be read ends nobody.
 | Fact | Bound to |
 |---|---|
 | Its end was begun (above) | That process |
-| It said that it has no core, and still has what it had then: a turn nobody waits for, or an outcome that is not written | That process and that turn: 7 s in which it runs and does not leave |
+| It said that it has no core, and still has the turn it had then, which nobody waits for | That process and that turn of the same session: 7 s in which it runs and does not leave. Not one with an answer that it could not write yet |
 
-The interrupt of a turn is passed on to whoever has it, and forces nothing.
+The interrupt of a turn is passed on to whoever has it, and forces nothing. The
+request says which turn it is of, or that nobody waits (`leave`), and the worker
+that gets it decides when it acts, not whoever asks: an interrupt stops only
+that turn, running or ended and not written yet, and `leave` never gives up an
+answer that is not written. It looks again when the time it gave itself is over:
+if its end would then lose anything but the outcome of that very turn, it stays
+until the disk writes again, and is said meanwhile (`holder.unwritten`).
 Silence is no fact, however long. A worker that hangs, or that somebody paused,
 keeps its session until somebody ends it (`end-leftover`, below). After 8 s its
 next worker says which process it is (`open_failed`, `holder`).
@@ -2259,7 +2265,10 @@ A session that waits, for either reason, has three ways on:
   once in the conversation that an earlier session still has it, in which
   process, and that somebody must end it. `held` in the health and the alert
   `session_held` have the exact command, and `processes` shows with `left` one
-  that is not proven.
+  that is not proven. The command names the session that the process's record is
+  of, also where another one waits for it; without that there is none, and it
+  says why. When another process has the session, that alert is resolved and
+  opened again, with its command.
 - Whoever sees that the process may be ended does it by name; the entry may be
   running or not: `daimon-entry end-leftover <config.json> --session ID --pid N
   --start N --by WHO --reason TEXT [--stopped]`. It ends that process, with all

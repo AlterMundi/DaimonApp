@@ -33,16 +33,21 @@ const RECORD: &str = "end-leftover.jsonl";
 /// The command that ends this holder of a session, for whoever keeps the host
 /// to fill in. That a paused one needs `--stopped` is not in it: that takes a
 /// person's word.
-pub(crate) fn command(config: &Path, session: &str, holder: &Holder) -> String {
+/// The session is the one that the holder's record is of; none without it.
+pub(crate) fn command(config: &Path, holder: &Holder) -> Option<String> {
     let entry = std::env::current_exe().unwrap_or_else(|_| "daimon-entry".into());
-    format!(
+    let session = holder.session.as_ref()?;
+    Some(format!(
         "{} end-leftover {} --session {session} --pid {} --start {} --by WHO --reason WHY",
         entry.display(),
         config.display(),
         holder.pid,
         holder.start,
-    )
+    ))
 }
+
+/// Why there is none.
+pub(crate) const NO_COMMAND: &str = "the record that names the process does not say its session";
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     match end(args) {

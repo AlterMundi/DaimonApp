@@ -483,9 +483,11 @@ pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> V
     let held = sessions(obs, conversation).into_iter();
     held.filter_map(|s| {
         let by = s.held_by?;
+        let command = crate::leftover::command(config, by);
+        let why = command.is_none().then_some(crate::leftover::NO_COMMAND);
         Some(
             json!({ "session": s.id, "pid": by.pid, "start": by.start, "stopped": by.stopped,
-            "ends_it": crate::leftover::command(config, s.id.as_str(), by) }),
+            "unwritten": by.unwritten, "of_session": by.session, "ends_it": command, "no_command": why }),
         )
     })
     .collect()
@@ -501,13 +503,24 @@ fn held(obs: &Observation, conversation: &str, config: &Path, state: &State) -> 
     if let Some((s, by)) = now.find_map(|s| Some((s, s.held_by?))) {
         let first = if by.stopped {
             "It is stopped: somebody paused it. Only with a person's word, and with --stopped too:"
+        } else if by.unwritten {
+            "It has an answer it cannot write: make room on its disk, and it leaves by itself. This ends it and loses that answer:"
         } else {
             "See first whether it is at work. If it is hung, end it:"
         };
-        let command = crate::leftover::command(config, s.id.as_str(), by);
+        let end = crate::leftover::command(config, by).map_or_else(
+            || {
+                format!(
+                    "There is no command for it: {}.",
+                    crate::leftover::NO_COMMAND
+                )
+            },
+            |command| format!("{first} {command}"),
+        );
+        // Of which session of the topic, for its end to be known.
         return Some(format!(
-            "process {} (start {})\n{first} {command}",
-            by.pid, by.start
+            "process {} (start {})\n{end}\n{}",
+            by.pid, by.start, s.id
         ));
     }
     let open = state.active.get(&Kind::SessionHeld)?;
@@ -637,7 +650,7 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         ),
         Kind::SessionHeld => (
             format!("The new-core topic {name} answers nothing: an earlier session's {} still has it, and nothing ends that by itself.", reason.lines().next().unwrap_or_default()),
-            reason.lines().skip(1).collect(),
+            reason.lines().nth(1).unwrap_or_default().into(),
         ),
         Kind::Identity => (
             format!("The new-core topic {name} cannot use its identity ({reason})."),
@@ -745,7 +758,7 @@ pub(crate) fn decide(
     let ended: Vec<Kind> = state
         .active
         .keys()
-        .filter(|k| !now.contains_key(k))
+        .filter(|k| !now.contains_key(k) || replaced(state, now, **k))
         .copied()
         .collect();
     for kind in ended {
@@ -816,6 +829,15 @@ pub(crate) fn decide(
         changed = true;
     }
     changed
+}
+
+/// Another process has the session: the episode of the first is over, as its
+/// command ends nobody now.
+fn replaced(state: &State, now: &Failing, kind: Kind) -> bool {
+    let process = |why: Option<&String>| why?.lines().next().map(str::to_string);
+    kind == Kind::SessionHeld
+        && process(state.active.get(&kind).and_then(|a| a.reason.as_ref()))
+            != process(now.get(&kind))
 }
 
 /// A stage owed: to the service, and to `general` (the incident's).

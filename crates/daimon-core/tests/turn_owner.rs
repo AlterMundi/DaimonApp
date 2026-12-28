@@ -187,6 +187,8 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
         pid: 4242,
         start: 99,
         stopped: true,
+        session: Some(sid.clone()),
+        unwritten: false,
     };
     let fails = |s: &mut Sim| {
         up(s, &sid);
@@ -240,6 +242,50 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     let (turn, _) = s.start(&sid);
     s.complete(&sid, &turn, "Done");
     assert_eq!(s.outcome_of(&waits), "settled");
+}
+
+/// Under a Stop the worker that waits is not replaced: the person is told when
+/// the next try would have been, once.
+#[test]
+fn a_person_who_stopped_it_is_told_too_who_has_the_session() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Work");
+    let _ = s.start(&sid);
+    s.exit(&sid);
+    up(&mut s, &sid);
+    stop(&mut s);
+    let holder = Some(Holder {
+        pid: 4242,
+        start: 99,
+        stopped: true,
+        session: Some(sid.clone()),
+        unwritten: false,
+    });
+    s.event(
+        &sid,
+        AdapterEvent::OpenFailed {
+            reason: "process 4242 (start 99) may still write it".into(),
+            ended: false,
+            account: false,
+            gone: false,
+            waits: true,
+            holder,
+        },
+    );
+    let told = |s: &Sim| {
+        let all = s.core.pending_deliveries(Surface::Telegram);
+        let held = all.iter().filter(|d| d.text.contains("(process 4242)"));
+        held.count()
+    };
+    assert_eq!(told(&s), 0);
+    let ended = s.ended.len();
+    for _ in 0..10 {
+        s.advance(60_000);
+    }
+    assert_eq!((told(&s), s.ended.len()), (1, ended));
+    assert_eq!(s.obs().conversations[0].failed_opens, 2);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
 }
 
 /// A stop is confirmed when nothing of it can run, not when the session opens:

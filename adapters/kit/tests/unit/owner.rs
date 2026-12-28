@@ -21,6 +21,7 @@ fn said(attached: bool) -> Look<'static> {
         goes_on: true,
         awaited: None,
         interrupted: false,
+        same_session: true,
     }
 }
 
@@ -112,14 +113,28 @@ fn one_that_said_it_has_no_core_has_its_time_to_leave() {
     after(&mut o, &said(false), time / 2);
     after(&mut o, &said(true), ASK);
     assert_eq!(after(&mut o, &silent(), LONG).0, None);
-    // At rest it leaves by itself, unless its outcome is not written.
+    // An answer that it could not write is not lost by force; it is said. Nor
+    // is it known here whether somebody waits for a turn of another session.
+    for look in [
+        Look {
+            unsaved: true,
+            ..said(false)
+        },
+        Look {
+            same_session: false,
+            ..said(false)
+        },
+    ] {
+        assert_eq!(after(&mut owner(), &look, LONG), (None, true));
+    }
+    // At rest it leaves by itself, unless something is not written.
     let rest = |unsaved| Look {
         unsaved,
         work: Work::None,
         ..said(false)
     };
     assert_eq!(after(&mut owner(), &rest(false), LONG), (None, false));
-    assert!(ended(after(&mut owner(), &rest(true), LONG), time));
+    assert_eq!(after(&mut owner(), &rest(true), LONG), (None, true));
     // The core waits for its turn.
     let turn = TurnId::new("t1");
     let awaited = Look {

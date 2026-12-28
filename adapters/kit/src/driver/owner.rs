@@ -65,6 +65,16 @@ impl Lock {
     }
 }
 
+/// What a worker is asked to stop for. It holds for nothing else that this
+/// worker may have by the time that it is carried out.
+#[derive(Clone)]
+pub(super) enum Stop {
+    /// The interrupt of this turn.
+    Turn(TurnId),
+    /// Nobody waits for what it does.
+    Leave,
+}
+
 /// The turn a journal has at work. One that cannot be read is not none.
 #[derive(Clone, PartialEq, Eq)]
 enum Work {
@@ -103,6 +113,9 @@ struct Look<'a> {
     /// The turn the core waits for, and whether its interrupt came.
     awaited: Option<&'a TurnId>,
     interrupted: bool,
+    /// Its record is of the session that waits. Whether somebody waits for a
+    /// turn of another one is not known here.
+    same_session: bool,
 }
 
 /// What follows from a look.
@@ -150,10 +163,12 @@ impl Owner {
             (self.gone, self.due) = (said, None);
         }
         // What it does is for nobody: it has no core, still has the turn it had
-        // when it said so, or its outcome, and no core asks for one.
+        // when it said so, and no core asks for one. An answer that it could
+        // not write yet is no reason to end it, but one not to.
         let unwanted = look.awaited.is_none()
+            && look.same_session
             && (self.gone.as_ref()).is_some_and(|(work, unsaved)| {
-                *work == look.work && (work.turn().is_some() || *unsaved)
+                *work == look.work && work.turn().is_some() && !unsaved
             });
         // One that is stopped cannot leave.
         let leaves = unwanted && look.goes_on;
@@ -164,8 +179,12 @@ impl Owner {
         self.due = leaves.then(|| self.due.map_or(Duration::ZERO, |had| had + more));
         // Its core is gone: it is at the turn that is waited for, or leaves by
         // itself.
-        let follows = look.attached == Some(false) && !look.interrupted && !unwanted;
-        if self.due.is_some() || follows && look.work != Work::Unknown {
+        let follows = match look.work {
+            Work::Unknown => false,
+            Work::None => true,
+            Work::Turn(_) => look.awaited.is_some() && !look.interrupted && look.same_session,
+        };
+        if self.due.is_some() || follows && look.attached == Some(false) && !look.unsaved {
             self.expected = now;
         }
         match self.due {
@@ -176,12 +195,15 @@ impl Owner {
     }
 }
 
-/// Why a session does not open beside a process, and which it is.
-fn in_the_way(p: &ProcessId, why: &str) -> (String, Option<Holder>) {
+/// Why a session does not open beside a process that this record names, and
+/// which it is.
+fn in_the_way(p: &ProcessId, of: &Lease, why: &str) -> (String, Option<Holder>) {
     let holder = Holder {
         pid: p.pid,
         start: p.start,
         stopped: !p.goes_on(),
+        session: of.session.clone(),
+        unwritten: false,
     };
     let why = format!(
         "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
@@ -238,7 +260,8 @@ impl<B: Backend> Driver<B> {
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
                     let runs = left.settle(&state).into_iter().next();
-                    blocked = runs.map(|p| in_the_way(p, self::left(left.proves(&state, p))));
+                    blocked =
+                        runs.map(|p| in_the_way(p, &left, self::left(left.proves(&state, p))));
                     if blocked.is_none() {
                         break true;
                     }
@@ -265,7 +288,7 @@ impl<B: Backend> Driver<B> {
                                         let why = "a process its record does not name has its lock";
                                         (why.into(), None)
                                     },
-                                    |p| in_the_way(p, left(other.proves(&state, p))),
+                                    |p| in_the_way(p, &other, left(other.proves(&state, p))),
                                 ),
                                 Err(e) => (e.to_string(), None),
                             })
@@ -345,8 +368,10 @@ impl<B: Backend> Driver<B> {
         // Nobody waits for the turn it runs, or ran.
         let kept = before.turn().is_some() || known.gone.as_ref().is_some_and(|(_, u)| *u);
         let stop = interrupted || awaited.is_none() && kept;
+        // `leave` tells the interrupt of that turn from a worker nobody waits
+        // for: whoever gets it does not stop another turn's work for either.
         let ask = json!({ "kind": "writer", "session": req.session,
-            "turn": awaited.or(before.turn()), "stop": stop });
+            "turn": awaited.or(before.turn()), "stop": stop, "leave": awaited.is_none() });
         let said = bridge::ask(&owner.socket, &ask, ASK).ok();
         let says = |what: &str| said.as_ref().is_some_and(|said| said[what] == true);
         self.busy |= says("working");
@@ -364,16 +389,24 @@ impl<B: Backend> Driver<B> {
             goes_on: worker.goes_on(),
             awaited,
             interrupted,
+            same_session: owner.session.as_ref() == Some(&req.session),
         };
+        let unwritten = sight.unsaved;
         if !same {
             known.due = None;
             return None;
         }
         match known.seen(&sight, Instant::now()) {
             Then::Wait => None,
-            Then::Keeps => Some(in_the_way(worker, "keeps it")),
+            Then::Keeps if unwritten => {
+                let why = "has an answer it cannot write yet";
+                let (why, holder) = in_the_way(worker, owner, why);
+                let holder = holder.map(|h| Holder { unwritten, ..h });
+                Some((why, holder))
+            }
+            Then::Keeps => Some(in_the_way(worker, owner, "keeps it")),
             Then::End if lease::end(Some(&state), worker, END) => None,
-            Then::End => Some(in_the_way(worker, left(true))),
+            Then::End => Some(in_the_way(worker, owner, left(true))),
         }
     }
 
@@ -415,16 +448,47 @@ impl<B: Backend> Driver<B> {
             self.sign_at = Instant::now();
             working = std::mem::take(&mut self.busy) || !self.tools.is_empty() || unsaved;
             if request["stop"] == true && self.stop_by.is_none() {
-                self.stop_turn();
+                let turn = request["turn"].as_str().map(TurnId::new);
+                let by = turn.filter(|_| request["leave"] != true);
+                let by = by.map_or(Stop::Leave, Stop::Turn);
+                if self.turn.as_ref().is_some_and(|a| a.committed) || self.may_end(&by) {
+                    self.stop_turn(by);
+                }
             }
         }
         let _ = reply.send(json!({ "ok": ours, "attached": !orphan, "working": working,
             "unsaved": unsaved }));
     }
 
+    /// Whether this worker may end for that, with what it has right now: a turn
+    /// that is stopped for it, and nothing that was not written and would be
+    /// lost but the outcome of that very turn. What its core was told it may
+    /// lose.
+    fn may_end(&self, by: &Stop) -> bool {
+        let of = |turn: &TurnId| matches!(by, Stop::Turn(t) if t == turn);
+        let running = self.turn.as_ref().filter(|a| a.committed);
+        if self.closing.is_none() {
+            return true;
+        }
+        if running.is_some_and(|a| !of(&a.id) && !matches!(by, Stop::Leave)) {
+            return false;
+        }
+        let Some(path) = self.jpath.as_ref().filter(|_| self.unsaved.is_some()) else {
+            return true;
+        };
+        let unwritten = self.journal.unwritten(path);
+        unwritten.is_ok_and(|u| u.iter().all(|turn| turn.as_ref().is_some_and(of)))
+    }
+
+    /// Stops the turn that runs, on this worker's own account.
+    pub(super) fn stop_running(&mut self) {
+        let turn = self.turn.as_ref().map(|a| a.id.clone());
+        self.stop_turn(turn.map_or(Stop::Leave, Stop::Turn));
+    }
+
     /// Asks the harness to stop the running turn, if any, and bounds the wait
     /// for it and for the journal.
-    pub(super) fn stop_turn(&mut self) {
+    pub(super) fn stop_turn(&mut self, by: Stop) {
         if let Some(a) = self.turn.as_mut() {
             a.stopped = true;
             if let Some(due) = a.due.take() {
@@ -437,7 +501,7 @@ impl<B: Backend> Driver<B> {
             self.b.interrupt(&mut self.kit);
         }
         self.stop_by
-            .get_or_insert_with(|| Instant::now() + STOP_WAIT);
+            .get_or_insert_with(|| (Instant::now() + STOP_WAIT, by));
     }
 
     /// What ends a worker besides the end of its turn: the exit status.
@@ -458,12 +522,13 @@ impl<B: Backend> Driver<B> {
                 return Some(self.fence());
             }
             if running && self.sign_at.elapsed() > ORPHAN && self.stop_by.is_none() {
-                self.stop_turn();
+                self.stop_running();
             }
         }
-        self.stop_by
-            .is_some_and(|at| Instant::now() >= at)
-            .then(|| self.fence())
+        let (_, by) = self.stop_by.take_if(|(at, _)| Instant::now() >= *at)?;
+        // What it has now may not be what it had when it was asked. Whoever
+        // asks does so again.
+        self.may_end(&by).then(|| self.fence())
     }
 
     /// The harness does not stop, or the journal still fails at a stop: the

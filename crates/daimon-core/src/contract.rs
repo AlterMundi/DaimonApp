@@ -1113,6 +1113,13 @@ pub struct Holder {
     /// It was stopped, by a signal or a debugger, when this was said.
     #[serde(default)]
     pub stopped: bool,
+    /// The session its record is of, which may be another one of the same
+    /// native session. Absent: the record names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    /// It has something it could not write yet, which its end would lose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unwritten: bool,
 }
 
 /// Adapter → Gateway.

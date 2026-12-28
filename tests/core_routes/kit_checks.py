@@ -73,7 +73,7 @@ K18 A Codex that runs no hook of ours is steered instead: it speaks, works
 K20 A thread still held by the app-server of a worker that died is waited for
     (Codex: "already has an active writer"); any other refusal fails the open.
 K21 The worker whose core died keeps its turn. A frozen one keeps
-    the session too, until it goes on and hears that it was stopped; one that
+    the session too, until somebody ends it, which is said with its interrupt or without; one that
     still has a core is never ended, whatever the next asks.
 K22 A harness that outlives its killed worker is ended before the next worker
     opens; so is a turn that the new core does not know.
@@ -82,8 +82,9 @@ K24 While no core hears it, nobody can read the first words: a turn that its
     worker keeps is refused no tool for them, none waits, and it is not steered.
 K25 A turn's outcome that the journal cannot take stays with its worker, also
     when its core is gone: the answer is recovered once the disk writes again.
-    Where it never does, a Stop (or a core that waits for no turn) still ends
-    that worker, which says what is lost.
+    Where it never does, the interrupt of that very turn still ends that worker,
+    which says what is lost; the interrupt of another turn does not, nor a core
+    that waits for none: that one is told who has the session, and why.
 K26 Antigravity gets the standing identity at system rank at every start, resume
     and workspace change, never in a prompt; one that cannot take it there is
     not opened (#1629).
@@ -1858,16 +1859,20 @@ def k21():
             a.p.send_signal(signal.SIGSTOP)
             a.p.stdin.close()
             b = following(['t1'], stop=True)
-            assert b.wait('opened', 5) is None, f'{route}: opened beside its owner'
+            seen = []
+            assert b.wait('opened', 14, seen) is None, f'{route}: opened beside its owner'
             assert a.p.poll() is None, f'{route}: the interrupt ended a frozen owner'
-            # It goes on, and hears of it.
-            a.p.send_signal(signal.SIGCONT)
-            got = b.wait('opened', 20)
-            assert got and got['recovered'][0]['outcome']['result'] == 'interrupted', f'{route}: {got}'
+            start = started_at(a.p.pid)
+            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True, 'session': 's~1'}
+            # Somebody ends it, as `end-leftover` does.
+            subprocess.run([str(pathlib.Path(TARGET) / 'daimon-conformance'), '--end-worker', state, str(a.p.pid), start, BOOT],
+                           check=True, timeout=20)
+            got = b.wait('opened', 15)
+            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
+            assert a.p.poll() == -signal.SIGKILL, a.p.poll()
             assert not left(tree), f'{route}: opened beside {left(tree)}'
-            time.sleep(7)
             assert not ends(state), f'{route}: the turn went on after its stop'
-        left_turn(route, 'Work [fixture:slow=8000,soak=frozen]', frozen)
+        left_turn(route, 'Work [fixture:slow=60000,soak=frozen]', frozen)
 
     def attached(a, following, state):
         b = following(['t1'], stop=True)
@@ -2361,7 +2366,7 @@ def said_kept(b, pid, start, seen=(), within=15):
     """The next worker says once who still has the session, and does not open it."""
     why = next((m for m in seen if m.get('event') == 'open_failed'), None) or b.wait('open_failed', within)
     assert why and why['waits'], f'nobody is told: {why}'
-    assert why['holder'] == {'pid': int(pid), 'start': int(start), 'stopped': why['holder']['stopped']}, why
+    assert (why['holder']['pid'], why['holder']['start']) == (int(pid), int(start)), why
     assert f'process {pid} (start {start})' in why['reason'] and len(why['reason']) <= 200, why
     return why['holder']
 
@@ -2421,6 +2426,28 @@ def k113_another_turn(route):
         return run
     for again in (False, True):
         rested(route, body(again))
+
+
+def k113_another_session(route):
+    """An interrupt that comes from another session with the same native one and
+    the same turn ends nobody, and the session it names is that of the record."""
+    def frozen(a, following, state):
+        [path] = pathlib.Path(state).glob('adapter-*.json')
+        native = json.loads(path.read_text())['native']
+        tree = [(str(a.p.pid), started_at(a.p.pid)), *below(a.p.pid)]
+        stopped(tree)
+        b, seen = Worker(route, state, 'h'), []
+        try:
+            b.send({**open_req(str(pathlib.Path(state).with_name('ws')), native), 'session': 's~2', 'recovering': ['t1']})
+            b.send({'op': 'interrupt', 'turn': 't1'})
+            assert b.wait('opened', 14, seen) is None, 'opened beside the worker of another session'
+            assert a.p.poll() is None and len(left(tree)) == len(tree), f'it was ended: {a.p.poll()}'
+            assert said_kept(b, *tree[0], seen)['session'] == 's~1', seen
+        finally:
+            b.p.kill()
+            b.p.wait()
+            every(reversed(tree), signal.SIGCONT)
+    left_turn(route, 'Work [fixture:slow=60000,soak=session]', frozen)
 
 
 def k113_unseen(route):
@@ -2725,16 +2752,75 @@ def k25():
             assert a.p.wait(5) == 0 and len(ends(state)) == 1, f'{route}: {a.p.returncode}, {ends(state)}'
         left_turn(route, text, restored)
 
-    for route, waits in (('codex', True), ('claude-agent-sdk', True), ('codex', False)):
-        def never(a, following, state, route=route, waits=waits):
+    def nobody_waits(a, following, state):
+        """Nobody asks for that turn. Its answer is not lost for that."""
+        tmp = broken(a, state)
+        b, seen = following([]), []
+        assert b.wait('opened', 14, seen) is None and a.p.poll() is None, f'the answer was given up: {a.p.poll()}'
+        assert said_kept(b, a.p.pid, started_at(a.p.pid), seen)['unwritten'], seen
+        tmp.rmdir()
+        assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+        assert 'The kept answer' in json.dumps(outcome_kept(state, 't1')), outcome_kept(state, 't1')
+    left_turn('codex', text, nobody_waits)
+
+    for route in ('codex', 'claude-agent-sdk'):
+        def never(a, following, state, route=route):
             broken(a, state)
             assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
-            b = following(['t1'] if waits else [], stop=waits)
+            b = following(['t1'], stop=True)
             assert b.wait('opened', 12), f'{route}: nobody can end the worker'
             assert a.p.wait(1) == 5, f'{route}: did not leave by itself: {a.p.returncode}'
             said = (pathlib.Path(state).parent / 'stderr.txt').read_text()
             assert 'journal: ' in said and 'is lost' in said, f'{route}: {said}'
         left_turn(route, text, never)
+
+
+def outcome_kept(state, turn):
+    [path] = pathlib.Path(state).glob('adapter-*.json')
+    return next((t['outcome'] for t in json.loads(path.read_text())['turns'] if t['turn'] == turn), None)
+
+
+def k25_another(route):
+    """The interrupt of a turn comes late: whoever ran it has the answer of the
+    next one, and cannot write it yet. That one is not given up for it, no more
+    than without the interrupt."""
+    def body(stop):
+        def run(a, tree, following, state):
+            submit(a, 't2', 'Work [fixture:slow=2500]')
+            time.sleep(1)
+            b = following(['t2'])
+            if stop:
+                b.send({'op': 'interrupt', 'turn': 't2'})
+            time.sleep(0.5)
+            b.p.send_signal(signal.SIGSTOP)
+            out = a.wait('outcome', 30)
+            assert out and out['turn'] == 't2' and out['result']['result'] == 'completed', out
+            submit(a, 't3', 'More [fixture:slow=2500,soak=another,reply=The kept answer]')
+            end = time.time() + 10
+            while busy_with(state) != 't3':
+                assert time.time() < end, busy_with(state)
+                time.sleep(0.05)
+            time.sleep(0.5)
+            a.p.stdin.close()
+            time.sleep(0.5)
+            [path] = state.glob('adapter-*.json')
+            tmp, end = path.with_suffix('.tmp'), time.time() + 15
+            tmp.mkdir()
+            while not ends(state):
+                assert time.time() < end, 'the turn did not end'
+                time.sleep(0.05)
+            time.sleep(1)
+            assert outcome_kept(state, 't3') is None, 'it was written'
+            b.p.send_signal(signal.SIGCONT)
+            assert b.wait('opened', 12) is None and a.p.poll() is None, f'the answer of t3 was given up: {a.p.poll()}'
+            tmp.rmdir()
+            got = b.wait('opened', 20)
+            assert got and got['recovered'][0]['outcome']['result'] == 'completed', got
+            assert a.p.wait(5) == 0, a.p.poll()
+            assert 'The kept answer' in json.dumps(outcome_kept(state, 't3')), outcome_kept(state, 't3')
+        return run
+    for stop in (True, False):
+        rested(route, body(stop))
 
 
 def k25_short():
@@ -5740,7 +5826,7 @@ def main():
                      ('K18 a Codex without our hook is steered for its words', k18),
                      ('K20 a thread its last app-server still holds is waited for', k20),
                      ('K20 a thread refused to a new app-server gets no turn before it is resumed', k20_revived),
-                     ('K21 a frozen owner keeps its session until it hears of the stop, a live one too', k21),
+                     ('K21 a frozen owner keeps its session until somebody ends it, a live one too', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K22 a copy of a state directory waits for the processes of the original', k22_copy),
                      ('K22 the record of an earlier release: a proven harness is ended, another is waited for', k22_earlier),
@@ -5748,7 +5834,8 @@ def main():
                      ('K23 a Codex approval request is declined', k23),
                      ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
-                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),
+                     ('K25 an answer the journal cannot take stays with its worker until it can, or its interrupt', k25),
+                     ('K25 the late interrupt of a turn does not cost the answer of the next one', lambda: k25_another('codex')),
                      ('K25 a worker that could not finish writing who it is can still be ended', k25_short),
                      ('K31 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k31),
                      ('K31 nothing is granted before the session is set up', k31_early),
@@ -5864,6 +5951,7 @@ def main():
                      ('K112 codex: an end cut half way is finished in every state of a worker', lambda: k112_life('codex', None)),
                      *((f'K113 {r}: {what}', lambda r=r, fn=fn: fn(r)) for what, fn in (
                          ('an interrupt ends nobody who has another turn by then', k113_another_turn),
+                         ('an interrupt from another session with the same native one ends nobody', k113_another_session),
                          ('a worker with a core is not ended when it could not be seen for a moment', k113_unseen),
                          ('a silent worker keeps its session, and that is said', k113_silent))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),

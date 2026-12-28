@@ -849,10 +849,11 @@ def alerts(root):
             'receiving_scope': 'fictional-human', 'resource_ref': 'fictional-topics'}
 
 
-def j30_held(route, paused):
+def j30_held(route, paused, stop=False):
     """#2080: the entry goes away and its worker hangs in a turn, or somebody
     paused it. Nothing ends it for that. The person reads it once in the Topic,
-    the alert has the exact command, and that one opens the session."""
+    the alert has the exact command, and that one opens the session. With a Stop
+    from the person it is the same: the Stop ends no worker by force."""
     with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e:
         answered(e, e.say('First'))
         e.say('Work [fixture:slow=120000]')
@@ -868,6 +869,8 @@ def j30_held(route, paused):
             path.write_text(json.dumps({**record, 'socket': str(e.root / 'nowhere.sock')}))
         e.restart()
         waits = e.say('Waits')
+        if stop:
+            e.say('/stop', x_control={'command': '/stop', 'args': ''})
 
         def notices():
             return [m['text'] for m in list(e.bot.sent) if 'somebody must end it' in m['text']]
@@ -892,6 +895,7 @@ def j30_held(route, paused):
         assert ('with --stopped too' in told['action']) == paused, told
         [shown] = health()
         assert (shown['pid'], shown['start'], shown['stopped']) == (pid, start, paused) and command in shown['ends_it'], shown
+        assert shown['of_session'] == session and not shown['unwritten'] and shown['no_command'] is None, shown
         time.sleep(12)
         assert runs() and len(notices()) == 1 and len(published()) == 1, (notices(), published())
         assert not list(path.parent.glob(f'ending-{pid}-*'))
@@ -906,6 +910,10 @@ def j30_held(route, paused):
         rows = [json.loads(line) for line in ends.read_text().splitlines()]
         assert [r['state'] for r in rows] == ['asked', 'ended'], rows
         assert all((r['by'], r['reason'], r['pid'], r['stopped']) == ('test-person', 'It hangs', pid, paused) for r in rows), rows
+        if stop:
+            e.wait('it opened', lambda: e.worker() != pid and not health(), 60)
+            e.say('/resume', x_control={'command': '/resume', 'args': ''})
+            waits = e.say('After the stop')
         e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
         e.wait('it is resolved', lambda: published()[-1]['processing_state'] == 'resolved', 30)
         assert len(notices()) == 1 and len(published()) == 2 and not health(), (notices(), published(), health())
@@ -1342,6 +1350,7 @@ def main():
                   (f'J14 {r}: a session that may have another writer waits, with a way out', lambda r=r: j14_leftover(r)),
                   (f'J30 {r}: a worker that hangs keeps its session until somebody ends it', lambda r=r: j30_held(r, False)),
                   (f'J30 {r}: a paused worker is ended only on a person\'s word', lambda r=r: j30_held(r, True)),
+                  (f'J30 {r}: the same with a Stop, which ends no paused worker', lambda r=r: j30_held(r, True, True)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
                   (f'J18 {r}', lambda r=r: j18(r))]
     only = os.environ.get('CORE_JOURNEY_CASE')

@@ -1045,8 +1045,9 @@ pub(crate) struct Driver<B: Backend> {
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
-    /// When the harness, asked to stop the turn, is ended instead.
-    stop_by: Option<Instant>,
+    /// When the harness, asked to stop the turn, is ended instead, and what
+    /// for.
+    stop_by: Option<(Instant, owner::Stop)>,
     /// The last sign of the turn, or of a core that waits for it.
     sign_at: Instant,
     /// Journals written (test faults only).
@@ -1705,7 +1706,7 @@ impl<B: Backend> Driver<B> {
             .as_ref()
             .is_some_and(|a| a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none());
         if due && self.tools.is_empty() && self.b.at_rest() {
-            self.stop_turn();
+            self.stop_running();
         }
     }
 
@@ -1890,7 +1891,7 @@ impl<B: Backend> Driver<B> {
                     .as_ref()
                     .is_some_and(|a| a.id == turn && a.committed)
                 {
-                    self.stop_turn();
+                    self.stop_turn(owner::Stop::Turn(turn));
                     self.restore_let_go(STOPPED);
                 } else {
                     self.settle_unopened(turn);

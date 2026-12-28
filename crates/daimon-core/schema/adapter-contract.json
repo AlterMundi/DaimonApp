@@ -2295,6 +2295,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session its record is of, which may be another one of the same\nnative session. Absent: the record names none."
+        },
         "start": {
           "description": "When it started, as the kernel says it: another process that has the\nnumber later has another.",
           "format": "uint64",
@@ -2304,6 +2315,10 @@
         "stopped": {
           "default": false,
           "description": "It was stopped, by a signal or a debugger, when this was said.",
+          "type": "boolean"
+        },
+        "unwritten": {
+          "description": "It has something it could not write yet, which its end would lose.",
           "type": "boolean"
         }
       },

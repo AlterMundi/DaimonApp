@@ -358,6 +358,9 @@ fn a_session_that_a_process_has_is_its_own_episode() {
             pid: 42,
             start: 7,
             stopped,
+            // Of another session with the same native one.
+            session: Some(SessionId::new("held")),
+            unwritten: false,
         });
         o
     };
@@ -388,14 +391,56 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     let open = &state.outbox[0].payload;
     let text = |key: &str| open[key].as_str().unwrap_or_default().to_string();
     assert!(text("summary").contains("process 42 (start 7) still has it"));
-    let ends = format!(
-        " end-leftover /etc/entry.json --session {S1} --pid 42 --start 7 --by WHO --reason WHY"
-    );
-    assert!(text("action").ends_with(&ends), "{}", text("action"));
+    let ends =
+        " end-leftover /etc/entry.json --session held --pid 42 --start 7 --by WHO --reason WHY";
+    assert!(text("action").ends_with(ends), "{}", text("action"));
     // One that was paused takes a person's word.
     let why = held(&at(2, Some(true), false), KEY, config, &State::default());
     let why = why.unwrap_or_default();
-    assert!(why.contains("with --stopped too") && why.ends_with(&ends));
+    assert!(why.contains("with --stopped too") && why.contains(ends));
+    // Its answer would be lost, and a record without its session has no command.
+    let mut o = at(2, Some(false), false);
+    let by = |o: &mut Observation, change: fn(&mut Holder)| {
+        o.conversations[0].held_by.as_mut().map(change);
+    };
+    by(&mut o, |h| h.unwritten = true);
+    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
+    assert!(why.contains("loses that answer") && why.contains(ends));
+    by(&mut o, |h| h.session = None);
+    let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
+    assert!(why.contains("no command") && !why.contains("end-leftover"));
+    assert_eq!(holders(&o, KEY, config)[0]["ends_it"], json!(null));
+    // Another process has it: the first command is worth nothing.
+    let mut state = State::default();
+    let mut open = |o: &Observation| {
+        let why = held(o, KEY, config, &state).map(|why| (Kind::SessionHeld, why));
+        decide(
+            &alerts(),
+            &topic(),
+            &mut state,
+            &why.into_iter().collect(),
+            None,
+            1,
+        );
+        let all = state.outbox.iter();
+        all.map(|p| {
+            (
+                p.stage,
+                p.payload["action"].to_string().contains("--pid 43"),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut o = at(2, Some(false), false);
+    assert_eq!(open(&o), [(Stage::Open, false)]);
+    by(&mut o, |h| h.pid = 43);
+    let all = [
+        (Stage::Open, false),
+        (Stage::Resolved, false),
+        (Stage::Open, true),
+    ];
+    assert_eq!(open(&o), all);
+    assert_eq!(open(&o), all);
     // It does not open for another reason now.
     assert!(held(&at(2, None, false), KEY, config, &state).is_none());
     let [shown] = &holders(&at(1, Some(true), false), KEY, config)[..] else {

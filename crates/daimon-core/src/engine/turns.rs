@@ -1655,7 +1655,7 @@ impl Core {
             && !c.told_closed
             && let text = f.holder.as_ref().map_or_else(
                 || does_not_open(&reason, project(&c.id).as_deref()),
-                |h| held(h.pid, self.state.is_child(&c.id)),
+                |h| held(h, self.state.is_child(&c.id)),
             )
             && self.notice_home(&c.id, Vec::new(), text)
         {
@@ -1704,6 +1704,24 @@ impl Core {
             .collect();
         for sid in due {
             self.retry_open(&sid);
+        }
+        self.held_under_a_stop();
+    }
+
+    /// Under a Stop the worker that waits for a holder is not replaced, so it
+    /// does not fail again. Its person is told all the same, when the next try
+    /// would have been.
+    fn held_under_a_stop(&mut self) {
+        let now = self.now;
+        let due = |f: &crate::model::Failures| {
+            f.count == 1 && f.holder.is_some() && f.retry_at.is_some_and(|at| at <= now)
+        };
+        let due: Vec<SessionId> = (self.failures.iter())
+            .filter(|(_, f)| due(f))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in due {
+            self.did_not_open(&sid, "");
         }
     }
 
@@ -2177,7 +2195,8 @@ fn does_not_open(reason: &str, project: Option<&str>) -> String {
 
 /// The same where an earlier session's process has it: nothing here ends it,
 /// somebody does. How is said to whoever keeps this host, not here.
-fn held(pid: u32, project: bool) -> String {
+fn held(by: &crate::contract::Holder, project: bool) -> String {
+    let pid = by.pid;
     let (es, en) = if project {
         (
             "Lo que se le pida queda sin respuesta por ahora",
@@ -2189,6 +2208,12 @@ fn held(pid: u32, project: bool) -> String {
             "What you write here has no answer for now",
         )
     };
+    if by.unwritten {
+        return format!(
+            "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), con una respuesta que no puede guardar, y alguien tiene que ver por qué. Lo que se escriba espera, y se contesta cuando termine.\n\n\
+             {en}: an earlier session of this Topic still has it (process {pid}), with an answer that it cannot write down, and somebody must see why. What is written waits, and is answered once that ends."
+        );
+    }
     format!(
         "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}), y alguien tiene que terminarla. No se pierde nada: espera, y se contesta cuando termine.\n\n\
          {en}: an earlier session of this Topic still has it (process {pid}), and somebody must end it. Nothing is lost: it waits, and is answered once that ends."
