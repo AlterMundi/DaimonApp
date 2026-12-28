@@ -64,6 +64,11 @@ def adapter_args(route, test_faults=True, target='.'):
         args += ['--env', 'CLAUDE_CONFIG_DIR={state_dir}']
     if face == 'agy':
         args += ['--env', 'DAIMON_FIXTURE_STATE={state_dir}']
+    # The systemd manager of the test (tests/own_manager.py), for an adapter that
+    # runs from a release: without it work-scope asks the one of the user.
+    if 'OWN_MANAGER' in os.environ:
+        for name in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
+            args += ['--env', f'{name}={os.environ[name]}']
     if test_faults:
         args.append('--test-faults')
     return args

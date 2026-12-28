@@ -1099,6 +1099,31 @@ fn a_hold_for_slow_failures_is_an_incident_until_a_turn_completes() {
     assert!(step(&mut state, &o, now + 603 * MIN).is_empty());
 }
 
+/// The report of the adapter opens one episode, and the first command that
+/// gets its group ends it.
+#[test]
+fn a_group_that_is_not_made_is_one_episode_until_one_is() {
+    let not_made = json!({ "state": "not_made", "reason": "no user bus" });
+    let mut state = State::default();
+    let mut at = 1_000;
+    let mut look = |state: &mut State, r: Option<Value>| {
+        at += 1_000;
+        let found = commands_group(r.as_ref(), state).map(|why| (Kind::CommandsGroup, why));
+        let found = found.into_iter().collect();
+        decide(&alerts(), &topic(), state, &found, None, at);
+        state.outbox.len()
+    };
+    // A harness that has no way yet is told in the health, and is no failure.
+    assert_eq!(look(&mut state, Some(json!({ "state": "with_topic" }))), 0);
+    assert_eq!(look(&mut state, Some(not_made.clone())), 1);
+    assert_eq!(look(&mut state, Some(not_made)), 1);
+    assert_eq!(look(&mut state, None), 1, "the adapter starts again");
+    let open = &state.outbox[0].payload;
+    let said = open["summary"].as_str().unwrap_or_default();
+    assert!(said.contains("no user bus"), "{open}");
+    assert_eq!(look(&mut state, Some(json!({ "state": "own_group" }))), 2);
+}
+
 /// Another version opens one episode, says what to do to operations and ends
 /// when they match; with no report since a restart it stays as it is.
 #[test]

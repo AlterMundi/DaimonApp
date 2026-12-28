@@ -157,6 +157,7 @@ pub(crate) enum Kind {
     ReleaseRefused,
     RelayDown,
     EntryEnds,
+    CommandsGroup,
     OpeningRefused,
 }
 
@@ -174,6 +175,7 @@ impl Kind {
             Kind::ReleaseRefused => "release_refused",
             Kind::RelayDown => "relay_down",
             Kind::EntryEnds => "entry_ends",
+            Kind::CommandsGroup => "commands_group",
             Kind::OpeningRefused => "opening_refused",
         }
     }
@@ -506,6 +508,16 @@ pub(crate) fn version(report: Option<&Value>, state: &State, on: Option<&str>) -
     }
 }
 
+/// Why the commands of the model did not go to a group of their own, from the
+/// `report` of the adapter. With none since it started, an open episode stays.
+pub(crate) fn commands_group(report: Option<&Value>, state: &State) -> Option<String> {
+    let Some(report) = report else {
+        return state.active.get(&Kind::CommandsGroup)?.reason.clone();
+    };
+    let why = report["reason"].as_str().unwrap_or("no reason given");
+    (report["state"] == "not_made").then(|| why.to_string())
+}
+
 /// Whether a turn is the conversation's, or of one it keeps for a project.
 fn of_its_own(obs: &Observation, conversation: &str, t: &TurnView) -> bool {
     let kept = |p: &daimon_core::ProjectView| {
@@ -534,7 +546,7 @@ fn problem_code(kind: Kind, reason: &str) -> &'static str {
     match kind {
         // Neither needs an act of the person: `authentication_failed` would
         // promise them a card for it (`dashboard/alert_lexicon.json`).
-        Kind::MatrixBody => "service_unavailable",
+        Kind::MatrixBody | Kind::CommandsGroup => "service_unavailable",
         _ if reason.contains("quota") => "quota_exhausted",
         Kind::GoalRecovery => "provider_error",
         _ => "dispatch_unresolved",
@@ -578,6 +590,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::EntryEnds => (
             format!("The entry of the new-core topic {name} keeps ending and is started again each time: {reason}. What runs when it ends is cut."),
             "Look at the log of its unit, daimon-NAME. The way out for all is `daimon-release use` of another release, as the one before. This ends once it has not happened so often for an hour.".into(),
+        ),
+        Kind::CommandsGroup => (
+            format!("The commands of the new-core topic {name} run in its own group: one of their own could not be made ({reason}). They work, but one that takes the memory of the machine can take the conversation with it."),
+            "Look at the user manager and its bus (`systemctl --user status`), and at scripts/topic/work-scope of the release. Each command tries again, and this ends with the first that gets its group.".into(),
         ),
         Kind::OpeningRefused => (
             format!("The new-core topic {name} does not open: {reason}"),
@@ -1090,6 +1106,8 @@ pub(crate) fn run(
         if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
             found.insert(Kind::HarnessVersion, why);
         }
+        let commands = commands_group(reports.latest(crate::COMMANDS).as_ref(), &next);
+        found.extend(commands.map(|why| (Kind::CommandsGroup, why)));
         let open = (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.as_deref());
         let body = (reports.body.lock().ok())
             .and_then(|known| known.failing(open, at, crate::binding::grace(config)));

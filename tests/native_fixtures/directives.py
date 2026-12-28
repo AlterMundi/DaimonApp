@@ -63,6 +63,9 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         # leaves=SECONDS: a command of the model's leaves a process behind, of
         # which the harness says nothing.
         'leaves',
+        # command=FILE: the model runs the line of shell in FILE as its harness
+        # does (`run_command`), and the answer says how it ended.
+        'command',
         # own_command: the turn waits for a command of its own (Claude).
         'own_command',
         # shell=FILE: the model runs that script in a login shell, as Codex
@@ -329,10 +332,22 @@ class Mcp:
             self.proc.kill()
 
 
+def run_command(file):
+    """A command of the model, started as Claude Code and localharness start
+    theirs: the line of shell to CLAUDE_CODE_SHELL_PREFIX where there is one,
+    or to the `bash` of PATH; in a session of its own."""
+    line, prefix = pathlib.Path(file).read_text(), os.environ.get('CLAUDE_CODE_SHELL_PREFIX')
+    done = subprocess.run([prefix, line] if prefix else ['bash', '-c', line], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    return f'the command ended with {done.returncode}: {done.stdout.strip()}'
+
+
 def controller(mcp_spec, d, prompt, refuses=None):
-    """The model's controller calls a directive asks for; returns what the
-    answer says about them. `refuses(tool)` is the harness's own refusal of a
-    listed tool, if any."""
+    """The model's controller calls a directive asks for, and its command;
+    returns what the answer says about them. `refuses(tool)` is the harness's
+    own refusal of a listed tool, if any."""
+    if d.get('command'):
+        return None, run_command(d['command'])
     if not mcp_spec:
         return None, None
     consulted = hook = None

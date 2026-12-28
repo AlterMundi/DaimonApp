@@ -32,6 +32,7 @@ import time
 import uuid
 
 from claude_fixture import CONT, Harness
+from codex_fixture import ask_server
 from directives import first_work, mark, parse
 
 GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
@@ -124,6 +125,8 @@ class LocalHarness(Harness):
         pathlib.Path(state, 'localharness-config.json').write_text(json.dumps(config))
         self.resumed = resume and exists
         super().__init__(state, argv)
+        # It starts the servers of its configuration, and none by a shell.
+        self.listed = {name: ask_server(spec, ('tools/list', {})) for name, spec in servers.items() if name != 'daimon'}
         self.n = 0
         self.index = 0
         self.step = None      # the model's text step being written

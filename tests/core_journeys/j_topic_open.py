@@ -229,6 +229,8 @@ elif verb in ('enable', 'disable'):
         mark.touch() if verb == 'enable' else mark.unlink(missing_ok=True)
 elif verb == 'is-enabled':
     print('\n'.join('enabled' if (RUN / f'{n}.enabled').exists() else 'disabled' for n in names))
+elif verb == 'show' and not names:  # the group of the manager itself, where no command of a model has one here
+    print('/manager-of-this-test')
 elif verb == 'show':
     main = pid(names[0])
     if 'ControlGroup' in props:

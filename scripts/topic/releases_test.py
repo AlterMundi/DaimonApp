@@ -82,6 +82,7 @@ class Case(unittest.TestCase):
         self.assertEqual((unit.count('Restart='), unit.count('RestartForceExitStatus=75\n'), unit.count('KillMode=process')), (1, 1, 1))
         self.assertIn('start-topic t60 relay --token-file /t --listen 127.0.0.1:1\n', relay)
         self.assertNotIn('=75', relay)
+        self.assertEqual([t.count('ManagedOOMPreference=avoid\n') for t in (unit, relay)], [1, 1])
         self.assertIn('start-topic t61\n', releases.follows('t61', unit))
 
     def test_one_that_never_opened_has_nobody_to_go_back_to(self):

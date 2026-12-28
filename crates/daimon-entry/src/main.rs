@@ -731,6 +731,37 @@ pub(crate) struct Reports {
     pub body: Mutex<binding::Known>,
 }
 
+/// Whether the commands of the model go each to a group of its own
+/// (`adapters/kit/src/commands.rs`).
+pub(crate) const COMMANDS: &str = "commands.json";
+
+/// What systemd has set for systemd-oomd (`ManagedOOMPreference=`) on the live
+/// group of this entry, and on those of the commands of its model that run now
+/// (none where none does): `avoid` here and `none` there, it takes a command
+/// first. It is read where systemd-oomd reads it.
+fn oomd(root: &Path, own: &str, commands: Option<&str>) -> serde_json::Value {
+    let mark = |group: &Path| {
+        let has = |name: &str| {
+            let mut value = [0; 8];
+            let read = rustix::fs::getxattr(group, name, &mut value[..]);
+            read.is_ok_and(|n| value.get(..n) == Some(b"1"))
+        };
+        let set = [("user.oomd_omit", "omit"), ("user.oomd_avoid", "avoid")];
+        set.into_iter()
+            .find(|(name, _)| has(name))
+            .map_or("none", |(_, mark)| mark)
+    };
+    let own = root.join(own.trim().trim_start_matches("0::/"));
+    let beside = own.parent().zip(commands).map(|(at, group)| at.join(group));
+    let running = beside.and_then(|at| std::fs::read_dir(at).ok());
+    let scopes = running.into_iter().flatten().flatten().map(|e| e.path());
+    let marks: std::collections::BTreeSet<_> = scopes
+        .filter(|p| p.extension().is_some_and(|e| e == "scope"))
+        .map(|p| mark(&p))
+        .collect();
+    json!({ "topic": mark(&own), "commands": marks })
+}
+
 impl Reports {
     /// The adapter started last, its harness and when it was started.
     fn running(&self) -> Option<(String, SystemTime, &Reporter)> {
@@ -798,6 +829,8 @@ impl Reports {
             ("skills", "skills.json", false),
             // Only one whose harness says it: its version and the qualified one.
             ("harness", "harness.json", false),
+            // Whether the commands of its model go to their own group.
+            ("commands", COMMANDS, running.is_some()),
         ] {
             if let Some(report) = self.latest(file) {
                 health[field] = report;
@@ -1634,6 +1667,9 @@ fn status(
             if let Some(app) = view.app {
                 h["app_stream"] = app.health();
             }
+            let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            let root = Path::new("/sys/fs/cgroup");
+            h["oomd"] = oomd(root, &own, h["commands"]["group"].as_str());
             // The person's last pause of everything on this host.
             h["pause"] = json!(flag.with(|s| s.pause()).and_then(Result::ok).flatten());
             // Which release serves, and why not yet the one that is to.
@@ -1871,13 +1907,18 @@ mod tests {
         launcher.started(&other);
         assert_eq!(
             health(),
-            json!({"mcp_servers": unknown}),
+            json!({"mcp_servers": unknown, "commands": unknown}),
             "an earlier entry's"
         );
         assert!(own.join("mcp-servers.json").exists());
         write(&own, "mcp-servers.json", theirs.clone(), SystemTime::now());
         write(&own, "skills.json", skills.clone(), SystemTime::now());
-        assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        let apart = json!({"harness": "other", "state": "own_group"});
+        write(&own, COMMANDS, apart.clone(), SystemTime::now());
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": theirs, "skills": skills, "commands": apart})
+        );
         // In one directory, what another harness wrote is not this one's.
         let mine = json!({"harness": "h", "servers": []});
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
@@ -1888,16 +1929,19 @@ mod tests {
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),
-            json!({"mcp_servers": unknown, "plugins": unknown})
+            json!({"mcp_servers": unknown, "plugins": unknown, "commands": unknown})
         );
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
-        assert_eq!(health(), json!({"mcp_servers": mine, "plugins": unknown}));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": mine, "plugins": unknown, "commands": unknown})
+        );
         // The same harness started again, and wrote nothing yet.
         std::thread::sleep(Duration::from_millis(50));
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),
-            json!({"mcp_servers": unknown, "plugins": unknown})
+            json!({"mcp_servers": unknown, "plugins": unknown, "commands": unknown})
         );
     }
 

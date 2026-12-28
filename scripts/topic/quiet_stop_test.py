@@ -255,6 +255,27 @@ class Case(unittest.TestCase):
                 self.assertIs(self.stopped(), False)
         self.nothing_is_left()
 
+    def test_the_commands_in_their_own_group_are_stopped_with_it_and_go_on(self):
+        # One that left its parent and its session, as Codex starts them: nothing but its group says whose it is.
+        code = f'import os, time\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\nopen({str(self.at / "command")!r}, "w").write(str(os.getpid()))\ntime.sleep(1000)\n'
+        at = subprocess.run([HERE / 'work-scope', '--slice', self.name], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect', f'--slice={at}', '--', sys.executable, '-c', code], check=True, timeout=30)
+        pid = until(lambda: (self.at / 'command').exists() and (self.at / 'command').read_text())
+        self.addCleanup(os.kill, int(pid), signal.SIGKILL)
+
+        def state():
+            return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1][0]
+        self.assertIn(f'/work.slice/{at}/run-', pathlib.Path(f'/proc/{pid}/cgroup').read_text())
+        (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + f'if stopped: (at / "seen").write_text(pathlib.Path("/proc/{pid}/stat").read_text())\n'
+                                          'print(int(stopped and (at / "busy").exists()))\n')
+        (self.at / 'busy').touch()
+        for want in (3, 0):  # kept, and then closed
+            code, said = self.deploy('--close')
+            self.assertEqual((code, (self.at / 'seen').read_text().rsplit(') ', 1)[1][0], until(lambda: state() == 'S')), (want, 'T', True), said)
+            (self.at / 'busy').unlink(missing_ok=True)
+        self.down()
+        self.nothing_is_left()
+
     def test_it_goes_on_whoever_is_killed(self):
         (self.at / 'looks.py').write_text(STOPPED.format(at=str(self.at)) + 'if stopped:\n    (at / "held").touch()\n    time.sleep(60)\nprint(0)\n')
         before = self.pids()

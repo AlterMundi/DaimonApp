@@ -16,7 +16,7 @@
 # work the harness reported, no process under the native harness other than its MCP servers and helpers, and no native turn or subagent without its
 # final message (topic-unfinished.py beside this script, whose only use is this one; DAIMON_TOPIC_UNFINISHED names another). What cannot be read counts as busy.
 # An entry is stopped in one way only, by all of these. The last look is at one that cannot begin anything: every process of its cgroup is stopped (SIGSTOP),
-# and it is ended without running again if it still has nothing in hand, by its store, its processes and the transcripts; otherwise they all go on. The
+# and every one of the cgroup of the commands of its model (work-scope), and it is ended without running again if it still has nothing in hand, by its store, its processes and the transcripts; otherwise they all go on. The
 # processes and never the cgroup: systemd starts whatever it starts of a unit inside it and waits for that, so a frozen one hangs the manager of all.
 # One between two starts is not down, and is never stopped blind, as the next one may have taken work: its next start is held (a condition in the runtime
 # directory, which touches none that runs), and then it is down, or it runs and is looked at. That is done by a unit of its own (closing-daimon-N). What is
@@ -61,12 +61,13 @@ all_go_on() {
   done
   owe '' "${left[@]}" && return $code
 } 2>/dev/null
-# PID CGROUP: that one first. Until two passes in a row find the same processes, all of them stopped: one that was not may have started another. 1: not in 20
+# PID CGROUP COMMANDS: that one first, then all of its cgroup and of the scopes of its commands (that group is there only while one runs).
+# Until two passes in a row find the same processes, all of them stopped: one that was not may have started another. 1: not in 20
 # passes, as one of another user or one that waits for a disk. One that was stopped already is not of this act.
 all_stopped() {
   local i p now left list= seen
   for i in {1..20}; do
-    seen=$list left=; list=$(sort -nu "$2/cgroup.procs")
+    seen=$list left=; list=$(find "$2/cgroup.procs" "$3" -name cgroup.procs -exec cat {} + | sort -nu)
     for p in $1 $list; do
       now=$(proc $p) || continue
       case "$now" in [TtXZ]*) ;; *) left=1; echo "$p ${now#* }" >>"$OWED" && kill -STOP $p;; esac
@@ -208,13 +209,15 @@ at_rest() { echo $(($(in_hand) + $(owed))); }
 if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again should this not come to its end
   [ -z "${4:-}" ] || owe restart || exit 1
   case "$(systemctl --user show -p Restart --value daimon-$N)" in always|on-success) hold;; esac  # or its TERM would start it again
+  manager=$(systemctl --user show -p ControlGroup --value) commands=$("$HERE/work-scope" --slice "$N")
+  [ -n "$manager" ] && [ -n "$commands" ] || exit 1
   for ((until = SECONDS + 60; SECONDS < until;)); do
     case "$(is daimon-$N)" in
       down) exit 0;;
       up)
         main=$(main_pid) group=$(systemctl --user show -p ControlGroup --value daimon-$N)
         [ "${main:-0}" -gt 0 ] && [ -n "$group" ] || { sleep 0.1; continue; }
-        all_stopped $main "/sys/fs/cgroup$group" || exit 3
+        all_stopped $main "/sys/fs/cgroup$group" "/sys/fs/cgroup$manager/work.slice/$commands" || exit 3
         # It may have ended by itself meanwhile, and another one begun.
         [ "$(is daimon-$N) $(main_pid)" = "up $main" ] || { all_go_on || exit 1; continue; }
         # One that would do something at a TERM would do it.

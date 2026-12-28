@@ -130,6 +130,7 @@ class Case(unittest.TestCase):
         start = f'ExecStart=/usr/bin/python3 -I {self.releases}/current/scripts/topic/start-topic t60'
         self.assertIn(f'{start}\n', staged['daimon-t60.service.next'])
         self.assertIn('RestartForceExitStatus=75\n', staged['daimon-t60.service.next'])
+        self.assertIn('ManagedOOMPreference=avoid\n', staged['daimon-t60.service.next'])
         self.assertIn(f'{start} relay --token-file ', staged['daimon-t60-relay.service.next'])
         self.assertIn(entry['telegram'].split('/')[2], staged['daimon-t60-relay.service.next'])
         self.assertEqual((at / 'relay.env').read_text(), 'THREAD=60\n')

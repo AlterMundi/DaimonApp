@@ -266,6 +266,8 @@ def follows(name, text):
         # The entry ends with 75 to be started again by `current`.
         text = re.sub(r'(?m)^Restart=.*\n', '', text)
         text = text.replace('[Service]\n', '[Service]\nRestart=on-failure\nRestartSec=2\nRestartForceExitStatus=75\nSuccessExitStatus=75\n')
+    if 'ManagedOOMPreference=' not in text:  # systemd-oomd takes a command of a model, which has none, before a Topic
+        text = text.replace('[Service]\n', '[Service]\nManagedOOMPreference=avoid\n')
     return text
 
 
