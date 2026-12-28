@@ -65,8 +65,10 @@ const NEW_SETTINGS: [&str; 14] = [
 /// 1. every blocker of [`check`] that names no number;
 /// 2. the pause of everything (#1831), which it does not know: it would go on;
 /// 3. the conversations kept for projects (#1784), whose open work it does not
-///    see.
-pub(crate) const STATE: u32 = PROJECTS;
+///    see;
+/// 4. a memory binding that DMK v4 converted (#2022): it refuses that schema,
+///    and its sessions would go on with no memory and no word of it.
+pub(crate) const STATE: u32 = 4;
 /// The first number whose release reads the pause.
 pub(crate) const PAUSES: u32 = 2;
 /// The first number whose release serves the conversations kept for projects.
@@ -359,9 +361,13 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
         format!("{PAUSED}{until}: wait for it, or the person sends /resume all")
     }));
     let (_, config) = configuration(path)?;
-    let view = core_view(&config, &[])?;
-    let owes = view.owes_earlier;
-    blockers.extend(projects(view));
+    blockers.extend(converted_bindings(&config)?);
+    let mut owes = false;
+    if reads < PROJECTS {
+        let view = core_view(&config, &[])?;
+        owes = view.owes_earlier;
+        blockers.extend(projects(view));
+    }
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
@@ -372,6 +378,52 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
     }
     let until = paused.filter(|_| blockers.len() == 1);
     Ok(Found { blockers, until })
+}
+
+/// The memory bindings of the harnesses' MCP lists that only a release that
+/// says 4 or more reads. This does not end by itself.
+fn converted_bindings(config: &Config) -> Result<Vec<String>, String> {
+    let adapters = config.harness_adapters()?;
+    let mut found = std::collections::BTreeSet::new();
+    for list in adapters.values().filter_map(|a| a.mcp_servers.as_deref()) {
+        found.extend(only_v4(list)?);
+    }
+    let said = |binding: PathBuf| {
+        format!(
+            "a memory binding of DMK v4. Take DMK back to v3 first (`step3 --back` of the host script of the DMK change), then `daimon-release use` again: {}",
+            binding.display()
+        )
+    };
+    Ok(found.into_iter().map(said).collect())
+}
+
+/// The recall bindings that a list names and that have v4's schema. One that
+/// is not there serves no release, this one neither: it blocks nothing.
+fn only_v4(list: &Path) -> Result<Vec<PathBuf>, String> {
+    let json = |file: &Path, body: Vec<u8>| {
+        serde_json::from_slice::<Value>(&body).map_err(|e| format!("{}: {e}", file.display()))
+    };
+    let body = std::fs::read(list).map_err(|e| format!("{}: {e}", list.display()))?;
+    let value = json(list, body)?;
+    let mut found = Vec::new();
+    for server in value["servers"].as_array().into_iter().flatten() {
+        let custody = &server["custody"];
+        let Some(binding) = custody["binding"]
+            .as_str()
+            .filter(|_| custody["kind"] == "dmk_recall")
+        else {
+            continue;
+        };
+        let binding = PathBuf::from(binding);
+        let body = match std::fs::read(&binding) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            body => body.map_err(|e| format!("{}: {e}", binding.display()))?,
+        };
+        if json(&binding, body)?["schema"] == "dmk.deep-recall.binding/v1" {
+            found.push(binding);
+        }
+    }
+    Ok(found)
 }
 
 /// What is open in the conversations kept for projects (#1784): it would

@@ -1714,7 +1714,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   came meanwhile is answered: `daimon-release use OLD` again, and then `systemctl --user start daimon-N`. `/stop all` is off while such
   a release is installed when the Gateway starts, so only one installed after that can lead here.
 - **A release changes what an earlier one would read wrong without an error**:
-  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the person's pause of everything (#1831). 3: the conversations kept for projects; one that says 3 reads the pause too.
+  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the person's pause of everything (#1831). 3: the conversations kept for projects; one that says 3 reads the pause too. 4: a memory binding that DMK v4 converted (#2022); before `use` of a release that says less, DMK goes back to v3.
 - **A new setting that the release before would refuse does not go in `entry.json`** while one can go back to that release: it has a file of its own
   beside it, which that release never looks at, as `projects.json`. What a way back needs besides, the new release does when it leaves, at rest.
 - **A Topic whose files name a release** follows none. Before `use` moves `current`, a unit that names `current` itself while its `entry.json` names a release

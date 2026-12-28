@@ -229,15 +229,69 @@ fn the_settings_of_projects_have_one_place() {
     }
 }
 
-/// A release that says 2 or more reads the pause, and one that says 3 serves
-/// projects too: nothing is asked of it.
+/// A release that says 2 or more reads the pause, and one that says as much as
+/// this is asked nothing.
 #[test]
 fn a_release_that_reads_the_pause_is_not_kept_by_it() {
     let nothing = Path::new("/nonexistent/entry.json");
     assert_eq!(paused(nothing, PAUSES), Ok(None));
     assert!(paused(nothing, 1).is_err());
-    assert_eq!(check(nothing, PROJECTS, false), Ok(Found::default()));
-    assert!(check(nothing, PAUSES, false).is_err());
+    assert_eq!(check(nothing, STATE, false), Ok(Found::default()));
+    assert!(check(nothing, PROJECTS, false).is_err());
+}
+
+/// An earlier release reads only v3's binding: with v4's its sessions would
+/// have no memory, and nothing would say so.
+#[test]
+fn a_binding_of_dmk_v4_is_found_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let old = ["h", "mk.deep-recall.binding/v1"].concat();
+    let old = json!({ "schema": old }).to_string();
+    let v3 = file("v3", &old);
+    let v4 = file("v4", r#"{"schema": "dmk.deep-recall.binding/v1"}"#);
+    let gone = dir.path().join("gone");
+    let server = |binding: &PathBuf, kind| json!({ "name": "m", "custody": { "kind": kind, "binding": binding } });
+    let list = |servers: Value| file("list", &json!({ "servers": servers }).to_string());
+    let all = list(json!([
+        server(&v3, "dmk_recall"),
+        server(&v4, "dmk_recall"),
+        server(&v4, "other"),
+        server(&gone, "dmk_recall"),
+        { "name": "plain" }
+    ]));
+    assert_eq!(only_v4(&all), Ok(vec![v4.clone()]));
+    assert!(only_v4(&gone).is_err());
+    // What cannot be read is not known, and never a pass.
+    let cut = file("cut", "{");
+    for binding in [cut, dir.path().to_path_buf()] {
+        assert!(only_v4(&list(json!([server(&binding, "dmk_recall")]))).is_err());
+    }
+    // One that serves projects is asked this and nothing else.
+    list(json!([server(&v4, "dmk_recall")]));
+    let entry = file(
+        "entry.json",
+        &json!({
+            "dir": dir.path().join("entry"),
+            "adapter": {"program": "a", "profile": "p", "mcp_servers": dir.path().join("list")},
+            "conversation": {"id": "100:8", "name": "n", "harness": "h"},
+            "flag_store": dir.path().join("flag"), "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+            "ready_file": dir.path().join("r"), "human": "100", "being": "b", "embodiment": "e"
+        })
+        .to_string(),
+    );
+    let found = check(&entry, PROJECTS, false).unwrap();
+    let [why] = &found.blockers[..] else {
+        panic!("{found:?}");
+    };
+    assert!(why.contains("step3 --back") && why.contains(&v4.display().to_string()));
+    assert!(!why.contains(GOES_BACK_BY_ITSELF) && found.until.is_none());
+    std::fs::write(&v4, old).unwrap();
+    assert_eq!(check(&entry, PROJECTS, false), Ok(Found::default()));
 }
 
 /// The order came while nobody served the Topic: the core never saw it.

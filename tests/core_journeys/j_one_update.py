@@ -48,6 +48,9 @@ U22. as U20, with a release that takes long to be prepared: it is open once
     start never becomes an entry is noticed.
 U23. the count of the starts cannot be written, or its alert does not end: the
     Topic starts.
+U24. `use` of a release from before DMK v4, with a memory binding that v4
+    converted: the Topic goes on in the one that reads it, with one alert, and
+    crosses once DMK is back in v3.
 U27. a Topic whose units name `current` and whose files name a release, started
     again between `use` and its crossing, runs the release of its files. A `use`
     that is refused, or that cannot tell systemd, leaves those units as they were.
@@ -777,7 +780,32 @@ def u30():
         report('U30 what is down with old work is opened again, and only a Stop holds its turns', counts)
 
 
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U20': u20, 'U22': u22, 'U23': u23, 'U27': u27, 'U28': u28, 'U29': u29, 'U30': u30}
+def u24():
+    with host() as (x, h):
+        topics(x, h, 61)
+        binding, path = h.home / 'dmk-binding.json', h.state / 'daimon-t61/mcp-servers.json'
+        binding.write_text(json.dumps({'schema': 'dmk.deep-recall.binding/v1', 'being_ref': 'b', 'body_ref': 'x', 'pools': [{'name': 'main'}]}))
+        value = json.loads(path.read_text())
+        value['servers'].append({'name': 'dmk', 'command': '/bin/true', 'custody': {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'b', 'body_ref': 'x'}})
+        path.write_text(json.dumps(value))
+        # What it says of itself is all that tells an earlier release here: it asks nobody about the binding.
+        h.instead('core-two', '[ "$1" = takes-over ] && { echo \'{"ok": true, "state": 3, "error": null}\'; exit 0; }')
+        h.used('core-two')
+        wait('it goes on in the one before', lambda: (h.health('t61') or {}).get('release', {}).get('did_not_open'), 60)
+        wait('one alert', lambda: alerts(h, 'did not open'), 30)
+        why = status(h)[0]['t61']['why']
+        assert h.release_of('t61') == ['core-one'] * 3 and 'a memory binding of DMK v4' in why and str(binding) in why, (h.release_of('t61'), why)
+        x.j.admit('And now [fixture:reply=still here]', topic=61)
+        wait('it answers', lambda: posts(x, 61, 'still here'), 30)
+        assert len(alerts(h, 'did not open')) == 1, alerts(h, 'did not open')
+        binding.write_text(binding.read_text().replace('dmk.deep', 'before.deep'))
+        time.sleep(1.1)  # `current` is set at another moment, in seconds
+        h.used('core-two')
+        wait('it crossed', lambda: crossed(h, 't61', 'core-two'), 60)
+        report('U24 a memory that the earlier release cannot read holds the way back until DMK is back', {'why': why})
+
+
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U20': u20, 'U22': u22, 'U23': u23, 'U24': u24, 'U27': u27, 'U28': u28, 'U29': u29, 'U30': u30}
 
 if __name__ == '__main__':
     run_cases(CASES, 4)
