@@ -16,8 +16,9 @@ Its four clients use their own bindings of the same operations:
 
 All identities, peers and output are synthetic; zero model calls.
 
-Usage: gateway_client_conformance_io.py BINARY --client EXAMPLE [--holodeck CHECKOUT]
+Usage: gateway_client_conformance_io.py BINARY --client EXAMPLE --flag ENGINE_FLAG [--holodeck CHECKOUT]
 EXAMPLE: cargo build -p daimon-client --example gateway_client_conformance
+ENGINE_FLAG: cargo build -p daimon-engine-flag
 The Holodeck checkout defaults to $HOLODECK_CHECKOUT, then ./.holodeck.
 """
 from contextlib import closing
@@ -39,7 +40,7 @@ import jsonschema
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / 'tests' / 'core_journeys')]
 from topic_projection_io import GATEWAY_CLIENT, OwnerSocketObserver, Projected
 
 # Holodeck main whose integrations/native_bridge.py is a Gateway client v1
@@ -312,6 +313,8 @@ def qualify(binary, checkout, rust):
 
         # The Rust client with the same grant: what it reads is what the others wrote.
         client = Driver(rust, base, output)
+        # A field this contract does not describe reaches the Gateway, which refuses one it does not take.
+        assert client('submit', original={**w, 'id': str(uuid.uuid4()), 'unknown': 1})['error'] == 'refused'
         assert client('descriptor')['value'] == described
         assert client('list')['value']['binding'] == binding
         assert [i['id'] for i in client('list')['value']['items']] == [interrupted['id'], h['id'], w['id']]
@@ -344,7 +347,7 @@ def qualify(binary, checkout, rust):
         # One it does not have is absent.
         assert client('instructions', named=[str(uuid.uuid4())])['value']['instructions'] == {}
         # Each refusal says what the client may do next.
-        assert client('submit', original={**r, 'binding': 'f' * 64, 'id': str(uuid.uuid4())})['error'] == 'not_sent'
+        assert client('submit', original={**r, 'binding': 'f' * 64, 'id': str(uuid.uuid4())})['error'] == 'attempt_refused'
         assert client('submit', original={**r, 'text': 'Other bytes'})['error'] == 'unconfirmed'
         assert client('receipt', id=str(uuid.uuid4()))['error'] == 'unavailable'
         assert client('receipt', id='not an identity')['error'] == 'denied'
@@ -441,6 +444,64 @@ def qualify(binary, checkout, rust):
             roles.cleanup()
 
 
+def owned_by_the_new_core(binary, flag, rust):
+    """The same client when the new core owns the integrating conversation: the
+    original is in the journal of the engines, and has no receipt."""
+    from acceptance import gated
+    from conversation_input_control_io import Inputs
+    from dashboard.app import create_app
+    from dashboard.companion import Grants
+    from dashboard.provider import Provider
+
+    j = Inputs(binary)
+    store = str(j.root / 'flag.sqlite')
+    with open(j.config, 'a') as config:
+        config.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\ncross_engine = true\n')
+    server = client = None
+    try:
+        j.start()
+        j.admit('Seed integrating conversation', topic=1)
+        j.wait(lambda: j.has('Initial goal turn delivered.', 1))
+        j.idle()
+        j.wait_control_socket(j.socket)
+        subprocess.run(gated([flag, store, 'assign', '100:1', 'new']), check=True, stdout=subprocess.DEVNULL, timeout=60)
+
+        def journal():
+            with closing(sqlite3.connect(f'file:{store}?mode=ro', uri=True)) as db:
+                return db.execute("SELECT payload FROM journal WHERE dedup LIKE 'web:%'").fetchall()
+
+        config = {'receiver_config': str(j.config), 'state_dir': str(j.root / 'dashboard'),
+                  'origin': ORIGIN, 'bot_id': 123,
+                  'companion': {'enabled': True, 'grants_dir': str(j.root / 'grants')}}
+        provider = Provider(config)
+        server, served, base = serve(create_app(config, provider, lambda raw, bot: int(raw)))
+        output = j.root / 'device.json'
+        Grants(config, provider).enroll('Conformance device', output, 3600)
+        client = Driver(rust, base, output)
+        original = {'binding': client('list')['value']['binding'], 'id': str(uuid.uuid4()),
+                    'text': 'Original for the new core'}
+        for _ in range(2):
+            told = client('submit', original=original)['value']
+            assert (told['id'], told['binding'], told['phase']) == (original['id'], original['binding'], 'journaled'), told
+            jsonschema.validate(told, {**SCHEMA, '$ref': '#/$defs/originalJournaled'})
+            jsonschema.validate(told, {**SCHEMA, '$ref': '#/$defs/originalSubmitted'})
+        assert client('receipt', id=original['id'])['error'] == 'unavailable'
+        # Other words under its identity: that attempt is refused, and the original stands.
+        assert client('submit', original={**original, 'text': 'Other bytes'})['error'] == 'attempt_refused'
+        kept = journal()
+        assert len(kept) == 1 and json.loads(kept[0][0])['text'] == original['text'], kept
+        assert not j.packets and j.row('SELECT count(*) FROM conversation_inputs') == [(0,)]
+        print('PASS Rust client while the new core owns the conversation: journaled once, also sent again; '
+              'other words under its ID are a refused attempt')
+    finally:
+        if client is not None:
+            client.close()
+        if server is not None:
+            server.should_exit = True
+            served.join(timeout=10)
+        j.close()
+
+
 if __name__ == '__main__':
     arguments = sys.argv[1:]
     checkout = os.environ.get('HOLODECK_CHECKOUT', str(ROOT / '.holodeck'))
@@ -453,6 +514,12 @@ if __name__ == '__main__':
         index = arguments.index('--client')
         rust = arguments[index + 1]
         del arguments[index:index + 2]
-    if len(arguments) != 1 or rust is None:
+    flag = None
+    if '--flag' in arguments:
+        index = arguments.index('--flag')
+        flag = arguments[index + 1]
+        del arguments[index:index + 2]
+    if len(arguments) != 1 or rust is None or flag is None:
         sys.exit(__doc__)
+    owned_by_the_new_core(arguments[0], flag, rust)
     qualify(arguments[0], checkout, rust)

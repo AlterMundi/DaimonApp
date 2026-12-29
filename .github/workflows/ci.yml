@@ -519,9 +519,11 @@ jobs:
           path: .holodeck
           sparse-checkout: integrations
           persist-credentials: false
-      - name: Build the Rust client of the API for its conformance
-        run: cargo build --locked -p daimon-client --example gateway_client_conformance
-      - run: python3 -B tests/gateway_client_conformance_io.py target/release/telecodex --holodeck .holodeck --client target/debug/examples/gateway_client_conformance
+      - name: Build the Rust client of the API and the engine flag for its conformance
+        run: |
+          cargo build --locked -p daimon-client --example gateway_client_conformance
+          cargo build --locked -p daimon-engine-flag
+      - run: python3 -B tests/gateway_client_conformance_io.py target/release/telecodex --holodeck .holodeck --client target/debug/examples/gateway_client_conformance --flag target/debug/daimon-engine-flag
       - run: python3 -B tests/codex_voice_collection_io.py target/release/telecodex
       - run: python3 -B tests/conversation_requests_http_io.py target/release/telecodex
       - run: python3 -B tests/conversation_tasks_http_io.py target/release/telecodex

@@ -325,7 +325,8 @@ pub struct ClientSurface {
 }
 
 /// Body of `original.submit`. The web also sends `reply`, `visual`,
-/// `playback`, `files` and `target`, which this contract does not describe yet.
+/// `playback`, `files` and `target`, which this contract does not describe yet:
+/// they are in [`Self::more`], and are sent as they were given.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "originalSubmit")]
 pub struct OriginalSubmit {
@@ -337,12 +338,65 @@ pub struct OriginalSubmit {
     pub text: String,
     /// Where it was written from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "ClientSurface")]
     pub client: Option<ClientSurface>,
+    /// The other fields. None is dropped: what they select or attach is part of
+    /// what the person sends, and the Gateway refuses one that it does not take.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub more: Map<String, Value>,
 }
 
-/// Where one retained original stands: the answer of `original.submit` and
-/// `original.receipt`. It has more fields than these.
+/// The answer of `original.submit`: the original was retained, by one of the
+/// two engines of the Gateway.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(rename = "originalSubmitted")]
+pub enum OriginalSubmitted {
+    /// It has a receipt.
+    Receipt(Box<OriginalReceipt>),
+    /// The new core answers this conversation, and has it in its journal.
+    Journaled(OriginalJournaled),
+}
+
+impl OriginalSubmitted {
+    /// The original that was retained.
+    pub fn id(&self) -> &OriginalId {
+        match self {
+            Self::Receipt(receipt) => &receipt.id,
+            Self::Journaled(journaled) => &journaled.id,
+        }
+    }
+}
+
+/// An original in the journal of the new core. The same one sent again has the
+/// same answer. `original.receipt` does not find it there yet: its answers and
+/// where it stands come in `stream.events`. It has more fields than these.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "originalJournaled")]
+pub struct OriginalJournaled {
+    /// The original.
+    pub id: OriginalId,
+    /// The conversation it was written in.
+    pub binding: Binding,
+    /// `journaled`.
+    pub phase: Journaled,
+    /// The other fields.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub more: Map<String, Value>,
+}
+
+/// The phase of an [`OriginalJournaled`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum Journaled {
+    /// It is in the journal.
+    Journaled,
+}
+
+/// Where one retained original stands: the answer of `original.receipt`, and of
+/// `original.submit` ([`OriginalSubmitted`]). It has more fields than these.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "originalReceipt")]
 pub struct OriginalReceipt {
@@ -359,9 +413,11 @@ pub struct OriginalReceipt {
     pub local_turn: Option<i64>,
     /// Whether this very request was the one that retained it.
     pub new_input: bool,
-    /// Where the instructions it names stand now.
-    #[serde(default)]
-    pub instructions: Instructions,
+    /// Where the instructions it names stand now. Absent when that could not be
+    /// read: the original is retained all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Instructions")]
+    pub instructions: Option<Instructions>,
     /// The other fields.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -464,7 +520,7 @@ pub struct OriginalUpdate {
 pub struct Failure {
     /// What happened: words for a person, or the fields that were not valid.
     pub detail: Value,
-    /// A word for the client. `not_submitted`: the original was not retained.
+    /// A word for the client. `not_submitted`: the Gateway refused the original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub code: Option<String>,
@@ -472,7 +528,8 @@ pub struct Failure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub reason: Option<String>,
-    /// False when nothing was retained.
+    /// False: this attempt wrote nothing. It does not say whether an earlier one
+    /// with the same identity did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub submission_attempted: Option<bool>,

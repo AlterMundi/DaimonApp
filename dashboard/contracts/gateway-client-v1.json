@@ -115,7 +115,7 @@
       "description": "The body of an answer that is not a success.",
       "properties": {
         "code": {
-          "description": "A word for the client. `not_submitted`: the original was not retained.",
+          "description": "A word for the client. `not_submitted`: the Gateway refused the original.",
           "type": "string"
         },
         "detail": {
@@ -126,7 +126,7 @@
           "type": "string"
         },
         "submission_attempted": {
-          "description": "False when nothing was retained.",
+          "description": "False: this attempt wrote nothing. It does not say whether an earlier one\nwith the same identity did.",
           "type": "boolean"
         }
       },
@@ -393,6 +393,35 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
       "type": "string"
     },
+    "originalJournaled": {
+      "description": "An original in the journal of the new core. The same one sent again has the\nsame answer. `original.receipt` does not find it there yet: its answers and\nwhere it stands come in `stream.events`. It has more fields than these.",
+      "properties": {
+        "binding": {
+          "$ref": "#/$defs/binding",
+          "description": "The conversation it was written in."
+        },
+        "id": {
+          "$ref": "#/$defs/original",
+          "description": "The original."
+        },
+        "phase": {
+          "description": "`journaled`.",
+          "oneOf": [
+            {
+              "const": "journaled",
+              "description": "It is in the journal.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "binding",
+        "phase"
+      ],
+      "type": "object"
+    },
     "originalPage": {
       "description": "Result of `original.list`: the newest originals first. It has more fields\nthan these.",
       "properties": {
@@ -467,7 +496,7 @@
       "type": "object"
     },
     "originalReceipt": {
-      "description": "Where one retained original stands: the answer of `original.submit` and\n`original.receipt`. It has more fields than these.",
+      "description": "Where one retained original stands: the answer of `original.receipt`, and of\n`original.submit` ([`OriginalSubmitted`]). It has more fields than these.",
       "properties": {
         "id": {
           "$ref": "#/$defs/original",
@@ -475,8 +504,7 @@
         },
         "instructions": {
           "$ref": "#/$defs/instructions",
-          "default": {},
-          "description": "Where the instructions it names stand now."
+          "description": "Where the instructions it names stand now. Absent when that could not be\nread: the original is retained all the same."
         },
         "local_turn": {
           "description": "The turn it is bound to.",
@@ -510,13 +538,12 @@
         "text",
         "phase",
         "local_turn",
-        "new_input",
-        "instructions"
+        "new_input"
       ],
       "type": "object"
     },
     "originalSubmit": {
-      "description": "Body of `original.submit`. The web also sends `reply`, `visual`,\n`playback`, `files` and `target`, which this contract does not describe yet.",
+      "description": "Body of `original.submit`. The web also sends `reply`, `visual`,\n`playback`, `files` and `target`, which this contract does not describe yet:\nthey are in [`Self::more`], and are sent as they were given.",
       "properties": {
         "binding": {
           "$ref": "#/$defs/binding",
@@ -550,7 +577,10 @@
           "required": [
             "surface"
           ],
-          "type": "object"
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "id": {
           "$ref": "#/$defs/original",
@@ -567,6 +597,19 @@
         "text"
       ],
       "type": "object"
+    },
+    "originalSubmitted": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/originalReceipt",
+          "description": "It has a receipt."
+        },
+        {
+          "$ref": "#/$defs/originalJournaled",
+          "description": "The new core answers this conversation, and has it in its journal."
+        }
+      ],
+      "description": "The answer of `original.submit`: the original was retained, by one of the\ntwo engines of the Gateway."
     },
     "originalUpdates": {
       "additionalProperties": false,

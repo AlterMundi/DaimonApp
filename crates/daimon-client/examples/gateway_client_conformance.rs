@@ -31,7 +31,7 @@ fn told<T: serde::Serialize>(answer: Result<T, Error>) -> Value {
     let word = match &error {
         Error::AccessEnded(_) => "access_ended",
         Error::Denied(_) => "denied",
-        Error::NotSent(_) => "not_sent",
+        Error::AttemptRefused(_) => "attempt_refused",
         Error::Unconfirmed(_) => "unconfirmed",
         Error::Refused(_) => "refused",
         Error::Unavailable(_) => "unavailable",

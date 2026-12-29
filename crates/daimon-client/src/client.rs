@@ -48,14 +48,17 @@ pub enum Error {
     /// checked again after the write.
     #[error("not granted: {0}")]
     Denied(String),
-    /// The original was not retained, and it may be changed and sent.
-    #[error("not sent: {0}")]
-    NotSent(String),
+    /// This attempt was refused and wrote nothing. An earlier one with the same
+    /// identity may have been retained, so this does not free the identity: the
+    /// original keeps it, and other words take another.
+    #[error("attempt refused: {0}")]
+    AttemptRefused(String),
     /// Nobody can say whether the original was retained. Read its receipt with
     /// the same identity; never send it again with another.
     #[error("unconfirmed: {0}")]
     Unconfirmed(String),
-    /// The request is not valid as it is.
+    /// The request is not valid as it is. On a submission it says nothing of an
+    /// earlier one with the same identity.
     #[error("refused: {0}")]
     Refused(String),
     /// Nothing is known now; the same read may be asked again.
@@ -81,7 +84,8 @@ impl Client {
         Self::at(&base, device)
     }
 
-    /// The same, reached at another address, as a tunnel or a test.
+    /// The same, reached at another address: a tunnel or a test. The credential
+    /// is sent to it, so it is never one that an answer or a message names.
     pub fn at(base: &str, device: Device) -> Result<Self, Error> {
         let http = reqwest::Client::builder()
             .timeout(DEADLINE)
@@ -137,27 +141,38 @@ impl Client {
     pub async fn submit(
         &self,
         original: &v1::OriginalSubmit,
-    ) -> Result<v1::OriginalReceipt, Error> {
+    ) -> Result<v1::OriginalSubmitted, Error> {
         let request = self
             .request(Method::POST, "/originals")
             .header("x-dashboard-csrf", &self.device.csrf)
             .header(header::ORIGIN, &self.device.origin)
             .json(original);
-        self.answer(request).await.map_err(|error| match error {
-            Error::Unavailable(detail) => Error::Unconfirmed(detail),
-            other => other,
-        })
+        let submitted: v1::OriginalSubmitted = match self.answer(request).await {
+            Ok(submitted) => submitted,
+            Err(Answer::Failed(status, body)) => return Err(not_submitted(status, body)),
+            Err(Answer::Unread(detail)) => return Err(Error::Unconfirmed(detail)),
+        };
+        if *submitted.id() == original.id {
+            Ok(submitted)
+        } else {
+            Err(Error::Unconfirmed(OTHER.into()))
+        }
     }
 
     /// `original.receipt`: where one original stands.
     pub async fn receipt(&self, id: &v1::OriginalId) -> Result<v1::OriginalReceipt, Error> {
-        self.read(&format!("/originals/{}", id.0), &[]).await
+        let receipt: v1::OriginalReceipt = self.read(&format!("/originals/{}", id.0), &[]).await?;
+        of(id, &receipt.id)?;
+        Ok(receipt)
     }
 
     /// `original.updates`: what was said in the turn of one original.
     pub async fn updates(&self, id: &v1::OriginalId) -> Result<v1::OriginalUpdates, Error> {
-        self.read(&format!("/originals/{}/updates", id.0), &[])
-            .await
+        let updates: v1::OriginalUpdates = self
+            .read(&format!("/originals/{}/updates", id.0), &[])
+            .await?;
+        of(id, &updates.original)?;
+        Ok(updates)
     }
 
     async fn read<T: DeserializeOwned>(
@@ -165,8 +180,11 @@ impl Client {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, Error> {
-        self.answer(self.request(Method::GET, path).query(query))
-            .await
+        let request = self.request(Method::GET, path).query(query);
+        self.answer(request).await.map_err(|answer| match answer {
+            Answer::Failed(status, body) => failure(status, body),
+            Answer::Unread(detail) => Error::Unavailable(detail),
+        })
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
@@ -178,27 +196,43 @@ impl Client {
     async fn answer<T: DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,
-    ) -> Result<T, Error> {
-        let unavailable = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
-        let response = request.send().await.map_err(unavailable)?;
+    ) -> Result<T, Answer> {
+        let unread = |e: reqwest::Error| Answer::Unread(e.without_url().to_string());
+        let response = request.send().await.map_err(unread)?;
         let status = response.status();
-        let body = response.bytes().await.map_err(unavailable)?;
         if status.is_success() {
+            let body = response.bytes().await.map_err(unread)?;
             return serde_json::from_slice(&body)
-                .map_err(|e| Error::Unavailable(format!("the answer could not be read: {e}")));
+                .map_err(|e| Answer::Unread(format!("the answer could not be read: {e}")));
         }
-        Err(failure(
-            status,
-            serde_json::from_slice(&body).unwrap_or_default(),
-        ))
+        // The status is known by now, also when its body cannot be read.
+        let body = response.bytes().await.unwrap_or_default();
+        let body = serde_json::from_slice(&body).unwrap_or_default();
+        Err(Answer::Failed(status, body))
     }
 }
 
-/// What a status and its body mean to a client.
-fn failure(status: StatusCode, body: v1::Failure) -> Error {
-    if body.code.as_deref() == Some("not_submitted") {
-        return Error::NotSent(body.reason.unwrap_or_default());
+/// An answer about another original than the one asked for.
+const OTHER: &str = "the answer is of another original";
+
+fn of(asked: &v1::OriginalId, answered: &v1::OriginalId) -> Result<(), Error> {
+    if asked == answered {
+        Ok(())
+    } else {
+        Err(Error::Unavailable(OTHER.into()))
     }
+}
+
+/// An answer that is not the document asked for.
+enum Answer {
+    /// The Gateway said no.
+    Failed(StatusCode, v1::Failure),
+    /// There is none, or it could not be read.
+    Unread(String),
+}
+
+/// What a status means to a client, and what its body says.
+fn failure(status: StatusCode, body: v1::Failure) -> Error {
     let detail = match body.detail {
         Value::Null => status.to_string(),
         Value::String(words) => words,
@@ -210,5 +244,20 @@ fn failure(status: StatusCode, body: v1::Failure) -> Error {
         StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => Error::Unavailable(detail),
         status if status.is_client_error() => Error::Refused(detail),
         _ => Error::Unavailable(detail),
+    }
+}
+
+/// The same for a submission: what does not say that nothing was written is
+/// unconfirmed.
+fn not_submitted(status: StatusCode, body: v1::Failure) -> Error {
+    let wrote_nothing = body.submission_attempted == Some(false);
+    let doubt = body.code.is_some() && !wrote_nothing;
+    let reason = body.reason.clone();
+    match failure(status, body) {
+        ended @ (Error::AccessEnded(_) | Error::Denied(_)) => ended,
+        Error::Refused(detail) if wrote_nothing => Error::AttemptRefused(reason.unwrap_or(detail)),
+        refused @ Error::Refused(_) if status == StatusCode::BAD_REQUEST && !doubt => refused,
+        Error::Refused(detail) | Error::Unavailable(detail) => Error::Unconfirmed(detail),
+        other => other,
     }
 }

@@ -111,11 +111,24 @@ DaimonApp (#1788). It takes the credential file of an enrolled device and has
 the descriptor, the stream (after a sequence, before one, of one topic, or where
 instructions stand), and the list, submission, receipt and updates of originals.
 A call is one request: it tries nothing again and leaves nothing running, so
-dropping it ends it. Its errors say what the client may do next: the access
-ended, this operation is not granted, the original was not sent, nobody can say
-whether it was (read its receipt), the request is not valid, or read again
-later. It reads past fields and words it does not know. It has no method for
-topic history, topic events or trace yet.
+dropping it ends it. Its errors say what is known: the access ended (from the
+status alone, also when the body is cut), this operation is not granted, this
+attempt was refused and wrote nothing, nobody can say whether the original was
+retained, the request is not valid, or read again later. A refused attempt does
+not say that nothing is retained under that ID: an earlier attempt may be, and
+the check behind `not_submitted` does not look at the journal of the new core.
+So the original keeps its ID, and nothing is sent again by itself. It reads past
+fields and words it does not know, and sends whole a submission that has fields
+it does not describe (`target`, `files`, `reply`, `visual`, `playback`). It has
+no method for topic history, topic events or trace yet.
+
+`original.submit` has two answers. A conversation of the old engine gives the
+original's receipt. One that the new core owns gives `id`, `binding`,
+`phase: "journaled"` and, when it can be read, `entry_binding`: the original is
+in the journal, and the same one sent again gets the same answer.
+`original.receipt` does not find it (503); its status and answers come in
+`stream.events`. A receipt has no `instructions` when they could not be read
+after the original was written.
 
 `POST /api/interaction/inputs/{id}/voice-again` with `{binding, audio_sha256,
 asked}` asks for a new transcription of a retained recording ("Transcribe
@@ -152,7 +165,7 @@ submission is resolved by reading its receipt, never by submitting again.
 
 ## Conformance
 
-`tests/gateway_client_conformance_io.py BINARY --client EXAMPLE` runs the four clients
+`tests/gateway_client_conformance_io.py BINARY --client EXAMPLE --flag ENGINE_FLAG` runs the four clients
 against one test Gateway: the release binary as Gateway with the fixture native
 peer and the fake Bot API, the Sessions dashboard served over loopback HTTP on
 that Gateway, the web adapter (`dashboard/web/gateway-client.js` under node,
@@ -171,6 +184,10 @@ polling the fake Bot API through an owner-socket observer. It checks:
 - the Rust client reads what the others wrote, follows the stream from its
   cursor with nothing repeated or missing, submits once, and gets each refusal
   typed; after its grant is revoked every call says that the access ended;
+- with a second Gateway whose integrating conversation the new core owns, the
+  Rust client is told `journaled`, also when it sends the same original again;
+  the same ID with other words is a refused attempt, and the journal keeps the
+  first original once;
 - what the Gateway served to them is valid against the published schema;
 - web and Holodeck originals appear to the other client with the same IDs
   through `original.list` and `original.receipt`; Holodeck refuses to adopt a

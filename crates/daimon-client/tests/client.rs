@@ -11,12 +11,30 @@ async fn served(answer: String) -> (Client, tokio::task::JoinHandle<String>) {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let asked = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut read = vec![0; 65536];
-        let size = stream.read(&mut read).await.unwrap();
+        let mut asked = String::new();
+        while !whole(&asked) {
+            let mut read = vec![0; 65536];
+            let size = stream.read(&mut read).await.unwrap();
+            assert_ne!(size, 0, "{asked}");
+            asked.push_str(std::str::from_utf8(&read[..size]).unwrap());
+        }
         stream.write_all(answer.as_bytes()).await.unwrap();
-        String::from_utf8_lossy(&read[..size]).into_owned()
+        asked
     });
     (Client::at(&base, device()).unwrap(), asked)
+}
+
+/// Whether a request is here with all of its body.
+fn whole(request: &str) -> bool {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().unwrap())
+    });
+    body.len() >= length.unwrap_or(0)
 }
 
 fn device() -> Device {
@@ -41,7 +59,14 @@ fn original() -> v1::OriginalSubmit {
         id: v1::OriginalId("12345678-1234-4234-8234-123456789012".into()),
         text: "Hello".into(),
         client: None,
+        more: serde_json::Map::new(),
     }
+}
+
+/// A receipt of [`original`], as the Gateway gives it.
+fn receipt() -> serde_json::Value {
+    json!({"schema": "telecodex.conversation-input/v1", "id": original().id, "text": "Hello",
+        "phase": "accepted", "local_turn": null, "new_input": true, "instructions": {}})
 }
 
 #[tokio::test]
@@ -51,6 +76,19 @@ async fn a_submission_without_an_answer_is_unconfirmed() {
         http("200 OK", "{\"half\":"),
         http("503 Service Unavailable", r#"{"detail":"Unconfirmed"}"#),
         http("502 Bad Gateway", "<html>"),
+        // It says no, and not that it wrote nothing.
+        http(
+            "409 Conflict",
+            r#"{"detail":"Why","code":"not_submitted","submission_attempted":true}"#,
+        ),
+        http("409 Conflict", r#"{"detail":"Why","code":"not_submitted"}"#),
+        http("409 Conflict", "{"),
+        // The answer is of another original.
+        http("200 OK", &{
+            let mut other = receipt();
+            other["id"] = json!("87654321-1234-4234-8234-123456789012");
+            other.to_string()
+        }),
     ] {
         let (client, asked) = served(answer.clone()).await;
         let error = client.submit(&original()).await.unwrap_err();
@@ -63,6 +101,74 @@ async fn a_submission_without_an_answer_is_unconfirmed() {
         assert!(asked.contains("x-dashboard-csrf: fixture-csrf"));
         assert!(asked.contains("origin: https://example.test"));
     }
+}
+
+#[tokio::test]
+async fn an_original_is_retained_by_either_engine() {
+    let mut unread = receipt();
+    unread.as_object_mut().unwrap().remove("instructions");
+    for answer in [receipt(), unread] {
+        let named = answer.get("instructions").is_some();
+        let (client, _asked) = served(http("200 OK", &answer.to_string())).await;
+        let v1::OriginalSubmitted::Receipt(told) = client.submit(&original()).await.unwrap() else {
+            panic!("{answer}")
+        };
+        // Where its instructions stand could not be read: that is not none.
+        assert_eq!(told.instructions.is_some(), named);
+    }
+    let journaled = json!({"id": original().id, "binding": "b".repeat(64), "phase": "journaled",
+        "entry_binding": [100]});
+    let (client, _asked) = served(http("200 OK", &journaled.to_string())).await;
+    let told = client.submit(&original()).await.unwrap();
+    assert!(matches!(&told, v1::OriginalSubmitted::Journaled(_)));
+    assert_eq!(serde_json::to_value(&told).unwrap(), journaled);
+}
+
+#[tokio::test]
+async fn a_refused_attempt_is_told_as_that() {
+    let body =
+        r#"{"detail":"Why","code":"not_submitted","reason":"R","submission_attempted":false}"#;
+    let (client, _asked) = served(http("409 Conflict", body)).await;
+    let error = client.submit(&original()).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::AttemptRefused(reason) if reason == "R"),
+        "{error}"
+    );
+}
+
+/// What this contract does not describe is sent too: it selects a destination
+/// or attaches a file.
+#[tokio::test]
+async fn a_submission_is_sent_whole() {
+    let given = json!({"binding": "b".repeat(64), "id": original().id, "text": "Hello",
+        "target": "claude", "files": [{"id": "f", "name": "a.txt"}], "reply": {"kind": "topic"},
+        "client": {"surface": "holodeck"}});
+    let read: v1::OriginalSubmit = serde_json::from_value(given.clone()).unwrap();
+    let (client, asked) = served(http("200 OK", &receipt().to_string())).await;
+    client.submit(&read).await.unwrap();
+    let asked = asked.await.unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_str(asked.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(sent, given);
+}
+
+#[tokio::test]
+async fn an_ended_access_is_known_by_its_status() {
+    let cut = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 90\r\nconnection: close\r\n\r\n{";
+    let (client, _asked) = served(cut.into()).await;
+    let error = client.stream_after(0).await.unwrap_err();
+    assert!(matches!(error, Error::AccessEnded(_)), "{error}");
+    let (client, _asked) = served(cut.into()).await;
+    let error = client.submit(&original()).await.unwrap_err();
+    assert!(matches!(error, Error::AccessEnded(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_receipt_of_another_original_is_not_taken() {
+    let other = v1::OriginalId("87654321-1234-4234-8234-123456789012".into());
+    let (client, _asked) = served(http("200 OK", &receipt().to_string())).await;
+    let error = client.receipt(&other).await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
 }
 
 #[tokio::test]
