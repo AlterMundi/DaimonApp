@@ -141,6 +141,15 @@ class Report(unittest.TestCase):
         self.db.execute("INSERT INTO conversation_inputs VALUES(100, 2, '{\"client\":{\"surface\":\"daimonapp-web\"}}')")
         self.assertEqual(self.make()['evidence']['surface:web'], 1)
 
+    def test_a_public_mention_in_the_tribe_is_of_matrix_and_a_private_admission_is_not(self):
+        of = lambda: self.make()['evidence']['surface:matrix']  # noqa: E731
+        self.db.execute('INSERT INTO tribu_admissions VALUES(100, 8)')
+        self.db.execute("INSERT INTO conversation_inputs VALUES(100, 1, '{\"tribu_source\":null}')")
+        self.db.execute("INSERT INTO conversation_inputs VALUES(100, 2, '{\"tribu_source\":{\"room\":\"r\"}}')")  # of another topic
+        self.assertEqual(of(), 0)
+        self.db.execute("INSERT INTO conversation_inputs VALUES(100, 1, '{\"tribu_source\":{\"room\":\"r\"}}')")
+        self.assertEqual(of(), 1)
+
     def test_nothing_the_person_wrote_is_in_the_report(self):
         self.say(text='/goal a secret plan')
         self.assertNotIn('secret plan', json.dumps(self.make()))
