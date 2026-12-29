@@ -4,20 +4,6 @@
 //! before anything is posted, so each part has its own receipt and a
 //! restart neither reposts a published part nor loses an unposted one.
 
-use crate::model::Surface;
-
-impl Surface {
-    /// The most UTF-16 code units one message of this surface holds, when
-    /// the surface has a limit.
-    #[must_use]
-    pub const fn text_limit(self) -> Option<usize> {
-        match self {
-            Self::Telegram => Some(4_096),
-            Self::Web | Self::Matrix | Self::Internal | Self::Client(_) => None,
-        }
-    }
-}
-
 /// A character that belongs to the one before it (a combining mark, a
 /// variation selector, a skin tone, a tag or a joiner): never the first
 /// character of a part.

@@ -272,7 +272,7 @@ impl Core {
             // own; any other text stands in the turn's progress message
             // (#1931).
             let progress = (self.config.progress_message
-                && to.surface == Surface::Telegram
+                && to.surface.capabilities().edits
                 && !first.is_some_and(|o| self.steered(tid, o)))
             .then_some(ProgressText::Stands);
             let texts = surface_texts(to.surface, &text);

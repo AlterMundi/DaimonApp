@@ -2,10 +2,11 @@
 //! may see, the host reads off its thread, and the answer goes to the worker
 //! that asked ([`crate::history`]).
 
+use crate::client::Place;
 use crate::contract::{ControllerRefusal, ControllerReply, HistoryAsk, PairedHuman, Request};
 use crate::history::{Reader, Recall, answer};
 use crate::ids::{ConversationId, HumanId, RequestId, SessionId, TurnId};
-use crate::model::{Audience, Author, AuthorEvidence, Original, SessionState, Surface, Turn};
+use crate::model::{Audience, Author, AuthorEvidence, Original, SessionState, Turn};
 
 use super::{Core, Effect};
 
@@ -20,7 +21,7 @@ pub(super) fn known_author(o: &Original) -> bool {
     }
     match o.envelope.as_ref().and_then(|e| e.author) {
         Some(evidence) => evidence == AuthorEvidence::Carried,
-        None => o.surface != Surface::Web,
+        None => o.surface.capabilities().known_author,
     }
 }
 
@@ -93,12 +94,13 @@ impl Core {
         };
         let (here, to) = (o.conversation.0.as_str(), &o.return_address);
         let chat = |place: &str| place.split(':').next().map(str::to_owned);
-        let home = match (o.surface, to.surface) {
-            (Surface::Telegram, Surface::Telegram) => to.conversation == here,
-            // The app answers in the topic of that person's where they wrote.
-            (Surface::Web, Surface::Web) => chat(&to.conversation) == chat(here),
-            _ => false,
-        };
+        let home = o.surface == to.surface
+            && match to.surface.capabilities().place {
+                Place::OfEach => to.conversation == here,
+                // It answers in the topic of that person's where they wrote.
+                Place::OfAll => chat(&to.conversation) == chat(here),
+                Place::Unknown => false,
+            };
         theirs && home && known_author(o) && self.human_authority(o)
     }
 
