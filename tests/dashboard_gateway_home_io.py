@@ -138,7 +138,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(owner['client'], {'kind': 'browser'})
         self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'original.list', 'original.submit',
                                                     'original.receipt', 'original.trace', 'original.updates',
-                                                    'stream.events'})
+                                                    'stream.events', 'event.text', 'file.read'})
         self.assertEqual(owner['home_publisher']['surfaces'], ['web', 'holodeck'])
         grants = Grants(self.config, self.provider)
         output = self.root / 'device.json'
@@ -149,7 +149,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
         self.assertEqual(limited['client'], {'kind': 'device'})
         self.assertEqual(set(limited['operations']), {'original.list', 'original.submit', 'original.receipt',
-                                                      'original.trace', 'original.updates', 'stream.events'})
+                                                      'original.trace', 'original.updates', 'stream.events', 'event.text'})
         grants.workspace(enrolled['grant_id'], True)
         widened = self.client.get('/api/gateway/v1', headers=device).json()
         self.assertIn('topic.history', widened['operations'])
