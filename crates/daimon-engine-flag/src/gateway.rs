@@ -15,6 +15,7 @@
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -103,7 +104,9 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     private_dir(&dir)?;
     let sha = hex(bytes);
     let path = dir.join(&sha);
-    if path.exists() {
+    // Kept from now on again: the bound goes by this time.
+    let touched = std::fs::File::open(&path).and_then(|f| f.set_modified(SystemTime::now()));
+    if touched.is_ok() {
         let kept = read_gateway_file(store, &sha, bytes.len() as u64)?;
         return if kept == bytes {
             Ok(sha)
@@ -125,6 +128,12 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     std::fs::rename(&tmp, &path).map_err(|e| file_error("the staged file cannot be kept", e))?;
     Ok(sha)
 }
+
+/// How long a staged file is kept, and how much of them a host keeps.
+const KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
+const MOST_BYTES: u64 = 5_000_000_000;
+/// One staged this recently is about to be handed over: it stays.
+const FRESH: Duration = Duration::from_secs(3600);
 
 /// Reads a staged file whole and checks its digest: a regular private file
 /// of at most `limit` bytes, reached by no link.
@@ -317,6 +326,61 @@ impl FlagStore {
             ],
         )?;
         Ok(receipt)
+    }
+
+    /// Bounds the files staged beside `store`: those older than 30 days go,
+    /// and past 5 GB the oldest, never one that a delivery not shown yet or a
+    /// message not taken yet still needs.
+    pub fn bound_gateway_files(&self, store: &Path) -> Result<(), FlagError> {
+        self.bound_files(store, MOST_BYTES)
+    }
+
+    fn bound_files(&self, store: &Path, most: u64) -> Result<(), FlagError> {
+        let failed = |e| file_error("the staging directory", e);
+        let dir = match std::fs::read_dir(gateway_files(store)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            dir => dir.map_err(failed)?,
+        };
+        let age = |m: &std::fs::Metadata| {
+            let at = m.modified().unwrap_or(SystemTime::now());
+            at.elapsed().unwrap_or_default()
+        };
+        let mut files = Vec::new();
+        for entry in dir {
+            let entry = entry.map_err(failed)?;
+            if let Ok(m) = entry.metadata()
+                && m.is_file()
+            {
+                files.push((age(&m), m.len(), entry.path()));
+            }
+        }
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        let mut owed = self.conn.prepare(
+            "SELECT EXISTS(SELECT 1 FROM gateway_answers WHERE receipt IS NULL AND file_sha256 = ?1)
+                 OR EXISTS(SELECT 1 FROM journal WHERE applied = 0 AND instr(payload, ?1))",
+        )?;
+        for (old, bytes, path) in files {
+            if old < FRESH || (old < KEPT && total <= most) {
+                break;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if !name.starts_with('.') && owed.query_row([&name], |r| r.get(0))? {
+                continue;
+            }
+            // Out of its name first: one staged again meanwhile is given back.
+            let out = path.with_file_name(format!(".{name}.out"));
+            if std::fs::rename(&path, &out).is_err() {
+                continue;
+            }
+            if std::fs::symlink_metadata(&out).is_ok_and(|m| age(&m) < FRESH) {
+                std::fs::rename(&out, &path).map_err(failed)?;
+                continue;
+            }
+            std::fs::remove_file(&out).map_err(failed)?;
+            total -= bytes;
+        }
+        Ok(())
     }
 
     /// Deliveries the Gateway has not shown yet, oldest first.
@@ -520,6 +584,59 @@ mod tests {
         s.hand_to_gateway(&d, 1)?;
         let kept = s.gateway_delivery(&ConversationKey::topic(100, 8), "d-f")?;
         assert_eq!(kept.and_then(|d| d.file).map(|f| f.sha256), Some(sha));
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        Ok(())
+    }
+
+    /// The oldest go, at 30 days or past the bound of the host, never one that
+    /// a delivery or a message still needs, nor one just staged again.
+    #[test]
+    fn staged_files_are_bounded_and_never_one_that_is_owed() -> Result<(), FlagError> {
+        let dir = std::env::temp_dir().join(format!("flag-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        let store = dir.join("flag.sqlite");
+        let mut s = FlagStore::memory()?;
+        s.bound_gateway_files(&store)?; // Nothing was ever staged.
+        let staged = |body: &[u8], days: u64| -> Result<String, FlagError> {
+            let sha = stage_gateway_file(&store, body)?;
+            let at = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+            std::fs::File::open(gateway_files(&store).join(&sha))
+                .and_then(|f| f.set_modified(at))
+                .map_err(|e| file_error("test", e))?;
+            Ok(sha)
+        };
+        let there = |sha: &str| read_gateway_file(&store, sha, 100).is_ok();
+        let (shown, sent) = (staged(b"answer", 40)?, staged(b"message", 41)?);
+        let (old, again) = (staged(b"old", 31)?, staged(b"again", 31)?);
+        let (ten, five) = (staged(b"tenth day", 10)?, staged(b"fifth day", 5)?);
+        let mut d = answer("d-f", "here");
+        d.file = Some(GatewayFile {
+            name: "r.pdf".into(),
+            media_type: "application/pdf".into(),
+            sha256: shown.clone(),
+            bytes: 6,
+        });
+        s.hand_to_gateway(&d, 1)?;
+        let k = ConversationKey::topic(100, 8);
+        s.assign(&k, Engine::New, 1)?;
+        let brought = json!({"files": [{"sha256": sent}]});
+        let (door, kind) = (EntryPoint::Web, IngressKind::Human);
+        s.admit(&k, Engine::Old, door, kind, "web:1", &brought, 2)?;
+        stage_gateway_file(&store, b"again")?;
+        s.bound_gateway_files(&store)?;
+        assert!(!there(&old));
+        assert!(
+            [&shown, &sent, &again, &ten, &five]
+                .iter()
+                .all(|f| there(f))
+        );
+        // Past the bound the oldest that may go goes, and no more than needed.
+        s.bound_files(&store, 30)?;
+        assert!(!there(&ten));
+        assert!([&shown, &sent, &again, &five].iter().all(|f| there(f)));
+        s.gateway_delivered(&d.conversation, "d-f", "native:1", 3)?;
+        s.bound_gateway_files(&store)?;
+        assert!(!there(&shown) && there(&sent));
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
         Ok(())
     }

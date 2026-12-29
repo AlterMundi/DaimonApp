@@ -1201,6 +1201,56 @@ class Provider:
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
 
+    def stream_event(self, seq, db):
+        """One event of the paired owner's stream; the permission is that of stream.events."""
+        if type(seq) is not int or not 0 < seq <= 2**63 - 1:
+            raise ValueError('Invalid stream event')
+        if not self.authorized(self.human):
+            raise ProviderUnavailable('Integrator stream is not available for this account')
+        row = db.execute('SELECT * FROM integrator_stream WHERE seq=? AND human_id=?', (seq, self.human)).fetchone()
+        if row is None:
+            raise ValueError('No such stream event')
+        try:
+            doc = json.loads(row['doc'] or '{}')
+        except ValueError:
+            doc = None
+        return dict(row), doc if isinstance(doc, dict) else {}
+
+    def stream_text(self, seq):
+        """event.text: the whole text of one event, which its page may cut."""
+        with closing(readonly(self.receiver['db_path'])) as db:
+            row, doc = self.stream_event(seq, db)
+            text, whole = row['text'] or '', row.get('whole')
+            if whole is None and row['source'] == 'core_deliveries' and doc.get('cut'):
+                # Answered in the app: the message that Gateway shows has it, after the name of its topic.
+                _, topic, delivery = row['source_key'].split('/')
+                shown = db.execute('SELECT text FROM interaction_native_messages WHERE item_id=?',
+                                   (f'newcore:{topic}:{delivery}',)).fetchone() or db.execute(
+                    """SELECT json_extract(details_json,'$.answer') FROM audit_log WHERE action='canonical_routing_notice'
+                       AND json_extract(details_json,'$.new_core_delivery')=? AND json_extract(details_json,'$.conversation')=?""",
+                    (delivery, topic)).fetchone()
+                at = shown[0].find(text) if shown and shown[0] else -1
+                whole = shown[0][at:at + doc['chars']] if at >= 0 else None
+            if whole is None and (doc.get('cut') or len(text) >= 4000):
+                raise LookupError('The whole text is not here')
+        return {'schema': self.STREAM, 'seq': seq, 'text': text if whole is None else whole}
+
+    MAX_STREAM_FILE = 50_000_000  # As the core's own bound of a file that it sends.
+
+    def stream_file(self, seq, sha256):
+        """file.read: a file of one event and its bytes, by the digest that the event names."""
+        from .files import read_kept
+        with closing(readonly(self.receiver['db_path'])) as db:
+            _, doc = self.stream_event(seq, db)
+        ref = next((f for f in doc.get('files') or [] if f['sha256'] == sha256), None)
+        if ref is None:
+            raise ValueError('The event has no such file')
+        try:
+            store = self.receiver['engine_flag']['store']
+            return ref, read_kept(store, ref['sha256'], ref['bytes'], self.MAX_STREAM_FILE)
+        except (KeyError, OSError, ValueError):
+            raise LookupError('The file is no longer kept') from None
+
     def stream_look(self):
         """What one notice channel sees of the store, over a connection of its own."""
         return StreamLook(self.receiver['db_path'], self.human)

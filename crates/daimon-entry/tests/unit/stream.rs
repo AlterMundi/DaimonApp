@@ -44,6 +44,7 @@ fn row(kind: &'static str, key: &str, at: u64) -> Row {
         key: key.into(),
         at,
         text: Some("hola".into()),
+        whole: None,
         doc: json!({"input_id": key}),
         only: Only::Always,
     }
@@ -715,4 +716,137 @@ fn an_end_that_was_told_is_not_told_again_with_the_answer() {
         ];
         assert_eq!(all, want, "seen while it ran: {before}");
     }
+}
+
+/// Every row by its key: the text, the whole text and the doc.
+fn wholes(path: &Path) -> Vec<(String, Option<String>, Value)> {
+    let conn = ok(Connection::open(path));
+    let mut all = ok(conn.prepare("SELECT text,whole,doc FROM integrator_stream ORDER BY seq"));
+    let all = ok(all.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))));
+    all.map(ok)
+        .map(|(text, whole, doc)| (text, whole, ok(serde_json::from_str(&doc))))
+        .collect()
+}
+
+/// An answer over the bound is cut in its row, which says so and how long it
+/// is, and is whole beside. One an earlier release wrote gets it at the next
+/// start, with no conflict; and that release writes on where the column is.
+#[test]
+fn a_cut_answer_is_whole_in_its_row() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let long = "ñandú ".repeat(1000);
+    let made = |surface, conversation: &str| {
+        let mut d = answer(&[], published());
+        d.text.clone_from(&long);
+        (d.destination.surface, d.destination.conversation) = (surface, conversation.into());
+        rows(&observed(vec![d]), "-1001:8", "e", "100", Timestamp(20))
+    };
+    let new = made(Surface::Telegram, "-1001:8");
+    let mut old = new.clone();
+    old[0].whole = None;
+    old[0].doc = json!({"delivery": "d-e0000000006", "kind": "answer", "part": 0, "parts": 1,
+        "local_turn": "t-e0000000002", "conversation": "-1001:8", "engine": "new"});
+    assert_eq!(
+        ok(ok(Writer::new(&path, "100", "-1001:8")).write(&old)).map(|d| d.new),
+        Some(1)
+    );
+    for _ in 0..2 {
+        let done = ok(ok(Writer::new(&path, "100", "-1001:8")).write(&new));
+        assert_eq!(done.map(|d| (d.replayed, d.conflicting)), Some((1, 0)));
+    }
+    let [(text, whole, _)] = &wholes(&path)[..] else {
+        panic!("one row")
+    };
+    assert_eq!(text.chars().count(), TEXT_BOUND);
+    assert_eq!(whole.as_deref(), Some(&*long));
+    assert_eq!(
+        (&new[0].doc["cut"], &new[0].doc["chars"]),
+        (&json!(true), &json!(6000))
+    );
+    ok(ok(Writer::new(&path, "100", "-1001:8")).write(&[row("reply", "d-e0000000009", 30)]));
+    assert_eq!(wholes(&path).len(), 2);
+    // Asked in the app, the Gateway's own message is the whole one.
+    let web = made(Surface::Web, "-1001:1");
+    assert_eq!((&web[0].whole, &web[0].doc["cut"]), (&None, &json!(true)));
+}
+
+/// What came with a message or an answer is named, and nothing else is said.
+#[test]
+fn a_file_is_named_with_its_type_size_and_digest() {
+    let mut sent = answer(&[], published());
+    let named =
+        |d| rows(&observed(vec![d]), "-1001:8", "e", "100", Timestamp(20))[0].doc["files"].clone();
+    assert_eq!(named(sent.clone()), Value::Null);
+    sent.kind = DeliveryKind::File;
+    sent.file = Some(daimon_core::model::TurnFile {
+        path: "/private/r.pdf".into(),
+        name: "r.pdf".into(),
+        media_type: "application/pdf".into(),
+        bytes: 3,
+        digest: format!("sha256:{}", "a".repeat(64)),
+        audience: None,
+    });
+    let want = json!([{"name": "r.pdf", "media_type": "application/pdf", "bytes": 3, "sha256": "a".repeat(64)}]);
+    assert_eq!(named(sent), want);
+}
+
+/// How an answer that a person settled ended (#1861): only once nothing of it
+/// is open, and dismissed if any part was.
+#[test]
+fn an_answer_settled_by_hand_ends_as_the_person_said() {
+    let id = OriginalId::new("o-e0000000001");
+    let by = |action| DeliveryState::Resolved { action };
+    let ended = |states: Vec<DeliveryState>| {
+        let parts = states.into_iter().map(|s| answer(&["o-e0000000001"], s));
+        by_hand(&observed(parts.collect()), &id).map(|(hand, _)| hand)
+    };
+    let (seen, gone) = (ResolveAction::Settled, ResolveAction::Dismissed);
+    assert_eq!(ended(vec![published(), by(seen)]), Some("settled"));
+    assert_eq!(ended(vec![by(gone), by(seen)]), Some("dismissed"));
+    assert_eq!(ended(vec![by(seen), DeliveryState::Pending]), None);
+    assert_eq!(ended(vec![published()]), None);
+
+    // What the app is told of the message, beside the reply or its absence.
+    let told = |action| {
+        let mut obs = observed(vec![answer(&["o-e0000000001"], by(action))]);
+        obs.originals = vec![daimon_core::observe::OriginalView {
+            id: id.clone(),
+            conversation: daimon_core::ids::ConversationId::new("-1001:8"),
+            author: Author::Human {
+                id: daimon_core::ids::HumanId::new("100"),
+            },
+            surface: Surface::Telegram,
+            kind: daimon_core::model::InputKind::Text,
+            text: "Hello".into(),
+            attachments: Vec::new(),
+            outcome: "settled".into(),
+            phase: daimon_core::model::Phase::Answered,
+            obligation: None,
+            refers_to: None,
+            attempts: Vec::new(),
+            answers: 1,
+            receipts: daimon_core::model::Receipts::default(),
+            dedup: None,
+            commission: None,
+            again: None,
+            project: None,
+        }];
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        let last = rows.last().map(|r| (r.key.clone(), r.doc.clone()));
+        (rows.iter().any(|r| r.kind == "reply"), last)
+    };
+    let doc = |more: Value| {
+        let mut doc = json!({"input_id": "o-e0000000001", "local_turn": null});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            doc[k] = v.clone();
+        }
+        doc
+    };
+    let end = doc(json!({"phase": "answered", "published": true, "by_hand": "settled"}));
+    let key = "o-e0000000001:settled:-".to_string();
+    assert_eq!(told(seen), (true, Some((key, end))));
+    let end = doc(json!({"phase": "uncertain", "by_hand": "dismissed"}));
+    let key = "o-e0000000001:dismissed:-".to_string();
+    assert_eq!(told(gone), (false, Some((key, end))));
 }

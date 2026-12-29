@@ -20,6 +20,8 @@
     "topic.history": Object.freeze(["GET", "gateway/v1/topics/{topic}/history"]),
     "topic.events": Object.freeze(["GET", "gateway/v1/topics/{topic}/events"]),
     "stream.events": Object.freeze(["GET", "gateway/v1/stream"]),
+    "event.text": Object.freeze(["GET", "gateway/v1/stream/{seq}/text"]),
+    "file.read": Object.freeze(["GET", "gateway/v1/stream/{seq}/files/{sha256}"]),
   });
   // The words of instructionStatus in the contract.
   const STATUSES = Object.freeze(["taken", "carried", "received", "queued", "submitting", "steering", "retained_unsent",
@@ -66,6 +68,10 @@
     updates: (id) => original(id) + "/updates",
     // stream.events: the owner's integrator stream after a sequence.
     stream: (after) => "gateway/v1/stream" + (after ? `?after=${Number(after)}` : ""),
+    // event.text: the whole text of an event whose doc says cut.
+    text: (seq) => `gateway/v1/stream/${Number(seq)}/text`,
+    // file.read: one of the doc.files of an event.
+    file: (seq, sha256) => `gateway/v1/stream/${Number(seq)}/files/${encodeURIComponent(sha256)}`,
     // stream.events, additive: the latest events before a sequence (0: newest).
     // With a topic, only that topic's.
     streamBefore: (before, topic) => `gateway/v1/stream?before=${Number(before) || 0}` + (topic ? `&topic=${encodeURIComponent(topic)}` : ""),

@@ -354,8 +354,15 @@ fn adapter_state(config: &Config) -> PathBuf {
 /// Ends, now and then, what the workers left, and tells of the units whose
 /// lease is over.
 fn reap(handle: &HostHandle, config: &Config, flag: &Flag) {
+    let mut bounded: Option<std::time::Instant> = None;
     while call(handle, |_, _| ()).is_some() {
         daimon_core::lease::reap(&adapter_state(config));
+        if bounded.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
+            bounded = Some(std::time::Instant::now());
+            if let Some(Err(e)) = flag.with(|s| s.bound_gateway_files(&config.flag_store)) {
+                eprintln!("daimon-entry: the files kept for the app are not bounded: {e}");
+            }
+        }
         units::sweep(handle, config, flag);
         std::thread::sleep(Duration::from_millis(config.lease_check_ms));
     }
@@ -1445,12 +1452,12 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     }
     if let Some(app) = app.clone() {
         let writer = app_writer(&config)?;
-        let (handle, home, space) = (
+        let (handle, config, space) = (
             handle.clone(),
-            config.conversation.id.clone(),
+            config.clone(),
             core_config(&config).id_space,
         );
-        std::thread::spawn(move || stream::run(&handle, &home, &space, &app, writer));
+        std::thread::spawn(move || stream::run(&handle, &config, &space, &app, writer));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());

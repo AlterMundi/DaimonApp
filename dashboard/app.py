@@ -864,6 +864,34 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         await authorize_async(request)
         return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
 
+    async def stream_read(request, read, *named):
+        await authorize_async(request)
+        from starlette.concurrency import run_in_threadpool
+        try:
+            result = await run_in_threadpool(read, *named)
+        except ValueError:
+            raise HTTPException(404, 'No such stream event') from None
+        except LookupError:
+            raise HTTPException(410, 'This is no longer kept') from None
+        except (ProviderUnavailable, OSError, sqlite3.Error):
+            raise HTTPException(503, 'Integrator stream unavailable') from None
+        await authorize_async(request)
+        return result
+
+    @app.get('/api/gateway/v1/stream/{seq}/text')
+    async def stream_text(request: Request, seq: int):
+        """event.text: the whole text of one event."""
+        return JSONResponse(await stream_read(request, provider.stream_text, seq), headers={'Cache-Control': 'private, no-store'})
+
+    @app.get('/api/gateway/v1/stream/{seq}/files/{sha256}')
+    async def stream_file(request: Request, seq: int, sha256: str):
+        """file.read: the bytes of one file of an event."""
+        from urllib.parse import quote
+        ref, data = await stream_read(request, provider.stream_file, seq, sha256)
+        return Response(content=data, media_type='application/octet-stream', headers={
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+            'Content-Disposition': "attachment; filename*=UTF-8''" + quote(ref['name'], safe='')})
+
     @app.get('/api/gateway/v1/originals/{ident}/updates')
     async def conversation_input_updates(request: Request, ident: str):
         """original.updates: native items of one retained original, read through its receipt."""

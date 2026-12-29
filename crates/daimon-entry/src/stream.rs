@@ -50,6 +50,15 @@
 //!   and an answer with the same words, sent as a message of its own, is not
 //!   written again. After the turn none is written any more. A step of the goal
 //!   is told to run from its start, though it said nothing yet.
+//! - **Settled by hand is said so.** An answer whose acknowledgement was lost
+//!   and that a person settled as seen, or dismissed, ends the wait of its
+//!   original (#1861), with `by_hand` in the status: never a receipt of
+//!   Telegram. A dismissed reply stays out, and its original unconfirmed.
+//! - **Whole, and with its files.** `text` keeps its bound; what is longer says
+//!   `cut` and its size in characters (`chars`), and is whole in the column `whole` of the same row (an older
+//!   Gateway ignores a column, and stops an export for a table it does not
+//!   know). `files` names what came with it: name, type, size and digest, the
+//!   bytes being beside the flag store for a time.
 //! - **From where it was switched on.** The table keeps one sequence and the
 //!   app shows it in that order, so a history written late would be its
 //!   newest rows, before every other topic's recent ones. What was settled
@@ -67,18 +76,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::Core;
+use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::Timestamp;
+use daimon_core::ids::{OriginalId, Timestamp};
 use daimon_core::model::{
-    Audience, Author, DeliveryKind, DeliveryState, ResolveAction, Surface, TurnResult,
+    Audience, Author, Delivery, DeliveryKind, DeliveryState, ResolveAction, Surface, TurnResult,
 };
 use daimon_core::observe::Observation;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::call;
 use crate::stream_point::{Switch, Told};
+use crate::{Config, call};
 
 /// What the stream keeps of a text, as the old engine's triggers do; the
 /// core keeps the whole text.
@@ -106,6 +116,8 @@ pub(crate) struct Row {
     pub at: u64,
     /// The text, bounded.
     pub text: Option<String>,
+    /// The whole text, if it is cut and nothing else in this store has it.
+    pub whole: Option<String>,
     /// What the app reads beside the text.
     pub doc: Value,
     /// Keys of this source and kind that decide whether it is written.
@@ -158,6 +170,59 @@ fn bounded(text: &str) -> String {
     text.chars().take(TEXT_BOUND).collect()
 }
 
+/// The text of a message as its row has it, and whole if that cuts it. Its
+/// `doc` says so, and names its files.
+fn message<'a>(
+    text: &str,
+    files: impl Iterator<Item = (&'a String, &'a String, u64, &'a String)>,
+    doc: &mut Value,
+) -> (Option<String>, Option<String>) {
+    let files: Vec<_> = files
+        .map(|(name, media_type, bytes, digest)| {
+            json!({"name": name, "media_type": media_type, "bytes": bytes, "sha256": bare(digest)})
+        })
+        .collect();
+    if !files.is_empty() {
+        doc["files"] = files.into();
+    }
+    let short = bounded(text);
+    let whole = (short.len() < text.len()).then(|| text.to_owned());
+    if whole.is_some() {
+        doc["cut"] = true.into();
+        doc["chars"] = text.chars().count().into();
+    }
+    (Some(short), whole)
+}
+
+fn bare(digest: &str) -> &str {
+    digest.trim_start_matches("sha256:")
+}
+
+/// How the answer of an original ended if a person settled a part of it, whose
+/// acknowledgement was lost, and nothing of it is open: `settled` as seen, or
+/// `dismissed`. With when the last of it was written.
+fn by_hand(obs: &Observation, id: &OriginalId) -> Option<(&'static str, u64)> {
+    let (mut hand, mut last) = (None, 0);
+    let answers = |d: &&Delivery| {
+        matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File) && d.covers.contains(id)
+    };
+    for d in obs.deliveries.iter().filter(answers) {
+        let at = match &d.state {
+            DeliveryState::Published { at, .. } => at.0,
+            DeliveryState::Resolved { action } => {
+                if *action == ResolveAction::Dismissed {
+                    hand = Some("dismissed");
+                }
+                hand = hand.or(Some("settled"));
+                d.created_at.0
+            }
+            _ => return None,
+        };
+        last = at.max(last);
+    }
+    hand.map(|hand| (hand, last))
+}
+
 /// The time as the old triggers write it (`%Y-%m-%dT%H:%M:%fZ`).
 pub(crate) fn stamp(ms: u64) -> String {
     let full = Timestamp(ms).rfc3339();
@@ -189,7 +254,7 @@ fn turn_status(state: &str, result: Option<&TurnResult>) -> &'static str {
 /// Whether a delivery is shown to `human`: one for everyone in the topic,
 /// or one for that human alone. Never one for a conversation (an internal
 /// return) or for another human.
-fn visible_to(audience: &Audience, human: &str) -> bool {
+pub(crate) fn visible_to(audience: &Audience, human: &str) -> bool {
     match audience {
         Audience::Everyone => true,
         Audience::Human { id } => id.0 == human,
@@ -232,15 +297,20 @@ pub(crate) fn rows(
             .as_deref()
             .and_then(|d| d.strip_prefix("tg:"))
             .and_then(|n| n.parse::<i64>().ok());
+        let mut doc = json!({"channel": format!("telegram:{home}"), "role": "human",
+            "input_id": o.id.0, "update_id": update, "conversation": home, "engine": "new",
+            "voice": matches!(o.kind, daimon_core::model::InputKind::VoiceTranscript)});
+        let files = o.attachments.iter();
+        let files = files.map(|f| (&f.name, &f.media_type, f.bytes, &f.digest));
+        let (text, whole) = message(&o.text, files, &mut doc);
         out.push(Row {
             kind: "original",
             source: "core_originals",
             key: o.id.0.clone(),
             at,
-            text: Some(bounded(&o.text)),
-            doc: json!({"channel": format!("telegram:{home}"), "role": "human", "input_id": o.id.0,
-                "update_id": update, "conversation": home, "engine": "new",
-                "voice": matches!(o.kind, daimon_core::model::InputKind::VoiceTranscript)}),
+            text,
+            whole,
+            doc,
             only: Only::Always,
         });
         seen_turns.extend(o.attempts.iter().map(|a| a.turn.clone()));
@@ -255,6 +325,7 @@ pub(crate) fn rows(
                 key: format!("{}:incorporated:{attempt}", o.id.0),
                 at: t.0,
                 text: None,
+                whole: None,
                 doc: json!({"input_id": o.id.0, "native_accepted": true, "local_turn": turn}),
                 only: Only::Always,
             });
@@ -267,6 +338,24 @@ pub(crate) fn rows(
         // #1849, round 2).
         let published = o.receipts.publication;
         if name == "answered" && published.is_none() {
+            let Some((hand, last)) = by_hand(obs, &o.id) else {
+                continue;
+            };
+            let mut doc = json!({"input_id": o.id.0, "phase": "uncertain", "local_turn": turn,
+                "by_hand": hand});
+            if hand == "settled" {
+                (doc["phase"], doc["published"]) = (name.into(), true.into());
+            }
+            out.push(Row {
+                kind: "status",
+                source: "core_originals",
+                key: format!("{}:{hand}:{attempt}", o.id.0),
+                at: last.max(at),
+                text: None,
+                whole: None,
+                doc,
+                only: Only::Always,
+            });
             continue;
         }
         let at = match name {
@@ -281,6 +370,7 @@ pub(crate) fn rows(
             key: format!("{}:{name}:{attempt}", o.id.0),
             at,
             text: None,
+            whole: None,
             doc: if name == "answered" {
                 json!({"input_id": o.id.0, "phase": name, "local_turn": turn, "published": true})
             } else {
@@ -347,20 +437,24 @@ pub(crate) fn rows(
         // Nothing that changes after it is written: the originals a reply
         // covers can grow (a steer acknowledged late), so coverage is the
         // originals' own answered status, not part of the reply.
+        let mut doc = json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
+            "conversation": home, "engine": "new"});
+        if kind != "progress" {
+            // Until then its place in the answer is not known.
+            (doc["part"], doc["parts"]) = (d.part.into(), d.parts.into());
+        }
+        let files = d.file.iter();
+        let files = files.map(|f| (&f.name, &f.media_type, f.bytes, &f.digest));
+        let (text, whole) = message(&d.text, files, &mut doc);
         out.push(Row {
             kind: "reply",
             source: "core_deliveries",
             key: d.id.0.clone(),
             at,
-            text: Some(bounded(&d.text)),
-            doc: if kind == "progress" {
-                // Its place in the answer is not known yet.
-                json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
-                    "conversation": home, "engine": "new"})
-            } else {
-                json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
-                    "part": d.part, "parts": d.parts, "conversation": home, "engine": "new"})
-            },
+            text,
+            // Answered in the app, the Gateway's own message has it whole.
+            whole: whole.filter(|_| at_home),
+            doc,
             only: if before.is_empty() {
                 Only::Always
             } else {
@@ -405,6 +499,7 @@ pub(crate) fn rows(
                 key: format!("{}:{status}", t.id.0),
                 at,
                 text: None,
+                whole: None,
                 doc: json!({"local_turn": t.id.0, "status": status,
                     "continuation": t.continuation, "conversation": home, "engine": "new"}),
                 only: if shown || status == "running" {
@@ -549,17 +644,20 @@ impl Writer {
         read(self.conn()?).map_err(|e| e.to_string())
     }
 
+    fn unwritten<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
+        rows.iter()
+            .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
+            .filter(|r| !matches!(r.only, Only::With(_)) || !self.unmet.contains(&r.id()))
+            .collect()
+    }
+
     /// Writes the rows not written yet. Nothing is written (`Ok(None)`)
     /// while the store has no session of the conversation that the paired
     /// human created and may still use, the binding the dashboard shows a
     /// topic by: the stream of a topic nobody may see is never written.
     pub(crate) fn write(&mut self, rows: &[Row]) -> Result<Option<Written>, String> {
-        let fresh: Vec<(&Row, String)> = rows
-            .iter()
-            .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
-            .filter(|r| !matches!(r.only, Only::With(_)) || !self.unmet.contains(&r.id()))
-            .map(|r| (r, self.key(r)))
-            .collect();
+        let fresh = self.unwritten(rows);
+        let fresh: Vec<_> = fresh.into_iter().map(|r| (r, self.key(r))).collect();
         if fresh.is_empty() {
             return Ok(Some(Written::default()));
         }
@@ -603,6 +701,13 @@ impl Writer {
                 return Ok(None);
             }
         };
+        if fresh.iter().any(|(r, _)| r.whole.is_some()) {
+            let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('integrator_stream') WHERE name='whole')";
+            if !tx.query_row(sql, [], |r| r.get(0)).map_err(failed)? {
+                tx.execute_batch("ALTER TABLE integrator_stream ADD COLUMN whole TEXT")
+                    .map_err(failed)?;
+            }
+        }
         let mut done = Written::default();
         let (mut known, mut unmet, mut conflicting) = (Vec::new(), Vec::new(), Vec::new());
         {
@@ -659,6 +764,7 @@ impl Writer {
                 if n == 1 {
                     done.new += 1;
                     known.push(r.id());
+                    keep_whole(&tx, r, key).map_err(failed)?;
                     continue;
                 }
                 // Ignored: the same row again, or something else under the key.
@@ -673,6 +779,8 @@ impl Writer {
                         && was.is_some_and(|was| was == doc || said(&was, &r.doc))
                 });
                 if same {
+                    // One an earlier release wrote gets it now.
+                    keep_whole(&tx, r, key).map_err(failed)?;
                     done.replayed += 1;
                     known.push(r.id());
                 } else {
@@ -696,15 +804,58 @@ impl Writer {
     }
 }
 
-/// Whether the row that is there is this answer as it was written while its
-/// turn ran.
-fn said(was: &str, answer: &Value) -> bool {
+/// Writes the whole text of a row that cuts it, in the row itself.
+fn keep_whole(tx: &Connection, r: &Row, key: &str) -> rusqlite::Result<()> {
+    let Some(whole) = &r.whole else { return Ok(()) };
+    tx.execute(
+        "UPDATE integrator_stream SET whole=?1
+         WHERE source=?2 AND source_key=?3 AND kind=?4 AND whole IS NULL",
+        params![whole, r.source, key, r.kind],
+    )
+    .map(|_| ())
+}
+
+/// Whether the row that is there is this one as an earlier release wrote it,
+/// or this answer as it was written while its turn ran.
+fn said(was: &str, now: &Value) -> bool {
     serde_json::from_str::<Value>(was).is_ok_and(|was| {
-        was["kind"] == "progress"
-            && answer["kind"] == "answer"
-            && was["delivery"] == answer["delivery"]
-            && was["local_turn"] == answer["local_turn"]
+        let mut before = now.clone();
+        if let Some(doc) = before.as_object_mut() {
+            doc.retain(|k, _| {
+                !matches!(k.as_str(), "files" | "cut" | "chars") || !was[k].is_null()
+            });
+        }
+        was == before
+            || was["kind"] == "progress"
+                && now["kind"] == "answer"
+                && was["delivery"] == now["delivery"]
+                && was["local_turn"] == now["local_turn"]
     })
+}
+
+/// Keeps for the app a copy of the bytes of a file, beside the flag store, for
+/// as long as the bound lets it. What is too large is only named.
+pub(crate) fn stage(flag_store: &Path, name: &str, bytes: &[u8]) {
+    if let Err(e) = daimon_engine_flag::stage_gateway_file(flag_store, bytes) {
+        eprintln!("daimon-entry: app_stream: {name} is not kept for the app: {e}");
+    }
+}
+
+/// The files of the messages about to be written: this entry has them until a
+/// day after their message is settled.
+fn stage_files(config: &Config, rows: &[&Row]) {
+    let originals = rows.iter().filter(|r| r.kind == "original");
+    for f in originals.flat_map(|r| r.doc["files"].as_array().into_iter().flatten()) {
+        let Some(sha) = f["sha256"].as_str() else {
+            continue;
+        };
+        if f["bytes"].as_u64().is_none_or(|n| n > MAX_FILE_BYTES) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(config.attachments().join(sha)) {
+            stage(&config.flag_store, sha, &bytes);
+        }
+    }
 }
 
 fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
@@ -717,11 +868,12 @@ fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
 /// written while `switch` has no point to start from.
 pub(crate) fn run(
     handle: &HostHandle,
-    home: &str,
+    config: &Config,
     space: &str,
     switch: &Arc<Switch>,
     mut writer: Writer,
 ) {
+    let home = &config.conversation.id;
     let Some(wake) = call(handle, |core, _| core.wake()) else {
         return;
     };
@@ -743,12 +895,16 @@ pub(crate) fn run(
             continue;
         };
         let (h, s, p) = (home.to_owned(), space.to_owned(), human.clone());
-        match call(handle, move |core, now| {
+        let told = call(handle, move |core, now| {
             news(core, after).map(|(at, mut obs)| {
                 start.keep(&mut obs);
                 (at, rows(&obs, &h, &s, &p, now))
             })
-        }) {
+        });
+        if let Some(Some((_, rows))) = &told {
+            stage_files(config, &writer.unwritten(rows));
+        }
+        match told {
             None => return,
             Some(None) => {}
             Some(Some((at, rows))) => match writer.write(&rows) {

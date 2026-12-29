@@ -140,6 +140,9 @@ pub struct OriginalView {
     pub kind: InputKind,
     /// Text.
     pub text: String,
+    /// Its files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::model::Attachment>,
     /// Engine-neutral outcome.
     pub outcome: String,
     /// Phase.
@@ -781,6 +784,7 @@ impl Core {
                     surface: o.surface,
                     kind: o.kind.clone(),
                     text: o.text.clone(),
+                    attachments: o.attachments.clone(),
                     outcome,
                     phase: o.phase.clone(),
                     obligation: o.obligation.clone(),
