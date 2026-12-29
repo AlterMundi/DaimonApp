@@ -187,6 +187,7 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
         pid: 4242,
         start: 99,
         stopped: true,
+        proven: true,
     };
     let fails = |s: &mut Sim| {
         up(s, &sid);
@@ -225,10 +226,18 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     ] {
         assert!(told[0].contains(words), "{told:?}");
     }
-    assert!(Holder::TOLD.iter().all(|t| told[0].contains(t)), "{told:?}");
+    assert!(by.told().iter().all(|t| told[0].contains(t)), "{told:?}");
     for inside in ["/", "start", "stopped", sid.as_str()] {
         assert!(!told[0].contains(inside), "{inside}: {told:?}");
     }
+    // Of one that may be another's it is not said to be its own.
+    let [es, en] = Holder {
+        proven: false,
+        ..by.clone()
+    }
+    .told();
+    assert!(!es.contains("sesión anterior") && !en.contains("earlier session"));
+    assert!(es.contains("de quién es") && en.contains("whose it is"));
     let held = |s: &Sim| s.obs().conversations[0].held_by.clone();
     assert_eq!(held(&s), Some(by.clone()));
     s.event(
@@ -262,6 +271,7 @@ fn a_person_who_stopped_it_is_told_too_who_has_the_session() {
         pid: 4242,
         start: 99,
         stopped: true,
+        proven: true,
     });
     s.event(
         &sid,

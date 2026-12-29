@@ -12,9 +12,9 @@
 //!   tries on, later each time): its turns never begin, so none fails. A
 //!   worker that opens it ends the episode, nothing else: the count starts
 //!   again with the entry;
-//! - `session_held`: a process of an earlier session still has it, twice in a
-//!   row, and nothing here ends that process: somebody does, with the command
-//!   the alert gives ([`crate::leftover`]). The person was told in the topic.
+//! - `session_held`: a process that its record names keeps it from opening,
+//!   twice in a row, and nothing here ends that process: somebody does, by
+//!   hand ([`Holder::told`]). The person was told in the topic.
 //!   It is no `session_start`, and ends when a worker opens the session;
 //! - `matrix_body`: the binding of the body the conversation signs as is not
 //!   verified for `body_after_seconds` (binding.rs); the conversation goes on;
@@ -476,14 +476,14 @@ fn sessions<'a>(obs: &'a Observation, conversation: &str) -> Vec<Session<'a>> {
     home.chain(kept).collect()
 }
 
-/// The sessions that a process still has, for the health.
+/// The sessions that wait for a process, each with it, for the health.
 pub(crate) fn holders(obs: &Observation, conversation: &str) -> Vec<Value> {
     let held = sessions(obs, conversation).into_iter();
     held.filter_map(|s| {
         let by = s.held_by?;
         Some(
-            json!({ "session": s.id, "pid": by.pid, "start": by.start, "stopped": by.stopped,
-            "needs": Holder::TOLD[1] }),
+            json!({ "waiting_session": s.id, "pid": by.pid, "start": by.start, "stopped": by.stopped,
+            "proven": by.proven, "needs": by.told()[1] }),
         )
     })
     .collect()
@@ -493,7 +493,7 @@ fn process(pid: u32, start: u64) -> String {
     format!("process {pid} (start {start})")
 }
 
-/// A session that a process still has when it was tried twice, as its person
+/// A session that a process keeps from opening when it was tried twice, as its person
 /// is told: which process, and what to look at before anybody ends it. What was
 /// told goes on after a restart, until a worker opens that session or it does
 /// not open for another reason.
@@ -501,7 +501,7 @@ fn held(obs: &Observation, conversation: &str, state: &State) -> Option<String> 
     let all = sessions(obs, conversation);
     let mut now = all.iter().filter(|s| s.failed_opens >= 2);
     if let Some((s, by)) = now.find_map(|s| Some((s, s.held_by?))) {
-        let end = Holder::TOLD[1];
+        let end = by.told()[1];
         // Of which session of the topic, for its end to be known.
         return Some(format!("{}\n{end}\n{}", process(by.pid, by.start), s.id));
     }
@@ -631,7 +631,7 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
             "Inspect the entry's log and its harness (program, login, pool, workspace). The human was told in the topic; their messages wait and are answered once it opens. The entry keeps trying.".into(),
         ),
         Kind::SessionHeld => (
-            format!("The new-core topic {name} answers nothing: an earlier session's {} still has it, and nothing ends that by itself.", reason.lines().next().unwrap_or_default()),
+            format!("The new-core topic {name} answers nothing: {}, which its session's record names, keeps it from opening, and nothing here ends that.", reason.lines().next().unwrap_or_default()),
             reason.lines().nth(1).unwrap_or_default().into(),
         ),
         Kind::Identity => (

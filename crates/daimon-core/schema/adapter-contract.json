@@ -2287,13 +2287,18 @@
       ]
     },
     "Holder": {
-      "description": "The exact process that keeps a session from opening (1.31).",
+      "description": "The exact process that keeps a session from opening, as the record of that\nsession names it (1.31).",
       "properties": {
         "pid": {
           "description": "Its number.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "proven": {
+          "default": false,
+          "description": "It is proven to be of this state directory. No: it may be of another\nconversation, whose record came here.",
+          "type": "boolean"
         },
         "start": {
           "description": "When it started, as the kernel says it: another process that has the\nnumber later has another.",

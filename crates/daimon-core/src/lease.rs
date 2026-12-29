@@ -14,7 +14,7 @@
 //! not signalled, the session does not open beside it, and the health shows
 //! it. Gone: the session opens. A copy of a state directory, or one that was
 //! moved, has records that name the processes of somebody else. What is not
-//! proven ends by itself, or on an explicit request ([`left`]).
+//! proven ends by itself, or somebody ends it by hand.
 //!
 //! A worker is stopped, with all below it, before it is killed. Whoever ends
 //! one writes first, in the state directory, that this exact process is being

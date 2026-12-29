@@ -357,6 +357,7 @@ fn a_session_that_a_process_has_is_its_own_episode() {
             pid: 42,
             start: 7,
             stopped,
+            proven: !stopped,
         });
         o
     };
@@ -381,13 +382,22 @@ fn a_session_that_a_process_has_is_its_own_episode() {
         stages,
         [
             ("session_held", Stage::Open),
+            ("session_held", Stage::Resolved),
+            // It is another one's, for all that is proven.
+            ("session_held", Stage::Open),
             ("session_held", Stage::Resolved)
         ]
     );
     let open = &state.outbox[0].payload;
     let text = |key: &str| open[key].as_str().unwrap_or_default().to_string();
-    assert!(text("summary").contains("process 42 (start 7) still has it"));
-    assert_eq!(text("action"), Holder::TOLD[1]);
+    assert!(text("summary").contains("process 42 (start 7), which its session's record names,"));
+    let told = |stopped| {
+        at(2, Some(stopped), false).conversations[0]
+            .held_by
+            .as_ref()
+            .map(|h| h.told()[1])
+    };
+    assert_eq!(Some(text("action").as_str()), told(false));
     // Another process has it.
     let mut state = State::default();
     let mut open = |o: &Observation| {
@@ -428,7 +438,7 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     };
     assert_eq!(
         (&shown["pid"], &shown["stopped"], &shown["needs"]),
-        (&json!(42), &json!(true), &json!(Holder::TOLD[1]))
+        (&json!(42), &json!(true), &json!(told(true)))
     );
 }
 

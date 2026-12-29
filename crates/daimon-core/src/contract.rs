@@ -1102,7 +1102,8 @@ pub enum Request {
     },
 }
 
-/// The exact process that keeps a session from opening (1.31).
+/// The exact process that keeps a session from opening, as the record of that
+/// session names it (1.31).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Holder {
     /// Its number.
@@ -1113,15 +1114,29 @@ pub struct Holder {
     /// It was stopped, by a signal or a debugger, when this was said.
     #[serde(default)]
     pub stopped: bool,
+    /// It is proven to be of this state directory. No: it may be of another
+    /// conversation, whose record came here.
+    #[serde(default)]
+    pub proven: bool,
 }
 
 impl Holder {
-    /// What whoever may end it has to know, in Spanish and English: the same
-    /// wherever it is told, as nobody else knows what the process has.
-    pub const TOLD: [&str; 2] = [
-        "Puede estar trabajando, pausado o sin poder escribir algo: si se lo termina, puede perderse una respuesta. Nada acá lo termina: se hace a mano, y solo con la palabra de la persona que espera.",
-        "It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.",
-    ];
+    /// Whose it is and what whoever may end it has to know, in Spanish and
+    /// English: the same wherever it is told.
+    #[must_use]
+    pub const fn told(&self) -> [&'static str; 2] {
+        if self.proven {
+            [
+                "Es de una sesión anterior de este Topic. Puede estar trabajando, pausado o sin poder escribir algo: si se lo termina, puede perderse una respuesta. Nada acá lo termina: se hace a mano, y solo con la palabra de la persona que espera.",
+                "It is of an earlier session of this Topic. It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.",
+            ]
+        } else {
+            [
+                "No está probado que sea de este Topic: puede ser de otro, y estar trabajando. Nada acá lo termina, y no alcanza con la palabra de quien espera acá: primero hay que saber de quién es.",
+                "It is not proven to be of this Topic: it may be of another one, and at work. Nothing here ends it, and the word of the person who waits here is not enough: first find out whose it is.",
+            ]
+        }
+    }
 }
 
 /// Adapter → Gateway.

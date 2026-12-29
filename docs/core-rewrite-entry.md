@@ -928,8 +928,8 @@ episodes are:
 - `session_start`: the session did not open three times in a row. Its turns
   never begin, so no failed turn tells it. Only a worker that opens the
   session ends it, also across restarts of the entry.
-- `session_held`: a process of an earlier session still has it, seen in two
-  tries in a row, as the person is told. The action says
+- `session_held`: a process that its record names keeps it from opening, seen in
+  two tries in a row, as the person is told. The action says
   what to look at before anybody ends it by hand; how often this opens counts how often a session
   waits for somebody. It ends as `session_start`, which is not opened for the
   same.
@@ -2232,7 +2232,8 @@ until the disk writes again.
 What an owner said of itself holds for that moment only, and nothing keeps it. A
 worker that hangs, that somebody paused, or that cannot write keeps its session,
 also where it said that it has no core. After 8 s its next worker says once which
-process it is and whether it is stopped (`open_failed`, `holder`). What it may
+process it is, whether it is stopped and whether it is proven to be of this
+state directory (`open_failed`, `holder`). What it may
 have is not said, as only the process knows. A question to it has one limit for
 connecting, writing and reading: a full queue holds nobody.
 
@@ -2261,17 +2262,26 @@ A session that waits, for either reason, has three ways on:
 - By itself: its worker looks at the process four times a second, with no
   model, and opens the session when it ends.
 - Meanwhile what is written waits, unsent. From the second try the person reads
-  once in the conversation that an earlier session still has it, in which
-  process, that an answer may be lost if it is ended, and that nothing here ends
-  it (`Holder::TOLD`). `held` in the health and the alert `session_held` say the
-  same, with its start too, and `processes` shows with `left` one that is not
-  proven. When another process has the session, that alert is resolved and opened
-  again.
-- By hand, and only with the word of the person who waits. There is no command for
-  it in this version. Whoever does it sees first that field 22 of
-  `/proc/PID/stat` is still that start, and that `held` still names it; then
-  `kill -KILL PID`. The next worker ends the harness it leaves and opens the
-  session. The person decides without knowing for sure whether an answer is lost.
+  once in the conversation which process keeps it from opening, and that nothing
+  here ends it (`Holder::told`). It is said to be of an earlier session of this
+  Topic only where that is proven, as above. Where it is not, they read that it
+  may be of another Topic, and that their word is not enough. `held` in the health
+  (`waiting_session` is the one that waits, not the process's) and the alert
+  `session_held` say the same, with its start too, and `processes` shows one that
+  is not proven with `left` and the session its record is of. When another process
+  is in the way, that alert is resolved and opened again.
+- By hand. There is no command for it in this version. That its number, its start
+  and `held` match does not authorise an end: they match too for the worker of
+  another Topic whose record was copied here. Whoever does it looks first at the
+  process's own state directory: the `--state-dir` in `/proc/PID/cmdline` of the
+  worker, or of the worker above it, or for a harness left alone the file of it
+  that `/proc/PID/fd` shows open. Only if that is this entry's `DIR/adapter`,
+  `held` has `proven` and field 22 of `/proc/PID/stat` is still that start is it
+  ended, on the word of the person who waits, with `kill -KILL PID`. The next
+  worker ends the harness it leaves and opens the session. That person decides
+  without knowing for sure whether an answer is lost. If it is of another
+  directory, or that cannot be seen, it is not ended on this person's word: first
+  find out whose it is.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and

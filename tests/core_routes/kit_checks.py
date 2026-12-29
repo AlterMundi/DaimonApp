@@ -1864,7 +1864,7 @@ def k21():
             assert b.wait('opened', 14, seen) is None, f'{route}: opened beside its owner'
             assert a.p.poll() is None, f'{route}: the interrupt ended a frozen owner'
             start = started_at(a.p.pid)
-            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True}
+            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True, 'proven': True}
             # Its end is begun and finished by somebody.
             subprocess.run([str(pathlib.Path(TARGET) / 'daimon-conformance'), '--end-worker', state, str(a.p.pid), start, BOOT],
                            check=True, timeout=20)

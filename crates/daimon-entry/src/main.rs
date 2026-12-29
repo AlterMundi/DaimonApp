@@ -1654,7 +1654,7 @@ fn status(
                 (harness, held)
             });
             let (harness, held) = harness.unwrap_or_default();
-            // The sessions a process still has.
+            // The sessions that wait for a process.
             h["held"] = json!(held);
             h["automatic_limit"] = automatic_limit_health(
                 config,

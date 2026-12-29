@@ -2194,8 +2194,8 @@ fn does_not_open(reason: &str, project: Option<&str>) -> String {
     format!("The session of this conversation does not open: {reason}. Nothing is lost: {ways}")
 }
 
-/// The same where an earlier session's process has it: nothing here ends it,
-/// somebody does. How is said to whoever keeps this host, not here.
+/// The same where a process that its record names may still write it: nothing
+/// here ends it, somebody does. How is said to whoever keeps this host, not here.
 fn held(by: &Holder, project: bool) -> String {
     let pid = by.pid;
     let (es, en) = if project {
@@ -2209,9 +2209,9 @@ fn held(by: &Holder, project: bool) -> String {
             "What you write here has no answer for now",
         )
     };
-    let [dicho, told] = Holder::TOLD;
+    let [dicho, told] = by.told();
     format!(
-        "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}). {dicho} Lo que se escriba espera, y se contesta cuando termine.\n\n\
-         {en}: an earlier session of this Topic still has it (process {pid}). {told} What is written waits, and is answered once that ends."
+        "{es}: un proceso que nombra el registro de esta sesión no la deja abrir (proceso {pid}). {dicho} Lo que se escriba espera, y se contesta cuando termine.\n\n\
+         {en}: a process that this session's record names keeps it from opening (process {pid}). {told} What is written waits, and is answered once that ends."
     )
 }

@@ -781,7 +781,8 @@ def j14(route):
 
 
 # ---- J14: a session that may have another writer waits, with a way out ------
-PERSON = 'It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.'
+PERSON = 'It is of an earlier session of this Topic. It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.'
+UNPROVEN = 'It is not proven to be of this Topic: it may be of another one, and at work. Nothing here ends it, and the word of the person who waits here is not enough: first find out whose it is.'
 
 
 def j14_leftover(route):
@@ -800,7 +801,7 @@ def j14_leftover(route):
         e.kill_worker()
 
         def notices():
-            return [m['text'] for m in list(e.bot.sent) if PERSON in m['text']]
+            return [m['text'] for m in list(e.bot.sent) if UNPROVEN in m['text']]
 
         def health():
             with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
@@ -822,6 +823,34 @@ def j14_leftover(route):
         other.kill()
         other.wait()
         e.close()
+
+
+def j14_foreign(route):
+    """The record of another Topic came over this one's: it names a process that
+    is alive and at work for somebody else. It is not said to be of this Topic,
+    nor to end on its person's word, and the other Topic goes on."""
+    with production(route) as a, production(route, alerts=alerts) as b:
+        for e in (a, b):
+            answered(e, e.say('First'))
+        [theirs], [ours] = ((e.root / 'entry' / 'adapter').glob('adapter-*.owner') for e in (a, b))
+        pid = a.worker()
+        ours.write_bytes(theirs.read_bytes())
+        b.kill_worker()
+        time.sleep(4)
+        waits = b.say('Waits')
+        b.wait('the notice', lambda: any('(process' in m['text'] for m in list(b.bot.sent)))
+        [told] = [m['text'] for m in list(b.bot.sent) if '(process' in m['text']]
+        with urllib.request.urlopen(b.status + '/v1/health', timeout=10) as r:
+            [held] = json.loads(r.read())['held']
+        alert = last_alert(b)
+        assert f'(process {pid})' in told and UNPROVEN in told and 'puede ser de otro' in told, told
+        assert (held['pid'], held['proven'], held['needs']) == (pid, False, UNPROVEN) and alert['action'] == UNPROVEN, (held, alert)
+        for text in (told, alert['summary'], alert['action'], held['needs']):
+            assert not any(own in text for own in ('earlier session', 'sesión anterior', 'only with the word')), text
+        answered(a, a.say('Still here'))
+        assert a.worker() == pid and b.outcome(waits) != 'settled', b.outcome(waits)
+        own_processes.end(a.root)
+        b.wait('it served', lambda: b.outcome(waits) == 'settled', 60)
 
 
 # ---- J30: a worker that hangs keeps its session until somebody ends it -------
@@ -1434,6 +1463,7 @@ def main():
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
                   (f'J14 {r}: a session that may have another writer waits, with a way out', lambda r=r: j14_leftover(r)),
+                  (f'J14 {r}: the record of another Topic does not make its process this one\'s', lambda r=r: j14_foreign(r)),
                   (f'J30 {r}: a worker that hangs keeps its session until somebody ends it', lambda r=r: j30_held(r, False)),
                   (f'J30 {r}: a paused worker is told and not ended', lambda r=r: j30_held(r, True)),
                   (f'J30 {r}: a worker that cannot write its answer is not said to lose one', lambda r=r: j30_unwritten(r, 4000)),

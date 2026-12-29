@@ -72,11 +72,12 @@ pub(super) enum Stop {
 
 /// Why a session does not open beside a process that this record names, and
 /// which it is.
-fn in_the_way(p: &ProcessId, why: &str) -> (String, Option<Holder>) {
+fn in_the_way(p: &ProcessId, proven: bool, why: &str) -> (String, Option<Holder>) {
     let holder = Holder {
         pid: p.pid,
         start: p.start,
         stopped: !p.goes_on(),
+        proven,
     };
     let why = format!(
         "process {} (start {}) may still write it and {why}; it opens when that ends",
@@ -85,13 +86,15 @@ fn in_the_way(p: &ProcessId, why: &str) -> (String, Option<Holder>) {
     (why, Some(holder))
 }
 
-/// Why nothing more is done to a process a record names.
-fn left(proven: bool) -> &'static str {
-    if proven {
+/// The same of one that is not followed.
+fn left(state: &Path, p: &ProcessId, of: &Lease) -> (String, Option<Holder>) {
+    let proven = of.proves(state, p);
+    let why = if proven {
         "has not ended"
     } else {
         "is not proven to be mine to end"
-    }
+    };
+    in_the_way(p, proven, why)
 }
 
 impl<B: Backend> Driver<B> {
@@ -134,7 +137,7 @@ impl<B: Backend> Driver<B> {
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
                     let runs = left.settle(&state).into_iter().next();
-                    blocked = runs.map(|p| in_the_way(p, self::left(left.proves(&state, p))));
+                    blocked = runs.map(|p| self::left(&state, p, &left));
                     if blocked.is_none() {
                         break true;
                     }
@@ -162,7 +165,7 @@ impl<B: Backend> Driver<B> {
                                     let why = "a process its record does not name has its lock";
                                     (why.into(), None)
                                 },
-                                |p| in_the_way(p, left(other.proves(&state, p))),
+                                |p| left(&state, p, &other),
                             ),
                             Err(e) => (e.to_string(), None),
                         }),
@@ -259,7 +262,7 @@ impl<B: Backend> Driver<B> {
         if now.duration_since(since) <= KEPT {
             return None;
         }
-        Some(in_the_way(worker, "keeps it"))
+        Some(in_the_way(worker, true, "keeps it"))
     }
 
     /// Where the next worker asks for this one.
