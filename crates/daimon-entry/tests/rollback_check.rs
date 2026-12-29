@@ -4,8 +4,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
+
+/// A process that starts while a program is copied has it open for writing for
+/// an instant, and nobody can run it then: one at a time.
+static PROGRAMS: Mutex<()> = Mutex::new(());
 
 struct Topic {
     dir: tempfile::TempDir,
@@ -29,7 +34,9 @@ impl Topic {
         std::fs::create_dir_all(dir.path().join("release/bin")).unwrap();
         std::fs::create_dir_all(dir.path().join("entry/core")).unwrap();
         let program = dir.path().join("release/bin/daimon-entry");
+        let one = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
         std::fs::copy(env!("CARGO_BIN_EXE_daimon-entry"), &program).unwrap();
+        drop(one);
         let topic = Self { dir, program };
         let list = topic.write(
             "list.json",
@@ -60,11 +67,13 @@ impl Topic {
 
     fn asked(&self, reads: &str) -> Value {
         let entry = self.at("entry.json");
+        let one = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
         let said = Command::new(&self.program)
             .args([Path::new("rollback-check"), &entry])
             .args(["--for", reads, "--look"])
             .output()
             .unwrap();
+        drop(one);
         let answer: Value = serde_json::from_slice(&said.stdout).unwrap();
         assert_eq!(said.status.success(), answer["ok"] == true, "{answer}");
         answer
