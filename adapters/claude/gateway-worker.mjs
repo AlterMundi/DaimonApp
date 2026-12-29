@@ -1827,7 +1827,7 @@ async function main() {
       outcome.resumeUnavailable = previous;
     }
     if (account && rateLimits.length) {
-      await subscriptionPool(profile, 'observe', { native: nativeSessionId, observations: rateLimits },
+      await subscriptionPool(profile, 'observe', { native: nativeSessionId, readings: rateLimits },
         stop.signal).catch(() => {});
     }
     if (account && outcome.phase === 'completed') {

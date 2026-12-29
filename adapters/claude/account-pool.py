@@ -26,6 +26,9 @@ import time
 from uuid import UUID
 
 WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+# The same windows in the provider's unified rate-limit headers.
+UNIFIED = "anthropic-ratelimit-unified-"
+HEADER_WINDOWS = {"5h": "five_hour", "7d": "seven_day", "7d_opus": "seven_day_opus", "7d_sonnet": "seven_day_sonnet"}
 SLOT = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 ACCOUNT_FIELDS = {"email", "configurationDirectory", "expiresAt", "drainingAt", "slot"}
 # The account-independent profile every slot receives. A slot's login
@@ -2250,6 +2253,62 @@ def slot_for_directory(pool, directory):
                  and os.path.realpath(account["configurationDirectory"]) == wanted), None)
 
 
+def number(value, kind):
+    try:
+        return kind(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def provider_reading(reading, now):
+    """(the plan's windows, the facts) of one reading as it came: Claude's `rate_limit_info`,
+    or `{"status": HTTP status, "headers": [[name, value], ...]}` of an answer.
+
+    Three facts are kept apart: the plan `refused`, paid use (beyond the plan) is
+    `permitted`, and it was `consumed`. Claude Code 2.1 says the last in three
+    ways: it served what the plan refused (`isUsingOverage`), it is in use
+    (`overageInUse`), or it is what the reading is about (`overage`).
+    """
+    if "headers" not in reading:
+        windows = [{**reading, "window": reading.get("rateLimitType")}]
+        permitted = reading.get("overageStatus") in ("allowed", "allowed_warning")
+        return windows, {"refused": reading.get("status") == "rejected", "permitted": permitted, "consumed":
+                         True in (reading.get("isUsingOverage"), reading.get("overageInUse"))
+                         or reading.get("rateLimitType") == "overage"}
+    headers = {key.lower(): value for key, value in reading["headers"]}
+    said = {key[len(UNIFIED):]: value for key, value in headers.items() if key.startswith(UNIFIED)}
+    windows = [{"window": window, "status": said[prefix + "-status"],
+                "utilization": number(said.get(prefix + "-utilization"), float),
+                "resetsAt": number(said.get(prefix + "-reset"), int)}
+               for prefix, window in HEADER_WINDOWS.items() if prefix + "-status" in said]
+    named = any(window["status"] == "rejected" for window in windows)
+    refused, limited = named or said.get("status") == "rejected", reading["status"] == 429
+    permitted = said.get("overage-status") in ("allowed", "allowed_warning")
+    after = number(headers.get("retry-after"), int)
+    reset = number(said.get("reset"), int) or (now + after if after else None)
+    if limited and refused and not named and reset:
+        windows.append({"window": "five_hour", "status": "rejected", "resetsAt": reset})
+    return windows, {"refused": refused, "permitted": permitted, "consumed":
+                     said.get("status") == "rejected" and permitted and not limited
+                     or said.get("overage-in-use") == "true" or said.get("representative-claim") == "overage"}
+
+
+def observe(pool, reading, *, native=None, directory=None, now=None):
+    """Record what the provider said, as it came, for the slot of this session or
+    directory: here alone it is decided what it means. Returns its three facts.
+    Paid use is only journaled, once an hour for each slot: no choice reads it."""
+    now = int(time.time()) if now is None else now
+    windows, facts = provider_reading(reading, now)
+    record_usage(pool, native, windows, now=now, directory=directory)
+    if facts["consumed"]:
+        with Transaction(pool) as db:
+            pin = None if directory else db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()
+            account = slot_for_directory(pool, directory) if directory else {"email": pin[0]} if pin else None
+            if account is not None:
+                journal_once(db, "paid_use", now, key=owner_slot_name(pool, account["email"]), **facts)
+    return facts
+
+
 def record_usage(pool, native, observations, now=None, directory=None):
     """Store provider-reported window usage for the slot bound to this session.
 
@@ -3139,6 +3198,9 @@ def main(argv):
         print(json.dumps(hand_off(pool, **request)))
     elif operation == "limit":
         record_limit(pool, request["native"], request["resetsAt"])
+    elif operation == "observe" and "readings" in request:
+        for reading in request["readings"]:
+            observe(pool, reading, native=request.get("native"), directory=request.get("configurationDirectory"))
     elif operation == "observe":
         record_usage(pool, request.get("native"), request.get("observations"),
                      directory=request.get("configurationDirectory"))

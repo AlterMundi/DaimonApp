@@ -218,6 +218,7 @@ numbers only:
 | `limit` | a proxied session moved because its slot refused (429, 401) or ran out |
 | `reserve_entered` | every usable slot is at or below the floor (current headroom) |
 | `reserve_left` | a slot is above the floor again |
+| `paid_use` | the provider said that a slot (`key`) is on paid use, with the facts `refused`, `permitted` and `consumed`; at most once an hour for each slot, and no choice reads it |
 | `adopted_by_proxy` | a pinned session's history was copied into a proxied body directory |
 
 Moves carry `originHeadroom`, `targetHeadroom`, `agents` and `floor`;
@@ -395,6 +396,21 @@ not a promised recovery. Held originals are
 redelivered on their own schedule and select again without any model call,
 so the wait ends by itself; a slot still refusing is observed again by its
 next turn.
+
+**What the provider says.** The Agent SDK worker, the core's adapter,
+`pool-call` and the seat proxy hand the broker each reading as it came
+(Claude's whole `rate_limit_info`, or the status and headers of an answer), and
+`observe` alone decides what it means (`provider_reading`). It keeps the plan's
+windows, and three facts apart:
+
+| Fact | Said by | Effect |
+|---|---|---|
+| `refused` | the plan's status is `rejected` | out until the reset it names |
+| `permitted` | paid use, beyond the plan, may be used (`overageStatus`, `overage-status`) | none |
+| `consumed` | `isUsingOverage`, `overageInUse`, or a reading about `overage` | a `paid_use` entry of the journal |
+
+The broker's choice does not read paid use. The core's adapter keeps the rule it
+had for its own sessions: `isUsingOverage` takes the seat out.
 
 ### One gate for every move
 

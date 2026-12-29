@@ -23,7 +23,9 @@ Anthropic API. The response streams back unchanged.
   the broker's usage table, so every body's use counts in one ranking.
 - Each slot is tried at most once per request. A provider 401 marks the slot
   unusable for ten minutes; a 429 records its reset. When no slot can serve,
-  the body gets 529 overloaded_error, which Claude Code retries; a provider
+  the body gets 529 overloaded_error, which Claude Code retries, whenever one
+  was passed over for the moment only (an overload, a token being refreshed),
+  also beside a quota refusal; 429 with the reset where only time helps. A provider
   401 is never passed through (a placeholder login cannot sign in again).
 - Idle slots: nothing on the body refreshes a seat token. Each slot's token is
   refreshed by Claude Code running in that slot on the pool host; keep the
@@ -112,7 +114,6 @@ SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "host", "authorization", "x-api-key", "content-length",
        "accept-encoding"}
-WINDOW_PREFIX = {"5h": "five_hour", "7d": "seven_day", "7d_opus": "seven_day_opus", "7d_sonnet": "seven_day_sonnet"}
 # Skip a token only in its last minute; refresh-idle renews it from five minutes out.
 EXPIRY_MARGIN = 60
 LOGIN_BACKOFF = 600
@@ -368,40 +369,6 @@ def slot_token(directory, now=None):
     return oauth["accessToken"]
 
 
-def observations(headers):
-    """Unified rate-limit headers as broker observations (window, status, utilization, resetsAt)."""
-    found = {}
-    for key, value in headers:
-        match = re.fullmatch(r"anthropic-ratelimit-unified-([a-z0-9_]+)-(status|utilization|reset)", key.lower())
-        if not match or match.group(1) not in WINDOW_PREFIX:
-            continue
-        entry = found.setdefault(WINDOW_PREFIX[match.group(1)], {"window": WINDOW_PREFIX[match.group(1)]})
-        if match.group(2) == "status":
-            entry["status"] = value
-        elif match.group(2) == "utilization":
-            try:
-                entry["utilization"] = float(value)
-            except ValueError:
-                pass
-        else:
-            try:
-                entry["resetsAt"] = int(value)
-            except ValueError:
-                pass
-    return [entry for entry in found.values() if "status" in entry]
-
-
-def refusal_reset(headers):
-    for key, value in headers:
-        if key.lower() in ("anthropic-ratelimit-unified-reset", "retry-after"):
-            try:
-                number = int(value)
-            except ValueError:
-                continue
-            return number if number > 10 ** 9 else int(time.time()) + number
-    return None
-
-
 class LoginBackoff:
     """Slots whose login the provider refused (401): skipped briefly, never recorded as a limit."""
 
@@ -416,15 +383,6 @@ class LoginBackoff:
         now = time.time()
         with self.lock:
             return [slot for slot, until in self.until.items() if until > now]
-
-
-def quota_refusal(headers):
-    """A 429 is a quota limit only when the provider says the unified limit was rejected."""
-    for key, value in headers:
-        name = key.lower()
-        if name.startswith("anthropic-ratelimit-unified") and name.endswith("status") and value == "rejected":
-            return True
-    return False
 
 
 def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, backoff=None, human_signal="declared",
@@ -547,7 +505,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             key = body_name + ":" + session
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             headers["Accept-Encoding"] = "identity"
-            tried, skipped, limited = [], [], False
+            tried, skipped, limited, momentary = [], [], False, False
             pool = pooler.load_pool(pool_path)
             # The breaker guards native sessions' inference; token counting is free work.
             guard = session != "none" and self.path.split("?")[0] == "/v1/messages"
@@ -573,12 +531,13 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                 if lease.get("reason") == pooler.FAILOVER_REFUSED:
                     return self.failover_refused(lease)
                 if "slot" not in lease:
-                    if limited or not (tried or skipped):
+                    if (limited and not momentary) or not (tried or skipped):
                         return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
                     return self.refuse(529, "claude_subscription_pool_unavailable")
                 token = slot_token(lease["configurationDirectory"])
                 if token is None:
                     skipped.append(lease["slot"])  # being refreshed: this request only, the pin stays
+                    momentary = True
                     continue
                 headers["Authorization"] = "Bearer " + token
                 connection = (http.client.HTTPSConnection(upstream["host"], upstream["port"], timeout=900,
@@ -589,9 +548,8 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     connection.request(self.command, self.path, body=payload, headers=headers)
                     response = connection.getresponse()
                     received = response.getheaders()
-                    observed = observations(received)
-                    if observed:
-                        pooler.record_usage(pool, None, observed, directory=lease["configurationDirectory"])
+                    said = pooler.observe(pool, {"status": response.status, "headers": received},
+                                          directory=lease["configurationDirectory"])
                     refused = response.status in (401, 429)
                     log({"body": body_name, "slot": lease["slot"], "method": self.command,
                          "path": self.path.split("?")[0], "status": response.status, "retry": bool(tried),
@@ -602,17 +560,12 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                             backoff.mark(lease["slot"])
                             skipped.append(lease["slot"])
                             continue
-                        if not quota_refusal(received):
+                        if not said["refused"]:
                             # A transient 429 (overload, retry-after) is no limit: same slot, next time.
                             skipped.append(lease["slot"])
+                            momentary = True
                             continue
                         limited = True
-                        if not any(o["status"] == "rejected" for o in observed):
-                            reset = refusal_reset(received)
-                            if reset:
-                                pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
-                                                                  "resetsAt": reset}],
-                                                    directory=lease["configurationDirectory"])
                         tried.append(lease["slot"])
                         continue
                     self.headers_sent = True

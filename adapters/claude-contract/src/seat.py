@@ -146,8 +146,8 @@ def main():
     pool = broker.load_pool(sys.argv[2])
     request = json.load(sys.stdin)
     # What the provider said of a seat counts for both engines, before any choice.
-    if request["windows"]:
-        broker.record_usage(pool, None, request["windows"], directory=request["directory"])
+    for reading in request["readings"]:
+        broker.observe(pool, reading, directory=request["directory"])
     recorded = [out["account"] for out in request["out"] if exclude(broker, pool, **out)]
     taken = take(broker, pool, **request["take"]) if request["take"] else {}
     print(json.dumps({**taken, "windows": windows(broker, pool, taken), "recorded": recorded}))
