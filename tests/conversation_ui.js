@@ -8,7 +8,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   const artifactPayload=options.artifactBytes||"Actual fixture file",artifactMime=options.artifactMime||"application/octet-stream";
   const optionsForFixture=options;const streamedTransports=[];const budgetControlReceipts=new Map();
   const nodes = new Map(), requests = [], audioCalls=[], sourceOverrides=new Map();
-  const copied=[],recoveryPosts=[],statusReads=[],mediaActions=new Map();const mediaSession={setActionHandler:(name,fn)=>mediaActions.set(name,fn)};
+  const copied=[],fileReads=[],recoveryPosts=[],statusReads=[],mediaActions=new Map();const mediaSession={setActionHandler:(name,fn)=>mediaActions.set(name,fn)};
   const gaps=new Map(),documentEvents=new Map(),windowEvents=new Map();
   const subscribe=(events,name,fn)=>events.set(name,[...(events.get(name)||[]),fn]);
   const clock={pending:()=>[...gaps.values()].map(t=>t.ms),fire(ms){
@@ -46,7 +46,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     };
   }
   const document = {
-    documentElement:{lang:options.language||"en"}, hidden: false, body: element(), addEventListener(name,fn) {subscribe(documentEvents,name,fn);}, createElement: element,
+    documentElement:{dataset:{},lang:options.language||"en"}, hidden: false, body: element(), addEventListener(name,fn) {subscribe(documentEvents,name,fn);}, createElement: element,
     querySelector(selector) {
       if (!nodes.has(selector)) nodes.set(selector, element());
       return nodes.get(selector);
@@ -58,7 +58,13 @@ function boot(readOnly=false,standalone=false,options={}) {
     revision:`revision-${n}`, text_sha256:`sha-${n}`, preview:`Reply ${n}`,...sourceOverrides.get(n)});
   const originals = new Map(), telegramOriginals = new Map(), nativeRequests = new Map(), humanTasks=new Map(), nativePosts = [],taskPosts=[];
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
+  // options.hold keeps each request that matches unanswered: its end is the test's.
+  const heldRequest=route=>options.hold?.match.test(route)&&new Promise((resolve,reject)=>options.hold.calls.push({resolve,reject}));
   const api = async (route, body) => {
+    const kept=heldRequest(route);if(kept)await kept;
+    const whole=/^gateway\/v1\/stream\/(\d+)\/text$/.exec(route);
+    if(whole&&options.wholeHeld)return new Promise((resolve,reject)=>options.wholeHeld.push({reject,resolve:()=>resolve({schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText})}));
+    if(whole){if(options.wholeStatus)throw Object.assign(Error('Synthetic'),{status:options.wholeStatus});return {schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText};}
     const url = new URL(route, "https://fixture.invalid/");
     // Original list/submit/receipt/trace use Gateway client API v1 only.
     assert(!/^\/interaction\/inputs(?:\/[^/]+(?:\/trace)?)?$/.test(url.pathname),'Legacy original route '+url.pathname);
@@ -184,7 +190,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       .filter(n => direction === "after" ? n > cursor : !cursor || n < cursor);
     if (direction === "before") numbers.reverse();
     const selected = numbers.slice(0, 8);
-    return {binding:"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',can_openai_conversation:options.openaiConversation===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.openaiDefault?false:options.progressive===true,previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
+    return {binding:options.binding||"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',can_openai_conversation:options.openaiConversation===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.openaiDefault?false:options.progressive===true,previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,can_open_stream_files:options.streamFiles===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
       items:selected.map(source), cursor:{delivery:0,native:selected.at(-1) || cursor},
       newest:{delivery:0,native:Math.max(0,...selected)}, more:numbers.length > 8};
   };
@@ -192,6 +198,8 @@ function boot(readOnly=false,standalone=false,options={}) {
     location:{href:"https://fixture.invalid/?view=conversation"}, history:{replaceState() {}},
     URL, URLSearchParams, Event, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
     fetch:(_route, options) => {
+      const kept=heldRequest(_route);if(kept)return kept;
+      if(_route.startsWith('api/gateway/v1/stream/')){fileReads.push(_route);return Promise.resolve(optionsForFixture.fileStatus?new Response('{}',{status:optionsForFixture.fileStatus}):new Response(artifactPayload));}
       if(_route.startsWith('api/interaction/artifacts/'))return Promise.resolve(new Response(artifactPayload,{headers:{'Content-Type':artifactMime,'X-Artifact-Sha256':require('node:crypto').createHash('sha256').update(artifactPayload).digest('hex')}}));
       audioCalls.push(JSON.parse(options.body));
       optionsForFixture.preparationSignals?.push(options.signal);
@@ -224,6 +232,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   });
   vm.runInContext(fs.readFileSync("dashboard/web/requests.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/gateway-client.js", "utf8"), context);
+  vm.runInContext(fs.readFileSync("dashboard/web/integrator-stream.js", "utf8"), context);
   vm.runInContext(fs.readFileSync("dashboard/web/microphone.js", "utf8"), context);
   if(options.capture)context.window.VoiceInput={mount(value){capture=value;return {configure(...args){microphoneConfigs.push(args);},reset(){},deactivate(){},observe(){},pauseEditing:()=>{continuousCalls.push(['edit-pause']);return true;},editDraft:text=>continuousCalls.push(['edit-draft',text]),ownsSend:()=>!!options.ownsVoice,submit:()=>options.voiceSubmit?.(),canStartContinuous:()=>true,canStartNative:()=>true,continuousOwner:v=>continuousCalls.push(['owner',v]),retainContinuous:v=>{continuousCalls.push(['retain',v]);return v;},commitContinuous:v=>{continuousCalls.push(['commit',v]);return v;},reviewContinuous:v=>continuousCalls.push(['review',v]),hold:()=>continuousCalls.push(['ordinary-hold']),startConversation:()=>continuousCalls.push(['ordinary-start'])};}};
   if(options.continuous){
@@ -313,7 +322,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert(!nodes.has("#conversation-sound-toggle"));
   }
   ui.authenticated();
-  return {ui, copied,statusReads, nodes, requests, originals,replyTexts,partReads,humanTasks,streamedTransports,
+  return {ui, copied,fileReads,statusReads, nodes, requests, originals,replyTexts,partReads,humanTasks,streamedTransports,
     continuous:()=>({hooks:continuousHooks,mode:continuousMode,session:continuousSession,calls:continuousCalls}),native:()=>({hooks:nativeHooks,session:nativeSession}),microphoneTranscript:value=>capture.onTranscript(value),microphoneState:(value,detail)=>capture.onActivity(value,detail),
     rangeGeometry(fn){context.document.createRange=fn;},
     reducedMotion(value){context.window.matchMedia=()=>({matches:value});},
@@ -1665,7 +1674,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   });
   await telegramChat.ui.refresh();
   assert.equal(telegramLane.children.length,telegramCount);
-  assert.equal(telegramBubble.children[2].textContent,'Claude Code reached its usage limit. Your message is saved.');
+  assert.equal(telegramBubble.children[2].textContent,'Claude Code reached a limit. Your message is saved.');
   // Without a route it says a hold or a doubt, and otherwise nothing. What an
   // earlier read said does not stay.
   const {portable_phase:_,subscription_limit:_limit,...unrouted}=telegramChat.telegramOriginals.get('telegram:42');
@@ -1691,7 +1700,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.match(untakenStatus('untaken-'+phase,phase),/Your message is saved, but it is not sent by itself\. Send it again\./);
   }
   const untakenLimit=untakenStatus('untaken-limit','claude_rejected',{window:null,resets_at:null});
-  assert.match(untakenLimit,/reached its usage limit\. Your message is saved, but it may not be sent by itself\. Check for a reply here before sending it again\./);
+  assert.match(untakenLimit,/reached a limit\. Your message is saved, but it may not be sent by itself\. Check for a reply here before sending it again\./);
   assert.doesNotMatch(untakenStatus('untaken-limit','claude_replied'),/before sending it again|Send it again/);
   assert(untaken.requests.every(r=>r.body===undefined),'Showing it sends nothing');untaken.ui.stop();
 
@@ -1711,7 +1720,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.deepEqual(drawn().map(([key,,receipt,status])=>[key,receipt,status]),[['stream:1','done',''],['input:telegram:50','working',''],['stream:3',undefined,''],['stream:4',undefined,'']]);
     const shown=key=>lane.children.find(box=>(box.dataset.event??box.dataset.timelineKey)===key);
     assert.deepEqual(['stream:1','stream:3'].map(key=>[shown(key).children[0].textContent,shown(key).children[1].textContent]),[['You','Without its card'],['Conversation','Answered in Telegram']]);
-    assert(shown('stream:4').children.some(child=>child.textContent==='This answer is cut here. The rest cannot be read here yet.'));
+    assert(shown('stream:4').children.some(child=>child.textContent==='This answer is cut here.'));
     // Its own answer settles it, and a doubt of the new core is told on the card.
     options.workspace.hooks.onEntry([older,{...asked,receipt:'done'},answer,long]);
     assert.equal(shown('input:telegram:50').dataset.receipt,'done');assert.equal(lane.children.filter(box=>box.dataset.event==='stream:3').length,1);
@@ -1748,6 +1757,113 @@ function boot(readOnly=false,standalone=false,options={}) {
     options.workspace.hooks.onEntry([both,answer]);assert.equal(shown('stream:300'),undefined);assert(shown('stream:3'));
     options.workspace.hooks.onEntry([]);assert.deepEqual(drawn().map(row=>row[0]),['input:telegram:49','input:telegram:50']);
     general.ui.stop();
+  }
+  {
+    // What the new core wrote in the general conversation: its files are opened,
+    // a cut answer is read whole, and what was said is heard from its own event.
+    const body='Actual fixture file',sha=require('node:crypto').createHash('sha256').update(body).digest('hex'),whole='L'.repeat(4000)+' and its end';
+    const options={streamFiles:true,wholeText:whole,workspace:{refresh(){},reset(){},syncAudio(){},pinState(){},capture(){},syncListen(){},audioScope(){}}},g=boot(false,true,options);
+    g.audio(true);await g.ui.refresh();
+    const at=second=>`2024-01-01T00:02:0${second}.000Z`,lane=g.nodes.get('#conversation-timeline');
+    const file={name:'plan.txt',media_type:'text/plain',bytes:body.length,sha256:sha},huge={...file,name:'huge.bin',bytes:50_000_001,sha256:'b'.repeat(64)};
+    const items=[{id:'stream:5',seq:5,role:'user',text:'',timestamp:at(1),files:[file]},
+      {id:'stream:6',seq:6,role:'assistant',text:whole.slice(0,4000),timestamp:at(2),cut:true,spoken:true},
+      {id:'stream:7',seq:7,role:'assistant',text:'',timestamp:at(3),files:[file,huge]},{id:'stream:8',seq:8,role:'assistant',text:'A notice',timestamp:at(4)}];
+    options.workspace.hooks.onEntry(items);
+    const shown=id=>lane.children.find(box=>box.dataset.event===id),deep=(box,test)=>{const found=[];const visit=node=>{if(test(node))found.push(node);(node.children||[]).forEach(visit);};visit(box);return found;};
+    const rowsOf=id=>deep(shown(id),node=>node.className==='artifact-file').map(row=>[row.children[0].textContent,row.children[0].disabled,row.children[1].textContent]);
+    assert.deepEqual(rowsOf('stream:5'),[['↓ plan.txt',false,'1 KB']]);
+    assert.deepEqual(rowsOf('stream:7'),[['↓ plan.txt',false,'1 KB'],['↓ huge.bin',true,'Too large to open here']]);
+    const press=id=>deep(shown(id),node=>node.className==='artifact-file')[0].children[0].handlers.click();
+    await press('stream:7');
+    assert.deepEqual([g.fileReads,rowsOf('stream:7')[0][2],rowsOf('stream:5')[0][2]],[[`api/gateway/v1/stream/7/files/${sha}`],'Download ready','1 KB']);
+    for(const [status,says] of [[410,'This file is no longer kept.'],[503,'The file could not be read now. Try again.']]){
+      options.fileStatus=status;await press('stream:5');assert.equal(rowsOf('stream:5')[0][2],says);
+    }
+    options.fileStatus=undefined;
+    const button=(id,text)=>deep(shown(id),node=>node.textContent===text&&!node.children?.length)[0];
+    assert.deepEqual(['stream:5','stream:7','stream:8'].map(id=>[!!button(id,'Listen'),!!button(id,'Copy')]),[[false,false],[false,false],[false,true]]);
+    options.wholeStatus=410;await button('stream:6','Continue reading').handlers.click();
+    assert(button('stream:6','This answer is cut here. The rest cannot be read here yet.'));
+    options.wholeStatus=undefined;await button('stream:6','Copy').handlers.click();assert.equal(g.copied.at(-1),whole,'What is copied is whole');
+    g.replyTexts.set('stream:6',whole);await button('stream:6','Listen').handlers.click();
+    for(let n=0;n<200&&!g.audioCalls.length;n++)await new Promise(setImmediate);
+    assert.deepEqual([g.audioCalls[0].source,g.audioCalls[0].revision],['stream:6',require('node:crypto').createHash('sha256').update(whole).digest('hex')]);
+    await button('stream:6','Continue reading').handlers.click();assert.equal(shown('stream:6').children[1].textContent,whole);
+    // One that has its own card is opened there, once.
+    const own=lane.children.findLast(box=>/^native:/.test(box.dataset.sourceId)),both={...items[2],id:'stream:9',seq:9,native_item:'newcore:1:1:d-9'};
+    g.overrideSource(Number(own.dataset.sourceId.slice(7)),{native_item:'newcore:1:1:d-9'});await g.ui.refresh();
+    for(let n=0;n<2;n++)options.workspace.hooks.onEntry([...items,both]);
+    assert.equal(shown('stream:9'),undefined);
+    const inCard=()=>deep(own,node=>node.className==='artifact-file');
+    assert.equal(inCard().length,2);await inCard()[0].children[0].handlers.click();
+    assert.deepEqual([g.fileReads.at(-1),inCard()[0].children[1].textContent],[`api/gateway/v1/stream/9/files/${sha}`,'Download ready']);
+    // Without the permission they are named, and cannot be opened.
+    options.streamFiles=false;await g.ui.refresh();
+    assert.deepEqual(rowsOf('stream:5'),[['↓ plan.txt',true,'Files cannot be opened on this device']]);
+    options.workspace.hooks.onEntry([]);assert.equal(shown('stream:6'),undefined);
+    g.ui.stop();
+    // A read of the conversation that was here says nothing to the one that is here now.
+    const refusal=status=>Object.assign(Error('Synthetic'),{status});
+    for(const text of ['Continue reading','Listen'])for(const end of [one=>one.reject(refusal(403)),one=>one.reject(refusal(401)),one=>one.resolve(),null]){
+      options.binding='fixture';options.wholeHeld=[];const h=boot(false,true,options),timeline=h.nodes.get('#conversation-timeline'),there=id=>timeline.children.find(box=>box.dataset.event===id);
+      h.audio(true);h.replyTexts.set('stream:6',whole);await h.ui.refresh();options.workspace.hooks.onEntry(items);
+      const pressed=deep(there('stream:6'),node=>node.textContent===text&&!node.children?.length)[0].handlers.click();
+      for(let n=0;n<20;n++)await new Promise(setImmediate);assert.equal(options.wholeHeld.length,1);
+      if(!end){ // The same conversation: the refusal stands.
+        options.wholeHeld[0].reject(refusal(401));await pressed;assert.equal(there('stream:8'),undefined);h.ui.stop();continue;
+      }
+      options.binding='another';await h.ui.refresh();options.workspace.hooks.onEntry([items[3]]);assert(there('stream:8'));
+      end(options.wholeHeld[0]);await pressed;for(let n=0;n<50;n++)await new Promise(setImmediate);
+      assert(there('stream:8'),'What is shown now stays');assert.equal(h.audioCalls.length,0,'And nothing of before is heard');
+      h.ui.stop();
+    }
+    options.binding=options.wholeHeld=undefined;options.streamFiles=true;
+    // The same of every other read that can close the view: what a view began
+    // says nothing to a later one, also of the same conversation (A, B, A).
+    const wait=async()=>{for(let n=0;n<40;n++)await new Promise(setImmediate);};
+    const away=async h=>{options.binding='another';await h.ui.refresh();options.binding='fixture';await h.ui.refresh();};
+    const signed=async h=>{h.ui.unauthenticated();h.ui.authenticated();};
+    const many=Array.from({length:60},(_,n)=>({id:`stream:${100+n}`,seq:100+n,role:'assistant',text:`Later ${n}`,timestamp:at(5)}));
+    const plan=h=>deep(h.nodes.get('#conversation-timeline').children.find(box=>box.dataset.event==='stream:7'),node=>node.className==='artifact-file')[0].children[0].handlers.click();
+    const asked={id:'11111111-1111-4111-8111-111111111111',binding:'fixture',text:'Complete original',longTrace:true,sequence:1,phase:'accepted',visual:{width:1,height:1}};
+    const card=h=>h.nodes.get('#conversation-inputs').children[0];
+    const reads=[
+      ['a file',/^api\/gateway\/v1\/stream\/7\/files/,plan,[away,signed]],
+      ['a file whose message left the page',/^api\/gateway\/v1\/stream\/7\/files/,plan,[async()=>options.workspace.hooks.onEntry([...items,...many])]],
+      ['the voice history',/^interaction\/foreground/,async h=>{void h.ui.refresh();},[away,signed]],
+      ['Telegram',/^interaction\/telegram-inputs/,async h=>{void h.ui.refresh();},[signed]],
+      ['the round',/^interaction\?/,async h=>{void h.ui.refresh();},[signed]],
+      ['a selected image',/^api\/interaction\/inputs\/.*\/image/,h=>card(h).children[4].handlers.click(),[away,signed],false],
+      ['a saved text',/\/trace\/original\?/,async h=>{const path=card(h).children[6];path.open=true;await path.children[3].handlers.click();
+        void path.children[2].children[0].children[2].handlers.click();},[away,signed],false]];
+    for(const [name,match,press,leaves,standalone=true] of reads)for(const leave of [...leaves,null]){
+      options.binding='fixture';options.hold=undefined;const h=boot(false,standalone,options);
+      if(!standalone)h.originals.set(asked.id,{...asked});
+      await h.ui.refresh();if(standalone)options.workspace.hooks.onEntry(items);
+      const lane=h.nodes.get(standalone?'#conversation-timeline':'#conversation-answers');
+      const hold=options.hold={match,calls:[]};void press(h);await wait();assert.equal(hold.calls.length,1,name);
+      options.hold=undefined;const [old]=hold.calls;
+      if(leave){await leave(h);await wait();}
+      if(standalone&&!name.includes('left'))options.workspace.hooks.onEntry(items);else if(leave===signed)await h.ui.refresh();
+      const before=lane.children.length;assert(before>0,name);
+      if(match.source.startsWith('^api'))old.resolve(new Response('{}',{status:401}));else old.reject(refusal(401));
+      await wait();
+      if(leave)assert.equal(lane.children.length,before,`${name}: what is shown now stays`);
+      else assert.equal(lane.children.length,0,`${name}: in its own view the refusal stands`);
+      h.ui.stop();
+    }
+    // Scrolled away, a download still ends; and one of another view leaves nothing pending.
+    {
+      options.binding='fixture';const h=boot(false,true,options),status=()=>deep(h.nodes.get('#conversation-timeline').children.find(box=>box.dataset.event==='stream:7'),node=>node.className==='artifact-file')[0].children.map(node=>node.textContent);
+      await h.ui.refresh();options.workspace.hooks.onEntry(items);
+      let hold=options.hold={match:/files/,calls:[]};const first=plan(h);await wait();options.workspace.hooks.onEntry([...items,...many]);
+      hold.calls[0].resolve(new Response(body));await first;options.workspace.hooks.onEntry(items);assert.equal(status()[1],'Download ready');
+      hold=options.hold={match:/files/,calls:[]};void plan(h);await wait();options.hold=undefined;await away(h);options.workspace.hooks.onEntry(items);
+      assert.equal(status()[1],'1 KB');await plan(h);assert.equal(status()[1],'Download ready','It can be asked again at once');
+      hold.calls[0].resolve(new Response('{}',{status:401}));await wait();assert.equal(status()[1],'Download ready');h.ui.stop();
+    }
+    options.binding=undefined;
   }
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
@@ -2519,7 +2635,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     };
     assert.deepEqual(Object.keys(said).slice(0,-1).sort(),[...STATUSES].sort());
     const waiting=["queued","submitting","steering"],undelivered=["retained_unsent","uncertain","rejected"];
-    const phases=STATUSES.slice(3),limit={window:null,resets_at:null},limited=/reached its usage limit/;
+    const phases=STATUSES.slice(3),limit={window:null,resets_at:null},limited=/reached a limit/;
     for(const [word,[route,telegram]] of Object.entries(said))for(const phase of phases){
       const why=`${word} against ${phase}`,shown={},ui=boot(false,true,{companion:shown}),panel=boot(),stands={status:word,local_turn:null};
       const original={id:"placed",text:"Placed",sequence:1,phase:"routed",stands,binding:"fixture",recoveries:[{instruction:"i-placed",label:"Alpha"}],

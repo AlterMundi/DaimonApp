@@ -67,7 +67,9 @@
               "original.receipt",
               "original.trace",
               "original.updates",
-              "stream.events"
+              "stream.events",
+              "event.text",
+              "file.read"
             ]
           },
           "additionalProperties": {
@@ -441,6 +443,28 @@
       ],
       "additionalProperties": false
     },
+    "eventText": {
+      "description": "Result of event.text: the whole text of one event of the paired owner's stream.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-stream/v1"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "seq",
+        "text"
+      ],
+      "additionalProperties": false
+    },
     "streamPage": {
       "description": "Result of stream.events: one page of the paired owner's integrator stream, oldest first. Gateway records every original, reply and status of every topic at ingest time; SQLite triggers on the source tables are its only writer. Resume with after; a read with before (0: the newest) returns the latest events before that sequence, still oldest first, with before and earlier. topic is the owner's topic identity when the event's session is one of the owner's bindings. An event is an observation of a recorded row, not proof of delivery or completion.",
       "type": "object",
@@ -498,6 +522,44 @@
                 "maxLength": 4000
               },
               "doc": {
+                "description": "What the source says of the event. Additive: files names what came with it; file.read gives the bytes while they are kept. cut says that text is only the beginning, and chars how many characters the whole has; event.text gives it.",
+                "properties": {
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "media_type": {
+                          "type": "string"
+                        },
+                        "bytes": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "sha256": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "media_type",
+                        "bytes",
+                        "sha256"
+                      ]
+                    }
+                  },
+                  "cut": {
+                    "const": true
+                  },
+                  "chars": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
                 "type": [
                   "object",
                   "null"

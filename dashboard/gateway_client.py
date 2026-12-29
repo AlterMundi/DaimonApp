@@ -32,6 +32,8 @@ OPERATIONS = {
     "original.trace": ("GET", "/api/gateway/v1/originals/{original}/trace", ORIGINAL_SAMPLE + "/trace"),
     "original.updates": ("GET", "/api/gateway/v1/originals/{original}/updates", ORIGINAL_SAMPLE + "/updates"),
     "stream.events": ("GET", "/api/gateway/v1/stream", "/api/gateway/v1/stream"),
+    "event.text": ("GET", "/api/gateway/v1/stream/{seq}/text", "/api/gateway/v1/stream/1/text"),
+    "file.read": ("GET", "/api/gateway/v1/stream/{seq}/files/{sha256}", "/api/gateway/v1/stream/1/files/" + "0" * 64),
 }
 HOME_OPERATIONS = {
     "home.read": ("GET", "/api/gateway/v1/topics/{topic}/home"),

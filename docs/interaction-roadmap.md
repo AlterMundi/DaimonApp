@@ -5,6 +5,19 @@ implemented. Human selection, 2026-10-26: move from the accepted single-chat bas
 to genuinely continuous voice, responsive foreground dialogue and the necessary
 parallel-work attention coordination as one coherent delivery.
 
+## The native DaimonApp — 29 December 2026
+
+**The native DaimonApp** (Nicolás, 29 December 2026). Order: one client
+contract with the Gateway for Telegram, the app and any later client (#1787);
+the app on the tribe's stack, a Rust core where every action is a command and
+an MCP tool, with one A2UI interface (#1788); continuous voice; Android, iPhone
+and the final move from the web. It runs beside the migration and never holds a
+release, a repair or a move. Design starts now; code starts once the two next
+core releases are installed on Ítaca. Each step names what it reuses before it
+adds anything. The current web client gets repairs and what a mandatory
+catalogue row asks for, nothing new. The move from the web retires the web
+client in the same change.
+
 ## One release for every Topic —25December2026
 
 The Topics of the new core are updated together: one pointer names the release

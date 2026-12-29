@@ -345,7 +345,8 @@ K120 Antigravity over its SDK: a run that fails while a task is behind, with its
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
-usage: kit_checks.py TARGET_DIR
+usage: [KIT_CHECK=K1] [KIT_PART=1/2] kit_checks.py TARGET_DIR
+KIT_PART runs one of so many parts: each check is in exactly one of them.
 """
 import concurrent.futures
 import contextlib
@@ -6154,7 +6155,9 @@ def k116():
 
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
-    for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
+    part, parts = (int(n) for n in os.environ.get('KIT_PART', '1/1').split('/'))
+    assert 1 <= part <= parts, 'KIT_PART is N/OF'
+    for at, (name, fn) in enumerate([('K1 a second worker waits for the owner before taking its hooks', k1),
                      ('K2 a journal write failure before sending exposes nothing', k2),
                      ('K2 a journal write failure before a continuation exposes nothing', k2_continuation),
                      ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3),
@@ -6332,8 +6335,8 @@ def main():
                        for r, x in (('claude-sdk', ()), ('claude-agent-sdk', ()),
                                     ('claude-sdk', ('--option', 'auto-memory=off')),
                                     ('claude-agent-sdk', ('--option', 'auto-memory=off')),
-                                    ('codex', ()), ('codex', ('--option', 'sandbox=workspace-write'))))]:
-        if not name.startswith(only):
+                                    ('codex', ()), ('codex', ('--option', 'sandbox=workspace-write'))))]):
+        if at % parts != part - 1 or not name.startswith(only):
             continue
         try:
             fn()

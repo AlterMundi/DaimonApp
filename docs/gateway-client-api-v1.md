@@ -46,6 +46,8 @@ takes effect at once.
 | `original.trace` | `GET /api/gateway/v1/originals/{original}/trace` | saved routing observation |
 | `original.updates` | `GET /api/gateway/v1/originals/{original}/updates` | native items of the original's local turn |
 | `stream.events` | `GET /api/gateway/v1/stream?after=SEQ` | the paired owner's [integrator stream](#integrator-stream) |
+| `event.text` | `GET /api/gateway/v1/stream/{seq}/text` | the whole text of one event of it |
+| `file.read` | `GET /api/gateway/v1/stream/{seq}/files/{sha256}` | the bytes of one file of an event |
 | `home.read` | `GET /api/gateway/v1/topics/{topic}/home` | scoped Home publisher |
 | `home.publish` | `POST /api/gateway/v1/topics/{topic}/home/publications` | scoped Home publisher |
 | `home.set-visibility` | `POST /api/gateway/v1/topics/{topic}/home/visibility` | scoped Home publisher |
@@ -329,6 +331,25 @@ topic identity when the event's session is one of the owner's bindings. It has
 the permission of `original.list` and reads the journal read-only. The owner
 socket also serves `input stream SEQ` (forward only).
 
+**Whole texts and files** (events of the new core). `text` keeps at most 4000
+characters. `doc.cut: true` says that it is only the beginning, and `doc.chars`
+how many characters the whole has; the page of events never carries the whole.
+`event.text` returns it (`eventText`: `{schema, seq, text}`), from the column
+`whole` of the event's row, also for what was asked in the app. `doc.files` names what came with a message or an answer,
+`[{name, media_type, bytes, sha256}]`, and `file.read` gives the bytes of one of
+them, as `application/octet-stream`. Both read an event of the paired owner only
+(404 otherwise); `event.text` has the permission of `stream.events`, and
+`file.read` needs also the permission of the daimon's files (`artifact_access` of
+a device). The bytes are kept beside the store of the engine flag for 30 days
+and up to 5 GB for each host, the oldest going first, never one that a delivery
+still owes nor one staged in the last hour (the 5 GB are what each hourly sweep
+goes back to, not a ceiling at every moment); a file over 50 MB is only named. 410 says that they are not kept, and
+503 to ask again: the event still has the name and the size. An event that an
+earlier release wrote has no `files`, and its `cut` is not said: `event.text`
+gives the whole text of a full one once its entry started with this release, and
+410 before. `by_hand` (`settled`, `dismissed`) in a status says that a person
+decided how a delivery whose acknowledgement was lost ended.
+
 ### Topic view: a filter over the stream
 
 The topic-selected view of the web Conversation is a client-side filter over
@@ -373,8 +394,17 @@ memory, and reads only what is missing of what is seen.
   characters) and the reply to the latest request question resolve the
   message in the per-topic history (`interaction/sessions/{id}`) only when
   pressed, and then use its existing part reads and Listen source. That
-  history does not have what the new core wrote: a message of it that fills the
-  4000 characters says that it is cut, and offers no Continue reading.
+  history does not have what the new core wrote, so its own event is read: a
+  message that is cut says so, and Continue reading, Copy and Listen use
+  `event.text`; Listen names it `stream:SEQ`, with the SHA-256 of the whole
+  visible text as its revision, under the session-workspace grant. If the rest
+  is not there yet (410), the page says that too. The integrating
+  conversation's timeline does the same.
+- **Files.** The `doc.files` of a message are listed below it and opened with
+  `file.read`, checked against their digest before they are saved or shown. A
+  message with files and no text is a message. `can_open_stream_files` in the
+  presentation says whether this credential may open them; without it, and
+  above 50 MB, they are only named.
 - **What opens.** A topic opens when it has a destination or when the stream has
   a message of it that the page shows, also one born in the new core, which has no
   per-topic history; without a destination it is read only. Its last activity,
@@ -422,6 +452,8 @@ access decision; the publisher only selects the actor and destination.
 
 1. The paired human (owner) enrolls a grant for one current topic:
    `python -m dashboard.home_publisher --config CONFIG enroll TOPIC OUTPUT`.
+   `enroll-all CHAT DIR` gives one with no end to every topic of that chat that has none
+   that works, at `DIR/THREAD.json`: run before the opener looks, it makes every topic be born with it.
    Enrollment refuses a topic that is not the paired human's current binding.
    The credential file names the topic and a `HomePublisher` authorization.
    It has no end: it stands until `revoke GRANT_ID` removes it (`--seconds`

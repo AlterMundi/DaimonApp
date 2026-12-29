@@ -224,18 +224,22 @@ class StreamLook:
     newest stream event. One connection, used by one thread at a time."""
 
     def __init__(self, path, human):
-        self.path, self.human, self.db, self.opened = path, human, None, 0
+        self.path, self.human, self.db, self.opened, self.file = path, human, None, 0, None
 
     def __call__(self):
         """The visible commits (they only compare with those of the same connection) and the newest sequence."""
         try:
+            at = os.stat(self.path)
+            if self.file != (at.st_dev, at.st_ino):  # The store was replaced: an open connection keeps the old one.
+                self.close()
             if self.db is None:
+                self.file = (at.st_dev, at.st_ino)
                 self.db = sqlite3.connect(Path(self.path).resolve().as_uri() + '?mode=ro', uri=True, check_same_thread=False)
                 self.opened += 1
             (commits,), = self.db.execute('PRAGMA data_version').fetchall()
             (newest,), = self.db.execute('SELECT MAX(seq) FROM integrator_stream WHERE human_id=?', (self.human,)).fetchall()
             return (self.opened, commits), newest
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             self.close()
             raise
 
@@ -797,7 +801,7 @@ class Provider:
 
     def presentation_part(self, source, revision, offset):
         import re
-        if (not isinstance(source, str) or not re.fullmatch(r'(?:(?:delivery|input|matrix|matrix-inbox|matrix-response|matrix-publication):[a-f0-9-]{36}|native:[1-9][0-9]{0,18}|request:[a-f0-9]{32}|session-message:[a-f0-9]{24}:[0-9]{1,19}:[a-f0-9]{32}|live:[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,128}:[0-9]{1,5}:[0-9]{1,5}:[a-f0-9]{64})', source)
+        if (not isinstance(source, str) or not re.fullmatch(r'(?:(?:delivery|input|matrix|matrix-inbox|matrix-response|matrix-publication):[a-f0-9-]{36}|native:[1-9][0-9]{0,18}|request:[a-f0-9]{32}|stream:[1-9][0-9]{0,18}|session-message:[a-f0-9]{24}:[0-9]{1,19}:[a-f0-9]{32}|live:[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,128}:[0-9]{1,5}:[0-9]{1,5}:[a-f0-9]{64})', source)
                 or not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{64}', revision)
                 or type(offset) is not int or not 0 <= offset <= 10**9):
             raise ValueError('Invalid presentation selection')
@@ -805,6 +809,8 @@ class Provider:
             return self.presentation(f'presentation speech {source} {revision} {offset}')
         if source.startswith('session-message:'):
             return self.session_message_part(source, revision, offset)
+        if source.startswith('stream:'):
+            return self.stream_message_part(source, revision, offset)
         if source.startswith('input:'):
             value = self.presentation(f'input status {self.input_id(source[6:])}')
             view = self.clarification_source(value)
@@ -1119,7 +1125,7 @@ class Provider:
         try:
             for session in sessions:
                 at = db.execute(f"""SELECT MAX(at) FROM (SELECT at FROM integrator_stream
-                    WHERE human_id=? AND session_id=? AND trim(coalesce(text,''))<>'' AND CASE kind
+                    WHERE human_id=? AND session_id=? AND (trim(coalesce(text,''))<>'' OR json_array_length(doc,'$.files')>0) AND CASE kind
                         WHEN 'original' THEN json_extract(doc,'$.role') IN ('human','peer')
                         WHEN 'reply' THEN coalesce(json_extract(doc,'$.internal'),0)=0
                         ELSE source='topic_publications' AND json_extract(doc,'$.kind') IN ({','.join('?' * len(self.SHOWN_HANDOFFS))}) END
@@ -1200,6 +1206,76 @@ class Provider:
                     **({} if topic is None else {'topic': topic})}
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
+
+    def stream_event(self, seq, db):
+        """One event of the paired owner's stream; the permission is that of stream.events."""
+        if type(seq) is not int or not 0 < seq <= 2**63 - 1:
+            raise ValueError('Invalid stream event')
+        if not self.authorized(self.human):
+            raise ProviderUnavailable('Integrator stream is not available for this account')
+        row = db.execute('SELECT * FROM integrator_stream WHERE seq=? AND human_id=?', (seq, self.human)).fetchone()
+        if row is None:
+            raise ValueError('No such stream event')
+        try:
+            doc = json.loads(row['doc'] or '{}')
+        except ValueError:
+            doc = None
+        return dict(row), doc if isinstance(doc, dict) else {}
+
+    def stream_text(self, seq):
+        """event.text: the whole text of one event, which its page may cut."""
+        with closing(readonly(self.receiver['db_path'])) as db:
+            row, doc = self.stream_event(seq, db)
+            text, whole = row['text'] or '', row.get('whole')
+            if whole is None and (doc.get('cut') or len(text) >= 4000):
+                raise LookupError('The whole text is not here')
+        return {'schema': self.STREAM, 'seq': seq, 'text': text if whole is None else whole}
+
+    MAX_STREAM_FILE = 50_000_000  # As the core's own bound of a file that it sends.
+
+    def stream_message_part(self, source, revision, offset):
+        """One spoken window of a reply of the new core, from its own event.
+
+        The revision is the digest of the whole visible text, so a reply that
+        changed is not heard as the one that was selected. As with
+        session_message_part, HTTP requires the session-workspace grant.
+        """
+        from .session_view import _conversation_answer
+        seq = int(source[len('stream:'):])
+        try:
+            with closing(readonly(self.receiver['db_path'])) as db:
+                row, doc = self.stream_event(seq, db)
+            if row['kind'] != 'reply' or row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress'):
+                raise ProviderUnavailable('Selected reply has nothing to hear')
+            text = _conversation_answer(self.stream_text(seq)['text'])
+        except (LookupError, sqlite3.Error):
+            raise ProviderUnavailable('Selected reply is unavailable') from None
+        if hashlib.sha256(text.encode()).hexdigest() != revision or offset >= len(text):
+            raise ProviderUnavailable('Selected reply changed')
+        chat, _, thread = row['source_key'].split('/')[1].rpartition(':')
+        chat, thread = int(chat), int(thread) if thread else None
+        title = next((r['session_title'] for r in self.bindings() if (r['chat_id'], r['thread_id']) == (chat, thread)), None)
+        said = text[offset:offset + 1600]
+        end = offset + len(said)
+        return {'schema': 'telecodex.presentation-part/v1', 'id': source, 'revision': revision,
+            'kind': 'session_message', 'label': str(title or 'Conversation')[:200],
+            'entry_binding': [self.human, {'chat_id': chat, 'thread_id': thread}, row['session_id'], revision],
+            'text': said, 'offset': offset, 'next_offset': end if end < len(text) else None,
+            'current': True, 'playback': 'not_observed'}
+
+    def stream_file(self, seq, sha256):
+        """file.read: a file of one event and its bytes, by the digest that the event names."""
+        from .files import read_kept
+        with closing(readonly(self.receiver['db_path'])) as db:
+            _, doc = self.stream_event(seq, db)
+        ref = next((f for f in doc.get('files') or [] if f['sha256'] == sha256), None)
+        if ref is None:
+            raise ValueError('The event has no such file')
+        try:
+            store = self.receiver['engine_flag']['store']
+            return ref, read_kept(store, ref['sha256'], ref['bytes'], self.MAX_STREAM_FILE)
+        except (KeyError, OSError, ValueError):
+            raise LookupError('The file is no longer kept') from None
 
     def stream_look(self):
         """What one notice channel sees of the store, over a connection of its own."""

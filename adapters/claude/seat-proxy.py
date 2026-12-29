@@ -25,7 +25,9 @@ Anthropic API. The response streams back unchanged.
   unusable for ten minutes; a 429 records its reset. When no slot can serve,
   the body gets 529 overloaded_error, which Claude Code retries, whenever one
   was passed over for the moment only (an overload, a token being refreshed),
-  also beside a quota refusal; 429 with the reset where only time helps. A provider
+  also beside a quota refusal. Where only time helps it gets a 429 that names a
+  window of the plan and its reset, so Claude Code ends the turn at once and
+  says when it can go on. A provider
   401 is never passed through (a placeholder login cannot sign in again).
 - Idle slots: nothing on the body refreshes a seat token. Each slot's token is
   refreshed by Claude Code running in that slot on the pool host; keep the
@@ -45,7 +47,13 @@ Anthropic API. The response streams back unchanged.
   never stop a session. A session its body's loop guard judged stuck or
   repeating (POST /daimon/loop-verdict) keeps its slot but is never moved:
   when its slot runs out it gets a 429 that says so and waits. A valid loop
-  floats and moves like any session. Sustained request velocity holds it with a 403. A typed turn is
+  floats and moves like any session. A caller can ask the same for itself: with
+  the header `x-daimon-never-moved: 1` a request reaches one seat at most and its
+  session stays on that seat. The provider's first 429 is returned as it is;
+  while the seat is out the session gets a 429 with its reset, or a 529 where
+  none is known (its login, for example).
+  `GET /daimon/never-moved` answers 204 where this holds; a proxy
+  that does not know it answers 403, and would move the request. Sustained request velocity holds it with a 403. A typed turn is
   human only when its body declared it so (POST /daimon/turn-origin, the
   console worker's Gateway marker, by text hash), or, for a body configured
   with "humanSignal": "heuristic", when the text looks typed. Only counts,
@@ -126,6 +134,8 @@ ALLOWED = {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")}
 TURN_ORIGIN = ("POST", "/daimon/turn-origin")
 # The body's loop guard verdict on one session (pool breaker); never forwarded.
 LOOP_VERDICT = ("POST", "/daimon/loop-verdict")
+NEVER_MOVED = "x-daimon-never-moved"
+NEVER_MOVED_ASKED = ("GET", "/daimon/never-moved")
 MAX_BODY = 64 * 1024 * 1024
 UPSTREAM = {"host": "api.anthropic.com", "port": 443, "tls": True}
 # Claude Code marks requests that are not the main conversation's own turns.
@@ -170,6 +180,9 @@ def classify_request(headers, payload):
     start the turn. Claude Code adds its own plain text next to the typed
     prompt (2.1.325: "The date has changed..." after a day boundary), so the
     whole message alone no longer equals what the body typed and declared.
+    Its `system` messages are left out: Claude Code (seen in 2.1.345 to 2.1.358)
+    puts one after the typed prompt, for example the environment after the
+    first prompt of a session, and nobody typed it.
     The context has counts and flags only.
     """
     lowered = {key.lower(): value for key, value in headers.items()}
@@ -181,6 +194,8 @@ def classify_request(headers, payload):
     except ValueError:
         return "unknown", None, None, None
     messages = body.get("messages") if isinstance(body, dict) else None
+    if isinstance(messages, list):
+        messages = [m for m in messages if not (isinstance(m, dict) and m.get("role") == "system")]
     if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
         return "unknown", None, None, None
     errors, kinds = {}, []
@@ -395,17 +410,41 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
         def log_message(self, *args):
             pass
 
-        def refuse(self, status, code, resets=None, close=False):
+        def out_of_quota(self, code, resets):
+            """No seat has quota, said as the provider says that the plan's is
+            used up: Claude Code takes a 429 as that only with the window it
+            names. It then ends the turn at once, with its reset, instead of
+            asking again for minutes. Which window it was, the pool may not
+            know: one that is over within five hours is named as that. With no
+            reset it is no lack of quota (every login refused), and names none."""
+            window = resets and ("seven_day" if resets - time.time() > 5 * 3600 else "five_hour")
+            self.refuse(429, code, resets, window=window)
+
+        def over_the_cap(self):
+            """The body's own requests of the day are used up: a limit of this
+            proxy, so no window of the plan is named, and Claude Code shows these
+            words as they are. It would ask again for minutes; it is told not to."""
+            midnight = (int(time.time()) // 86400 + 1) * 86400
+            day = time.strftime("%Y-%m-%d", time.gmtime(midnight))
+            self.refuse(429, f"daily_request_cap: this body used up the {cap} requests a day that the owner of the "
+                             "seat proxy allows it. This is not a limit of the Claude plan. It starts again at "
+                             f"{day} 00:00 UTC.", midnight, final=True)
+
+        def refuse(self, status, code, resets=None, close=False, window=None, final=False):
             if close:
                 self.close_connection = True
             kind = {429: "rate_limit_error", 403: "permission_error", 413: "request_too_large",
                     529: "overloaded_error"}.get(status, "invalid_request_error")
             payload = json.dumps({"type": "error", "error": {"type": kind, "message": code}}).encode()
             self.send_response(status)
+            if final:
+                self.send_header("x-should-retry", "false")
             if status == 429:
                 self.send_header("anthropic-ratelimit-unified-status", "rejected")
                 if resets:
                     self.send_header("anthropic-ratelimit-unified-reset", str(resets))
+                if window:
+                    self.send_header("anthropic-ratelimit-unified-representative-claim", window)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -425,13 +464,18 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                 return self.turn_origin(length)
             if (self.command, self.path.split("?")[0]) == LOOP_VERDICT:
                 return self.loop_verdict(length)
+            if (self.command, self.path.split("?")[0]) == NEVER_MOVED_ASKED:
+                self.send_response(204)
+                self.end_headers()
+                return
             if (self.command, self.path.split("?")[0]) not in ALLOWED:
                 log({"body": body_name, "method": self.command, "path": "refused", "status": 403})
                 return self.refuse(403, "seat_proxy_inference_only", close=True)
+            if self.headers.get(NEVER_MOVED) not in (None, "1"):
+                return self.refuse(400, "invalid_never_moved", close=True)
             payload = self.rfile.read(length) if length else None
             if not allowance.admit(body_name, cap):
-                midnight = (int(time.time()) // 86400 + 1) * 86400
-                return self.refuse(429, "daily_request_cap", midnight)
+                return self.over_the_cap()
             self.headers_sent = False
             try:
                 return self.relay(payload)
@@ -484,6 +528,12 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             self.end_headers()
 
         def failover_refused(self, refusal):
+            if refusal.get("refused") == pooler.NEVER_MOVED:
+                status = 429 if "resetsAt" in refusal else 529
+                log({"body": body_name, "event": "never_moved", "status": status})
+                return self.refuse(status, f"{pooler.FAILOVER_REFUSED}: {pooler.NEVER_MOVED}. This session asked "
+                                   "not to be moved to another seat, and its own cannot serve it now.",
+                                   refusal.get("resetsAt"))
             log({"body": body_name, "event": "breaker_failover_refused", "reason": refusal.get("refused"),
                  "status": 429})
             return self.refuse(429, f"{pooler.FAILOVER_REFUSED}: {refusal.get('refused')}. The loop guard "
@@ -503,10 +553,17 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             if not SESSION.fullmatch(session):
                 session = "none"
             key = body_name + ":" + session
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != NEVER_MOVED}
             headers["Accept-Encoding"] = "identity"
             tried, skipped, limited, momentary = [], [], False, False
             pool = pooler.load_pool(pool_path)
+            stay = self.headers.get(NEVER_MOVED) is not None
+            if stay:
+                if session == "none":
+                    return self.refuse(400, "never_moved_without_a_session")  # nothing to keep on a seat
+                # A seat that cannot serve now must not become the session's.
+                skipped = [a["slot"] for a in pool["accounts"]
+                           if a["configurationDirectory"] is None or slot_token(a["configurationDirectory"]) is None]
             # The breaker guards native sessions' inference; token counting is free work.
             guard = session != "none" and self.path.split("?")[0] == "/v1/messages"
             if guard:
@@ -525,14 +582,14 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             agents = running.note(key, self.headers.get("x-claude-code-agent-id")) if session != "none" else 0
             while True:
                 lease = pooler.lease(pool, key=key, exclude=tried, skip=skipped + backoff.active(),
-                                     per_slot=per_slot, guard=guard, agents=agents)
+                                     per_slot=per_slot, guard=guard, agents=agents, stay=stay)
                 if lease.get("reason") == pooler.BREAKER_HELD:
                     return self.held(lease)
                 if lease.get("reason") == pooler.FAILOVER_REFUSED:
                     return self.failover_refused(lease)
                 if "slot" not in lease:
                     if (limited and not momentary) or not (tried or skipped):
-                        return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
+                        return self.out_of_quota("claude_subscription_pool_unavailable", lease.get("resetsAt"))
                     return self.refuse(529, "claude_subscription_pool_unavailable")
                 token = slot_token(lease["configurationDirectory"])
                 if token is None:
@@ -554,7 +611,8 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     log({"body": body_name, "slot": lease["slot"], "method": self.command,
                          "path": self.path.split("?")[0], "status": response.status, "retry": bool(tried),
                          "moved": lease.get("moved", False), **({"move": lease["move"]} if "move" in lease else {})})
-                    if refused:
+                    if refused and not (stay and response.status == 429):
+                        # Never to be moved: the provider's 429 goes back as it is, and no other seat gets the text.
                         response.read()
                         if response.status == 401:
                             backoff.mark(lease["slot"])

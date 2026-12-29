@@ -17,6 +17,7 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 use crate::pool::{self, Cut, Pool, Refusal, Session, Taken};
+use crate::proxy::{self, Proxy};
 use crate::transcript;
 use crate::trial::{self, Trials};
 
@@ -190,6 +191,11 @@ pub struct Sdk {
     /// The owner's account pool, and why it last gave no seat.
     pool: Option<Pool>,
     pub refusal: Option<Refusal>,
+    /// The seat proxy, where Claude goes out through one, and whether a person
+    /// began the turn: a message that joins it counts as the turn does,
+    /// whoever wrote it, as in the old engine.
+    proxy: Option<Proxy>,
+    human: bool,
     /// The native session took a turn: its history must exist.
     started: bool,
     /// Nothing came of the turn's prompt: a seat that refuses it for quota has
@@ -689,6 +695,10 @@ impl Sdk {
         }
         self.started = req.started;
         self.mcp = Some((req.mcp.clone(), req.conversation.clone()));
+        self.proxy = Proxy::configured(&kit.args)?;
+        if let Some(proxy) = &self.proxy {
+            proxy.route(&mut kit.args);
+        }
         self.pool = Pool::configured(&mut kit.args, &native)?;
         self.cut_file = Some(kit.args.state_dir.join(format!(
             "seat-cut-{}.json",
@@ -1005,6 +1015,7 @@ impl Sdk {
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
+        self.human = kit.from_person;
         self.sit(kit, false)?;
         self.follow_model(kit);
         self.revive_here(kit)?;
@@ -1094,8 +1105,13 @@ impl Sdk {
         self.start(kit, &ws)
     }
 
-    /// Reads the pictures that go with a message, while they fit.
+    /// Reads the pictures that go with a message, while they fit. Nothing is
+    /// sent to Claude before this, and an error means that nothing is: here
+    /// the seat proxy is told of the message.
     pub fn show(&mut self, text: &str, pictures: &[Picture], steer: bool) -> Result<(), String> {
+        if let Some(proxy) = &self.proxy {
+            proxy.announce(&self.native, text, self.human)?;
+        }
         if !steer {
             self.pictures.clear();
         }
@@ -1198,9 +1214,9 @@ impl Sdk {
     }
 
     pub fn interrupt(&mut self, kit: &mut Kit) {
-        self.interrupting = true;
         self.trials.stop();
         let id = kit.next_id("interrupt");
+        self.interrupting = true;
         if let Some(p) = self.proc.as_mut() {
             p.send(
                 &json!({ "type": "control_request", "request_id": id, "request": {
@@ -1223,6 +1239,7 @@ impl Sdk {
     /// back with its next native turn, not in a continuation that its Stop
     /// hook takes (seen in 2.1.354), so that continuation is the next turn.
     pub fn continues(&mut self, kit: &mut Kit) -> Continues {
+        self.human = kit.from_person;
         // It is a new one also where a move that ended it did not come about.
         if self.pool.is_some() && (self.sit(kit, true).is_err() || self.proc.is_none()) {
             return Continues::NewProcess;
@@ -1578,6 +1595,8 @@ impl Sdk {
                     End::Completed
                 } else if self.interrupting {
                     End::Interrupted
+                } else if self.proxy.is_some() && proxy::held(v) {
+                    End::Unavailable
                 } else if self.limited || v["api_error_status"] == 429 {
                     let limit = self.limit_reset.filter(|_| self.limited);
                     // A seat that is out serves no background work either: the
