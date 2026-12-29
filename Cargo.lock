@@ -337,6 +337,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]
@@ -385,6 +386,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

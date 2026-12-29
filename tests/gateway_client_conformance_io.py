@@ -308,7 +308,7 @@ def qualify(binary, checkout, rust):
         device = json.loads(output.read_text())
         web('use', authorization=device['authorization'], csrf=device['csrf'])
         described = web('descriptor')['body']
-        assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS | {'stream.events'}
+        assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS | {'stream.events', 'event.text'}
         assert web('receipt', id=w['id'])['body']['text'] == w['text']
 
         # The Rust client with the same grant: what it reads is what the others wrote.
@@ -488,11 +488,40 @@ def owned_by_the_new_core(binary, flag, rust):
         assert client('receipt', id=original['id'])['error'] == 'unavailable'
         # Other words under its identity: that attempt is refused, and the original stands.
         assert client('submit', original={**original, 'text': 'Other bytes'})['error'] == 'attempt_refused'
+        # What the stream says of a long answer with a file: the whole of both, and a file only by its own grant.
+        whole, body = 'ñandú ' * 1000, b'\x00bytes'
+        digest = hashlib.sha256(body).hexdigest()
+        doc = {'kind': 'answer', 'cut': True, 'chars': len(whole),
+               'files': [{'name': 'plano ñ.pdf', 'media_type': 'application/pdf', 'bytes': len(body), 'sha256': digest}]}
+        before = client('stream_after', after=0)['value']['after']
+        with closing(sqlite3.connect(provider.receiver['db_path'])) as db, db:
+            # As the new core does before it writes the first one.
+            db.execute('ALTER TABLE integrator_stream ADD COLUMN whole TEXT')
+            db.execute("INSERT INTO integrator_stream(human_id, kind, source, source_key, at, text, doc, whole)"
+                       " VALUES(100, 'reply', 'core_deliveries', '100/100:1/d-1', '2026-12-29T00:00:00Z', ?, ?, ?)", (whole[:4000], json.dumps(doc), whole))
+        [event] = client('stream_after', after=before)['value']['items']
+        assert (event['text'], event['doc']) == (whole[:4000], doc), event
+        assert client('event_text', seq=event['seq'])['value'] == whole
+        assert client('event_text', seq=event['seq'] + 1)['error'] == 'refused'
+        assert client('file', event=event)['error'] == 'denied'
+        output = j.root / 'files.json'
+        Grants(config, provider).enroll('With files', output, 3600, artifact_access=True)
+        with_files = Driver(rust, base, output)
+        try:
+            assert set(with_files('descriptor')['value']['operations']) >= {'event.text', 'file.read'}
+            assert with_files('file', event=event)['error'] == 'refused', 'It is not kept'
+            files = Path(store + '.files')
+            files.mkdir(mode=0o700, exist_ok=True)
+            (files / digest).write_bytes(body)
+            (files / digest).chmod(0o600)
+            assert bytes(with_files('file', event=event)['value']) == body
+        finally:
+            with_files.close()
         kept = journal()
         assert len(kept) == 1 and json.loads(kept[0][0])['text'] == original['text'], kept
         assert not j.packets and j.row('SELECT count(*) FROM conversation_inputs') == [(0,)]
         print('PASS Rust client while the new core owns the conversation: journaled once, also sent again; '
-              'other words under its ID are a refused attempt')
+              'other words under its ID are a refused attempt; the whole text and the file of an event')
     finally:
         if client is not None:
             client.close()

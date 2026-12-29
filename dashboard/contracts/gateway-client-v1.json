@@ -91,7 +91,9 @@
               "original.receipt",
               "original.trace",
               "original.updates",
-              "stream.events"
+              "stream.events",
+              "event.text",
+              "file.read"
             ]
           },
           "type": "object"
@@ -108,6 +110,33 @@
         "client",
         "operations",
         "home_publisher"
+      ],
+      "type": "object"
+    },
+    "eventText": {
+      "additionalProperties": false,
+      "description": "Result of `event.text`: the whole text of one event of the paired owner's\nstream.",
+      "properties": {
+        "schema": {
+          "const": "daimon.gateway-stream/v1",
+          "description": "The identity of this document.",
+          "type": "string"
+        },
+        "seq": {
+          "description": "The event.",
+          "format": "int64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text": {
+          "description": "Its whole text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "seq",
+        "text"
       ],
       "type": "object"
     },
@@ -790,8 +819,55 @@
                 "type": "string"
               },
               "doc": {
-                "additionalProperties": true,
-                "description": "Its links and facts.",
+                "description": "What the source says of the event: its links and facts. Additive: files\nnames what came with it; `file.read` gives the bytes while they are kept.\ncut says that text is only the beginning, and chars how many characters\nthe whole has; `event.text` gives it.",
+                "properties": {
+                  "chars": {
+                    "description": "How many characters the whole text has.",
+                    "format": "int64",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "cut": {
+                    "const": true,
+                    "description": "The text is only the beginning.",
+                    "type": "boolean"
+                  },
+                  "files": {
+                    "description": "What came with it.",
+                    "items": {
+                      "description": "A file of an event of the stream.",
+                      "properties": {
+                        "bytes": {
+                          "description": "How many bytes it has.",
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "media_type": {
+                          "description": "Its media type.",
+                          "type": "string"
+                        },
+                        "name": {
+                          "description": "Its name, as the person sees it.",
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "description": "Their SHA-256.",
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "media_type",
+                        "bytes",
+                        "sha256"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
                 "type": [
                   "object",
                   "null"

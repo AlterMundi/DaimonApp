@@ -6,11 +6,14 @@ use std::time::Duration;
 use reqwest::{Method, StatusCode, header};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::v1;
 
 /// How long one request may take.
 const DEADLINE: Duration = Duration::from_secs(20);
+/// The same for the bytes of a file, on a slow link.
+const FILE_DEADLINE: Duration = Duration::from_secs(600);
 
 /// The credential file that enrolling a device writes
 /// (`telecodex.companion-device/v1`).
@@ -129,6 +132,57 @@ impl Client {
     pub async fn instructions(&self, named: &[String]) -> Result<v1::StreamInstructions, Error> {
         self.read("/stream", &[("instructions", named.join(","))])
             .await
+    }
+
+    /// `event.text`: the whole text of one event, which its page may cut. It is
+    /// [`Error::Refused`] when there is no such event or its whole text is not
+    /// kept.
+    pub async fn event_text(&self, seq: i64) -> Result<String, Error> {
+        let whole: v1::EventText = self.read(&format!("/stream/{seq}/text"), &[]).await?;
+        if whole.seq == seq {
+            Ok(whole.text)
+        } else {
+            Err(Error::Unavailable("the answer is of another event".into()))
+        }
+    }
+
+    /// `file.read`: the bytes of one file of an event, checked against what the
+    /// event says of it. It is [`Error::Refused`] when it is no longer kept.
+    pub async fn file(&self, seq: i64, file: &v1::StreamFile) -> Result<Vec<u8>, Error> {
+        let unread = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
+        let other = || Error::Unavailable("the file is not the one the event names".into());
+        if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Refused("the event names no digest of it".into()));
+        }
+        let mut response = self
+            .request(Method::GET, &format!("/stream/{seq}/files/{}", file.sha256))
+            .timeout(FILE_DEADLINE)
+            .send()
+            .await
+            .map_err(unread)?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(failure(
+                status,
+                serde_json::from_slice(&body).unwrap_or_default(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(more) = response.chunk().await.map_err(unread)? {
+            bytes.extend_from_slice(&more);
+            // No more of it is kept than the event says there is.
+            if bytes.len() as u64 > file.bytes {
+                return Err(other());
+            }
+        }
+        if bytes.len() as u64 == file.bytes
+            && format!("{:x}", Sha256::digest(&bytes)) == file.sha256
+        {
+            Ok(bytes)
+        } else {
+            Err(other())
+        }
     }
 
     /// `original.list`: the newest originals and the conversation as it is now.

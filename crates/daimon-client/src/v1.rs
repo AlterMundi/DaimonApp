@@ -46,6 +46,10 @@ pub mod operation {
     pub const ORIGINAL_UPDATES: &str = "original.updates";
     /// The paired person's stream.
     pub const STREAM_EVENTS: &str = "stream.events";
+    /// The whole text of one event of the stream.
+    pub const EVENT_TEXT: &str = "event.text";
+    /// The bytes of one file of an event of the stream.
+    pub const FILE_READ: &str = "file.read";
 }
 
 /// A topic of the paired person.
@@ -103,7 +107,8 @@ pub struct Descriptor {
     #[schemars(extend("propertyNames" = {"enum": [
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
-        operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS]}))]
+        operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
+        operation::FILE_READ]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
@@ -266,8 +271,80 @@ pub struct StreamEvent {
     /// Its text, cut at 4000 characters.
     #[schemars(length(max = 4000))]
     pub text: Option<String>,
-    /// Its links and facts.
+    /// What the source says of the event: its links and facts. Additive: files
+    /// names what came with it; `file.read` gives the bytes while they are kept.
+    /// cut says that text is only the beginning, and chars how many characters
+    /// the whole has; `event.text` gives it.
+    #[schemars(with = "Option<StreamDoc>")]
     pub doc: Option<Map<String, Value>>,
+}
+
+impl StreamEvent {
+    /// The files that came with it. One that is not said as the contract says
+    /// is passed over, and the rest of the event is read all the same.
+    pub fn files(&self) -> Vec<StreamFile> {
+        let said = self.doc.as_ref().and_then(|doc| doc.get("files"));
+        said.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|file| StreamFile::deserialize(file).ok())
+            .collect()
+    }
+
+    /// Whether its text is only the beginning; `event.text` gives the whole.
+    pub fn cut(&self) -> bool {
+        let said = self.doc.as_ref().and_then(|doc| doc.get("cut"));
+        said.and_then(Value::as_bool).unwrap_or(false)
+    }
+}
+
+/// What the contract names of [`StreamEvent::doc`], for the schema: the event
+/// has more, by its source.
+#[derive(Serialize, JsonSchema)]
+#[schemars(inline)]
+struct StreamDoc {
+    /// What came with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<StreamFile>")]
+    files: Option<Vec<StreamFile>>,
+    /// The text is only the beginning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool", extend("const" = true))]
+    cut: Option<bool>,
+    /// How many characters the whole text has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64", range(min = 1))]
+    chars: Option<i64>,
+}
+
+/// A file of an event of the stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct StreamFile {
+    /// Its name, as the person sees it.
+    pub name: String,
+    /// Its media type.
+    pub media_type: String,
+    /// How many bytes it has.
+    pub bytes: u64,
+    /// Their SHA-256.
+    #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
+    pub sha256: String,
+}
+
+/// Result of `event.text`: the whole text of one event of the paired owner's
+/// stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "eventText", deny_unknown_fields)]
+pub struct EventText {
+    /// The identity of this document.
+    #[schemars(extend("const" = "daimon.gateway-stream/v1"))]
+    pub schema: String,
+    /// The event.
+    #[schemars(range(min = 1))]
+    pub seq: i64,
+    /// Its whole text.
+    pub text: String,
 }
 
 /// Result of `stream.events`: one page of the paired owner's integrator

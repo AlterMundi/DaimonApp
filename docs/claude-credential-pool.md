@@ -503,7 +503,8 @@ alerts. Two rules act on a session:
      with the seat's `resetsAt` and `failoverRefused`, so Gateway's
      ordinary reset wait applies;
    - the seat proxy answers `429` with `claude_pool_failover_refused` and
-     the seat's reset.
+     the seat's reset. It names no window of the plan, so Claude Code asks
+     again for some minutes and then shows those words.
 
    A fresh human message in the session, a later progress verdict, or the
    owner's release allows the move again. An optional early move is simply
@@ -641,12 +642,28 @@ keeps only a kind, hashes and counts:
   the text: a typed turn without an `automatic` declaration counts as human.
   The proxy matches the declared hash against the whole last message and
   against each typed message and text block that starts the turn (the user
-  messages after the last answer, up to a tool result). Claude Code adds
+  messages after the last answer, up to a tool result). The `system` messages
+  that Claude Code puts after a typed prompt are left out. Claude Code adds
   its own plain text next to a typed prompt, such as "The date has
   changed..." on the first prompt of a new day. Without this match a
   declared human prompt would count as automatic;
 - a turn start counts once per hash of message count and text, so a retried
   request is the same turn.
+
+**Never moved.** A caller whose text must not reach a second account asks for
+it itself, for example a reader of recovered memory:
+
+- first `GET /daimon/never-moved` on its socket: 204 means that this proxy keeps
+  what follows. A proxy that does not know it answers 403
+  (`seat_proxy_inference_only`) and would move the request: send it nothing;
+- then the header `x-daimon-never-moved: 1` on every request (Claude Code:
+  `ANTHROPIC_CUSTOM_HEADERS="x-daimon-never-moved: 1"`). Another value, or no
+  session identity, is refused with 400;
+- its session stays on the seat it began on. The provider's first 429 (quota or
+  overload) comes back as it is, and no other seat gets the request, nor what
+  Claude Code sends again by itself. While that seat cannot serve, the answer is
+  the proxy's own `claude_pool_failover_refused: never_moved`: 429 with the
+  reset, or 529 where none is known (its login, for example). It opens no alert.
 
 **Rollout.** Update the bodies' console workers before the proxy, or set
 `"humanSignal": "heuristic"` for a body until its worker declares turns.
@@ -922,6 +939,21 @@ sessions. A slot projected at or below the floor gives its sessions to a slot
 above it at their next request ([Floating above the
 floor](#floating-above-the-floor)). A refusal before work (429 or 401) moves
 the session for that request: the request is sent again on the next slot.
+
+When no slot has quota, the answer
+is a 429 as the provider gives for the plan's own limit: rejected, with the
+earliest reset and a window of the plan. Claude Code takes a 429 as that only
+with a window; it then ends the turn at once and says when it can go on,
+instead of asking again for about three minutes. The window is the one the
+reset fits (`five_hour` within five hours, else `seven_day`), which need not be
+the one that ran out. Where a seat was passed over for the moment only, or no
+reset is known, no window is named and Claude Code asks again.
+
+A body that used up its `dailyRequests` met a limit of the proxy and not of the
+plan. That 429 names no window, has the reset (00:00 UTC) and
+`x-should-retry: false`, so Claude Code ends the turn at once and shows its words
+as they are, after "(not your usage limit)". A console then does not arm its
+own continuation at the reset, as it does for the plan's limit.
 
 The prompt cache is scoped to the provider organization. Measured on a
 disposable VM (one native session, Sonnet):

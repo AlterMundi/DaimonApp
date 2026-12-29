@@ -18,6 +18,8 @@ enum Request {
     StreamAfter { after: i64 },
     StreamBefore { before: i64 },
     Instructions { named: Vec<String> },
+    EventText { seq: i64 },
+    File { event: Box<v1::StreamEvent> },
     Submit { original: v1::OriginalSubmit },
     Receipt { id: v1::OriginalId },
     Updates { id: v1::OriginalId },
@@ -54,6 +56,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Request::StreamAfter { after } => told(client.stream_after(after).await),
             Request::StreamBefore { before } => told(client.stream_before(before, None).await),
             Request::Instructions { named } => told(client.instructions(&named).await),
+            Request::EventText { seq } => told(client.event_text(seq).await),
+            Request::File { event } => {
+                let files = event.files();
+                let file = files.first().ok_or("the event names no file")?;
+                told(client.file(event.seq, file).await)
+            }
             Request::Submit { original } => told(client.submit(&original).await),
             Request::Receipt { id } => told(client.receipt(&id).await),
             Request::Updates { id } => told(client.updates(&id).await),

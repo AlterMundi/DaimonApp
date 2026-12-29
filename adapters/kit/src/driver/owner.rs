@@ -21,8 +21,9 @@ use daimon_core::lease::{self, Lease, Place};
 use daimon_core::process::ProcessId;
 
 use super::{
-    AdapterEvent, Backend, Driver, Due, Duration, End, Holder, Instant, InterruptCause, Journal,
-    Kit, Msg, Native, OpenReq, PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, json,
+    AdapterEvent, Backend, BackgroundTask, Driver, Due, Duration, End, Holder, Instant,
+    InterruptCause, Journal, Kit, Msg, Native, OpenReq, PathBuf, Request, Sender, TurnId,
+    TurnResult, Value, VecDeque, json,
 };
 use crate::journal::safe;
 
@@ -302,6 +303,9 @@ impl<B: Backend> Driver<B> {
         if ours {
             self.sign_at = Instant::now();
             working = std::mem::take(&mut self.busy) || !self.tools.is_empty() || unsaved;
+            if request["stop"] == true && request["leave"] != true {
+                self.left_with = None; // Somebody stopped it after all.
+            }
             if request["stop"] == true && self.stop_by.is_none() {
                 let turn = request["turn"].as_str().map(TurnId::new);
                 let by = turn.filter(|_| request["leave"] != true);
@@ -380,11 +384,49 @@ impl<B: Backend> Driver<B> {
         self.may_end(&by).then(|| self.fence())
     }
 
+    /// Writes down what is lost with this worker, which its core left in a turn:
+    /// that core heard nothing since, and the next one would not know of it.
+    pub(super) fn keep_cut(&mut self) {
+        let Some(turn) = self.left_with.take() else {
+            return;
+        };
+        let mut cut = self.background.clone();
+        // Once the harness's last helpers had time to end.
+        if cut.is_empty() && self.still_runs().is_some() {
+            // The list of a harness that names its work, or else what is seen.
+            let caps = self.b.capabilities(&self.kit.args.profile);
+            let lists = caps.is_some_and(|c| c.background.is_some());
+            let listed = lists.then(|| self.b.runs(&mut self.kit).background);
+            let mut left = listed.unwrap_or_default();
+            if left.is_empty() {
+                left = self.left_running().unwrap_or_default();
+            }
+            cut.extend(left.into_iter().map(|what| BackgroundTask {
+                id: self.kit.next_id("cut"),
+                what,
+            }));
+        }
+        if cut.is_empty() {
+            return;
+        }
+        let what: Vec<&str> = cut.iter().map(|t| t.what.as_str()).collect();
+        let what = what.join("; ");
+        let text = format!(
+            "[Left running when the process that ran it had to end: {what}. It was cut, or goes on with nobody to tell its end; it is not started again by itself.]"
+        );
+        self.keep_late(Some(turn), &text);
+        // One notice of the turn, for the session too.
+        cut.truncate(1);
+        cut[0].what = what;
+        self.journal.cut = cut;
+    }
+
     /// The harness does not stop, or the journal still fails at a stop: the
     /// harness is ended, and this worker with it. The next one reports what
     /// the journal shows.
     fn fence(&mut self) -> i32 {
         eprintln!("the turn did not stop in time, or could not be written: ending the harness");
+        self.keep_cut();
         if let Some(lock) = &self.lock {
             for p in &lock.record.natives {
                 // Without its root nobody would find the rest of a harness.

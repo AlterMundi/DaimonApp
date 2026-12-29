@@ -41,5 +41,10 @@ function boot(){
  assert.equal((await race.ui.capture()).length,0,'Removing a file cancels obsolete preparation without wedging send');
  const denied=boot();await denied.choose([['file.txt','text']]);denied.context.fetch=async()=>({ok:false,status:401});
  await assert.rejects(denied.ui.capture());assert.deepEqual(denied.access,[401]);
+ // A transfer of an earlier view: its refusal is not for the one that follows.
+ for(const begin of [f=>f.ui.capture(),f=>f.ui.download({name:'a',size:1,sha256:'0'},'fixture',0)]){
+  const late=boot();await late.choose([['file.txt','text']]);let answer;late.context.fetch=()=>new Promise(resolve=>{answer=resolve;});
+  const pending=begin(late);late.ui.reset();answer({ok:false,status:401});await assert.rejects(pending);assert.deepEqual(late.access,[]);
+ }
  console.log('PASS opaque original bytes/order, authenticated verified downloads, access revocation, preparation/remove race, frozen consumption and retry; zero models');
 })().catch(e=>{console.error(e);process.exitCode=1;});

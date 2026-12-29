@@ -219,6 +219,57 @@ async fn what_a_later_gateway_adds_is_passed_over() {
     assert_eq!(page.instructions.unwrap().0["i"].status.known(), None);
 }
 
+#[tokio::test]
+async fn a_file_is_the_one_its_event_names() {
+    let event = |files: serde_json::Value| -> v1::StreamEvent {
+        serde_json::from_value(json!({"seq": 7, "topic": null, "session_id": null,
+            "kind": "original", "source": "s", "key": "k", "at": "", "text": null,
+            "doc": {"files": files, "cut": true}}))
+        .unwrap()
+    };
+    let hello = json!({"name": "a.txt", "media_type": "text/plain", "bytes": 5,
+        "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"});
+    // One that is said in another way does not take the event with it.
+    let event = event(json!([{"name": "?"}, hello]));
+    let [file] = &event.files()[..] else {
+        panic!("{:?}", event.files())
+    };
+    assert!(event.cut());
+    let (client, asked) = served(http("200 OK", "hello")).await;
+    assert_eq!(client.file(7, file).await.unwrap(), b"hello");
+    let asked = asked.await.unwrap();
+    let path = format!("/api/gateway/v1/stream/7/files/{}", file.sha256);
+    assert!(asked.starts_with(&format!("GET {path} ")), "{asked}");
+    for body in ["hallo", "hell", "hello, and more"] {
+        let (client, _asked) = served(http("200 OK", body)).await;
+        let error = client.file(7, file).await.unwrap_err();
+        assert!(matches!(error, Error::Unavailable(_)), "{body}: {error}");
+    }
+    let (client, _asked) = served(http("410 Gone", r#"{"detail":"No longer kept"}"#)).await;
+    let error = client.file(7, file).await.unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error}");
+    // What an event says is no path of its own.
+    let elsewhere = v1::StreamFile {
+        sha256: "../../originals".into(),
+        ..file.clone()
+    };
+    let (client, asked) = served(http("200 OK", "hello")).await;
+    let error = client.file(7, &elsewhere).await.unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error}");
+    asked.abort();
+    assert!(asked.await.unwrap_err().is_cancelled(), "it was sent");
+}
+
+#[tokio::test]
+async fn a_whole_text_is_of_the_event_asked_for() {
+    let body = json!({"schema": "daimon.gateway-stream/v1", "seq": 7, "text": "All"}).to_string();
+    let (client, _asked) = served(http("200 OK", &body)).await;
+    assert_eq!(client.event_text(7).await.unwrap(), "All");
+    let (client, _asked) = served(http("200 OK", &body)).await;
+    let error = client.event_text(8).await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+}
+
 #[test]
 fn the_credential_is_not_shown() {
     let shown = format!("{:?}", Client::new(device()).unwrap());
