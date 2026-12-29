@@ -179,12 +179,8 @@ impl Core {
                 }
                 let link = self.links.entry(sid.clone()).or_default();
                 link.gave_up = !waits;
-                let again = std::mem::replace(&mut link.failed, true) && holder.is_some();
                 self.failures.entry(sid.clone()).or_default().holder = holder;
-                // The same worker waits on: no other try failed.
-                if !again {
-                    self.did_not_open(sid, &reason);
-                }
+                self.did_not_open(sid, &reason);
                 if let Some(f) = self.failures.get_mut(sid) {
                     f.account = account;
                 }
@@ -2213,7 +2209,7 @@ fn held(by: &Holder, project: bool) -> String {
             "What you write here has no answer for now",
         )
     };
-    let (dicho, told) = by.told();
+    let [dicho, told] = Holder::TOLD;
     format!(
         "{es}: una sesión anterior de este Topic todavía lo tiene (proceso {pid}). {dicho} Lo que se escriba espera, y se contesta cuando termine.\n\n\
          {en}: an earlier session of this Topic still has it (process {pid}). {told} What is written waits, and is answered once that ends."

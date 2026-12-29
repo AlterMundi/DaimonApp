@@ -205,21 +205,6 @@ pub fn ask(worker: &ProcessId, socket: &Path, request: &Value, wait: Duration) -
     serde_json::from_slice(&said).ok()
 }
 
-/// Whether the worker that has that session in `dir` says now, asked for it,
-/// that it has an answer that is not saved. No is that nobody knows: it does
-/// not answer, or may come to have one.
-#[must_use]
-pub fn says_unwritten(dir: &Path, session: &str, p: &ProcessId, wait: Duration) -> bool {
-    let lease = all(dir).find_map(|path| {
-        let lease = of_session(&path, session)?;
-        let has = lease.worker.as_ref() == Some(p);
-        (has && lease.holds(dir, &path.with_extension("lock"))).then_some(lease)
-    });
-    let request = json!({ "kind": "writer", "stop": false });
-    let said = lease.and_then(|lease| ask(p, &lease.socket, &request, wait));
-    said.is_some_and(|said| said["unsaved"] == true)
-}
-
 const ENDING: &str = "ending-";
 
 /// Where it is said that this exact process is being ended. The name says all
@@ -350,52 +335,6 @@ pub fn reap(dir: &Path) {
             Err(e) => eprintln!("{e}"),
         }
     }
-}
-
-/// The one process with this number and start that a record in `dir` names for
-/// that session, for an explicit request to end it (`daimon-entry
-/// end-leftover`): what nothing proves to be of `dir`, or the worker itself,
-/// with the lock or without it. None when no record names it, or it does not
-/// run.
-///
-/// # Errors
-/// It is of the worker that has the session, whose end ends it too.
-pub fn left(dir: &Path, session: &str, pid: u32, start: u64) -> Result<Option<ProcessId>, String> {
-    for path in all(dir) {
-        let Some(lease) = of_session(&path, session) else {
-            continue;
-        };
-        let Some(process) = lease.running().find(|p| p.pid == pid && p.start == start) else {
-            continue;
-        };
-        if let Some(worker) = &lease.worker
-            && worker != process
-            && lease.holds(dir, &path.with_extension("lock"))
-        {
-            return Err(format!(
-                "process {pid} is of the worker that has this session now: stop its turn, or name the worker, process {} (start {})",
-                worker.pid, worker.start
-            ));
-        }
-        return Ok(Some(process.clone()));
-    }
-    Ok(None)
-}
-
-/// The worker that has that session in `dir` now.
-#[must_use]
-pub fn holder(dir: &Path, session: &str) -> Option<ProcessId> {
-    all(dir).find_map(|path| {
-        let lease = of_session(&path, session)?;
-        let holds = lease.holds(dir, &path.with_extension("lock"));
-        lease.worker.filter(|w| holds && w.runs())
-    })
-}
-
-fn of_session(path: &Path, session: &str) -> Option<Lease> {
-    let lease = Lease::read(path).ok().flatten()?;
-    let of = lease.session.as_ref().is_some_and(|s| s.0 == session);
-    of.then_some(lease)
 }
 
 /// The processes of a state directory that run now, for a health report, and

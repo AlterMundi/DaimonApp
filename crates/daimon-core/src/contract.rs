@@ -1113,44 +1113,15 @@ pub struct Holder {
     /// It was stopped, by a signal or a debugger, when this was said.
     #[serde(default)]
     pub stopped: bool,
-    /// The session its record is of, which may be another one of the same
-    /// native session. Absent: the record names none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<SessionId>,
-    /// It says now that it has an answer that is not saved, which its end would
-    /// lose. No: nobody knows.
-    #[serde(default)]
-    pub unwritten: bool,
 }
 
 impl Holder {
-    /// What is known of it and who may end it, in Spanish and English: what is
-    /// told of it anywhere is this. What it says informs whoever decides, and
-    /// changes nothing of who that is: one without a core that has nothing to
-    /// save leaves by itself.
-    #[must_use]
-    pub fn told(&self) -> (String, String) {
-        let (pausado, paused) = if self.stopped {
-            ("El proceso está pausado. ", "The process is paused. ")
-        } else {
-            ("", "")
-        };
-        let (respuesta, answer) = if self.unwritten {
-            (
-                "Tiene una respuesta que no está guardada, y su fin la pierde",
-                "It has an answer that is not saved, and its end loses it",
-            )
-        } else {
-            (
-                "No se sabe si tiene una respuesta que no está guardada",
-                "It is not known whether it has an answer that is not saved",
-            )
-        };
-        (
-            format!("{pausado}{respuesta}. Se lo termina solo con la palabra de una persona."),
-            format!("{paused}{answer}. It is ended only with a person's word."),
-        )
-    }
+    /// What whoever may end it has to know, in Spanish and English: the same
+    /// wherever it is told, as nobody else knows what the process has.
+    pub const TOLD: [&str; 2] = [
+        "Puede estar trabajando, pausado o sin poder escribir algo: si se lo termina, puede perderse una respuesta. Nada acá lo termina: se hace a mano, y solo con la palabra de la persona que espera.",
+        "It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.",
+    ];
 }
 
 /// Adapter → Gateway.

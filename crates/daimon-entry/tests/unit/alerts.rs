@@ -348,7 +348,6 @@ fn a_session_that_does_not_open_is_an_episode_until_one_opens_it() {
 /// and how, once, and lasts until the session opens.
 #[test]
 fn a_session_that_a_process_has_is_its_own_episode() {
-    let config = Path::new("/etc/entry.json");
     let mut state = State::default();
     let at = |opens: u32, stopped: Option<bool>, serving: bool| {
         let mut o = obs(S1, Vec::new());
@@ -358,16 +357,13 @@ fn a_session_that_a_process_has_is_its_own_episode() {
             pid: 42,
             start: 7,
             stopped,
-            // Of another session with the same native one.
-            session: Some(SessionId::new("held")),
-            unwritten: false,
         });
         o
     };
     let mut step = |o: &Observation| {
         let mut found = failing(o, KEY, None, &mut state, 1, 600_000);
         assert!(!found.contains_key(&Kind::SessionStart));
-        found.extend(held(o, KEY, config, &state).map(|why| (Kind::SessionHeld, why)));
+        found.extend(held(o, KEY, &state).map(|why| (Kind::SessionHeld, why)));
         decide(&alerts(), &topic(), &mut state, &found, None, 1);
         found.contains_key(&Kind::SessionHeld)
     };
@@ -385,65 +381,17 @@ fn a_session_that_a_process_has_is_its_own_episode() {
         stages,
         [
             ("session_held", Stage::Open),
-            ("session_held", Stage::Resolved),
-            // Paused, it says something else.
-            ("session_held", Stage::Open),
             ("session_held", Stage::Resolved)
         ]
     );
     let open = &state.outbox[0].payload;
     let text = |key: &str| open[key].as_str().unwrap_or_default().to_string();
     assert!(text("summary").contains("process 42 (start 7) still has it"));
-    let ends = " end-leftover /etc/entry.json --session held --pid 42 --start 7 --word-of PERSON --reason WHY";
-    assert!(text("action").ends_with(ends), "{}", text("action"));
-    // Whatever is known of it, the alert and the health have the same words, and
-    // a record without its session has no command.
-    let by = |o: &mut Observation, change: fn(&mut Holder)| {
-        o.conversations[0].held_by.as_mut().map(change);
-    };
-    for unwritten in [false, true] {
-        let mut o = at(2, Some(false), false);
-        let changes: [fn(&mut Holder); 3] = [|_| {}, |h| h.stopped = true, |h| h.session = None];
-        for change in changes {
-            by(&mut o, change);
-            let by = o.conversations[0].held_by.as_mut();
-            let by = by.map(|h| {
-                h.unwritten = unwritten;
-                h.clone()
-            });
-            let (by, shown) = (
-                by.unwrap_or_else(|| panic!("nobody")),
-                holders(&o, KEY, config),
-            );
-            let why = held(&o, KEY, config, &State::default()).unwrap_or_default();
-            let says = by.told().1;
-            assert!(says.ends_with("only with a person's word."), "{says}");
-            assert!(
-                why.contains(&says) && shown[0]["needs"] == json!(says),
-                "{why}"
-            );
-            assert_eq!(why.contains(ends), by.session.is_some(), "{why}");
-            assert_eq!(shown[0]["ends_it"].is_null(), by.session.is_none());
-        }
-    }
-    // With paths as long as the ones in use, the command is not cut.
-    let exe = std::env::current_exe().map_or(0, |e| e.display().to_string().len());
-    let long = format!("/{}", "x".repeat(150usize.saturating_sub(exe)));
-    for stopped in [false, true] {
-        for unwritten in [false, true] {
-            let mut o = at(2, Some(stopped), false);
-            if let Some(h) = o.conversations[0].held_by.as_mut() {
-                h.unwritten = unwritten;
-            }
-            let why = held(&o, KEY, Path::new(&long), &State::default()).unwrap_or_default();
-            let (_, action) = summary(Kind::SessionHeld, &why, "x");
-            assert!(within(&action, 470).ends_with("--reason WHY"), "{action}");
-        }
-    }
-    // Another process has it: the first command is worth nothing.
+    assert_eq!(text("action"), Holder::TOLD[1]);
+    // Another process has it.
     let mut state = State::default();
     let mut open = |o: &Observation| {
-        let why = held(o, KEY, config, &state).map(|why| (Kind::SessionHeld, why));
+        let why = held(o, KEY, &state).map(|why| (Kind::SessionHeld, why));
         decide(
             &alerts(),
             &topic(),
@@ -456,14 +404,16 @@ fn a_session_that_a_process_has_is_its_own_episode() {
         all.map(|p| {
             (
                 p.stage,
-                p.payload["action"].to_string().contains("--pid 43"),
+                p.payload["summary"].to_string().contains("process 43 "),
             )
         })
         .collect::<Vec<_>>()
     };
     let mut o = at(2, Some(false), false);
     assert_eq!(open(&o), [(Stage::Open, false)]);
-    by(&mut o, |h| h.pid = 43);
+    if let Some(h) = o.conversations[0].held_by.as_mut() {
+        h.pid = 43;
+    }
     let all = [
         (Stage::Open, false),
         (Stage::Resolved, false),
@@ -471,19 +421,14 @@ fn a_session_that_a_process_has_is_its_own_episode() {
     ];
     assert_eq!(open(&o), all);
     assert_eq!(open(&o), all);
-    // What it says changed.
-    by(&mut o, |h| h.unwritten = true);
-    assert_eq!(open(&o).len(), 5);
-    by(&mut o, |h| h.stopped = true);
-    assert_eq!((open(&o).len(), open(&o).len()), (7, 7));
     // It does not open for another reason now.
-    assert!(held(&at(2, None, false), KEY, config, &state).is_none());
-    let [shown] = &holders(&at(1, Some(true), false), KEY, config)[..] else {
+    assert!(held(&at(2, None, false), KEY, &state).is_none());
+    let [shown] = &holders(&at(1, Some(true), false), KEY)[..] else {
         panic!("not shown")
     };
     assert_eq!(
-        (&shown["pid"], &shown["stopped"]),
-        (&json!(42), &json!(true))
+        (&shown["pid"], &shown["stopped"], &shown["needs"]),
+        (&json!(42), &json!(true), &json!(Holder::TOLD[1]))
     );
 }
 

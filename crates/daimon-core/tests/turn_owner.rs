@@ -187,8 +187,6 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
         pid: 4242,
         start: 99,
         stopped: true,
-        session: Some(sid.clone()),
-        unwritten: false,
     };
     let fails = |s: &mut Sim| {
         up(s, &sid);
@@ -223,16 +221,14 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     for words in [
         "(proceso 4242)",
         "(process 4242)",
-        "only with a person's word",
+        "only with the word of the person who waits",
     ] {
         assert!(told[0].contains(words), "{told:?}");
     }
-    let (es, en) = by.told();
-    assert!(told[0].contains(&es) && told[0].contains(&en), "{told:?}");
-    for inside in ["/", "start", "stopped", "end-leftover", sid.as_str()] {
+    assert!(Holder::TOLD.iter().all(|t| told[0].contains(t)), "{told:?}");
+    for inside in ["/", "start", "stopped", sid.as_str()] {
         assert!(!told[0].contains(inside), "{inside}: {told:?}");
     }
-    assert!(told[0].contains("It is not known"));
     let held = |s: &Sim| s.obs().conversations[0].held_by.clone();
     assert_eq!(held(&s), Some(by.clone()));
     s.event(
@@ -251,60 +247,6 @@ fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
     assert_eq!(s.outcome_of(&waits), "settled");
 }
 
-/// A worker that waits says it again when the process answers something else:
-/// that is what is known of it then, no other try and no other notice. A store
-/// that has what an unreleased core kept of it is read all the same.
-#[test]
-fn what_the_process_says_now_is_all_that_is_known_of_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("core.sqlite");
-    let mut s = Sim::with(config(), daimon_core::Store::open(&path).unwrap(), caps());
-    let sid = s.conversation("c1", "x");
-    s.say("c1", "Work");
-    let says = |s: &mut Sim, unwritten: bool| {
-        let holder = Holder {
-            pid: 42,
-            start: 99,
-            stopped: false,
-            session: Some(sid.clone()),
-            unwritten,
-        };
-        s.event(
-            &sid,
-            AdapterEvent::OpenFailed {
-                reason: "a process may still write it".into(),
-                ended: false,
-                account: false,
-                gone: false,
-                waits: true,
-                holder: Some(holder.clone()),
-            },
-        );
-        let c = &s.obs().conversations[0];
-        assert_eq!(c.held_by, Some(holder));
-        let all = s.core.pending_deliveries(Surface::Telegram);
-        let told = all.iter().filter(|d| d.text.contains("(process 42)"));
-        (told.count(), c.failed_opens)
-    };
-    assert_eq!([says(&mut s, false), says(&mut s, true)], [(0, 1); 2]);
-    let ended = s.ended.len();
-    while s.ended.len() == ended {
-        s.advance(60_000);
-    }
-    s.exit(&sid);
-    let all = [false, true, false].map(|unwritten| says(&mut s, unwritten));
-    assert_eq!(all, [(1, 2); 3]);
-    let now = s.now + 1_000;
-    drop(s);
-    let old = rusqlite::Connection::open(&path).unwrap();
-    let set = "UPDATE docs SET body = json_set(body, '$.told_unwritten', json('[42,99]'), \
-               '$.unwritten', json('[[42,99]]')) WHERE kind = 'conversation'";
-    assert_eq!(old.execute(set, []).unwrap(), 1);
-    drop(old);
-    let mut s = Sim::reopen(&path, config(), caps(), now);
-    assert_eq!(says(&mut s, false).0, 1);
-}
-
 /// Under a Stop the worker that waits is not replaced: the person is told when
 /// the next try would have been, once.
 #[test]
@@ -320,8 +262,6 @@ fn a_person_who_stopped_it_is_told_too_who_has_the_session() {
         pid: 4242,
         start: 99,
         stopped: true,
-        session: Some(sid.clone()),
-        unwritten: false,
     });
     s.event(
         &sid,

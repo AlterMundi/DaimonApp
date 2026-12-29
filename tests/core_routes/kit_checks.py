@@ -1864,8 +1864,8 @@ def k21():
             assert b.wait('opened', 14, seen) is None, f'{route}: opened beside its owner'
             assert a.p.poll() is None, f'{route}: the interrupt ended a frozen owner'
             start = started_at(a.p.pid)
-            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True, 'session': 's~1', 'unwritten': False}
-            # Somebody ends it, as `end-leftover` does.
+            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True}
+            # Its end is begun and finished by somebody.
             subprocess.run([str(pathlib.Path(TARGET) / 'daimon-conformance'), '--end-worker', state, str(a.p.pid), start, BOOT],
                            check=True, timeout=20)
             got = b.wait('opened', 15)
@@ -2430,7 +2430,7 @@ def k113_another_session(route):
             b.send({'op': 'interrupt', 'turn': 't1'})
             assert b.wait('opened', 14, seen) is None, 'opened beside the worker of another session'
             assert a.p.poll() is None and len(left(tree)) == len(tree), f'it was ended: {a.p.poll()}'
-            assert said_kept(b, *tree[0], seen)['session'] == 's~1', seen
+            said_kept(b, *tree[0], seen)
         finally:
             b.p.kill()
             b.p.wait()
@@ -2745,7 +2745,7 @@ def k25():
         tmp = broken(a, state)
         b, seen = following([]), []
         assert b.wait('opened', 14, seen) is None and a.p.poll() is None, f'the answer was given up: {a.p.poll()}'
-        assert said_kept(b, a.p.pid, started_at(a.p.pid), seen)['unwritten'], seen
+        said_kept(b, a.p.pid, started_at(a.p.pid), seen)
         tmp.rmdir()
         assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
         assert 'The kept answer' in json.dumps(outcome_kept(state, 't1')), outcome_kept(state, 't1')
@@ -2814,8 +2814,7 @@ def k25_another(route):
 def k25_unheard(route):
     """Whoever waits heard the worker say that it has no core, and hears nothing
     more: before its answer could not be written, or after. It keeps the only copy
-    of that answer and is not ended for its silence. That it has one is told while
-    it says so."""""
+    of that answer and is not ended for its silence."""
     def body(when):
         def run(a, following, state):
             state = pathlib.Path(state)
@@ -2841,15 +2840,13 @@ def k25_unheard(route):
                 door.rename(door.with_suffix('.away'))
             assert b.wait('opened', 14, seen) is None and a.p.poll() is None, f'the answer was given up: {a.p.poll()}'
             assert not endings(state), endings(state)
-            told = [m['holder']['unwritten'] for m in seen if m.get('event') == 'open_failed']
-            assert said_kept(b, a.p.pid, started_at(a.p.pid), seen) and told[-1] is (when == 'never'), seen
+            said_kept(b, a.p.pid, started_at(a.p.pid), seen)
             if when == 'after':
                 b.p.kill()
                 b.p.wait()
                 every([(a.p.pid, None)], signal.SIGSTOP)
                 b = following([])
-                holder = said_kept(b, a.p.pid, started_at(a.p.pid))
-                assert holder['stopped'] and not holder['unwritten'], holder
+                assert said_kept(b, a.p.pid, started_at(a.p.pid))['stopped']
                 every([(a.p.pid, None)], signal.SIGCONT)
             tmp.rmdir()
             assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
@@ -5656,7 +5653,10 @@ def k108(route):
         left_turn(route, 'Work [fixture:slow=60000,soak=unopened,deaf]', body)
 
     def held(a, following, state):
-        """Somebody its record does not name has the lock: it waits, and says that it does."""
+        """Somebody its record does not name has the lock: it waits, and says so
+        once, also where what the record names is seen to end only after that."""
+        tree = below(a.p.pid)
+        every(tree, signal.SIGSTOP)
         a.p.kill()
         a.p.wait()
         with open(of_session(state, '.lock'), 'w') as lock:
@@ -5664,6 +5664,7 @@ def k108(route):
             b, seen = following(['t1'], stop=True), []
             got = b.wait('open_failed', 10, seen)
             assert got and got['waits'] and not got['ended'], f'{route}: {seen}'
+            every(tree, signal.SIGKILL)
             assert b.wait('outcome', 6, seen) is None and b.p.poll() is None, f'{route}: {seen}'
             assert not [m for m in seen if m['event'] == 'opened'], f'{route}: {seen}'
         assert b.wait('opened', 15, seen), f'{route}: not opened after the owner: {seen}'

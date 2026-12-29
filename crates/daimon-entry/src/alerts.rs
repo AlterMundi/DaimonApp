@@ -76,7 +76,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -477,18 +476,14 @@ fn sessions<'a>(obs: &'a Observation, conversation: &str) -> Vec<Session<'a>> {
     home.chain(kept).collect()
 }
 
-/// The sessions that a process still has: for the health, each with the
-/// command that ends it.
-pub(crate) fn holders(obs: &Observation, conversation: &str, config: &Path) -> Vec<Value> {
+/// The sessions that a process still has, for the health.
+pub(crate) fn holders(obs: &Observation, conversation: &str) -> Vec<Value> {
     let held = sessions(obs, conversation).into_iter();
     held.filter_map(|s| {
         let by = s.held_by?;
-        let command = crate::leftover::command(config, by);
-        let why = command.is_none().then_some(crate::leftover::NO_COMMAND);
         Some(
             json!({ "session": s.id, "pid": by.pid, "start": by.start, "stopped": by.stopped,
-            "unwritten": by.unwritten, "of_session": by.session, "ends_it": command,
-            "needs": by.told().1, "no_command": why }),
+            "needs": Holder::TOLD[1] }),
         )
     })
     .collect()
@@ -499,29 +494,14 @@ fn process(pid: u32, start: u64) -> String {
 }
 
 /// A session that a process still has when it was tried twice, as its person
-/// is told: which process, the command that ends it, and what to look at
-/// before. What was told goes on after a restart, until a worker opens that
-/// session or it does not open for another reason.
-pub(crate) fn held(
-    obs: &Observation,
-    conversation: &str,
-    config: &Path,
-    state: &State,
-) -> Option<String> {
+/// is told: which process, and what to look at before anybody ends it. What was
+/// told goes on after a restart, until a worker opens that session or it does
+/// not open for another reason.
+fn held(obs: &Observation, conversation: &str, state: &State) -> Option<String> {
     let all = sessions(obs, conversation);
     let mut now = all.iter().filter(|s| s.failed_opens >= 2);
     if let Some((s, by)) = now.find_map(|s| Some((s, s.held_by?))) {
-        let end = crate::leftover::command(config, by).map_or_else(
-            || {
-                format!(
-                    "There is no command for it: {}.",
-                    crate::leftover::NO_COMMAND
-                )
-            },
-            |command| format!("If it is hung: {command}"),
-        );
-        // Short: the action has 500 characters ([`within`]), the command last.
-        let end = format!("{} {end}", by.told().1);
+        let end = Holder::TOLD[1];
         // Of which session of the topic, for its end to be known.
         return Some(format!("{}\n{end}\n{}", process(by.pid, by.start), s.id));
     }
@@ -1170,7 +1150,6 @@ pub(crate) fn run(
     loop {
         let invalid = identity.and_then(|i| i.invalid());
         let (conv, mut next) = (id.clone(), state.clone());
-        let path = config.path.clone();
         let goal_after_ms = a.goal_after_seconds * 1000;
         let goal_after_ms = flag
             .with(|s| told_after(&state, s, &id, now(), goal_after_ms))
@@ -1186,7 +1165,7 @@ pub(crate) fn run(
                 now,
                 goal_after_ms,
             );
-            let held = held(&obs, &conv, &path, &next);
+            let held = held(&obs, &conv, &next);
             found.extend(held.map(|why| (Kind::SessionHeld, why)));
             let newest = newest_failure(&obs, &conv);
             let on = obs.conversations.iter().find(|c| c.id.as_str() == conv);

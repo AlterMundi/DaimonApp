@@ -929,10 +929,9 @@ episodes are:
   never begin, so no failed turn tells it. Only a worker that opens the
   session ends it, also across restarts of the entry.
 - `session_held`: a process of an earlier session still has it, seen in two
-  tries in a row, as the person is told. The action is the exact
-  `end-leftover` command; how often this opens counts how often a session
-  waits for somebody. It is told again when what is known of that process
-  changes. It ends as `session_start`, which is not opened for the
+  tries in a row, as the person is told. The action says
+  what to look at before anybody ends it by hand; how often this opens counts how often a session
+  waits for somebody. It ends as `session_start`, which is not opened for the
   same.
 - `identity`: the session fenced as `IdentityRefused`, a standing identity
   file that is not valid (the last valid revision is served), or no valid
@@ -2219,9 +2218,8 @@ do not run. Only an empty regular file counts. Anything else with that name is
 left as it is: it ends nobody, and an end asked for goes on and says it.
 
 Only the owner of a session decides its own end, as nobody else knows what it
-has not written. The next worker asks it and waits. By force two things end one,
-and nothing else: the mark of an end that was begun (above), and somebody with
-`end-leftover` (below). An owner without a core leaves by itself once it has
+has not written. The next worker asks it and waits. By force nothing here ends
+one but the mark of an end that was begun (above). An owner without a core leaves by itself once it has
 nothing more to write.
 
 The interrupt of a turn is passed on to whoever has it, and forces nothing. The
@@ -2230,16 +2228,13 @@ that gets it decides when it acts, not whoever asks: an interrupt stops only
 that turn, running or ended and not written yet, and `leave` never gives up an
 answer that is not written. It looks again when the time it gave itself is over:
 if its end would then lose anything but the outcome of that very turn, it stays
-until the disk writes again, and is said meanwhile (`holder.unwritten`).
+until the disk writes again.
 What an owner said of itself holds for that moment only, and nothing keeps it. A
-worker that hangs, or that somebody paused, keeps its session, also where it said
-that it has no core. After 8 s its next worker says which process it is
-(`open_failed`, `holder`), whether it is stopped, and whether it answers now that
-it has something it could not write (`unwritten`); it says so again when that
-changes. If it does not say so, it is not known, and that is what is told.
-The health, the alert, the notice in the topic and the command have it in the
-same words (`Holder::told`), which always end the same: only with a person's
-word. Silence allows no more than an answer does.
+worker that hangs, that somebody paused, or that cannot write keeps its session,
+also where it said that it has no core. After 8 s its next worker says once which
+process it is and whether it is stopped (`open_failed`, `holder`). What it may
+have is not said, as only the process knows. A question to it has one limit for
+connecting, writing and reading: a full queue holds nobody.
 
 One rule holds for what a record names, for the entry and for the next worker
 of the session:
@@ -2267,24 +2262,16 @@ A session that waits, for either reason, has three ways on:
   model, and opens the session when it ends.
 - Meanwhile what is written waits, unsent. From the second try the person reads
   once in the conversation that an earlier session still has it, in which
-  process, whether it has an answer that is not saved, and that it is ended only
-  with a person's word. `held` in the health and the alert
-  `session_held` have the exact command, and `processes` shows with `left` one
-  that is not proven. The command names the session that the process's record is
-  of, also where another one waits for it; without that there is none, and it
-  says why. When another process has the session, or what is known of it
-  changes, that alert is resolved and opened again.
-- On the word of a person it is ended by name; the entry may be
-  running or not: `daimon-entry end-leftover <config.json> --session ID --pid N
-  --start N --word-of PERSON --reason TEXT`. It ends that process, with all
-  below it, and nothing else; if another one has the session by then, it ends
-  nobody and says which. Without `--word-of` it ends nobody and says what the
-  process answers now. No answer changes what the end takes: a worker without a
-  core that has nothing to save leaves by itself, so one that stays is hung,
-  paused, at work or has something to lose. Asking has 2 s for all of it,
-  connecting too: a worker that takes no connection has said nothing. Whose word
-  it was and why is written in `DIR/end-leftover.jsonl` before the process is
-  touched, and what came of it after. Nothing calls it by itself.
+  process, that an answer may be lost if it is ended, and that nothing here ends
+  it (`Holder::TOLD`). `held` in the health and the alert `session_held` say the
+  same, with its start too, and `processes` shows with `left` one that is not
+  proven. When another process has the session, that alert is resolved and opened
+  again.
+- By hand, and only with the word of the person who waits. There is no command for
+  it in this version. Whoever does it sees first that field 22 of
+  `/proc/PID/stat` is still that start, and that `held` still names it; then
+  `kill -KILL PID`. The next worker ends the harness it leaves and opens the
+  session. The person decides without knowing for sure whether an answer is lost.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and

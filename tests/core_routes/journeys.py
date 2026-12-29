@@ -781,22 +781,13 @@ def j14(route):
 
 
 # ---- J14: a session that may have another writer waits, with a way out ------
-LOSES = 'It has an answer that is not saved, and its end loses it.'
-UNKNOWN = 'It is not known whether it has an answer that is not saved.'
-PERSON = "It is ended only with a person's word."
-
-
-def end_leftover(e, session, pid, start, word_of=None, reason='It hangs'):
-    said = [x for flag, value in (('--word-of', word_of), ('--reason', reason)) if value for x in (flag, value)]
-    return subprocess.run([str(pathlib.Path(TARGET) / 'daimon-entry'), 'end-leftover', str(e.root / 'entry.json'),
-                           '--session', session, '--pid', str(pid), '--start', str(start), *said],
-                          capture_output=True, text=True, timeout=30)
+PERSON = 'It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.'
 
 
 def j14_leftover(route):
     """#1893: the record of a dead worker names a process that still runs (a
     `sleep`), and nothing proves it is of this state directory. It is left alone, no session opens beside it,
-    the human is told once, and the message goes once it is ended by name."""
+    the human is told once, and the message goes once it is ended by hand."""
     e, other = Production(route), subprocess.Popen(['sleep', '300'])
     try:
         first = e.say('First')
@@ -815,25 +806,18 @@ def j14_leftover(route):
             with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
                 return [p for p in json.loads(r.read())['processes'] if 'left' in p]
 
-        def end(start):
-            return end_leftover(e, record['session'], native['pid'], start, 'test-person')
         time.sleep(4)
         waits = e.say('Waits')
         e.wait('the notice', notices)
         assert f'(process {native["pid"]})' in notices()[0] and e.root.name not in notices()[0], notices()
         [shown] = health()
         assert (shown['pid'], shown['start'], shown['session']) == (native['pid'], native['start'], record['session']), shown
-        wrong = end(native['start'] + 1)
-        assert wrong.returncode == 1 and other.poll() is None, wrong
-        assert e.outcome(waits) != 'settled' and received(e, 'Waits') == 0, e.outcome(waits)
-        unsure = end_leftover(e, record['session'], native['pid'], native['start'])
-        assert unsure.returncode == 1 and f'{UNKNOWN} {PERSON}' in unsure.stderr and other.poll() is None, unsure
-        done = end(native['start'])
-        assert done.returncode == 0 and json.loads(done.stdout)['ended']['pid'] == native['pid'], done
+        assert other.poll() is None and e.outcome(waits) != 'settled' and received(e, 'Waits') == 0, e.outcome(waits)
+        other.kill()
+        other.wait()
         # Long before the core's next try.
         e.wait('it served', lambda: e.outcome(waits) == 'settled', timeout=20)
         assert received(e, 'Waits') == 1 and len(notices()) == 1 and not health(), (notices(), health())
-        assert other.wait(1) == -signal.SIGKILL, other.poll()
     finally:
         other.kill()
         other.wait()
@@ -860,8 +844,9 @@ def alerts(root):
 def j30_held(route, paused, stop=False):
     """#2080: the entry goes away and its worker hangs in a turn, or somebody
     paused it. Nothing ends it for that. The person reads it once in the Topic,
-    the alert has the exact command, and that one opens the session. With a Stop
-    from the person it is the same: the Stop ends no worker by force."""
+    and the alert and the health name the process. Killed by hand, the session
+    opens. With a Stop from the person it is the same: the Stop ends no worker by
+    force."""
     with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e:
         answered(e, e.say('First'))
         e.say('Work [fixture:slow=120000]')
@@ -894,31 +879,19 @@ def j30_held(route, paused, stop=False):
         def runs():
             return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19] == str(start)
         e.wait('the notice', notices, 60)
-        for inside in (e.root.name, '/', session, 'end-leftover', 'start'):
+        for inside in (e.root.name, '/', session, 'start'):
             assert inside not in notices()[0], (inside, notices())
         assert f'(proceso {pid})' in notices()[0] and f'(process {pid})' in notices()[0], notices()
-        needs = 'The process is paused. ' * paused + f'{UNKNOWN} {PERSON}'
-        assert needs in notices()[0] and 'solo con la palabra de una persona' in notices()[0], notices()
+        assert 'solo con la palabra de la persona que espera' in notices()[0], notices()
         [told] = e.wait('the alert', published, 30)
-        command = f'end-leftover {e.root / "entry.json"} --session {session} --pid {pid} --start {start} --word-of PERSON --reason WHY'
-        assert told['phase'] == 'session_held' and command in told['action'], told
-        assert needs in told['action'], told
+        assert (told['phase'], told['action']) == ('session_held', PERSON), told
+        assert f'process {pid} (start {start})' in told['summary'], told
         [shown] = health()
-        assert (shown['pid'], shown['start'], shown['stopped']) == (pid, start, paused) and command in shown['ends_it'], shown
-        assert shown['of_session'] == session and shown['unwritten'] is False and shown['no_command'] is None and shown['needs'] == needs, shown
+        assert (shown['pid'], shown['start'], shown['stopped'], shown['needs']) == (pid, start, paused, PERSON), shown
         time.sleep(12)
         assert runs() and len(notices()) == 1 and len(published()) == 1, (notices(), published())
         assert not list(path.parent.glob(f'ending-{pid}-*'))
-        ends = e.root / 'entry' / 'end-leftover.jsonl'
-        assert end_leftover(e, session, pid, start + 1).returncode == 1 and end_leftover(e, session, pid, start, reason='').returncode == 2
-        no = end_leftover(e, session, pid, start)
-        assert no.returncode == 1 and f'{needs} Ask again with --word-of PERSON' in no.stderr, no
-        assert runs() and not ends.exists(), 'something was ended or written'
-        done = end_leftover(e, session, pid, start, 'test-person')
-        assert done.returncode == 0, done
-        rows = [json.loads(line) for line in ends.read_text().splitlines()]
-        assert [r['state'] for r in rows] == ['asked', 'ended'], rows
-        assert all((r['word_of'], r['reason'], r['pid']) == ('test-person', 'It hangs', pid) for r in rows), rows
+        os.kill(pid, signal.SIGKILL)
         if stop:
             e.wait('it opened', lambda: e.worker() != pid and not health(), 60)
             e.wait('it stopped', lambda: any(m['text'].startswith(('Stopped.', 'Stopped:')) for m in list(e.bot.sent)), 60)
@@ -927,48 +900,43 @@ def j30_held(route, paused, stop=False):
         e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
         e.wait('it is resolved', lambda: published()[-1]['processing_state'] == 'resolved', 30)
         assert len(notices()) == 1 and len(published()) == 2 and not health(), (notices(), published(), health())
-        # Another has the session now.
-        late = end_leftover(e, session, pid, start)
-        assert late.returncode == 1 and f'Process {e.worker()} ' in late.stderr, late
-        # That one has nothing to lose, and takes a person's word as any other.
-        [path] = path.parent.glob('adapter-*.owner')
-        now = json.loads(path.read_text())
-        no = end_leftover(e, now['session'], now['worker']['pid'], now['worker']['start'])
-        assert no.returncode == 1 and PERSON in no.stderr and len(ends.read_text().splitlines()) == 2, no
 
 
 @contextlib.contextmanager
-def cannot_write(route, folder):
-    """An entry that comes back to a worker with an answer that it cannot write:
-    its journal's place is taken, or the whole directory takes nothing."""
+def cannot_write(route, slow):
+    """An entry goes away and its worker cannot write its journal, whose place is
+    taken: at a turn that takes this long, or with nothing to do (None)."""
     with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e:
         answered(e, e.say('First'))
-        e.say('Work [fixture:slow=4000,reply=The kept answer]')
+        if slow:
+            e.say(f'Work [fixture:slow={slow},reply=The kept answer]')
         time.sleep(2)
-        [e.owner] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
-        e.record = json.loads(e.owner.read_text())
-        tmp, end = e.owner.with_suffix('.tmp'), time.time() + 10
-        e.proc.kill()
-        e.proc.wait(10)
-        while not folder and not tmp.is_dir():
+        [owner] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        pid, tmp, end = json.loads(owner.read_text())['worker']['pid'], owner.with_suffix('.tmp'), time.time() + 10
+        while not tmp.is_dir():
             try:
                 tmp.mkdir()
             except FileExistsError:
                 assert time.time() < end, 'the journal is never at rest'
-        if folder:
-            tmp.parent.chmod(0o555)
+        e.proc.kill()
+        e.proc.wait(10)
 
         def health():
             with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
                 return json.loads(r.read())['held']
         e.health = health
         e.told = lambda words: [m['text'] for m in list(e.bot.sent) if words in m['text']]
-        e.writes = lambda: tmp.parent.chmod(0o755) if folder else tmp.rmdir()
-        try:
-            time.sleep(4)
-            yield e, e.record['session'], e.record['worker']['pid'], e.record['worker']['start']
-        finally:
-            tmp.parent.chmod(0o755)
+        time.sleep(4)
+        e.start()
+        yield e, e.say('Waits'), pid, tmp
+
+
+def ended(pid):
+    """It is gone, or only waits to be collected."""
+    try:
+        return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+    except OSError:
+        return True
 
 
 def last_alert(e):
@@ -976,81 +944,36 @@ def last_alert(e):
     return json.loads(e.wait('the alert', lambda: log.exists() and log.read_text().splitlines(), 30)[-1])
 
 
-def j30_unwritten(route):
-    """#2080: the worker that keeps the session has an answer that it cannot
-    write. The person, the alert, the health and the command say so, and it is
-    ended only with a person's word, also once it is paused and says nothing."""
-    with cannot_write(route, False) as (e, session, pid, start):
-        e.start()
-        waits = e.say('Waits')
-        e.wait('it is known', lambda: [h for h in e.health() if h['unwritten']], 60)
-        e.wait('the alert says so', lambda: f'{LOSES} {PERSON}' in last_alert(e)['action'], 60)
-        e.wait('the notice', lambda: e.told(f'{LOSES} {PERSON}'), 60)
-        os.kill(pid, signal.SIGSTOP)
-        says = f'The process is paused. {UNKNOWN} {PERSON}'
-        e.wait('it is said to be paused', lambda: [h for h in e.health() if h['stopped'] and h['needs'] == says], 60)
-        e.wait('the alert says that too', lambda: says in last_alert(e)['action'], 60)
-        no = end_leftover(e, session, pid, start)
-        assert no.returncode == 1 and says in no.stderr, no
-        assert not (e.root / 'entry' / 'end-leftover.jsonl').exists(), 'something was ended or written'
-        done = end_leftover(e, session, pid, start, 'test-person')
-        assert done.returncode == 0 and says in done.stderr, done
-        e.writes()
+def j30_unwritten(route, slow):
+    """#2080: the worker that keeps the session cannot write, with its answer
+    done, or still at work and nothing to lose yet. Nobody is told that there is
+    an answer: only that one may be lost. It arrives once it can write."""
+    with cannot_write(route, slow) as (e, waits, pid, tmp):
+        [shown] = e.wait('the health', e.health, 60)
+        assert (shown['pid'], shown['needs']) == (pid, PERSON), shown
+        e.wait('the notice', lambda: e.told(PERSON), 60)
+        assert last_alert(e)['action'] == PERSON, last_alert(e)
+        time.sleep(5)
+        assert not ended(pid) and len(e.told('(process')) == 1, list(e.bot.sent)
+        tmp.rmdir()
+        e.wait('its answer', lambda: e.told('The kept answer'), 60)
         e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
 
 
-def j30_lost(route, waiter):
-    """The worker says that it has such an answer, to the next one (`waiter`) or
-    to the command alone, and then nobody hears it any more, also after the entry
-    starts again. What was said is not known then, and what its end takes is the
-    same before and after, wherever it is told."""
-    with cannot_write(route, waiter) as (e, session, pid, start):
-        def asked_at(socket):
-            # Where its directory takes nothing, the record itself does.
-            e.owner.write_text(json.dumps({**e.record, 'socket': str(socket)}))
-
-        def command(says):
-            no = end_leftover(e, session, pid, start)
-            assert no.returncode == 1 and f'{says} {PERSON}' in no.stderr, no
-
-        def all_say(says):
-            e.wait('the health', lambda: [h['needs'] for h in e.health()] == [f'{says} {PERSON}'], 60)
-            e.wait('the alert', lambda: f'{says} {PERSON}' in last_alert(e)['action'], 60)
-            command(says)
-        if waiter:
-            e.start()
-            waits = e.say('Waits')
-            all_say(LOSES)
-            e.wait('the notice', lambda: e.told(f'{LOSES} {PERSON}'), 60)
-        else:
-            command(LOSES)
-            # As an unreleased version left it: nobody reads it.
-            boot = e.record['worker']['boot']
-            (e.owner.parent / f'unwritten-{pid}-{start}-{boot}').touch()
-        asked_at(e.root / 'nowhere.sock')
-        command(UNKNOWN)
-        if waiter:
-            all_say(UNKNOWN)
-            e.restart()
-        else:
-            e.start()
-            waits = e.say('Waits')
-        all_say(UNKNOWN)
-        e.wait('the notice', lambda: e.told(PERSON), 60)
-        time.sleep(12)
-        said = e.told(PERSON)
-        assert len(said) == 1 and (LOSES if waiter else UNKNOWN) in said[0], said
-        assert not (e.root / 'entry' / 'end-leftover.jsonl').exists() and not list(e.owner.parent.glob(f'ending-{pid}-*'))
-        asked_at(e.record['socket'])
-        e.writes()
-        e.wait('its answer', lambda: e.told('The kept answer'), 60)
+def j30_rests(route):
+    """The same worker with its only answer written and delivered leaves by
+    itself, though it still cannot write: nobody is asked for it."""
+    with cannot_write(route, None) as (e, waits, pid, tmp):
+        e.wait('it left', lambda: ended(pid), 30)
+        assert tmp.is_dir() and not e.told('(process'), list(e.bot.sent)
+        tmp.rmdir()
         e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
 
 
 def j30_full(route):
     """The worker that hangs takes no connection and its queue is full, for good.
-    Nobody waits for it: the command says in its time that nothing is known, the
-    health and the notice come, and the command with its flag ends it."""
+    Nobody waits for it: the health and the notice come, and once it is killed by
+    hand the session opens."""
     with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e, socket.socket(socket.AF_UNIX) as full:
         answered(e, e.say('First'))
         e.say('Work [fixture:slow=120000]')
@@ -1058,7 +981,7 @@ def j30_full(route):
         pid = e.worker()
         [path] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
         record = json.loads(path.read_text())
-        session, start, at = record['session'], record['worker']['start'], str(e.root / 'full.sock')
+        at = str(e.root / 'full.sock')
         full.bind(at)
         full.listen(0)
         queue = []
@@ -1073,17 +996,12 @@ def j30_full(route):
             path.write_text(json.dumps({**record, 'socket': at}))
             e.restart()
             waits = e.say('Waits')
-            asked = time.time()
-            no = end_leftover(e, session, pid, start)
-            assert time.time() - asked < 10, 'the refusal does not come'
-            assert no.returncode == 1 and f'{UNKNOWN} {PERSON}' in no.stderr and e.outcome(waits) != 'settled', no
-            e.wait('the notice', lambda: any(f'{UNKNOWN} {PERSON}' in m['text'] for m in list(e.bot.sent)), 60)
+            e.wait('the notice', lambda: any(PERSON in m['text'] for m in list(e.bot.sent)), 60)
             asked = time.time()
             with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
                 [held] = json.loads(r.read())['held']
-            assert time.time() - asked < 2 and held['pid'] == pid and held['unwritten'] is False, held
-            done = end_leftover(e, session, pid, start, 'test-person')
-            assert done.returncode == 0 and json.loads(done.stdout)['ended']['pid'] == pid, done
+            assert time.time() - asked < 2 and held['pid'] == pid and e.outcome(waits) != 'settled', held
+            os.kill(pid, signal.SIGKILL)
             e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
         finally:
             for one in queue:
@@ -1517,10 +1435,10 @@ def main():
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
                   (f'J14 {r}: a session that may have another writer waits, with a way out', lambda r=r: j14_leftover(r)),
                   (f'J30 {r}: a worker that hangs keeps its session until somebody ends it', lambda r=r: j30_held(r, False)),
-                  (f'J30 {r}: a paused worker is ended only on a person\'s word', lambda r=r: j30_held(r, True)),
-                  (f'J30 {r}: a worker with an answer it cannot write is ended only on that word too', lambda r=r: j30_unwritten(r)),
-                  (f'J30 {r}: a loss that the next one heard, then lost from sight', lambda r=r: j30_lost(r, True)),
-                  (f'J30 {r}: a loss that only the command heard, then lost from sight', lambda r=r: j30_lost(r, False)),
+                  (f'J30 {r}: a paused worker is told and not ended', lambda r=r: j30_held(r, True)),
+                  (f'J30 {r}: a worker that cannot write its answer is not said to lose one', lambda r=r: j30_unwritten(r, 4000)),
+                  (f'J30 {r}: nor one that cannot write and is still at work', lambda r=r: j30_unwritten(r, 29000)),
+                  (f'J30 {r}: a worker with nothing to lose leaves though it cannot write', lambda r=r: j30_rests(r)),
                   (f'J30 {r}: a full queue holds nobody', lambda r=r: j30_full(r)),
                   (f'J30 {r}: the same with a Stop, which ends no paused worker', lambda r=r: j30_held(r, True, True)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),

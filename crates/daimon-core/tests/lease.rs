@@ -8,9 +8,7 @@ use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use daimon_core::ids::SessionId;
-use daimon_core::lease::{
-    Lease, Place, alive, ask, being_ended, connect, end, finish, holder, left, reap, says_unwritten,
-};
+use daimon_core::lease::{Lease, Place, alive, ask, being_ended, connect, end, finish, reap};
 use daimon_core::process::ProcessId;
 
 const WITHIN: Duration = Duration::from_secs(5);
@@ -238,42 +236,6 @@ fn a_process_that_writes_here_proves_the_record_of_an_earlier_release() {
     assert!(shown(&moved).is_empty());
 }
 
-/// The explicit way out names one process, and finds only that.
-#[test]
-fn a_leftover_is_found_by_its_name_only() {
-    let dir = Dir::new("named");
-    let (mut child, mut lease) = started(&dir.0);
-    lease.place = None;
-    dir.lock();
-    lease.write(&dir.record()).unwrap();
-    let native = lease.natives[0].clone();
-    let found = |session, p: &ProcessId| left(&dir.0, session, p.pid, p.start);
-    let other = ProcessId {
-        start: native.start + 1,
-        ..native.clone()
-    };
-    assert_eq!(found("other", &native), Ok(None));
-    assert_eq!(found("gone", &other), Ok(None));
-    assert_eq!(found("gone", &native), Ok(Some(native.clone())));
-    assert_eq!(holder(&dir.0, "gone"), None);
-
-    // Of the worker that has the session now it is the worker that is named.
-    let mut worker = spawned(Command::new("sleep").arg("60").stdout(dir.lock()));
-    lease.worker = ProcessId::of_child(&worker).unwrap();
-    lease.place = Some(Place::of(&dir.0).unwrap());
-    lease.write(&dir.record()).unwrap();
-    let has = lease.worker.clone().unwrap();
-    assert!(found("gone", &native).is_err());
-    assert_eq!(found("gone", &has), Ok(Some(has.clone())));
-    assert_eq!(holder(&dir.0, "gone"), Some(has.clone()));
-    assert_eq!(holder(&dir.0, "other"), None);
-    for c in [&mut child, &mut worker] {
-        c.kill().unwrap();
-        c.wait().unwrap();
-    }
-    assert_eq!(found("gone", &has), Ok(None));
-}
-
 /// A free lock does not say that the worker ended (its file may have been
 /// replaced).
 #[test]
@@ -388,25 +350,6 @@ fn a_question_is_over_in_its_time() {
     }
     let (said, took) = asked(&dir.0.join("nobody"));
     assert!(said.is_none() && took < wait);
-}
-
-/// What an unreleased version kept beside the records is not read, nor touched.
-#[test]
-fn a_past_answer_beside_the_records_is_nothing() {
-    let dir = Dir::new("past-answer");
-    let mut child = spawned(Command::new("sleep").arg("60").stdout(dir.lock()));
-    let p = ProcessId::of_child(&child).unwrap().unwrap();
-    let file = dir
-        .0
-        .join(format!("unwritten-{}-{}-{}", p.pid, p.start, p.boot));
-    std::fs::write(&file, "").unwrap();
-    finish(&dir.0, &dir.0.join("adapter-x.lock"), WITHIN);
-    pass(&dir.0);
-    assert!(runs(&mut child) && !being_ended(&dir.0, &p));
-    assert!(!says_unwritten(&dir.0, "s1", &p, WITHIN));
-    assert!(end(Some(&dir.0), &p, WITHIN) && !child.wait().unwrap().success());
-    pass(&dir.0);
-    assert!(file.exists());
 }
 
 /// Without a place to write it, a Stop still ends the worker.

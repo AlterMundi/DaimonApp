@@ -9,9 +9,8 @@
 //!
 //! Only the owner decides its own end ([`Driver::may_end`]): nobody else knows
 //! what it has not written. The next worker asks and waits, and then says who
-//! keeps the session and what is known of it ([`Holder`]). It ends one only
-//! where that end was begun already ([`lease::finish`]); somebody else does with
-//! `daimon-entry end-leftover`.
+//! keeps the session ([`Holder`]). It ends one only where that end was begun
+//! already ([`lease::finish`]).
 //! An outcome the journal cannot take keeps its worker too, which tries again
 //! until it can or a stop comes.
 
@@ -73,16 +72,14 @@ pub(super) enum Stop {
 
 /// Why a session does not open beside a process that this record names, and
 /// which it is.
-fn in_the_way(p: &ProcessId, of: &Lease, why: &str) -> (String, Option<Holder>) {
+fn in_the_way(p: &ProcessId, why: &str) -> (String, Option<Holder>) {
     let holder = Holder {
         pid: p.pid,
         start: p.start,
         stopped: !p.goes_on(),
-        session: of.session.clone(),
-        unwritten: false,
     };
     let why = format!(
-        "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
+        "process {} (start {}) may still write it and {why}; it opens when that ends",
         p.pid, p.start
     );
     (why, Some(holder))
@@ -125,8 +122,7 @@ impl<B: Backend> Driver<B> {
         // Of the state directory, before it can be moved or replaced.
         let place = Place::of(&state)?;
         let started = Instant::now();
-        // Whom it was said of, and what they said.
-        let mut said = None;
+        let mut said = false;
         let taken = loop {
             // Who may still write this session, and is not followed or ended.
             let blocked;
@@ -138,8 +134,7 @@ impl<B: Backend> Driver<B> {
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
                     let runs = left.settle(&state).into_iter().next();
-                    blocked =
-                        runs.map(|p| in_the_way(p, &left, self::left(left.proves(&state, p))));
+                    blocked = runs.map(|p| in_the_way(p, self::left(left.proves(&state, p))));
                     if blocked.is_none() {
                         break true;
                     }
@@ -167,7 +162,7 @@ impl<B: Backend> Driver<B> {
                                     let why = "a process its record does not name has its lock";
                                     (why.into(), None)
                                 },
-                                |p| in_the_way(p, &other, left(other.proves(&state, p))),
+                                |p| in_the_way(p, left(other.proves(&state, p))),
                             ),
                             Err(e) => (e.to_string(), None),
                         }),
@@ -175,12 +170,9 @@ impl<B: Backend> Driver<B> {
                 }
                 Err(TryLockError::Error(e)) => return Err(e),
             }
-            // Said once, and again where that changes; the session opens here as
-            // soon as nobody is in the way.
-            if let Some((why, holder)) = blocked.filter(|_| started.elapsed() > LEAVE)
-                && said.as_ref() != Some(&holder)
-            {
-                said = Some(holder.clone());
+            // Said once; the session opens here as soon as nobody is in the way.
+            if let Some((why, holder)) = blocked.filter(|_| !said && started.elapsed() > LEAVE) {
+                said = true;
                 self.tell_unopened(why, true, holder);
             }
             if let Some(turn) = awaited {
@@ -252,12 +244,11 @@ impl<B: Backend> Driver<B> {
         if !same.is_some_and(|s| s.worker == owner.worker && s.holds(&state, lock)) {
             return None;
         }
-        let unwritten = says("unsaved") == Some(true);
         let follows = says("attached") == Some(false)
             && awaited.is_some()
             && work.as_ref() == awaited
             && !interrupted
-            && !unwritten
+            && says("unsaved") != Some(true)
             && owner.session.as_ref() == Some(&req.session);
         let now = Instant::now();
         let since = match expected {
@@ -268,8 +259,7 @@ impl<B: Backend> Driver<B> {
         if now.duration_since(since) <= KEPT {
             return None;
         }
-        let (why, holder) = in_the_way(worker, owner, "keeps it");
-        Some((why, holder.map(|h| Holder { unwritten, ..h })))
+        Some(in_the_way(worker, "keeps it"))
     }
 
     /// Where the next worker asks for this one.
