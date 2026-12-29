@@ -274,12 +274,13 @@ if(require.main===module)(async()=>{
     core('reply','d-3','plan ñ.pdf',{kind:'file',files:[file,{name:'bad',bytes:1,sha256:'x'}]});
     core('reply','d-4','A notice',{kind:'notice'});core('reply','d-5','Working on it',{kind:'progress'});
     core('reply','d-6','  ',{kind:'answer'});
-    const pages=server(c.events),asked=[];let fails;
+    const pages=server(c.events),asked=[],copied=[];let fails,held;
     const born=boot({portableDeliveryText:label,files:(box,item)=>shown.push([box.dataset.event,[...item.files].map(one=>one.name)]),
+      copyButton:read=>{const node=new (log(born).constructor)('button');node.textContent='Copy';node.addEventListener('click',async()=>{try{copied.push(await read());}catch(error){copied.push(error.message);}});return node;},
       listen:{allowed:()=>true,state:()=>'listen',start:source=>{started.push({...source});}},
       streamPages:route=>{
         const one=/^gateway\/v1\/stream\/(\d+)\/text$/.exec(route);if(!one)return pages(route);
-        asked.push(route);if(fails)throw Object.assign(Error('Synthetic'),{status:fails});
+        asked.push(route);if(held)return new Promise((resolve,reject)=>held.push({resolve,reject}));if(fails)throw Object.assign(Error('Synthetic'),{status:fails});
         return {schema:'daimon.gateway-stream/v1',seq:Number(one[1]),text:whole};
       }});
     born.setSessions(born.getSessions().concat({...born.getSessions()[0],id:topicId,title:'Lab',destination:null,latest_reply:null,view_available:true}));
@@ -299,12 +300,44 @@ if(require.main===module)(async()=>{
     await listens(box)[0].click();await settle();assert.equal(started.length,1,'What cannot be read whole is not heard in part');
     fails=undefined;await listens(box)[0].click();await settle();
     assert.deepEqual([started.at(-1).id,started.at(-1).revision],['stream:'+cut,digest(whole)],'The whole text is heard');
+    const copies=at=>{const found=[];const visit=node=>{if(node.textContent==='Copy'&&!node.children.length)found.push(node);node.children.forEach(visit);};visit(boxes()[at]);return found;};
+    assert.deepEqual(boxes().map((_,at)=>copies(at).length),[0,1,1,0,1,1],'What has a text is copied');
+    await copies(2)[0].click();await copies(1)[0].click();
+    assert.deepEqual([copied,box.children[1].textContent===whole],[[whole,'Short answer'],false],'Copied whole before it is shown whole');
     await more.click();await settle();
     assert.deepEqual([box.children[1].textContent===whole,note.hidden,more.hidden],[true,true,true]);
     assert.equal(asked.length,4,'It is read once');
     c.add(topicId,'reply','core_deliveries','d-7','Later',{kind:'answer'});await born.control.refresh('binding');await settle();
     assert.equal(boxes()[2].children[1].textContent,whole,'And stays whole when more arrives');
     assert(!born.reads.some(route=>route.startsWith('interaction/sessions/'+topicId)));
+    // A read that a view began says nothing to the one that replaced it, however it ends.
+    const again=async binding=>{await born.control.refresh(binding);await settle();born.byText('Lab').click();await settle();};
+    const reading=at=>boxes()[at].children.find(node=>node.textContent==='Continue reading');
+    const refusal=status=>Object.assign(Error('Synthetic'),{status}),answer={schema:'daimon.gateway-stream/v1',seq:cut,text:whole};
+    let view=0;
+    for(const press of [()=>reading(2),()=>listens(boxes()[2])[0]])for(const end of [one=>one.reject(refusal(403)),one=>one.reject(refusal(401)),one=>one.resolve(answer)]){
+      await again('view-'+view++);held=[];const from=started.length;
+      const pressed=press().click();await settle();assert.equal(held.length,1);
+      await again('view-'+view++);const kept=boxes().length;end(held[0]);await pressed;await settle();
+      assert.deepEqual([born.control.active,boxes().length,started.length,!!reading(2).hidden],[true,kept,from,false]);assert(kept>0);
+    }
+    // In the same view the refusal stands.
+    held=[];const refused=reading(2).click();await settle();held[0].reject(refusal(403));await refused;await settle();
+    assert.equal(born.control.active,false);
+  }
+  // A message with files that waits has one state, and it goes with the wait.
+  {
+    const c=journal(),topicId='6'.repeat(24),core=(kind,key,text,doc)=>c.add(topicId,kind,'core_originals',key,text,doc);
+    core('original','o-1','With a file',{role:'human',input_id:'o-1',files:[{name:'a',bytes:1,sha256:'a'.repeat(64)}]});
+    core('status','o-1:queued',null,{input_id:'o-1',phase:'queued'});
+    const born=boot({portableDeliveryText:label,streamPages:server(c.events),files:box=>{const node=new (box.constructor)('div');node.className='artifact-files';box.append(node);}});
+    born.setSessions(born.getSessions().concat({...born.getSessions()[0],id:topicId,title:'Lab',destination:null,latest_reply:null,view_available:true}));
+    await born.control.refresh('binding');await settle();born.byText('Lab').click();await settle();
+    const states=()=>log(born).children[0].children.filter(node=>node.className==='reply-status').map(node=>node.textContent);
+    assert.deepEqual(states(),[label('queued')]);
+    core('status','o-1:x',null,{input_id:'o-1',phase:'queued',native_accepted:false});await born.control.refresh('binding');await settle();assert.equal(states().length,1);
+    core('status','o-1:answered',null,{input_id:'o-1',phase:'answered',published:true});await born.control.refresh('binding');await settle();
+    assert.deepEqual(states(),[]);
   }
 
   // The integrating conversation keeps its own timeline: it is told the latest
