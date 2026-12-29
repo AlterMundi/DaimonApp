@@ -8,6 +8,7 @@ use std::path::Path;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::client::{CLIENT_ID_MAX, ClientId};
+use daimon_core::contract::Request;
 use daimon_core::engine::Incoming;
 use daimon_core::model::{Audience, InputKind, ReturnAddress, Surface, WakeClass};
 use daimon_core::{CoreError, Store};
@@ -39,6 +40,31 @@ fn incoming(surface: Surface, back: Surface) -> Incoming {
         dedup: None,
         envelope: None,
     }
+}
+
+/// Puts that word where the record names a client; what was changed.
+fn change(path: &Path, word: &str) -> BTreeMap<(String, String), Value> {
+    let kept = documents(path);
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut changed = BTreeMap::new();
+    for ((kind, id), body) in &kept {
+        let mut doc: Value = serde_json::from_str(body).unwrap();
+        match kind.as_str() {
+            "original" => {
+                doc["surface"] = json!(word);
+                doc["return_address"]["surface"] = json!(word);
+            }
+            "delivery" => doc["destination"]["surface"] = json!(word),
+            _ => continue,
+        }
+        db.execute(
+            "UPDATE docs SET body = ?1 WHERE kind = ?2 AND id = ?3",
+            rusqlite::params![doc.to_string(), kind, id],
+        )
+        .unwrap();
+        changed.insert((kind.clone(), id.clone()), doc);
+    }
+    changed
 }
 
 fn read(word: &str) -> Surface {
@@ -77,20 +103,93 @@ fn a_word_from_outside_is_checked() {
     assert!(serde_json::from_value::<Surface>(json!(7)).is_err());
 }
 
+/// This release takes nothing from another client and nothing for one, whatever
+/// the way in: an earlier one would not open the record (`STATE` of the entry).
 #[test]
-fn no_message_comes_with_what_is_no_word() {
-    let mut s = Sim::new();
+fn nothing_new_of_another_client_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
     s.conversation("t", "alpha");
-    let wrong = read("Not a word");
-    for (from, to) in [(wrong, Surface::Web), (Surface::Web, wrong)] {
-        let now = s.t();
-        let refused = s.core.receive(now, incoming(from, to));
-        assert!(
-            matches!(refused, Err(CoreError::Rejected(_))),
-            "{refused:?}"
+    let mut sent = incoming(Surface::Web, Surface::Web);
+    sent.dedup = Some("web:1".into());
+    let now = s.t();
+    s.core.receive(now, sent.clone()).unwrap();
+    let before = documents(&path);
+    for word in ["native-app", "Not a word"] {
+        let (other, now) = (read(word), s.t());
+        let address = incoming(Surface::Web, other).return_address;
+        let text = || "hello".to_owned();
+        let mut again = sent.clone();
+        again.surface = other;
+        let core = &mut s.core;
+        let refused = [
+            core.receive(now, incoming(other, Surface::Web)).map(|_| ()),
+            core.receive(now, incoming(Surface::Web, other)).map(|_| ()),
+            // Also what came before under the same key.
+            core.receive(now, again).map(|_| ()),
+            core.notify(now, address.clone(), text()),
+            core.notify_state(now, address.clone(), text(), ("topic", "state")),
+            core.notify_quietly(now, address.clone(), text(), ("topic", "state")),
+            core.renew_or_tell(now, &c("t"), human(), "", address.clone())
+                .map(|_| ()),
+            core.tell_not_renewed(now, &c("t"), address.clone(), CoreError::Busy(c("t"))),
+            core.human_topic(now, &c("t"), "name", address),
+            core.set_home_surface(now, &c("t"), other),
+        ];
+        for (n, refused) in refused.into_iter().enumerate() {
+            assert!(
+                matches!(refused, Err(CoreError::Rejected(_))),
+                "{word} {n}: {refused:?}"
+            );
+        }
+    }
+    assert_eq!(documents(&path), before);
+}
+
+/// Two identities that are written alike would be two destinations until the
+/// next start, and one from then on.
+#[test]
+fn a_client_the_core_names_has_no_other_identity() {
+    for word in ["telegram", "web", "matrix", "internal"] {
+        assert_eq!(ClientId::new(word), None);
+        assert!(serde_json::from_value::<ClientId>(json!(word)).is_err());
+    }
+}
+
+/// A message that still waits, of a client of a later release or with a damaged
+/// word: it is served, and the adapter is told no client that is none.
+#[test]
+fn an_adapter_is_told_no_damaged_word() {
+    for (word, told) in [
+        ("native-app", json!("native-app")),
+        ("Not a word", Value::Null),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("t", "alpha");
+        s.say("t", "first");
+        let now = s.now;
+        drop(s);
+        change(&path, word);
+        let mut s = Sim::reopen(&path, config(), caps(), now + 10);
+        s.boot(&sid);
+        let inputs = s.sent.iter().find_map(|(_, request)| match request {
+            Request::Prepare { inputs, .. } => Some(serde_json::to_value(inputs).unwrap()),
+            _ => None,
+        });
+        let input = &inputs.unwrap()[0];
+        assert_eq!(input.get("surface").unwrap_or(&Value::Null), &told);
+        assert!(!input.to_string().contains("Not a word"), "{input}");
+        // The record keeps what it had.
+        let kept = documents(&path);
+        let ((_, _), kept) = kept.iter().find(|((k, _), _)| k == "original").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(kept).unwrap()["surface"],
+            word
         );
     }
-    assert!(s.obs().originals.is_empty());
 }
 
 /// Neither a client of a later release nor a damaged word keeps the core from
@@ -108,27 +207,7 @@ fn a_record_with_another_client_opens_and_keeps_its_word() {
         let now = s.now;
         drop(s);
 
-        let kept = documents(&path);
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let mut changed = BTreeMap::new();
-        for ((kind, id), body) in &kept {
-            let mut doc: Value = serde_json::from_str(body).unwrap();
-            match kind.as_str() {
-                "original" => {
-                    doc["surface"] = json!(word);
-                    doc["return_address"]["surface"] = json!(word);
-                }
-                "delivery" => doc["destination"]["surface"] = json!(word),
-                _ => continue,
-            }
-            db.execute(
-                "UPDATE docs SET body = ?1 WHERE kind = ?2 AND id = ?3",
-                rusqlite::params![doc.to_string(), kind, id],
-            )
-            .unwrap();
-            changed.insert((kind.clone(), id.clone()), doc);
-        }
-        drop(db);
+        let changed = change(&path, word);
         assert_eq!(changed.len(), 2, "one original and its answer");
 
         let mut s = Sim::reopen(&path, config(), caps(), now + 10);

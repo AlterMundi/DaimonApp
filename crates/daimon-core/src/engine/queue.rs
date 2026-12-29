@@ -48,6 +48,15 @@ pub struct Incoming {
     pub wake: WakeClass,
 }
 
+impl Incoming {
+    /// Whether the core takes a message of that client, and an answer for the
+    /// one it asks for ([`Surface::admitted`]).
+    pub(crate) fn admitted(&self) -> Result<(), CoreError> {
+        self.surface.admitted()?;
+        self.return_address.surface.admitted()
+    }
+}
+
 /// The result of receiving an original.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Received {
@@ -185,6 +194,7 @@ impl Core {
         incoming: Incoming,
         project: Option<String>,
     ) -> Result<Received, CoreError> {
+        incoming.admitted()?;
         self.run(now, |core| {
             let mut incoming = incoming;
             // Another conversation's request about a project goes to where
@@ -225,13 +235,6 @@ impl Core {
                 original,
                 duplicate: true,
             });
-        }
-        for surface in [incoming.surface, incoming.return_address.surface] {
-            if let Surface::Client(id) = surface
-                && !id.is_valid()
-            {
-                return Err(CoreError::Rejected("no such word for a client".into()));
-            }
         }
         // Routine attention never resets the count or lifts a brake: only
         // the evidence a goal waits for does (#1823, design §9.3).
@@ -776,7 +779,10 @@ impl Core {
                     Audience::Conversation { id } => format!("conversation {id} only"),
                 }
             )),
-            surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
+            // What a damaged record has in the place of a client is none.
+            surface: (matches!(o.author, Author::Human { .. })
+                && !matches!(o.surface, Surface::Client(id) if !id.is_valid()))
+            .then_some(o.surface),
             client: (o.envelope.as_ref())
                 .filter(|_| matches!(o.author, Author::Human { .. }))
                 .and_then(|e| e.client.clone().map(Box::new)),
