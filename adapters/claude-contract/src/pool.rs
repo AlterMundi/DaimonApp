@@ -74,9 +74,11 @@ pub struct Cut {
 
 /// The seat a turn takes.
 pub struct Taken {
-    /// It is another seat. One that was ended for a move that did not come
-    /// about starts again on its own, and this is not a move.
+    /// It is another account: what the one before refused may be given here.
+    /// The same one under another name, or in another directory, is not.
     pub moved: bool,
+    /// Claude does not run there: another account, or another directory.
+    pub restart: bool,
     /// The history the seat holds.
     pub transcript: Option<String>,
     /// How much of the seat's plan is used.
@@ -332,7 +334,7 @@ impl Pool {
 
     /// Takes the session's seat for a turn and puts it in the harness's
     /// environment, once what the provider said of it is recorded. Returns
-    /// whether it is another seat, and the history the seat holds.
+    /// whether it is another account, and the history the seat holds.
     ///
     /// Called at a turn boundary only. Where a move is due while Claude is
     /// there, `cut` ends it first, and with it its background work (#1794), once
@@ -422,8 +424,10 @@ impl Pool {
             directory,
             account,
         };
-        let moved = self.seat.as_ref() != Some(&seat);
-        if moved {
+        let before = self.seat.as_ref();
+        let moved = before.is_none_or(|b| b.account != seat.account);
+        let restart = moved || before.is_none_or(|b| b.directory != seat.directory);
+        if before != Some(&seat) {
             eprintln!("Claude seat: {}", seat.slot);
             args.env.retain(|(k, _)| k != CONFIG_DIR);
             args.env.push((CONFIG_DIR.into(), seat.directory.clone()));
@@ -431,6 +435,7 @@ impl Pool {
         }
         Ok(Taken {
             moved,
+            restart,
             transcript: answer["transcript"].as_str().map(String::from),
             usage: usage(&answer["windows"]),
         })

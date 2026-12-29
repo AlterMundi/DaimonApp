@@ -878,6 +878,40 @@ def early_not_moved(p):
     assert p.pin(native) == origin and times(w, 'Third') == 1 and not noted(w), w.history()
 
 
+def renamed(p, directory=False):
+    """The pool's owner changes the name of a seat, or its `directory`, while
+    it refuses a message: it is the same account, which is not given it again.
+    Claude runs where the seat is now."""
+    w, native, origin = early(p)
+    p.limit(origin, 600, undated=True)
+    w.send(*turn('t2', 'Second [fixture:slow=1600]'))
+    until('it was not given', lambda: times(w, 'Second'), 20)
+    pool = json.loads(p.file.read_text())
+    [seat] = [a for a in pool['accounts'] if a['slot'] == origin]
+    if directory:
+        other = p.root / 'pool' / 'elsewhere'
+        shutil.copytree(p.seat(origin), other)
+        (other / 'limit.json').unlink()
+        seat['configurationDirectory'] = str(other)
+    else:
+        seat['slot'] = 'renamed'
+    changed = p.file.with_suffix('.new')
+    changed.write_text(json.dumps(pool))
+    changed.chmod(0o600)
+    changed.replace(p.file)
+    if directory:  # the broker keeps a session where it was, until it has it elsewhere
+        with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('UPDATE pins SET config=?', (str(other),))
+    refused = w.wait('outcome', 30, turn='t2')['result']
+    assert refused['result'] == 'refused_before_work', refused
+    assert times(w, 'Second') == 1 and not p.rows('SELECT 1 FROM transitions'), w.history()
+    (p.seat(origin) / 'limit.json').unlink()
+    assert 'remember' in texts(w.run('t3', 'Third'))[0]
+    assert times(w, 'Third') == 1 and json.loads((w.state / 'seat.json').read_text())['slot'] == seat['slot'], w.history()
+    if directory:
+        assert any('Third' in x for x in p.prompts('elsewhere', native)), 'Claude runs in the old directory'
+
+
 def early_waits_for_work(p):
     """At 83 % used with a subagent and a command in the background, an early
     move cuts nothing: the seat still has quota, so the session keeps it
@@ -1448,6 +1482,8 @@ CHECKS = [
     ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),
     ('at 81 % used, with a seat at 30 %, it moves at the next turn', early_move),
     ('an early move that does not come about gives the message once', early_not_moved),
+    ('a seat that has another name now is given the message once', renamed),
+    ('... and so is one in another directory, where Claude then runs', functools.partial(renamed, directory=True)),
     ('an early move waits while subagents and background work run, also over a stop before commit', early_waits_for_work),
     ('an early move cuts nothing over a worker restart', early_waits_over_a_restart),
     ('a seat that is out: a stop before commit still resumes the cut work, apart from the next request', stopped_before_commit),

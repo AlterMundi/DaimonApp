@@ -706,8 +706,9 @@ impl Sdk {
     /// at every turn boundary, so that a move that is due (the seat is out,
     /// or past the pool's early threshold) happens there. `ending`: the
     /// native turn is at its end (its Stop hook), so it is not cut. Claude
-    /// ends if it runs on another one, or if its work was cut for the move;
-    /// says whether Claude must start again.
+    /// ends for a move, also for one that then does not come about, and where
+    /// it runs in another directory. Says whether the session has another
+    /// account now, and not whether Claude ended.
     fn sit(&mut self, kit: &mut Kit, ending: bool) -> Result<bool, String> {
         self.refusal = None;
         let idle = self.idle();
@@ -769,10 +770,11 @@ impl Sdk {
         match taken {
             Ok(Taken {
                 moved,
+                restart,
                 transcript,
                 usage,
             }) => {
-                if moved {
+                if restart {
                     self.proc = None;
                 }
                 self.transcript = transcript;
