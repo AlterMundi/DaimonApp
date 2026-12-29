@@ -545,7 +545,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertIn('stream.events', LocalClient.OPERATIONS)
 
     def test_the_whole_text_and_the_files_of_an_event(self):
-        long, body = 'ñandú ' * 1000, b'bytes'
+        long, echo, body = 'ñandú ' * 1000, '#Topic: ' * 500 + 'FINAL', b'bytes'
         sha = hashlib.sha256(body).hexdigest()
         files = [{'name': 'plano ñ.pdf', 'media_type': 'application/pdf', 'bytes': len(body), 'sha256': sha}]
         cut = {'cut': True, 'chars': len(long)}
@@ -568,13 +568,15 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('ALTER TABLE integrator_stream ADD COLUMN whole TEXT')
             db.execute('UPDATE integrator_stream SET whole=? WHERE seq<3', (long,))
-            # Asked in the app: the message of the Gateway, or its notice, has it.
-            db.execute("INSERT INTO interaction_native_messages(item_id,text) VALUES('newcore:100:7:d-2',?)", ('#Topic: ' + long + '[more]',))
-            db.execute("INSERT INTO audit_log VALUES('canonical_routing_notice',?)",
-                       (json.dumps({'new_core_delivery': 'd-3', 'conversation': '100:7', 'answer': '#Topic: ' + long}),))
+            # What the Gateway shows of an answer asked in the app has more around it: never read for it.
+            db.execute('UPDATE integrator_stream SET text=?,doc=? WHERE seq IN (3,4)', (echo[:4000], json.dumps({'cut': True, 'chars': len(echo)})))
+            db.execute('UPDATE integrator_stream SET whole=? WHERE seq=3', (echo,))
+            db.executemany("INSERT INTO interaction_native_messages(item_id,text) VALUES(?,?)",
+                           [(f'newcore:100:7:d-{n}', '#Topic: ' + echo) for n in (2, 3)])
         device = self.device()
-        for seq in (1, 3, 4):
-            self.assertEqual(valid('eventText', text(seq, device).json()), {'schema': 'daimon.gateway-stream/v1', 'seq': seq, 'text': long})
+        for seq, whole in ((1, long), (3, echo)):
+            self.assertEqual(valid('eventText', text(seq, device).json()), {'schema': 'daimon.gateway-stream/v1', 'seq': seq, 'text': whole})
+        self.assertEqual(text(4).status_code, 410)
         self.assertEqual(self.local.text(1)['text'], long)
         page = valid('streamPage', self.client.get('/api/gateway/v1/stream', headers=self.owner).json())['items']
         self.assertEqual((len(page[0]['text']), page[0]['doc'], 'whole' in page[0]), (4000, cut, False))

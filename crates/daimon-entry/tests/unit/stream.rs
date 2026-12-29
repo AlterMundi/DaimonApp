@@ -736,13 +736,13 @@ fn a_cut_answer_is_whole_in_its_row() {
     let dir = ok(tempfile::tempdir());
     let path = store(dir.path(), true);
     let long = "ñandú ".repeat(1000);
-    let made = |surface, conversation: &str| {
+    let made = |surface, conversation: &str, text: &str| {
         let mut d = answer(&[], published());
-        d.text.clone_from(&long);
+        d.text = text.into();
         (d.destination.surface, d.destination.conversation) = (surface, conversation.into());
         rows(&observed(vec![d]), "-1001:8", "e", "100", Timestamp(20))
     };
-    let new = made(Surface::Telegram, "-1001:8");
+    let new = made(Surface::Telegram, "-1001:8", &long);
     let mut old = new.clone();
     old[0].whole = None;
     old[0].doc = json!({"delivery": "d-e0000000006", "kind": "answer", "part": 0, "parts": 1,
@@ -766,9 +766,18 @@ fn a_cut_answer_is_whole_in_its_row() {
     );
     ok(ok(Writer::new(&path, "100", "-1001:8")).write(&[row("reply", "d-e0000000009", 30)]));
     assert_eq!(wholes(&path).len(), 2);
-    // Asked in the app, the Gateway's own message is the whole one.
-    let web = made(Surface::Web, "-1001:1");
-    assert_eq!((&web[0].whole, &web[0].doc["cut"]), (&None, &json!(true)));
+    // One asked in the app too, and one that only fills the bound: nothing else
+    // tells it from a cut one of an earlier release, which says nothing.
+    let web = made(Surface::Web, "-1001:1", &long);
+    assert_eq!(web[0].whole.as_deref(), Some(&*long));
+    let full = "x".repeat(TEXT_BOUND);
+    let filled = made(Surface::Web, "-1001:1", &full);
+    assert_eq!(
+        (&filled[0].whole, &filled[0].doc["cut"]),
+        (&Some(full.clone()), &Value::Null)
+    );
+    let under = made(Surface::Web, "-1001:1", &full[1..]);
+    assert_eq!(under[0].whole, None);
 }
 
 /// What came with a message or an answer is named, and nothing else is said.

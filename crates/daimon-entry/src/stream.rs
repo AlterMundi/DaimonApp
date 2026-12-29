@@ -116,7 +116,7 @@ pub(crate) struct Row {
     pub at: u64,
     /// The text, bounded.
     pub text: Option<String>,
-    /// The whole text, if it is cut and nothing else in this store has it.
+    /// The whole text, if it fills the bound.
     pub whole: Option<String>,
     /// What the app reads beside the text.
     pub doc: Value,
@@ -185,13 +185,15 @@ fn message<'a>(
     if !files.is_empty() {
         doc["files"] = files.into();
     }
-    let short = bounded(text);
-    let whole = (short.len() < text.len()).then(|| text.to_owned());
-    if whole.is_some() {
+    let chars = text.chars().count();
+    if chars > TEXT_BOUND {
         doc["cut"] = true.into();
-        doc["chars"] = text.chars().count().into();
+        doc["chars"] = chars.into();
     }
-    (Some(short), whole)
+    // One that fills the bound too: nothing else tells it from a cut one that
+    // an earlier release wrote.
+    let whole = (chars >= TEXT_BOUND).then(|| text.to_owned());
+    (Some(bounded(text)), whole)
 }
 
 fn bare(digest: &str) -> &str {
@@ -452,8 +454,7 @@ pub(crate) fn rows(
             key: d.id.0.clone(),
             at,
             text,
-            // Answered in the app, the Gateway's own message has it whole.
-            whole: whole.filter(|_| at_home),
+            whole,
             doc,
             only: if before.is_empty() {
                 Only::Always

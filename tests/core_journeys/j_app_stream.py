@@ -85,6 +85,8 @@ S24. files, both ways: named with type, size and digest, and read by the event
      the size are left.
 S25. an answer over the 4000 characters: its row keeps its size and says how
      long the whole is, and the whole is read by its event.
+S27. the same asked in the app with this topic selected: exactly the answer,
+     before the Gateway shows it, whatever words it repeats.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -482,6 +484,30 @@ def cut_answer():
         assert whole(g, reply) == text
 
 
+def asked_in_the_app(g, x, reply, n):
+    """Its answer goes to the app's general; its row, and the text the core has."""
+    x.flag('admit', x.key, 'old', 'web', 'human', f'web:in-{n}', json.dumps({
+        'client_id': f'in-{n}', 'text': f'From the app [fixture:reply={reply}]', 'author': 100,
+        'return': {'surface': 'web', 'conversation': f'{CHAT}:1', 'message': f'in-{n}'}}))
+    def rows(events):
+        return [e for e in events if e['kind'] == 'reply' and e['doc']['delivery'] in ids]
+    ids = {d['id']: d['text'] for d in wait('the answer handed to the app', lambda: [
+        d for d in x.observe()['deliveries'] if d['destination']['surface'] == 'web' and d['state']['state'] == 'published'
+        and d['destination']['message'] == f'in-{n}' and d['kind'] == 'answer'])}
+    [event] = rows(g.until('its row', rows))
+    return event, ids[event['doc']['delivery']]
+
+
+ECHO = '#Topic: ' * 500 + 'FINAL'
+
+
+def cut_answer_in_the_app():
+    with Gateway() as g, rig(g) as x:
+        event, text = asked_in_the_app(g, x, ECHO, 1)
+        assert text.count('FINAL') == 1 and event['doc']['cut'], event
+        assert whole(g, event) == text, whole(g, event)[-40:]
+
+
 def beside_the_earlier_release():
     with Gateway() as g, rig(g) as x:
         def conflicts():
@@ -492,6 +518,7 @@ def beside_the_earlier_release():
         x.entry.wait(10)
         x.start(EARLIER / 'daimon-entry')
         again = long_answer(g, x, 2)
+        app, app_text = asked_in_the_app(g, x, ECHO, 1)
         told = conflicts()
         assert again['seq'] > reply['seq'] and 'cut' not in again['doc'], again
         before = g.mine()
@@ -511,6 +538,7 @@ def beside_the_earlier_release():
         assert third['doc']['cut'] and whole(g, reply) == text, third
         # What the earlier one cut is whole now too.
         assert LONG.strip() in whole(g, again)
+        assert whole(g, app) == app_text and 'cut' not in app['doc'], app
         # It only says that it finds the cut rows other than it writes them.
         assert conflicts() == told == 2, (x.root / 'entry.log').read_text()
 
@@ -966,4 +994,5 @@ if __name__ == '__main__':
          ('S22 what a turn says is in the app while it runs, and once', as_it_happens),
          ('S23 a delivery settled by hand ends the wait of its message', settled_by_hand),
          ('S24 a file of a message and of an answer, read by its event', files_both_ways),
-         ('S25 an answer cut in its row is read whole', cut_answer)])
+         ('S25 an answer cut in its row is read whole', cut_answer),
+         ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app)])

@@ -335,15 +335,15 @@ socket also serves `input stream SEQ` (forward only).
 characters. `doc.cut: true` says that it is only the beginning, and `doc.chars`
 how many characters the whole has; the page of events never carries the whole.
 `event.text` returns it (`eventText`: `{schema, seq, text}`), from the column
-`whole` of the event's row, or from the message that Gateway shows for what was
-answered in the app. `doc.files` names what came with a message or an answer,
+`whole` of the event's row, also for what was asked in the app. `doc.files` names what came with a message or an answer,
 `[{name, media_type, bytes, sha256}]`, and `file.read` gives the bytes of one of
 them, as `application/octet-stream`. Both read an event of the paired owner only
 (404 otherwise); `event.text` has the permission of `stream.events`, and
 `file.read` needs also the permission of the daimon's files (`artifact_access` of
 a device). The bytes are kept beside the store of the engine flag for 30 days
 and up to 5 GB for each host, the oldest going first, never one that a delivery
-still owes; a file over 50 MB is only named. 410 says that they are not kept, and
+still owes nor one staged in the last hour (the 5 GB are what each hourly sweep
+goes back to, not a ceiling at every moment); a file over 50 MB is only named. 410 says that they are not kept, and
 503 to ask again: the event still has the name and the size. An event that an
 earlier release wrote has no `files`, and its `cut` is not said: `event.text`
 gives the whole text of a full one once its entry started with this release, and

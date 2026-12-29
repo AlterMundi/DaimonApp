@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{OptionalExtension, params};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -104,8 +105,12 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     private_dir(&dir)?;
     let sha = hex(bytes);
     let path = dir.join(&sha);
-    // Kept from now on again: the bound goes by this time.
-    let touched = std::fs::File::open(&path).and_then(|f| f.set_modified(SystemTime::now()));
+    // Kept from now on again: the bound goes by this time, so never while a
+    // sweep that already looked at it may take it away.
+    let touched = {
+        let _held = hold(&dir, FlockOperation::LockExclusive)?;
+        std::fs::File::open(&path).and_then(|f| f.set_modified(SystemTime::now()))
+    };
     if touched.is_ok() {
         let kept = read_gateway_file(store, &sha, bytes.len() as u64)?;
         return if kept == bytes {
@@ -127,6 +132,14 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
         .map_err(|e| file_error("the staged file cannot be written", e))?;
     std::fs::rename(&tmp, &path).map_err(|e| file_error("the staged file cannot be kept", e))?;
     Ok(sha)
+}
+
+/// The staging directory, held for as long as what it gives is kept.
+fn hold(dir: &Path, how: FlockOperation) -> Result<std::fs::File, FlagError> {
+    let failed = |e| file_error("the staging directory", e);
+    let held = std::fs::File::open(dir).map_err(failed)?;
+    flock(&held, how).map_err(|e| failed(e.into()))?;
+    Ok(held)
 }
 
 /// How long a staged file is kept, and how much of them a host keeps.
@@ -330,23 +343,28 @@ impl FlagStore {
 
     /// Bounds the files staged beside `store`: those older than 30 days go,
     /// and past 5 GB the oldest, never one that a delivery not shown yet or a
-    /// message not taken yet still needs.
+    /// message not taken yet still needs, nor one staged in the last hour: the
+    /// 5 GB are what a sweep goes back to, not a ceiling at every moment. One
+    /// sweep at a time: another one meanwhile does nothing.
     pub fn bound_gateway_files(&self, store: &Path) -> Result<(), FlagError> {
         self.bound_files(store, MOST_BYTES)
     }
 
     fn bound_files(&self, store: &Path, most: u64) -> Result<(), FlagError> {
         let failed = |e| file_error("the staging directory", e);
-        let dir = match std::fs::read_dir(gateway_files(store)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            dir => dir.map_err(failed)?,
+        let dir = gateway_files(store);
+        if !dir.exists() {
+            return Ok(());
+        }
+        let Ok(_held) = hold(&dir, FlockOperation::NonBlockingLockExclusive) else {
+            return Ok(());
         };
         let age = |m: &std::fs::Metadata| {
             let at = m.modified().unwrap_or(SystemTime::now());
             at.elapsed().unwrap_or_default()
         };
         let mut files = Vec::new();
-        for entry in dir {
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
             let entry = entry.map_err(failed)?;
             if let Ok(m) = entry.metadata()
                 && m.is_file()
@@ -368,16 +386,7 @@ impl FlagStore {
             if !name.starts_with('.') && owed.query_row([&name], |r| r.get(0))? {
                 continue;
             }
-            // Out of its name first: one staged again meanwhile is given back.
-            let out = path.with_file_name(format!(".{name}.out"));
-            if std::fs::rename(&path, &out).is_err() {
-                continue;
-            }
-            if std::fs::symlink_metadata(&out).is_ok_and(|m| age(&m) < FRESH) {
-                std::fs::rename(&out, &path).map_err(failed)?;
-                continue;
-            }
-            std::fs::remove_file(&out).map_err(failed)?;
+            std::fs::remove_file(&path).map_err(failed)?;
             total -= bytes;
         }
         Ok(())
@@ -637,6 +646,43 @@ mod tests {
         s.gateway_delivered(&d.conversation, "d-f", "native:1", 3)?;
         s.bound_gateway_files(&store)?;
         assert!(!there(&shown) && there(&sent));
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        Ok(())
+    }
+
+    /// Every entry of the host sweeps: together they remove what one would.
+    #[test]
+    fn sweeps_at_once_remove_no_more_than_one() -> Result<(), FlagError> {
+        let dir = std::env::temp_dir().join(format!("flag-sweeps-{}", std::process::id()));
+        let store = dir.join("flag.sqlite");
+        let files = gateway_files(&store);
+        std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        private_dir(&files)?;
+        let path = |n: u64| files.join(format!("{n:064}"));
+        for _ in 0..20 {
+            for n in 0..101 {
+                let at = SystemTime::now() - Duration::from_secs(7200 + 60 * (101 - n));
+                std::fs::write(path(n), b"0123456789")
+                    .and_then(|()| std::fs::File::open(path(n))?.set_modified(at))
+                    .map_err(|e| file_error("test", e))?;
+            }
+            let at_once = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                let sweep = || {
+                    let s = FlagStore::open(&store)?;
+                    at_once.wait();
+                    s.bound_files(&store, 1000)
+                };
+                let all: Vec<_> = (0..4).map(|_| scope.spawn(sweep)).collect();
+                all.into_iter().try_for_each(|t| t.join().unwrap_or(Ok(())))
+            })?;
+            assert!(!path(0).exists() && (1..101).all(|n| path(n).exists()));
+        }
+        // While one is at work, another does nothing.
+        let held = hold(&files, FlockOperation::LockExclusive)?;
+        FlagStore::open(&store)?.bound_files(&store, 0)?;
+        assert!(path(1).exists());
+        drop(held);
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
         Ok(())
     }

@@ -1221,16 +1221,6 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             row, doc = self.stream_event(seq, db)
             text, whole = row['text'] or '', row.get('whole')
-            if whole is None and row['source'] == 'core_deliveries' and doc.get('cut'):
-                # Answered in the app: the message that Gateway shows has it, after the name of its topic.
-                _, topic, delivery = row['source_key'].split('/')
-                shown = db.execute('SELECT text FROM interaction_native_messages WHERE item_id=?',
-                                   (f'newcore:{topic}:{delivery}',)).fetchone() or db.execute(
-                    """SELECT json_extract(details_json,'$.answer') FROM audit_log WHERE action='canonical_routing_notice'
-                       AND json_extract(details_json,'$.new_core_delivery')=? AND json_extract(details_json,'$.conversation')=?""",
-                    (delivery, topic)).fetchone()
-                at = shown[0].find(text) if shown and shown[0] else -1
-                whole = shown[0][at:at + doc['chars']] if at >= 0 else None
             if whole is None and (doc.get('cut') or len(text) >= 4000):
                 raise LookupError('The whole text is not here')
         return {'schema': self.STREAM, 'seq': seq, 'text': text if whole is None else whole}
