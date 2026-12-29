@@ -67,12 +67,12 @@ transport and history; do not silently replace them with this default.
 
 `"provider": "gemini-tts"` with `gemini-3.8-flash-tts` or
 `gemini-3.8-flash-lite-tts` gives the same PCM16 stream, cache and receipts.
-Nothing else changes: point the engine's `binding` at the other route file.
+Point `speech.binding` at that route file and, to use it unless the person chooses
+otherwise, set `voice_services_default="current"` and leave out
+`voice_services_only`. `speech_openai` stays an OpenAI route: the page offers it as
+"OpenAI only", so another provider is refused there. To go back, restore the values.
 Its price doubles on 1 January 2027 and is then close to `gpt-realtime-2.1-mini`.
-`instruction` becomes the reading style. The options keep their first names
-(`speech_openai`, `voice_services_default="openai"`): they name the conversation
-engine, not the vendor. `match_conversation_voice` needs an OpenAI route, since
-Avatar takes its voice from it.
+`instruction` becomes the reading style.
 
 A finished clip is transcribed the same way: `"provider": "gemini"`,
 `"model": "gemini-transcribe-1"` in the `interaction_asr.py` binding, instead of

@@ -6,6 +6,7 @@ execution authority. No Responses backend, tools, fallback or automatic retry.
 """
 import base64
 from contextlib import suppress
+from difflib import SequenceMatcher
 import hashlib
 import io
 import json
@@ -47,14 +48,24 @@ def connect(endpoint,model,token,timeout):
         timeout=min(timeout,10),suppress_origin=True,redirect_limit=0)
 
 
-# The provider writes numbers in its own way ("17:45", "diecisiete cuarenta y
-# cinco"), so a whole reading may never match its text. Without this, its session
-# stays open, billed and adding silence, until the deadline.
-UNMATCHED_QUIET = 4
-
-
 def normalized(text):
     return ' '.join(re.findall(r'\w+',text.casefold()))
+
+
+def said_to_the_end(transcript,passage):
+    """Every word was said, also when the provider wrote a number another way.
+
+    It writes "17:45" or "diecisiete cuarenta y cinco" as it likes, and joins or
+    splits a name. A word with no counterpart is a word not said yet: a pause
+    never ends a reading. A reading that ends in such a number waits, as before.
+    """
+    said,text=transcript.split(),passage.split();end=None
+    for kind,a,b,c,d in SequenceMatcher(None,said,text,autojunk=False).get_opcodes():
+        if kind=='replace' and ''.join(said[a:b])==''.join(text[c:d]):kind='equal'
+        if kind=='replace' and not (d-c<=8 and any(ch.isdigit() for word in (*said[a:b],*text[c:d]) for ch in word)):return False
+        if kind in ('delete','insert'):return False
+        end=kind
+    return end=='equal'
 
 
 def render(config,fields,token,max_audio,*,connector=None,progress=None,cancel=None,clock=time.monotonic):
@@ -81,9 +92,9 @@ def render(config,fields,token,max_audio,*,connector=None,progress=None,cancel=N
             now=clock()
             if now>=deadline or closing and now>=close_deadline:raise SpeechError('audition-finalization-unconfirmed')
             if cancel is not None and cancel.is_set():failure=failure or 'audition-cancelled'
-            complete=normalized(transcript)==normalized(fields['passage'])
+            complete=said_to_the_end(normalized(transcript),normalized(fields['passage']))
             if session is not None and (failure or now>=generation_end
-                    or pcm and last_audio is not None and now-last_audio>=(1 if complete else UNMATCHED_QUIET)):close()
+                    or pcm and complete and last_audio is not None and now-last_audio>=1):close()
             if session is None and now>=min(generation_end,started+10):
                 raise SpeechError('audition-start-unconfirmed')
             if session is not None and not closing and now>=next_silence:

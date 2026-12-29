@@ -645,6 +645,18 @@ class GeminiOriginal(OpenAIOriginal):
         self.write_config()
         self.enterContext(patch.object(asr,'gemini_recognizer',lambda *a:asr.openai_recognizer(*a)))
 
+    def test_a_binding_replaced_while_it_is_read_never_lends_its_identity(self):
+        from unittest.mock import Mock
+        gemini=self.binding.read_bytes();openai={**self.cfg,'provider':'openai','model':'gpt-transcribe'}
+        self.binding.write_text(json.dumps(openai));before=self.binding.read_bytes()
+        recognizer=Mock();recognizer.transcribe.return_value='Palabras de OpenAI.';read=asr.config
+        def swap(*args):
+            value=read(*args);self.binding.write_bytes(gemini);return value
+        with patch.object(asr,'openai_recognizer',return_value=recognizer),patch.object(asr,'config',swap), \
+             patch.object(asr,'probe_duration',return_value=(1,b'\1\0'*16000)),self.assertRaises(asr.RenderError):self.run_asr()
+        states=[json.loads(p.read_text()) for p in (self.root/'cache').glob('*/state.json')]
+        self.assertEqual([(s['route_sha256'],s['phase']) for s in states],[(asr.digest(before),'unconfirmed')])
+
     def test_a_binding_names_its_own_model_and_bounded_languages(self):
         for change in ({'model':'gpt-transcribe'},{'provider':'openai'},{'languages':'es'},{'languages':['spanish language']},{'languages':['es']*9}):
             with self.subTest(change=change):

@@ -110,13 +110,34 @@ class Preview(unittest.TestCase):
         start=self.socket.sent[0]['session'];self.assertEqual(start['delegation'],{'type':'client'})
         self.assertFalse(start['store']);self.assertNotIn('tools',start)
 
+    def reading(self,passage,*said):
+        self.request={'scope':'reading','text':passage};self.config.update(purpose='read-aloud',timeout_seconds=60)
+        self.configured,self.fields,_=speech.render_plan(self.config,self.request)
+        self.clock=Clock();self.socket=Socket(self.clock);start,audio=self.socket.events[:2]
+        self.socket.events=[start]
+        for n,part in enumerate(said):
+            self.socket.events+=[audio,{'type':'session.output_transcript.delta','event_id':f'w{n}','delta':part}] if isinstance(part,str) else [None]*part
+        recv=self.socket.recv
+        def paused():
+            if self.socket.events and self.socket.events[0] is None:
+                self.socket.events.pop(0);self.clock.now+=.2;raise TimeoutError()
+            return recv()
+        self.socket.recv=paused
+        return self.run_preview()
+
     def test_numbers_said_another_way_end_the_reading_without_waiting_for_the_deadline(self):
-        self.socket.events[3]={'type':'session.output_transcript.delta','event_id':'words','delta':'Dale, Compái, a las 17:45.'}
-        audio,receipt=self.run_preview()
-        self.assertFalse(receipt['passage_match']);self.assertEqual(audio[:4],b'RIFF')
-        self.assertGreater(receipt['generation_millis'],live.UNMATCHED_QUIET*1000)
-        self.assertLess(receipt['generation_millis'],8000)
-        self.assertEqual(self.connects,1)
+        for passage,said in (('Subí a las 17:45 la versión de SabioAstra.','Subí a las diecisiete cuarenta y cinco la versión de Sabio Astra.'),
+                             ('Son dos mil ciento siete pruebas.','Son 2.107 pruebas.')):
+            with self.subTest(said=said):
+                _,receipt=self.reading(passage,said)
+                self.assertFalse(receipt['passage_match']);self.assertLess(receipt['generation_millis'],4000)
+
+    def test_a_long_pause_never_ends_a_reading_that_has_words_left(self):
+        for passage,first,rest in (('Primera frase. Después de la pausa, la segunda.','Primera frase.',' Después de la pausa, la segunda.'),
+                                   ('Van 3 de la app. Mañana van 4 de la app.','Van tres de la app.',' Mañana van cuatro de la app.')):
+            with self.subTest(passage=passage):
+                _,receipt=self.reading(passage,first,40,rest)
+                self.assertEqual(receipt['transcript'],first+rest);self.assertEqual(receipt['audio_millis'],200)
 
     def test_primary_audio_without_identity_preserves_repeated_chunks_in_order(self):
         # Actual documented LiveOutputAudioDelta shape; no invented event_id.

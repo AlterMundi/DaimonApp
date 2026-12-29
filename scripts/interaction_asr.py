@@ -83,8 +83,9 @@ def probe_duration(source):
     return duration, pcm
 
 
-def config(binding):
-    value = json.loads(private_bytes(binding, 16384))
+def config(binding, data=None):
+    """`data` is the binding already read: what is validated is what is hashed."""
+    value = json.loads(private_bytes(binding, 16384) if data is None else data)
     if (not isinstance(value, dict)
             or set(value) - {'schema', 'helper', 'route_binding', 'cache_root', 'max_cache_bytes', 'streaming_cache_root', 'provider', 'key_file', 'model', 'models', 'languages', 'completed_only'}
             or type(value.get('completed_only',False)) is not bool
@@ -395,8 +396,7 @@ def gemini_recognizer(key_file, languages=()):
     return GeminiTranscription(key_file, languages=languages)
 
 
-def process_file(source, binding, cfg, include_retention, completed_only, new_attempt=False):
-    binding_bytes = private_bytes(binding, 16384)
+def process_file(source, binding, binding_bytes, cfg, include_retention, completed_only, new_attempt=False):
     source_hash = digest(private_bytes(source, MAX_SOURCE))
     identity = {'schema': 'telecodex.interaction-asr-result/v1',
                 'source_sha256': source_hash, 'route_sha256': digest(binding_bytes),
@@ -447,13 +447,12 @@ def process_file(source, binding, cfg, include_retention, completed_only, new_at
         return final_result(state, True, include_retention)
 
 
-def process_live_result(source, binding, cfg, include_retention):
+def process_live_result(source, binding, binding_bytes, cfg, include_retention):
     """Read one completed live recognition; no key/helper/provider/fallback API.
 
     Missing or uncertain completion stays held. A later exact receipt can be
     adopted on a status/retry read without retranscribing any acoustic original.
     """
-    binding_bytes=private_bytes(binding,16384)
     source_hash=digest(private_bytes(source,MAX_SOURCE))
     identity={'schema':'telecodex.interaction-asr-result/v1',
               'source_sha256':source_hash,'route_sha256':digest(binding_bytes),
@@ -476,15 +475,16 @@ def process_live_result(source, binding, cfg, include_retention):
 
 
 def process(source, binding, include_retention=False, completed_only=False, new_attempt=False):
-    cfg = config(binding)
+    binding_bytes = private_bytes(binding, 16384)
+    cfg = config(binding, binding_bytes)
     # Hot owner retirement preserves the same cache identity and source bytes.
     # It can only restrict the existing completed-only reader, never re-enable
     # a legacy recognizer through a caller flag or manufacture a missing result.
     completed_only = completed_only or cfg.get('completed_only',False)
     if cfg.get('provider')=='live-result':
-        return process_live_result(source,binding,cfg,include_retention)
+        return process_live_result(source,binding,binding_bytes,cfg,include_retention)
     if cfg.get('provider') in FILE_MODELS:
-        return process_file(source, binding, cfg, include_retention, completed_only, new_attempt)
+        return process_file(source, binding, binding_bytes, cfg, include_retention, completed_only, new_attempt)
     source_hash = digest(private_bytes(source, MAX_SOURCE))
     route_bytes = private_bytes(cfg['route_binding'], 16384)
     selected_route = json.loads(route_bytes)

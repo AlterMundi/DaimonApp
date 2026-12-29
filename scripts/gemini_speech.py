@@ -37,8 +37,13 @@ def events(response, deadline):
             return
         if len(line) > 1024 * 1024:
             raise SpeechError('speech-event-bound')
-        if line.startswith(b'data:') and line[5:].strip().startswith(b'{'):
-            yield json.loads(line[5:])
+        if time.monotonic() >= deadline:
+            raise SpeechError('speech-deadline')
+        if line.startswith(b'data:') and line[5:].strip() != b'[DONE]':
+            event = json.loads(line[5:])
+            if not isinstance(event, dict):
+                raise SpeechError('speech-event-shape')
+            yield event
     raise SpeechError('speech-event-count-bound')
 
 

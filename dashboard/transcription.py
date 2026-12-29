@@ -21,13 +21,16 @@ class TranscriptionUnavailable(Exception):
     """A failed stream is not permission to replay its provider operation."""
 
 
+GEMINI_LIVE_MODELS = ('gemini-3.5-transcribe-live', 'gemini-transcribe-live-1')
+
+
 class TranscriptionStream:
     sample_rate = 16000
     max_audio_bytes = 120 * sample_rate * 2
     max_event_bytes = 65536
     max_text_bytes = 16000
 
-    def __init__(self, endpoint, credential_file, connect=None, provider='qwen', transcription_options=None):
+    def __init__(self, endpoint, credential_file, connect=None, provider='qwen', transcription_options=None, model=None):
         url = urlsplit(endpoint)
         if provider not in ('qwen', 'gemini', 'openai'):
             raise ValueError('Select a supported transcription provider')
@@ -40,7 +43,10 @@ class TranscriptionStream:
             if key in options and (not isinstance(options[key],list) or not 1<=len(options[key])<=limit
                     or any(not isinstance(v,str) or not re.fullmatch(pattern,v) for v in options[key])):
                 raise ValueError('Select bounded live transcription hints')
-        model = 'gpt-live-transcribe' if provider=='openai' else 'gemini-transcribe-live-1' if provider == 'gemini' else dict(parse_qsl(url.query, strict_parsing=True)).get('model')
+        # A reader may be pinned to the model of its receipts: the newer one is a choice.
+        if model is not None and (provider!='gemini' or model not in GEMINI_LIVE_MODELS):
+            raise ValueError('Select a supported live transcription model')
+        model = 'gpt-live-transcribe' if provider=='openai' else model or GEMINI_LIVE_MODELS[0] if provider == 'gemini' else dict(parse_qsl(url.query, strict_parsing=True)).get('model')
         if provider=='openai':
             valid=endpoint=='wss://api.openai.com/v1/realtime?intent=transcription'
         elif provider == 'gemini':

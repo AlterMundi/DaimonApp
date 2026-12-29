@@ -8,7 +8,7 @@ The full horizon remains [the maintained roadmap](interaction-roadmap.md).
 ## Current implementation boundary
 
 CompAII's selected receiver enables `streaming_transcription` in `prepared`
-mode with Gemini `gemini-transcribe-live-1`, plus `speech.streaming_output` and
+mode with Gemini `gemini-3.5-transcribe-live`, plus `speech.streaming_output` and
 `speech.incremental_segments`. PR341 was receiving-adopted on 27 October 2026,
 with successful CI40449397345. Final input text is reused for its exact original
 WAV; Groq file-ASR remains the fallback. The private streaming credential never
@@ -60,10 +60,14 @@ do not silently replace the accepted final transcriber on this evidence alone.
 
 The adapter also accepts `provider = "gemini"` with the exact endpoint shown in
 `dashboard/config.example.toml`. It uses the dedicated
-`gemini-transcribe-live-1` model, a private server-side `x-goog-api-key` header,
+`gemini-3.5-transcribe-live` model, a private server-side `x-goog-api-key` header,
 `VERBATIM` transcription and disabled automatic activity detection. After setup,
 one manual activity starts; explicit Send ends it. Interim hypotheses replace
 previous text; only a final input transcript after Send can prepare trusted text.
+`model = "gemini-transcribe-live-1"` selects the newer model. A `live-result`
+reader accepts only the models its binding names, and its binding is part of the
+identity of every result it retained. So add another profile with its own reader
+for the newer model; do not edit the binding of the one in use.
 Generated answers, tools and output audio are rejected. Text and binary UTF-8 JSON
 frames share the same event-size bound. Original audio binding, authentication,
 receipt persistence and file-ASR fallback are the existing shared path.

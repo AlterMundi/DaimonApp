@@ -124,8 +124,8 @@ class Speech:
         if current is None:
             raise SpeechUnavailable('Selected voice is unavailable; no fallback')
         base=speech_render.route(self.binding)
-        if base['provider'] not in speech_render.PCM_PROVIDERS:
-            raise SpeechUnavailable('Selected voice requires the configured PCM reader')
+        if base['provider']!='openai-realtime':
+            raise SpeechUnavailable('Selected voice requires the configured OpenAI reader')
         route={k:base[k] for k in ('schema','cache_root','language','audio_retention_seconds','audio_cache_max_bytes') if k in base}
         route.update(provider='openai-live',model=current['model'],voice=current['voice'],
             credential_file=config['openai_live']['api_key_file'],purpose='read-aloud',timeout_seconds=120,

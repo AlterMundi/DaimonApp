@@ -75,9 +75,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     from scripts.speech_render import PCM_PROVIDERS, route
     openai_speech = Speech(config['speech_openai']) if config.get('speech_openai') else None
     if openai_speech:
-        # The option keeps its first name; its route may be any PCM provider.
-        if not speech or route(openai_speech.binding)['provider'] not in PCM_PROVIDERS or openai_speech.word_timestamps:
-            raise ValueError('Explicit conversation speech requires its own bounded PCM route')
+        if not speech or route(openai_speech.binding)['provider'] != 'openai-realtime' or openai_speech.word_timestamps:
+            raise ValueError('Explicit OpenAI speech requires its own bounded Realtime route')
         openai_speech.capacity = speech.capacity
         openai_speech.media_retention = speech.media_retention
     services_default = config.get('voice_services_default','current')

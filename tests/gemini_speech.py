@@ -62,13 +62,25 @@ class Reading(unittest.TestCase):
 
     def test_an_incomplete_or_strange_answer_is_unknown_and_never_repeated(self):
         for events in ((delta(),),(done(),),(delta(),done(status='failed')),(delta(),done(model='other')),
-                       (delta(sample_rate=16000),done()),(delta(data='AAAA'),done()),(delta(),{'event_type':'error'})):
+                       (delta(sample_rate=16000),done()),(delta(data='AAAA'),done()),(delta(),{'event_type':'error'}),(delta(),[],done())):
             with self.subTest(events=events):
                 self.sent=[];self.request['scope']=speech.sha(repr(events).encode())
                 with self.answers(*events):
                     for _ in range(2):
                         with self.assertRaises(speech.RenderError):speech.render(self.binding,self.request)
                 self.assertEqual(len(self.sent),1)
+
+    def test_a_broken_line_or_a_completion_after_the_deadline_is_unknown(self):
+        good=b'data: '+json.dumps(delta()).encode()+b'\n'
+        end=b'data: '+json.dumps(done()).encode()+b'\n'
+        cfg,fields,_=speech.render_plan(self.binding,self.request)
+        for raw in (good+b'data: {"event_type":\n'+end,good+b'data: nothing\n'+end):
+            with self.subTest(raw=raw[-90:]),self.assertRaises((ValueError,gemini_speech.SpeechError)):
+                gemini_speech.render(cfg,fields,'x',speech.MAX_AUDIO,connector=lambda *a:io.BytesIO(raw))
+        now=iter([0,1,2,3,4,99]);last=[0]
+        def clock():last[0]=next(now,last[0]);return last[0]
+        with patch.object(gemini_speech.time,'monotonic',clock),self.assertRaisesRegex(gemini_speech.SpeechError,'deadline'):
+            gemini_speech.render(cfg,fields,'x',speech.MAX_AUDIO,connector=lambda *a:io.BytesIO(good+end))
 
     def test_a_route_is_exact(self):
         for change in ({'model':'gemini-2.5-flash-preview-tts'},{'endpoint':'https://unselected.example/'},{'rate':1.2},{'instruction':'x'*501}):
