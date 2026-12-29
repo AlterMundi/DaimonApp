@@ -303,7 +303,7 @@ pub(crate) fn told(
             None => not_waiting(core, &conv, item),
         },
         Ask::Write(item) => match core.blocked_item(&conv, item) {
-            Some(b) if reply.surface == Surface::Telegram => format!(
+            Some(b) if reply.surface.capabilities().buttons => format!(
                 "{ASK}{}. {}\n\nEscribí tu respuesta: tu próximo texto acá, o una respuesta a este mensaje.\n\
                  Write your answer: your next text here, or a reply to this message.",
                 b.number,
@@ -499,7 +499,7 @@ fn not_waiting(core: &Core, conv: &ConversationId, item: &str) -> String {
 fn card(b: &Blocked, surface: Surface) -> String {
     let (n, what) = (&b.number, line(&b.what, SHOWN));
     let why = shortened(b.why.trim(), WHOLE, "…");
-    let ways = if surface == Surface::Telegram {
+    let ways = if surface.capabilities().buttons {
         "Respondé a este mensaje, o usá los botones.\nReply to this message, or use the buttons."
             .to_string()
     } else {

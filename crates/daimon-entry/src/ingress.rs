@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::CoreError;
+use daimon_core::client::Place;
 use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId, Order};
@@ -666,8 +667,9 @@ fn apply(
                     if let (Ask::Answer(item, _), Some(answer)) = (&ask, answer)
                         && let Some(told) = pending::answer(core, now, &conv, item, answer)?
                     {
-                        // In the app what the daimon says to it is its answer.
-                        return if reply.surface == Surface::Telegram {
+                        // It is told in the conversation's own place. Elsewhere,
+                        // as in the app, what the daimon says to it is its answer.
+                        return if reply.surface.capabilities().place == Place::OfEach {
                             core.notify(now, reply, told)
                         } else {
                             Ok(())

@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::client::Place;
 use crate::contract::{AdapterConfig, Capabilities, Descriptor, ProbeResult, Request};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
@@ -58,7 +59,7 @@ use crate::ids::{
 use crate::model::{
     Attempt, Audience, BindingState, Consultation, ConsultationState, Conversation,
     ConversationProject, Delivery, DeliveryKind, DeliveryState, Goal, Hold, ModuleRecord, Original,
-    Phase, ProgressText, ProjectMark, ResolveAction, Session, Surface, TopicCreation, Turn,
+    Phase, ProgressText, ProjectMark, ResolveAction, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -461,15 +462,9 @@ impl Indexes {
             .map(|t| t.conversation.clone())
             .or_else(|| d.conversation.clone())
             .or_else(|| {
-                (d.destination.surface == Surface::Telegram)
+                (d.destination.surface.capabilities().place == Place::OfEach)
                     .then(|| ConversationId::new(&d.destination.conversation))
             })?;
-        let at_home = d.destination.conversation == conv.0;
-        let shown = match d.destination.surface {
-            Surface::Telegram => at_home,
-            Surface::Web => !at_home,
-            _ => false,
-        };
         let visible = match &d.audience {
             Audience::Everyone => true,
             Audience::Human { id } => conversations
@@ -477,7 +472,7 @@ impl Indexes {
                 .is_some_and(|c| c.participants.contains(id)),
             Audience::Conversation { .. } => false,
         };
-        (shown && visible).then_some((conv, at))
+        (d.destination.shows(&conv.0) && visible).then_some((conv, at))
     }
 
     fn note_delivery(
