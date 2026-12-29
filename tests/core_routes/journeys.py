@@ -863,17 +863,22 @@ def j20_subagent(route):
 
 
 # ---- J31: a reply the provider's filter stopped is told ----------------------
-FILTERED = '[The provider\'s filter stopped a reply earlier in this turn; this answer came after it and may be whole or incomplete.]'
+FILTERED = '[The provider\'s filter stopped a reply in this turn; the answer may be whole or incomplete.]'
 
 
 def j31_safety_stop(route):
     """Claude ends such a turn with success and asks again by itself. The answer
     is delivered, one notice tells the person, and the turn's document says it
-    to whoever reads the store; an ordinary answer has neither."""
+    to whoever reads the store; an ordinary answer has neither. The only text
+    may be from before the stop: the notice claims no order."""
     e = entry(route)
     try:
-        for n, (extra, told) in enumerate([(',safety_stops=1', True), (',safety_stops=0', False), ('', False)]):
-            u, _ = e.bot.send(*TOPIC, f'Question {n} [fixture:reply=Answer {n}{extra}]')
+        for n, (how, answer, told) in enumerate([
+                ('reply=Answer 0,safety_stops=1', 'Answer 0', True),
+                ('reply=Answer 1,safety_stops=0', 'Answer 1', False),
+                ('reply=Answer 2', 'Answer 2', False),
+                ('work_first=speak,reply_empty,refusal_retry,safety_stops=1', 'Understood: Question 3', True)]):
+            u, _ = e.bot.send(*TOPIC, f'Question {n} [fixture:{how}]')
             obs = tg_settled(e, u)
             tid = e.telegram_original(obs, u)['obligation']['state']['turn']
             with contextlib.closing(sqlite3.connect(f'file:{e.root}/state/core.sqlite?mode=ro', uri=True, timeout=10)) as db:
@@ -882,7 +887,7 @@ def j31_safety_stop(route):
             assert doc['state']['result']['result'] == 'completed', doc
             assert doc.get('stopped_early') == ({'reason': 'safety_stops', 'can_continue': False} if told else None), doc
             said = [(d['kind'], d['text']) for d in sent if d['turn'] == tid]
-            assert [t for k, t in said if k == 'answer'] == [f'Answer {n}'], said
+            assert [t for k, t in said if k == 'answer'] == [answer], said
             assert [t for k, t in said if k == 'notice'] == [FILTERED] * told, said
         e.wait('the notice shown', lambda _: shown(e, TOPIC, FILTERED))
     finally:

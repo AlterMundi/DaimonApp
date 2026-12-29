@@ -3224,10 +3224,11 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// Kept with the turn whose prompt the harness has read, until it ends.
+    /// Kept with the turn whose prompt the harness has read, until it ends. The
+    /// first one stays: a hook that also ends a filtered turn hides nothing.
     fn stopped_early(&mut self, stopped: &EarlyStop) {
         if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
-            a.stopped_early = Some(stopped.clone());
+            a.stopped_early.get_or_insert_with(|| stopped.clone());
         }
     }
 

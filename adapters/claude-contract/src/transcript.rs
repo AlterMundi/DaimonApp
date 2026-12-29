@@ -17,8 +17,8 @@ pub fn hook_stopped() -> End {
     })
 }
 
-/// The provider's filter stopped a reply and Claude asks again by itself: what
-/// comes may be a stub. Claude says it as it asks (`refusal_retry`) and counts
+/// The provider's filter stopped a reply and Claude asks again by itself: the
+/// answer may be a stub. Claude says it as it asks (`refusal_retry`) and counts
 /// it in the result, which a turn that ends at its Stop hook does not wait for.
 pub fn filtered(v: &Value) -> Option<Native> {
     let stopped = match v["type"].as_str()? {

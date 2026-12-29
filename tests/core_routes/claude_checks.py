@@ -360,9 +360,13 @@ def final_after_text(w):
         assert got == want, f'{extra}: {got}'
 
 
+FILTERED = {'reason': 'safety_stops', 'can_continue': False}
+
+
 def hook_stop(w):
     """A tool's hook ends the turn (a loop guard, #1665): the core is told that
-    it stopped early, and the same session goes on."""
+    it stopped early, and the same session goes on. Where the provider's filter
+    also stopped a reply, that is what is told: nobody is asked to continue."""
     w.opened()
     w.send(*turn('t1', 'Try it [fixture:hook_stop]'))
     out = w.wait('outcome', 10, turn='t1')
@@ -370,9 +374,10 @@ def hook_stop(w):
     assert out.get('stopped_early') == {'reason': 'hook_stopped', 'can_continue': True}, out
     got = texts(w.run('t2', 'Go on'))
     assert 'remember 1 earlier' in got[0], got
-
-
-FILTERED = {'reason': 'safety_stops', 'can_continue': False}
+    for n, told in enumerate(('safety_stops=1', 'refusal_retry', 'refusal_retry,safety_stops=1')):
+        w.send(*turn(f'f{n}', f'Try it [fixture:hook_stop,{told}]'))
+        out = w.wait('outcome', 10, turn=f'f{n}')
+        assert out and out.get('stopped_early') == FILTERED, f'{told}: {out}'
 
 
 def safety_stopped(w):

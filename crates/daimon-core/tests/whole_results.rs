@@ -473,8 +473,14 @@ fn a_quota_notice_about_a_private_return_goes_where_the_question_was_asked() {
 #[test]
 fn a_filtered_reply_is_told_without_asking_for_it_again() {
     for (text, told) in [
-        (Some("stub"), "may be whole or incomplete.]"),
-        (None, "[No answer: the provider's filter stopped a reply"),
+        (
+            Some("stub"),
+            "[The provider's filter stopped a reply in this turn; the answer may be whole or incomplete.]",
+        ),
+        (
+            None,
+            "[No answer: the provider's filter stopped a reply in this turn, and the turn has no text.]",
+        ),
     ] {
         let mut s = Sim::new();
         let sid = s.conversation("c1", "alpha");

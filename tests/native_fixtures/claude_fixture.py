@@ -262,6 +262,7 @@ class Harness:
             self.native.subagent(self.ask_hook('SubagentStart', {
                 'hook_event_name': 'SubagentStart', 'agent_id': str(uuid.uuid4()), 'agent_type': 'general-purpose'}))
         if d.get('hook_stop'):
+            self.filtered(d)
             return self.hook_stopped()
         if d.get('long_tool'):
             self.tool('long', started=True)
@@ -342,6 +343,9 @@ class Harness:
             return ran
         first_work(self.native, d, text, lambda t: self.answer_part(t, last=False), start,
                    lambda tool: self.tool(tool, False))
+
+    def filtered(self, d):
+        """Only the stream-JSON face tells it."""
 
     def hook_stopped(self):
         """A tool's hook answered `continue: false`, as a loop guard does: the
@@ -606,14 +610,7 @@ class Sdk(Harness):
 
     def before_answer(self, d, parts):
         self.late = float(d.get('late_result') or 0) / 1000.0
-        # Replies the provider's filter stopped, as the result counts them.
-        self.stops = {'safety_stops': int(d['safety_stops'])} if 'safety_stops' in d else {}
-        if d.get('refusal_retry'):
-            # As Claude Code 2.1.354 asks again after the filter stopped a reply.
-            self.emit({'type': 'system', 'subtype': 'informational', 'session_id': self.session, 'content': 'Asked again'})
-            self.emit({'type': 'user', 'parent_tool_use_id': None, 'session_id': self.session, 'uuid': str(uuid.uuid4()),
-                       'refusal_retry': True, 'refused_message_id': 'msg_refused',
-                       'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Go on'}]}})
+        self.filtered(d)
         if d.get('ask_tool'):
             parts = [f'{p} [tool {"ran" if self.allowed() else "denied"}]' for p in parts]
         if d.get('nested'):
@@ -700,7 +697,17 @@ class Sdk(Harness):
 
     def hook_stopped(self):
         super().hook_stopped()
-        self.result(subtype='success', is_error=False, terminal_reason='hook_stopped', result='')
+        self.result(subtype='success', is_error=False, terminal_reason='hook_stopped', result='', **self.stops)
+
+    def filtered(self, d):
+        """What tells that the provider's filter stopped a reply: the count for
+        the result, and the new request as Claude Code 2.1.354 sends it."""
+        self.stops = {'safety_stops': int(d['safety_stops'])} if 'safety_stops' in d else {}
+        if d.get('refusal_retry'):
+            self.emit({'type': 'system', 'subtype': 'informational', 'session_id': self.session, 'content': 'Asked again'})
+            self.emit({'type': 'user', 'parent_tool_use_id': None, 'session_id': self.session, 'uuid': str(uuid.uuid4()),
+                       'refusal_retry': True, 'refused_message_id': 'msg_refused',
+                       'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Go on'}]}})
 
     def ask_hook(self, event, payload):
         return self.call_hook(event, payload)

@@ -1161,8 +1161,8 @@ pub struct EarlyStop {
 
 impl EarlyStop {
     /// The reason of a turn in which the provider's filter stopped a reply and
-    /// the harness asked again by itself. What came after it may be whole or a
-    /// stub, and nobody can tell which: the notice says that, and no more.
+    /// the harness asked again by itself. Its text may be whole, a stub or only
+    /// what was written before the stop, and nobody can tell which.
     pub const SAFETY_STOPS: &'static str = "safety_stops";
 
     /// What the receiver reads: after the answer's text (`answered`), or
@@ -1171,9 +1171,9 @@ impl EarlyStop {
     pub fn notice(&self, answered: bool) -> String {
         if self.reason == Self::SAFETY_STOPS {
             let told = if answered {
-                "[The provider's filter stopped a reply earlier in this turn; this answer came after it and may be whole or incomplete.]"
+                "[The provider's filter stopped a reply in this turn; the answer may be whole or incomplete.]"
             } else {
-                "[No answer: the provider's filter stopped a reply in this turn, and no text came after it.]"
+                "[No answer: the provider's filter stopped a reply in this turn, and the turn has no text.]"
             };
             return told.into();
         }
