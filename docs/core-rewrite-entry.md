@@ -2233,6 +2233,11 @@ Vertex or ADC. For the configuration, the pinned binary, health
 (`--check-bridge`, `agy-sdk-health.json`), the built-in skills, risks and the
 fallback to the ACP route, see `adapters/antigravity-sdk/README.md`.
 
+localharness sends every file the model looked at again in each request. Past
+64 MiB the bridge leaves the oldest ones out of what it sends (never of the
+native history) and tells the model so in their place. A turn whose request does
+not fit even so ends uncertain.
+
 ## Processes that can outlive their starter (#1635)
 
 The unit runs with `KillMode=process`, so a restart ends the entry only.

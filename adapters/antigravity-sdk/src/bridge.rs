@@ -26,8 +26,14 @@ use crate::token::{Origin, TokenSource};
 
 /// The one Code Assist host the bridge may call.
 pub const CODE_ASSIST: &str = "https://daily-cloudcode-pa.googleapis.com";
-/// The largest request body localharness may send.
+/// The largest request body sent on. Code Assist served one of 51 MB; the
+/// Gemini API documents 100 MB, Code Assist documents nothing.
 const MAX_BODY: usize = 64 * 1024 * 1024;
+/// The largest one read from localharness, which sends every file the model
+/// looked at again in each request.
+const MAX_READ: usize = 1 << 30;
+/// What the model reads in place of a file that is left out.
+const LEFT_OUT: &str = "This file was left out of the request: the media of this conversation no longer fit. To see it again, view a smaller version of it.";
 /// The largest error body kept.
 const MAX_ERROR: u64 = 64 * 1024;
 
@@ -123,7 +129,7 @@ pub fn read_request(from: &mut impl BufRead) -> Result<Request, String> {
                 let _ = from.read_line(&mut line);
                 break;
             }
-            if body.len() + size > MAX_BODY {
+            if body.len() + size > MAX_READ {
                 return Err("a body too large".into());
             }
             let at = body.len();
@@ -134,13 +140,56 @@ pub fn read_request(from: &mut impl BufRead) -> Result<Request, String> {
             from.read_line(&mut line).map_err(|e| e.to_string())?;
         }
     } else {
-        if length > MAX_BODY {
+        if length > MAX_READ {
             return Err("a body too large".into());
         }
         body.resize(length, 0);
         from.read_exact(&mut body).map_err(|e| e.to_string())?;
     }
     Ok(Request { method, path, body })
+}
+
+/// A wrapped request as it is sent, within `limit`: when it is larger, the
+/// oldest files in it are left out until it fits, so the next request leaves
+/// out the same ones. A tool's result takes no text among its files: its
+/// `response` says it. None: it does not fit without them either.
+pub fn fit(mut wrapped: Value, limit: usize) -> Option<String> {
+    loop {
+        let sent = wrapped.to_string();
+        let Some(mut over) = sent.len().checked_sub(limit).filter(|o| *o > 0) else {
+            return Some(sent);
+        };
+        let before = over;
+        let mut leaves = |part: &Value| {
+            let file = part["inlineData"]["data"].as_str().map_or(0, str::len);
+            let out = over > 0 && file > LEFT_OUT.len();
+            if out {
+                over = over.saturating_sub(file - LEFT_OUT.len());
+            }
+            out
+        };
+        let contents = wrapped["request"]["contents"].as_array_mut();
+        let parts = contents.into_iter().flatten();
+        for part in parts.filter_map(|c| c["parts"].as_array_mut()).flatten() {
+            if let Some(result) = part.get_mut("functionResponse") {
+                let Some(files) = result.get_mut("parts").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                let all = files.len();
+                files.retain(|f| !leaves(f));
+                if files.len() < all
+                    && let Some(said) = result["response"].as_object_mut()
+                {
+                    said.insert("left_out".into(), json!(LEFT_OUT));
+                }
+            } else if part.get("thoughtSignature").is_none() && leaves(part) {
+                *part = json!({ "text": LEFT_OUT });
+            }
+        }
+        if over == before {
+            return None;
+        }
+    }
 }
 
 /// The model and the method of a Gemini API path
@@ -303,7 +352,7 @@ impl Bridge {
 
     /// A plain call with the token, refreshed once if refused.
     fn call_json(&self, method: &str, body: &Value) -> Result<(u16, Value), String> {
-        let r = self.send(method, body, false)?;
+        let r = self.send(method, &body.to_string(), false)?;
         let status = r.status().as_u16();
         let v = r.json().unwrap_or(Value::Null);
         Ok((status, v))
@@ -313,7 +362,7 @@ impl Bridge {
     fn send(
         &self,
         method: &str,
-        body: &Value,
+        body: &str,
         sse: bool,
     ) -> Result<reqwest::blocking::Response, String> {
         let url = format!(
@@ -346,16 +395,19 @@ impl Bridge {
         }
     }
 
-    fn wrapped(&self, model: &str, body: &[u8]) -> Result<Value, String> {
-        let body: Value = serde_json::from_slice(body).map_err(|e| format!("the body: {e}"))?;
+    /// What is sent for this body, or the status and the reason of its refusal.
+    fn wrapped(&self, model: &str, body: &[u8]) -> Result<String, (u16, String)> {
+        let body: Value =
+            serde_json::from_slice(body).map_err(|e| (502, format!("the body: {e}")))?;
         let id = uuid::Uuid::now_v7().to_string();
-        Ok(wrap(&self.project()?, model, &id, &body))
+        let project = self.project().map_err(|e| (502, e))?;
+        fit(wrap(&project, model, &id, &body), MAX_BODY).ok_or((400, "a body too large".into()))
     }
 
     fn stream(&self, model: &str, body: &[u8], out: &mut TcpStream) -> Result<(), String> {
         let wrapped = match self.wrapped(model, body) {
             Ok(w) => w,
-            Err(e) => return refuse(out, 502, &e),
+            Err((status, e)) => return refuse(out, status, &e),
         };
         let r = match self.send("streamGenerateContent", &wrapped, true) {
             Ok(r) => r,
@@ -392,7 +444,7 @@ impl Bridge {
     fn generate(&self, model: &str, body: &[u8], out: &mut TcpStream) -> Result<(), String> {
         let wrapped = match self.wrapped(model, body) {
             Ok(w) => w,
-            Err(e) => return refuse(out, 502, &e),
+            Err((status, e)) => return refuse(out, status, &e),
         };
         let r = match self.send("generateContent", &wrapped, false) {
             Ok(r) => r,

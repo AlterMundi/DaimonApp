@@ -118,6 +118,64 @@ fn a_request_with_a_chunked_body_is_read_whole() {
 }
 
 #[test]
+fn the_oldest_files_are_left_out_until_the_request_fits() {
+    let file =
+        |c: &str| json!({ "inlineData": { "mimeType": "video/mp4", "data": c.repeat(4000) } });
+    let looked = |c: &str| {
+        json!({ "role": "model", "parts": [
+            { "functionCall": { "name": "view_file", "args": {} }, "thoughtSignature": "c2ln" },
+            { "functionResponse": { "id": c, "name": "view_file",
+                "parts": [file(c)], "response": { "output": "the file" } } }] })
+    };
+    let mut signed = file("s");
+    signed["thoughtSignature"] = json!("c2ln");
+    let body = json!({ "contents": [
+        { "role": "user", "parts": [{ "text": "look" }, file("p"), signed] },
+        looked("a"), looked("b")] });
+    let fitted = |limit| {
+        let sent = fit(json!({ "request": body }), limit)?;
+        assert!(sent.len() <= limit);
+        Some(serde_json::from_str::<Value>(&sent).unwrap()["request"].take())
+    };
+    assert_eq!(fitted(20_000).unwrap(), body);
+    let mut expected = body.clone();
+    expected["contents"][0]["parts"][1] = json!({ "text": LEFT_OUT });
+    assert_eq!(fitted(13_500).unwrap(), expected);
+    // A tool's result takes no text part: its response says it, beside its own words.
+    let result = &mut expected["contents"][1]["parts"][1]["functionResponse"];
+    result["parts"] = json!([]);
+    result["response"]["left_out"] = json!(LEFT_OUT);
+    assert_eq!(fitted(10_000).unwrap(), expected);
+    // What is signed stays, and what still does not fit is refused.
+    assert_eq!(fitted(4_000), None);
+}
+
+#[test]
+fn the_limit_is_of_the_body_that_goes_out() {
+    let d = tempfile::tempdir().unwrap();
+    token_at(d.path(), "ya29.file", "2999-01-01T00:00:00Z");
+    let (up, seen) = fake::serve(|path, _, _| match path {
+        "/v1internal:loadCodeAssist" => (
+            200,
+            "application/json",
+            r#"{"cloudaicompanionProject":"p"}"#.into(),
+        ),
+        _ => (200, "application/json", r#"{"response":{}}"#.into()),
+    });
+    let (b, told) = bridge(d.path(), &up, "https://oauth2.googleapis.com/token");
+    let of = |n: usize| json!({ "contents": [{ "role": "user", "parts": [{ "text": "x".repeat(n) }] }] });
+    let around = wrap("p", "m", &"i".repeat(36), &of(0)).to_string().len();
+    let ask = |n: usize| post(&b, "/v1beta/models/m:generateContent", &of(n).to_string()).0;
+    assert_eq!(ask(MAX_BODY - around), 200);
+    assert_eq!(seen.lock().unwrap().last().unwrap().2.len(), MAX_BODY);
+    let asked = seen.lock().unwrap().len();
+    assert_eq!(ask(MAX_BODY - around + 1), 400);
+    assert_eq!(seen.lock().unwrap().len(), asked, "nothing was sent");
+    let told = told.lock().unwrap();
+    assert!(told.iter().all(|v| v["relay"] != "upstream"), "{told:?}");
+}
+
+#[test]
 fn a_stream_goes_to_code_assist_wrapped_and_comes_back_unwrapped() {
     let d = tempfile::tempdir().unwrap();
     token_at(d.path(), "ya29.file", "2999-01-01T00:00:00Z");

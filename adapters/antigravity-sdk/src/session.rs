@@ -172,6 +172,8 @@ pub struct Session {
     /// restart of localharness, until the core commits a fresh prompt.
     stopped: bool,
     error: Option<String>,
+    /// The last run failed: localharness may close its connection.
+    failed: bool,
     /// Code Assist's refusals told by the bridge in this turn, oldest first,
     /// not yet attributed to a subagent's failure.
     failures: VecDeque<Value>,
@@ -472,6 +474,18 @@ impl Session {
         {
             p.finish(2_000);
         }
+        // After a failed run localharness closes its connection some moments
+        // later, and does not read what is written meanwhile. One that is not
+        // seen to close goes on, with its tasks.
+        if std::mem::take(&mut self.failed)
+            && let Some(p) = self.proc.as_mut()
+        {
+            let closed = |v: &Value| v["relay"] == "closed";
+            let seen = kit.wait_for_or_end(p.generation, Duration::from_secs(2), closed);
+            if !matches!(seen, Err(false)) {
+                p.finish(5_000);
+            }
+        }
         if self.proc.as_mut().is_some_and(Proc::alive) {
             return Ok(());
         }
@@ -718,6 +732,13 @@ impl Session {
                     self.report(kit, "upstream", v);
                 }
                 "token" => self.report(kit, "token", v),
+                "closed" => {
+                    // Nothing written to it now is read: it is over.
+                    if let Some(p) = self.proc.as_mut() {
+                        p.finish(5_000);
+                    }
+                    return self.exited(generation);
+                }
                 "bridge_error" | "failed" => {
                     eprintln!("relay: {v}");
                     self.report(kit, "bridge", v);
@@ -1136,9 +1157,17 @@ impl Session {
                     // model's to read, not words of the turn nor its failure.
                     return out;
                 }
-                self.step = Some(key.clone());
                 if state == "STATE_ERROR" {
+                    // The harness's words, not the model's.
                     self.error = Some(str_of("errorMessage"));
+                    out.push(Native::Busy);
+                    return out;
+                }
+                self.step = Some(key.clone());
+                let new = self.texts.get(&key) != Some(&text) && !self.parted.contains(&key);
+                if new && !text.trim().is_empty() {
+                    // The model goes on: the turn did not end on an error before.
+                    self.error = None;
                 }
                 if text.trim().is_empty() {
                     out.push(Native::Busy); // thinking
@@ -1146,7 +1175,7 @@ impl Session {
                     if self.parted.insert(key.clone()) {
                         out.push(Native::Part(text.clone()));
                     }
-                } else if self.texts.get(&key) != Some(&text) && !self.parted.contains(&key) {
+                } else if new {
                     out.push(Native::Text(text.clone()));
                 }
                 self.texts.insert(key, text);
@@ -1346,6 +1375,7 @@ impl Session {
                     self.refusal = Some((RefusalReason::Quota, *reset));
                 }
                 self.interrupting = false;
+                self.failed = !s("error").is_empty();
                 self.error = None;
                 self.failures.clear();
                 self.failed_children.clear();

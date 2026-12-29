@@ -333,6 +333,13 @@ K118 That prompt says nothing against what the person did: they may have sent an
     earlier message again, or stopped the turn that was then refused.
 K113 A worker that has a session is never ended for its silence, nor by the
     interrupt of a turn that it does not have; the next one says who it is.
+K119 Antigravity over its SDK sends every file it looked at again in each request:
+    once they no longer fit the oldest are left out, the same ones after a restart
+    of the worker, and the session goes on. A turn whose request does not fit
+    without them is uncertain, and the next one is served. So is one that ends by
+    a 400 of the provider, also crossed with a subagent's that did not fit.
+K120 Antigravity over its SDK: a run that fails while a task is behind, with its
+    connection open, ends no process: the next turn is served and the task's end told.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -343,6 +350,7 @@ import contextlib
 import ctypes
 import fcntl
 import hashlib
+import http.server
 import json
 import os
 import pathlib
@@ -4989,6 +4997,71 @@ def k107(route):
         assert cut != task and not any(e.get('told') for e in a.seen[n:]), a.seen[n:]
 
 
+def k119():
+    sent, refusal = [], []
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            sent.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['request']['contents'])
+            self.send_response(400 if refusal else 200)
+            self.end_headers()
+            self.wfile.write(refusal.pop() if refusal else b'')
+
+        def log_message(self, *_):
+            pass
+
+    def files():
+        return [(len(r['parts']), 'left_out' in r['response'], r['response']['output'])
+                for c in sent[-1] for p in c['parts'] if (r := p.get('functionResponse'))]
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    options = (f'upstream=http://127.0.0.1:{server.server_port}', 'project=p', 'user-agent=fixture')
+    try:
+        with Agy([x for o in options for x in ('--option', o)], 'agy-sdk') as a:
+            token = a.state / '.gemini/antigravity-cli/antigravity-oauth-token'
+            token.parent.mkdir(parents=True)
+            token.write_text(json.dumps({'token': {'access_token': 'x', 'refresh_token': 'x', 'expiry': '2999-01-01T00:00:00Z'}}))
+            token.chmod(0o600)
+            native = a.open()['native_session']
+            assert answer(a.run('t1', 'One [fixture:look=38]')) and files() == [(1, False, 'the file')], files()
+            fits = [(0, True, 'the file'), (1, False, 'the file')]
+            for tid, text in (('t2', 'Two [fixture:look=38]'), ('t3', 'And now?')):
+                got = a.run(tid, text)
+                assert answer(got) and files() == fits, (tid, got, files())
+            a.open(native)
+            assert answer(a.run('t4', 'After a restart')) and files() == fits, files()
+            a.open()
+            before = len(sent)
+            got = a.run('t5', 'Too much [fixture:bulk=70]')
+            assert got['result'] == 'uncertain' and len(sent) == before, (got, len(sent))
+            assert answer(a.run('t6', 'And then? [fixture:look=1]')) and len(sent) == before + 1, len(sent)
+            for tid, body in (('t7', b'remote refused this'), ('t8', b'{"error":{"code":400,"message":"no","status":"INVALID_ARGUMENT"}}')):
+                refusal.append(body)
+                before, got = len(sent), a.run(tid, 'Once more')
+                assert got['result'] == 'uncertain' and len(sent) == before + 1, (tid, got)
+            for steps in ('rl', 'r', 'lr', 'rlc'):
+                a.open()
+                a.run(f'child-{steps}', 'Child [fixture:background=600000,task_type=local_agent]')
+                refusal.append(b'{"error":{"code":400,"message":"remote refusal","status":"INVALID_ARGUMENT"}}')
+                before, got = len(sent), a.run(steps, f'Crossed [fixture:crossed={steps}]')
+                assert got['result'] == 'uncertain' and len(sent) == before + 1, (steps, got)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def k120():
+    with Agy((), 'agy-sdk') as a:
+        a.open()
+        a.run('t1', 'First [fixture:background=4000]')
+        assert a.run('t2', 'Second [fixture:fails_waiting=1]')['reason'] == 'busy'
+        assert answer(a.run('t3', 'Next'))
+        a.until('the end of the task', lambda: a.w.wait('background', 0.2, a.seen) and any(e.get('ended') for e in a.seen))
+        ended = [t['status'] for e in a.seen for t in e.get('ended', [])]
+        assert ended == ['completed'], ended
+
+
 def k97(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -6206,6 +6279,8 @@ def main():
                          ('a worker with a core is not ended when it could not be seen for a moment', k113_unseen),
                          ('a silent worker keeps its session, and that is said', k113_silent))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
+                     ('K119 Antigravity SDK: large files looked at never lock their conversation', k119),
+                     ('K120 Antigravity SDK: a failed run ends no process with a task behind', k120),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K114 a move that is not confirmed is said, and the session serves where it was', k114),
