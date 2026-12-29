@@ -1470,6 +1470,7 @@ impl Sdk {
                 out.push(Native::Busy);
             }
             "user" => {
+                out.extend(transcript::filtered(v));
                 let ended =
                     transcript::tools(&v["message"]["content"], "tool_result", "tool_use_id");
                 out.extend(ended.into_iter().map(Native::ToolEnd));
@@ -1603,6 +1604,7 @@ impl Sdk {
                     out.extend(self.said(&v["result"]));
                 }
                 self.last.clear();
+                out.extend(transcript::filtered(v));
                 out.push(Native::Ended(end));
             }
             _ => {}

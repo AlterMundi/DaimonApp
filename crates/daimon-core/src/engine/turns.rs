@@ -1547,30 +1547,34 @@ impl Core {
     fn unanswered(&mut self, o: &Original, turn: &TurnId) {
         self.force_phase(&o.id, Phase::Unanswered { turn: turn.clone() });
         if o.author.is_human() {
-            let why = self
+            let stopped = self
                 .state
                 .turns
                 .get(turn)
                 .filter(|t| t.wrote_nothing())
-                .and_then(|t| Some(t.stopped_early.as_ref()?.notice(false)))
-                .map_or_else(
-                    || {
-                        let why = if self.had_files_for(turn, &o.audience) {
-                            "There is no answer for you but files that could not be sent, so this"
-                        } else {
-                            "No part of the answer is authorized for you, so this"
-                        };
-                        why.to_string()
-                    },
-                    |notice| format!("{notice} This"),
-                );
+                .and_then(|t| t.stopped_early.as_ref());
+            // The same request may be filtered again: nobody is told to repeat it.
+            let next = if stopped.is_some_and(|s| s.reason == EarlyStop::SAFETY_STOPS) {
+                ""
+            } else {
+                ": ask again if you still need it"
+            };
+            let why = stopped.map(|s| s.notice(false)).map_or_else(
+                || {
+                    let why = if self.had_files_for(turn, &o.audience) {
+                        "There is no answer for you but files that could not be sent, so this"
+                    } else {
+                        "No part of the answer is authorized for you, so this"
+                    };
+                    why.to_string()
+                },
+                |notice| format!("{notice} This"),
+            );
             self.notice(
                 Some(&o.conversation),
                 o.return_address.clone(),
                 vec![o.id.clone()],
-                format!(
-                    "{why} message has no answer. The conversation goes on: ask again if you still need it."
-                ),
+                format!("{why} message has no answer. The conversation goes on{next}."),
             );
         }
     }

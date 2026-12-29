@@ -689,7 +689,9 @@ can_continue}`, optional, contract 1.5), never inside the text. What the
 worker declared is read from the authored text alone; then the status is
 rendered for whoever receives the answer, as a notice of its own or after the
 returned text, and only a limit is said to have more: the continuation handle
-is the same conversation. Stopped with no text, a consultation or a session
+is the same conversation. `safety_stops` is the provider's filter stopping a
+reply in a turn that went on by itself: its answer may be whole, and the
+notice says so and asks for nothing. Stopped with no text, a consultation or a session
 request returns the status, and a human original stays open with a notice that
 says why. A notice about an original is for that original's audience only. Any bound added later must reach the receiver the same way.
 *Files* (1.9, #1555): a completed result may name the files it made for whoever

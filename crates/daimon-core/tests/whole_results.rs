@@ -467,3 +467,37 @@ fn a_quota_notice_about_a_private_return_goes_where_the_question_was_asked() {
     let telegram = s.core.pending_deliveries(Surface::Telegram);
     assert!(!telegram.iter().any(about), "{telegram:?}");
 }
+
+/// A turn in which the provider's filter stopped a reply and the harness went
+/// on by itself: its answer may be whole, so nothing asks for it again.
+#[test]
+fn a_filtered_reply_is_told_without_asking_for_it_again() {
+    for (text, told) in [
+        (
+            Some("stub"),
+            "[The provider's filter stopped a reply in this turn; the answer may be whole or incomplete.]",
+        ),
+        (
+            None,
+            "[No answer: the provider's filter stopped a reply in this turn, and the turn has no text.]",
+        ),
+    ] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        let own = s.say("c1", "a question");
+        let (turn, _) = s.start(&sid);
+        s.stop_early(&sid, &turn, text, (EarlyStop::SAFETY_STOPS, false));
+        let notes = notices(&s);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].text.contains(told), "{}", notes[0].text);
+        for asked in ["continue", "ask again"] {
+            assert!(!notes[0].text.contains(asked), "{}", notes[0].text);
+        }
+        let turns = s.obs().turns;
+        let ended = turns.iter().find(|t| t.id == turn).unwrap();
+        let stopped = ended.stopped_early.as_ref().unwrap();
+        assert_eq!(stopped.reason, "safety_stops");
+        let open = matches!(s.original(&own).phase, Phase::Unanswered { .. });
+        assert_eq!(open, text.is_none());
+    }
+}

@@ -3,7 +3,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use daimon_adapter_kit::End;
+use daimon_adapter_kit::{End, Native};
 use daimon_core::model::EarlyStop;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,6 +15,23 @@ pub fn hook_stopped() -> End {
         reason: "hook_stopped".into(),
         can_continue: true,
         ..EarlyStop::default()
+    })
+}
+
+/// The provider's filter stopped a reply and Claude asks again by itself: the
+/// answer may be a stub. Claude says it as it asks (`refusal_retry`) and counts
+/// it in the result, which a turn that ends at its Stop hook does not wait for.
+pub fn filtered(v: &Value) -> Option<Native> {
+    let stopped = match v["type"].as_str()? {
+        "user" => v["refusal_retry"] == true && v["parent_tool_use_id"].is_null(),
+        "result" => v["safety_stops"].as_u64().is_some_and(|n| n > 0),
+        _ => false,
+    };
+    stopped.then(|| {
+        Native::StoppedEarly(EarlyStop {
+            reason: EarlyStop::SAFETY_STOPS.into(),
+            ..EarlyStop::default()
+        })
     })
 }
 
