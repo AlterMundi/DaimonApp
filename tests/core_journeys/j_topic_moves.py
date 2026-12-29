@@ -1005,6 +1005,9 @@ def v21():
         shut = lambda: gateway(x, 60, 'I could not open this Topic yet')  # noqa: E731
         wait('the Gateway says that nobody opens it', shut, 150)
         wait('and raises an alert', alerts, 30)
+        # Stopped before it keeps the receipt, it gives the same alert again, as it should.
+        accepted = "SELECT 1 FROM goal_recovery_alert_outbox WHERE receipt IS NOT NULL AND json_extract(payload, '$.phase') = 'topics_not_opened'"
+        wait('and keeps its receipt', lambda: sql_read(x.j.root / 'state.sqlite', accepted), 30)
         x.j.stop()
         x.j.start()
         x.j.wait_control_socket(x.j.socket)
