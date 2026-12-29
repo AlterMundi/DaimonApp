@@ -117,22 +117,6 @@ def answers(names, structured):
     return [found[name] for name in names]
 
 
-def observations(events):
-    rows = []
-    for event in events:
-        info = event.get("rate_limit_info") if event.get("type") == "rate_limit_event" else None
-        if not isinstance(info, dict) or info.get("status") not in ("allowed", "allowed_warning", "rejected") \
-                or info.get("rateLimitType") not in pooler.WINDOWS:
-            continue
-        row = {"window": info["rateLimitType"], "status": info["status"]}
-        if type(info.get("utilization")) in (int, float):
-            row["utilization"] = info["utilization"]
-        if type(info.get("resetsAt")) is int:
-            row["resetsAt"] = info["resetsAt"]
-        rows.append(row)
-    return rows
-
-
 def usage(final):
     total = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
     keys = {"inputTokens": "input_tokens", "outputTokens": "output_tokens",
@@ -144,6 +128,15 @@ def usage(final):
             if type(count) is int and count >= 0:
                 total[target] += count
     return total, sorted(m for m in models if isinstance(m, str) and len(m) <= 160)
+
+
+def worked(events, final):
+    """Whether the call may have done work: an answer of the model's (Claude Code's own
+    message is `<synthetic>`), tokens counted, or no result to tell by."""
+    return (final is None or any(usage(final)[0].values())
+            or any(type(count) is int and count > 0 for count in (final.get("usage") or {}).values())
+            or any(e.get("type") == "assistant" and (e.get("message") or {}).get("model") != "<synthetic>"
+                   for e in events))
 
 
 def invoke(pool, account, request, names, *, work, run=subprocess.run):
@@ -187,9 +180,10 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
         events, final, timed_out = invoke(pool, selected, request, names, work=work, run=run)
         if timed_out:
             return {"state": "failed", "code": "timeout", "remote_completion": "unknown", "slot": selected["slot"]}
-        seen = observations(events)
-        pooler.record_usage(pool, None, seen, directory=selected["configurationDirectory"])
-        refused = [row for row in seen if row["status"] == "rejected"]
+        seen = [e["rate_limit_info"] for e in events
+                if e.get("type") == "rate_limit_event" and isinstance(e.get("rate_limit_info"), dict)]
+        refused = [info for info in seen
+                   if pooler.observe(pool, info, directory=selected["configurationDirectory"])]
         if final is not None and final.get("is_error") is not True and final.get("subtype") == "success":
             try:
                 result = answers(names, final.get("structured_output"))
@@ -199,9 +193,12 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
             counted, models = usage(final)
             return {"state": "complete", "answers": result, "model": models[0] if len(models) == 1 else models,
                     "usage": counted, "slot": selected["slot"], "seconds": round(now() - started, 3)}
-        text = final.get("result") if isinstance(final, dict) else None
+        if worked(events, final):  # Every way to a second slot is below this line.
+            return {"state": "failed", "code": "provider_error", "remote_completion": "unknown",
+                    "slot": selected["slot"]}
+        text = final.get("result")
         if refused:
-            resets = max((r.get("resetsAt", 0) for r in refused), default=0) or None
+            resets = max(pooler.number(r.get("resetsAt"), int) or 0 for r in refused) or None
             continue  # The provider refused this slot before any work; another slot may serve.
         if isinstance(text, str) and text.startswith("Not logged in"):
             continue  # Claude Code never reached the provider on this slot.

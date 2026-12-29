@@ -58,7 +58,6 @@ mod identity;
 mod ingress;
 mod labels;
 mod ledger;
-mod leftover;
 mod maintenance;
 mod media;
 mod operator;
@@ -947,9 +946,6 @@ fn main() {
     if args.first().map(String::as_str) == Some("deliveries") {
         std::process::exit(deliveries::cli(&args[1..]));
     }
-    if args.first().map(String::as_str) == Some("end-leftover") {
-        std::process::exit(leftover::cli(&args[1..]));
-    }
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
@@ -978,7 +974,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -1651,13 +1647,19 @@ fn status(
             // The loop brake's automatic limit (#1886), of the harness it is on now.
             let on = home.clone();
             let harness = call(handle, move |core, _| {
-                let mut all = core.observe().conversations.into_iter();
-                all.find(|c| c.id == on).and_then(|c| c.harness)
+                let obs = core.observe();
+                let held = alerts::holders(&obs, on.as_str());
+                let mut all = obs.conversations.into_iter();
+                let harness = all.find(|c| c.id == on).and_then(|c| c.harness);
+                (harness, held)
             });
+            let (harness, held) = harness.unwrap_or_default();
+            // The sessions that wait for a process.
+            h["held"] = json!(held);
             h["automatic_limit"] = automatic_limit_health(
                 config,
                 view.limits,
-                &(harness.flatten()).unwrap_or_else(|| config.conversation.harness.clone()),
+                &harness.unwrap_or_else(|| config.conversation.harness.clone()),
             );
             h["projects"] = call(handle, move |core, _| projects_health(core, &home))
                 .unwrap_or_else(|| json!({ "error": "the core did not answer" }));

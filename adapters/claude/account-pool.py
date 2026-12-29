@@ -26,6 +26,9 @@ import time
 from uuid import UUID
 
 WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+# The same windows in the provider's unified rate-limit headers.
+UNIFIED = "anthropic-ratelimit-unified-"
+HEADER_WINDOWS = {"5h": "five_hour", "7d": "seven_day", "7d_opus": "seven_day_opus", "7d_sonnet": "seven_day_sonnet"}
 SLOT = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 ACCOUNT_FIELDS = {"email", "configurationDirectory", "expiresAt", "drainingAt", "slot"}
 # The account-independent profile every slot receives. A slot's login
@@ -2250,6 +2253,44 @@ def slot_for_directory(pool, directory):
                  and os.path.realpath(account["configurationDirectory"]) == wanted), None)
 
 
+def number(value, kind):
+    try:
+        return kind(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def provider_reading(reading, now):
+    """(the plan's windows, whether the plan refused) of one reading as it came: Claude's
+    `rate_limit_info`, or `{"status": HTTP status, "headers": [[name, value], ...]}` of an
+    answer. What it says of paid use, beyond the plan, is no refusal of the plan."""
+    if "headers" not in reading:
+        window = reading.get("rateLimitType")
+        return [{**reading, "window": window}], window in WINDOWS and reading.get("status") == "rejected"
+    headers = {key.lower(): value for key, value in reading["headers"]}
+    said = {key[len(UNIFIED):]: value for key, value in headers.items() if key.startswith(UNIFIED)}
+    windows = [{"window": window, "status": said[prefix + "-status"],
+                "utilization": number(said.get(prefix + "-utilization"), float),
+                "resetsAt": number(said.get(prefix + "-reset"), int)}
+               for prefix, window in HEADER_WINDOWS.items() if prefix + "-status" in said]
+    named = any(window["status"] == "rejected" for window in windows)
+    refused = named or said.get("status") == "rejected"
+    after = number(headers.get("retry-after"), int)
+    reset = number(said.get("reset"), int) or (now + after if after else None)
+    if reading["status"] == 429 and refused and not named and reset:
+        windows.append({"window": "five_hour", "status": "rejected", "resetsAt": reset})
+    return windows, refused
+
+
+def observe(pool, reading, *, native=None, directory=None):
+    """Record what the provider said, as it came, for the slot of this session or
+    directory: here alone it is decided what it means. Returns whether the plan refused."""
+    now = int(time.time())
+    windows, refused = provider_reading(reading, now)
+    record_usage(pool, native, windows, now=now, directory=directory)
+    return refused
+
+
 def record_usage(pool, native, observations, now=None, directory=None):
     """Store provider-reported window usage for the slot bound to this session.
 
@@ -3139,6 +3180,9 @@ def main(argv):
         print(json.dumps(hand_off(pool, **request)))
     elif operation == "limit":
         record_limit(pool, request["native"], request["resetsAt"])
+    elif operation == "observe" and "readings" in request:
+        for reading in request["readings"]:
+            observe(pool, reading, native=request.get("native"), directory=request.get("configurationDirectory"))
     elif operation == "observe":
         record_usage(pool, request.get("native"), request.get("observations"),
                      directory=request.get("configurationDirectory"))

@@ -72,9 +72,9 @@ K18 A Codex that runs no hook of ours is steered instead: it speaks, works
     on, and nothing is refused (#1687).
 K20 A thread still held by the app-server of a worker that died is waited for
     (Codex: "already has an active writer"); any other refusal fails the open.
-K21 The worker whose core died keeps its turn. A frozen one is ended, with its
-    harness, before the next worker opens, and the turn it ran never ends
-    later; one that still has a core is never ended, whatever the next asks.
+K21 The worker whose core died keeps its turn. A frozen one keeps
+    the session too, until somebody ends it, which is said with its interrupt or without; one that
+    still has a core is never ended, whatever the next asks.
 K22 A harness that outlives its killed worker is ended before the next worker
     opens; so is a turn that the new core does not know.
 K23 Codex's requests to approve a command or a file change are declined.
@@ -82,8 +82,10 @@ K24 While no core hears it, nobody can read the first words: a turn that its
     worker keeps is refused no tool for them, none waits, and it is not steered.
 K25 A turn's outcome that the journal cannot take stays with its worker, also
     when its core is gone: the answer is recovered once the disk writes again.
-    Where it never does, a Stop (or a core that waits for no turn) still ends
-    that worker, which says what is lost.
+    Where it never does, the interrupt of that very turn still ends that worker,
+    which says what is lost; the interrupt of another turn does not, nor a core
+    that waits for none, nor the silence of the worker: whoever waits is told who
+    has the session, and what is known of it.
 K26 Antigravity gets the standing identity at system rank at every start, resume
     and workspace change, never in a prompt; one that cannot take it there is
     not opened (#1629).
@@ -317,15 +319,38 @@ K110 The subagents of a conversation are given its project, each time one
 K111 A turn that outlives its core is told the truth by its tools: of a call that
     was sent, that it may have been done; of one made later, that it was not, and
     that no other is answered in that turn.
+K114 A move that the harness never confirms is said, on every route, and the
+    session goes on where it was. Where it cannot open there either, that is said
+    too and nothing is served until it can. A worker killed in the middle of one
+    loses no history.
+K115 After a move, out and back, the turns of every route work in the new
+    directory with the history they had.
+K116 A move is confirmed by where Codex says that it has the session, and by
+    nothing less; one that opens where it was opens as before.
+K117 The prompt after a refusal says whose the copy above is, on the harnesses
+    that keep one, and nothing on the others or without a refusal.
+K118 That prompt says nothing against what the person did: they may have sent an
+    earlier message again, or stopped the turn that was then refused.
+K113 A worker that has a session is never ended for its silence, nor by the
+    interrupt of a turn that it does not have; the next one says who it is.
+K119 Antigravity over its SDK sends every file it looked at again in each request:
+    once they no longer fit the oldest are left out, the same ones after a restart
+    of the worker, and the session goes on. A turn whose request does not fit
+    without them is uncertain, and the next one is served. So is one that ends by
+    a 400 of the provider, also crossed with a subagent's that did not fit.
+K120 Antigravity over its SDK: a run that fails while a task is behind, with its
+    connection open, ends no process: the next turn is served and the task's end told.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
 usage: kit_checks.py TARGET_DIR
 """
+import concurrent.futures
 import contextlib
 import ctypes
 import fcntl
 import hashlib
+import http.server
 import json
 import os
 import pathlib
@@ -358,6 +383,25 @@ run_scope.isolate('kit')
 
 TARGET = sys.argv[1]
 BOOT = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def relocated(w, there, what, seen=None):
+    """Moved. A harness may say a moment after its turn that it is idle: a move
+    asked before that is refused, by what still runs, and is asked again."""
+    seen = [] if seen is None else seen
+    for _ in range(10):
+        start = len(seen)
+        w.send({'op': 'relocate', 'workspace': str(there)})
+        until, said = time.time() + 60, None
+        while time.time() < until and not said:
+            w.wait('relocated', 0.2, seen)
+            said = next((e for e in seen[start:] if e['event'] in ('relocated', 'relocate_failed')), None)
+        assert said and said['workspace'] == str(there), f'{what}: did not move: {seen[start:]!r:.600}'
+        if said['event'] == 'relocated':
+            return
+        assert 'what still runs' in said['reason'], f'{what}: did not move: {said}'
+        print(f'{what}: asks again: {said["reason"]}', file=sys.stderr)
+    raise AssertionError(f'{what}: never at rest: {said}')
 
 
 class Worker:
@@ -905,8 +949,7 @@ def k72():
                     assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
                     # The secret goes away: the next start leaves its servers out.
                     (root / 'token').rename(root / 'taken')
-                    w.send({'op': 'relocate', 'workspace': str(other)})
-                    assert w.wait('relocated', 20), 'did not move'
+                    relocated(w, other, 'after a turn')
                     started('workspace change', 't2', secret=False)
                     (root / 'taken').rename(root / 'token')
                     w.close()
@@ -1000,14 +1043,16 @@ def k73b():
                 f'{route}, the replacement was told the label it lost: {second}'
             now = [re.search(r'\[Now: (.*?)\.( Place:| This body:)', h).group(1) for h in (first, second)]
             assert now[0] == now[1], f'{route}: the turn time changed: {now}'
-            assert first.split(']\n\n', 1)[1] == second.split(']\n\n', 1)[1], (first, second)
+            body = [re.split(r'This body: .*?\]\n\n', h, maxsplit=1)[1] for h in (first, second)]
+            assert body[0] == body[1], (first, second)
+            assert REFUSED not in first and second.startswith(f'{REFUSED}once, '), (first, second)
             shown = [i for r in w.state.glob('native-*.json') for i in json.loads(r.read_text())['images'].values()]
             assert shown == [[['image/jpeg', picture]]] * 2, f'{route}: a send lost the picture: {shown}'
             # The servers given again; no seat takes the next turn, which is
             # refused to the core, and the one the core sends after the reset
             # names the label of the process it reaches.
             owner_list(p.root, servers)
-            resets = [p.limit(s, 3) for s in ('s2', 's3') if s != origin] + [p.limit(origin, 600)]
+            resets = [p.limit(s, 10) for s in ('s2', 's3') if s != origin] + [p.limit(origin, 600)]
             refused = w.run('t3', 'Waits')
             assert refused['result'] == 'refused_before_work' and refused['reason'] == 'quota', refused
             time.sleep(max(0, min(resets) - time.time()) + 0.2)
@@ -1055,8 +1100,7 @@ def k76():
                 change()
                 (state / 'mcp-used.json').unlink(missing_ok=True)
                 at += 1
-                w.send({'op': 'relocate', 'workspace': str(places[at % 2])})
-                assert w.wait('relocated', 20), f'{route}, {tid}: did not move'
+                relocated(w, places[at % 2], f'{route}, {tid}')
                 runs(w, tid)
                 used = json.loads((state / 'mcp-used.json').read_text())
                 return {n: u['tools'] for n, u in used.items() if n != 'daimon' and 'tools' in u}, states(state)
@@ -1321,8 +1365,7 @@ def k12():
             assert opened, f'list {servers}: did not open'
             runs(w, 't1')
             started('start')
-            w.send({'op': 'relocate', 'workspace': str(other)})
-            assert w.wait('relocated', 20), 'did not move'
+            relocated(w, other, 'after a turn')
             runs(w, 't2')
             started('workspace change')
             w.close()
@@ -1441,8 +1484,7 @@ def k12b():
             # The same session started again with the other name ambient now.
             later = {None: 'dmk', 'dmk': None, 'dmk_curate': 'dmk'}[taken]
             ambient(later)
-            w.send({'op': 'relocate', 'workspace': str(other)})
-            assert w.wait('relocated', 20), 'did not move'
+            relocated(w, other, 'after a turn')
             runs(w, 't2')
             told(f'workspace change, {later} ambient', later != 'dmk', later != 'dmk_curate')
             header(f'workspace change, {later} ambient', 'Hello', later != 'dmk')
@@ -1493,6 +1535,94 @@ def submit(w, tid, text):
     w.send(prepare)
     assert w.wait('prepared', 10), 'not prepared'
     w.send(commit)
+
+
+# What leads a prompt after a refusal that the harness keeps in its history.
+REFUSED = "[Refusal context: the model's provider refused, "
+
+
+def k117(route, kept):
+    """How the prompt begins that follows a refusal, and the ones that follow none."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k117-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker(route, state, route)
+
+    def ends(tid, text, result):
+        submit(w, tid, text)
+        out = w.wait('outcome', 20)
+        assert out and out['result']['result'] == result, out
+        time.sleep(max(0, (out['result'].get('reset') or 0) / 1000 - time.time()) + 0.1)
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), f'{route}: did not open'
+        ends('t1', 'First', 'completed')
+        for n, how in enumerate(('quota_once', 'busy_once') if route == 'codex' else ('quota_once',)):
+            ends(f'r{n}', f'Second [fixture:{how}]', 'refused_before_work')
+        ends('t2', 'Third', 'completed')
+        ends('t3', 'Fourth', 'completed')
+        given = [h['text'] for r in pathlib.Path(state).glob('native-*.json') for h in json.loads(r.read_text())['history']]
+        third = next(t for t in given if 'Third' in t)
+        times = 'at least 2 times' if route == 'codex' else 'at least once'
+        assert third.startswith(f'{REFUSED}{times}, ') if kept else 'Refusal context' not in third, third
+        assert sum('Refusal context' in t for t in given) == (2 if route == 'codex' else kept), given
+    finally:
+        w.close()
+        own_processes.end(state)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k118(route, stopped=False):
+    """After a refusal the person sends once more what they had sent before it,
+    alone and beside what was refused; or they `stopped` the turn that was then
+    refused. The prompt denies none of that."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k118-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker(route, state, route)
+
+    def ends(tid, *messages, stop=False):
+        """Each message is (its original, its text)."""
+        prepare, commit = turn(tid, '')
+        [one] = prepare['inputs']
+        prepare['inputs'] = [{**one, 'original': o, 'attempt': f'a:{tid}:{o}', 'text': text} for o, text in messages]
+        w.send(prepare)
+        assert w.wait('prepared', 10), 'not prepared'
+        w.send(commit)
+        if stop:
+            end = time.time() + 10
+            while not any(messages[0][1] in t for t in given()):
+                assert time.time() < end, 'it was not given'
+                time.sleep(0.02)
+            w.send({'op': 'interrupt', 'turn': tid})
+        out = w.wait('outcome', 20)['result']
+        time.sleep(max(0, (out.get('reset') or 0) / 1000 - time.time()) + 0.1)
+        return out['result']
+
+    def given():
+        return [h['text'] for r in pathlib.Path(state).glob('native-*.json') for h in json.loads(r.read_text())['history']]
+
+    def denies_nothing():
+        last = given()[-1]
+        assert last.startswith('[Refusal context: ') and 'nobody' not in last and 'nothing of what the person repeated or stopped' in last, last
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), f'{route}: did not open'
+        if stopped:
+            assert ends('t1', ('o1', 'Cancel this [fixture:busy_once] [fixture:slow=1800]'), stop=True) == 'refused_before_work'
+            assert ends('t2', ('o2', 'What did I stop?')) == 'completed'
+            return denies_nothing()
+        assert ends('t1', ('o1', 'Repeat my mark')) == 'completed'
+        assert ends('t2', ('o2', 'Amber [fixture:quota_once]')) == 'refused_before_work'
+        assert ends('t3', ('o3', 'Repeat my mark')) == 'completed'
+        denies_nothing()
+        assert ends('t4', ('o4', 'Birch [fixture:quota_once]')) == 'refused_before_work'
+        assert ends('t5', ('o4', 'Birch [fixture:quota_once]'), ('o5', 'Repeat my mark')) == 'completed'
+        denies_nothing()
+    finally:
+        w.close()
+        own_processes.end(state)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def k14():
@@ -1856,14 +1986,20 @@ def k21():
             a.p.send_signal(signal.SIGSTOP)
             a.p.stdin.close()
             b = following(['t1'], stop=True)
-            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            seen = []
+            assert b.wait('opened', 14, seen) is None, f'{route}: opened beside its owner'
+            assert a.p.poll() is None, f'{route}: the interrupt ended a frozen owner'
+            start = started_at(a.p.pid)
+            assert said_kept(b, a.p.pid, start, seen) == {'pid': a.p.pid, 'start': int(start), 'stopped': True, 'proven': True}
+            # Its end is begun and finished by somebody.
+            subprocess.run([str(pathlib.Path(TARGET) / 'daimon-conformance'), '--end-worker', state, str(a.p.pid), start, BOOT],
+                           check=True, timeout=20)
             got = b.wait('opened', 15)
             assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
-            assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
+            assert a.p.poll() == -signal.SIGKILL, a.p.poll()
             assert not left(tree), f'{route}: opened beside {left(tree)}'
-            time.sleep(7)
             assert not ends(state), f'{route}: the turn went on after its stop'
-        left_turn(route, 'Work [fixture:slow=8000,soak=frozen]', frozen)
+        left_turn(route, 'Work [fixture:slow=60000,soak=frozen]', frozen)
 
     def attached(a, following, state):
         b = following(['t1'], stop=True)
@@ -2036,8 +2172,9 @@ def in_state(pid):
 
 
 def k112_killed(route):
-    """The one that ends a worker is itself killed, after the first STOP and
-    before the last KILL: the session opens again."""
+    """The next worker, which finishes the end of another that was begun, is
+    itself killed after the first STOP and before the last KILL: the session
+    opens again."""
     seen = []
 
     def body(a, tree, following, state):
@@ -2045,11 +2182,9 @@ def k112_killed(route):
         time.sleep(1)
         tree = [tree[0], *below(a.p.pid)]
         a.p.stdin.close()
-        # It does not answer, so its turn's interrupt ends it.
-        asked_at(state, state / 'nowhere.sock')
-        b = following(['t2'])
-        b.send({'op': 'interrupt', 'turn': 't2'})
-        end = time.time() + 15
+        (state / f'ending-{tree[0][0]}-{tree[0][1]}-{BOOT}').touch()
+        b = following()
+        end = time.time() + 20
         while time.time() < end:
             try:
                 now = in_state(a.p.pid)
@@ -2341,6 +2476,161 @@ def k112_life(route, states):
     assert not failed, '; '.join(failed)
 
 
+def said_kept(b, pid, start, seen=(), within=15):
+    """The next worker says once who still has the session, and does not open it."""
+    why = next((m for m in seen if m.get('event') == 'open_failed'), None) or b.wait('open_failed', within)
+    assert why and why['waits'], f'nobody is told: {why}'
+    assert (why['holder']['pid'], why['holder']['start']) == (int(pid), int(start)), why
+    assert f'process {pid} (start {start})' in why['reason'] and len(why['reason']) <= 200, why
+    return why['holder']
+
+
+def stopped(tree):
+    every(tree, signal.SIGSTOP)
+    end = time.time() + 5
+    while in_state(tree[0][0]) != 'T':
+        assert time.time() < end
+        time.sleep(0.01)
+
+
+def busy_with(state):
+    [path] = [p for p in state.glob('adapter-*.json')]
+    return json.loads(path.read_text()).get('busy')
+
+
+def k113_another_turn(route):
+    """An interrupt is of one turn. Whoever has the session with another one by
+    the time that it can be carried out is not ended for it: the same worker, or
+    the next one."""
+    def body(again):
+        def run(a, tree, following, state):
+            submit(a, 't2', 'Work [fixture:slow=5000]')
+            time.sleep(1)
+            b = following(['t2'])
+            b.send({'op': 'interrupt', 'turn': 't2'})
+            time.sleep(1)
+            b.p.send_signal(signal.SIGSTOP)
+            out = a.wait('outcome', 30)
+            assert out and out['turn'] == 't2' and out['result']['result'] == 'completed', out
+            c = a
+            if again:
+                a.p.stdin.close()
+                assert a.p.wait(15) == 0
+                c = following(['t2'])
+                assert c.wait('opened', 30), 'the next one did not open'
+            submit(c, 't3', 'More [fixture:slow=8000]')
+            end = time.time() + 10
+            while busy_with(state) != 't3':
+                assert time.time() < end, busy_with(state)
+                time.sleep(0.05)
+            time.sleep(1)
+            tree = [(str(c.p.pid), started_at(c.p.pid)), *below(c.p.pid)]
+            stopped(tree)
+            b.p.send_signal(signal.SIGCONT)
+            seen = []
+            assert b.wait('opened', 14, seen) is None, 'opened beside a paused worker'
+            assert c.p.poll() is None and len(left(tree)) == len(tree), f'it was ended: {c.p.poll()}'
+            assert not endings(state), endings(state)
+            assert said_kept(b, *tree[0], seen)['stopped']
+            every(reversed(tree), signal.SIGCONT)
+            out = c.wait('outcome', 30)
+            assert out and out['turn'] == 't3' and out['result']['result'] == 'completed', out
+            c.p.stdin.close()
+            assert b.wait('opened', 20) and c.p.wait(5) == 0, c.p.poll()
+        return run
+    for again in (False, True):
+        rested(route, body(again))
+
+
+def k113_another_session(route):
+    """An interrupt that comes from another session with the same native one and
+    the same turn ends nobody, and the session it names is that of the record."""
+    def frozen(a, following, state):
+        [path] = pathlib.Path(state).glob('adapter-*.json')
+        native = json.loads(path.read_text())['native']
+        tree = [(str(a.p.pid), started_at(a.p.pid)), *below(a.p.pid)]
+        stopped(tree)
+        b, seen = Worker(route, state, 'h'), []
+        try:
+            b.send({**open_req(str(pathlib.Path(state).with_name('ws')), native), 'session': 's~2', 'recovering': ['t1']})
+            b.send({'op': 'interrupt', 'turn': 't1'})
+            assert b.wait('opened', 14, seen) is None, 'opened beside the worker of another session'
+            assert a.p.poll() is None and len(left(tree)) == len(tree), f'it was ended: {a.p.poll()}'
+            said_kept(b, *tree[0], seen)
+        finally:
+            b.p.kill()
+            b.p.wait()
+            every(reversed(tree), signal.SIGCONT)
+    left_turn(route, 'Work [fixture:slow=60000,soak=session]', frozen)
+
+
+def k113_unseen(route):
+    """One that said it has a core and rests is not ended for silence, however
+    long, also when for a moment nobody could read who it is."""
+    def body(a, tree, following, state):
+        at = state.parent / 'q.sock'
+        real, said, door = asked_at(state, at), [], socket.socket(socket.AF_UNIX)
+        door.bind(str(at))
+        door.listen()
+
+        def pass_on():
+            while len(said) < 3:
+                who, _ = door.accept()
+                with who, socket.socket(socket.AF_UNIX) as to:
+                    question = who.makefile().readline()
+                    to.settimeout(1)
+                    to.connect(real)
+                    to.sendall(question.encode())
+                    answer = to.makefile().readline()
+                    said.append(json.loads(answer)['attached'])
+                    who.sendall(answer.encode())
+            door.close()
+        asking = threading.Thread(target=pass_on, daemon=True)
+        asking.start()
+        b, seen = following(), []
+        asking.join(20)
+        assert said == [True] * 3, said
+        path, _ = said_of(state)
+        away = path.with_suffix('.away')
+        path.rename(away)
+        assert b.wait('open_failed', 15, seen), 'nobody is told'
+        away.rename(path)
+        # Longer than it took before.
+        assert b.wait('opened', 40) is None, 'opened beside a healthy worker'
+        assert a.p.poll() is None and len(left(tree)) == len(tree), f'it was ended: {a.p.poll()}'
+        assert not endings(state), endings(state)
+        a.p.stdin.close()
+        assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+    rested(route, body)
+
+
+def k113_silent(route):
+    """A worker that answers nothing keeps its session: paused or hung, with a
+    turn or at rest, with its core or without it. Who has it is said, and it
+    goes on when it can."""
+    def body(core, busy, hung):
+        def run(a, tree, following, state):
+            if busy:
+                submit(a, 't2', 'Work [fixture:slow=4000]')
+                time.sleep(1)
+                tree = [tree[0], *below(a.p.pid)]
+            stopped(tree if not hung else tree[:1])
+            if not core:
+                a.p.stdin.close()
+            b, seen = following(), []
+            assert b.wait('opened', 15, seen) is None, 'opened beside a silent worker'
+            assert a.p.poll() is None and not endings(state), f'it was ended: {a.p.poll()}'
+            assert said_kept(b, *tree[0], seen)['stopped']
+            every(reversed(tree), signal.SIGCONT)
+            if core:
+                a.p.stdin.close()
+            assert b.wait('opened', 25), 'did not open once it left'
+            assert a.p.wait(5) >= 0, f'it was ended: {a.p.poll()}'
+        return run
+    for case in ((True, False, False), (True, True, False), (False, False, False), (False, True, True)):
+        rested(route, body(*case))
+
+
 def k22_copy():
     """#1893: on a copy of a state directory, wherever it is and however it was
     made, a worker neither ends what the record of the original names nor
@@ -2576,16 +2866,120 @@ def k25():
             assert a.p.wait(5) == 0 and len(ends(state)) == 1, f'{route}: {a.p.returncode}, {ends(state)}'
         left_turn(route, text, restored)
 
-    for route, waits in (('codex', True), ('claude-agent-sdk', True), ('codex', False)):
-        def never(a, following, state, route=route, waits=waits):
+    def nobody_waits(a, following, state):
+        """Nobody asks for that turn. Its answer is not lost for that."""
+        tmp = broken(a, state)
+        b, seen = following([]), []
+        assert b.wait('opened', 14, seen) is None and a.p.poll() is None, f'the answer was given up: {a.p.poll()}'
+        said_kept(b, a.p.pid, started_at(a.p.pid), seen)
+        tmp.rmdir()
+        assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+        assert 'The kept answer' in json.dumps(outcome_kept(state, 't1')), outcome_kept(state, 't1')
+    left_turn('codex', text, nobody_waits)
+
+    for route in ('codex', 'claude-agent-sdk'):
+        def never(a, following, state, route=route):
             broken(a, state)
             assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
-            b = following(['t1'] if waits else [], stop=waits)
+            b = following(['t1'], stop=True)
             assert b.wait('opened', 12), f'{route}: nobody can end the worker'
             assert a.p.wait(1) == 5, f'{route}: did not leave by itself: {a.p.returncode}'
             said = (pathlib.Path(state).parent / 'stderr.txt').read_text()
             assert 'journal: ' in said and 'is lost' in said, f'{route}: {said}'
         left_turn(route, text, never)
+
+
+def outcome_kept(state, turn):
+    [path] = pathlib.Path(state).glob('adapter-*.json')
+    return next((t['outcome'] for t in json.loads(path.read_text())['turns'] if t['turn'] == turn), None)
+
+
+def k25_another(route):
+    """The interrupt of a turn comes late: whoever ran it has the answer of the
+    next one, and cannot write it yet. That one is not given up for it, no more
+    than without the interrupt."""
+    def body(stop):
+        def run(a, tree, following, state):
+            submit(a, 't2', 'Work [fixture:slow=2500]')
+            time.sleep(1)
+            b = following(['t2'])
+            if stop:
+                b.send({'op': 'interrupt', 'turn': 't2'})
+            time.sleep(0.5)
+            b.p.send_signal(signal.SIGSTOP)
+            out = a.wait('outcome', 30)
+            assert out and out['turn'] == 't2' and out['result']['result'] == 'completed', out
+            submit(a, 't3', 'More [fixture:slow=2500,soak=another,reply=The kept answer]')
+            end = time.time() + 10
+            while busy_with(state) != 't3':
+                assert time.time() < end, busy_with(state)
+                time.sleep(0.05)
+            time.sleep(0.5)
+            a.p.stdin.close()
+            time.sleep(0.5)
+            [path] = state.glob('adapter-*.json')
+            tmp, end = path.with_suffix('.tmp'), time.time() + 15
+            tmp.mkdir()
+            while not ends(state):
+                assert time.time() < end, 'the turn did not end'
+                time.sleep(0.05)
+            time.sleep(1)
+            assert outcome_kept(state, 't3') is None, 'it was written'
+            b.p.send_signal(signal.SIGCONT)
+            assert b.wait('opened', 12) is None and a.p.poll() is None, f'the answer of t3 was given up: {a.p.poll()}'
+            tmp.rmdir()
+            got = b.wait('opened', 20)
+            assert got and got['recovered'][0]['outcome']['result'] == 'completed', got
+            assert a.p.wait(5) == 0, a.p.poll()
+            assert 'The kept answer' in json.dumps(outcome_kept(state, 't3')), outcome_kept(state, 't3')
+        return run
+    for stop in (True, False):
+        rested(route, body(stop))
+
+
+def k25_unheard(route):
+    """Whoever waits heard the worker say that it has no core, and hears nothing
+    more: before its answer could not be written, or after. It keeps the only copy
+    of that answer and is not ended for its silence."""
+    def body(when):
+        def run(a, following, state):
+            state = pathlib.Path(state)
+            path, record = said_of(state)
+            [journal] = state.glob('adapter-*.json')
+            tmp, door = journal.with_suffix('.tmp'), pathlib.Path(record['socket'])
+            a.p.stdin.close()
+            b, seen = following([]), []
+            time.sleep(1)
+            if when == 'before':
+                door.rename(door.with_suffix('.away'))
+            end = time.time() + 15
+            while not tmp.is_dir():
+                with contextlib.suppress(FileExistsError):
+                    tmp.mkdir()
+                assert time.time() < end, 'the journal is never at rest'
+            while not ends(state):
+                assert time.time() < end, 'the turn did not end'
+                time.sleep(0.05)
+            time.sleep(1.5)
+            assert outcome_kept(state, 't1') is None, 'it was written'
+            if when == 'after':
+                door.rename(door.with_suffix('.away'))
+            assert b.wait('opened', 14, seen) is None and a.p.poll() is None, f'the answer was given up: {a.p.poll()}'
+            assert not endings(state), endings(state)
+            said_kept(b, a.p.pid, started_at(a.p.pid), seen)
+            if when == 'after':
+                b.p.kill()
+                b.p.wait()
+                every([(a.p.pid, None)], signal.SIGSTOP)
+                b = following([])
+                assert said_kept(b, a.p.pid, started_at(a.p.pid))['stopped']
+                every([(a.p.pid, None)], signal.SIGCONT)
+            tmp.rmdir()
+            assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+            assert 'The kept answer' in json.dumps(outcome_kept(state, 't1')), outcome_kept(state, 't1')
+        return run
+    for when in ('before', 'after', 'never'):
+        left_turn(route, 'Work [fixture:slow=2500,soak=journal,deaf,reply=The kept answer]', body(when))
 
 
 def k25_short():
@@ -3012,14 +3406,15 @@ def k28_private():
     with Agy() as a:
         a.open()
         a.run('t1', 'My alarm [fixture:background=600000]')
-        for round in ('a', 'b'):  # and in another workspace, with the same process
+        for round in ('a', 'b'):  # and after a move that would end the daemon
             assert a.answers(round + '1'), 'the one whose daemon it is has no answer'
             assert not a.answers(round + '2', author='human:2'), 'answered to another person'
             assert not a.answers(round + '3', place='elsewhere'), 'answered in another place'
             assert not a.answers(round + '4', place=None), 'answered to who knows where'
             assert not a.answers(round + '5', author='module:alert', place='internal'), 'given to a module'
-            a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
-            assert a.w.wait('relocated', 10), 'not relocated'
+            a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+            failed = a.w.wait('relocate_failed', 10)
+            assert failed and 'would end what still runs' in failed['reason'], failed
         a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
         assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
 
@@ -4602,6 +4997,71 @@ def k107(route):
         assert cut != task and not any(e.get('told') for e in a.seen[n:]), a.seen[n:]
 
 
+def k119():
+    sent, refusal = [], []
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            sent.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['request']['contents'])
+            self.send_response(400 if refusal else 200)
+            self.end_headers()
+            self.wfile.write(refusal.pop() if refusal else b'')
+
+        def log_message(self, *_):
+            pass
+
+    def files():
+        return [(len(r['parts']), 'left_out' in r['response'], r['response']['output'])
+                for c in sent[-1] for p in c['parts'] if (r := p.get('functionResponse'))]
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    options = (f'upstream=http://127.0.0.1:{server.server_port}', 'project=p', 'user-agent=fixture')
+    try:
+        with Agy([x for o in options for x in ('--option', o)], 'agy-sdk') as a:
+            token = a.state / '.gemini/antigravity-cli/antigravity-oauth-token'
+            token.parent.mkdir(parents=True)
+            token.write_text(json.dumps({'token': {'access_token': 'x', 'refresh_token': 'x', 'expiry': '2999-01-01T00:00:00Z'}}))
+            token.chmod(0o600)
+            native = a.open()['native_session']
+            assert answer(a.run('t1', 'One [fixture:look=38]')) and files() == [(1, False, 'the file')], files()
+            fits = [(0, True, 'the file'), (1, False, 'the file')]
+            for tid, text in (('t2', 'Two [fixture:look=38]'), ('t3', 'And now?')):
+                got = a.run(tid, text)
+                assert answer(got) and files() == fits, (tid, got, files())
+            a.open(native)
+            assert answer(a.run('t4', 'After a restart')) and files() == fits, files()
+            a.open()
+            before = len(sent)
+            got = a.run('t5', 'Too much [fixture:bulk=70]')
+            assert got['result'] == 'uncertain' and len(sent) == before, (got, len(sent))
+            assert answer(a.run('t6', 'And then? [fixture:look=1]')) and len(sent) == before + 1, len(sent)
+            for tid, body in (('t7', b'remote refused this'), ('t8', b'{"error":{"code":400,"message":"no","status":"INVALID_ARGUMENT"}}')):
+                refusal.append(body)
+                before, got = len(sent), a.run(tid, 'Once more')
+                assert got['result'] == 'uncertain' and len(sent) == before + 1, (tid, got)
+            for steps in ('rl', 'r', 'lr', 'rlc'):
+                a.open()
+                a.run(f'child-{steps}', 'Child [fixture:background=600000,task_type=local_agent]')
+                refusal.append(b'{"error":{"code":400,"message":"remote refusal","status":"INVALID_ARGUMENT"}}')
+                before, got = len(sent), a.run(steps, f'Crossed [fixture:crossed={steps}]')
+                assert got['result'] == 'uncertain' and len(sent) == before + 1, (steps, got)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def k120():
+    with Agy((), 'agy-sdk') as a:
+        a.open()
+        a.run('t1', 'First [fixture:background=4000]')
+        assert a.run('t2', 'Second [fixture:fails_waiting=1]')['reason'] == 'busy'
+        assert answer(a.run('t3', 'Next'))
+        a.until('the end of the task', lambda: a.w.wait('background', 0.2, a.seen) and any(e.get('ended') for e in a.seen))
+        ended = [t['status'] for e in a.seen for t in e.get('ended', [])]
+        assert ended == ['completed'], ended
+
+
 def k97(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -5385,7 +5845,10 @@ def k108(route):
         left_turn(route, 'Work [fixture:slow=60000,soak=unopened,deaf]', body)
 
     def held(a, following, state):
-        """Somebody its record does not name has the lock: it waits, and says that it does."""
+        """Somebody its record does not name has the lock: it waits, and says so
+        once, also where what the record names is seen to end only after that."""
+        tree = below(a.p.pid)
+        every(tree, signal.SIGSTOP)
         a.p.kill()
         a.p.wait()
         with open(of_session(state, '.lock'), 'w') as lock:
@@ -5393,6 +5856,7 @@ def k108(route):
             b, seen = following(['t1'], stop=True), []
             got = b.wait('open_failed', 10, seen)
             assert got and got['waits'] and not got['ended'], f'{route}: {seen}'
+            every(tree, signal.SIGKILL)
             assert b.wait('outcome', 6, seen) is None and b.p.poll() is None, f'{route}: {seen}'
             assert not [m for m in seen if m['event'] == 'opened'], f'{route}: {seen}'
         assert b.wait('opened', 15, seen), f'{route}: not opened after the owner: {seen}'
@@ -5562,6 +6026,95 @@ def k109(route):
         assert len(starts()) == before + 1, f'{at}: {starts()}'
 
 
+def unmoved(route, then):
+    """A move that the harness never confirms is said; `then` is what is there
+    for the way back."""
+    with Agy(route=route) as a:
+        if route == 'acp-muse':
+            a.extra = ['--env', f'HOME={a.root}']
+        native = a.open()['native_session']
+        assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+        there, away = a.root / 'there#silent', a.root / 'away'
+        there.mkdir()
+        a.w.send({'op': 'relocate', 'workspace': str(there)})
+        if then == 'killed':
+            time.sleep(2)
+            a.w.p.kill()
+            a.w.p.wait(10)
+        else:
+            if then == 'nowhere':
+                time.sleep(1)
+                a.ws.rename(away)
+            failed = a.w.wait('relocate_failed', 200, a.seen)
+            assert failed and failed['workspace'] == str(there) and 'did not' in failed['reason'], (failed, a.seen)
+            # Muse opens with its next turn.
+            if then == 'nowhere' and route != 'acp-muse':
+                lost = a.w.wait('open_failed', 200, a.seen)
+                assert lost and str(there) in lost['reason'], (lost, a.seen)
+            if then == 'nowhere':
+                refused = a.run('t2', 'Nowhere')
+                assert (refused['result'], refused['reason']) == ('refused_before_work', 'unavailable'), refused
+        if then != 'there':
+            if then == 'nowhere':
+                away.rename(a.ws)
+            assert a.open(native).get('native_session') == native, a.seen
+        assert a.run('t3', 'Again')['result'] == 'completed', a.seen
+        assert a.record()['workspace'] == str(a.ws) and len(a.record()['history']) == 2, a.record()
+        assert not any(e['event'] == 'relocated' for e in a.seen), a.seen
+
+
+def k114():
+    cases = [(r, then) for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-goose', 'acp-antigravity', 'acp-muse')
+             for then in ('there', 'nowhere', 'killed')]
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        ran = [(case, pool.submit(unmoved, *case)) for case in cases]
+    failed = {case: f'{f.exception()!r:.600}' for case, f in ran if f.exception()}
+    assert not failed, failed
+
+
+def moved(route):
+    """The turn after a move works in the new directory, and so does the one
+    after the next worker opened."""
+    with Agy(route=route) as a:
+        if route == 'acp-muse':
+            a.extra = ['--env', f'HOME={a.root}']
+        native = a.open()['native_session']
+        assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+        there = a.root / 'there'
+        there.mkdir()
+        for at, place in enumerate((there, a.ws, there)):
+            relocated(a.w, place, route, a.seen)
+            assert a.run(f'm{at}', 'Again')['result'] == 'completed', a.seen
+            assert a.record()['workspace'] == str(place) and len(a.record()['history']) == at + 2, a.record()
+
+
+def k115():
+    routes = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-goose', 'acp-antigravity', 'acp-muse', 'agy-sdk')
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        ran = [(route, pool.submit(moved, route)) for route in routes]
+    failed = {route: f'{f.exception()!r:.600}' for route, f in ran if f.exception()}
+    assert not failed, failed
+
+
+def k116():
+    for fault in ('no-cwd', 'gone'):
+        with Agy(route='codex') as a:
+            native = a.open()['native_session']
+            assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+            there = a.root / f'there#{fault}'
+            there.mkdir()
+            [state] = {p.parent for p in a.root.rglob('native-*.json')}
+            if fault == 'no-cwd':
+                (state / 'no-cwd').touch()
+            a.w.send({'op': 'relocate', 'workspace': str(there)})
+            failed = a.w.wait('relocate_failed', 60, a.seen)
+            assert failed and failed['workspace'] == str(there), (fault, failed, a.seen)
+            assert a.run('t2', 'Here')['result'] == 'completed', (fault, a.seen)
+            assert a.open(native).get('native_session') == native, (fault, a.seen)
+            assert a.run('t3', 'Again')['result'] == 'completed', (fault, a.seen)
+            assert not any(e['event'] in ('relocated', 'open_failed') for e in a.seen), (fault, a.seen)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -5591,7 +6144,7 @@ def main():
                      ('K18 a Codex without our hook is steered for its words', k18),
                      ('K20 a thread its last app-server still holds is waited for', k20),
                      ('K20 a thread refused to a new app-server gets no turn before it is resumed', k20_revived),
-                     ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
+                     ('K21 a frozen owner keeps its session until somebody ends it, a live one too', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K22 a copy of a state directory waits for the processes of the original', k22_copy),
                      ('K22 the record of an earlier release: a proven harness is ended, another is waited for', k22_earlier),
@@ -5599,7 +6152,9 @@ def main():
                      ('K23 a Codex approval request is declined', k23),
                      ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
-                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),
+                     ('K25 an answer the journal cannot take stays with its worker until it can, or its interrupt', k25),
+                     ('K25 the late interrupt of a turn does not cost the answer of the next one', lambda: k25_another('codex')),
+                     ('K25 a worker that is not heard any more keeps its answer, and what it said of it', lambda: k25_unheard('codex')),
                      ('K25 a worker that could not finish writing who it is can still be ended', k25_short),
                      ('K31 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k31),
                      ('K31 nothing is granted before the session is set up', k31_early),
@@ -5713,8 +6268,24 @@ def main():
                          ('the end of a worker that let its lock go is finished', lambda r: k112_life(r, ['lock let go, not gone yet'])))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
                      ('K112 codex: an end cut half way is finished in every state of a worker', lambda: k112_life('codex', None)),
+                     *((f'K117 {r}: a refused prompt is told next only where the harness keeps it', lambda r=r, k=k: k117(r, k))
+                       for r, k in (('claude-sdk', True), ('claude-agent-sdk', True), ('codex', True), ('acp-muse', False))),
+                     *((f'K118 {r}: after a refusal the prompt denies no repetition of the person', lambda r=r: k118(r))
+                       for r in ('claude-sdk', 'claude-agent-sdk', 'codex')),
+                     ('K118 codex: nor their Stop of the turn that was refused', lambda: k118('codex', stopped=True)),
+                     *((f'K113 {r}: {what}', lambda r=r, fn=fn: fn(r)) for what, fn in (
+                         ('an interrupt ends nobody who has another turn by then', k113_another_turn),
+                         ('an interrupt from another session with the same native one ends nobody', k113_another_session),
+                         ('a worker with a core is not ended when it could not be seen for a moment', k113_unseen),
+                         ('a silent worker keeps its session, and that is said', k113_silent))
+                       for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
+                     ('K119 Antigravity SDK: large files looked at never lock their conversation', k119),
+                     ('K120 Antigravity SDK: a failed run ends no process with a task behind', k120),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
+                     ('K114 a move that is not confirmed is said, and the session serves where it was', k114),
+                     ('K115 after a move the turns work in the new directory', k115),
+                     ('K116 only where Codex says that it has the session confirms a move', k116),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
                      *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",

@@ -549,6 +549,27 @@ pub const INTERRUPTED: &str = "[Interruption context: the previous turn of this 
 /// After a turn whose outcome is not known.
 pub const UNCERTAIN: &str = "[Recovery context: the outcome of the previous turn of this session is not known. Check what it did before repeating anything, and follow the current input.]";
 
+/// What leads a prompt that follows a refusal, for quota or by a busy
+/// provider, before any work: `now` in this turn, whose prompt then goes to
+/// another account, and `before` in the turns just before it, each refused at
+/// least once. Only for a harness that keeps what was refused
+/// ([`crate::driver::Backend::keeps_refused`]). It speaks of what the refused
+/// tries left and of nothing else: whether a message below was among them, or
+/// is the person's own repetition, or the person asked for a Stop meanwhile,
+/// is not known here.
+#[must_use]
+pub fn refused(now: usize, before: usize) -> Option<String> {
+    let times = match now + before {
+        0 => return None,
+        1 => "once".to_string(),
+        n => format!("{n} times"),
+    };
+    let least = if before > 0 { "at least " } else { "" };
+    Some(format!(
+        "[Refusal context: the model's provider refused, {least}{times}, what this session was given just before this, for quota or because it was busy, before any work began. A copy or an interruption mark that those tries left in the history was made by the refusal and is not a further request. This says nothing of what the person repeated or stopped on their own account. Answer each message below once.]\n\n"
+    ))
+}
+
 /// Claude Code's operating guidance after its appendix, as the old engine
 /// gave it (`adapters/claude/turn.mjs`, `CLAUDE_OPERATING_GUIDANCE`).
 pub const CLAUDE_OPERATING_GUIDANCE: &str =

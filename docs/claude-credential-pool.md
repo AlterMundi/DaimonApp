@@ -396,6 +396,18 @@ redelivered on their own schedule and select again without any model call,
 so the wait ends by itself; a slot still refusing is observed again by its
 next turn.
 
+**What the provider says.** The Agent SDK worker, the core's adapter,
+`pool-call` and the seat proxy hand the broker each reading as it came
+(Claude's whole `rate_limit_info`, or the status and headers of an answer), and
+`observe` alone decides what it means (`provider_reading`): the plan's windows,
+and whether the plan refused. What a reading says of paid use, beyond the plan,
+is no refusal of the plan and is not recorded. The core's adapter keeps the rule
+it had for its own sessions: `isUsingOverage` takes the seat out.
+
+`pool-call` sends a request to a second slot only when the call did no work (no
+answer of the model, no tokens counted, and a result that came) and the plan
+refused it or the slot is logged out.
+
 ### One gate for every move
 
 Every move commits only through `move_gate`, in `hand_off`. It checks all of:
@@ -1093,8 +1105,10 @@ connections from any other context ID before reading them; incus assigns the
 ID, and the guest cannot choose it. The service selects a slot with
 `account-pool.py select-call` (headroom ranking, no pin), records the
 call's usage windows for that slot, and moves to a second slot only when the
-first was refused before any work (quota) or is logged out. `pool-call.py call
-<socket> < request.json` sends one request by hand.
+first did no work and was refused (quota) or is logged out. After an answer of
+the model, counted tokens or no result, a refusal or a failed login is
+`provider_error` with completion `unknown`, and nothing is sent again.
+`pool-call.py call <socket> < request.json` sends one request by hand.
 
 ## Inventory (ITACA, 2026-12-05)
 

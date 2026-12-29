@@ -44,6 +44,8 @@ struct Stat {
     start: u64,
     /// One that ended and waits to be reaped does not run.
     runs: bool,
+    /// Stopped by a signal or by a debugger, whoever did it.
+    stopped: bool,
 }
 
 /// None only when the kernel says that there is no such process: what could
@@ -67,6 +69,7 @@ fn stat(pid: u32) -> io::Result<Option<Stat>> {
             parent: fields.get(1)?.parse().ok()?,
             start: fields.get(19)?.parse().ok()?,
             runs: !matches!(*fields.first()?, "Z" | "X"),
+            stopped: matches!(*fields.first()?, "T" | "t"),
         })
     };
     parse()
@@ -119,6 +122,13 @@ impl ProcessId {
     #[must_use]
     pub fn runs(&self) -> bool {
         self.seen().map_or(true, |s| s.is_some_and(|s| s.runs))
+    }
+
+    /// True only when this very process is seen to run and not to be stopped,
+    /// by a signal or a debugger: it could answer.
+    #[must_use]
+    pub fn goes_on(&self) -> bool {
+        matches!(self.seen(), Ok(Some(s)) if s.runs && !s.stopped)
     }
 
     /// The files directly in the directory at `dir` that this very process

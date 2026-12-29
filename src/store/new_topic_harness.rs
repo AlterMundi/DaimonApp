@@ -15,7 +15,85 @@
 //! absence of a record. See docs/interaction.md#default-harness-for-new-topics.
 use super::*;
 use crate::execution::Harness;
-use crate::interaction::InteractionConfig;
+use crate::interaction::{ForegroundConfig, ForegroundEngine, InteractionConfig};
+
+fn recorded_on(conn: &Connection, key: SessionKey, human: i64) -> Result<Option<Harness>> {
+    conn.query_row(
+        "SELECT n.harness FROM new_topic_harness n JOIN sessions s ON s.id=n.session_id
+         JOIN users u ON u.tg_user_id=s.creator_user_id
+         WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1",
+        params![key.chat_id, key.thread_id, human],
+        |r| parse(r.get(0)?),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// The harness other than Codex that serves the next turn of this topic, with
+/// its worker; `None` is Codex. Its creation's worker first, then its
+/// configured target, then what was recorded when it was first seen. Neither
+/// the harness of its last turn nor its model selection take part.
+pub(crate) fn portable_topic_on<'a>(
+    conn: &Connection,
+    profile: &'a InteractionConfig,
+    key: SessionKey,
+) -> Result<Option<(ForegroundEngine, &'a ForegroundConfig)>> {
+    let direct = |harness| {
+        let engine = ForegroundEngine::for_harness(harness)?;
+        let worker = profile
+            .foreground(engine)
+            .filter(|worker| worker.interaction_direct)?;
+        Some((engine, worker))
+    };
+    let mut explicit = None;
+    if profile.chat_id == key.chat_id {
+        explicit = super::creation::empty_topic_profile_on(conn, key, profile.human_id)?;
+        if let Some(selected) = explicit
+            .as_ref()
+            .filter(|selected| selected.harness.is_portable())
+        {
+            return Ok(direct(selected.harness));
+        }
+    }
+    if let Some(route) = profile.portable_route(key) {
+        return Ok(Some(route));
+    }
+    // A topic first seen after the owner selected a new-topic harness, with no
+    // explicit creation worker and no configured target of its own.
+    if explicit.is_some()
+        || profile.chat_id != key.chat_id
+        || key == profile.entry()
+        || profile.target(key.thread_id).is_some()
+    {
+        return Ok(None);
+    }
+    Ok(recorded_on(conn, key, profile.human_id)?.and_then(direct))
+}
+
+/// The harness of the next turn of any conversation, the general too, and its
+/// worker when it is not Codex.
+pub(crate) fn next_harness_on<'a>(
+    conn: &Connection,
+    profile: &'a InteractionConfig,
+    key: SessionKey,
+) -> Result<(Harness, Option<(ForegroundEngine, &'a ForegroundConfig)>)> {
+    if let Some(worker) = profile.general_claude(key) {
+        return Ok((Harness::Claude, Some((ForegroundEngine::Claude, worker))));
+    }
+    if let Some((engine, worker)) = portable_topic_on(conn, profile, key)? {
+        return Ok((engine.harness(), Some((engine, worker))));
+    }
+    // The Gateway refuses its turns too: it never falls through to Codex.
+    if let Some(retained) = super::creation::empty_topic_profile_on(conn, key, profile.human_id)?
+        .filter(|retained| retained.harness.is_portable())
+    {
+        anyhow::bail!(
+            "This topic was created for {}, which has no worker in this Gateway",
+            retained.harness.name()
+        );
+    }
+    Ok((Harness::Codex, None))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewTopicPolicy {
@@ -191,16 +269,20 @@ impl Store {
 
     /// The harness recorded for this owned topic when Gateway first saw it.
     pub(crate) fn new_topic_harness(&self, key: SessionKey, human: i64) -> Result<Option<Harness>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
-            "SELECT n.harness FROM new_topic_harness n JOIN sessions s ON s.id=n.session_id
-             JOIN users u ON u.tg_user_id=s.creator_user_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1",
-            params![key.chat_id, key.thread_id, human],
-            |r| parse(r.get(0)?),
+        recorded_on(&self.conn.lock().expect("store mutex poisoned"), key, human)
+    }
+
+    /// See [`portable_topic_on`].
+    pub(crate) fn portable_topic<'a>(
+        &self,
+        profile: &'a InteractionConfig,
+        key: SessionKey,
+    ) -> Result<Option<(ForegroundEngine, &'a ForegroundConfig)>> {
+        portable_topic_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            profile,
+            key,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// An operation that carries Codex native context into a new topic (a
@@ -421,6 +503,92 @@ mod tests {
                 .native_harness(key(100, 13)),
             Some(Harness::Claude)
         );
+    }
+
+    /// Every way in which this Gateway gives a conversation its harness, for a
+    /// next turn; the one of its last turn is none of them.
+    #[test]
+    fn the_next_harness_is_the_one_that_the_gateway_routes_to() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = |topic| SessionKey::new(100, Some(topic));
+        let open = |topic| store.ensure_session(key(topic), 100, &defaults).unwrap();
+        let next = |cfg: &InteractionConfig, topic| {
+            let conn = store.conn.lock().unwrap();
+            next_harness_on(&conn, cfg, key(topic)).map(|(harness, _)| harness)
+        };
+        let targets = json!([{"name":"Configured","topic_id":9},{"name":"Moved","topic_id":10,"harness":"claude"}]);
+        let cfg = config(
+            json!({"claude_foreground":claude_worker(),"targets":targets,"general_harness":"claude"}),
+        );
+        cfg.validate().unwrap();
+        for topic in [1, 5, 9, 10, 14] {
+            open(topic);
+        }
+        store
+            .set_new_topic_policy(
+                NewTopicPolicy::from_config(&config(
+                    json!({"new_topic_harness":"claude","claude_foreground":claude_worker()}),
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        open(13);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_creations(id,human_id,entry_chat,entry_topic,input_update,phase,doc,topic,instance_id)
+                 VALUES('creation-14',100,100,1,1,'committed',?1,14,'test')",
+                [json!({"context":{"empty_profile":{"harness":"claude"}}}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_enrollments(human_id,entry_chat,entry_topic,target_topic,session_id,name,creation_id)
+                 VALUES(100,100,1,14,(SELECT id FROM sessions WHERE thread_id=14),'t14','creation-14')",
+                [],
+            )
+            .unwrap();
+            // The last turn of each was in the other one.
+            for (topic, last) in [
+                (1, "codex"),
+                (5, "claude"),
+                (9, "claude"),
+                (10, "codex"),
+                (13, "codex"),
+                (14, "codex"),
+            ] {
+                conn.execute(
+                    "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,execution_harness)
+                     VALUES((SELECT id FROM sessions WHERE thread_id=?1),100,'x','completed','2026-01-01T00:00:00Z',?2)",
+                    params![topic, last],
+                )
+                .unwrap();
+            }
+        }
+        for (topic, harness) in [
+            (1, Harness::Claude),
+            (5, Harness::Codex),
+            (9, Harness::Codex),
+            (10, Harness::Claude),
+            (13, Harness::Claude),
+            (14, Harness::Claude),
+        ] {
+            assert_eq!(next(&cfg, topic).unwrap(), harness, "{topic}");
+            if topic != 1 {
+                let routed = store.portable_topic(&cfg, key(topic)).unwrap();
+                assert_eq!(
+                    routed.map_or(Harness::Codex, |(engine, _)| engine.harness()),
+                    harness,
+                    "{topic}"
+                );
+            }
+        }
+        // The general goes back to Codex; a worker that is gone gives its topics
+        // to nobody.
+        let without = config(json!({}));
+        assert_eq!(next(&without, 1).unwrap(), Harness::Codex);
+        assert!(next(&without, 14).is_err());
     }
 
     #[test]

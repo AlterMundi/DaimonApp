@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use daimon_core::contract::{RecoveredTurn, SteerAck};
 use daimon_core::ids::{AttemptId, TurnId};
-use daimon_core::model::{EarlyStop, TurnResult};
+use daimon_core::model::{EarlyStop, RefusalReason, TurnResult};
 use serde::{Deserialize, Serialize};
 
 /// One attempt handed to the harness.
@@ -130,6 +130,22 @@ impl Journal {
             .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
     }
 
+    /// The turns whose outcome, or a later text, the file at `path` does not
+    /// have as this does; none for a text of no turn. An error where that
+    /// cannot be told.
+    pub fn unwritten(&self, path: &Path) -> std::io::Result<Vec<Option<TurnId>>> {
+        let disk = Self::load(path)?.unwrap_or_default();
+        let has = |t: &JTurn| {
+            let mut there = disk.turns.iter();
+            there.any(|d| d.turn == t.turn && d.outcome == t.outcome)
+        };
+        let ended = self.turns.iter().filter(|t| t.outcome.is_some());
+        let ended = ended.filter(|t| !has(t)).map(|t| Some(t.turn.clone()));
+        let told = |l: &JLate| disk.late.iter().any(|d| d.id == l.id);
+        let late = self.late.iter().filter(|l| !told(l));
+        Ok(ended.chain(late.map(|l| l.turn.clone())).collect())
+    }
+
     /// The turn's record.
     pub fn turn(&mut self, id: &TurnId) -> Option<&mut JTurn> {
         self.turns.iter_mut().find(|t| &t.turn == id)
@@ -139,6 +155,24 @@ impl Journal {
     /// been given to it shows nothing.
     pub fn taken(&self) -> bool {
         self.turns.iter().any(JTurn::taken)
+    }
+
+    /// How many turns just before this one were refused, for quota or by a busy
+    /// provider, once their prompt may have reached the harness. A continuation
+    /// is passed over: it is written as given before it goes anywhere, and
+    /// nothing here tells one that was refused from one that never left.
+    pub fn refused_before(&self, turn: &TurnId) -> usize {
+        let refused = |t: &&JTurn| {
+            let reason = match &t.outcome {
+                Some(TurnResult::RefusedBeforeWork { reason, .. }) => *reason,
+                _ => return false,
+            };
+            t.given && matches!(reason, RefusalReason::Quota | RefusalReason::Busy)
+        };
+        let of_messages = |t: &&JTurn| t.attempts.iter().any(|a| !a.steer);
+        let before = self.turns.iter().rev().skip_while(|t| &t.turn == turn);
+        let before = before.filter(|t| of_messages(t) || !refused(t));
+        before.take_while(refused).count()
     }
 
     /// Adds a turn. The oldest goes, unless it is the only one that the

@@ -176,6 +176,36 @@ fn another_harness_finds_what_the_person_said_before() {
     );
 }
 
+/// The harness may keep a copy for each time that a message was refused; the
+/// record has it once, in the turn that it ran in.
+#[test]
+fn a_message_that_was_refused_twice_is_there_once() {
+    let (_dir, mut s, sid) = kept();
+    s.say("c1", "the velero of the bay");
+    for _ in 0..2 {
+        let (turn, _) = s.take_prepare(&sid).expect("given again");
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }));
+        let reset = daimon_core::ids::Timestamp(s.now + 300);
+        let refused = TurnResult::RefusedBeforeWork {
+            reason: daimon_core::model::RefusalReason::Quota,
+            reset: Some(reset),
+        };
+        s.outcome(&sid, &turn, refused);
+        s.advance(400);
+    }
+    let ran = s.serve(&sid, "Seen");
+    s.say("c1", "what did I say?");
+    let (turn, _) = s.start(&sid);
+    let told = read(&mut s, &sid, Some(&turn), find("velero")).unwrap();
+    assert!(told.contains("1 found"), "{told}");
+    assert_eq!(told.matches("velero of the bay").count(), 1, "{told}");
+    assert!(
+        head(&told, "velero of").contains(&format!("turn {ran}")),
+        "{told}"
+    );
+}
+
 /// Nobody else's words pass for the paired human's, nor a line of a text for
 /// a fragment of the record.
 #[test]

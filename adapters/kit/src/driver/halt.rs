@@ -25,6 +25,31 @@ pub struct Runs {
     pub background: Vec<String>,
 }
 
+impl Runs {
+    /// What the end of the harness's process would cut, in words for a
+    /// person: this, and what runs below it, which it need not know of
+    /// (`left`, of [`Kit::left_running`]). Whoever ends a process that it
+    /// need not end asks this first.
+    #[must_use]
+    pub fn still(self, left: std::io::Result<Vec<String>>) -> Option<String> {
+        if self.works.is_some() {
+            return self.works;
+        }
+        let found = match left {
+            Ok(found) if found.is_empty() => None,
+            Ok(found) => Some(format!("processes of the harness: {}", found.join(", "))),
+            Err(e) => Some(format!("its processes cannot be seen: {e}")),
+        };
+        // Both: a task may stay listed for one that is not.
+        let listed = !self.background.is_empty();
+        let tasks = listed.then(|| format!("background work: {}", self.background.join("; ")));
+        match (tasks, found) {
+            (Some(tasks), Some(found)) => Some(format!("{tasks}; {found}")),
+            (tasks, found) => tasks.or(found),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Halt {
     /// The Stop it is of, named in each answer.

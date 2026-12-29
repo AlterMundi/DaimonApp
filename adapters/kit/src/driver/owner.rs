@@ -4,19 +4,25 @@
 //! next worker waits for the lock; meanwhile it tells the core that the turn
 //! is at work, and passes the core's interrupt on to the owner, through the
 //! socket the owner left beside the lock, for that session and that turn
-//! only. An owner that cannot be asked, or does not obey, is ended, and only
-//! its end gives up the lock: the core hears nothing of the turn before.
+//! only. Only its end gives up the lock: the core hears nothing of the turn
+//! before.
+//!
+//! Only the owner decides its own end ([`Driver::may_end`]): nobody else knows
+//! what it has not written. The next worker asks and waits, and then says who
+//! keeps the session ([`Holder`]). It ends one only where that end was begun
+//! already ([`lease::finish`]).
 //! An outcome the journal cannot take keeps its worker too, which tries again
 //! until it can or a stop comes.
 
 use std::fs::{File, TryLockError};
+use std::path::Path;
 
 use daimon_core::lease::{self, Lease, Place};
 use daimon_core::process::ProcessId;
 
 use super::{
-    AdapterEvent, Backend, Driver, Due, Duration, End, Instant, InterruptCause, Journal, Kit, Msg,
-    Native, OpenReq, PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, bridge, json,
+    AdapterEvent, Backend, Driver, Due, Duration, End, Holder, Instant, InterruptCause, Journal,
+    Kit, Msg, Native, OpenReq, PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, json,
 };
 use crate::journal::safe;
 
@@ -25,11 +31,11 @@ use crate::journal::safe;
 const STOP_WAIT: Duration = Duration::from_secs(4);
 /// How often the owner is asked, and how long it has to answer.
 const ASK: Duration = Duration::from_millis(500);
-/// An owner that answers nothing for this long after a stop is ended.
-const UNANSWERED: Duration = Duration::from_secs(2);
-/// What an owner that answers has beyond its own wait, to leave in order; and
-/// how long whoever stands in the way of a session has before that is said.
+/// How long whoever stands in the way of a session has before that is said.
 const LEAVE: Duration = Duration::from_secs(3);
+/// How long an owner may keep the session, neither at the turn the core waits
+/// for nor gone, before that is said.
+const KEPT: Duration = Duration::from_secs(8);
 /// A turn that shows nothing for this long, with no core asking for it, is
 /// stopped: no deadline but this one applies to it (the core's default).
 const ORPHAN: Duration = Duration::from_secs(30 * 60);
@@ -54,17 +60,41 @@ impl Lock {
     }
 }
 
-/// Why a session does not open beside a process, short enough for a notice.
-fn in_the_way(p: &ProcessId, proven: bool) -> String {
+/// What a worker is asked to stop for. It holds for nothing else that this
+/// worker may have by the time that it is carried out.
+#[derive(Clone)]
+pub(super) enum Stop {
+    /// The interrupt of this turn.
+    Turn(TurnId),
+    /// Nobody waits for what it does.
+    Leave,
+}
+
+/// Why a session does not open beside a process that this record names, and
+/// which it is.
+fn in_the_way(p: &ProcessId, proven: bool, why: &str) -> (String, Option<Holder>) {
+    let holder = Holder {
+        pid: p.pid,
+        start: p.start,
+        stopped: !p.goes_on(),
+        proven,
+    };
+    let why = format!(
+        "process {} (start {}) may still write it and {why}; it opens when that ends",
+        p.pid, p.start
+    );
+    (why, Some(holder))
+}
+
+/// The same of one that is not followed.
+fn left(state: &Path, p: &ProcessId, of: &Lease) -> (String, Option<Holder>) {
+    let proven = of.proves(state, p);
     let why = if proven {
         "has not ended"
     } else {
         "is not proven to be mine to end"
     };
-    format!(
-        "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
-        p.pid, p.start
-    )
+    in_the_way(p, proven, why)
 }
 
 impl<B: Backend> Driver<B> {
@@ -86,9 +116,11 @@ impl<B: Backend> Driver<B> {
         let lock = path;
         let path = lock.with_extension("owner");
         let awaited = recovering.first();
-        let mut stop: Option<Instant> = None;
-        let mut answered: Option<Instant> = None;
-        let mut unsaved = false;
+        // This turn's interrupt came: a person stopped it, or the core did as
+        // its time was over.
+        let mut interrupted = false;
+        // The last time that the owner was at the awaited turn.
+        let mut expected = None;
         let mut kept = VecDeque::new();
         // Of the state directory, before it can be moved or replaced.
         let place = Place::of(&state)?;
@@ -105,7 +137,7 @@ impl<B: Backend> Driver<B> {
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
                     let runs = left.settle(&state).into_iter().next();
-                    blocked = runs.map(|p| in_the_way(p, left.proves(&state, p)));
+                    blocked = runs.map(|p| self::left(&state, p, &left));
                     if blocked.is_none() {
                         break true;
                     }
@@ -114,53 +146,37 @@ impl<B: Backend> Driver<B> {
                     file.unlock()?;
                 }
                 Err(TryLockError::WouldBlock) => {
-                    // One that cannot be asked is waited for, and so is one
-                    // that is not proven to be of this directory with this
-                    // very lock: it is not asked, stopped or ended.
-                    let mut owner = Lease::default();
-                    blocked = match Lease::read(&path).map(Option::unwrap_or_default) {
-                        Ok(named) if named.holds(&state, &lock) => {
-                            owner = named;
-                            None
-                        }
-                        Ok(other) => Some(other.running().next().map_or_else(
-                            || "a process its record does not name has its lock".into(),
-                            |p| in_the_way(p, other.proves(&state, p)),
-                        )),
-                        Err(e) => Some(e.to_string()),
+                    // One that is not proven to be of this directory with this
+                    // very lock is not asked, stopped or ended.
+                    let owner = Lease::read(&path).map(Option::unwrap_or_default);
+                    blocked = match owner {
+                        Ok(owner) if owner.holds(&state, &lock) => self.look(
+                            &owner,
+                            &lock,
+                            native,
+                            req,
+                            awaited,
+                            interrupted,
+                            &mut expected,
+                        ),
+                        other => Some(match other {
+                            Ok(other) => other.running().next().map_or_else(
+                                || {
+                                    let why = "a process its record does not name has its lock";
+                                    (why.into(), None)
+                                },
+                                |p| left(&state, p, &other),
+                            ),
+                            Err(e) => (e.to_string(), None),
+                        }),
                     };
-                    let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
-                    let left = left.and_then(|j| j.busy);
-                    if awaited.is_none() && (left.is_some() || unsaved) {
-                        // Nobody waits for the turn it runs, or ran.
-                        stop.get_or_insert_with(Instant::now);
-                    }
-                    let ask = json!({ "kind": "writer", "session": req.session,
-                        "turn": awaited.or(left.as_ref()), "stop": stop.is_some() });
-                    let mut attached = false;
-                    if let Ok(said) = bridge::ask(&owner.socket, &ask, ASK) {
-                        answered = Some(Instant::now());
-                        attached = said["attached"] == true;
-                        self.busy |= said["working"] == true;
-                        unsaved = said["unsaved"] == true;
-                    }
-                    if let Some(since) = stop.filter(|_| !attached)
-                        && let Some(worker) = &owner.worker
-                        && since.elapsed()
-                            > answered
-                                .filter(|at| *at > since)
-                                .map_or(UNANSWERED, |_| STOP_WAIT + LEAVE)
-                        && !lease::end(Some(&state), worker, END)
-                    {
-                        eprintln!("the previous worker does not end");
-                    }
                 }
                 Err(TryLockError::Error(e)) => return Err(e),
             }
             // Said once; the session opens here as soon as nobody is in the way.
-            if let Some(why) = blocked.filter(|_| !said && started.elapsed() > LEAVE) {
+            if let Some((why, holder)) = blocked.filter(|_| !said && started.elapsed() > LEAVE) {
                 said = true;
-                self.tell_unopened(why, true);
+                self.tell_unopened(why, true, holder);
             }
             if let Some(turn) = awaited {
                 self.alive(Some(turn));
@@ -173,7 +189,7 @@ impl<B: Backend> Driver<B> {
                 Some(m) => {
                     if matches!(&m, Msg::Request(Request::Interrupt { turn }) if Some(turn) == awaited)
                     {
-                        stop.get_or_insert_with(Instant::now);
+                        interrupted = true;
                     }
                     kept.push_back(m);
                 }
@@ -199,6 +215,54 @@ impl<B: Backend> Driver<B> {
             self.lock = Some(lock);
         }
         Ok(taken)
+    }
+
+    /// One look at the owner that has the lock: asks it to leave where that is
+    /// due, and returns why the session is still not open where that is to be
+    /// said.
+    #[allow(clippy::too_many_arguments)]
+    fn look(
+        &mut self,
+        owner: &Lease,
+        lock: &Path,
+        native: &str,
+        req: &OpenReq,
+        awaited: Option<&TurnId>,
+        interrupted: bool,
+        expected: &mut Option<(ProcessId, Instant)>,
+    ) -> Option<(String, Option<Holder>)> {
+        let state = self.kit.args.state_dir.clone();
+        let worker = owner.worker.as_ref()?;
+        let journal = Journal::load(&Journal::path(&state, native));
+        let work = journal.ok().flatten().and_then(|j| j.busy);
+        // `leave` tells the interrupt of that turn from a worker nobody waits
+        // for: whoever gets it does not stop another turn's work for either.
+        let ask = json!({ "kind": "writer", "session": req.session,
+            "turn": awaited.or(work.as_ref()), "stop": interrupted || awaited.is_none(), "leave": awaited.is_none() });
+        let said = lease::ask(worker, &owner.socket, &ask, ASK);
+        let says = |what: &str| said.as_ref().and_then(|said| said[what].as_bool());
+        self.busy |= says("working") == Some(true);
+        // The question took time: another may have the session now.
+        let same = Lease::read(&lock.with_extension("owner")).ok().flatten();
+        if !same.is_some_and(|s| s.worker == owner.worker && s.holds(&state, lock)) {
+            return None;
+        }
+        let follows = says("attached") == Some(false)
+            && awaited.is_some()
+            && work.as_ref() == awaited
+            && !interrupted
+            && says("unsaved") != Some(true)
+            && owner.session.as_ref() == Some(&req.session);
+        let now = Instant::now();
+        let since = match expected {
+            Some((of, since)) if of == worker && !follows => *since,
+            other => other.insert((worker.clone(), now)).1,
+        };
+        // Neither what is seen of it nor its silence is a reason to end it.
+        if now.duration_since(since) <= KEPT {
+            return None;
+        }
+        Some(in_the_way(worker, true, "keeps it"))
     }
 
     /// Where the next worker asks for this one.
@@ -233,22 +297,47 @@ impl<B: Backend> Driver<B> {
                 Some(a) => request["turn"].as_str() == Some(a.id.0.as_str()),
                 None => self.unsaved.is_some(),
             };
-        let unsaved = orphan && self.unsaved.is_some();
+        let unsaved = self.unsaved.is_some();
         let mut working = false;
         if ours {
             self.sign_at = Instant::now();
             working = std::mem::take(&mut self.busy) || !self.tools.is_empty() || unsaved;
             if request["stop"] == true && self.stop_by.is_none() {
-                self.stop_turn();
+                let turn = request["turn"].as_str().map(TurnId::new);
+                let by = turn.filter(|_| request["leave"] != true);
+                let by = by.map_or(Stop::Leave, Stop::Turn);
+                if self.turn.as_ref().is_some_and(|a| a.committed) || self.may_end(&by) {
+                    self.stop_turn(by);
+                }
             }
         }
         let _ = reply.send(json!({ "ok": ours, "attached": !orphan, "working": working,
             "unsaved": unsaved }));
     }
 
+    /// Whether this worker may end for that, with what it has right now: a turn
+    /// that is stopped for it, and nothing that was not written and would be
+    /// lost but the outcome of that very turn. What its core was told it may
+    /// lose.
+    fn may_end(&self, by: &Stop) -> bool {
+        let of = |turn: &TurnId| matches!(by, Stop::Turn(t) if t == turn);
+        let running = self.turn.as_ref().filter(|a| a.committed);
+        if self.closing.is_none() {
+            return true;
+        }
+        if running.is_some_and(|a| !of(&a.id) && !matches!(by, Stop::Leave)) {
+            return false;
+        }
+        let Some(path) = self.jpath.as_ref().filter(|_| self.unsaved.is_some()) else {
+            return true;
+        };
+        let unwritten = self.journal.unwritten(path);
+        unwritten.is_ok_and(|u| u.iter().all(|turn| turn.as_ref().is_some_and(of)))
+    }
+
     /// Asks the harness to stop the running turn, if any, and bounds the wait
     /// for it and for the journal.
-    pub(super) fn stop_turn(&mut self) {
+    pub(super) fn stop_turn(&mut self, by: Stop) {
         if let Some(a) = self.turn.as_mut() {
             a.stopped = true;
             if let Some(due) = a.due.take() {
@@ -261,7 +350,7 @@ impl<B: Backend> Driver<B> {
             self.b.interrupt(&mut self.kit);
         }
         self.stop_by
-            .get_or_insert_with(|| Instant::now() + STOP_WAIT);
+            .get_or_insert_with(|| (Instant::now() + STOP_WAIT, by));
     }
 
     /// What ends a worker besides the end of its turn: the exit status.
@@ -282,12 +371,13 @@ impl<B: Backend> Driver<B> {
                 return Some(self.fence());
             }
             if running && self.sign_at.elapsed() > ORPHAN && self.stop_by.is_none() {
-                self.stop_turn();
+                self.stop_turn(Stop::Leave);
             }
         }
-        self.stop_by
-            .is_some_and(|at| Instant::now() >= at)
-            .then(|| self.fence())
+        let (_, by) = self.stop_by.take_if(|(at, _)| Instant::now() >= *at)?;
+        // What it has now may not be what it had when it was asked. Whoever
+        // asks does so again.
+        self.may_end(&by).then(|| self.fence())
     }
 
     /// The harness does not stop, or the journal still fails at a stop: the

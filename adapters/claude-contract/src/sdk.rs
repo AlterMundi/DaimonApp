@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
     BackgroundTask, Continues, End, Handed, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, Server,
-    SteerAnswer, Waited, bridge,
+    SteerAnswer, Unmoved, Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -44,6 +44,14 @@ fn woken_by(
             let tool = call(tool, task.as_deref().unwrap_or_default());
             std::iter::once(Native::Woken(tool)).chain(task.map(Native::Told))
         })
+}
+
+/// Not a task of Claude's: what runs below it that it does not list.
+const UNLISTED: &str = "processes";
+
+/// The Agent SDK's profile, whose bridge starts the `claude` it names.
+pub fn bridged(kit: &Kit) -> bool {
+    kit.args.option("claude").is_some()
 }
 
 /// A task Claude keeps in the background.
@@ -333,6 +341,10 @@ fn waits() -> [(&'static str, String); 2] {
 /// How long the end of a native turn may follow its Stop hook.
 const NATIVE_END: Duration = Duration::from_secs(10);
 
+/// How long a Claude at rest may take to end before its history is copied: it
+/// writes its last lines.
+const LAST_LINES_MS: u64 = 2_000;
+
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
 
@@ -449,7 +461,7 @@ impl Sdk {
         if !bridged {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
-        let record = transcript::find(&kit.args.env, &self.native)?;
+        let record = transcript::find(&kit.args.env, &self.native, workspace)?;
         self.resuming = self.started || record.is_some();
         if self.resuming {
             transcript::resume(&mut extra);
@@ -472,17 +484,14 @@ impl Sdk {
         if !p.send(&init) {
             return Err("the harness does not read".into());
         }
-        let wait = kit
-            .args
-            .option("start-timeout-ms")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30_000);
+        let wait = kit.args.option("start-timeout-ms");
+        let wait = Duration::from_millis(wait.and_then(|v| v.parse().ok()).unwrap_or(30_000));
         let g = p.generation;
         // Claude's own words for a session it has no transcript of; it says
         // them before it answers anything.
         let missing = format!("No conversation found with session ID: {}", self.native);
         let mut gone = false;
-        let init = kit.wait_for_or_end(g, Duration::from_millis(wait), |v| {
+        let init = kit.wait_for_or_end(g, wait, |v| {
             let ours = v["type"] == "control_response" && v["response"]["request_id"] == "init";
             if ours || v["type"] == "result" {
                 gone |= v.to_string().contains(&missing);
@@ -499,11 +508,13 @@ impl Sdk {
                 let silent = !ended && p.alive();
                 p.kill();
                 return Err(if silent {
-                    "unconfirmed"
+                    format!(
+                        "the harness did not answer its start in {} s",
+                        wait.as_secs()
+                    )
                 } else {
-                    "the harness did not start in the workspace"
-                }
-                .into());
+                    "the harness did not start in the workspace".into()
+                });
             }
         };
         if init["response"]["subtype"] != "success" {
@@ -687,6 +698,10 @@ impl Sdk {
             "wake-ups-{}.json",
             daimon_adapter_kit::journal::safe(&native)
         )));
+        // Before the pool looks for it: a worker that ended in the middle of
+        // a move left it elsewhere.
+        let moving = Self::moving(kit, &native);
+        transcript::back(&moving, Path::new(&req.workspace))?;
         if self.pool.is_some() {
             // Claude starts with the turn that needs it: a session opens
             // also while no seat has quota. Work a move cut before this
@@ -702,10 +717,35 @@ impl Sdk {
     /// at every turn boundary, so that a move that is due (the seat is out,
     /// or past the pool's early threshold) happens there. `ending`: the
     /// native turn is at its end (its Stop hook), so it is not cut. Claude
-    /// ends if it runs on another one, or if its work was cut for the move;
-    /// says whether Claude must start again.
+    /// ends for a move, also for one that then does not come about, and where
+    /// it runs in another directory. Says whether the session has another
+    /// account now, and not whether Claude ended.
     fn sit(&mut self, kit: &mut Kit, ending: bool) -> Result<bool, String> {
         self.refusal = None;
+        if self.pool.is_none() {
+            return Ok(false);
+        }
+        // What Claude does not know of (a command that a shell left) ends with
+        // it too: an early move waits for it, and of one that cannot wait the
+        // new Claude is told.
+        let left = Self::left(kit).filter(|_| self.proc.is_some() && self.background.is_empty());
+        if let Some(what) = &left {
+            self.background.push(Task {
+                id: UNLISTED.into(),
+                tool: None,
+                described: what.clone(),
+                command: true,
+                owner: None,
+            });
+        }
+        let taken = self.seated(kit, ending);
+        if left.is_some() {
+            self.background.retain(|t| t.id != UNLISTED);
+        }
+        taken
+    }
+
+    fn seated(&mut self, kit: &mut Kit, ending: bool) -> Result<bool, String> {
         let idle = self.idle();
         let turning = !ending && self.proc.is_some() && self.working;
         let busy = turning || (self.proc.is_some() && !self.background.is_empty());
@@ -717,6 +757,7 @@ impl Sdk {
             workspace: &self.workspace,
             started: self.started,
             idle,
+            alive: self.proc.is_some(),
             busy,
             human: kit.from_person,
         };
@@ -728,6 +769,14 @@ impl Sdk {
         let cut_generation = &mut self.cut_generation;
         let mut outgoing = None;
         let cut = |c: &Cut| {
+            if idle {
+                // Nothing is cut. It ends by itself, so that what it writes to
+                // its history as it does goes along with the session.
+                if let Some(mut p) = proc.take() {
+                    p.finish(LAST_LINES_MS);
+                }
+                return Ok(());
+            }
             // What ran is kept on the disk first, from the list of background
             // tasks Claude gave (#1798), each as not settled yet: the new
             // Claude is told of it whenever it starts, by this worker or the
@@ -756,10 +805,11 @@ impl Sdk {
         match taken {
             Ok(Taken {
                 moved,
+                restart,
                 transcript,
                 usage,
             }) => {
-                if moved {
+                if restart {
                     self.proc = None;
                 }
                 self.transcript = transcript;
@@ -1018,13 +1068,22 @@ impl Sdk {
     /// nothing that would end with it.
     fn follow_model(&mut self, kit: &Kit) {
         let model = self.args.iter().position(|a| a == "--model");
-        if self.idle()
-            && let Some(given) = model.and_then(|at| self.args.get_mut(at + 1))
-            && let Some(now) = kit.args.option("model").filter(|now| *given != **now)
+        let Some(at) = model.map(|at| at + 1).filter(|at| *at < self.args.len()) else {
+            return;
+        };
+        let rests = |s: &Self| s.proc.is_none() || (s.idle() && Self::left(kit).is_none());
+        if let Some(now) = kit.args.option("model")
+            && self.args[at] != now
+            && rests(self)
         {
-            *given = now.into();
+            self.args[at] = now.into();
             self.proc = None;
         }
+    }
+
+    /// What runs below Claude that it does not tell of, in words.
+    fn left(kit: &Kit) -> Option<String> {
+        Runs::default().still(kit.left_running(bridged(kit), |_| false))
     }
 
     fn revive_here(&mut self, kit: &mut Kit) -> Result<(), String> {
@@ -1164,7 +1223,8 @@ impl Sdk {
     /// back with its next native turn, not in a continuation that its Stop
     /// hook takes (seen in 2.1.354), so that continuation is the next turn.
     pub fn continues(&mut self, kit: &mut Kit) -> Continues {
-        if self.pool.is_some() && self.sit(kit, true) != Ok(false) {
+        // It is a new one also where a move that ended it did not come about.
+        if self.pool.is_some() && (self.sit(kit, true).is_err() || self.proc.is_none()) {
             return Continues::NewProcess;
         }
         let missed = kit.not_connected.clone();
@@ -1410,6 +1470,7 @@ impl Sdk {
                 out.push(Native::Busy);
             }
             "user" => {
+                out.extend(transcript::filtered(v));
                 let ended =
                     transcript::tools(&v["message"]["content"], "tool_result", "tool_use_id");
                 out.extend(ended.into_iter().map(Native::ToolEnd));
@@ -1543,6 +1604,7 @@ impl Sdk {
                     out.extend(self.said(&v["result"]));
                 }
                 self.last.clear();
+                out.extend(transcript::filtered(v));
                 out.push(Native::Ended(end));
             }
             _ => {}
@@ -1623,10 +1685,10 @@ impl Sdk {
         out
     }
 
-    pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         let target = PathBuf::from(workspace);
         if !target.is_dir() {
-            return Err(format!("{workspace} is not a directory"));
+            return Err(format!("{workspace} is not a directory").into());
         }
         if self.proc.is_none() {
             self.sit(kit, false)?;
@@ -1635,39 +1697,28 @@ impl Sdk {
         if let Some(mut p) = self.proc.take() {
             p.finish(2_000);
         }
-        let moved = self
-            .transcript
-            .as_deref()
-            .and_then(|t| transcript::relocate(t, workspace));
-        if let Some(t) = moved {
-            self.transcript = Some(t);
-        }
-        let mut quick = kit.args.clone();
-        quick
-            .options
-            .push(("start-timeout-ms".into(), "1500".into()));
-        let saved = std::mem::replace(&mut kit.args, quick);
-        let r = self.start(kit, &target);
-        kit.args = saved;
-        match r {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if let Some(t) = self
-                    .transcript
-                    .as_deref()
-                    .and_then(|t| transcript::relocate(t, &old.display().to_string()))
-                {
-                    self.transcript = Some(t);
-                }
-                let _ = self.start(kit, &old);
-                // Started but never confirmed: unsettled, not proven failed.
-                Err(if e == "unconfirmed" {
-                    "silent".into()
-                } else {
-                    e
-                })
-            }
-        }
+        let moving = Self::moving(kit, &self.native);
+        let record = self.transcript.clone();
+        // Claude writes one with its first turn.
+        let written = record.as_deref().filter(|r| Path::new(r).exists());
+        let moved = written.map_or(Ok(None), |record| {
+            transcript::relocate(record, &old, &target, &moving).map(Some)
+        });
+        let started = moved.and_then(|moved| {
+            self.transcript = moved.or(self.transcript.take());
+            self.start(kit, &target)
+        });
+        started.map_err(|why| {
+            self.transcript = record;
+            let back = transcript::back(&moving, &old).and_then(|()| self.start(kit, &old));
+            Unmoved { why, back }
+        })
+    }
+
+    /// Where a move of the session's transcript is written down.
+    fn moving(kit: &Kit, native: &str) -> PathBuf {
+        let native = daimon_adapter_kit::journal::safe(native);
+        kit.args.state_dir.join(format!("moving-{native}.json"))
     }
 
     /// Where Claude Code keeps this session's transcript, once it is there.

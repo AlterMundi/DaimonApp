@@ -187,8 +187,8 @@ if [ "$1" = --again ]; then
 fi
 # One file is replaced whole or not at all.
 put() { cp -a "$1" "$2.new" && mv -f "$2.new" "$2"; }
-# What it has not finished: a turn, a message the harness did not take, an answer not published.
-owed() { python3 -I "$HERE/owed.py" $S/core/core.sqlite "$@" 2>/dev/null || echo 99; }
+# What it has not finished: a turn, a message the harness did not take, an answer not published. One that cannot be read counts as some, and fails.
+owed() { python3 -I "$HERE/owed.py" $S/core/core.sqlite "$@" 2>/dev/null || { echo 99; return 1; }; }
 # What a stop would cut now, by its store and its processes alone: a stopped entry answers this too, and one that does not serve. Turns and native work are
 # only where an adapter runs, and native work where that one has a harness.
 in_hand() {
@@ -206,8 +206,6 @@ in_hand() {
 # And nothing waits in its queue.
 at_rest() { echo $(($(in_hand) + $(owed))); }
 if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again should this not come to its end
-  [ -z "${4:-}" ] || owe restart || exit 1
-  case "$(systemctl --user show -p Restart --value daimon-$N)" in always|on-success) hold;; esac  # or its TERM would start it again
   for ((until = SECONDS + 60; SECONDS < until;)); do
     case "$(is daimon-$N)" in
       down) exit 0;;
@@ -220,11 +218,19 @@ if [ "$1" = --stopped ]; then  # N LOOK, and `restart` if it is to run again sho
         # One that would do something at a TERM would do it.
         caught=$(sed -n 's/^SigCgt:[[:space:]]*//p' /proc/$main/status); [ -n "$caught" ] && ! (( 0x$caught & 0x4000 )) || exit 1
         [ "$($3)" = 0 ] || exit 3
+        # Only now does this act take it down: before, no start of it is owed.
+        [ -z "${4:-}" ] || echo restart >>"$OWED" || exit 1
+        case "$(systemctl --user show -p Restart --value daimon-$N)" in always|on-success) hold;; esac  # or its TERM would start it again
         kill -TERM $main; kill -CONT $main
         for _ in {1..50}; do [[ "$(cat /proc/$main/stat 2>/dev/null)" =~ ^$|\)\ Z ]] && break; sleep 0.1; done
         [[ "$(cat /proc/$main/stat 2>/dev/null)" =~ ^$|\)\ Z ]] || exit 1
         all_go_on || exit 1;;
-      *) hold; sleep 0.1;;
+      *) # Its next start is held, and owed, only where one is seen to come. What cannot be read is no start.
+        if [ "$(systemctl --user show -p ActiveState --value daimon-$N)" = activating ]; then
+          [ -z "${4:-}" ] || owe restart || exit 1
+          hold
+        fi
+        sleep 0.1;;
     esac
   done
   exit 1
@@ -263,7 +269,8 @@ if [ -n "$CLOSE" ]; then
   [ $code = 5 ] && unknown "what closes it does not end, or left something"
   [ $code = 0 ] || { log "not closed: the entry could not be stopped"; exit 1; }
   # One that ended by itself meanwhile may have left something.
-  [ "$(owed)" = 0 ] || { log "not closed: it ended by itself with something that it did not finish"; go_on; exit 3; }
+  left=$(owed) || unknown "it stopped, and what it keeps could not be read"
+  [ "$left" = 0 ] || { log "not closed: it ended by itself with something that it did not finish"; go_on; exit 3; }
   systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null; both_are disabled || unknown "it stopped, and would start with the host"
   nothing_owed || unknown "it stopped, and what it owed could not be taken away"
   log "closed: its state and units stay"; exit 0
@@ -272,7 +279,7 @@ if [ -z "$OPEN" ]; then
   quiet_stop in_hand 10; code=$?
   case $code in
     0) nothing_owed || unknown "it stopped, and what it owed could not be taken away"; log "stopped, with nothing in hand";;
-    3) log "not stopped: it has work in hand";; 5) unknown "what closes it does not end, or left something";; *) log "the entry did not stop";;
+    3) log "not stopped: it has work in hand";; 5) unknown "what closes it does not end, or left something";; *) log "the entry was not seen to stop";;
   esac
   exit $code
 fi

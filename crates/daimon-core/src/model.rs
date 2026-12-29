@@ -1160,10 +1160,23 @@ pub struct EarlyStop {
 }
 
 impl EarlyStop {
+    /// The reason of a turn in which the provider's filter stopped a reply and
+    /// the harness asked again by itself. Its text may be whole, a stub or only
+    /// what was written before the stop, and nobody can tell which.
+    pub const SAFETY_STOPS: &'static str = "safety_stops";
+
     /// What the receiver reads: after the answer's text (`answered`), or
     /// instead of it when the turn wrote none.
     #[must_use]
     pub fn notice(&self, answered: bool) -> String {
+        if self.reason == Self::SAFETY_STOPS {
+            let told = if answered {
+                "[The provider's filter stopped a reply in this turn; the answer may be whole or incomplete.]"
+            } else {
+                "[No answer: the provider's filter stopped a reply in this turn, and the turn has no text.]"
+            };
+            return told.into();
+        }
         let next = if self.can_continue {
             " Ask the same conversation to continue."
         } else {
@@ -2686,6 +2699,9 @@ pub struct Failures {
     /// The last one was of the harness's account.
     #[serde(skip)]
     pub account: bool,
+    /// Whoever had the session then.
+    #[serde(skip)]
+    pub holder: Option<crate::contract::Holder>,
 }
 
 impl Failures {

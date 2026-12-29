@@ -13,7 +13,12 @@ import subprocess
 import time
 import uuid
 
-KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
+# look=MB: Antigravity's SDK face looks at a file of that size, which goes to its
+# model endpoint in every request from then on; bulk=MB: a request with that much text;
+# crossed=STEPS: its run fails by a 400 of the provider (r), crossed with a request of the
+# subagent behind that the bridge drops for its size (l), whose end is told (c) or not;
+# fails_waiting: its run fails while a task is behind, and its connection stays open.
+KEYS = {'look', 'bulk', 'crossed', 'fails_waiting', 'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.
@@ -35,7 +40,7 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'steer_hand', 'hand_over', 'worker',
         'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'mail', 'remember', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
-        'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
+        'nested', 'result_only', 'safety_stops', 'refusal_retry', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
         # the background wakes the session MS after the turn, for wake_slow.
         # With end_first, Claude streams a message's end before the message
@@ -219,6 +224,11 @@ def first_work(native, d, text, say, start, finish, asked=None):
             native.save()
         if ran and (asked is None or mode == 'spoke' or step >= 2):
             return
+
+
+def silent(cwd):
+    """A workspace that is never confirmed: by its name, or while it has this file."""
+    return cwd.endswith('#silent') or (pathlib.Path(cwd) / '.silent').exists()
 
 
 class Native:

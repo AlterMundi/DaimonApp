@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::journal::safe;
 use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, SteerAnswer, Transport, Waited,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, SteerAnswer, Transport, Unmoved,
+    Waited,
 };
 use daimon_core::contract::{
     AdapterEvent, Capabilities, CompactionSupport, ControllerOp, ControllerReply, GoalView,
@@ -38,7 +39,6 @@ mod models;
 mod own;
 
 const START: Duration = Duration::from_secs(30);
-const RELOCATE: Duration = Duration::from_secs(3);
 /// How long a session that another Muse process holds is waited for.
 const WRITER_WAIT: Duration = Duration::from_secs(10);
 /// The kind of Muse's error for a session it does not have.
@@ -1003,6 +1003,7 @@ impl Backend for Muse {
             && !command
             && log::prompt_tokens(&self.log) >= most
             && self.at_rest(kit)
+            && (self.runs(kit).still(kit.left_running(false, |_| false))).is_none()
         {
             self.renew(kit)?;
         }
@@ -1163,18 +1164,26 @@ impl Backend for Muse {
         out
     }
 
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         let to = PathBuf::from(workspace);
         if !to.is_dir() {
-            return Err(format!("{workspace} is not a directory"));
+            return Err(format!("{workspace} is not a directory").into());
         }
         if self.running.is_some() {
-            return Err("Muse is at work; try again when it is done".into());
+            return Err("Muse is at work; try again when it is done"
+                .to_string()
+                .into());
         }
         // Muse moves a session only while no process has it open. When it does
         // not, the next turn resumes it where it was.
         let session = self.session.clone();
-        self.launch(kit, &to, Some(&session), RELOCATE)?;
+        self.launch(kit, &to, Some(&session), START).map_err(|e| {
+            if e.contains("no answer to") {
+                Unmoved::unanswered(START, Ok(()))
+            } else {
+                e.into()
+            }
+        })?;
         let left = self.made();
         self.left.extend(left);
         self.ledger.save();

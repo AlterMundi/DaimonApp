@@ -14,6 +14,7 @@ import os
 import pathlib
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -780,10 +781,14 @@ def j14(route):
 
 
 # ---- J14: a session that may have another writer waits, with a way out ------
+PERSON = 'It is of an earlier session of this Topic. It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.'
+UNPROVEN = 'It is not proven to be of this Topic: it may be of another one, and at work. Nothing here ends it, and the word of the person who waits here is not enough: first find out whose it is.'
+
+
 def j14_leftover(route):
     """#1893: the record of a dead worker names a process that still runs (a
     `sleep`), and nothing proves it is of this state directory. It is left alone, no session opens beside it,
-    the human is told once, and the message goes once it is ended by name."""
+    the human is told once, and the message goes once it is ended by hand."""
     e, other = Production(route), subprocess.Popen(['sleep', '300'])
     try:
         first = e.say('First')
@@ -796,35 +801,240 @@ def j14_leftover(route):
         e.kill_worker()
 
         def notices():
-            return [m['text'] for m in list(e.bot.sent) if 'does not open' in m['text']]
+            return [m['text'] for m in list(e.bot.sent) if UNPROVEN in m['text']]
 
         def health():
             with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
                 return [p for p in json.loads(r.read())['processes'] if 'left' in p]
 
-        def end(start):
-            entry = [str(pathlib.Path(TARGET) / 'daimon-entry'), 'end-leftover', str(e.root / 'entry.json')]
-            return subprocess.run([*entry, '--session', record['session'], '--pid', str(native['pid']), '--start', str(start)],
-                                  capture_output=True, text=True, timeout=30)
         time.sleep(4)
         waits = e.say('Waits')
         e.wait('the notice', notices)
-        assert f'process {native["pid"]} (start {native["start"]})' in notices()[0], notices()
+        assert f'(process {native["pid"]})' in notices()[0] and e.root.name not in notices()[0], notices()
         [shown] = health()
         assert (shown['pid'], shown['start'], shown['session']) == (native['pid'], native['start'], record['session']), shown
-        wrong = end(native['start'] + 1)
-        assert wrong.returncode == 1 and other.poll() is None, wrong
-        assert e.outcome(waits) != 'settled' and received(e, 'Waits') == 0, e.outcome(waits)
-        done = end(native['start'])
-        assert done.returncode == 0 and json.loads(done.stdout)['ended']['pid'] == native['pid'], done
+        assert other.poll() is None and e.outcome(waits) != 'settled' and received(e, 'Waits') == 0, e.outcome(waits)
+        other.kill()
+        other.wait()
         # Long before the core's next try.
         e.wait('it served', lambda: e.outcome(waits) == 'settled', timeout=20)
         assert received(e, 'Waits') == 1 and len(notices()) == 1 and not health(), (notices(), health())
-        assert other.wait(1) == -signal.SIGKILL, other.poll()
     finally:
         other.kill()
         other.wait()
         e.close()
+
+
+def j14_foreign(route):
+    """The record of another Topic came over this one's: it names a process that
+    is alive and at work for somebody else. It is not said to be of this Topic,
+    nor to end on its person's word, and the other Topic goes on."""
+    with production(route) as a, production(route, alerts=alerts) as b:
+        for e in (a, b):
+            answered(e, e.say('First'))
+        [theirs], [ours] = ((e.root / 'entry' / 'adapter').glob('adapter-*.owner') for e in (a, b))
+        pid = a.worker()
+        ours.write_bytes(theirs.read_bytes())
+        b.kill_worker()
+        time.sleep(4)
+        waits = b.say('Waits')
+        b.wait('the notice', lambda: any('(process' in m['text'] for m in list(b.bot.sent)))
+        [told] = [m['text'] for m in list(b.bot.sent) if '(process' in m['text']]
+        with urllib.request.urlopen(b.status + '/v1/health', timeout=10) as r:
+            [held] = json.loads(r.read())['held']
+        alert = last_alert(b)
+        assert f'(process {pid})' in told and UNPROVEN in told and 'puede ser de otro' in told, told
+        assert (held['pid'], held['proven'], held['needs']) == (pid, False, UNPROVEN) and alert['action'] == UNPROVEN, (held, alert)
+        for text in (told, alert['summary'], alert['action'], held['needs']):
+            assert not any(own in text for own in ('earlier session', 'sesión anterior', 'only with the word')), text
+        answered(a, a.say('Still here'))
+        assert a.worker() == pid and b.outcome(waits) != 'settled', b.outcome(waits)
+        own_processes.end(a.root)
+        b.wait('it served', lambda: b.outcome(waits) == 'settled', 60)
+
+
+# ---- J30: a worker that hangs keeps its session until somebody ends it -------
+ALERTS = """
+import json, pathlib, sys
+p = json.loads(sys.stdin.read())
+with open(pathlib.Path(sys.argv[1]) / 'alerts.log', 'a') as f:
+    f.write(json.dumps(p) + chr(10))
+print(json.dumps({'schema': 'daimon-alerts/v1', 'producer_id': p['producer_id'], 'incident_id': p['incident_id'],
+                  'revision': p['revision'], 'accepted_at': 1, 'idempotent': False}), flush=True)
+"""
+
+
+def alerts(root):
+    (root / 'alerts.py').write_text(ALERTS)
+    return {'command': [sys.executable, '-I', str(root / 'alerts.py'), str(root)], 'producer_id': 'core-journey',
+            'receiving_scope': 'fictional-human', 'resource_ref': 'fictional-topics'}
+
+
+def j30_held(route, paused, stop=False):
+    """#2080: the entry goes away and its worker hangs in a turn, or somebody
+    paused it. Nothing ends it for that. The person reads it once in the Topic,
+    and the alert and the health name the process. Killed by hand, the session
+    opens. With a Stop from the person it is the same: the Stop ends no worker by
+    force."""
+    with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e:
+        answered(e, e.say('First'))
+        e.say('Work [fixture:slow=120000]')
+        time.sleep(3)
+        pid = e.worker()
+        [path] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        record = json.loads(path.read_text())
+        session, start = record['session'], record['worker']['start']
+        assert record['worker']['pid'] == pid, record
+        if paused:
+            os.kill(pid, signal.SIGSTOP)
+        else:
+            path.write_text(json.dumps({**record, 'socket': str(e.root / 'nowhere.sock')}))
+        e.restart()
+        waits = e.say('Waits')
+        if stop:
+            e.say('/stop', x_control={'command': '/stop', 'args': ''})
+
+        def notices():
+            return [m['text'] for m in list(e.bot.sent) if PERSON in m['text']]
+
+        def published():
+            log = e.root / 'alerts.log'
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        def health():
+            with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
+                return json.loads(r.read())['held']
+
+        def runs():
+            return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19] == str(start)
+        e.wait('the notice', notices, 60)
+        for inside in (e.root.name, '/', session, 'start'):
+            assert inside not in notices()[0], (inside, notices())
+        assert f'(proceso {pid})' in notices()[0] and f'(process {pid})' in notices()[0], notices()
+        assert 'solo con la palabra de la persona que espera' in notices()[0], notices()
+        [told] = e.wait('the alert', published, 30)
+        assert (told['phase'], told['action']) == ('session_held', PERSON), told
+        assert f'process {pid} (start {start})' in told['summary'], told
+        [shown] = health()
+        assert (shown['pid'], shown['start'], shown['stopped'], shown['needs']) == (pid, start, paused, PERSON), shown
+        time.sleep(12)
+        assert runs() and len(notices()) == 1 and len(published()) == 1, (notices(), published())
+        assert not list(path.parent.glob(f'ending-{pid}-*'))
+        os.kill(pid, signal.SIGKILL)
+        if stop:
+            e.wait('it opened', lambda: e.worker() != pid and not health(), 60)
+            e.wait('it stopped', lambda: any(m['text'].startswith(('Stopped.', 'Stopped:')) for m in list(e.bot.sent)), 60)
+            e.say('/resume', x_control={'command': '/resume', 'args': ''})
+            waits = e.say('After the stop')
+        e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+        e.wait('it is resolved', lambda: published()[-1]['processing_state'] == 'resolved', 30)
+        assert len(notices()) == 1 and len(published()) == 2 and not health(), (notices(), published(), health())
+
+
+@contextlib.contextmanager
+def cannot_write(route, slow):
+    """An entry goes away and its worker cannot write its journal, whose place is
+    taken: at a turn that takes this long, or with nothing to do (None)."""
+    with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e:
+        answered(e, e.say('First'))
+        if slow:
+            e.say(f'Work [fixture:slow={slow},reply=The kept answer]')
+        time.sleep(2)
+        [owner] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        pid, tmp, end = json.loads(owner.read_text())['worker']['pid'], owner.with_suffix('.tmp'), time.time() + 10
+        while not tmp.is_dir():
+            try:
+                tmp.mkdir()
+            except FileExistsError:
+                assert time.time() < end, 'the journal is never at rest'
+        e.proc.kill()
+        e.proc.wait(10)
+
+        def health():
+            with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
+                return json.loads(r.read())['held']
+        e.health = health
+        e.told = lambda words: [m['text'] for m in list(e.bot.sent) if words in m['text']]
+        time.sleep(4)
+        e.start()
+        yield e, e.say('Waits'), pid, tmp
+
+
+def ended(pid):
+    """It is gone, or only waits to be collected."""
+    try:
+        return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+    except OSError:
+        return True
+
+
+def last_alert(e):
+    log = e.root / 'alerts.log'
+    return json.loads(e.wait('the alert', lambda: log.exists() and log.read_text().splitlines(), 30)[-1])
+
+
+def j30_unwritten(route, slow):
+    """#2080: the worker that keeps the session cannot write, with its answer
+    done, or still at work and nothing to lose yet. Nobody is told that there is
+    an answer: only that one may be lost. It arrives once it can write."""
+    with cannot_write(route, slow) as (e, waits, pid, tmp):
+        [shown] = e.wait('the health', e.health, 60)
+        assert (shown['pid'], shown['needs']) == (pid, PERSON), shown
+        e.wait('the notice', lambda: e.told(PERSON), 60)
+        assert last_alert(e)['action'] == PERSON, last_alert(e)
+        time.sleep(5)
+        assert not ended(pid) and len(e.told('(process')) == 1, list(e.bot.sent)
+        tmp.rmdir()
+        e.wait('its answer', lambda: e.told('The kept answer'), 60)
+        e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+
+
+def j30_rests(route):
+    """The same worker with its only answer written and delivered leaves by
+    itself, though it still cannot write: nobody is asked for it."""
+    with cannot_write(route, None) as (e, waits, pid, tmp):
+        e.wait('it left', lambda: ended(pid), 30)
+        assert tmp.is_dir() and not e.told('(process'), list(e.bot.sent)
+        tmp.rmdir()
+        e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+
+
+def j30_full(route):
+    """The worker that hangs takes no connection and its queue is full, for good.
+    Nobody waits for it: the health and the notice come, and once it is killed by
+    hand the session opens."""
+    with production(route, alerts=alerts, core={'retry_backoff_ms': 1000}) as e, socket.socket(socket.AF_UNIX) as full:
+        answered(e, e.say('First'))
+        e.say('Work [fixture:slow=120000]')
+        time.sleep(3)
+        pid = e.worker()
+        [path] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        record = json.loads(path.read_text())
+        at = str(e.root / 'full.sock')
+        full.bind(at)
+        full.listen(0)
+        queue = []
+        try:
+            while True:
+                queue.append(socket.socket(socket.AF_UNIX))
+                queue[-1].setblocking(False)
+                try:
+                    queue[-1].connect(at)
+                except BlockingIOError:
+                    break
+            path.write_text(json.dumps({**record, 'socket': at}))
+            e.restart()
+            waits = e.say('Waits')
+            e.wait('the notice', lambda: any(PERSON in m['text'] for m in list(e.bot.sent)), 60)
+            asked = time.time()
+            with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
+                [held] = json.loads(r.read())['held']
+            assert time.time() - asked < 2 and held['pid'] == pid and e.outcome(waits) != 'settled', held
+            os.kill(pid, signal.SIGKILL)
+            e.wait('it served', lambda: e.outcome(waits) == 'settled', 60)
+        finally:
+            for one in queue:
+                one.close()
 
 
 # ---- J15: the adapter reaches its services from what the contract gives -----
@@ -858,6 +1068,59 @@ def j20_subagent(route):
         progress = 'Understood: Ask for a review' if route == 'codex' else 'I am checking'
         assert any(progress in t for t in texts), f'the parent\'s own progress is lost: {texts}'
         assert sum('The parent answers' in t for t in texts) == 1, texts
+    finally:
+        e.close()
+
+
+# ---- J31: a reply the provider's filter stopped is told ----------------------
+FILTERED = '[The provider\'s filter stopped a reply in this turn; the answer may be whole or incomplete.]'
+
+
+def j31_safety_stop(route):
+    """Claude ends such a turn with success and asks again by itself. The answer
+    is delivered, one notice tells the person, and the turn's document says it
+    to whoever reads the store; an ordinary answer has neither. The only text
+    may be from before the stop: the notice claims no order. With no text the
+    message stays open, and nobody is told to ask again. In a turn that a hook
+    also ends, before or after, the filter is what is told."""
+    e = entry(route)
+
+    def told(o, u, want):
+        """The answers and notices of the update's turn, whose mark is `want`."""
+        tid = e.telegram_original(o, u)['obligation']['state']['turn']
+        with contextlib.closing(sqlite3.connect(f'file:{e.root}/state/core.sqlite?mode=ro', uri=True, timeout=10)) as db:
+            [doc] = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'turn' AND id = ?", (tid,))]
+            sent = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'delivery'")]
+        assert doc['state']['result']['result'] == 'completed', doc
+        assert doc.get('stopped_early') == ({'reason': 'safety_stops', 'can_continue': False} if want else None), doc
+        said = [(d['kind'], d['text']) for d in sent if d['turn'] == tid]
+        return tid, [t for k, t in said if k == 'answer'], [t for k, t in said if k == 'notice']
+
+    try:
+        for n, (how, answer, want) in enumerate([
+                ('reply=Answer 0,safety_stops=1', 'Answer 0', True),
+                ('reply=Answer 1,safety_stops=0', 'Answer 1', False),
+                ('reply=Answer 2', 'Answer 2', False),
+                ('work_first=speak,reply_empty,refusal_retry,safety_stops=1', 'Understood: Question 3', True)]):
+            u, _ = e.bot.send(*TOPIC, f'Question {n} [fixture:{how}]')
+            _, said, notices = told(tg_settled(e, u), u, want)
+            assert (said, notices) == ([answer], [FILTERED] * want), (said, notices)
+        e.wait('the notice shown', lambda _: shown(e, TOPIC, FILTERED))
+        filtered, hook = 'reply=Second,refusal_retry,safety_stops=1', 'hook_stop'
+        for first, second in ((hook, filtered), (filtered, hook)):
+            u, _ = e.bot.send(*TOPIC, f'Try it [fixture:queue_steers,work_first=speak,tool_ms=1500,{first}]')
+            e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
+            v, _ = e.bot.send(*TOPIC, f'Correction [fixture:{second}]')
+            tg_settled(e, u)
+            obs = tg_settled(e, v)
+            (one, said, notices), (other, *_) = told(obs, u, True), told(obs, v, True)
+            assert one == other, 'the correction had a turn of its own'
+            assert all(any(t in s for s in said) for t in ('I try once more', 'Second')), said
+            assert notices == [FILTERED], notices
+        u, _ = e.bot.send(*TOPIC, 'Try [fixture:reply_empty,refusal_retry,safety_stops=1]')
+        obs = e.wait_outcome(lambda o: e.telegram_original(o, u), 'unanswered', timeout=30)
+        about = [d['text'] for d in obs['deliveries'] if e.telegram_original(obs, u)['id'] in d['covers']]
+        assert len(about) == 1 and 'the turn has no text.]' in about[0] and 'ask again' not in about[0], about
     finally:
         e.close()
 
@@ -1218,6 +1481,7 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
+            cases.append((f'J31 {r}: a reply the filter stopped is told', lambda r=r: j31_safety_stop(r)))
             cases.append((f'J26 {r}: a message its account refuses is answered from another', lambda r=r: j26_other_seat(r)))
     for r in ('claude-sdk', 'claude-agent-sdk', 'agy-sdk'):
         if r in SELECTED:
@@ -1253,6 +1517,14 @@ def main():
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
                   (f'J14 {r}: a session that may have another writer waits, with a way out', lambda r=r: j14_leftover(r)),
+                  (f'J14 {r}: the record of another Topic does not make its process this one\'s', lambda r=r: j14_foreign(r)),
+                  (f'J30 {r}: a worker that hangs keeps its session until somebody ends it', lambda r=r: j30_held(r, False)),
+                  (f'J30 {r}: a paused worker is told and not ended', lambda r=r: j30_held(r, True)),
+                  (f'J30 {r}: a worker that cannot write its answer is not said to lose one', lambda r=r: j30_unwritten(r, 4000)),
+                  (f'J30 {r}: nor one that cannot write and is still at work', lambda r=r: j30_unwritten(r, 29000)),
+                  (f'J30 {r}: a worker with nothing to lose leaves though it cannot write', lambda r=r: j30_rests(r)),
+                  (f'J30 {r}: a full queue holds nobody', lambda r=r: j30_full(r)),
+                  (f'J30 {r}: the same with a Stop, which ends no paused worker', lambda r=r: j30_held(r, True, True)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
                   (f'J18 {r}', lambda r=r: j18(r))]
     only = os.environ.get('CORE_JOURNEY_CASE')

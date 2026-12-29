@@ -375,7 +375,7 @@ mod retired_fallback;
 mod workspace_migration;
 pub(crate) use continuity_seed::{
     CONTINUITY_SEED_MAX, ContinuitySeed, ENGINE_HISTORY_HEADER, ENGINE_HISTORY_ORIGIN,
-    validate_seed,
+    staged_continuity_seed_on, validate_seed,
 };
 pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
 #[cfg(test)]
@@ -401,7 +401,7 @@ mod unopened;
 mod unsent_messages;
 pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
-pub(crate) use new_topic_harness::NewTopicPolicy;
+pub(crate) use new_topic_harness::{NewTopicPolicy, next_harness_on};
 pub(crate) use repetition_guard::{RepetitionObservation, RepetitionTrip, ReplyEvent};
 pub(crate) use session_archive::{ArchiveAction, ArchiveScope};
 pub(crate) use topic_failure_alerts::{

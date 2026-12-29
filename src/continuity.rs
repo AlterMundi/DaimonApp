@@ -20,6 +20,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod goals;
+mod next;
 
 pub(crate) const FORMAT: &str = "daimon-continuity/1";
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -3327,6 +3328,7 @@ const USAGE: &str = "Usage:
   continuity summary BUNDLE
   continuity prepare-r2 --config CFG --topic CHAT:THREAD
   continuity goals --config CFG --topic CHAT:THREAD
+  continuity next --config CFG --topic CHAT:THREAD
   continuity goal-clear --config CFG --topic CHAT:THREAD
   continuity goal-restore --config CFG --topic CHAT:THREAD --from GOALS --move ID
 Every write must leave the storage floor free (default 100 GiB).";
@@ -3489,6 +3491,7 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             );
         }
         "goals" => print(&goals::read(&args)?),
+        "next" => print(&next::read(&args)?),
         "goal-clear" => print(&goals::clear(&args)?),
         "goal-restore" => print(&goals::restore(&args)?),
         "snapshot" => {

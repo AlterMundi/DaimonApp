@@ -39,8 +39,10 @@ use serde_json::{Value, json};
 use crate::http;
 use crate::operator::{answer, ask, authorized, operator, status_of};
 
-/// How long `cd` waits for the harness to confirm.
-const CONFIRM: Duration = Duration::from_secs(30);
+/// How long `cd` waits for what became of the move. More than an adapter may
+/// take to say it: its limit for a start (the longest is 60 s, of ACP and of
+/// `agy-sdk`), and at most two of them again to open where it was.
+const CONFIRM: Duration = Duration::from_secs(200);
 
 /// A request, read whole before anything changes.
 #[derive(Debug, PartialEq, Eq)]
@@ -295,10 +297,19 @@ fn settled(config: &str, to: &Value, mut said: String) -> Result<String, (i32, S
             return if now["workspace"] == *to {
                 Ok(said)
             } else {
+                let mut all = now["sessions"].as_array().into_iter().flatten();
+                let current = all.find(|s| s["current"] == true);
+                let why = current.and_then(|s| s["not_moved"].as_str());
+                let why = why.map_or_else(String::new, |w| format!(" ({w})"));
+                let shut = if current.is_some_and(|s| s["state"] == "fenced") {
+                    ", and does not open there now: it is tried again by itself"
+                } else {
+                    ""
+                };
                 Err((
                     1,
                     format!(
-                        "the harness did not take it: the session stays in {}",
+                        "the harness did not take it{why}: the session stays in {}{shut}",
                         now["workspace"]
                     ),
                 ))

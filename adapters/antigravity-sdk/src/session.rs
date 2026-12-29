@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Native, OpenReq, Picture, Proc, Runs, SteerAnswer,
+    BackgroundTask, End, Kit, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Unmoved,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -172,6 +172,8 @@ pub struct Session {
     /// restart of localharness, until the core commits a fresh prompt.
     stopped: bool,
     error: Option<String>,
+    /// The last run failed: localharness may close its connection.
+    failed: bool,
     /// Code Assist's refusals told by the bridge in this turn, oldest first,
     /// not yet attributed to a subagent's failure.
     failures: VecDeque<Value>,
@@ -227,8 +229,6 @@ pub struct Session {
     health: serde_json::Map<String, Value>,
     /// What `works` of the health file says.
     told_work: Option<String>,
-    /// How long a move waits for localharness to confirm the new workspace.
-    confirm: Option<Duration>,
     /// Why the bridge does not send agy's own `User-Agent`, when it does not.
     ua_error: Option<String>,
 }
@@ -399,7 +399,7 @@ impl Session {
             p.kill();
             return Err("localharness does not read".into());
         }
-        let opened = match kit.wait_for_or_end(g, self.confirm.unwrap_or(wait), |v| {
+        let opened = match kit.wait_for_or_end(g, wait, |v| {
             v.get("initializeConversationResponse").is_some()
         }) {
             Ok(opened) => opened,
@@ -410,7 +410,7 @@ impl Session {
                 let silent = !ended && p.alive();
                 p.kill();
                 return Err(if silent {
-                    "unconfirmed".into()
+                    format!("localharness did not answer in {} s", wait.as_secs())
                 } else {
                     format!(
                         "localharness did not open session {} ({how:?})",
@@ -466,14 +466,25 @@ impl Session {
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.refusal = None;
         // A newer model, once nothing runs: a new process ends its tasks.
-        let runs = self.runs();
         let wanted = Self::option(kit, "model").unwrap_or(config::DEFAULT_MODEL);
-        if runs.works.is_none()
-            && runs.background.is_empty()
-            && wanted != self.model
+        let rests = || self.runs().still(kit.left_running(true, |_| false));
+        if wanted != self.model
+            && rests().is_none()
             && let Some(mut p) = self.proc.take()
         {
             p.finish(2_000);
+        }
+        // After a failed run localharness closes its connection some moments
+        // later, and does not read what is written meanwhile. One that is not
+        // seen to close goes on, with its tasks.
+        if std::mem::take(&mut self.failed)
+            && let Some(p) = self.proc.as_mut()
+        {
+            let closed = |v: &Value| v["relay"] == "closed";
+            let seen = kit.wait_for_or_end(p.generation, Duration::from_secs(2), closed);
+            if !matches!(seen, Err(false)) {
+                p.finish(5_000);
+            }
         }
         if self.proc.as_mut().is_some_and(Proc::alive) {
             return Ok(());
@@ -721,6 +732,13 @@ impl Session {
                     self.report(kit, "upstream", v);
                 }
                 "token" => self.report(kit, "token", v),
+                "closed" => {
+                    // Nothing written to it now is read: it is over.
+                    if let Some(p) = self.proc.as_mut() {
+                        p.finish(5_000);
+                    }
+                    return self.exited(generation);
+                }
                 "bridge_error" | "failed" => {
                     eprintln!("relay: {v}");
                     self.report(kit, "bridge", v);
@@ -1139,9 +1157,17 @@ impl Session {
                     // model's to read, not words of the turn nor its failure.
                     return out;
                 }
-                self.step = Some(key.clone());
                 if state == "STATE_ERROR" {
+                    // The harness's words, not the model's.
                     self.error = Some(str_of("errorMessage"));
+                    out.push(Native::Busy);
+                    return out;
+                }
+                self.step = Some(key.clone());
+                let new = self.texts.get(&key) != Some(&text) && !self.parted.contains(&key);
+                if new && !text.trim().is_empty() {
+                    // The model goes on: the turn did not end on an error before.
+                    self.error = None;
                 }
                 if text.trim().is_empty() {
                     out.push(Native::Busy); // thinking
@@ -1149,7 +1175,7 @@ impl Session {
                     if self.parted.insert(key.clone()) {
                         out.push(Native::Part(text.clone()));
                     }
-                } else if self.texts.get(&key) != Some(&text) && !self.parted.contains(&key) {
+                } else if new {
                     out.push(Native::Text(text.clone()));
                 }
                 self.texts.insert(key, text);
@@ -1349,6 +1375,7 @@ impl Session {
                     self.refusal = Some((RefusalReason::Quota, *reset));
                 }
                 self.interrupting = false;
+                self.failed = !s("error").is_empty();
                 self.error = None;
                 self.failures.clear();
                 self.failed_children.clear();
@@ -1410,35 +1437,20 @@ impl Session {
         Vec::new()
     }
 
-    pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         let target = PathBuf::from(workspace);
         if !target.is_dir() {
-            return Err(format!("{workspace} is not a directory"));
+            return Err(format!("{workspace} is not a directory").into());
         }
         let old = self.workspace.clone();
         if let Some(mut p) = self.proc.take() {
             p.finish(2_000);
         }
         let how = self.again();
-        // A move is answered promptly or left unsettled, not awaited for long.
-        self.confirm = Some(Duration::from_millis(
-            Self::option(kit, "relocate-confirm-ms")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1_500),
-        ));
-        let moved = self.start(kit, &target, how);
-        self.confirm = None;
-        match moved {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = self.start(kit, &old, how);
-                Err(if e == "unconfirmed" {
-                    "silent".into()
-                } else {
-                    e
-                })
-            }
-        }
+        self.start(kit, &target, how).map_err(|why| Unmoved {
+            why,
+            back: self.start(kit, &old, how),
+        })
     }
 
     pub fn shutdown(&mut self) {

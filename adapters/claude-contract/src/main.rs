@@ -31,7 +31,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use daimon_adapter_kit::{
-    Args, Backend, Continues, Kit, Offer, OpenReq, Picture, Runs, Server, Transport,
+    Args, Backend, Continues, Kit, Offer, OpenReq, Picture, Runs, Server, Transport, Unmoved,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, CompactionSupport, InterruptSupport, NativeGoal,
@@ -291,6 +291,11 @@ impl Backend for Claude {
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.0.revive(kit)
     }
+    /// The next request to the model has it, on any seat.
+    fn keeps_refused(&self) -> bool {
+        true
+    }
+
     fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
         self.0.elsewhere(kit)
     }
@@ -354,7 +359,7 @@ impl Backend for Claude {
     ) -> daimon_adapter_kit::Handed {
         self.0.answer_restore(token, text)
     }
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         self.0.relocate(kit, workspace)
     }
     fn transcript(&self, _kit: &Kit) -> Option<String> {
@@ -363,9 +368,8 @@ impl Backend for Claude {
     fn runs(&mut self, _kit: &mut Kit) -> Runs {
         self.0.runs()
     }
-    /// The Agent SDK's profile, whose bridge starts the `claude` it names.
     fn bridged(&self, kit: &Kit) -> bool {
-        kit.args.option("claude").is_some()
+        sdk::bridged(kit)
     }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();

@@ -59,16 +59,30 @@ pub(crate) struct Rest {
     at: Listened,
     /// Since when it is asked, over and over.
     since: Listened,
-    pub(super) said: Option<Result<(), String>>,
+    /// What held it by the answer before, until this one comes.
+    last: Option<String>,
+    said: Option<Result<(), String>>,
 }
 
-/// What a harness is to be ended for that nobody asked to end.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Ending {
-    /// It had nothing to do for some time.
-    Idle,
-    /// Its conversation goes on in another session.
-    Change,
+impl Rest {
+    /// Nothing more is given to a harness while it may still say that it
+    /// rests; one that said nothing the last time is not waited for again.
+    fn asked(&self) -> End {
+        match self.last.as_deref() {
+            Some(SILENT) => End::Waits,
+            _ => End::Asked,
+        }
+    }
+}
+
+/// Whether a harness that nobody asked to end may be ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    Now,
+    /// Its adapter is to say so.
+    Asked,
+    /// It goes on: it runs something, or nobody says that it does not.
+    Waits,
 }
 
 /// How long an adapter may take to say whether its harness rests. The queue
@@ -88,7 +102,7 @@ const DOUBLED: u32 = 4;
 /// How long after an answer that something runs, or none, a harness is asked
 /// again that is to be ended for want of work or for another session.
 const END_AGAIN_MS: u64 = 60_000;
-const SILENT: &str = "the adapter does not say whether its harness is at rest";
+pub(super) const SILENT: &str = "the adapter does not say whether its harness is at rest";
 
 /// The moment of rest that the conversations of one core need to cross
 /// together (not stored: a process that starts is of the release wanted).
@@ -121,7 +135,7 @@ impl Core {
         let sends = || {
             (self.state.deliveries.values().any(file)).then(|| "a file that is being sent".into())
         };
-        (self.restart_waits(id, sid).or_else(sends)).or_else(|| self.own_waits(id))
+        (self.known_to_run(id, sid).or_else(sends)).or_else(|| self.own_waits(id))
     }
 
     fn own_waits(&self, id: &ConversationId) -> Option<String> {
@@ -318,7 +332,8 @@ impl Core {
             let silent = (!able).then(|| Err(SILENT.to_string()));
             link.rest = Some(Rest {
                 at: now,
-                since: link.rest.as_ref().map_or(now, |r| r.since),
+                since: now,
+                last: None,
                 said: silent,
             });
             if !able {
@@ -335,8 +350,7 @@ impl Core {
         let link = self.links.get_mut(sid);
         if let Some(link) = link.filter(|_| !matches!(event, AdapterEvent::Rests { .. })) {
             link.rest.take_if(|r| matches!(r.said, Some(Ok(()))));
-            link.idle_rest.take_if(|r| matches!(r.said, Some(Ok(()))));
-            link.change_rest.take_if(|r| matches!(r.said, Some(Ok(()))));
+            link.end_rest.take_if(|r| matches!(r.said, Some(Ok(()))));
         }
     }
 
@@ -347,7 +361,7 @@ impl Core {
             return;
         };
         let word = runs.map_or(Ok(()), Err);
-        let asked = [&mut link.rest, &mut link.idle_rest, &mut link.change_rest];
+        let asked = [&mut link.rest, &mut link.end_rest];
         // One that comes late counts too: it is of now.
         let open = |r: &&mut Rest| match &r.said {
             None => true,
@@ -356,55 +370,77 @@ impl Core {
         for rest in asked.into_iter().flatten().filter(open) {
             (rest.at, rest.said) = (now, Some(word.clone()));
         }
+        self.end_resting(); // The other ends are of the pump.
     }
 
-    /// Whether a harness may be ended that is not asked to: only on its
-    /// adapter's word that it runs nothing. One that runs something, or whose
-    /// adapter says nothing, is asked again and goes on.
-    pub(crate) fn may_end(&mut self, sid: &SessionId, to: Ending) -> bool {
+    /// Whether a harness may be ended that nobody asked to end: the one place
+    /// that says so, whatever it is for (nothing to do, another session, a
+    /// model, an effort, a move). What the core knows to run only refuses it;
+    /// what allows it is the word of its adapter that it runs nothing, in the
+    /// very step that brings it. One that runs something, or whose adapter
+    /// says nothing, is asked again and goes on.
+    pub(crate) fn may_end(&mut self, id: &ConversationId, sid: &SessionId) -> End {
+        if self.known_to_run(id, sid).is_some() {
+            return End::Waits;
+        }
+        // Where nothing is served meanwhile, somebody waits for the end.
+        let held = !self.in_place(sid) && self.queued_of(id).next().is_some();
+        let again = if held { AGAIN_MS } else { END_AGAIN_MS };
         let now = self.listened;
         let Some(link) = self.links.get_mut(sid) else {
-            return false;
+            return End::Waits;
         };
         let able = (link.descriptor.as_ref()).is_some_and(|d| d.contract.rests());
-        let asked = match to {
-            Ending::Idle => &mut link.idle_rest,
-            Ending::Change => &mut link.change_rest,
-        };
         let past = |at: Listened| now.0.saturating_sub(at.0);
-        match asked {
-            Some(Rest {
-                said: Some(Ok(())), ..
-            }) => return true,
-            Some(Rest {
-                at, said: Some(_), ..
-            }) if past(*at) < END_AGAIN_MS => return false,
-            Some(Rest { at, said: None, .. }) if past(*at) < ANSWER_MS => return false,
-            Some(r) if r.said.is_none() => {
-                (r.at, r.said) = (now, Some(Err(SILENT.into())));
-                return false;
+        let none = || Some(Err(SILENT.to_string()));
+        let before = link.end_rest.take();
+        let (rest, end) = match before {
+            Some(r) if r.said == Some(Ok(())) && r.at == now => return End::Now,
+            Some(r) if r.said.is_none() && past(r.at) < ANSWER_MS => {
+                let end = r.asked();
+                (r, end)
             }
-            _ => {}
-        }
-        *asked = Some(Rest {
-            at: now,
-            since: asked.as_ref().map_or(now, |r| r.since),
-            said: (!able).then(|| Err(SILENT.into())),
-        });
-        if able {
+            Some(r) if r.said.is_none() => {
+                let silent = Rest {
+                    at: now,
+                    said: none(),
+                    ..r
+                };
+                (silent, End::Waits)
+            }
+            Some(r) if matches!(r.said, Some(Err(_))) && past(r.at) < again => (r, End::Waits),
+            before => {
+                // One that was not asked for some time was not held by it.
+                let before = before.filter(|r| past(r.at) < 2 * END_AGAIN_MS);
+                let r = Rest {
+                    at: now,
+                    since: before.as_ref().map_or(now, |r| r.since),
+                    last: before.and_then(|r| r.said?.err()),
+                    said: none().filter(|_| !able),
+                };
+                let end = if able { r.asked() } else { End::Waits };
+                (r, end)
+            }
+        };
+        let asks = rest.said.is_none() && rest.at == now;
+        link.end_rest = Some(rest);
+        if asks {
             self.send(sid, Request::Rest);
         }
-        false
+        end
     }
 
-    /// What of its harness holds another session for a conversation, in
-    /// words, and for how long it is asked. `None` with nothing known: its
-    /// adapter may still be to answer.
-    pub(crate) fn change_waits(&self, id: &ConversationId) -> Option<String> {
+    /// What holds the end of a conversation's harness, in words, and for how
+    /// long it is asked. `None` with nothing known: its adapter may still be
+    /// to answer.
+    pub(crate) fn end_waits(&self, id: &ConversationId) -> Option<String> {
         let sid = self.state.conversations.get(id)?.session.as_ref()?;
         let word = || {
-            let rest = self.links.get(sid)?.change_rest.as_ref()?;
-            let why = rest.said.clone()?.err()?;
+            let rest = self.links.get(sid)?.end_rest.as_ref()?;
+            let why = match rest.said.clone() {
+                Some(word) => word.err()?,
+                None => rest.last.clone()?,
+            };
             let long = self.listened.0.saturating_sub(rest.since.0);
             Some(match long {
                 60_000.. => format!("{why}, {} so far", super::deadline::span(long)),

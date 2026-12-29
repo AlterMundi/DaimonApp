@@ -1,12 +1,15 @@
 //! A worker's restart at rest, for a model or an effort that a person chose
 //! (#1825): before the next turn, in the same native session, and never under
-//! the harness's own work in the background.
+//! the harness's own work: a worker is ended on its adapter's word that it
+//! runs nothing, and on nothing else.
 
 mod common;
 
 use common::{Sim, c, caps, config};
 use daimon_core::Store;
-use daimon_core::contract::{AdapterEvent, BackgroundSupport, Capabilities};
+use daimon_core::contract::{
+    AdapterEvent, BackgroundSupport, Capabilities, ContractVersion, Request,
+};
 use daimon_core::ids::SessionId;
 
 const TASK: &str = "Review the change (local_agent)";
@@ -32,6 +35,14 @@ fn restart(s: &mut Sim) -> Option<String> {
     waits
 }
 
+/// The adapter is asked whether its harness rests, and says what it runs.
+fn rests(s: &mut Sim, sid: &SessionId, runs: Option<&str>) {
+    let asked = s.take_request(sid, |r| matches!(r, Request::Rest));
+    assert!(asked.is_some(), "it was not asked");
+    let runs = runs.map(String::from);
+    s.event(sid, AdapterEvent::Rests { runs });
+}
+
 fn ends(s: &Sim, sid: &SessionId) -> usize {
     s.ended.iter().filter(|e| *e == sid).count()
 }
@@ -54,8 +65,11 @@ fn background(s: &mut Sim, sid: &SessionId, on: bool, told: bool) {
 fn at_rest_the_worker_is_replaced_once_and_the_next_message_runs_on_the_new_one() {
     let (mut s, sid) = idle();
     assert_eq!(restart(&mut s), None);
-    assert_eq!(ends(&s, &sid), 1);
     s.say("c1", "after the choice");
+    assert!(s.take_prepare(&sid).is_none(), "prepared on the old worker");
+    assert_eq!(ends(&s, &sid), 0, "ended before its adapter said anything");
+    rests(&mut s, &sid, None);
+    assert_eq!(ends(&s, &sid), 1);
     assert!(s.take_prepare(&sid).is_none(), "prepared on the old worker");
     s.exit(&sid);
     s.boot(&sid);
@@ -73,6 +87,7 @@ fn a_running_turn_ends_first_and_a_queued_message_waits_for_the_new_worker() {
     assert!(restart(&mut s).unwrap().contains("turn"));
     assert_eq!(ends(&s, &sid), 0, "it cut the turn");
     s.complete(&sid, &turn, "done");
+    rests(&mut s, &sid, None);
     assert_eq!(ends(&s, &sid), 1);
     s.say("c1", "after");
     assert!(s.take_prepare(&sid).is_none(), "prepared on the old worker");
@@ -92,7 +107,92 @@ fn background_work_is_not_cut_nor_is_its_result_and_messages_are_served_meanwhil
     s.advance(60_000);
     assert_eq!(ends(&s, &sid), 0, "ended before the result was told");
     background(&mut s, &sid, false, true);
+    rests(&mut s, &sid, None);
     assert_eq!(ends(&s, &sid), 1);
+}
+
+fn told(s: &Sim) -> Vec<String> {
+    let all = s.obs().deliveries.into_iter().map(|d| d.text);
+    all.filter(|t| t.contains("What you chose")).collect()
+}
+
+/// A terminal of which the core has no list: only its adapter knows it, when
+/// it is asked. Messages are served meanwhile, and the person is told once.
+#[test]
+fn what_only_the_adapter_knows_is_not_cut() {
+    let (mut s, sid) = idle();
+    assert_eq!(restart(&mut s), None);
+    rests(&mut s, &sid, Some("background work: sleep 600"));
+    assert_eq!(told(&s).len(), 1, "{:?}", told(&s));
+    assert!(told(&s)[0].contains("sleep 600"));
+    for n in 0..3 {
+        s.say("c1", "meanwhile");
+        s.serve(&sid, "answered meanwhile");
+        s.advance(61_000);
+        assert_eq!(ends(&s, &sid), 0, "it was cut, time {n}");
+        rests(&mut s, &sid, Some("background work: sleep 600"));
+    }
+    s.advance(61_000);
+    rests(&mut s, &sid, None);
+    assert_eq!(ends(&s, &sid), 1);
+    assert_eq!(told(&s).len(), 1);
+}
+
+/// What it says holds for that moment: one that moves after it is asked again.
+#[test]
+fn a_rest_that_is_over_ends_nothing() {
+    let (mut s, sid) = idle();
+    background(&mut s, &sid, true, false);
+    restart(&mut s);
+    background(&mut s, &sid, false, true);
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Rest))
+            .is_some()
+    );
+    // The answer crosses with what it began meanwhile.
+    background(&mut s, &sid, true, false);
+    s.event(&sid, AdapterEvent::Rests { runs: None });
+    assert_eq!(ends(&s, &sid), 0);
+    background(&mut s, &sid, false, true);
+    assert_eq!(ends(&s, &sid), 0, "ended on a word of before");
+    rests(&mut s, &sid, None);
+    assert_eq!(ends(&s, &sid), 1);
+}
+
+/// No answer is no rest, nor is an adapter from before the question (1.27):
+/// it is not ended, it serves, and the person is told what holds the choice.
+#[test]
+fn one_that_does_not_say_whether_it_rests_goes_on_and_that_is_told() {
+    for knows in [true, false] {
+        let (mut s, sid) = idle();
+        if !knows {
+            s.exit(&sid);
+            s.contract = ContractVersion {
+                major: 1,
+                minor: 26,
+            };
+            s.boot(&sid);
+        }
+        restart(&mut s);
+        s.say("c1", "after the choice");
+        let asks = |s: &mut Sim| {
+            s.take_request(&sid, |r| matches!(r, Request::Rest))
+                .is_some()
+        };
+        assert_eq!(asks(&mut s), knows);
+        // It waits no longer than an answer may take, and only once.
+        s.advance(if knows { 21_000 } else { 10 });
+        s.serve(&sid, "answered");
+        for _ in 0..30 {
+            s.advance(61_000);
+            asks(&mut s);
+            s.say("c1", "again");
+            s.serve(&sid, "answered at once");
+        }
+        assert_eq!(ends(&s, &sid), 0, "it was ended on no word");
+        assert_eq!(told(&s).len(), 1, "{:?}", told(&s));
+        assert!(told(&s)[0].contains("does not say"), "{:?}", told(&s));
+    }
 }
 
 #[test]
@@ -103,6 +203,7 @@ fn a_worker_that_still_opens_is_replaced_before_its_first_turn() {
     s.say("c1", "after the choice");
     s.boot(&sid);
     assert!(s.take_prepare(&sid).is_none(), "prepared on the old worker");
+    rests(&mut s, &sid, None);
     assert_eq!(ends(&s, &sid), 1);
 }
 
@@ -118,6 +219,7 @@ fn a_stopped_conversation_restarts_when_it_is_resumed() {
     s.core.resume(t, &c("c1")).unwrap();
     s.drain();
     s.say("c1", "go on");
+    rests(&mut s, &sid, None);
     assert_eq!(ends(&s, &sid), 1);
     assert!(s.take_prepare(&sid).is_none());
 }
@@ -135,6 +237,7 @@ fn an_active_goal_goes_on_with_the_new_worker() {
         .unwrap();
     restart(&mut s);
     s.complete(&sid, &turn, "one step");
+    rests(&mut s, &sid, None);
     assert_eq!(ends(&s, &sid), 1);
     s.exit(&sid);
     s.boot(&sid);

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, Holder, IdentityCheck,
     PersonMessage, ProbeResult, ProjectContext, RecoveredTurn, Request, SteerAck, TaskEnded,
     TopicGoalChange, TurnInput, WaitCondition,
 };
@@ -238,6 +238,9 @@ pub enum Native {
         /// What is left.
         tasks: Vec<BackgroundTask>,
     },
+    /// What the turn answers may be short of its end (#1637), whichever way it
+    /// then ends.
+    StoppedEarly(EarlyStop),
     /// The native turn ended.
     Ended(End),
     /// The turn's prompt is proven refused before any work. Where the session
@@ -369,6 +372,11 @@ pub trait Backend {
     fn elsewhere(&mut self, _kit: &mut Kit) -> Result<bool, String> {
         Ok(false)
     }
+    /// The harness keeps a prompt that was refused in its session's history,
+    /// so its model reads it again beside the one that is given next.
+    fn keeps_refused(&self) -> bool {
+        false
+    }
     /// Why the last [`Backend::revive`] or [`Backend::elsewhere`] failed: the
     /// turn is refused for it, until then (milliseconds since the epoch) where
     /// that is known.
@@ -498,8 +506,10 @@ pub trait Backend {
     fn answer_restore(&mut self, _kit: &mut Kit, _token: &str, _text: Option<&str>) -> Handed {
         Handed::Nothing("this harness does not wait for it")
     }
-    /// Moves the session to another workspace; `Ok` once it serves there.
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
+    /// Moves the session to another workspace; `Ok` once it serves there. The
+    /// harness has as long to say so as for any other start. Where it does
+    /// not, the session is where it was again before this returns.
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved>;
     /// Ends the native process (orderly).
     fn shutdown(&mut self, kit: &mut Kit);
     /// Kills the native session (a crash of the whole worker).
@@ -513,6 +523,46 @@ pub trait Backend {
     /// Called about every 100 ms (harnesses observed by polling).
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
         Vec::new()
+    }
+}
+
+/// Why a session did not move, which its core is always told.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unmoved {
+    /// In plain words.
+    pub why: String,
+    /// Whether the session serves again where it was, or why it does not.
+    pub back: Result<(), String>,
+}
+
+impl Unmoved {
+    /// The harness did not answer in this time.
+    #[must_use]
+    pub fn unanswered(within: Duration, back: Result<(), String>) -> Self {
+        Self {
+            why: format!(
+                "the harness did not confirm the move in {} s",
+                within.as_secs()
+            ),
+            back,
+        }
+    }
+
+    /// The session did not open there, for this reason.
+    #[must_use]
+    pub fn from_open(why: String, within: Duration, back: Result<(), String>) -> Self {
+        if why.contains("no answer") {
+            Self::unanswered(within, back)
+        } else {
+            Self { why, back }
+        }
+    }
+}
+
+/// Refused with the session still where it was.
+impl From<String> for Unmoved {
+    fn from(why: String) -> Self {
+        Self { why, back: Ok(()) }
     }
 }
 
@@ -927,6 +977,8 @@ pub(crate) struct Active {
     /// Its prompt follows a wait, and is given once nothing that came meanwhile
     /// is left to handle (`give`).
     due: Option<Due>,
+    /// How often its prompt was refused and went to another account.
+    refused: usize,
     /// A continuation: the goal revision it was granted for, which must still
     /// be the active goal's when it is given.
     granted: Option<u64>,
@@ -957,6 +1009,7 @@ impl Active {
             stopped: false,
             rest: false,
             due: None,
+            refused: 0,
             granted: None,
             draft: String::new(),
             worked: false,
@@ -1045,8 +1098,9 @@ pub(crate) struct Driver<B: Backend> {
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
-    /// When the harness, asked to stop the turn, is ended instead.
-    stop_by: Option<Instant>,
+    /// When the harness, asked to stop the turn, is ended instead, and what
+    /// for.
+    stop_by: Option<(Instant, owner::Stop)>,
     /// The last sign of the turn, or of a core that waits for it.
     sign_at: Instant,
     /// Journals written (test faults only).
@@ -1705,7 +1759,7 @@ impl<B: Backend> Driver<B> {
             .as_ref()
             .is_some_and(|a| a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none());
         if due && self.tools.is_empty() && self.b.at_rest() {
-            self.stop_turn();
+            self.stop_turn(owner::Stop::Leave);
         }
     }
 
@@ -1890,7 +1944,7 @@ impl<B: Backend> Driver<B> {
                     .as_ref()
                     .is_some_and(|a| a.id == turn && a.committed)
                 {
-                    self.stop_turn();
+                    self.stop_turn(owner::Stop::Turn(turn));
                     self.restore_let_go(STOPPED);
                 } else {
                     self.settle_unopened(turn);
@@ -1929,11 +1983,20 @@ impl<B: Backend> Driver<B> {
                     self.save();
                     Kit::emit(&AdapterEvent::Relocated { workspace });
                 }
-                Err(reason) if reason == "silent" => {}
-                Err(reason) => Kit::emit(&AdapterEvent::RelocateFailed {
-                    reason,
-                    workspace: Some(workspace),
-                }),
+                Err(Unmoved { why, back }) => {
+                    let lost = back.err().map(|e| {
+                        format!("it did not move to {workspace} ({why}), nor open again where it was: {e}")
+                    });
+                    Kit::emit(&AdapterEvent::RelocateFailed {
+                        reason: why,
+                        workspace: Some(workspace),
+                    });
+                    // As for any session that does not open: nothing is
+                    // served, and the core tries it again where it was.
+                    if let Some(reason) = lost {
+                        self.open_failed(reason);
+                    }
+                }
             },
             Request::Probe => Kit::emit(&AdapterEvent::Probed {
                 result: ProbeResult {
@@ -2184,19 +2247,20 @@ impl<B: Backend> Driver<B> {
     /// other waits for nobody and ends, as when its core leaves: the core
     /// starts the next one, at its pace.
     fn open_failed(&mut self, reason: String) {
-        self.tell_unopened(reason, false);
+        self.tell_unopened(reason, false, None);
         if !self.alone && self.lock.is_none() {
             self.on_closed();
         }
     }
 
-    fn tell_unopened(&self, reason: String, waits: bool) {
+    fn tell_unopened(&self, reason: String, waits: bool, holder: Option<Holder>) {
         Kit::emit(&AdapterEvent::OpenFailed {
             reason,
             ended: self.alone,
             account: self.b.no_account(),
             gone: self.kit.history_gone,
             waits,
+            holder,
         });
     }
 
@@ -2484,6 +2548,12 @@ impl<B: Backend> Driver<B> {
             base: served.as_ref(),
         };
         let (mut text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        let before = self.journal.refused_before(&a.id);
+        if let Some(refused) = crate::context::refused(a.refused, before)
+            && self.b.keeps_refused()
+        {
+            text.insert_str(0, &refused);
+        }
         if let Some(missing) = render::not_connected(&self.kit.not_connected) {
             text.insert_str(0, &missing);
         }
@@ -2920,6 +2990,7 @@ impl<B: Backend> Driver<B> {
                     }
                 }
             }
+            Native::StoppedEarly(stopped) => self.stopped_early(&stopped),
             Native::Ended(end) => {
                 // A turn that ends leaves its hooks: what comes now would be
                 // read by nobody.
@@ -3007,7 +3078,11 @@ impl<B: Backend> Driver<B> {
         });
     }
 
-    fn relocated(&mut self, workspace: &str) -> Result<(), String> {
+    fn relocated(&mut self, workspace: &str) -> Result<(), Unmoved> {
+        if let Some(runs) = self.still_runs() {
+            // Nothing was closed: the session is where it was.
+            return Err(format!("a move would end what still runs: {runs}").into());
+        }
         let moved = self.b.relocate(&mut self.kit, workspace);
         self.read_by_nobody();
         moved
@@ -3030,6 +3105,7 @@ impl<B: Backend> Driver<B> {
             Ok(true) => {
                 if let Some(a) = self.turn.as_mut() {
                     a.echoed = false; // the new process has not read it
+                    a.refused += 1;
                     a.due = Some(Due::Submit);
                 }
                 return;
@@ -3220,12 +3296,25 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// Kept with the turn whose prompt the harness has read, until it ends. No
+    /// other mark replaces the filter's, whichever came first: a turn that is
+    /// both invites nobody to continue.
+    fn stopped_early(&mut self, stopped: &EarlyStop) {
+        let filtered = |s: &Option<EarlyStop>| {
+            s.as_ref()
+                .is_some_and(|s| s.reason == EarlyStop::SAFETY_STOPS)
+        };
+        if let Some(a) = self.turn.as_mut().filter(|a| a.echoed)
+            && !filtered(&a.stopped_early)
+        {
+            a.stopped_early = Some(stopped.clone());
+        }
+    }
+
     fn ended(&mut self, end: &End) {
         if let End::Incomplete(stopped) = end {
             // It completed; the core is told why it is short (#1637).
-            if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
-                a.stopped_early = Some(stopped.clone());
-            }
+            self.stopped_early(stopped);
             return self.ended(&End::Completed);
         }
         self.tools.clear();

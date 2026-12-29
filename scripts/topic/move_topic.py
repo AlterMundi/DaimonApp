@@ -13,6 +13,8 @@ of its configuration; without them it does nothing.
                      itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake.
                      It is kept in the sueno.json too: the kit does not read by itself what one of these lived before
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
+  gateway_program    beside `moves`, optional: the program of the Gateway that runs. Without it, it is the process that runs with this gateway.toml. What
+                     belongs to the release of the Gateway (adapters/claude/goal-read.py) is looked for beside that program, wherever gateway.toml is
   moves.mcp_logs     optional: [directories with a copy of ~/.cache/claude-cli-nodejs, with the time of each file], for the Claude sessions whose
                      transcript is lost: Claude deletes those logs after some weeks
   moves.media_archive  optional: the directory where the media retention keeps, by digest, the voices that left the old store
@@ -52,10 +54,20 @@ waits for its quota; what limits how many is the memory and the disk (open_topic
 STATE/daimon-open-topic/moves/leave.json has the last times that there was no room (`no_room`). Whoever waits longer than RESTS reads that others go first.
 If this program stops looking, the Gateway says so in the Topics that wait and raises one alert (src/app/unopened.rs).
 
+It opens on the harness that the Gateway would use for its next turn (`continuity next`, which decides it with the functions of its own turns), whatever its
+last turn ran on: its settings, its servers and its place in the memory are of that one. Where both are the same nothing else is done. Where they differ it
+gets the model and the effort that the Gateway has for it there, and its history crosses: the last things that were said, as in any move, and a file with
+all that its last session was given and answered, which it is told of. It does not move while that cannot be whole: a transcript that is not there, of which
+there are copies that say different things, or that is not of codex or claude; a model or an effort that the Gateway cannot read, a model chosen for some turns only, or no model named in moves.models for that harness.
+One whose turns left no native session is none that never had a turn: it opens there too, only with a model named for that harness, and is told where
+what the Gateway keeps of those turns is. A single transcript that ends between two records cannot be told from a whole one: `last_exchange` of its
+verdict has the last thing in it and the last completed turn of the Gateway side by side, for whoever tries it first; it decides nothing (completed).
+
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
 STATE/daimon-tTHREAD/move.json before it is taken; a tick that finds one half way ends it, and never goes on with it.
 """
 import contextlib
+import functools
 import json
 import os
 import pathlib
@@ -67,8 +79,11 @@ import sys
 import threading
 import time
 import tomllib
+import typing
 
 CLOSE = pathlib.Path(__file__).resolve().parent.parent / 'continuity_close.py'
+TRANSCRIPT = CLOSE.with_name('core_native_transcript.py')
+READER = 'adapters/claude/goal-read.py'  # in the release of the Gateway, not in this one
 LEASE, LEAVE, HOLDS = 300, 600, 12 * 3600  # seconds: of one move, of the leave to begin one, and that a measure holds
 AGAIN = 86400  # one that did not go well is not tried again for this long
 MEASURES = 100  # seconds that a measure may take: a move does the same again and more, within its LEASE
@@ -110,12 +125,25 @@ ASKED = ('[Gateway] #{name} was asleep and {how}: {why}. {next}',
          'Your commission is kept, and is done if the Topic opens later: do not send it again. Withdraw it if it is not needed any more.')
 WITHDRAWN = 'withdrawn'  # the store ended the move: every commission that began it was withdrawn (FlagStore, expire_in)
 STOPPED = 'its person stopped it, and only their /resume there opens it'
+KNOWN = ('codex', 'claude', 'antigravity', 'muse', 'goose', 'qwen', 'minimax')  # the harnesses of the Gateway (src/execution.rs)
 PASSES = ('runs', 'room')  # what may end by itself: whoever asked waits LOOKS for it before the commission is blocked
 # What a refusal says, for the person: the first that it has.
 SAYS = (('GOAL', 'goal'), ('acceptance report', 'lacks'), ('PENDING', 'runs'), ('still has its native session', 'runs'), ('not confirmed yet', 'runs'), ('not applied', 'runs'), ('and a move has', 'long'),
-        ('took too long', 'long'), ('the machine has no', 'room'), ('how much disk', 'room'), ('is the model', 'host'), ('named as the model', 'host'), ('by hand', 'by_hand'))
+        ('took too long', 'long'), ('the machine has no', 'room'), ('how much disk', 'room'), ('Gateway that runs', 'host'), ('is the model', 'host'), ('named as the model', 'host'), ('by hand', 'by_hand'))
 GOAL = ('Para pasar este Topic de motor le quité su objetivo. Si querés que siga, ponelo de nuevo con /goal. Era este:',
         'To move this Topic to another engine I took its goal off. To go on with it, set it again with /goal. It was this one:')
+
+
+class Last(typing.NamedTuple):
+    """What the old engine has of the turns of a Topic, as one of three things that are never taken for one another: none at all (`never`); some, and none
+    that left a native session, for example one that failed before it had it (no `session`); or the last that left one, on which harness and in which."""
+    turn: int | None
+    harness: str | None = None
+    session: str | None = None
+
+    @property
+    def never(self):
+        return self.turn is None and self.session is None
 
 
 class Stays(Exception):
@@ -137,6 +165,12 @@ def whole(path, text):
         os.fsync(out.fileno())
     shutil.copymode(path, new)
     os.replace(new, path)
+
+
+def within(part, whole):
+    """Whether every line of a transcript is in another one, in the same order. The last one may be cut."""
+    with open(part, 'rb') as lines, open(whole, 'rb') as of:
+        return all(any(line.rstrip(b'\n') == there.rstrip(b'\n') or not line.endswith(b'\n') and there.startswith(line) for there in of) for line in lines)
 
 
 class Memory:
@@ -293,12 +327,48 @@ class Moves:
         self.retries = self.known.get('retries', RETRIES)
         self.memory = Memory(self.known['sueno'], self.known['writes'])
         self.gateway = pathlib.Path(host.conf['gateway'])
-        self.program = host.conf.get('gateway_program') or self.gateway.parent / 'daimon-gateway'
         settings = tomllib.loads(self.gateway.read_text())
         profile, self.language = settings['interaction'], settings.get('telegram', {}).get('human_request_language', 'en')
         self.human, self.chat = profile['human_id'], str(profile['chat_id'])
         # What only the person's word lets go: the general and the arbiters.
         self.named = {f'{self.chat}:{profile["topic_id"]}', *(f'{self.chat}:{a["topic_id"]}' for a in profile.get('arbiter_topics', []))}
+
+    # ---- the Gateway that runs -------------------------------------------
+
+    @functools.cached_property
+    def installed(self):
+        """The program of the Gateway of this host: `gateway_program`, else the process that runs with this gateway.toml. Where that file is says nothing of it."""
+        if given := self.host.conf.get('gateway_program'):
+            return pathlib.Path(given)
+        found = set()
+        for proc in pathlib.Path('/proc').glob('[0-9]*'):
+            try:
+                program, *more = (proc / 'cmdline').read_bytes().decode().rstrip('\0').split('\0')
+                if len(more) != 1 or not os.path.isabs(more[0]) or not os.path.samefile(more[0], self.gateway):  # its commands have more
+                    continue
+                with contextlib.suppress(OSError):  # of another user, only what it was called with
+                    if os.path.isfile(real := os.readlink(proc / 'exe')):
+                        program = real
+                if os.path.isabs(program) and pathlib.Path(program).is_file():
+                    found.add(pathlib.Path(program))
+            except (OSError, ValueError):
+                continue
+        if len(found) != 1:
+            raise Passes(f'the program of the Gateway that runs is not known: {len(found)} run with {self.gateway}, and `gateway_program` of the configuration does not name it')
+        return found.pop()
+
+    @functools.cached_property
+    def program(self):
+        """What reads and exports the old engine's store."""
+        return self.installed
+
+    def reader(self):
+        """What reads the goal of a Claude session: a file of the release of the Gateway that runs."""
+        looked = list(dict.fromkeys(p.parent / READER for p in (self.installed, self.installed.resolve())))
+        for path in looked:
+            if path.is_file():
+                return path
+        raise Stays(f'the goal of its Claude session cannot be read: the release of the Gateway that runs has no {" nor ".join(map(str, looked))}')
 
     # ---- the memory of every Topic -------------------------------------
 
@@ -620,23 +690,23 @@ class Moves:
         return json.loads(done.stdout)
 
     def goals(self, key):
-        """(harness, the reads for the export, [what it has to be cleared], its Claude sessions). One that cannot be read is no 'none'."""
+        """(its Last, the reads for the export, [what it has to be cleared], its Claude sessions). One that cannot be read is no 'none'."""
         g = self.found = self.continuity('goals', key)
-        if not g['native'] and self.off:
-            # It never ran a turn, and none will run there: it opens with its history and its settings, like a new one.
-            harness = g.get('selected') or self.host.entry['conversation']['harness']
-            return harness, None, {}, [{'whose': 'gateway', 'objective': g['gateway']['objective'], 'status': g['gateway']['status']}] if g['gateway'] else [], g['sessions']
-        if not g['native']:
+        last = Last(self.turn(key), **(g['native'] or {}))  # that no turn left a session does not say that there was none: the store does
+        if last.session is None and self.off:
+            # None will run there: it opens with what there is of it, its history and its settings.
+            return last, {}, [{'whose': 'gateway', 'objective': g['gateway']['objective'], 'status': g['gateway']['status']}] if g['gateway'] else [], g['sessions']
+        if last.session is None:
             raise Stays('it has no native session in the old engine')
-        harness, session, reads, found = g['native']['harness'], g['native']['session'], dict(g['reads']), []
+        harness, session, reads, found = last.harness, last.session, dict(g['reads']), []
         if harness == 'claude':
-            copies = self.copies(session)
-            if not copies:
+            if (copy := self.transcript(harness, session)) is None:
                 raise Stays('the transcript of its Claude session is not there: its goal cannot be read')
-            newest = max(copies, key=lambda p: p.stat().st_mtime)
-            done = self.t.run(sys.executable, '-B', self.gateway.parent / 'adapters/claude/goal-read.py', '--projects', newest.parent.parent, session)
+            # The reader takes one by itself where there is one, and one from before `--transcript` can do no more.
+            which = ('--transcript', f'{session}={copy}') if len(list(copy.parent.parent.glob(f'*/{copy.name}'))) > 1 else ()
+            done = self.t.run(sys.executable, '-B', self.reader(), '--projects', copy.parent.parent, *which, session)
             if done.returncode:
-                raise Stays('the goal of its Claude session cannot be read')
+                raise Stays(f'the goal of its Claude session cannot be read: {done.stderr.strip()[-200:]}')
             reads = json.loads(done.stdout)
             goal = reads[session]['goal']
             if goal and goal['status'] not in ('none', 'cleared'):
@@ -646,12 +716,12 @@ class Moves:
         found = [{'whose': 'gateway', 'objective': g['gateway']['objective'], 'status': g['gateway']['status']}] if g['gateway'] else []
         found += [{'whose': harness, 'objective': r['goal']['objective'], 'status': r['goal']['status']} for r in reads.values()
                   if r['goal'] and harness != 'claude']
-        return harness, session, reads, found, g['sessions']
+        return last, reads, found, g['sessions']
 
     def clear(self, key):
         """Takes its goals off, and gives the reads for the export. The clear says nothing of a goal that Claude keeps in its own transcript: that was read apart."""
         cleared = self.continuity('goal-clear', key)['reads']
-        _, _, reads, left, _ = self.goals(key)
+        _, reads, left, _ = self.goals(key)
         if left:
             raise Stays('its goal is still there after its clear')
         return {**reads, **cleared}
@@ -662,11 +732,102 @@ class Moves:
     def like(self, harness, key):
         """The Topic whose settings it gets: one of its own, or that of its harness."""
         name = self.conf['models'].get(key) or self.conf['models'].get(harness)
-        if not name and self.off and harness == self.host.entry['conversation']['harness']:
-            name = self.host.conf['model']  # one that never had a turn, as a new one opens
         if not name:
             raise Stays(f'no Topic is named as the model of one of {harness} (moves.models)')
         return self.t.Model(name)
+
+    def next(self, key):
+        """What the Gateway would use for its next turn, as the Gateway itself decides it: {harness, model, effort, temporary, seed} (src/continuity/next.rs)."""
+        done = self.t.run(self.program, 'continuity', 'next', '--config', self.gateway, '--topic', key, timeout=60)
+        if done.returncode:
+            raise Passes(f'the Gateway that runs does not say what its next turn would run on (one from before `continuity next` cannot): {done.stderr.strip()[-300:]}')
+        return json.loads(done.stdout)
+
+    def opens(self, key, last):
+        """On which harness it opens, the Topic whose settings it gets, and what crosses to it that its import does not carry: None, or
+        {last, session, source: its transcript (these None for one that left no session), seed: what the Gateway has prepared for its next turn | None}."""
+        n = self.next(key)
+        harness = n['harness']
+        prepared = {'last': None, 'session': None, 'source': None, 'seed': n['seed']} if last.session is None and (n['seed'] or not last.never) else None
+        if last.never and not self.conf['models'].keys() & {key, harness}:
+            # Nothing to go on with, and no model is named for what the owner has there: it opens like a new one, with all that those have.
+            return self.host.entry['conversation']['harness'], self.t.Model(self.host.conf['model']), prepared
+        turned = (f'the Gateway has it go on in {harness}' if last.never or last.harness == harness else f'its last turn was on {last.harness}, and the Gateway has it go on in {harness}' if last.session
+                  else f'it has turns in the old engine and none left a native session, and the Gateway has it go on in {harness}')
+        try:
+            model = self.like(harness, key)
+        except Stays as e:
+            raise (e if last.never or last.session else Stays(f'{turned}: {e}')) from None
+        # Its entry runs on what its model runs on, and the memory, the gate and its history are of `harness`.
+        if (has := model.entry['conversation']['harness']) != harness and has in KNOWN:
+            raise Stays(f'{turned}, and {model.name}, which is named as the model of it (moves.models), runs on {has}')
+        if last.harness == harness:
+            return harness, model, None
+        if n['temporary']:
+            raise Stays(f'{turned}, with a model that was chosen for some turns only ({n["temporary"]} are left): /model keep or /model return in the Topic')
+        if n['unread']:
+            raise Stays(f'{turned}, and with which model or effort is not known: {n["unread"]}')
+        # What the Gateway does not set is the harness's own default, never what the model Topic has.
+        adapter, args = model.entry['adapter'], []
+        given = iter(adapter.get('args', []))
+        for a in given:
+            pair = [a, *([v] if a == '--option' and (v := next(given, None)) is not None else [])]
+            if len(pair) == 1 or pair[1].split('=', 1)[0] not in ('model', 'effort'):
+                args += pair
+        args += [a for option in ('model', 'effort') if n[option] for a in ('--option', f'{option}={n[option]}')]
+        model.entry = {**model.entry, 'adapter': {**adapter, 'args': args}}
+        return harness, model, {'last': last.harness, 'session': last.session, 'source': str(self.source(turned, last.harness, last.session)), 'seed': n['seed']} if last.session else prepared
+
+    def source(self, turned, last, session):
+        """The transcript of its last session. Whoever goes on elsewhere has nothing else of what was said there word for word."""
+        if last not in ('claude', 'codex'):
+            raise Stays(f'{turned}: its history cannot be handed over whole, because nothing here reads the transcripts of {last}')
+        if (found := self.transcript(last, session)) is None:
+            raise Stays(f'{turned}: its history cannot be handed over whole, because the transcript of its session is not in moves.transcripts of {last}')
+        return found
+
+    def transcript(self, harness, session):
+        """The one copy of a session that its goal and its history are read from, or None. A session that went from one account or directory to another
+        has a copy in each: the one that has the others whole counts, whatever their dates, and where none has, nobody knows which one is true."""
+        if harness == 'claude':
+            found = self.copies(session)
+        else:
+            found = [p for root in self.known['transcripts'].get(harness, []) for p in pathlib.Path(root).rglob(f'rollout-*{session}.jsonl')]
+        found = sorted({p.resolve(): p for p in reversed(found)}.values(), key=lambda p: -p.stat().st_size)
+        for other in found[1:]:
+            if not within(other, found[0]):
+                raise Stays(f'there are {len(found)} copies of the transcript of its {harness} session, and neither has the other whole: {found[0]} and {other}')
+        return found[0] if found else None
+
+    def hands_over(self, crosses, out):
+        """All that was said in its last session, readable for any harness, as when an entry changes its own (daimon-entry switch-harness)."""
+        if not crosses['session']:
+            return crosses
+        turned = f'its last turn was on {crosses["last"]}, and it goes on elsewhere: its history cannot be handed over whole'
+        for what in ('export', 'verify'):
+            done = self.t.run(sys.executable, '-B', TRANSCRIPT, what, crosses['source'], out, timeout=60)
+            if done.returncode:
+                raise Stays(f'{turned}: {(done.stderr or done.stdout).strip()[-200:]}')
+            if what == 'export':
+                said = json.loads(done.stdout)
+        if not said['turn_inputs'] or not said['answers']:
+            raise Stays(f'{turned}: its transcript has {said["turn_inputs"]} messages and {said["answers"]} answers')
+        return {**crosses, 'to': str(out), 'inputs': said['turn_inputs'], 'answers': said['answers'], 'last_exchange': {'transcript': said['last'], 'gateway': self.completed(crosses['session'])}}
+
+    def completed(self, session):
+        """When the last turn of that native session that the Gateway has as completed was, or None. It is told beside the last one of the transcript and
+        decides nothing: these are the times at which the Gateway wrote its row, and it has completed rows, with the session's name, of what ran nowhere
+        there (an answer of the new core, src/store/new_core.rs) or was noted after it ran (src/store/workflows/native_returns.rs)."""
+        rows = self.host.read(self.host.conf['old_store'], "SELECT started_at, completed_at FROM turns WHERE native_thread_id = ? AND status = 'completed' ORDER BY id DESC LIMIT 1", session)
+        return dict(zip(('started_at', 'completed_at'), rows[0], strict=True)) if rows else None
+
+    def kept(self, key, out):
+        """What the Gateway keeps of the turns of one that left no native session, word for word: nothing else has it."""
+        rows = self.host.read(self.host.conf['old_store'], 'SELECT t.id, t.started_at, t.status, t.prompt, t.assistant_text FROM turns t JOIN sessions s ON s.id = t.session_id'
+                              ' WHERE s.chat_id = ? AND s.thread_id = ? ORDER BY t.id', *key.split(':'))
+        self.t.private(out, '\n'.join(f'### Turn {id}, {at}, {status}\n\nIt was given:\n\n{asked}\n\n' + (f'The Gateway has as its answer:\n\n{said}\n' if said else 'It has no answer.\n')
+                                      for id, at, status, asked, said in rows))
+        return {'to': str(out), 'turns': len(rows)}
 
     def one_door(self, key, entry):
         """That the Gateway will look for its requests at the door that its entry opens: one named by hand in `doors` wins over `new_topic_door`."""
@@ -736,7 +897,7 @@ class Moves:
         if r['reopened'] is None:  # `after` tries again: the record stays where it is
             self.host.troubles.append(f'{r["name"]} did not move, and what was closed for it is not open again: {(said.get("error") or done.stderr)[-200:]}')
         else:
-            record.rename(at / 'aborted' / record.name)
+            self.puts_away(record, at / 'aborted')
 
     @staticmethod
     def lives(session):
@@ -764,11 +925,11 @@ class Moves:
             if runs or self.runs(key):
                 v['runs'] = True
                 raise Stays('PENDING: a turn of it has not ended in the old engine')
-            harness, session, reads, goals, sessions = self.goals(key)
-            if self.lives(session):
+            last, reads, goals, sessions = self.goals(key)
+            if self.lives(last.session):
                 raise Passes('a process of this host still has its native session')
-            v.update(harness=harness, goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
-            model = self.like(harness, key)
+            harness, model, crosses = self.opens(key, last)
+            v.update(harness=harness, **({'last_harness': last.harness} if crosses and last.session else {}), goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
             # The same files that its move would have, and the same way to judge them.
             shutil.rmtree(at / 'staged', ignore_errors=True)
@@ -776,6 +937,8 @@ class Moves:
             self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, model,
                             {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
             v['class'] = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions).get('class')
+            if crosses:
+                v['last_exchange'] = self.hands_over(crosses, at / 'staged/previous.md').get('last_exchange')
             self.bundle(key, reads, at / 'probe.json.gz')
             v['left'] = self.closes(at)
             if (took := time.time() - v['at']) > MEASURES:
@@ -884,10 +1047,10 @@ class Moves:
                 raise Stays(why)
             if (at / 'entry.json').exists():
                 raise Stays('somebody prepared an entry for it by hand')
-            harness, session, reads, goals, sessions = self.goals(key)
-            if self.lives(session):
+            last, reads, goals, sessions = self.goals(key)
+            if self.lives(last.session):
                 raise Stays('a process of this host still has its native session')
-            model = self.like(harness, key)
+            harness, model, crosses = self.opens(key, last)
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
             self.step(r, 'report')
@@ -911,7 +1074,11 @@ class Moves:
             self.step(r, 'goal', goals=goals)
             if goals:
                 self.t.private(at / f'handover-{id}.goals', json.dumps(self.found))
-            self.t.private(seed, self.seed(r, harness, session))
+            if crosses:
+                crosses = self.hands_over(crosses, at / f'handover-{id}.previous.md')
+            if last.session is None and not last.never:
+                crosses = {**crosses, **self.kept(key, at / f'handover-{id}.previous.md')}
+            self.t.private(seed, self.seed(r, last, crosses and {**crosses, 'harness': harness}))
             if goals:
                 r['cleared'] = True  # from here it may be: what is told is its text
                 self.keep(r)
@@ -924,7 +1091,7 @@ class Moves:
                 raise Stays(f'PENDING: {said["pending"]} things came while it moved')
             if said['goal']:
                 raise Stays(f'a goal is left: {said["goal"][:200]}')
-            if self.lives(session):
+            if self.lives(last.session):
                 raise Stays('a process of this host still has its native session')
             h.flagged('writer', id, 'not-declared')
             h.flagged('exported', id, said['sha256'])
@@ -941,11 +1108,18 @@ class Moves:
             self.keep(r)
 
     @staticmethod
-    def seed(r, harness, session):
+    def seed(r, last, crosses=None):
         goals = '\n\n'.join(f'Its goal ({g["whose"]}, {g["status"]}), word for word:\n\n{g["objective"]}' for g in r['goals'])
         by = 'the message that you answer now' if r.get('person', True) else f'a commission of {Moves.askers(r["asked"])}, which you get now: its person did not write'
+        ran = (f'on the native {last.harness} session {last.session}, which is kept and nobody writes any more. ' if last.session else 'with no turn yet. ' if last.never
+               else 'where none of its turns left a native session: they failed before they had one, or never began. ')
         return (f'This conversation moved to the new core by itself, at {by}. Until here it ran in the old engine, '
-                + (f'on the native {harness} session {session}, which is kept and nobody writes any more. ' if session else 'with no turn yet. ') + 'Its files, and what it left running outside its turns (a recording, a unit), are where they were: nothing of it was stopped or moved.\n'
+                + ran + 'Its files, and what it left running outside its turns (a recording, a unit), are where they were: nothing of it was stopped or moved.\n'
+                + (f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there, and that session is not yours: you have of it the last things that were said, and no more. '
+                   f'All of what that session was given and what it answered, word for word ({crosses["inputs"]} and {crosses["answers"]}), is in {crosses["to"]}. Read there what you need before you say that something is not known or was not said.\n' if crosses and crosses['session']
+                   else f'\nWhat was written in it is not lost: what the Gateway keeps of those turns ({crosses["turns"]}), word for word, is in {crosses["to"]}. What has no answer there got none from you: '
+                   'read it before you answer, and do not say that nothing was asked.\n' if crosses and not last.never else '')
+                + (f'\nWhat the Gateway had prepared for its next turn:\n\n{crosses["seed"].strip()}\n' if crosses and crosses['seed'] else '')
                 + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again; they are told so with its text. Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
 
     def ends(self, r, name, at, lock):
@@ -969,8 +1143,7 @@ class Moves:
                 for u in units:
                     (self.t.UNITS / f'{u}.service').unlink(missing_ok=True)
                 self.t.systemctl('daemon-reload')
-            shutil.rmtree(at / 'aborted', ignore_errors=True)
-            (at / 'aborted').mkdir(mode=0o700)
+            (at / 'aborted').mkdir(mode=0o700, exist_ok=True)
             # Each by itself: one that cannot be undone holds back none of the others.
             for what, needed, undo in (('its goal', r['cleared'], lambda: self.restore(r, at, now['reason'] == 'human stop')),
                                        ('its enrolment in the memory', r['added'], lambda: self.forget(r, at)),
@@ -982,7 +1155,7 @@ class Moves:
                     h.troubles.append(f'{name} did not move, and {what} is not as it was: {type(e).__name__}: {e}'[:400])
             for path in [at / 'core', at / 'release.json', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', at / 'projects.json', *at.glob('*.next'), *at.glob('handover-*')]:
                 if path.exists() and not path.name.endswith('.closed.json'):
-                    path.rename(at / 'aborted' / path.name)
+                    self.puts_away(path, at / 'aborted')
             r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or withdrawn or now['reason'] == 'human stop')
             print(f'{name}: not moved: {r["why"]}')
         else:
@@ -1000,6 +1173,18 @@ class Moves:
         self.keep(r)
         self.after(r, now)
 
+    @staticmethod
+    def puts_away(path, to):
+        """What a move that did not happen leaves. What it exported has its ID, and is kept: records name it, and it may be all that is left of what was
+        said. The rest is of the last one alone, and takes the place of what was there. An end cut in the middle is done again, and finds here what it put."""
+        there, n = to / path.name, 1
+        if path.name.startswith('handover-'):
+            while there.exists():
+                there, n = to / f'{path.name}.{n}', n + 1
+        elif there.is_dir():
+            shutil.rmtree(there)
+        path.rename(there)
+
     def forget(self, r, at):
         """Its enrolment in the memory, out again: what this move put, and no more."""
         Memory(*r['sueno']).leave(r['conversation'], at / 'entry.json', r['added'])
@@ -1008,9 +1193,11 @@ class Moves:
     def restore(self, r, at, stopped):
         """Its goals as they were, or off and told. After a Stop of the person they are off: only the person begins that work again."""
         saved = at / f'handover-{r["id"]}.goals'
+        if not saved.exists():  # an end that was cut put it away
+            saved = at / 'aborted' / saved.name
         try:
             if stopped:
-                r['cleared'] = bool(r['goals']) and len(self.goals(r['conversation'])[3]) < len(r['goals'])  # it may have come before the clear
+                r['cleared'] = bool(r['goals']) and len(self.goals(r['conversation'])[2]) < len(r['goals'])  # it may have come before the clear
             else:
                 self.continuity('goal-restore', r['conversation'], '--from', saved, '--move', r['id'])
                 r['cleared'] = False

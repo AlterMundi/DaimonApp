@@ -338,6 +338,30 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(slot["windows"]["seven_day"]["status"], "rejected")
             self.assertNotEqual(slots.select(str(uuid4()))["slot"], first["slot"])
 
+    def test_a_reading_says_the_plans_windows_and_whether_the_plan_refused(self):
+        now = 1_800_000_000
+        five = {"rateLimitType": "five_hour", "resetsAt": now + 600}
+        def headers(http=200, more=(), /, **said):
+            return {"status": http, "headers": [["Anthropic-Ratelimit-Unified-" + k.replace("_", "-"), v]
+                                                  for k, v in said.items()] + list(more)}
+        window = {"window": "five_hour", "status": "rejected", "resetsAt": now + 60}
+        for reading, refused, windows in (
+                ({**five, "status": "allowed", "overageStatus": "rejected"}, False, None),
+                ({**five, "status": "rejected", "overageStatus": "allowed"}, True, None),
+                ({**five, "rateLimitType": "overage", "status": "rejected"}, False, None),
+                ({"status": "rejected", "resetsAt": now + 600}, False, None),
+                (headers(429, status="rejected", overage_status="allowed", reset=str(now + 60)), True, [window]),
+                (headers(429, [["retry-after", "60"]], status="rejected"), True, [window]),
+                # An overload: the plan refused nothing, whatever is said of paid use.
+                (headers(429, [["retry-after", "2"]], overage_status="rejected"), False, []),
+                (headers(**{"5h_status": "allowed", "5h_utilization": "0.5", "5h_reset": "x"}), False,
+                 [{"window": "five_hour", "status": "allowed", "utilization": 0.5, "resetsAt": None}])):
+            with self.subTest(reading=reading):
+                told, said = pooler.provider_reading(reading, now)
+                self.assertIs(said, refused)
+                if windows is not None:
+                    self.assertEqual(told, windows)
+
     def test_a_committed_move_survives_a_worker_crash_before_gateway_records_the_new_scope(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)

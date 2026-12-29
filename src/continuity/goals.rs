@@ -14,13 +14,13 @@ fn wait<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(work))
 }
 
-fn topic(args: &Args) -> Result<(i64, i64)> {
+pub(super) fn topic(args: &Args) -> Result<(i64, i64)> {
     let named = args.options.get("topic").context(USAGE)?;
     let (chat, thread) = named.split_once(':').context("--topic CHAT:THREAD")?;
     Ok((chat.parse()?, thread.parse()?))
 }
 
-fn config(args: &Args) -> Result<crate::config::Config> {
+pub(super) fn config(args: &Args) -> Result<crate::config::Config> {
     let path = args.options.get("config").context(USAGE)?;
     Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
 }
@@ -93,7 +93,7 @@ fn claude_sessions(conn: &Connection, session: i64) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn codex(config: &crate::config::Config) -> CodexRunner {
+pub(super) fn codex(config: &crate::config::Config) -> CodexRunner {
     CodexRunner::new(config.codex.binary.clone())
         .with_shared_app_server(config.codex.shared_app_server)
 }

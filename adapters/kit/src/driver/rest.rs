@@ -1,7 +1,8 @@
-//! Whether this worker can end with nothing cut or lost (contract 1.27,
-//! `rest`): the entry would cross to another release. Asked once, answered
-//! once, by what the harness says of itself and by the processes below this
-//! one, which it need not know of (a command left behind by a shell).
+//! Whether this worker, or its harness, can end with nothing cut or lost
+//! (contract 1.27, `rest`): the entry would cross to another release or start
+//! it again, or the session moves. Asked once, answered once, by what the
+//! harness says of itself and by the processes below this one, which it need
+//! not know of (a command left behind by a shell).
 
 use std::path::{Path, PathBuf};
 
@@ -39,38 +40,48 @@ impl<B: Backend> Driver<B> {
         }
         asked.looked = Some(Instant::now());
         let settled = asked.since.elapsed() >= SETTLE;
-        let _ = self.dispatch_left();
-        let of_harness = self.b.runs(&mut self.kit);
-        let spoke = self.dispatch_left();
-        let runs = self.at_work(of_harness, spoke);
+        let runs = self.runs_now();
         if runs.is_none() || settled {
             self.asked_rest = None;
             Kit::emit(&AdapterEvent::Rests { runs });
         }
     }
 
+    /// The same, for what ends the harness here and now (a move): with
+    /// nothing in between, and all that it says meanwhile taken first.
+    pub(super) fn still_runs(&mut self) -> Option<String> {
+        let since = Instant::now();
+        loop {
+            let runs = self.runs_now()?;
+            if since.elapsed() >= SETTLE {
+                return Some(runs);
+            }
+            std::thread::sleep(LOOK);
+        }
+    }
+
+    fn runs_now(&mut self) -> Option<String> {
+        let _ = self.dispatch_left();
+        let of_harness = self.b.runs(&mut self.kit);
+        let spoke = self.dispatch_left();
+        self.at_work(of_harness, spoke)
+    }
+
     /// What the end of this worker would cut or lose now.
-    fn at_work(&self, of_harness: Runs, spoke: bool) -> Option<String> {
-        if self.turn.is_some() {
+    fn at_work(&self, mut of_harness: Runs, spoke: bool) -> Option<String> {
+        // One that was only prepared, or taken back since, was given to nobody.
+        if self.turn.as_ref().is_some_and(|a| a.committed) {
             return Some("a turn that has not ended".into());
         }
         if self.outside || !self.tools.is_empty() {
             return Some("a turn that the harness opened by itself".into());
         }
-        if of_harness.works.is_some() {
-            return of_harness.works;
+        if of_harness.background.is_empty() {
+            let known = self.background.iter().map(|t| t.what.clone());
+            of_harness.background.extend(known);
         }
-        let mut tasks = of_harness.background;
-        if tasks.is_empty() {
-            tasks.extend(self.background.iter().map(|t| t.what.clone()));
-        }
-        if !tasks.is_empty() {
-            // Its processes too: a task may stay listed for one that is not.
-            let tasks = format!("background work: {}", tasks.join("; "));
-            return Some(match self.processes() {
-                Some(found) => format!("{tasks}; {found}"),
-                None => tasks,
-            });
+        if of_harness.works.is_some() || !of_harness.background.is_empty() {
+            return of_harness.still(self.left_running());
         }
         let waits = self.hook.is_some() || self.asking.is_some() || !self.calls.is_empty();
         if waits || self.restoring.is_some() || self.taking.is_some() || !self.asked.is_empty() {
@@ -82,16 +93,12 @@ impl<B: Backend> Driver<B> {
         if spoke {
             return Some("a harness that is still telling what it does".into());
         }
-        self.processes()
+        of_harness.still(self.left_running())
     }
 
-    fn processes(&self) -> Option<String> {
+    fn left_running(&self) -> std::io::Result<Vec<String>> {
         let own = |exe: &Path| self.b.runs_program(&self.kit, exe);
-        match self.kit.left_running(self.b.bridged(&self.kit), own) {
-            Ok(found) if found.is_empty() => None,
-            Ok(found) => Some(format!("processes of the harness: {}", found.join(", "))),
-            Err(e) => Some(format!("its processes cannot be seen: {e}")),
-        }
+        self.kit.left_running(self.b.bridged(&self.kit), own)
     }
 }
 

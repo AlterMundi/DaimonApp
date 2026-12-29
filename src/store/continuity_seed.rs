@@ -73,6 +73,27 @@ pub(crate) fn validate_seed(text: &str, sha256: &str) -> Result<()> {
     Ok(())
 }
 
+/// The text of the seed that the next Claude turn of this session would carry,
+/// read only: what `pending_continuity_seed` selects, with one that a completed
+/// turn already carried left out as it does.
+pub(crate) fn staged_continuity_seed_on(
+    conn: &Connection,
+    key: SessionKey,
+    session: i64,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT s.text FROM claude_continuity_seeds s
+              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.session_id=?3 AND s.state='pending'
+                AND NOT EXISTS(SELECT 1 FROM claude_continuity_seed_deliveries d
+                  JOIN turns t ON t.id=d.local_turn
+                  WHERE d.migration_id=s.migration_id AND t.status='completed')",
+            params![key.chat_id, key.thread_id, session],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 const COLUMNS: &str =
     "migration_id,chat_id,thread_id,human,session_id,sha256,text,state,consumed_turn,origin";
 

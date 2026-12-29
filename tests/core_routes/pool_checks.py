@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import resource
 import shutil
 import signal
@@ -322,6 +323,113 @@ def worker_dies(p):
                 os.kill(pid, signal.SIGKILL)
 
 
+def dies_in_a_move(another, p):
+    """A worker killed while its session moves to another directory leaves the
+    history there: the next one finds it, also where a seat that it left has a
+    copy."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    if another:
+        p.limit(p.pin(native), 600)
+    texts(w.run('t2', 'Second'))
+    there = p.root / 'there#silent'
+    there.mkdir()
+    before = p.prompts(p.pin(native), native)
+    places = p.seat(p.pin(native)) / 'projects'
+    move = {'op': 'relocate', 'workspace': str(there)}
+    w.send(move)
+
+    def left():
+        if w.wait('relocate_failed', 0.05):  # Claude was not idle yet
+            w.send(move)
+        return list(places.glob(f'*there-silent/{native}.jsonl'))
+    until('the history did not move', left, 20)
+    w.p.kill()
+    w.p.wait()
+    w = p.worker(native)
+    assert w.opened() == native
+    assert texts(w.run('t3', 'Third [fixture:reply=Served]')) == ['Served']
+    after = p.prompts(p.pin(native), native)
+    assert after[:len(before)] == before and 'Third' in after[-1], (before, after)
+
+
+def told(w, message):
+    """How each prompt that carried it began: how often it was refused, or None."""
+    given = [json.loads(p.read_text())['history'] for p in w.state.glob('native-*.json')]
+    texts = [h['text'] for g in given for h in g if message in h['text']]
+    found = [re.match(r"\[Refusal context: the model's provider refused, (.*?), what", t) for t in texts]
+    return [f[1] if f else t if 'Refusal context' in t else None for f, t in zip(found, texts)]
+
+
+def refusals_told(p):
+    """Each prompt after a refusal says how often it was refused and that a
+    copy above is not the person's: in the turn that changes seat, in the one
+    that comes after no seat had quota, and over a restart. No other does."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    last = 's3' if p.pin(native) != 's3' else 's2'
+    for s in {'s1', 's2', 's3'} - {last}:
+        p.limit(s, 600)
+    texts(w.run('t2', 'Second'))
+    assert (told(w, 'First'), told(w, 'Second')) == ([None], [None, 'once', '2 times']), w.history()
+    p.limit(last, 600)
+    assert w.run('t3', 'Third')['reason'] == 'quota'
+    (p.seat(last) / 'limit.json').unlink()
+    with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+        db.execute('DELETE FROM limits WHERE email LIKE ?', (f'{last}@%',))
+    w.close()
+    w = p.worker(native=native)
+    w.opened()
+    texts(w.run('t4', 'Third again'))
+    texts(w.run('t5', 'Fourth'))
+    assert (told(w, 'Third again'), told(w, 'Fourth')) == (['at least once'], [None]), w.history()
+
+
+def never_given(p):
+    """No seat could take a goal's step, which went nowhere: the next prompt
+    speaks of no refusal."""
+    w, _, _, go = asked_to_continue(p)
+    for s in ('s1', 's2', 's3'):
+        p.old_engine_saw(s, int(time.time()) + 600)
+    result = go()
+    assert (result['result'], result.get('reason')) == ('refused_before_work', 'quota'), result
+    assert not times(w, 'Write the report'), w.history()
+    with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+        db.execute('DELETE FROM limits')
+    w.send(goal(2, 'paused'))
+    texts(w.run('t3', 'Third'))
+    assert told(w, 'Third') == [None], w.history()
+
+
+def returns(p):
+    """A session goes back at once to a seat it left: Claude wrote lines of its
+    own there as it ended, and they went with it. No copy is set aside, and
+    the history has every turn."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t0', 'First'))
+    (w.state / 'closes').touch()
+    been = [p.pin(native)]
+    for n in range(4):
+        p.limit(been[-1], 600)
+        assert texts(w.run(f'm{n}', f'Move {n} [fixture:reply=Served {n}]')) == [f'Served {n}']
+        been.append(p.pin(native))
+        assert been[-1] != been[-2], been
+        (p.seat(been[-2]) / 'limit.json').unlink()
+        with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('DELETE FROM limits')
+            db.execute('DELETE FROM usage')
+    assert len(set(been)) < len(been), been
+    asked = p.prompts(been[-1], native)
+    assert all(any(f'Move {n}' in said for said in asked) for n in range(4)) and 'First' in asked[0], asked
+    assert not list(p.root.glob('pool/**/*.diverged-*')), 'a copy was set aside'
+    [now] = p.seat(been[-1]).glob(f'projects/*/{native}.jsonl')
+    for left in p.root.glob(f'pool/s?/projects/*/{native}.jsonl'):
+        assert now.read_bytes().startswith(left.read_bytes()), f'{left} has lines that the session lost'
+
+
 def every_seat(p):
     """Two seats are out and nobody knew: the third one runs it."""
     w = p.worker()
@@ -477,6 +585,7 @@ def goal_moves(p):
     out = w.wait('outcome', 20, turn='tc')
     assert out and out['result']['result'] == 'completed', out
     assert p.pin(native) != origin
+    assert told(w, 'Write the report') == [None, 'once'], w.history()
 
 
 NOTE = 'this session moved to another Claude account'
@@ -829,6 +938,62 @@ def early_move(p):
     assert p.pin(native) == target
 
 
+def early_not_moved(p):
+    """An early move that does not come about, as the other seats hold a history
+    of their own, is no move: a refusal that names no reset ends the turn, and
+    the message is not given to the same seat again."""
+    w, native, origin = early(p)
+    [held] = p.seat(origin).glob(f'projects/*/{native}.jsonl')
+    p.used(origin, 0.81)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+        other = p.seat(s) / held.relative_to(p.seat(origin))
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(held.read_bytes() + (json.dumps({'type': 'mode', 'sessionId': native}) + '\n').encode())
+        other.chmod(0o600)
+    p.limit(origin, 600, undated=True)
+    refused = w.run('t2', 'Second')
+    assert refused['result'] == 'refused_before_work', refused
+    assert p.pin(native) == origin and times(w, 'Second') == 1, w.history()
+    (p.seat(origin) / 'limit.json').unlink()
+    assert 'remember' in texts(w.run('t3', 'Third'))[0]
+    assert p.pin(native) == origin and times(w, 'Third') == 1 and not noted(w), w.history()
+
+
+def renamed(p, directory=False):
+    """The pool's owner changes the name of a seat, or its `directory`, while
+    it refuses a message: it is the same account, which is not given it again.
+    Claude runs where the seat is now."""
+    w, native, origin = early(p)
+    p.limit(origin, 600, undated=True)
+    w.send(*turn('t2', 'Second [fixture:slow=1600]'))
+    until('it was not given', lambda: times(w, 'Second'), 20)
+    pool = json.loads(p.file.read_text())
+    [seat] = [a for a in pool['accounts'] if a['slot'] == origin]
+    if directory:
+        other = p.root / 'pool' / 'elsewhere'
+        shutil.copytree(p.seat(origin), other)
+        (other / 'limit.json').unlink()
+        seat['configurationDirectory'] = str(other)
+    else:
+        seat['slot'] = 'renamed'
+    changed = p.file.with_suffix('.new')
+    changed.write_text(json.dumps(pool))
+    changed.chmod(0o600)
+    changed.replace(p.file)
+    if directory:  # the broker keeps a session where it was, until it has it elsewhere
+        with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('UPDATE pins SET config=?', (str(other),))
+    refused = w.wait('outcome', 30, turn='t2')['result']
+    assert refused['result'] == 'refused_before_work', refused
+    assert times(w, 'Second') == 1 and not p.rows('SELECT 1 FROM transitions'), w.history()
+    (p.seat(origin) / 'limit.json').unlink()
+    assert 'remember' in texts(w.run('t3', 'Third'))[0]
+    assert times(w, 'Third') == 1 and json.loads((w.state / 'seat.json').read_text())['slot'] == seat['slot'], w.history()
+    if directory:
+        assert any('Third' in x for x in p.prompts('elsewhere', native)), 'Claude runs in the old directory'
+
+
 def early_waits_for_work(p):
     """At 83 % used with a subagent and a command in the background, an early
     move cuts nothing: the seat still has quota, so the session keeps it
@@ -1064,6 +1229,29 @@ def moved_off(p, native, origin, tid):
     assert p.rows('SELECT 1 FROM limits WHERE email=?', p.email(origin)), 'not recorded'
     w.p.kill()
     w.p.wait()
+
+
+def way_back(p):
+    """The adapter of the release before takes over at rest what this one left.
+    With EARLIER_ADAPTERS (a directory of its binaries) that adapter runs."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    p.limit(p.pin(native), 1200, status='allowed', serves=True, utilization=.17)
+    texts(w.run('t2', 'Second'))
+    until('not recorded', lambda: p.rows('SELECT 1 FROM usage WHERE utilization=.17'))
+    assert next(w.state.glob('seat-out-*.json')).read_text() == '[]'
+    w.close()
+    now, p.target = p.target, os.environ.get('EARLIER_ADAPTERS', p.target)
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('t3', 'Back'))
+    w.close()
+    p.target = now
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('t4', 'Forward'))
+    assert [times(w, t) for t in ('First', 'Second', 'Back', 'Forward')] == [1] * 4, w.history()
 
 
 def paid_use_unreadable(p):
@@ -1375,7 +1563,12 @@ CHECKS = [
     ('a trial of a server ends with a Stop and before the next Claude', trial_ends),
     ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
+    *[(f'a worker killed while its session moves to another directory loses no history{where}',
+       functools.partial(dies_in_a_move, bool(where))) for where in ('', ', on its second seat')],
     ('every seat is tried before the turn is refused', every_seat),
+    ('a prompt after a refusal says so, and no other does', refusals_told),
+    ('a step of a goal that went nowhere is no refusal of the provider', never_given),
+    ('a session goes back at once to a seat it left, with its whole history', returns),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
     ('a session keeps its seat, also across a restart', stays),
@@ -1397,6 +1590,9 @@ CHECKS = [
     ('a turn that background work woke on a seat that is out is cut', own_turn_cut),
     ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),
     ('at 81 % used, with a seat at 30 %, it moves at the next turn', early_move),
+    ('an early move that does not come about gives the message once', early_not_moved),
+    ('a seat that has another name now is given the message once', renamed),
+    ('... and so is one in another directory, where Claude then runs', functools.partial(renamed, directory=True)),
     ('an early move waits while subagents and background work run, also over a stop before commit', early_waits_for_work),
     ('an early move cuts nothing over a worker restart', early_waits_over_a_restart),
     ('a seat that is out: a stop before commit still resumes the cut work, apart from the next request', stopped_before_commit),
@@ -1412,6 +1608,7 @@ CHECKS = [
     ('a seat on paid use is out', paid_use),
     ('a seat on paid use is out, whatever window it names', paid_use_of_its_own),
     ('paid use counts until the pool has it', paid_use_unrecorded),
+    ('the adapter of the release before goes on where this one stopped', way_back),
     ('what is known of the seats cannot be read', paid_use_unreadable),
     ('paid use is kept where no file can be replaced', paid_use_no_rename),
     ('paid use stays with a seat that moved', paid_use_seat_moved),
@@ -1432,7 +1629,7 @@ CHECKS = [
 ]
 
 # With the pool's early moves on, as the owner's pool has them (Refactor).
-EARLY = (early_move, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
+EARLY = (early_move, early_not_moved, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
 
 
 def main():
@@ -1440,6 +1637,8 @@ def main():
     failed = 0
     for route in routes:
         for name, fn in CHECKS:
+            if os.environ.get('POOL_CHECK', '') not in name:
+                continue
             p = Pool(target, route, proactive=fn in EARLY)
             try:
                 fn(p)

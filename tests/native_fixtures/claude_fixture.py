@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, signed, soak_mark, strip, usage, working
+from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, signed, silent, soak_mark, strip, usage, working
 
 SAMPLE = pathlib.Path(__file__).resolve().parents[2] / 'adapters/claude-contract/tests/samples/claude-tasks.json'
 
@@ -262,6 +262,7 @@ class Harness:
             self.native.subagent(self.ask_hook('SubagentStart', {
                 'hook_event_name': 'SubagentStart', 'agent_id': str(uuid.uuid4()), 'agent_type': 'general-purpose'}))
         if d.get('hook_stop'):
+            self.filtered(d)
             return self.hook_stopped()
         if d.get('long_tool'):
             self.tool('long', started=True)
@@ -343,6 +344,9 @@ class Harness:
         first_work(self.native, d, text, lambda t: self.answer_part(t, last=False), start,
                    lambda tool: self.tool(tool, False))
 
+    def filtered(self, d):
+        """Only the stream-JSON face tells it."""
+
     def hook_stopped(self):
         """A tool's hook answered `continue: false`, as a loop guard does: the
         turn ends after the calls of that message, with no Stop hook and no
@@ -415,6 +419,7 @@ class Sdk(Harness):
         self.consumed = []     # the uuids the running turn consumed
         self.said = ''         # the turn's last message
         self.late = 0
+        self.stops = {}
         self.latched = False
         self.queueing = False
         # What a Claude Code that cannot cancel its queue does (by workspace):
@@ -605,6 +610,7 @@ class Sdk(Harness):
 
     def before_answer(self, d, parts):
         self.late = float(d.get('late_result') or 0) / 1000.0
+        self.filtered(d)
         if d.get('ask_tool'):
             parts = [f'{p} [tool {"ran" if self.allowed() else "denied"}]' for p in parts]
         if d.get('nested'):
@@ -691,7 +697,17 @@ class Sdk(Harness):
 
     def hook_stopped(self):
         super().hook_stopped()
-        self.result(subtype='success', is_error=False, terminal_reason='hook_stopped', result='')
+        self.result(subtype='success', is_error=False, terminal_reason='hook_stopped', result='', **self.stops)
+
+    def filtered(self, d):
+        """What tells that the provider's filter stopped a reply: the count for
+        the result, and the new request as Claude Code 2.1.354 sends it."""
+        self.stops = {'safety_stops': int(d['safety_stops'])} if 'safety_stops' in d else {}
+        if d.get('refusal_retry'):
+            self.emit({'type': 'system', 'subtype': 'informational', 'session_id': self.session, 'content': 'Asked again'})
+            self.emit({'type': 'user', 'parent_tool_use_id': None, 'session_id': self.session, 'uuid': str(uuid.uuid4()),
+                       'refusal_retry': True, 'refused_message_id': 'msg_refused',
+                       'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Go on'}]}})
 
     def ask_hook(self, event, payload):
         return self.call_hook(event, payload)
@@ -862,12 +878,25 @@ class Sdk(Harness):
             # In whole seconds, as Claude sends it. With + 1 it could be a few
             # milliseconds away, and the refusal over before anyone saw it.
             limit = self.seat_out(worked) or {'resetsAt': int(time.time()) + 2}
-            self.emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', **limit}})
+            if not limit.get('undated'):  # some name no reset, and no window
+                self.emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', **limit}})
             self.emit({'type': 'assistant', 'error': 'rate_limit', 'parent_tool_use_id': None,
                        'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': 'Claude AI usage limit reached'}]}})
             self.result(subtype='success', is_error=True, api_error_status=429, result='limit')
+            if (self.state / 'closes').exists():
+                threading.Thread(target=self.closing_lines, daemon=True).start()
         else:
             self.result(subtype='success', is_error=True, api_error_status=529, result='Overloaded')
+
+    def closing_lines(self):
+        """With a file `closes` in the state directory: lines of its own, with
+        no work, that it writes to its history from the end of the turn until
+        its process is over (seen with 2.1.354 behind the bridge)."""
+        while True:
+            for kind in ('last-prompt', 'mode', 'cost-state'):
+                with self.transcript.open('a') as f:
+                    f.write(json.dumps({'type': kind, 'sessionId': self.session}) + '\n')
+            time.sleep(0.005)
 
     def nap(self, ms, deaf=False):
         """Its own turn works for this long; true once it is interrupted. A
@@ -942,7 +971,7 @@ class Sdk(Harness):
             self.notified(*self.early)
             self.early = None
         time.sleep(self.late)
-        self.result(subtype='success', is_error=False, result=self.said)
+        self.result(subtype='success', is_error=False, result=self.said, **self.stops)
 
     def get(self, timeout):
         """With `queue_steers`, what arrives during the turn stays queued."""
@@ -1010,7 +1039,7 @@ class Sdk(Harness):
             if ev.get('type') == 'control_request':
                 req = ev['request']
                 if req.get('subtype') == 'initialize':
-                    if self.cwd.endswith('#silent'):
+                    if silent(self.cwd):
                         continue  # never confirms in this workspace
                     if self.cwd.endswith('#refuse'):
                         self.emit({'type': 'control_response', 'response': {

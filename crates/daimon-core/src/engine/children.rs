@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use super::Core;
 use super::commission::is_request;
-use super::crossing::Ending;
+use super::crossing::End;
 use super::queue::admission;
 use crate::error::CoreError;
 use crate::events::EventKind;
@@ -53,6 +53,9 @@ pub struct ProjectView {
     pub resident: bool,
     /// How often in a row its session did not open, in this process.
     pub failed_opens: u32,
+    /// Who had it the last time it did not open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<crate::contract::Holder>,
     /// How many sessions it had, this one among them.
     pub sessions: usize,
     /// Where their harnesses keep their histories, as far as they said.
@@ -439,19 +442,15 @@ impl Core {
             // What its harness still runs would be lost, and what nobody
             // knows of it too: the session goes on until it runs nothing. One
             // that did not open was given nothing.
-            if link.opened {
-                if self.background_of(&conv.id, sid).is_some() {
-                    return false;
-                }
-                if !self.may_end(sid, Ending::Change) {
-                    // Nothing more is given to it while it may still answer.
-                    let link = self.links.get(sid);
-                    let asked = link.and_then(|l| l.change_rest.as_ref());
-                    return asked.is_some_and(|r| r.said.is_none());
-                }
+            let end = if link.opened {
+                self.may_end(&conv.id, sid)
+            } else {
+                End::Now
+            };
+            if end == End::Now {
+                self.end_worker(sid);
             }
-            self.end_worker(sid);
-            return true;
+            return end != End::Waits;
         }
         let mut record = self.project_record(&conv.id);
         if let Some(parent) = &record.parent {
@@ -553,22 +552,22 @@ impl Core {
         for sid in up {
             let conv = self.state.sessions.get(&sid).map(|s| &s.conversation);
             let conv = conv.and_then(|c| self.state.conversations.get(c));
-            let rests = conv.is_some_and(|c| self.rests(c));
+            let Some(conv) = conv.cloned() else {
+                continue;
+            };
+            let rests = self.rests(&conv);
             let Some(link) = self.links.get_mut(&sid) else {
                 continue;
             };
             let works = link.background.as_ref().is_some_and(|b| !b.is_empty());
             if !rests || works || !link.opened || link.restoring.is_some() {
-                (link.idle, link.idle_rest) = (None, None);
+                link.idle = None;
                 continue;
             }
             let since = *link.idle.get_or_insert(now);
             if now.0.saturating_sub(since.0) >= self.config.project_rest_ms
-                && self.may_end(&sid, Ending::Idle)
+                && self.may_end(&conv.id, &sid) == End::Now
             {
-                if let Some(link) = self.links.get_mut(&sid) {
-                    (link.idle, link.idle_rest) = (None, None);
-                }
                 self.end_worker(&sid);
             }
         }
@@ -583,7 +582,7 @@ impl Core {
                 continue;
             };
             if self.links.get(&sid).is_some_and(|l| l.ending.is_none()) {
-                self.restarts.insert(sid);
+                self.restarts.entry(sid).or_insert(true);
             }
         }
     }
@@ -595,12 +594,21 @@ impl Core {
             let here = self.workspace(&id);
             let conv = self.state.conversations.get(&id);
             let session = conv.and_then(|c| self.state.sessions.get(c.session.as_ref()?));
-            if let Some(mut s) = session.filter(|s| s.native_session.is_some()).cloned() {
+            // Also one that is being opened there now.
+            let there = |s: &&Session| s.native_session.is_some() || self.link(&s.id).open_sent;
+            if let Some(mut s) = session.filter(there).cloned() {
                 s.workspace = here;
                 self.put_session(s);
             }
         }
-        self.restart_projects(parent);
+    }
+
+    /// Whether the session of a project is known to be elsewhere than its
+    /// parent, which it follows before it is given any work.
+    pub(crate) fn away(&self, s: &Session) -> bool {
+        self.state.is_child(&s.conversation)
+            && s.workspace.is_some()
+            && s.workspace != self.workspace(&self.address_of(&s.conversation))
     }
 
     /// The session of a project's conversation opened where it was: it goes
@@ -708,9 +716,7 @@ impl Core {
         ProjectStands {
             open: match record.wanted {
                 Some(_) => match self.holds_change(&record) {
-                    open if open.is_empty() => {
-                        self.change_waits(conversation).into_iter().collect()
-                    }
+                    open if open.is_empty() => self.end_waits(conversation).into_iter().collect(),
                     open => open,
                 },
                 None => Vec::new(),
@@ -859,7 +865,13 @@ impl Core {
             all.filter(|s| &s.conversation == id)
         };
         let queued = self.queued_of(id).count();
+        let away = session.is_some_and(|s| self.away(s) && self.link(&s.id).opened);
         let waits_for = (queued > 0).then(|| {
+            if away && let Some(why) = self.end_waits(id) {
+                return Some(format!(
+                    "what its harness still runs where this conversation was before: {why}"
+                ));
+            }
             if conv.harness.is_none() {
                 return Some("no harness is selected there".into());
             }
@@ -890,6 +902,7 @@ impl Core {
             failed_opens: session
                 .and_then(|s| self.failures.get(&s.id))
                 .map_or(0, |f| f.count),
+            held_by: session.and_then(|s| self.failures.get(&s.id)?.holder.clone()),
             sessions: had().count(),
             transcripts: had().filter_map(|s| s.transcript.clone()).collect(),
             stopped: self.stopped(id),
@@ -897,7 +910,7 @@ impl Core {
             queued,
             waits_for: waits_for.flatten(),
             open: self.open_words(id),
-            change_waits: self.changes(conv).then(|| self.change_waits(id)).flatten(),
+            change_waits: self.changes(conv).then(|| self.end_waits(id)).flatten(),
             conversation: id.clone(),
             parent,
             project,

@@ -458,6 +458,59 @@ h = o.Host.__new__(o.Host); h.troubles = []; h.releases = pathlib.Path({str(self
         (self.at / 'stopping').write_text('restart\n')
         self.assertEqual((self.again(), self.pids(), (self.at / 'stopping').exists()), ('[]', before, False))
 
+    def test_only_one_that_the_act_took_down_is_owed_a_start(self):
+        """A read of how the entry is fails, by its number: of who asked, or of what closes it too. One that was off, and does not start with the host, is so after
+        the next tick too. One that ran is stopped, and runs again where it was not told as stopped."""
+        self.tool('systemctl', """if [ -e AT/blind ] && [ "$*" = "--user show -p ActiveState -p MainPID -p Job UNIT" ]; then
+  if [ -e AT/both ] || ! grep -q closing-UNIT /proc/self/cgroup; then echo x >>AT/reads; ! grep -qx "$(wc -l <AT/reads)" AT/blind || exit 1; fi
+fi
+exec REAL "$@"
+""")
+        for off in (True, False):
+            for blind, both, ends in (((1, 4), False, (1, 5)), (range(1, 60), False, (1, 5)), (range(1, 8), True, (0,))):
+                with self.subTest(off=off, blind=(blind[0], blind[-1]), both=both):
+                    ctl('disable' if off else 'enable', self.unit, self.relay)
+                    if off:
+                        ctl('stop', self.unit, self.relay)
+                    elif '0' in self.pids():
+                        self.start()
+                    (self.at / 'reads').unlink(missing_ok=True)
+                    (self.at / 'both').touch() if both else (self.at / 'both').unlink(missing_ok=True)
+                    (self.at / 'blind').write_text(''.join(f'{n}\n' for n in blind))
+                    code, said = self.deploy('--halt')
+                    (self.at / 'blind').unlink()
+                    self.assertIn(code, ends, said)
+                    self.assertEqual((self.pids()[0], (self.at / 'stopping').exists()), ('0', not off and code != 0), said)
+                    self.assertEqual(self.again(), '[]', said)
+                    on = not off and code != 0
+                    self.assertEqual(([pid != '0' for pid in self.pids()], [ctl('is-enabled', u) for u in (self.unit, self.relay)], (self.at / 'stopping').exists()),
+                                     ([on] * 2, ['disabled' if off else 'enabled'] * 2, False), said)
+                    self.nothing_is_left()
+
+    def test_what_cannot_be_read_of_one_that_is_down_starts_nobody(self):
+        """The store of one that a close found down, or took down, is not read. Only the second one is owed a start, and the next tick gives it."""
+        self.tool('python3', 'if [ -e AT/unread ] && [[ "$2" = */owed.py ]] && [ $# = 3 ] && ! kill -0 "$(<AT/up)" 2>/dev/null; then echo x >>AT/unread; exit 1; fi\nexec REAL "$@"\n')
+        # Somebody stops it after the two looks at rest, and before the close asks for the first time how it is.
+        self.tool('systemctl', """if [ "$*" = "--user show -p ActiveState -p MainPID -p Job UNIT" ] && rm AT/somebody 2>/dev/null; then REAL --user disable --now UNIT UNIT-relay; fi
+exec REAL "$@"
+""")
+        for somebody in (True, False):
+            with self.subTest(somebody=somebody):
+                (self.at / 'unread').touch()
+                if somebody:
+                    (self.at / 'somebody').touch()
+                code, said = self.deploy('--close')
+                self.assertEqual(((self.at / 'somebody').exists(), (self.at / 'unread').read_text()), (False, 'x\n'), said)
+                (self.at / 'unread').unlink()
+                self.assertEqual((code, self.pids()[0], (self.at / 'stopping').exists(), 'could not be read' in said), (5, '0', not somebody, True), said)
+                self.assertEqual(self.again(), '[]', said)
+                self.assertEqual(([pid != '0' for pid in self.pids()], [ctl('is-enabled', u) for u in (self.unit, self.relay)], (self.at / 'stopping').exists()),
+                                 ([not somebody] * 2, ['disabled' if somebody else 'enabled'] * 2, False), said)
+                self.nothing_is_left()
+                if somebody:
+                    ctl('enable', self.unit, self.relay)
+                    self.start()
+
     def test_what_cannot_be_taken_away_is_said_and_stays_owed(self):
         """The condition of a stop of before: its file cannot be removed, or systemd is not told that it was."""
         for tool, text, runs in (('rm', '[[ "$*" = *closing.conf* ]] && exit 1; exec REAL "$@"\n', False),
