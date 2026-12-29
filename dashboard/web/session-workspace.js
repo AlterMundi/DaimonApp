@@ -565,7 +565,7 @@
             const ack=(Array.isArray(page.handoff_acknowledgements)?page.handoff_acknowledgements:[])
               .find(value=>typeof value?.id==='string'&&value.id.endsWith(':'+item.publication)&&resultId(value.reply?.revision));
             if(ack)onReply(copy(ack.reply),label);else historyStatus.textContent='This request question no longer takes a reply.';
-          }catch(error){if(owned===historyEpoch){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This request question could not be read. Select the session again.';}}
+          }catch(error){if(current()){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This request question could not be read. Select the session again.';}}
         });
         reply.dataset.handoffReply="true";box.append(reply);
       }
@@ -644,7 +644,7 @@
             if(owned!==historyEpoch)return;
             const next=result.items?.[0];if(!next||next.id!==part.id||next.offset!==offset)throw Error('Message changed');
             sourceText+=next.text;renderText();offset=next.next;more.hidden=!next.more;if(copied)copied.hidden=!more.hidden;if(!item.stream)trimHistory(false,box);
-          }catch(error){if(owned===historyEpoch){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This message could not be read. Select the session again.';}}
+          }catch(error){if(current()){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This message could not be read. Select the session again.';}}
           finally{if(owned===historyEpoch)more.disabled=false;}
         });box.append(more);
       }

@@ -46,7 +46,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     };
   }
   const document = {
-    documentElement:{lang:options.language||"en"}, hidden: false, body: element(), addEventListener(name,fn) {subscribe(documentEvents,name,fn);}, createElement: element,
+    documentElement:{dataset:{},lang:options.language||"en"}, hidden: false, body: element(), addEventListener(name,fn) {subscribe(documentEvents,name,fn);}, createElement: element,
     querySelector(selector) {
       if (!nodes.has(selector)) nodes.set(selector, element());
       return nodes.get(selector);
@@ -58,7 +58,10 @@ function boot(readOnly=false,standalone=false,options={}) {
     revision:`revision-${n}`, text_sha256:`sha-${n}`, preview:`Reply ${n}`,...sourceOverrides.get(n)});
   const originals = new Map(), telegramOriginals = new Map(), nativeRequests = new Map(), humanTasks=new Map(), nativePosts = [],taskPosts=[];
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
+  // options.hold keeps each request that matches unanswered: its end is the test's.
+  const heldRequest=route=>options.hold?.match.test(route)&&new Promise((resolve,reject)=>options.hold.calls.push({resolve,reject}));
   const api = async (route, body) => {
+    const kept=heldRequest(route);if(kept)await kept;
     const whole=/^gateway\/v1\/stream\/(\d+)\/text$/.exec(route);
     if(whole&&options.wholeHeld)return new Promise((resolve,reject)=>options.wholeHeld.push({reject,resolve:()=>resolve({schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText})}));
     if(whole){if(options.wholeStatus)throw Object.assign(Error('Synthetic'),{status:options.wholeStatus});return {schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText};}
@@ -195,6 +198,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     location:{href:"https://fixture.invalid/?view=conversation"}, history:{replaceState() {}},
     URL, URLSearchParams, Event, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
     fetch:(_route, options) => {
+      const kept=heldRequest(_route);if(kept)return kept;
       if(_route.startsWith('api/gateway/v1/stream/')){fileReads.push(_route);return Promise.resolve(optionsForFixture.fileStatus?new Response('{}',{status:optionsForFixture.fileStatus}):new Response(artifactPayload));}
       if(_route.startsWith('api/interaction/artifacts/'))return Promise.resolve(new Response(artifactPayload,{headers:{'Content-Type':artifactMime,'X-Artifact-Sha256':require('node:crypto').createHash('sha256').update(artifactPayload).digest('hex')}}));
       audioCalls.push(JSON.parse(options.body));
@@ -1814,7 +1818,52 @@ function boot(readOnly=false,standalone=false,options={}) {
       assert(there('stream:8'),'What is shown now stays');assert.equal(h.audioCalls.length,0,'And nothing of before is heard');
       h.ui.stop();
     }
-    options.binding=options.wholeHeld=undefined;
+    options.binding=options.wholeHeld=undefined;options.streamFiles=true;
+    // The same of every other read that can close the view: what a view began
+    // says nothing to a later one, also of the same conversation (A, B, A).
+    const wait=async()=>{for(let n=0;n<40;n++)await new Promise(setImmediate);};
+    const away=async h=>{options.binding='another';await h.ui.refresh();options.binding='fixture';await h.ui.refresh();};
+    const signed=async h=>{h.ui.unauthenticated();h.ui.authenticated();};
+    const many=Array.from({length:60},(_,n)=>({id:`stream:${100+n}`,seq:100+n,role:'assistant',text:`Later ${n}`,timestamp:at(5)}));
+    const plan=h=>deep(h.nodes.get('#conversation-timeline').children.find(box=>box.dataset.event==='stream:7'),node=>node.className==='artifact-file')[0].children[0].handlers.click();
+    const asked={id:'11111111-1111-4111-8111-111111111111',binding:'fixture',text:'Complete original',longTrace:true,sequence:1,phase:'accepted',visual:{width:1,height:1}};
+    const card=h=>h.nodes.get('#conversation-inputs').children[0];
+    const reads=[
+      ['a file',/^api\/gateway\/v1\/stream\/7\/files/,plan,[away,signed]],
+      ['a file whose message left the page',/^api\/gateway\/v1\/stream\/7\/files/,plan,[async()=>options.workspace.hooks.onEntry([...items,...many])]],
+      ['the voice history',/^interaction\/foreground/,async h=>{void h.ui.refresh();},[away,signed]],
+      ['Telegram',/^interaction\/telegram-inputs/,async h=>{void h.ui.refresh();},[signed]],
+      ['the round',/^interaction\?/,async h=>{void h.ui.refresh();},[signed]],
+      ['a selected image',/^api\/interaction\/inputs\/.*\/image/,h=>card(h).children[4].handlers.click(),[away,signed],false],
+      ['a saved text',/\/trace\/original\?/,async h=>{const path=card(h).children[6];path.open=true;await path.children[3].handlers.click();
+        void path.children[2].children[0].children[2].handlers.click();},[away,signed],false]];
+    for(const [name,match,press,leaves,standalone=true] of reads)for(const leave of [...leaves,null]){
+      options.binding='fixture';options.hold=undefined;const h=boot(false,standalone,options);
+      if(!standalone)h.originals.set(asked.id,{...asked});
+      await h.ui.refresh();if(standalone)options.workspace.hooks.onEntry(items);
+      const lane=h.nodes.get(standalone?'#conversation-timeline':'#conversation-answers');
+      const hold=options.hold={match,calls:[]};void press(h);await wait();assert.equal(hold.calls.length,1,name);
+      options.hold=undefined;const [old]=hold.calls;
+      if(leave){await leave(h);await wait();}
+      if(standalone&&!name.includes('left'))options.workspace.hooks.onEntry(items);else if(leave===signed)await h.ui.refresh();
+      const before=lane.children.length;assert(before>0,name);
+      if(match.source.startsWith('^api'))old.resolve(new Response('{}',{status:401}));else old.reject(refusal(401));
+      await wait();
+      if(leave)assert.equal(lane.children.length,before,`${name}: what is shown now stays`);
+      else assert.equal(lane.children.length,0,`${name}: in its own view the refusal stands`);
+      h.ui.stop();
+    }
+    // Scrolled away, a download still ends; and one of another view leaves nothing pending.
+    {
+      options.binding='fixture';const h=boot(false,true,options),status=()=>deep(h.nodes.get('#conversation-timeline').children.find(box=>box.dataset.event==='stream:7'),node=>node.className==='artifact-file')[0].children.map(node=>node.textContent);
+      await h.ui.refresh();options.workspace.hooks.onEntry(items);
+      let hold=options.hold={match:/files/,calls:[]};const first=plan(h);await wait();options.workspace.hooks.onEntry([...items,...many]);
+      hold.calls[0].resolve(new Response(body));await first;options.workspace.hooks.onEntry(items);assert.equal(status()[1],'Download ready');
+      hold=options.hold={match:/files/,calls:[]};void plan(h);await wait();options.hold=undefined;await away(h);options.workspace.hooks.onEntry(items);
+      assert.equal(status()[1],'1 KB');await plan(h);assert.equal(status()[1],'Download ready','It can be asked again at once');
+      hold.calls[0].resolve(new Response('{}',{status:401}));await wait();assert.equal(status()[1],'Download ready');h.ui.stop();
+    }
+    options.binding=undefined;
   }
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
