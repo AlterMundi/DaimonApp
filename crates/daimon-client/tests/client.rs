@@ -152,6 +152,21 @@ async fn a_submission_is_sent_whole() {
     assert_eq!(sent, given);
 }
 
+/// A field said twice would be retained with either value.
+#[tokio::test]
+async fn a_submission_that_says_a_field_twice_is_not_sent() {
+    for name in ["binding", "id", "text", "client"] {
+        let mut twice = original();
+        twice.more.insert(name.into(), json!("Another"));
+        let (client, asked) = served(http("200 OK", &receipt().to_string())).await;
+        let error = client.submit(&twice).await.unwrap_err();
+        assert!(matches!(error, Error::Refused(_)), "{name}: {error}");
+        assert!(!asked.is_finished(), "{name}");
+        asked.abort();
+        assert!(asked.await.unwrap_err().is_cancelled(), "{name} was sent");
+    }
+}
+
 #[tokio::test]
 async fn an_ended_access_is_known_by_its_status() {
     let cut = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 90\r\nconnection: close\r\n\r\n{";

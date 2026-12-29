@@ -142,6 +142,9 @@ impl Client {
         &self,
         original: &v1::OriginalSubmit,
     ) -> Result<v1::OriginalSubmitted, Error> {
+        if let Some(name) = original.said_twice() {
+            return Err(Error::Refused(format!("{name} is said twice")));
+        }
         let request = self
             .request(Method::POST, "/originals")
             .header("x-dashboard-csrf", &self.device.csrf)

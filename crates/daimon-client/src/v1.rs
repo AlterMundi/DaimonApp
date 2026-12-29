@@ -341,9 +341,28 @@ pub struct OriginalSubmit {
     pub client: Option<ClientSurface>,
     /// The other fields. None is dropped: what they select or attach is part of
     /// what the person sends, and the Gateway refuses one that it does not take.
+    /// One that this type has already is said twice ([`Self::said_twice`]).
     #[serde(flatten)]
     #[schemars(skip)]
     pub more: Map<String, Value>,
+}
+
+impl OriginalSubmit {
+    /// A field of this type that is also in [`Self::more`]: a reader would take
+    /// either. Reading a document never leaves one.
+    pub fn said_twice(&self) -> Option<&'static str> {
+        // Every field, by name: a new one does not compile until it is here.
+        let Self {
+            binding: _,
+            id: _,
+            text: _,
+            client: _,
+            more,
+        } = self;
+        ["binding", "id", "text", "client"]
+            .into_iter()
+            .find(|name| more.contains_key(*name))
+    }
 }
 
 /// The answer of `original.submit`: the original was retained, by one of the
