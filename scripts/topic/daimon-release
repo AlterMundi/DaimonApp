@@ -4,7 +4,8 @@
                               also of the stopped ones, starting nothing. When one of all that fails nothing changes. A unit that names
                               `current` itself while its configuration names a release is first made to name that one: started again
                               before its crossing, it runs what it ran. While the person has everything paused, a Topic does not cross to a
-                              release that would go on: it does when that ends, and this says until when
+                              release that would go on: it does when that ends, and this says until when. It says too which sleeping Topics of the
+                              old engine REL would not open and the one before would, and for which row of the catalog
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 daimon-release close-projects TOPIC REASON  closes what is open for projects in one Topic, for what does not end or cannot be waited for, and starts it on the release
@@ -27,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -116,6 +118,42 @@ def reads_pause():
                       'cannot_serve': {n: said[n][1] for n in names if said[n][0] == 'cannot_serve'}}))
 
 
+def no_longer_move(before, release):
+    """What `use` tells of the Topics of the old engine that wait there for their next message: by the last report the opener made of each, the ones
+    that could move with `before` and cannot with this release, by catalog row. It holds nothing: a row may close with reason."""
+    wanted = {}
+    for name in (before, release):
+        flag = subprocess.run([str(releases.RELEASES / name / 'bin/daimon-engine-flag'), 'acceptance'], capture_output=True, text=True, timeout=30)
+        wanted[name] = json.loads(flag.stdout)
+    moved = {name for name, _ in releases.topics()}
+    closed, unknown = {}, 0
+    # Not in the folder of the releases: who lists it would take this for one.
+    with tempfile.TemporaryDirectory(prefix='daimon-release-') as tmp:
+        def refused(name, report):
+            """Why this release refuses it, or None: the same uses, with what its own report would say of itself."""
+            asked = pathlib.Path(tmp) / 'report.json'
+            asked.write_text(json.dumps({**report, 'schema': wanted[name]['schema'], 'commit': wanted[name]['commit'], 'accepted_commit': wanted[name]['commit'],
+                                         'catalogue_sha256': wanted[name]['catalogue_sha256'], 'made_at': int(time.time() * 1000)}))
+            said = subprocess.run([str(releases.RELEASES / name / 'bin/daimon-engine-flag'), 'acceptance', report['conversation'], str(asked)],
+                                  capture_output=True, text=True, timeout=30)
+            return json.loads(said.stdout or said.stderr)['error'] if said.returncode else None
+        for path in sorted((releases.STATE / 'daimon-open-topic/moves').glob('*/acceptance.json')):
+            if f't{path.parent.name}' in moved:
+                continue
+            report = json.loads(path.read_text())
+            if refused(before, report) or not (why := refused(release, report)):
+                continue
+            rows = re.findall(r'(?m)^- ([\w-]+) \(used', why)
+            unknown += not rows
+            for row in rows:
+                closed.setdefault(row, []).append(path.parent.name)
+    lines = [f'By their last reports, {release} no longer opens {len(threads)} sleeping Topics that {before} does, for the row {row}: {", ".join(threads)}'
+             for row, threads in sorted(closed.items())]
+    if unknown:
+        lines.append(f'Whether {release} opens {unknown} more is known when the opener measures them again')
+    return lines
+
+
 def use(release):
     lock = open(releases.RELEASES / 'use.lock', 'a')  # noqa: SIM115 - held until this process ends
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -167,6 +205,11 @@ def use(release):
     if stays:
         print(f'{", ".join(u.stem for u in stays)}: named `current`, and until their crossing name the release of their configuration')
     print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
+    try:
+        for line in no_longer_move(before, release) if before and before != release else ():
+            print(line)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as e:
+        print(f'Whether {release} opens the sleeping Topics that {before} does is not known: {type(e).__name__}')
     with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         held = {name: pool.submit(releases.held_until, release, at, tmp) for name, at in all_of_them}
     if silent := [name for name, until in held.items() if isinstance(until.exception(), releases.Silent)]:
