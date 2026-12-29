@@ -9,7 +9,7 @@ use std::path::Path;
 use common::{Sim, c, caps, config, human};
 use daimon_core::client::{CLIENT_ID_MAX, ClientId};
 use daimon_core::contract::Request;
-use daimon_core::engine::Incoming;
+use daimon_core::engine::{ConversationBundle, Incoming};
 use daimon_core::model::{Audience, InputKind, ReturnAddress, Surface, WakeClass};
 use daimon_core::{CoreError, Store};
 use serde_json::{Value, json};
@@ -162,6 +162,69 @@ fn nothing_new_of_another_client_is_taken() {
     assert_eq!(documents(&path), before);
 }
 
+/// Nor with the package of a handover, wherever it names one; what this
+/// conversation has here already may come back to it.
+#[test]
+fn a_handover_brings_no_other_client() {
+    let mut from = Sim::new();
+    let sid = from.conversation("t", "alpha");
+    from.say("t", "hello");
+    from.serve(&sid, "answer");
+    let now = from.t();
+    from.core
+        .set_home_surface(now, &c("t"), Surface::Telegram)
+        .unwrap();
+    let bundle = from.core.export_conversation(&c("t")).unwrap();
+    for word in ["native-app", "Not a word"] {
+        for (kind, at) in [
+            ("original", "/surface"),
+            ("original", "/return_address/surface"),
+            ("delivery", "/destination/surface"),
+            ("conversation", "/home_surface"),
+        ] {
+            let mut docs = bundle.docs.clone();
+            for doc in docs.get_mut(kind).unwrap().values_mut() {
+                *doc.pointer_mut(at).unwrap() = json!(word);
+            }
+            let other = ConversationBundle::new(c("t"), docs);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("core.sqlite");
+            let mut into = Sim::with(config(), Store::open(&path).unwrap(), caps());
+            let now = into.t();
+            let refused = into.core.import_conversation(now, &other);
+            assert!(
+                matches!(refused, Err(CoreError::Import(_))),
+                "{word} {at}: {refused:?}"
+            );
+            assert!(documents(&path).is_empty(), "{word} {at}");
+            // The same package without it is taken.
+            let now = into.t();
+            into.core.import_conversation(now, &bundle).unwrap();
+        }
+        // Its own record goes and comes back.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("t", "alpha");
+        s.say("t", "first");
+        s.serve(&sid, "one");
+        let now = s.now;
+        drop(s);
+        let changed = change(&path, word);
+        let mut s = Sim::reopen(&path, config(), caps(), now + 10);
+        let own = s.core.export_conversation(&c("t")).unwrap();
+        let now = s.t();
+        s.core.import_conversation(now, &own).unwrap();
+        for ((kind, id), body) in documents(&path) {
+            if let Some(before) = changed.get(&(kind, id)) {
+                let after: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(after.get("surface"), before.get("surface"));
+                assert_eq!(after.get("destination"), before.get("destination"));
+            }
+        }
+    }
+}
+
 /// Two identities that are written alike would be two destinations until the
 /// next start, and one from then on.
 #[test]
@@ -239,7 +302,11 @@ fn a_record_with_another_client_opens_and_keeps_its_word() {
         s.core.delivery_published(at, &pending[0].id, None).unwrap();
         // What is shown of it is never what is no word.
         let shown = surface.client();
-        assert!(shown == word || !shown.contains('\n') && shown.len() < 64);
+        let told = match word {
+            "daimonapp-native" => word,
+            _ => "a client not known",
+        };
+        assert_eq!(shown, told);
         drop(s);
         for ((kind, id), body) in documents(&path) {
             let doc: Value = serde_json::from_str(&body).unwrap();

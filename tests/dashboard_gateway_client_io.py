@@ -6,6 +6,7 @@ owner socket, SQLite journal and idempotency are qualified in
 tests/conversation_http_io.py. No model, native process or Telegram is used.
 """
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -205,13 +206,13 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def test_descriptor_and_authorization(self):
         owner = valid('descriptor', self.client.get('/api/gateway/v1', headers=self.owner).json())
-        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'stream.events'} | ORIGINAL_OPERATIONS)
+        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'stream.events', 'event.text', 'file.read'} | ORIGINAL_OPERATIONS)
         self.assertEqual(owner['operations']['original.updates'],
                          {'method': 'GET', 'path': '/api/gateway/v1/originals/{original}/updates'})
         device = self.device()
         limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
         self.assertEqual(limited['client'], {'kind': 'device'})
-        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | {'stream.events'})
+        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | {'stream.events', 'event.text'})
         body = self.original()
         self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=device).status_code, 200)
         self.assertEqual(self.submissions[-1][0], 'submit')  # A device never gets private host access.
@@ -239,6 +240,11 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             self.assertEqual(permitted('GET', '/api/gateway/v1/stream', scope),
                              permitted('GET', '/api/interaction/inputs', scope), scope)
             self.assertFalse(permitted('POST', '/api/gateway/v1/stream', scope))
+            self.assertEqual(permitted('GET', '/api/gateway/v1/stream/7/text', scope),
+                             permitted('GET', '/api/gateway/v1/stream', scope), scope)
+            for allowed in (False, True):  # A file: also the permission of the daimon's files.
+                self.assertEqual(permitted('GET', '/api/gateway/v1/stream/7/files/' + 'a' * 64, scope, allowed),
+                                 scope == 'interaction_only' and allowed, scope)
         self.assertEqual(self.client.get('/api/gateway/v1/stream', headers=device).status_code, 503)  # No stream yet.
         self.assertEqual(self.client.get('/api/gateway/v1/stream').status_code, 401)
 
@@ -286,7 +292,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                   "console.log(JSON.stringify({routes:c.routes,frozen:Object.isFrozen(c)&&Object.isFrozen(c.routes),"
                   "list:c.list(),page:c.list({before:3,direction:'after',draft:true}),submit:c.submit(),"
                   "receipt:c.receipt(id),trace:c.trace(id),updates:c.updates(id),telegram:c.trace('telegram:7'),"
-                  "stream:c.stream(),streamAfter:c.stream(42),streamBefore:c.streamBefore(42),newest:c.streamBefore(0)}))")
+                  "stream:c.stream(),streamAfter:c.stream(42),streamBefore:c.streamBefore(42),newest:c.streamBefore(0),text:c.text(7),file:c.file(7,'ab')}))")
         value = json.loads(subprocess.run([node, '-e', script, str(ROOT / 'dashboard/web/gateway-client.js')],
                                           capture_output=True, text=True, check=True, timeout=20).stdout)
         self.assertTrue(value['frozen'])
@@ -299,6 +305,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             'gateway/v1/originals/' + ident + '/updates', 'gateway/v1/originals/telegram%3A7/trace'])
         self.assertEqual([value['stream'], value['streamAfter']], ['gateway/v1/stream', 'gateway/v1/stream?after=42'])
         self.assertEqual([value['streamBefore'], value['newest']], ['gateway/v1/stream?before=42', 'gateway/v1/stream?before=0'])
+        self.assertEqual([value['text'], value['file']], ['gateway/v1/stream/7/text', 'gateway/v1/stream/7/files/ab'])
 
     def test_carried_is_the_gateways_own_rule(self):
         # The provider copies Store::late_context_status for a whole page. Its
@@ -376,6 +383,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             (2, 'reply', 'interaction_native_messages', at(14), 'Internal', {'internal': 1}),
             (2, 'reply', 'core_deliveries', at(15), ' ', {'kind': 'answer'}),
             (2, 'status', 'topic_publications', at(16), 'Running', {'kind': 'handoff_running'}),
+            (14, 'original', 'core_originals', at(11), '', {'role': 'human', 'files': [{'name': 'a photo'}]}),  # Only a file.
             *((10 + n, 'status', 'topic_publications', at(11), 'A request', {'kind': kind})
               for n, kind in enumerate(self.provider.SHOWN_HANDOFFS)),
             (3, 'original', 'interaction_sources', at(9), 'A goal round', {'role': 'authored'})]
@@ -386,8 +394,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,at,text,doc) VALUES(?,?,?,?,?,?,?)', [
                 *((100, *row[:-1], json.dumps(row[-1])) for row in shown),
                 (101, 1, 'original', 'core_originals', at(12), 'Another person', '{"role":"human"}')])
-            told = self.provider.stream_activity(db, [1, 2, 3, *range(10, 14)])
-        self.assertEqual(told, dict.fromkeys((2, 10, 11, 12, 13), 1796641200.0))
+            told = self.provider.stream_activity(db, [1, 2, 3, *range(10, 15)])
+        self.assertEqual(told, dict.fromkeys((2, 10, 11, 12, 13, 14), 1796641200.0))
 
     def test_an_original_names_its_route_and_every_retry(self):
         named = {name: str(uuid.uuid4()) for name in ('route', 'one', 'two')}
@@ -502,7 +510,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual([i['seq'] for i in after['items']], [4, 5, 6])
         self.assertEqual(self.local.stream(6), {'schema': 'daimon.gateway-stream/v1', 'items': [], 'instructions': {}, 'after': 6, 'more': False})
         with patch.object(self.provider, 'STREAM_PAGE', 2):
-            self.assertEqual(self.provider.stream_look()()[1], self.provider.integrator_stream(0, 2, before=0)['after'])
+            with closing(self.provider.stream_look()) as look:
+                self.assertEqual(look()[1], self.provider.integrator_stream(0, 2, before=0)['after'])
             first = self.provider.integrator_stream(0, 2)
         self.assertEqual(([i['seq'] for i in first['items']], first['after'], first['more']), ([1, 3], 3, True))
         # Additive: the latest page before a sequence (0: newest), oldest first.
@@ -536,6 +545,99 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(self.client.get('/api/gateway/v1/stream?after=x', headers=self.owner).status_code, 422)
         self.assertEqual(self.client.get('/api/gateway/v1/stream', headers=self.device()).status_code, 200)
         self.assertIn('stream.events', LocalClient.OPERATIONS)
+
+    def test_the_whole_text_and_the_files_of_an_event(self):
+        long, echo, body = 'ñandú ' * 1000, '#Topic: ' * 500 + 'FINAL', b'bytes'
+        sha = hashlib.sha256(body).hexdigest()
+        files = [{'name': 'plano ñ.pdf', 'media_type': 'application/pdf', 'bytes': len(body), 'sha256': sha}]
+        cut = {'cut': True, 'chars': len(long)}
+        rows = [(100, 'core_deliveries', '100/100:7/d-1', long[:4000], cut), (101, 'core_deliveries', '101/100:8/d-1', long[:4000], cut),
+                (100, 'core_deliveries', '100/100:7/d-2', long[:4000], cut), (100, 'core_deliveries', '100/100:7/d-3', long[:4000], cut),
+                (100, 'core_deliveries', '100/100:7/d-4', 'plano ñ.pdf', {'files': files}),
+                (101, 'core_deliveries', '101/100:8/d-4', 'plano ñ.pdf', {'files': files})]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,human_id INTEGER,
+                session_id INTEGER,kind TEXT,source TEXT,source_key TEXT,at TEXT,text TEXT,doc TEXT);
+                CREATE TABLE audit_log(action TEXT,details_json TEXT);''')
+            db.executemany("INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) VALUES(?,2,'reply',?,?,'t',?,?)",
+                           [(*row[:4], json.dumps(row[4])) for row in rows])
+        def text(seq, who=self.owner):
+            return self.client.get(f'/api/gateway/v1/stream/{seq}/text', headers=who)
+        def read(seq, digest=sha, who=self.owner):
+            return self.client.get(f'/api/gateway/v1/stream/{seq}/files/{digest}', headers=who)
+        # No release wrote the whole text in this store yet.
+        self.assertEqual((text(1).status_code, text(5).json()['text']), (410, 'plano ñ.pdf'))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('ALTER TABLE integrator_stream ADD COLUMN whole TEXT')
+            db.execute('UPDATE integrator_stream SET whole=? WHERE seq<3', (long,))
+            # What the Gateway shows of an answer asked in the app has more around it: never read for it.
+            db.execute('UPDATE integrator_stream SET text=?,doc=? WHERE seq IN (3,4)', (echo[:4000], json.dumps({'cut': True, 'chars': len(echo)})))
+            db.execute('UPDATE integrator_stream SET whole=? WHERE seq=3', (echo,))
+            db.executemany("INSERT INTO interaction_native_messages(item_id,text) VALUES(?,?)",
+                           [(f'newcore:100:7:d-{n}', '#Topic: ' + echo) for n in (2, 3)])
+        device = self.device()
+        for seq, whole in ((1, long), (3, echo)):
+            self.assertEqual(valid('eventText', text(seq, device).json()), {'schema': 'daimon.gateway-stream/v1', 'seq': seq, 'text': whole})
+        self.assertEqual(text(4).status_code, 410)
+        self.assertEqual(self.local.text(1)['text'], long)
+        page = valid('streamPage', self.client.get('/api/gateway/v1/stream', headers=self.owner).json())['items']
+        self.assertEqual((len(page[0]['text']), page[0]['doc'], 'whole' in page[0]), (4000, cut, False))
+        self.assertEqual([text(seq).status_code for seq in (2, 99, 0)], [404] * 3)  # Another person's, and none.
+        self.assertEqual(self.client.get('/api/gateway/v1/stream/1/text').status_code, 401)
+        # A file: kept beside the store of the engine flag, for a time.
+        store = self.root / 'flag.sqlite'
+        self.provider.receiver['engine_flag'] = {'store': str(store)}
+        self.assertEqual(read(5).status_code, 410)
+        kept = Path(str(store) + '.files')
+        kept.mkdir(mode=0o700)
+        (kept / sha).write_bytes(body)
+        (kept / sha).chmod(0o600)
+        got = read(5)
+        self.assertEqual((got.status_code, got.content, got.headers['content-type']), (200, body, 'application/octet-stream'))
+        self.assertIn('plano%20%C3%B1.pdf', got.headers['content-disposition'])
+        self.assertEqual(self.local.file(5, sha), (files[0], body))
+        self.assertEqual([read(6).status_code, read(1).status_code, read(5, 'b' * 64).status_code], [404] * 3)
+        self.assertEqual(read(5, who=device).status_code, 403)
+        (kept / sha).write_bytes(b'other')
+        self.assertEqual(read(5).status_code, 410)
+
+    def test_a_reply_of_the_new_core_is_heard_from_its_event(self):
+        long = 'ñandú 🌟 ' * 700
+        whole = long + '\n<daimon-result>{"requests":[],"covered":[]}</daimon-result>'
+        answer = {'kind': 'answer', 'cut': True, 'chars': len(whole)}
+        rows = [(100, 'reply', 'core_deliveries', '100/100:7/d-1', whole[:4000], answer, whole),
+                (100, 'reply', 'core_deliveries', '100/100:7/d-2', 'A notice', {'kind': 'notice'}, None),
+                (100, 'original', 'core_originals', '100/100:7/o-1', 'Asked', {'role': 'human'}, None),
+                (101, 'reply', 'core_deliveries', '101/100:8/d-1', 'Of another person', {'kind': 'answer'}, None),
+                (100, 'reply', 'core_deliveries', '100/100:7/d-3', 'x' * 4000, {'kind': 'answer', 'cut': True, 'chars': 5000}, None),
+                (100, 'reply', 'core_deliveries', '100/100:/d-4', 'Without a topic', {'kind': 'progress'}, None)]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,human_id INTEGER,
+                session_id INTEGER,kind TEXT,source TEXT,source_key TEXT,at TEXT,text TEXT,doc TEXT,whole TEXT);
+                CREATE TABLE audit_log(action TEXT,details_json TEXT);''')
+            db.executemany("INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole) VALUES(?,2,?,?,?,'t',?,?,?)",
+                           [(*row[:5], json.dumps(row[5]), row[6]) for row in rows])
+        def digest(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+        def part(seq, revision, offset=0, who=self.owner):
+            return self.client.get('/api/interaction/part', params={'source': f'stream:{seq}', 'revision': revision, 'offset': offset}, headers=who)
+        visible, said, offset = long.rstrip(), [], 0
+        while offset is not None:
+            got = part(1, digest(visible), offset)
+            self.assertEqual(got.status_code, 200)
+            value = got.json()
+            self.assertEqual((value['kind'], value['offset'], value['entry_binding'][1]), ('session_message', offset, {'chat_id': 100, 'thread_id': 7}))
+            self.assertLessEqual(len(value['text']), 1600)
+            said.append(value['text'])
+            offset = value['next_offset']
+        self.assertEqual(''.join(said), visible, 'All of it, and only what is shown')
+        self.assertEqual(part(6, digest('Without a topic')).json()['text'], 'Without a topic')
+        # Another text, past its end, not something said, another person's, and one not kept whole.
+        for seq, text, at in ((1, whole[:4000], 0), (1, visible, len(visible)), (2, 'A notice', 0), (3, 'Asked', 0),
+                              (4, 'Of another person', 0), (5, 'x' * 4000, 0), (99, '', 0)):
+            self.assertEqual(part(seq, digest(text), at).status_code, 409, seq)
+        self.assertEqual(part(0, digest('')).status_code, 409)
+        self.assertEqual(part(1, digest(visible), who=self.device()).status_code, 403, 'As the Topic itself')
 
     def test_local_topic_history_is_the_http_page(self):
         page = {'revision': 'c' * 64, 'items': [{'id': 'm', 'text': 'Retained'}], 'before': 4, 'before_scan': False,

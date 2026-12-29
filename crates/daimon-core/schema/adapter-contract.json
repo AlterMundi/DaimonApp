@@ -1178,6 +1178,14 @@
     },
     "ClientId": {
       "description": "The word of a client that the core does not name.",
+      "not": {
+        "enum": [
+          "telegram",
+          "web",
+          "matrix",
+          "internal"
+        ]
+      },
       "pattern": "^[a-z0-9-]{1,32}$",
       "type": "string"
     },
