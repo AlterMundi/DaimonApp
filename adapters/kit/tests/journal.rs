@@ -73,3 +73,50 @@ fn the_turn_that_shows_that_the_session_was_used_is_kept() {
     journal.push(turn(101, None));
     assert_eq!((of(&journal).len(), of(&journal)[0].as_str()), (64, "t38"));
 }
+
+/// The refusals of messages just before a turn, and no older ones.
+#[test]
+fn the_refusals_before_a_turn_are_counted() {
+    use daimon_core::model::{RefusalReason, TurnResult};
+    let refused = |reason| TurnResult::RefusedBeforeWork {
+        reason,
+        reset: None,
+    };
+    let turn = |id: &str, outcome: Option<TurnResult>, given, message: bool| JTurn {
+        turn: TurnId::new(id),
+        attempts: Vec::from_iter(message.then(|| JAttempt {
+            attempt: AttemptId::new(format!("a:{id}")),
+            text: "Hello".into(),
+            steer: false,
+            ack: None,
+        })),
+        outcome,
+        given,
+        unreported: false,
+        stopped_early: None,
+    };
+    let message = |outcome| turn("before", Some(outcome), true, true);
+    let quota = || message(refused(RefusalReason::Quota));
+    let busy = || message(refused(RefusalReason::Busy));
+    let done = || message(TurnResult::completed(Vec::new()));
+    // Nothing tells whether it went anywhere.
+    let goal = || turn("goal", Some(refused(RefusalReason::Quota)), true, false);
+    let count = |turns: Vec<JTurn>| {
+        let mut journal = Journal::default();
+        for t in turns {
+            journal.push(t);
+        }
+        journal.push(turn("now", None, true, true));
+        journal.refused_before(&TurnId::new("now"))
+    };
+    assert_eq!(count(vec![]), 0);
+    assert_eq!(count(vec![done()]), 0);
+    assert_eq!(count(vec![done(), quota(), busy()]), 2);
+    assert_eq!(count(vec![quota(), done()]), 0);
+    let kept = turn("kept", Some(refused(RefusalReason::Quota)), false, true);
+    assert_eq!(count(vec![kept]), 0);
+    assert_eq!(count(vec![message(refused(RefusalReason::Unavailable))]), 0);
+    assert_eq!(count(vec![quota(), message(TurnResult::Uncertain)]), 0);
+    assert_eq!(count(vec![goal()]), 0);
+    assert_eq!(count(vec![quota(), goal()]), 1);
+}

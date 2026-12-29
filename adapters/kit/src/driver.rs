@@ -369,6 +369,11 @@ pub trait Backend {
     fn elsewhere(&mut self, _kit: &mut Kit) -> Result<bool, String> {
         Ok(false)
     }
+    /// The harness keeps a prompt that was refused in its session's history,
+    /// so its model reads it again beside the one that is given next.
+    fn keeps_refused(&self) -> bool {
+        false
+    }
     /// Why the last [`Backend::revive`] or [`Backend::elsewhere`] failed: the
     /// turn is refused for it, until then (milliseconds since the epoch) where
     /// that is known.
@@ -927,6 +932,8 @@ pub(crate) struct Active {
     /// Its prompt follows a wait, and is given once nothing that came meanwhile
     /// is left to handle (`give`).
     due: Option<Due>,
+    /// How often its prompt was refused and went to another account.
+    refused: usize,
     /// A continuation: the goal revision it was granted for, which must still
     /// be the active goal's when it is given.
     granted: Option<u64>,
@@ -957,6 +964,7 @@ impl Active {
             stopped: false,
             rest: false,
             due: None,
+            refused: 0,
             granted: None,
             draft: String::new(),
             worked: false,
@@ -2484,6 +2492,12 @@ impl<B: Backend> Driver<B> {
             base: served.as_ref(),
         };
         let (mut text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        let before = self.journal.refused_before(&a.id);
+        if let Some(refused) = crate::context::refused(a.refused, before)
+            && self.b.keeps_refused()
+        {
+            text.insert_str(0, &refused);
+        }
         if let Some(missing) = render::not_connected(&self.kit.not_connected) {
             text.insert_str(0, &missing);
         }
@@ -3030,6 +3044,7 @@ impl<B: Backend> Driver<B> {
             Ok(true) => {
                 if let Some(a) = self.turn.as_mut() {
                     a.echoed = false; // the new process has not read it
+                    a.refused += 1;
                     a.due = Some(Due::Submit);
                 }
                 return;

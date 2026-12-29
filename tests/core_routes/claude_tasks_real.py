@@ -69,6 +69,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             block, delta = tool('toolu_command', 'Bash', command='sleep 2\necho the end', run_in_background=True)
         elif who == 'sub' and s.case == 'fails':
             return self.out('application/json', b'{"type":"error","error":{"type":"invalid_request_error","message":"broken"}}', 400)
+        self.says(body, number, block, delta)
+
+    def says(self, body, number, block, delta):
+        """The model's message of one block, streamed."""
         stop = 'tool_use' if block['type'] == 'tool_use' else 'end_turn'
         if block['type'] == 'tool_use':
             block['input'] = {}

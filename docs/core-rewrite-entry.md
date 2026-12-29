@@ -691,6 +691,20 @@ an unknown outcome is told in the next prompt. An adapter tells the core where
 the harness keeps the transcript (Claude Code's `.jsonl`, Codex's rollout), and
 the seed of the session that follows names that path.
 
+**A prompt that was refused before any work** (for quota, or by a busy provider)
+stays in the history of Claude Code and of Codex, so the model reads it again
+beside the one it is given next: once for each seat that refused it and for each
+turn refused before. Nothing is taken out. The next prompt, in the same turn or
+the next one, begins by saying so (`context::refused`): how often it was
+refused, as far as the adapter's journal knows ("at least" where it counts turns
+that ended refused; the step of a goal in an earlier turn is not counted, since
+nothing tells one that was refused from one that never left), and that a copy or
+an interruption mark that those tries left is no further request. It says no
+more: which message was refused, and whether the person repeated one or asked
+for a Stop, is not known there. Without a refusal the prompt has nothing of this. For the harnesses of the other adapters it is not known that they keep
+such a copy, and they are told nothing. The conversation's own record has the
+message once: the history tool, the seed and the memory's harvest read that.
+
 Identity first: Claude (`--system-prompt`, an unrecorded custom prompt through
 the Agent SDK bridge) and Codex (`baseInstructions`, on `thread/start` and
 `thread/resume`) take the standing text instead of their own base prompt,

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import resource
 import shutil
 import signal
@@ -322,6 +323,55 @@ def worker_dies(p):
                 os.kill(pid, signal.SIGKILL)
 
 
+def told(w, message):
+    """How each prompt that carried it began: how often it was refused, or None."""
+    given = [json.loads(p.read_text())['history'] for p in w.state.glob('native-*.json')]
+    texts = [h['text'] for g in given for h in g if message in h['text']]
+    found = [re.match(r"\[Refusal context: the model's provider refused, (.*?), what", t) for t in texts]
+    return [f[1] if f else t if 'Refusal context' in t else None for f, t in zip(found, texts)]
+
+
+def refusals_told(p):
+    """Each prompt after a refusal says how often it was refused and that a
+    copy above is not the person's: in the turn that changes seat, in the one
+    that comes after no seat had quota, and over a restart. No other does."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    last = 's3' if p.pin(native) != 's3' else 's2'
+    for s in {'s1', 's2', 's3'} - {last}:
+        p.limit(s, 600)
+    texts(w.run('t2', 'Second'))
+    assert (told(w, 'First'), told(w, 'Second')) == ([None], [None, 'once', '2 times']), w.history()
+    p.limit(last, 600)
+    assert w.run('t3', 'Third')['reason'] == 'quota'
+    (p.seat(last) / 'limit.json').unlink()
+    with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+        db.execute('DELETE FROM limits WHERE email LIKE ?', (f'{last}@%',))
+    w.close()
+    w = p.worker(native=native)
+    w.opened()
+    texts(w.run('t4', 'Third again'))
+    texts(w.run('t5', 'Fourth'))
+    assert (told(w, 'Third again'), told(w, 'Fourth')) == (['at least once'], [None]), w.history()
+
+
+def never_given(p):
+    """No seat could take a goal's step, which went nowhere: the next prompt
+    speaks of no refusal."""
+    w, _, _, go = asked_to_continue(p)
+    for s in ('s1', 's2', 's3'):
+        p.old_engine_saw(s, int(time.time()) + 600)
+    result = go()
+    assert (result['result'], result.get('reason')) == ('refused_before_work', 'quota'), result
+    assert not times(w, 'Write the report'), w.history()
+    with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+        db.execute('DELETE FROM limits')
+    w.send(goal(2, 'paused'))
+    texts(w.run('t3', 'Third'))
+    assert told(w, 'Third') == [None], w.history()
+
+
 def every_seat(p):
     """Two seats are out and nobody knew: the third one runs it."""
     w = p.worker()
@@ -477,6 +527,7 @@ def goal_moves(p):
     out = w.wait('outcome', 20, turn='tc')
     assert out and out['result']['result'] == 'completed', out
     assert p.pin(native) != origin
+    assert told(w, 'Write the report') == [None, 'once'], w.history()
 
 
 NOTE = 'this session moved to another Claude account'
@@ -1399,6 +1450,8 @@ CHECKS = [
     ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),
+    ('a prompt after a refusal says so, and no other does', refusals_told),
+    ('a step of a goal that went nowhere is no refusal of the provider', never_given),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
     ('a session keeps its seat, also across a restart', stays),
