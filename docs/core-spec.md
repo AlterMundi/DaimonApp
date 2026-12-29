@@ -973,7 +973,7 @@ or the adapter's configuration, never from the harness's ambient environment
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |
 | `goal_sync(goal)` | if `native_goal` | Mirror the core goal (with its revision) into the native goal; enforce a pause the harness lacks by suppressing native continuation; a continuation carrying an older revision is dropped |
-| `relocate(workspace)` | yes | Move the session's working state; settled only when the adapter confirms |
+| `relocate(workspace)` | yes | Move the session's working state; settled only when the adapter confirms. The harness has the limit of any other start; the adapter always answers, and says a refused or unconfirmed move (`relocate_failed`) once the session is back where it was. Where the harness names the directory it works in, only that one confirms. A move ends the harness's process: the adapter first makes the whole check of `rest`, at that very point, and refuses the move, with nothing closed, by naming what runs. One move at a time: another is refused until the first has its answer. A worker that says nothing of a move by the next turn serves nothing more: it is replaced once `rests` says that nothing runs, and the session opens where it last was |
 | `probe()` | yes | Model-free health, identity readback, and quota state where `quota_probe` is declared; rerun, with the adapter's conformance profile, whenever the harness version changes (F16) |
 
 **Events, adapter → Gateway:** `accepted(original)`, `progress(text|draft)`,
@@ -1218,9 +1218,20 @@ its harness's subagents, what it asks and what it registers are of that one.
   an arbiter are read from the parent, so a change made by a release that does
   not know the projects is theirs too. After a move (`Core::relocate`) a
   project's session opens where it was and moves before its next turn; a worker
-  that is up is replaced at rest, as for a model or an effort.
+  that is up is replaced at rest, as for a model or an effort, and until then
+  its work waits and says for what (`waits_for`): nothing it runs is ended for
+  the move. One that does not follow serves nothing from the old directory: it
+  is tried again as a session that does not open, and its human is told. So is
+  one whose adapter never says whether it rests, which nothing here ends.
+- **One place ends a harness that nobody asked to end** (`Core::may_end`): for
+  a move, a model, an effort, another session, or for want of work. What the
+  core knows to run only refuses it. What allows it is the adapter's `rests`
+  with nothing that runs, in the very step that brings it; anything else that
+  the adapter says first makes it void. Busy, no answer in 20 s, or an adapter
+  from before `rest` (1.27): it is not ended, and it is asked again. Where
+  the person chose something, they are told once what holds it.
 - **Its harness** starts for work and ends after `project_rest_ms` with none,
-  once its adapter says that nothing runs (`rest`), or says nothing five times. A
+  once its adapter says that nothing runs (`rest`). A
   history that the harness says is gone (`open_failed.gone`) is begun again
   by itself: the person and the next answer are told. If the new one's is gone
   too before it served, no third is begun.

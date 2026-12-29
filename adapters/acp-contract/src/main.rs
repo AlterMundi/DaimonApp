@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, Server, Transport, Waited,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, Server, Transport, Unmoved, Waited,
 };
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
@@ -520,7 +520,11 @@ impl Acp {
         // What a failed turn left is only in doubt: that keeps no account.
         let at_work = self.outside.is_some()
             || !self.own_daemons.is_empty()
-            || self.left.iter().any(|l| !l.daemons.is_empty());
+            || self.left.iter().any(|l| !l.daemons.is_empty())
+            || self.proc.is_some()
+                && Runs::default()
+                    .still(kit.left_running(false, |_| false))
+                    .is_some();
         match accounts.take(&kit.args, model, self.proc.is_some() && at_work) {
             Ok((home, moved)) => {
                 kit.native_home = Some(home);
@@ -1100,32 +1104,23 @@ impl Backend for Acp {
         out
     }
 
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
+        let refused = |why: &str| Err(why.to_string().into());
         if !PathBuf::from(workspace).is_dir() {
-            return Err(format!("{workspace} is not a directory"));
+            return refused(&format!("{workspace} is not a directory"));
         }
         if !self.can_load {
-            return Err("the agent cannot load its session in another workspace".into());
+            return refused("the agent cannot load its session in another workspace");
         }
-        if self.outside.is_some() {
-            // Its text would be lost among the replayed history.
-            return Err("the agent is at work on its own; try again when it is done".into());
-        }
-        self.check_own_servers(kit, Path::new(workspace))?;
-        match self.load(kit, workspace, Duration::from_millis(1_500)) {
-            Ok(()) => {
-                self.workspace = PathBuf::from(workspace);
-                Ok(())
-            }
-            Err(e)
-                if e["message"]
-                    .as_str()
-                    .is_some_and(|m| m.starts_with("no answer")) =>
-            {
-                Err("silent".into())
-            }
-            Err(e) => Err(e.to_string()),
-        }
+        // Another process loads the session there, as when it opens: the
+        // answer does not say where one works that was open already.
+        let old = std::mem::replace(&mut self.workspace, PathBuf::from(workspace));
+        self.shutdown(kit);
+        self.wake(kit).map_err(|why| {
+            self.kill(kit);
+            self.workspace = old;
+            Unmoved::from_open(why, START, self.wake(kit))
+        })
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

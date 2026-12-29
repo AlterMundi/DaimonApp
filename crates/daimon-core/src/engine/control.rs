@@ -20,11 +20,11 @@ use crate::ids::{
 };
 use crate::model::{
     Author, AuthorEvidence, BindingState, BoundAfter, ConsultScope, Consultation,
-    ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment, Goal,
-    GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason, Obligation,
-    ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts, RefusalReason,
-    ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface, Turn,
-    TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment,
+    FenceReason, Goal, GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason,
+    Obligation, ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts,
+    RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
+    Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -1503,6 +1503,7 @@ impl Core {
             .continuation_check(sid, goal_revision)
             .and_then(|()| self.background_check(sid))
             .and_then(|()| self.no_cut_to_tell(sid))
+            .and_then(|()| self.follows_first(sid))
             .and_then(|()| self.crosses_first(sid));
         let decision = match checked {
             Ok(()) => {
@@ -1587,6 +1588,20 @@ impl Core {
             });
         }
         self.send(sid, Request::Continuation { request, decision });
+    }
+
+    /// At a stop hook's request: a session that is not in its place goes
+    /// there first, and the core resumes the goal after it.
+    fn follows_first(&mut self, sid: &SessionId) -> Result<(), ContinuationRefusal> {
+        let session = self.state.sessions.get(sid);
+        let Some(id) = session.map(|s| s.conversation.clone()) else {
+            return Ok(());
+        };
+        if self.in_place(sid) {
+            return Ok(());
+        }
+        self.arm_resume(&id);
+        Err(ContinuationRefusal::Held)
     }
 
     /// Whether the goal's next turn has nothing to say of a cut one.
@@ -2843,15 +2858,82 @@ impl Core {
             if core.live_turn(&sid).is_some() {
                 return Err(CoreError::Busy(conversation.clone()));
             }
+            core.moved_before(&sid)?;
             if let Some(mut s) = core.state.sessions.get(&sid).cloned() {
                 s.relocating_to = Some(workspace.clone());
                 core.put_session(s);
             }
-            if core.link(&sid).opened {
+            if let Some(link) = core.links.get_mut(&sid).filter(|l| l.opened) {
+                link.not_moved = None;
                 core.send(&sid, Request::Relocate { workspace });
             }
             Ok(())
         })
+    }
+
+    /// Where its worker was asked to move the session, with no answer yet. A
+    /// move is asked of a worker once it opened; until then it is only written
+    /// down, and another takes its place.
+    pub(crate) fn moving(&self, sid: &SessionId) -> Option<&String> {
+        let session = self.state.sessions.get(sid)?;
+        session
+            .relocating_to
+            .as_ref()
+            .filter(|_| self.link(sid).opened)
+    }
+
+    /// One move at a time: of two, the answer to one would leave it unknown
+    /// where the session is.
+    pub(crate) fn moved_before(&self, sid: &SessionId) -> Result<(), CoreError> {
+        match self.moving(sid) {
+            Some(to) => Err(CoreError::Rejected(format!(
+                "its harness was asked to move to {to} and has not answered yet: nothing was moved; ask again once it has"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the session is where the core says it is, to be given work: a
+    /// project's where its parent is, and none with a move that has no answer.
+    pub(crate) fn in_place(&self, sid: &SessionId) -> bool {
+        let session = self.state.sessions.get(sid);
+        session.is_none_or(|s| s.relocating_to.is_none() && !self.away(s))
+    }
+
+    /// The harness was given what came after the move and said nothing of it,
+    /// as an earlier adapter does where it was not confirmed. That is no yes
+    /// and no no: another worker opens the session where it last was, once
+    /// this one may be ended, and nothing is served until then.
+    pub(crate) fn move_unanswered(&mut self, sid: &SessionId) {
+        let Some(mut s) = self.state.sessions.get(sid).cloned() else {
+            return;
+        };
+        let Some(to) = s.relocating_to.take() else {
+            return;
+        };
+        let why = if self.state.is_child(&s.conversation) {
+            format!("it could not follow to {to}: its harness did not say whether it moved")
+        } else {
+            format!("its harness did not say whether it moved to {to}")
+        };
+        self.put_session(s);
+        self.did_not_open(sid, &why);
+        self.fence(sid, FenceReason::OpenFailed { reason: why });
+    }
+
+    /// The session stays where it was: its conversation keeps its workspace
+    /// (F9). A project's is its parent's, so its session serves nothing from
+    /// another: as one that does not open, it is tried again later each time,
+    /// from where it is, and its human is told.
+    pub(crate) fn not_moved(&mut self, mut s: Session, reason: &str) {
+        let (sid, to) = (s.id.clone(), s.relocating_to.take());
+        let child = to.filter(|_| self.state.is_child(&s.conversation));
+        self.put_session(s);
+        if let Some(to) = child {
+            let reason = format!("it could not follow to {to}: {reason}");
+            self.did_not_open(&sid, &reason);
+            self.fence(&sid, FenceReason::OpenFailed { reason });
+        }
     }
 
     pub(crate) fn on_relocated(&mut self, sid: &SessionId, workspace: String) {
@@ -2863,11 +2945,20 @@ impl Core {
         }
         s.relocating_to = None;
         let conversation = s.conversation.clone();
+        let serves = self.state.conversations.get(&conversation);
+        if serves.and_then(|c| c.session.as_ref()) != Some(sid) {
+            // Another session serves since, where the conversation was.
+            return self.put_session(s);
+        }
         if self.state.is_child(&conversation) {
             // It is where its parent is, unless that one moved on meanwhile.
             let there = self.workspace(&self.address_of(&conversation));
             s.workspace = Some(workspace.clone()).filter(|w| Some(w) != there.as_ref());
             self.put_session(s);
+            if self.in_place(sid) {
+                self.failures.remove(sid);
+                self.open_again(sid);
+            }
             self.emit(EventKind::Relocated {
                 conversation,
                 workspace,

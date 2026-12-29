@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, signed, soak_mark, strip, usage, working
+from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, signed, silent, soak_mark, strip, usage, working
 
 SAMPLE = pathlib.Path(__file__).resolve().parents[2] / 'adapters/claude-contract/tests/samples/claude-tasks.json'
 
@@ -1010,7 +1010,7 @@ class Sdk(Harness):
             if ev.get('type') == 'control_request':
                 req = ev['request']
                 if req.get('subtype') == 'initialize':
-                    if self.cwd.endswith('#silent'):
+                    if silent(self.cwd):
                         continue  # never confirms in this workspace
                     if self.cwd.endswith('#refuse'):
                         self.emit({'type': 'control_response', 'response': {

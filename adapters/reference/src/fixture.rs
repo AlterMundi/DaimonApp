@@ -735,12 +735,15 @@ impl Fixture {
                 Self::emit(&AdapterEvent::GoalSynced { revision });
             }
             Request::Relocate { workspace } => {
-                if workspace.ends_with("#silent") {
-                    return;
-                }
-                if workspace.ends_with("#fail") {
+                let unmoved = if workspace.ends_with("#silent") {
+                    Some("the fixture did not confirm the move")
+                } else {
+                    let refused = workspace.ends_with("#fail");
+                    refused.then_some("fixture refused the move")
+                };
+                if let Some(reason) = unmoved {
                     Self::emit(&AdapterEvent::RelocateFailed {
-                        reason: "fixture refused the move".into(),
+                        reason: reason.into(),
                         workspace: Some(workspace),
                     });
                     return;

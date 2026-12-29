@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, CompactionSupport, ControllerOp, ControllerReply, HoldCondition, IdentityCheck,
-    ProbeResult, ProjectContext, Request, TurnInput,
+    AdapterEvent, CompactionSupport, ContractVersion, ControllerOp, ControllerReply, HoldCondition,
+    IdentityCheck, ProbeResult, ProjectContext, Request, TurnInput,
 };
 use daimon_core::engine::{ArbiterQuota, Paused, ProjectView};
 use daimon_core::ids::{
@@ -1466,6 +1466,7 @@ fn a_project_follows_its_parent() {
     moved(&mut s, &main);
     // Its worker is replaced at rest; the native session is still where it
     // was, and moves from there before it works.
+    rests(&mut s, &alpha, None);
     assert!(s.ended.contains(&alpha));
     s.exit(&alpha);
     let child = c("s#alpha");
@@ -1506,6 +1507,244 @@ fn a_project_follows_its_parent() {
     );
 }
 
+/// A project's conversation works where its parent is, or not at all: where
+/// its session did not follow, no turn runs in the old directory, and it is
+/// tried again as one that does not open. An adapter of an earlier release
+/// says nothing of a move that its harness did not confirm (`told`).
+#[test]
+fn a_project_that_did_not_follow_its_parent_serves_nothing() {
+    for told in [true, false] {
+        let (mut s, main) = arbiter(3);
+        s.say("s", "hello");
+        s.serve(&main, "hi");
+        ask(&mut s, 1, Some("alpha"), "one");
+        let alpha = up(&mut s, "alpha");
+        s.serve(&alpha, "ruled");
+        let there = || "/w/elsewhere".to_string();
+        let moves =
+            |r: &Request| matches!(r, Request::Relocate { workspace } if *workspace == there());
+        let t = s.t();
+        s.core.relocate(t, &c("s"), there()).unwrap();
+        s.drain();
+        s.event(&main, AdapterEvent::Relocated { workspace: there() });
+        s.exit(&alpha);
+        s.ended.clear();
+        s.sent.clear();
+        let asked = ask(&mut s, 2, Some("alpha"), "two");
+        for _ in 0..3 {
+            s.boot(&alpha);
+            assert!(s.take_request(&alpha, moves).is_some());
+            // The turn is asked for behind the move.
+            let (turn, _) = s.take_prepare(&alpha).expect("a prepare");
+            if told {
+                s.event(
+                    &alpha,
+                    AdapterEvent::RelocateFailed {
+                        reason: "the harness did not confirm the move".into(),
+                        workspace: Some(there()),
+                    },
+                );
+            }
+            s.event(&alpha, AdapterEvent::Prepared { turn });
+            let commits = |r: &Request| matches!(r, Request::Commit { .. });
+            assert!(s.take_request(&alpha, commits).is_none(), "told: {told}");
+            let drops = |r: &Request| matches!(r, Request::Interrupt { .. });
+            assert!(s.take_request(&alpha, drops).is_some());
+            assert_eq!(s.outcome_of(&asked), "queued");
+            assert_eq!(s.core.workspace(&c("s#alpha")).as_deref(), Some("/w/s"));
+            // Its worker is replaced as any other: on its adapter's word.
+            until_asked(&mut s, &alpha);
+            assert!(s.ended.is_empty());
+            s.event(&alpha, AdapterEvent::Rests { runs: None });
+            assert!(s.ended.contains(&alpha));
+            s.ended.clear();
+            s.started.clear();
+            s.exit(&alpha);
+            while s.started.is_empty() {
+                s.advance(1_000);
+            }
+        }
+        // Said once, with the way out that there is.
+        let notices = posts(&s, DeliveryKind::Notice);
+        let shut: Vec<_> = (notices.iter())
+            .filter(|n| {
+                n.contains("does not open") && n.contains("could not follow to /w/elsewhere")
+            })
+            .collect();
+        assert_eq!(shut.len(), 1, "{notices:?}");
+        s.boot(&alpha);
+        assert!(s.take_request(&alpha, moves).is_some());
+        s.event(&alpha, AdapterEvent::Relocated { workspace: there() });
+        assert_eq!(s.core.workspace(&c("s#alpha")), Some(there()));
+        s.serve(&alpha, "ruled again");
+        let again = posts(&s, DeliveryKind::Notice);
+        assert!(
+            again.iter().any(|n| n.contains("is open again")),
+            "{again:?}"
+        );
+    }
+}
+
+/// Nor does one that was being opened as its parent moved: it opened where
+/// that one was.
+#[test]
+fn a_project_opened_during_its_parents_move_follows_too() {
+    let (mut s, main) = arbiter(3);
+    let t = s.t();
+    s.core.relocate(t, &c("s"), "/w/elsewhere".into()).unwrap();
+    s.drain();
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = view(&s, "alpha").session.unwrap();
+    s.describe(&alpha);
+    let workspace = "/w/elsewhere".to_string();
+    s.event(&main, AdapterEvent::Relocated { workspace });
+    assert_eq!(s.core.workspace(&c("s#alpha")).as_deref(), Some("/w/s"));
+}
+
+fn asked_rest(s: &mut Sim, sid: &SessionId) -> bool {
+    let asked = s.take_request(sid, |r| matches!(r, Request::Rest));
+    asked.is_some()
+}
+
+fn until_asked(s: &mut Sim, sid: &SessionId) {
+    for _ in 0..600 {
+        if asked_rest(s, sid) {
+            return;
+        }
+        s.advance(1_000);
+    }
+    panic!("{sid} was not asked whether it rests");
+}
+
+/// The conversation is in another directory: its project's session, open, is
+/// to follow.
+fn elsewhere(s: &mut Sim, main: &SessionId) {
+    let workspace = "/w/elsewhere".to_string();
+    let t = s.t();
+    s.core.check_relocate(&c("s")).unwrap();
+    s.core.relocate(t, &c("s"), workspace.clone()).unwrap();
+    s.drain();
+    s.event(main, AdapterEvent::Relocated { workspace });
+}
+
+/// The third review of the move: a terminal of which the core has no list. Its
+/// parent moves, and the project's harness is not ended for it; what is asked
+/// waits where it is seen, and it follows once, after the terminal.
+#[test]
+fn a_project_that_runs_what_only_its_adapter_knows_follows_after_it() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    elsewhere(&mut s, &main);
+    assert!(!s.ended.contains(&alpha), "ended on no word");
+    let asked = ask(&mut s, 2, Some("alpha"), "two");
+    for _ in 0..20 {
+        rests(&mut s, &alpha, Some("background work: sleep 600"));
+        assert!(!s.ended.contains(&alpha), "its terminal was cut");
+        assert!(s.take_prepare(&alpha).is_none(), "it works where it was");
+        assert_eq!(s.outcome_of(&asked), "queued");
+        let waits = view(&s, "alpha").waits_for.unwrap();
+        assert!(waits.contains("sleep 600"), "{waits}");
+        assert!(index(&mut s, &main).contains("sleep 600"));
+        s.advance(5_000);
+    }
+    rests(&mut s, &alpha, None);
+    assert_eq!(s.ended.iter().filter(|e| **e == alpha).count(), 1);
+    s.exit(&alpha);
+    s.boot(&alpha);
+    let workspace = "/w/elsewhere".to_string();
+    s.event(&alpha, AdapterEvent::Relocated { workspace });
+    s.serve(&alpha, "ruled there");
+    assert!(!asked_rest(&mut s, &alpha), "it is to be replaced again");
+}
+
+/// One that never says whether it rests, and one from before the question
+/// (1.27): it is not ended, at no retry either, and that is seen, in the
+/// conversation and as a session that does not open.
+#[test]
+fn a_project_whose_adapter_says_nothing_is_not_ended_and_is_seen() {
+    for minor in [30, 26] {
+        let (mut s, main) = arbiter(3);
+        s.contract = ContractVersion { major: 1, minor };
+        s.say("s", "hello");
+        s.serve(&main, "hi");
+        ask(&mut s, 1, Some("alpha"), "one");
+        let alpha = up(&mut s, "alpha");
+        s.serve(&alpha, "ruled");
+        elsewhere(&mut s, &main);
+        let asked = ask(&mut s, 2, Some("alpha"), "two");
+        for _ in 0..240 {
+            s.advance(30_000);
+        }
+        assert!(!s.ended.contains(&alpha), "ended on no word");
+        assert!(s.take_prepare(&alpha).is_none(), "it works where it was");
+        assert_eq!(s.outcome_of(&asked), "queued");
+        assert_eq!(asked_rest(&mut s, &alpha), minor == 30);
+        let seen = view(&s, "alpha");
+        let waits = seen.waits_for.unwrap();
+        assert!(
+            waits.contains("does not say") && waits.contains("so far"),
+            "{waits}"
+        );
+        assert!(seen.failed_opens >= 3, "no alert: {}", seen.failed_opens);
+        let notices = posts(&s, DeliveryKind::Notice);
+        let told = notices.iter().filter(|n| n.contains("does not say"));
+        assert_eq!(told.count(), 1, "{notices:?}");
+        // Its late word counts, and so does an adapter that ends by itself.
+        if minor == 30 {
+            s.event(&alpha, AdapterEvent::Rests { runs: None });
+            assert!(s.ended.contains(&alpha));
+        }
+        s.exit(&alpha);
+        s.contract.minor = 30;
+        s.boot(&alpha);
+        let workspace = "/w/elsewhere".to_string();
+        s.event(&alpha, AdapterEvent::Relocated { workspace });
+        s.serve(&alpha, "ruled there");
+        assert_eq!(view(&s, "alpha").failed_opens, 0);
+    }
+}
+
+/// Nor is one ended at the retry of a move that failed, while it runs
+/// something.
+#[test]
+fn a_retry_of_a_projects_move_cuts_nothing() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    elsewhere(&mut s, &main);
+    rests(&mut s, &alpha, None);
+    s.exit(&alpha);
+    s.ended.clear();
+    ask(&mut s, 2, Some("alpha"), "two");
+    s.boot(&alpha);
+    s.event(
+        &alpha,
+        AdapterEvent::RelocateFailed {
+            reason: "a move would end what still runs: sleep 600".into(),
+            workspace: Some("/w/elsewhere".into()),
+        },
+    );
+    let (turn, _) = s.take_prepare(&alpha).expect("a prepare");
+    s.event(&alpha, AdapterEvent::Prepared { turn });
+    let mut heard = 0;
+    for _ in 0..600 {
+        s.advance(1_000);
+        if asked_rest(&mut s, &alpha) {
+            heard += 1;
+            let runs = Some("background work: sleep 600".to_string());
+            s.event(&alpha, AdapterEvent::Rests { runs });
+        }
+        assert!(!s.ended.contains(&alpha), "its terminal was cut");
+    }
+    assert!(heard > 3, "asked {heard} times");
+    until_asked(&mut s, &alpha);
+    s.event(&alpha, AdapterEvent::Rests { runs: None });
+    assert!(s.ended.contains(&alpha));
+}
+
 /// A model or an effort that a person chose is the projects' too: each worker
 /// is replaced once it is at rest.
 #[test]
@@ -1520,9 +1759,13 @@ fn a_restart_at_rest_is_of_the_projects_too() {
     let t = s.t();
     s.core.restart_at_rest(t, &c("s")).unwrap();
     s.drain();
+    assert!(s.ended.is_empty(), "ended before its adapter said anything");
+    rests(&mut s, &main, None);
+    rests(&mut s, &alpha, None);
     assert!(s.ended.contains(&main) && s.ended.contains(&alpha));
     assert!(!s.ended.contains(&beta), "its turn runs");
     s.complete(&beta, &turn, "ruled");
+    rests(&mut s, &beta, None);
     assert!(s.ended.contains(&beta));
 }
 

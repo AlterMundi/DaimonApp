@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, mark, parse, signed, soak_mark, strip, usage, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, signed, silent, soak_mark, strip, usage, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -256,7 +256,7 @@ class AppServer:
                 self.ok(msg, {'thread': {'id': self.thread['id']}, 'cwd': self.cwd, 'model': 'fixture'})
             elif method == 'thread/resume':
                 cwd = p.get('cwd') or ''
-                if cwd.endswith('#silent'):
+                if silent(cwd):
                     continue
                 if cwd.endswith('#fail'):
                     self.fail(msg, 'cannot resume in that directory')
@@ -271,17 +271,25 @@ class AppServer:
                 if not t:
                     self.fail(msg, f"no rollout found for thread id {p['threadId']}", code=-32600)
                     continue
+                # One that is open here already stays where it is, as in Codex.
+                at = self.cwd if self.thread and self.thread['id'] == t['id'] else None
                 refused = self.configure(p)
                 if refused:
                     self.fail(msg, refused)
                     continue
                 self.thread = t
-                self.thread['cwd'] = self.cwd
+                self.thread['cwd'] = self.cwd = at or self.cwd
                 self.native = Native(self.state, t['id'], self.cwd)
                 self.native.record['identity'] = p.get('developerInstructions')
                 self.native.save()
                 self.save()
-                self.ok(msg, {'thread': {'id': t['id']}, 'cwd': self.cwd, 'model': 'fixture'})
+                said = {'cwd': self.cwd}
+                if (self.state / 'no-cwd').exists():  # a test fault: it does not say where
+                    said = {}
+                elif cwd.endswith('#gone'):  # it is elsewhere, and neither is there any more
+                    os.rmdir(cwd)
+                    said = {'cwd': f'{cwd}-before'}
+                self.ok(msg, {'thread': {'id': t['id']}, **said, 'model': 'fixture'})
             elif method == 'turn/start':
                 # What the model is told (`told`): the first instructions stay
                 # on a resume, and a context is added when it changed.

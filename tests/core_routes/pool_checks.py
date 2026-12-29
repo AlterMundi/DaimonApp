@@ -322,6 +322,37 @@ def worker_dies(p):
                 os.kill(pid, signal.SIGKILL)
 
 
+def dies_in_a_move(another, p):
+    """A worker killed while its session moves to another directory leaves the
+    history there: the next one finds it, also where a seat that it left has a
+    copy."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    if another:
+        p.limit(p.pin(native), 600)
+    texts(w.run('t2', 'Second'))
+    there = p.root / 'there#silent'
+    there.mkdir()
+    before = p.prompts(p.pin(native), native)
+    places = p.seat(p.pin(native)) / 'projects'
+    move = {'op': 'relocate', 'workspace': str(there)}
+    w.send(move)
+
+    def left():
+        if w.wait('relocate_failed', 0.05):  # Claude was not idle yet
+            w.send(move)
+        return list(places.glob(f'*there-silent/{native}.jsonl'))
+    until('the history did not move', left, 20)
+    w.p.kill()
+    w.p.wait()
+    w = p.worker(native)
+    assert w.opened() == native
+    assert texts(w.run('t3', 'Third [fixture:reply=Served]')) == ['Served']
+    after = p.prompts(p.pin(native), native)
+    assert after[:len(before)] == before and 'Third' in after[-1], (before, after)
+
+
 def every_seat(p):
     """Two seats are out and nobody knew: the third one runs it."""
     w = p.worker()
@@ -1375,6 +1406,8 @@ CHECKS = [
     ('a trial of a server ends with a Stop and before the next Claude', trial_ends),
     ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
+    *[(f'a worker killed while its session moves to another directory loses no history{where}',
+       functools.partial(dies_in_a_move, bool(where))) for where in ('', ', on its second seat')],
     ('every seat is tried before the turn is refused', every_seat),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
@@ -1440,6 +1473,8 @@ def main():
     failed = 0
     for route in routes:
         for name, fn in CHECKS:
+            if os.environ.get('POOL_CHECK', '') not in name:
+                continue
             p = Pool(target, route, proactive=fn in EARLY)
             try:
                 fn(p)

@@ -1068,7 +1068,10 @@ pub enum Request {
         /// Goal.
         goal: GoalView,
     },
-    /// Move working state.
+    /// Move working state. Always answered, within the adapter's limit for a
+    /// start: [`AdapterEvent::Relocated`], or [`AdapterEvent::RelocateFailed`]
+    /// where the harness refused or did not confirm. What is asked after it is
+    /// taken after that answer.
     Relocate {
         /// New workspace.
         workspace: String,
@@ -1298,7 +1301,7 @@ pub enum AdapterEvent {
         /// Workspace.
         workspace: String,
     },
-    /// The relocation failed; nothing moved.
+    /// The relocation was refused, or not confirmed in time; nothing moved.
     RelocateFailed {
         /// Why.
         reason: String,

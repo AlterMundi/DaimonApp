@@ -89,6 +89,9 @@ impl Core {
         };
         self.saw_work(sid, &event);
         self.after_rest(sid, &event);
+        let failed = matches!(event, AdapterEvent::RelocateFailed { .. });
+        let link = self.links.get_mut(sid);
+        let unmoved = link.is_some_and(|l| std::mem::replace(&mut l.unmoved, failed));
         match event {
             AdapterEvent::Descriptor { descriptor } => self.on_descriptor(&session, descriptor),
             AdapterEvent::Opened {
@@ -132,13 +135,17 @@ impl Core {
                 }
                 self.follow_parent(&mut s);
                 let relocating = s.relocating_to.clone();
+                let conversation = s.conversation.clone();
                 self.put_session(s);
                 self.emit(EventKind::SessionState {
                     session: sid.clone(),
                     state: "open".into(),
                 });
-                self.failures.remove(sid);
-                self.open_again(sid);
+                // One that is to follow its parent serves only once it did.
+                if relocating.is_none() || !self.state.is_child(&conversation) {
+                    self.failures.remove(sid);
+                    self.open_again(sid);
+                }
                 // Before the session serves: what this worker reports as lost
                 // ran in an earlier one, and ends nothing here.
                 self.apply_recovered(sid, recovered);
@@ -171,7 +178,14 @@ impl Core {
                     link.alone = true;
                     self.left.remove(sid);
                 }
-                // One that opened and then said so has its turn's own end.
+                // One that opened and then said so has its turn's own end,
+                // but where it says it after a move: that one is open no more.
+                if unmoved
+                    && let Some(link) = self.links.get_mut(sid)
+                    && std::mem::take(&mut link.opened)
+                {
+                    self.arm_resume(&session.conversation);
+                }
                 let opened = self.link(sid).opened;
                 if gone && (self.history_gone(sid) || opened) {
                     return;
@@ -273,13 +287,12 @@ impl Core {
             } => self.on_continuation_request(sid, request, goal_revision),
             AdapterEvent::GoalSynced { .. } => {}
             AdapterEvent::Relocated { workspace } => self.on_relocated(sid, workspace),
-            AdapterEvent::RelocateFailed { workspace, .. } => {
-                // Not settled: the conversation keeps its workspace (F9).
-                if let Some(mut s) = self.state.sessions.get(sid).cloned()
-                    && workspace.is_none_or(|w| s.relocating_to.as_ref() == Some(&w))
-                {
-                    s.relocating_to = None;
-                    self.put_session(s);
+            AdapterEvent::RelocateFailed { workspace, reason } => {
+                if workspace.is_none_or(|w| session.relocating_to.as_ref() == Some(&w)) {
+                    if let Some(link) = self.links.get_mut(sid) {
+                        link.not_moved = Some(reason.clone());
+                    }
+                    self.not_moved(session, &reason);
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
@@ -501,6 +514,11 @@ impl Core {
         if t.state != TurnState::Preparing || &t.session != sid {
             return;
         }
+        // An adapter takes its requests in order: whatever became of a move
+        // asked before this turn, it said it before this.
+        let placed = self.in_place(sid);
+        let fenced = (self.state.sessions.get(sid))
+            .is_some_and(|s| matches!(s.state, SessionState::Fenced { .. }));
         // A stop, a hold or an interrupt requested before the adapter
         // prepared: nothing is committed. The turn is withdrawn (its originals
         // are proven unsent and wait) and the adapter drops what it prepared.
@@ -519,12 +537,15 @@ impl Core {
             crate::model::TurnKind::Originals => false,
         };
         if stopped
+            || fenced
+            || !placed
             || stale_goal
             || t.interrupt_requested.is_some()
             || self.held(&t.conversation, sid)
         {
             self.finish_withdrawn(&t);
             self.send(sid, Request::Interrupt { turn: turn.clone() });
+            self.move_unanswered(sid);
             return;
         }
         // A continuation goes only to the goal it was decided for, as it is
@@ -1633,7 +1654,7 @@ impl Core {
     /// The session did not open, once more. It is tried again with a new
     /// worker, later each time, and its human is told once, from the second
     /// time on (#1665), until one opens ([`Self::open_again`]).
-    fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
+    pub(crate) fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
         self.did_not_open_told(sid, reason, 2);
     }
 
@@ -1653,7 +1674,11 @@ impl Core {
             && !c.told_closed
             && let ways = project(&c.id).map_or_else(
                 || "what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session.".into(),
-                |p| format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only."),
+                |p| if self.restarts.contains_key(sid) {
+                    "what is asked about it waits, and I keep asking. Nothing ends that harness by itself.".into()
+                } else {
+                    format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only.")
+                },
             )
             && self.notice_home(
                 &c.id,
@@ -1668,7 +1693,7 @@ impl Core {
     }
 
     /// A session opened: whoever was told that it does not is told so, once.
-    fn open_again(&mut self, sid: &SessionId) {
+    pub(crate) fn open_again(&mut self, sid: &SessionId) {
         let Some(s) = self.state.sessions.get(sid) else {
             return;
         };
@@ -1727,10 +1752,15 @@ impl Core {
         if let Some(f) = self.failures.get_mut(sid) {
             f.retry_at = None;
         }
-        if self.links.contains_key(sid) {
-            self.end_worker(sid);
-        } else {
-            self.start_worker(sid);
+        match self.links.get(sid) {
+            // Its harness may run something: it ends as any other that is
+            // replaced, at rest.
+            Some(link) if link.opened => {
+                self.restarts.entry(sid.clone()).or_insert(true);
+            }
+            // It was given nothing.
+            Some(_) => self.end_worker(sid),
+            None => self.start_worker(sid),
         }
     }
 
@@ -1753,11 +1783,16 @@ impl Core {
 
     /// The worker of a session is gone. `restart`: start another.
     pub(crate) fn worker_gone(&mut self, sid: &SessionId, restart: bool) {
-        let replaced = self.restarts.remove(sid);
+        let replaced = self.restarts.remove(sid).is_some();
         let link = self.links.remove(sid).unwrap_or_default();
-        let Some(session) = self.state.sessions.get(sid).cloned() else {
+        let Some(mut session) = self.state.sessions.get(sid).cloned() else {
             return;
         };
+        // The move it was asked for went with it: the next one opens where
+        // the session last was.
+        if link.opened && session.relocating_to.take().is_some() {
+            self.put_session(session.clone());
+        }
         let resumable = link.caps().resume;
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {

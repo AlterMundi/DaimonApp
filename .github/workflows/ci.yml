@@ -1384,6 +1384,9 @@ jobs:
       - name: A Stop reaches the turns that nobody gave, on the routes that serve topics
         if: matrix.part == 'stop-pool'
         run: python3 -B tests/core_routes/stop_own_turn.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: A move, a model or an effort ends no harness that still runs something
+        if: matrix.part == 'stop-pool'
+        run: python3 -B tests/core_routes/cuts_nothing.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
       - name: The end of a subagent's command goes to that subagent (#1951)
         if: matrix.part == 'stop-pool'
         run: python3 -B tests/core_routes/subagent_command.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter

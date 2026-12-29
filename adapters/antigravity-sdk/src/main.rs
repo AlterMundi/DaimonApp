@@ -33,7 +33,7 @@ mod ua;
 
 use std::sync::Arc;
 
-use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture, Runs};
+use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture, Runs, Unmoved};
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, CompactionSupport, InterruptSupport, NativeGoal,
 };
@@ -139,7 +139,7 @@ impl Backend for AgySdk {
     fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
         self.0.answer_tool(token, refuse);
     }
-    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), Unmoved> {
         self.0.relocate(kit, workspace)
     }
     fn shutdown(&mut self, _kit: &mut Kit) {

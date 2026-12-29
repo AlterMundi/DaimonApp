@@ -64,35 +64,101 @@ fn f14_consultation_returning_before_its_turn_ends() {
     assert_eq!(s.original(&ask).answers, 1);
 }
 
-/// F8: the failure of an older relocation never cancels a newer one
-/// (contract 1.1 names the refused workspace).
+/// F8: one move at a time, for the answer to one of two would leave it
+/// unknown where the session is. What says another place answers nothing.
 #[test]
-fn f8_older_relocation_failure_keeps_the_newer() {
+fn f8_a_move_waits_for_the_answer_to_the_one_before() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
-    let t = s.t();
-    s.core.relocate(t, &c("c1"), "/w/a".into()).unwrap();
-    let t = s.t();
-    s.core.relocate(t, &c("c1"), "/w/b".into()).unwrap();
-    s.drain();
-    s.event(
+    let cd = |s: &mut Sim, to: &str| {
+        let t = s.t();
+        let done = s.core.relocate(t, &c("c1"), to.into());
+        s.drain();
+        done.map_err(|e| e.to_string())
+    };
+    let moving = |s: &Sim| s.obs().conversations[0].relocating_to.clone();
+    cd(&mut s, "/w/a").unwrap();
+    let refused = cd(&mut s, "/w/b").unwrap_err();
+    assert!(
+        refused.contains("asked to move to /w/a and has not answered yet"),
+        "{refused}"
+    );
+    assert!(s.core.check_relocate(&c("c1")).is_err());
+    let failed = |of: &str| AdapterEvent::RelocateFailed {
+        reason: "refused".into(),
+        workspace: Some(of.into()),
+    };
+    s.event(&sid, failed("/w/b"));
+    assert_eq!(moving(&s).as_deref(), Some("/w/a"));
+    s.event(&sid, failed("/w/a"));
+    cd(&mut s, "/w/b").unwrap();
+    // The worker that was asked goes, and the move with it.
+    s.exit(&sid);
+    assert_eq!(moving(&s), None);
+    // With none up it is only written down: the last one counts.
+    cd(&mut s, "/w/c").unwrap();
+    cd(&mut s, "/w/d").unwrap();
+    s.boot(&sid);
+    let asked = s.take_request(
         &sid,
-        AdapterEvent::RelocateFailed {
-            reason: "refused".into(),
-            workspace: Some("/w/a".into()),
-        },
+        |r| matches!(r, Request::Relocate { workspace } if workspace == "/w/d"),
     );
-    assert_eq!(
-        s.obs().conversations[0].relocating_to.as_deref(),
-        Some("/w/b")
-    );
-    s.event(
-        &sid,
-        AdapterEvent::Relocated {
-            workspace: "/w/b".into(),
-        },
-    );
-    assert_eq!(s.obs().conversations[0].workspace, "/w/b");
+    assert!(asked.is_some());
+    let workspace = "/w/d".into();
+    s.event(&sid, AdapterEvent::Relocated { workspace });
+    assert_eq!(s.obs().conversations[0].workspace, "/w/d");
+}
+
+/// F9: a move that did not happen leaves the conversation where it was, and
+/// it serves there. One whose session is not there either serves nothing until
+/// it opens again.
+#[test]
+fn f9_a_failed_relocation_leaves_the_conversation_where_it_was() {
+    for (lost, gone) in [(false, false), (true, false), (true, true)] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "before");
+        s.serve(&sid, "it ran");
+        let t = s.t();
+        s.core.relocate(t, &c("c1"), "/w/a".into()).unwrap();
+        let hello = s.say("c1", "hello");
+        s.event(
+            &sid,
+            AdapterEvent::RelocateFailed {
+                reason: "the harness did not confirm the move".into(),
+                workspace: Some("/w/a".into()),
+            },
+        );
+        let seen = s.obs().conversations.remove(0);
+        assert_eq!(
+            (seen.workspace.as_str(), seen.relocating_to),
+            ("/w/c1", None)
+        );
+        if lost {
+            s.event(
+                &sid,
+                AdapterEvent::OpenFailed {
+                    reason: "nor open again where it was".into(),
+                    ended: gone,
+                    account: false,
+                    gone,
+                    waits: false,
+                },
+            );
+            assert_eq!(s.core.sessions(&c("c1")).unwrap()[0].state, "fenced");
+            let (turn, _) = s.take_prepare(&sid).expect("a prepare");
+            s.event(&sid, AdapterEvent::Prepared { turn });
+            let commits = |r: &Request| matches!(r, Request::Commit { .. });
+            assert!(s.take_request(&sid, commits).is_none());
+            assert_eq!(s.outcome_of(&hello), "queued");
+            s.advance(1_000);
+            assert!(s.ended.contains(&sid));
+            s.exit(&sid);
+            s.boot(&sid);
+        }
+        s.serve(&sid, "here");
+        assert_eq!(s.outcome_of(&hello), "settled");
+    }
 }
 
 /// J2 `expired_permits` / F11: a refused identity binding fences the
