@@ -743,3 +743,19 @@ fn the_project_and_revision_come_from_the_workspace_checkout() {
     assert!(!text.contains("MARK"), "{text}");
     assert!(!text.contains("token"), "{text}");
 }
+
+/// Only a refusal is told, with what is known of how often.
+#[test]
+fn a_refusal_is_told_and_no_more_than_that() {
+    assert_eq!(refused(0, 0), None);
+    let said = |now, before| refused(now, before).unwrap();
+    assert!(said(1, 0).contains("refused, once, what"));
+    assert!(said(2, 0).contains("refused, 2 times, what"));
+    assert!(said(0, 1).contains("refused, at least once, what"));
+    assert!(said(1, 2).contains("refused, at least 3 times, what"));
+    for text in [said(1, 0), said(0, 2)] {
+        assert!(text.contains("is not a further request"), "{text}");
+        assert!(!text.contains("nobody"), "{text}");
+        assert!(text.ends_with("]\n\n"), "{text}");
+    }
+}

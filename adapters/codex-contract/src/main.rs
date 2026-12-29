@@ -1208,6 +1208,11 @@ impl Backend for Codex {
         "codex"
     }
 
+    /// Seen with Codex 0.177.4, for quota and for a model at capacity.
+    fn keeps_refused(&self) -> bool {
+        true
+    }
+
     /// A steer's user item is the moment the model reads it.
     fn reports_steer_reads(&self) -> bool {
         true

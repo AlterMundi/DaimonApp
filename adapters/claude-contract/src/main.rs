@@ -291,6 +291,11 @@ impl Backend for Claude {
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.0.revive(kit)
     }
+    /// The next request to the model has it, on any seat.
+    fn keeps_refused(&self) -> bool {
+        true
+    }
+
     fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
         self.0.elsewhere(kit)
     }
