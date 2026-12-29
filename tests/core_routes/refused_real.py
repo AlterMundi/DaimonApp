@@ -73,7 +73,7 @@ class Answers(Model):
         if 'count_tokens' in self.path:
             return self.out('application/json', b'{"input_tokens":10}')
         Answers.count += 1
-        return self.says(body, Answers.count, *text(f'Answer number {Answers.count}'))
+        return self.says(body, Answers.count, text(f'Answer number {Answers.count}'))
 
     def relay(self, raw):
         """To the provider and back, as it comes."""

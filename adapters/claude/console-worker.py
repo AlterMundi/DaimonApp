@@ -119,6 +119,8 @@ QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 # The refusal names a clock time, and a weekly reset more than a day away
 # also names its date: "resets Dec 7, 1am (UTC)".
 QUOTA_RESET = r"resets (?:([A-Z][a-z]{2}) ([1-9]|[12][0-9]|3[01]), )?(1[0-2]|[1-9])(?::([0-5][0-9]))?(am|pm) \(UTC\)"
+# The seat proxy's own cap of a body's requests a day (`over_the_cap`): no limit of the plan.
+PROXY_CAP = re.compile(r"daily_request_cap: .* It starts again at (\d{4}-\d\d-\d\d) 00:00 UTC\.$")
 QUOTA_TEXT = re.compile(r"^You've hit your (5-hour|weekly) limit · " + QUOTA_RESET + "$")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 # The same historical context the SDK worker gives a quota continuation.
@@ -1249,6 +1251,8 @@ def quota_notice(limit):
         # People read Argentina's time (UTC-3); the machines keep UTC.
         local = datetime.fromtimestamp(reset, timezone(timedelta(hours=-3)))
         when = " hasta las " + local.strftime("%H:%M") + " (hora de Argentina)"
+    if not limit.get("window"):  # Not named: it may be no limit of the account.
+        return f"Claude no recibe más pedidos{when}: se llegó a un límite. Tu mensaje quedó recibido: sigo cuando se libere."
     return (f"Esta cuenta llegó a su límite de uso{when}. Tu mensaje quedó recibido: "
             "sigo con otra cuenta o cuando se libere el límite.")
 
@@ -2976,7 +2980,8 @@ def subscription_limit(row, native):
         return typed
     matched = QUOTA_NOTICE.fullmatch(text_of(row).strip())
     if matched is None:
-        return {}
+        own = PROXY_CAP.search(text_of(row))
+        return {"resets_at": int(datetime.fromisoformat(own[1] + "T00:00+00:00").timestamp())} if own else {}
     limit = {"window": "five_hour" if matched.group(1) == "5-hour" else "seven_day"}
     try:
         observed = datetime.fromisoformat(row.get("timestamp", "").replace("Z", "+00:00"))

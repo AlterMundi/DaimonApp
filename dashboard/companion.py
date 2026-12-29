@@ -50,7 +50,11 @@ def permitted(method, path, scope='interaction_only', artifact_access=False, ale
         return method == 'GET' and scope in ('interaction_only', 'monitor_readonly')
     if topic := re.fullmatch(r'/api/gateway/v1/topics/([a-f0-9]{24})/(?:history|events)', path):
         path = '/api/interaction/sessions/' + topic[1]
-    if path == '/api/gateway/v1/stream':
+    if re.fullmatch(r'/api/gateway/v1/stream/[0-9]+/files/[a-f0-9]{64}', path):
+        # file.read: the event's permission, and that of the daimon's files.
+        return (permitted(method, '/api/gateway/v1/stream', scope, artifact_access)
+            and permitted(method, '/api/interaction/artifacts', scope, artifact_access))
+    if path == '/api/gateway/v1/stream' or re.fullmatch(r'/api/gateway/v1/stream/[0-9]+/text', path):
         # stream.events reads the owner's originals, replies and statuses:
         # exactly the permission of original.list, and only for reading.
         return method == 'GET' and permitted('GET', '/api/interaction/inputs', scope, artifact_access, alerts_access,

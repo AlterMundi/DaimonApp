@@ -1338,6 +1338,7 @@ def select_call(pool, *, now=None, exclude=()):
     return result
 
 
+NEVER_MOVED = "never_moved"
 LEASE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9_-]{1,64}")
 
 def breaker_settings(pool):
@@ -1935,7 +1936,7 @@ def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, res
 
 
 
-def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, agents=0):
+def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, agents=0, stay=False):
     """The slot that serves one proxied session (seat proxy), pinned while usable.
 
     `key` is `<body>:<native session>`. A pinned slot keeps the session while it
@@ -1950,6 +1951,10 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
     With `guard` (the pool breaker), a held session is refused, and a session
     the loop guard judged stuck (see `runaway`) is refused instead of being
     moved to another slot.
+
+    With `stay` (the caller asked never to be moved) a pinned session is served
+    by its slot or refused with FAILOVER_REFUSED `never_moved`, also for this
+    request only. That is the caller's wish and no fault: it opens no alert.
 
     Floating floor: a usable pinned slot whose projected headroom (the next
     PROXY_HORIZON_MINUTES, scaled by the session's running `agents`) is at or
@@ -1968,12 +1973,19 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
     with Transaction(pool) as db:
         candidates, resets = ranked(db, pool, now, exclude=refused)
         candidates = [a for a in candidates if a["configurationDirectory"] is not None]
+        # Those that just refused this request come back too.
+        resets += [reset for email, reset in db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,))
+                   if email in refused]
+        none = {"reason": "claude_subscription_pool_unavailable", **({"resetsAt": min(resets)} if resets else {})}
         pinned = db.execute("SELECT email FROM leases WHERE key=?", (key,)).fetchone()
+        if stay and pinned and (pinned[0] in passing or all(a["email"] != pinned[0] for a in candidates)):
+            limited = db.execute("SELECT resets FROM limits WHERE email=? AND resets>?", (pinned[0], now)).fetchone()
+            return {"reason": FAILOVER_REFUSED, "refused": NEVER_MOVED, **({"resetsAt": limited[0]} if limited else {})}
         if pinned and pinned[0] in passing and any(a["email"] == pinned[0] for a in candidates):
             # The pinned slot is still the session's slot; only this request goes elsewhere.
             others = [a for a in candidates if a["email"] not in passing]
             if not others:
-                return {"reason": "claude_subscription_pool_unavailable"}
+                return none
             return {"slot": others[0]["slot"], "configurationDirectory": others[0]["configurationDirectory"],
                     "moved": False, "temporary": True}
         candidates = [a for a in candidates if a["email"] not in passing]
@@ -1993,7 +2005,7 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
                                    dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
                                    .get(pinned[0]))
         kind, detail = ("limit", {}) if moved else (None, {})
-        if account is not None and not automatic:
+        if account is not None and not automatic and not stay:
             floating = float_move(db, account["email"], candidates, now, minutes=PROXY_HORIZON_MINUTES,
                                   agents=agents, per_slot=per_slot)
             if floating is not None:
@@ -2008,10 +2020,7 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
                 load(db, a["email"], now) >= per_slot, order[a["email"]]))
         floor_watch(db, pool, now)
         if account is None:
-            result = {"reason": "claude_subscription_pool_unavailable"}
-            if resets:
-                result["resetsAt"] = min(resets)
-            return result
+            return none
         db.execute("""INSERT INTO leases VALUES(?,?,?) ON CONFLICT(key)
                       DO UPDATE SET email=excluded.email, last=excluded.last""", (key, account["email"], now))
         db.execute("DELETE FROM leases WHERE last<?", (now - 30 * 86400,))

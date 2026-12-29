@@ -2142,9 +2142,13 @@ worker.main(sys.argv[3])
             self.assertFalse(console.console_notice({"forward": {**profile["forward"], "gateway": str(base / "missing")}},
                                                     "x", "text"))
             reset = int(datetime(2026, 1, 2, 0, 50, tzinfo=timezone.utc).timestamp())
-            self.assertIn("hasta las 21:50 (hora de Argentina)", console.quota_notice({"resets_at": reset}))
+            self.assertIn("hasta las 21:50 (hora de Argentina)", console.quota_notice({"window": "five_hour", "resets_at": reset}))
             self.assertNotIn("hasta", console.quota_notice({}))
-            for text in (console.LEASE_NOTICE, console.quota_notice({"resets_at": reset})):
+            # A limit with no name may be another than the account's.
+            unnamed = console.quota_notice({"resets_at": reset})
+            self.assertIn("hasta las 21:50 (hora de Argentina)", unnamed)
+            self.assertNotRegex(unnamed, "cuenta|límite de uso")
+            for text in (console.LEASE_NOTICE, unnamed, console.quota_notice({"window": "five_hour"})):
                 self.assertNotRegex(text, r"lease|quota|inputId|[0-9a-f]{8}-")
             waits = console.turn_wait_log(base)
             waits({"event": "lease_wait_start", "inputId": "i", "holder": "63"})
@@ -3897,6 +3901,13 @@ class QuotaRootCause(unittest.TestCase):
             {"type": "text", "text": "You've hit your weekly limit · resets Jan 2, 3:30pm (UTC)"}]})
         self.assertEqual(console.native_quota_limit(wrapped, now=late)["resets_at"],
                          int(datetime(2027, 1, 2, 15, 30, tzinfo=timezone.utc).timestamp()))
+        # The seat proxy's own cap, as Claude Code 2.1.354 records it: its reset, and no window of the plan.
+        own = dict(row, message={"model": "<synthetic>", "content": [{"type": "text", "text":
+            "API Error: Server is temporarily limiting requests (not your usage limit) · daily_request_cap: this body "
+            "used up the 5 requests a day that the owner of the seat proxy allows it. This is not a limit of the Claude "
+            "plan. It starts again at 2026-12-06 00:00 UTC."}]})
+        self.assertEqual(console.subscription_limit(own, "s"),
+                         {"resets_at": int(datetime(2026, 12, 6, tzinfo=timezone.utc).timestamp())})
         # The undated forms keep their meaning.
         five = dict(row, message={"model": "<synthetic>", "content": [
             {"type": "text", "text": "You've hit your 5-hour limit · resets 9pm (UTC)"}]})
