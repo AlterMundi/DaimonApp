@@ -1514,7 +1514,7 @@ impl Sdk {
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
                     transcript::hook_stopped()
                 } else if v["is_error"] != true && v["subtype"] == "success" {
-                    End::Completed
+                    transcript::succeeded(v)
                 } else if self.interrupting {
                     End::Interrupted
                 } else if self.limited || v["api_error_status"] == 429 {

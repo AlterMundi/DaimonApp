@@ -415,6 +415,7 @@ class Sdk(Harness):
         self.consumed = []     # the uuids the running turn consumed
         self.said = ''         # the turn's last message
         self.late = 0
+        self.stops = {}
         self.latched = False
         self.queueing = False
         # What a Claude Code that cannot cancel its queue does (by workspace):
@@ -605,6 +606,8 @@ class Sdk(Harness):
 
     def before_answer(self, d, parts):
         self.late = float(d.get('late_result') or 0) / 1000.0
+        # Replies the provider's filter stopped, as the result counts them.
+        self.stops = {'safety_stops': int(d['safety_stops'])} if 'safety_stops' in d else {}
         if d.get('ask_tool'):
             parts = [f'{p} [tool {"ran" if self.allowed() else "denied"}]' for p in parts]
         if d.get('nested'):
@@ -942,7 +945,7 @@ class Sdk(Harness):
             self.notified(*self.early)
             self.early = None
         time.sleep(self.late)
-        self.result(subtype='success', is_error=False, result=self.said)
+        self.result(subtype='success', is_error=False, result=self.said, **self.stops)
 
     def get(self, timeout):
         """With `queue_steers`, what arrives during the turn stays queued."""

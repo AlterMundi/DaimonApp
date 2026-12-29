@@ -17,6 +17,19 @@ pub fn hook_stopped() -> End {
     })
 }
 
+/// How a turn ended whose result says success. With `safety_stops`, the
+/// provider's filter stopped a reply in it and Claude asked again by itself:
+/// what came may be a stub, and only this count tells.
+pub fn succeeded(result: &Value) -> End {
+    if result["safety_stops"].as_u64().unwrap_or(0) == 0 {
+        return End::Completed;
+    }
+    End::Incomplete(EarlyStop {
+        reason: EarlyStop::SAFETY_STOPS.into(),
+        ..EarlyStop::default()
+    })
+}
+
 /// The text of a message's content (a string or text blocks).
 pub fn text(content: &Value) -> String {
     match content {

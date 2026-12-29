@@ -862,6 +862,33 @@ def j20_subagent(route):
         e.close()
 
 
+# ---- J31: a reply the provider's filter stopped is told ----------------------
+FILTERED = '[The provider\'s filter stopped a reply earlier in this turn; this answer came after it and may be whole or incomplete.]'
+
+
+def j31_safety_stop(route):
+    """Claude ends such a turn with success and asks again by itself. The answer
+    is delivered, one notice tells the person, and the turn's document says it
+    to whoever reads the store; an ordinary answer has neither."""
+    e = entry(route)
+    try:
+        for n, (extra, told) in enumerate([(',safety_stops=1', True), (',safety_stops=0', False), ('', False)]):
+            u, _ = e.bot.send(*TOPIC, f'Question {n} [fixture:reply=Answer {n}{extra}]')
+            obs = tg_settled(e, u)
+            tid = e.telegram_original(obs, u)['obligation']['state']['turn']
+            with contextlib.closing(sqlite3.connect(f'file:{e.root}/state/core.sqlite?mode=ro', uri=True, timeout=10)) as db:
+                [doc] = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'turn' AND id = ?", (tid,))]
+                sent = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'delivery'")]
+            assert doc['state']['result']['result'] == 'completed', doc
+            assert doc.get('stopped_early') == ({'reason': 'safety_stops', 'can_continue': False} if told else None), doc
+            said = [(d['kind'], d['text']) for d in sent if d['turn'] == tid]
+            assert [t for k, t in said if k == 'answer'] == [f'Answer {n}'], said
+            assert [t for k, t in said if k == 'notice'] == [FILTERED] * told, said
+        e.wait('the notice shown', lambda _: shown(e, TOPIC, FILTERED))
+    finally:
+        e.close()
+
+
 # ---- J16: the deadline measures silence; nothing written is lost (#1680) -----
 def j16(route):
     def notices(text):
@@ -1218,6 +1245,7 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
+            cases.append((f'J31 {r}: a reply the filter stopped is told', lambda r=r: j31_safety_stop(r)))
             cases.append((f'J26 {r}: a message its account refuses is answered from another', lambda r=r: j26_other_seat(r)))
     for r in ('claude-sdk', 'claude-agent-sdk', 'agy-sdk'):
         if r in SELECTED:

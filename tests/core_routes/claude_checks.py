@@ -372,6 +372,19 @@ def hook_stop(w):
     assert 'remember 1 earlier' in got[0], got
 
 
+def safety_stopped(w):
+    """The provider's filter stopped a reply and Claude asked again by itself:
+    the turn completes, and the core is told. A count of zero, or none, is an
+    ordinary answer."""
+    w.opened()
+    told = {'reason': 'safety_stops', 'can_continue': False}
+    for n, (extra, want) in enumerate([('', None), (',safety_stops=0', None), (',safety_stops=1', told), ('', None)]):
+        w.send(*turn(f't{n}', f'Answer [fixture:reply=The answer{extra}]'))
+        out = w.wait('outcome', 10, turn=f't{n}')
+        assert out and out['result']['result'] == 'completed' and texts(out['result']) == ['The answer'], out
+        assert out.get('stopped_early') == want, f'{extra}: {out}'
+
+
 def late_result(w):
     """A goal's turn ends at its Stop hook. Its late result belongs to it,
     not to the next turn."""
@@ -546,6 +559,7 @@ CHECKS = [
     ('3 the answer in the result only, once', result_only, BOTH, {}),
     ('3 the final answer after an intermediate text, once', final_after_text, BOTH, {}),
     ('3 a turn that a tool hook ends stopped early', hook_stop, BOTH, {}),
+    ('3 a turn with a reply the filter stopped says so', safety_stopped, BOTH, {}),
     ('3 a late result stays with its turn', late_result, BOTH, {}),
     ('3 a continuation owns its answer', continuation, BOTH, {}),
     ('3 a repeated init leaves the running task listed', init_keeps_background, BOTH, {}),
