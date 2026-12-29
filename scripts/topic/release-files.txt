@@ -11,6 +11,7 @@ scripts/topic/topic-unfinished.py
 scripts/topic/claude-unfinished.py
 scripts/topic_acceptance.py
 scripts/continuity_close.py
+scripts/core_native_transcript.py
 scripts/v1_acceptance.py
 src/commands.rs
 docs/ecosystem-capability-catalog.md

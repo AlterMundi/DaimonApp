@@ -505,12 +505,38 @@ fn put<T: serde::Serialize>(
     Ok(())
 }
 
+/// The turns, the oldest first. The export orders its rows as text, where turn
+/// 10 comes before turn 4.
+fn turns_of(bundle: &Value) -> Vec<Map<String, Value>> {
+    let mut turns = table_rows(bundle, "turns");
+    turns.sort_by_key(|t| t.get("id").and_then(Value::as_i64));
+    turns
+}
+
+/// The native session that the conversation had last, with the harness that it
+/// ran on: `(harness, session)`, both from the one reference that the export
+/// gives as effective (`native_reference` in the old engine's `continuity.rs`).
+/// The harness of the last turn is not that of the session when the turn failed
+/// before it had one, and `sessions.codex_thread_id` is of Codex alone. None
+/// when the export gives none, or not both.
+fn effective(m1: &Value) -> Option<(&str, &str)> {
+    let effective = &m1["contract"]["native"]["effective"];
+    Some((
+        effective["harness"].as_str()?,
+        effective["session"].as_str()?,
+    ))
+}
+
 /// The continuity seed of the new native session: what the daimon was doing,
 /// from the conversation's history (C3).
-fn seed(bundle: &Value, inv: &Inventory, archived: &str) -> String {
-    let turns = table_rows(bundle, "turns");
+fn seed(bundle: &Value, inv: &Inventory, archived: Option<&str>) -> String {
+    let turns = turns_of(bundle);
+    let session = archived.map_or_else(
+        || "it names no native session of it".to_owned(),
+        |id| format!("its native session {id} is archived read-only"),
+    );
     let mut out = format!(
-        "Continuity seed: this conversation moved from the previous engine; its native session {archived} is archived read-only. {} earlier turns.",
+        "Continuity seed: this conversation moved from the previous engine; {session}. {} earlier turns.",
         turns.len()
     );
     for t in turns.iter().rev().take(6).rev() {
@@ -548,47 +574,39 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         .ok_or_else(|| BridgeError::Missing("sessions".into()))?;
     let local = session_row.get("id").and_then(Value::as_i64).unwrap_or(0);
     let conv = ConversationId::new(&target.conversation);
-    let turns = table_rows(m1, "turns");
-    let old_harness = turns
-        .iter()
-        .rev()
-        .find_map(|t| t.get("execution_harness").and_then(Value::as_str))
-        .or_else(|| session_row.get("selection_harness").and_then(Value::as_str))
-        .unwrap_or("previous-engine")
-        .to_string();
-    let old_native = session_row
-        .get("codex_thread_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let turns = turns_of(m1);
+    let previous = effective(m1);
     let mut docs = BTreeMap::new();
-    let archived = SessionId::new(format!("{}~archived-{local}", conv.0));
     let current = SessionId::new(format!("{}~seeded-{local}", conv.0));
-    put(
-        &mut docs,
-        "session",
-        &archived.0,
-        &Session {
-            id: archived.clone(),
-            conversation: conv.clone(),
-            harness: HarnessName::new(&old_harness),
-            native_session: old_native.clone(),
-            revision: 0,
-            state: SessionState::Archived,
-            seed: None,
-            harness_version: None,
-            identity: None,
-            external_writes: false,
-            relocating_to: None,
-            compacted: None,
-            transcript: None,
-            workspace: None,
-            bound_after: None,
-            restorations: Vec::new(),
-            not_restored: None,
-            guide: None,
-            lost: false,
-        },
-    )?;
+    if let Some((harness, native)) = previous {
+        let archived = SessionId::new(format!("{}~archived-{local}", conv.0));
+        put(
+            &mut docs,
+            "session",
+            &archived.0,
+            &Session {
+                id: archived.clone(),
+                conversation: conv.clone(),
+                harness: HarnessName::new(harness),
+                native_session: Some(native.to_owned()),
+                revision: 0,
+                state: SessionState::Archived,
+                seed: None,
+                harness_version: None,
+                identity: None,
+                external_writes: false,
+                relocating_to: None,
+                compacted: None,
+                transcript: None,
+                workspace: None,
+                bound_after: None,
+                restorations: Vec::new(),
+                not_restored: None,
+                guide: None,
+                lost: false,
+            },
+        )?;
+    }
     put(
         &mut docs,
         "session",
@@ -600,7 +618,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             native_session: None,
             revision: 1,
             state: SessionState::Opening,
-            seed: Some(seed(m1, &inv, old_native.as_deref().unwrap_or("(none)"))),
+            seed: Some(seed(m1, &inv, previous.map(|(_, native)| native))),
             harness_version: None,
             identity: None,
             external_writes: false,

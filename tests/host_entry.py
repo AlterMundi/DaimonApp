@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import sys
+import uuid
 
 # The harness of the old engine's own turns there, and its host configuration.
 HARNESS = 'codex'
@@ -57,13 +58,65 @@ OTHER = 'claude'
 def new_topics_on_other(text):
     """A gateway.toml whose owner gives new Topics the OTHER harness. The Gateway takes it with a worker of that harness, which gets no turn here."""
     assert text.count('[interaction]\n') == 1
-    never = f'[{json.dumps(sys.executable)}, "-c", "raise SystemExit(1)"]'
-    return text.replace('[interaction]\n', f'[interaction]\nnew_topic_harness = "{OTHER}"\n') + f'''
+    return other_worker(text.replace('[interaction]\n', f'[interaction]\nnew_topic_harness = "{OTHER}"\n'))
+
+
+def other_worker(text, *more):
+    """A gateway.toml with a worker of the OTHER harness, which gets no turn here; `more` arguments of its command."""
+    never = [sys.executable, '-c', 'raise SystemExit(1)']
+    return text + f'''
 [interaction.claude_foreground]
-worker_command = {never}
+worker_command = {json.dumps([*never, *more])}
 interaction_direct = true
 [interaction.claude_foreground.transport]
-command = {never}
+command = {json.dumps(never)}
 source = {{kind="body",being_ref="{BEING}",embodiment_id="{"b" * 8}-0000-4000-8000-000000000000"}}
 timeout_seconds = 5
 '''
+
+
+# What reads the goal of a session of OTHER, in the release of the Gateway.
+READER = 'adapters/claude/goal-read.py'
+# The model that its person chose for Topic 60, as the old engine keeps it for each harness.
+CHOSEN = {OTHER: "UPDATE sessions SET selection_harness='claude', selection_model='chosen-there' WHERE thread_id=60",
+          HARNESS: "UPDATE sessions SET model='chosen-there', reasoning_effort='low' WHERE thread_id=60"}
+
+
+def went_on(path, root, *asked_and_said, goal=None, apart=False):
+    """A session of OTHER went on after a copy of it was made under `root`, which is newer all the same. With a goal, and with `apart` the copy went on too."""
+    text = path.read_text()
+    copy = root / path.parent.name / path.name
+    line = lambda **more: json.dumps({'sessionId': path.stem, 'timestamp': '2026-12-28T11:00:00Z', **more}) + '\n'  # noqa: E731
+    pair = lambda asked, said: ''.join(line(type=role, message={'role': role, 'content': [{'type': 'text', 'text': words}]}) for role, words in (('user', asked), ('assistant', said)))  # noqa: E731
+    more = pair(*asked_and_said)
+    if goal:
+        more += line(type='attachment', uuid='g', attachment={'type': 'goal_status', 'sentinel': True, 'met': False, 'condition': goal})
+    private(path, text + more)
+    private(copy, text + (pair('And the hedge?', 'Cut.') if apart else ''))
+    os.utime(path, (1, 1))
+
+
+def goes_on_in_other(text, home, topics):
+    """A gateway.toml that has the next turn of these Topics in OTHER, whatever their last one ran on. Its worker has a profile, and its sessions no console."""
+    private(home / '.config/dm-claude-console/topics.json', {})
+    profile = private(home / 'owner/worker.json', {'model': 'of-the-worker', 'effort': 'medium', 'mcpServers': {}})
+    return other_worker(text, '--session-selection-v1', '--profile', profile) + ''.join(
+        f'[[interaction.targets]]\nname="Of{t}"\ntopic_id={t}\nharness="{OTHER}"\n' for t in topics)
+
+
+def last_turn(root, harness, own, thread, said):
+    """The transcript under `root` of the last session of a Topic in that harness, as the harness keeps it. `own` is its session in HARNESS.
+    (its native session, what the old engine's store has then: [(statement, arguments)])"""
+    asked, at = 'Remember the word tamarind', '2026-12-28T10:00:00Z'
+    if harness == HARNESS:
+        session, statements, path = own, [], root / f'2026/12/28/rollout-2026-12-28T10-00-00-{own}.jsonl'
+        lines = [{'type': 'response_item', 'timestamp': at, 'payload': {'type': 'message', 'role': role, 'content': [{'text': text}]}} for role, text in (('user', asked), ('assistant', said))]
+    else:
+        session = str(uuid.uuid4())
+        path = root / f'-topic-{thread}/{session}.jsonl'
+        statements = [("UPDATE turns SET execution_harness=?, native_thread_id=? WHERE session_id=(SELECT id FROM sessions WHERE thread_id=?)", (harness, session, thread)),
+                      ('UPDATE sessions SET codex_thread_id=NULL WHERE thread_id=?', (thread,))]
+        lines = [{'type': role, 'sessionId': session, 'timestamp': at, 'message': {'role': role, 'content': content}}
+                 for role, content in (('user', asked), ('assistant', [{'type': 'text', 'text': said}]))]
+    private(path, ''.join(json.dumps(line) + '\n' for line in lines))
+    return session, statements

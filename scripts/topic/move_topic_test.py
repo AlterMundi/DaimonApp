@@ -2,6 +2,7 @@
 The move itself is tests/core_journeys/j_topic_moves.py."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -14,9 +15,11 @@ from unittest import mock
 
 import move_topic
 import open_topic
-from move_topic import Memory, Moves, Stays
+from move_topic import Last, Memory, Moves, Stays
 
 KEY = '100:60'
+REPO = pathlib.Path(__file__).resolve().parents[2]
+NATIVE = 'a-session-that-no-process-names'  # `lives` looks for it in those of this host
 
 
 def done(code=0, out='', err=''):
@@ -221,7 +224,7 @@ class Which(unittest.TestCase):
         self.addCleanup(setattr, open_topic, 'STATE', state)
         (at / 'gateway.toml').write_text('[interaction]\nhuman_id = 7\nchat_id = 100\ntopic_id = 1\n[[interaction.arbiter_topics]]\ntopic_id = 2\n')
         with contextlib.closing(sqlite3.connect(at / 'old')) as db, db:
-            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id, status)')
+            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id, status, prompt, assistant_text, started_at, completed_at, native_thread_id, execution_harness)')
             db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?))", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
         self.at, moves = at, {'allow': [], 'stay': ['100:62'], 'models': {}, 'transcripts': {'claude': [str(at / 'claude')]}, 'sueno': '/s', 'writes': 'w', 'repairs': '100:9'}
         self.host = Host(at, {'moves': moves, 'gateway': str(at / 'gateway.toml'), 'old_store': str(at / 'old'), 'disk_gb': 0})
@@ -253,7 +256,7 @@ class Which(unittest.TestCase):
         self.assertEqual(self.measured, ['100:61', '100:60'], 'never the general, the arbiter, one that stays or one that is of the new core')
         self.assertEqual(self.host.given, ['100:61', '100:60'])
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute("INSERT INTO turns VALUES(5, 61, 'completed')")
+            db.execute("INSERT INTO turns(id, session_id, status) VALUES(5, 61, 'completed')")
         self.moves.measure = lambda *_: None
         self.moves.leave()
         self.assertEqual(self.host.given, ['100:60'], 'a turn since then: it has to be measured again')
@@ -289,7 +292,7 @@ class Which(unittest.TestCase):
         self.assertEqual(said, [1, 2, 3, None, 1, None], 'one that took too long would take as long again')
         # A turn of it at work refuses it at once, before what takes long; one of another Topic does not.
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute("INSERT INTO turns VALUES(5, 60, 'running'), (4, 60, 'completed')")
+            db.execute("INSERT INTO turns(id, session_id, status) VALUES(5, 60, 'running'), (4, 60, 'completed')")
         moves.goals = lambda key: self.fail(f'{key} was looked into')
         moves.measure(key, 'T')
         self.assertEqual(self.moves.verdict(key)['why'], 'PENDING: a turn of it has not ended in the old engine')
@@ -307,7 +310,7 @@ class Which(unittest.TestCase):
         self.moves.leave()  # it measures 60
         self.assertEqual(self.host.given, ['100:61', '100:60'])
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute("INSERT INTO turns VALUES(5, 60, 'running')")
+            db.execute("INSERT INTO turns(id, session_id, status) VALUES(5, 60, 'running')")
         said, flagged = [], self.host.flagged
         self.host.flagged = lambda what, *args: (said.append(args) if what == 'may-move' else None, flagged(what, *args))[1]
         self.host.entries = dict
@@ -335,7 +338,7 @@ class Which(unittest.TestCase):
         self.assertIsNone(self.moves.excluded('100:61'))
         self.assertIn('moves.stay', self.moves.excluded('100:62'))
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute("INSERT INTO turns VALUES(5, 61, 'completed')")
+            db.execute("INSERT INTO turns(id, session_id, status) VALUES(5, 61, 'completed')")
         self.assertIn('moves.only', self.moves.excluded('100:61'))
         self.moves.off = False
         self.moves.conf['only'] = []
@@ -366,7 +369,8 @@ class Which(unittest.TestCase):
         del self.host.conf['moves']
         off = Moves(self.host, open_topic)
         self.assertIsNone(off.conf)
-        self.assertEqual((off.program, off.known), (self.at / 'daimon-gateway', self.moves.conf))
+        self.assertEqual(off.known, self.moves.conf)
+        self.assertNotIn('program', vars(off), 'nothing of a move that ends needs the Gateway')
         flagged = self.host.flagged
         self.host.flagged = lambda what, *a: [{'id': 'hv', 'state': 'aborted', 'reason': 'cut'}] if what == 'moves' else flagged(what, *a)
         undone, fails = [], [True]
@@ -696,7 +700,7 @@ class Which(unittest.TestCase):
         for _ in range(2):
             self.moves.after(json.loads((self.at / 'daimon-t60/move.json').read_text()), {'at': 1000})
         self.assertEqual(self.host.posted, ['This Topic was asleep; a commission of #Integradora opened it.'])
-        self.assertIn('a commission of #Integradora', self.moves.seed({**more, 'goals': []}, 'codex', None))
+        self.assertIn('a commission of #Integradora', self.moves.seed({**more, 'goals': []}, Last(None)))
 
     def begins(self, cause, waits=None):
         """One tick on a move that the Gateway began by `cause`, with `waits` in the queue by then. What it did: the record, and whether it moved.
@@ -802,10 +806,351 @@ class Which(unittest.TestCase):
         self.assertEqual(self.proved(0, state='failed', **more), 'failed')
         self.assertIn('commission that opened it', self.host.stops[0][1])
 
+    def gateway(self, release='release'):
+        """The Gateway that runs, whose release is not where gateway.toml is."""
+        reader = self.at / release / move_topic.READER
+        reader.parent.mkdir(parents=True, exist_ok=True)
+        reader.touch()
+        (self.at / release / 'daimon-gateway').touch()
+        self.host.conf['gateway_program'] = str(self.at / release / 'daimon-gateway')
+        self.moves = Moves(self.host, open_topic)
+        return reader
+
+    def test_what_belongs_to_the_release_of_the_gateway_is_looked_for_beside_its_program(self):
+        reader = self.gateway()
+        self.assertEqual(self.moves.reader(), reader)
+        (self.at / 'bin').mkdir()
+        (self.at / 'bin/gateway').symlink_to(self.at / 'release/daimon-gateway')
+        self.host.conf['gateway_program'] = str(self.at / 'bin/gateway')
+        self.assertEqual(Moves(self.host, open_topic).reader().resolve(), reader.resolve(), 'also through a link to the program alone')
+        reader.unlink()
+        # One beside gateway.toml is of who knows which release.
+        beside = self.at / move_topic.READER
+        beside.parent.mkdir(parents=True)
+        beside.touch()
+        with self.assertRaises(Stays) as said:
+            self.moves.reader()
+        self.assertIn(str(reader), str(said.exception))
+        self.assertEqual(Moves.plain(str(said.exception)), 'host')
+
+    def test_without_its_name_the_program_is_the_one_that_runs_with_this_gateway_toml(self):
+        with self.assertRaises(move_topic.Passes) as said:
+            _ = self.moves.program
+        self.assertIn(str(self.at / 'gateway.toml'), str(said.exception))
+        waits = self.at / 'waits'
+        waits.mkdir()
+        os.mkfifo(waits / 'gateway.toml')
+        self.moves.gateway = waits / 'gateway.toml'
+        p = subprocess.Popen(['/bin/cat', str(waits / 'gateway.toml')])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        for _ in range(100):
+            with contextlib.suppress(move_topic.Passes):
+                return self.assertEqual(self.moves.program.resolve(), pathlib.Path('/bin/cat').resolve())
+            time.sleep(0.05)
+        self.fail('it is not found')
+
+    def crossing(self, last='codex', session='s1', **more):
+        n = {'harness': 'claude', 'model': 'opus', 'effort': None, 'temporary': None, 'seed': None, 'unread': None, **more}
+        self.moves.next = lambda _: n
+        return self.moves.opens(KEY, Last(last and 5, last, session))
+
+    def test_it_opens_on_what_the_gateway_would_use_next_and_what_was_said_crosses(self):
+        entry = {'conversation': {'harness': 'claude'}, 'adapter': {'program': 'p', 'args': ['--option', 'model=theirs']}}
+        models = {'theirs': entry, 'codexs': {**entry, 'conversation': {'harness': 'codex'}}}
+        self.host.entry = {'conversation': {'harness': 'antigravity'}}
+        patched = mock.patch.object(open_topic, 'Model', lambda name: type('M', (), {'name': name, 'entry': models[name]})())
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.moves.conf['models'].update({'claude': 'theirs', 'codex': 'codexs'})
+        # The same one: its settings are those of its model, as they were, and no transcript is asked for.
+        harness, model, crosses = self.crossing('claude')
+        self.assertEqual((harness, model.entry, crosses), ('claude', entry, None))
+        # One that never had a turn: what the Gateway has for it, and with no model of that one, like a new one.
+        self.assertEqual(self.crossing(None, None)[::2], ('claude', None))
+        self.moves.off, self.host.conf['model'] = True, 'theirs'
+        self.assertEqual(self.crossing(None, None, harness='muse')[0], 'antigravity')
+        self.moves.off = False
+        # Another one, both ways.
+        rollouts = self.at / 'sessions'
+        self.moves.known['transcripts']['codex'] = [str(rollouts)]
+        with self.assertRaisesRegex(Stays, 'last turn was on codex.*go on in claude.*handed over whole.*moves.transcripts of codex'):
+            self.crossing()
+        at = rollouts / '2026/12/28/rollout-x-s1.jsonl'
+        at.parent.mkdir(parents=True)
+        at.touch()
+        harness, model, crosses = self.crossing(seed='prepared')
+        self.assertEqual((harness, model.entry['adapter']['args']), ('claude', ['--option', 'model=opus']))
+        self.assertEqual(crosses, {'last': 'codex', 'session': 's1', 'source': str(at), 'seed': 'prepared'})
+        self.assertEqual(entry['adapter']['args'], ['--option', 'model=theirs'], 'the model itself is not touched')
+        project = self.at / 'claude/project'
+        project.mkdir(parents=True)
+        (project / 's1.jsonl').touch()
+        harness, model, crosses = self.crossing('claude', harness='codex', model=None)
+        self.assertEqual((harness, model.name, crosses['source']), ('codex', 'codexs', str(project / 's1.jsonl')))
+        # What is refused, and why.
+        for why, last, more in (('nothing here reads the transcripts of muse', 'muse', {}), ('some turns only .4 are left', 'codex', {'temporary': 4}),
+                                ('no Topic is named as the model of one of goose', 'codex', {'harness': 'goose'})):
+            with self.assertRaisesRegex(Stays, why):
+                self.crossing(last, **more)
+        self.moves.conf['models']['claude'] = 'codexs'
+        with self.assertRaisesRegex(Stays, 'codexs, which is named as the model of it .moves.models., runs on codex'):
+            self.crossing()
+
+    def named(self, *models, off=False):
+        """Topics that others are made like: (its name, its harness, the arguments of its adapter)."""
+        made = {name: {'being': 'b', 'conversation': {'harness': harness}, 'adapter': {'program': 'p', 'args': list(args)}} for name, harness, *args in models}
+        patched = mock.patch.object(open_topic, 'Model', lambda name: type('M', (), {'name': name, 'entry': made[name]})())
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.moves.off = off
+        return made
+
+    def test_of_several_copies_the_one_that_has_the_others_whole_is_taken_and_never_the_newest_for_that(self):
+        """The goal and the history are of the same one."""
+        row = lambda n, **more: json.dumps({'sessionId': 's1', 'n': n, **more}) + '\n'  # noqa: E731
+        whole, start, other = ''.join(map(row, range(4))), ''.join(map(row, range(2))), row(0) + row(9)
+        asked = []
+        for last, name in (('claude', 'project/s1.jsonl'), ('codex', '2026/12/28/rollout-x-s1.jsonl')):
+            roots = [self.at / f'{last}-{n}' for n in 'abc']
+            self.moves.known['transcripts'][last] = [str(root) for root in roots]
+
+            def put(*texts, roots=roots, name=name):
+                for n, (root, text) in enumerate(zip(roots, texts, strict=False)):
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                    os.utime(path, (1000 + n, 1000 + n))  # the last one is the newest
+                return [root / name for root in roots]
+            for texts, at in (((whole, start), 0), ((start, whole), 1), ((whole, start + '{"sess'), 0), ((whole, row(0) + row(2)), 0)):
+                paths = put(*texts)
+                self.assertEqual(self.moves.source('turned', last, 's1'), paths[at], (last, texts))
+            self.assertEqual(self.moves.source('turned', last, 's1').read_text(), put(whole, whole)[0].read_text(), 'the same twice is one')
+            for texts in ((whole, other), (other, whole), (whole, start, other)):
+                put(*texts)
+                with self.assertRaisesRegex(Stays, 'copies of the transcript.*neither has the other whole'):
+                    self.moves.source('turned', last, 's1')
+        # The goal: read where the history is, and not at all where nobody knows which one that is.
+        self.gateway()
+        self.moves.known['transcripts']['claude'] = [str(self.at / f'claude-{n}') for n in 'ab']
+        self.moves.continuity = lambda *_: {'gateway': None, 'native': {'harness': 'claude', 'session': 's1'}, 'reads': {}, 'unread': 'x', 'sessions': ['s1']}
+        self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: asked.append(a[4]) or done(0, json.dumps({'s1': {'goal': None}})))})
+        for n, text in (('a', whole), ('b', start)):
+            (self.at / f'claude-{n}/project/s1.jsonl').write_text(text)
+        os.utime(self.at / 'claude-b/project/s1.jsonl')
+        os.utime(self.at / 'claude-a/project/s1.jsonl', (1, 1))
+        self.moves.goals(KEY)
+        self.assertEqual(asked, [self.at / 'claude-a'])
+        (self.at / 'claude-b/project/s1.jsonl').write_text(other)
+        with self.assertRaisesRegex(Stays, 'neither has the other whole'):
+            self.moves.goals(KEY)
+        self.assertEqual(len(asked), 1)
+
+    GIVEN = ('--option', 'model=theirs', '--option', 'effort=high', '--option', 'pool=x', '--plugin', 'y')
+
+    def two(self):
+        made = self.named(('of-claude', 'claude', *self.GIVEN), ('of-codex', 'codex', *self.GIVEN), off=True)
+        self.host.entry, self.host.conf['model'] = {'conversation': {'harness': 'claude'}}, 'of-claude'
+        self.moves.conf['models'].update({'claude': 'of-claude', 'codex': 'of-codex'})
+        return made, self.moves.conf['models']
+
+    def test_it_opens_on_no_other_harness_than_the_one_the_memory_is_told(self):
+        made, models = self.two()
+        models[KEY] = 'of-codex'
+        # Its own template runs on another harness: it would open there, and be looked for by the memory here.
+        for last in (None, 'claude'):
+            with self.assertRaisesRegex(Stays, 'of-codex, which is named as the model of it .moves.models., runs on codex'):
+                self.crossing(last, None if last is None else 's1')
+        del models[KEY]
+        harness, model, crosses = self.crossing(None, None, effort='medium')
+        self.assertEqual((harness, model.entry['conversation']['harness'], crosses), ('claude', 'claude', None))
+
+    def test_the_model_and_the_effort_are_what_the_gateway_says_and_nothing_where_it_says_nothing(self):
+        made, _ = self.two()
+        rollout = self.at / 'sessions/rollout-x-s1.jsonl'
+        rollout.parent.mkdir()
+        rollout.touch()
+        self.moves.known['transcripts']['codex'] = [str(rollout.parent)]
+        self.assertEqual(self.crossing()[1].entry['adapter']['args'], ['--option', 'pool=x', '--plugin', 'y', '--option', 'model=opus'], 'also of one that crosses')
+        model = self.crossing(None, None, effort='medium')[1]
+        self.assertEqual(model.entry['adapter']['args'], ['--option', 'pool=x', '--plugin', 'y', '--option', 'model=opus', '--option', 'effort=medium'])
+        # What the Gateway does not set is not set, and what it could not read is not taken for that.
+        self.assertEqual(self.crossing(None, None, model=None)[1].entry['adapter']['args'], ['--option', 'pool=x', '--plugin', 'y'])
+        with self.assertRaisesRegex(Stays, 'the profile of its worker'):
+            self.crossing(None, None, unread='the profile of its worker cannot be read')
+        with self.assertRaisesRegex(Stays, 'some turns only'):
+            self.crossing(None, None, temporary=3)
+        self.assertEqual(made['of-claude']['adapter']['args'], list(self.GIVEN), 'the model itself is not touched')
+        # The same harness as its last turn: nothing of that is asked, and its settings are those of its model.
+        self.assertEqual(self.crossing('claude', unread='x', temporary=3)[1].entry, made['of-claude'])
+
+    def test_without_a_model_named_only_one_that_never_had_a_turn_opens_like_a_new_one(self):
+        made, models = self.two()
+        models.clear()
+        self.host.entry, self.host.conf['model'] = {'conversation': {'harness': 'codex'}}, 'of-codex'
+        harness, model, _ = self.crossing(None, None)
+        self.assertEqual((harness, model.entry), ('codex', made['of-codex']))
+        with self.assertRaisesRegex(Stays, 'no Topic is named as the model of one of codex'):
+            self.crossing('claude', harness='codex')
+
+    def cell(self, turn, last, to, named, off):
+        """What a measure of KEY says: (it moves, on which harness, like which Topic, with which model, what its last turn was on if that crosses) or why not.
+        `turn`: None | (status, left a native session); `last`: the harness of it; `to`: the one the Gateway has for the next."""
+        release = self.at / 'release'
+        if not release.exists():
+            (release / 'adapters').mkdir(parents=True)
+            (release / 'adapters/claude').symlink_to(REPO / 'adapters/claude')
+            (release / 'daimon-gateway').touch()
+        self.host.conf['gateway_program'] = str(release / 'daimon-gateway')
+        self.moves = moves = Moves(self.host, open_topic)
+        moves.off = off
+        moves.conf['models'] = {to: f'of-{to}'} if named else {}
+        moves.known['transcripts'].update({h: [str(self.at / f'native-{h}')] for h in ('claude', 'codex')})
+        status, receipt = turn or (None, False)
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute('DELETE FROM turns')
+            if turn:
+                db.execute("INSERT INTO turns VALUES(5, 60, ?, 'Where is the well?', ?, '2026-12-28T10:00:00+00:00', '2026-12-28T10:01:00+00:00', ?, ?)",
+                           (status, 'Behind the barn.' if status == 'completed' else None, NATIVE if receipt else None, last))
+        said = [('user', 'Where is the well?'), ('assistant', 'Behind the barn.')][:2 if status == 'completed' else 1]
+        for harness, name, line in (('claude', f'project/{NATIVE}.jsonl', lambda role, text: {'type': role, 'sessionId': NATIVE, 'timestamp': '2026-12-28T10:00:30Z', 'message': {'role': role, 'content': text}}),
+                                    ('codex', f'rollout-x-{NATIVE}.jsonl', lambda role, text: {'type': 'response_item', 'timestamp': '2026-12-28T10:00:30Z', 'payload': {'type': 'message', 'role': role, 'content': [{'text': text}]}})):
+            path = self.at / f'native-{harness}' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(''.join(json.dumps(line(*x)) + '\n' for x in said))
+        moves.continuity = lambda *_: {'gateway': None, 'native': {'harness': last, 'session': NATIVE} if receipt else None, 'reads': {} if last == 'claude' or not receipt else {NATIVE: {'goal': None}}, 'unread': None,
+                                       'sessions': [NATIVE] if last == 'claude' and receipt else []}
+        moves.next = lambda _: {'harness': to, 'model': 'chosen', 'effort': None, 'temporary': None, 'seed': None, 'unread': None}
+        staged = []
+        self.host.entries, self.host.stage = dict, lambda name, at, record, model, _: staged.append(model)
+        moves.memory = mock.MagicMock()
+        moves.report, moves.bundle, moves.closes = lambda *_: {'class': 'class:a'}, lambda *_: {}, lambda *_: {}
+        moves.measure(KEY, 'T')
+        v = moves.verdict(KEY)
+        if not v['moves']:
+            return v['why']
+        args = staged[0].entry['adapter']['args']
+        self.assertEqual({c.args[4] for c in moves.memory.takes.call_args_list}, {v['harness']}, 'the memory looks where it opens')
+        self.assertEqual(staged[0].entry['conversation']['harness'], v['harness'])
+        return v['harness'], staged[0].name, args[1], v.get('last_harness')
+
+    def test_every_kind_of_last_turn_with_every_next_harness_and_template_and_the_old_engine_on_and_off(self):
+        self.named(*((f'of-{h}', h, '--option', 'model=theirs') for h in ('claude', 'codex')), ('general', 'antigravity', '--option', 'model=general'))
+        self.host.entry, self.host.conf['model'] = {'being': 'b', 'conversation': {'harness': 'antigravity'}}, 'general'
+        none, lacks = 'it has no native session in the old engine', 'no Topic is named as the model of one of {} (moves.models)'
+        for last, other in (('codex', 'claude'), ('claude', 'codex')):
+            for turn, same, named, off in itertools.product((None, ('failed', False), ('cancelled', False), ('failed', True), ('completed', True)), (True, False), (True, False), (True, False)):
+                to = last if same else other
+                if turn and turn[1]:  # it left a session: the old engine on or off is the same
+                    want = (lacks.format(to) if not named else (to, f'of-{to}', 'model=theirs', None) if same else (to, f'of-{to}', 'model=chosen', last) if turn[0] == 'completed'
+                            else f'its last turn was on {last}, and it goes on elsewhere: its history cannot be handed over whole: its transcript has 1 messages and 0 answers')
+                elif not off:  # the old engine goes on with it
+                    want = none
+                elif named:
+                    want = (to, f'of-{to}', 'model=chosen', None)
+                elif turn is None:
+                    want = ('antigravity', 'general', 'model=general', None)
+                else:
+                    want = f'it has turns in the old engine and none left a native session, and the Gateway has it go on in {to}: {lacks.format(to)}'
+                with self.subTest(turn=turn, last=last, to=to, named=named, off=off):
+                    self.assertEqual(self.cell(turn, last, to, named, off), want)
+
+    def test_a_session_that_does_not_say_its_harness_is_not_taken_for_none(self):
+        self.moves.off, self.moves.continuity = True, lambda *_: {'gateway': None, 'native': {'harness': None, 'session': NATIVE}, 'reads': {}, 'unread': 'the session does not say its harness', 'sessions': []}
+        with self.assertRaisesRegex(Stays, 'does not say its harness'):
+            self.moves.goals(KEY)
+
+    def test_a_history_with_no_answer_does_not_cross_whatever_the_gateway_has_of_the_turn(self):
+        """The Gateway keeps what was generated before it delivers it: when that failed, the answer may be there with no completed turn."""
+        self.named(('of-claude', 'claude', '--option', 'model=theirs'))
+        for status in ('failed', 'completed'):
+            self.cell(('failed', True), 'codex', 'claude', True, True)
+            with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+                db.execute('UPDATE turns SET status = ?', (status,))
+            self.moves.measure(KEY, 'T')
+            v = self.moves.verdict(KEY)
+            self.assertEqual((v['moves'], v['why'].split(': ')[-1]), (False, 'its transcript has 1 messages and 0 answers'), status)
+
+    def test_a_crossing_says_when_the_last_exchange_was_here_and_there(self):
+        self.named(('of-claude', 'claude', '--option', 'model=theirs'))
+        self.cell(('completed', True), 'codex', 'claude', True, True)
+        self.assertEqual(self.moves.verdict(KEY)['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:30Z', 'kind': 'answer'},
+                                                                    'gateway': {'started_at': '2026-12-28T10:00:00+00:00', 'completed_at': '2026-12-28T10:01:00+00:00'}})
+
+    def test_two_copies_of_a_session_under_one_root_are_read_as_one(self):
+        """By the reader of the Gateway's release itself."""
+        self.named(('of-claude', 'claude', '--option', 'model=theirs'))
+        cell = lambda: self.cell(('completed', True), 'claude', 'claude', True, True)  # noqa: E731
+        cell()
+        path = self.at / 'native-claude/project' / f'{NATIVE}.jsonl'
+        copy = path.parent.with_name('another') / path.name
+        copy.parent.mkdir()
+        whole = path.read_text()
+        for text in (whole, whole.splitlines(keepends=True)[0]):
+            copy.write_text(text)
+            self.assertEqual(cell(), ('claude', 'of-claude', 'model=theirs', None))
+        # A goal that only the whole one has holds it, and copies that say different things do.
+        goal = json.dumps({'type': 'attachment', 'uuid': 'g', 'sessionId': NATIVE, 'attachment': {'type': 'goal_status', 'sentinel': False, 'met': True, 'condition': 'private'}}) + '\n'
+        copy.write_text(whole + goal)
+        self.assertRegex(cell(), '^GOAL: .*complete')
+        copy.write_text(whole.splitlines(keepends=True)[0] + goal)
+        self.assertIn('neither has the other whole', cell())
+
+    def test_what_a_move_exported_is_there_after_an_end_that_was_cut_and_after_another_move_fails(self):
+        r = self.record(60, state='moving', scenario=None, cleared=False, added=[], steps=[], why=None, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
+        at, reasons = self.at / 'daimon-t60', {'hv': 'cut', 'hw': 'cut'}
+        self.moves.after = lambda *_: None
+        flagged = self.host.flagged
+        self.host.flagged = lambda what, *a: [{'id': i, 'state': 'aborted', 'reason': w} for i, w in reasons.items()] if what == 'moves' else flagged(what, *a)
+
+        def left(id):
+            (at / f'handover-{id}.previous.md').write_text(f'said before {id}')
+            (at / f'handover-{id}.goals').write_text(f'goals {id}')
+            (at / 'core').mkdir()
+            (at / 'core/core.sqlite').write_text(id)
+            (at / 'entry.json').write_text(id)
+        left('hv')
+        keep, self.moves.keep = self.moves.keep, mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.moves.ends(dict(r), 't60', at, None)
+        self.moves.keep = keep
+        self.moves.ends(json.loads((at / 'move.json').read_text()), 't60', at, None)
+        self.assertEqual(json.loads((at / 'move.json').read_text())['state'], 'aborted')
+        self.assertEqual((at / 'aborted/handover-hv.previous.md').read_text(), 'said before hv')
+        self.assertEqual((at / 'aborted/core/core.sqlite').read_text(), 'hv')
+        # Another one fails: its entry takes the place of that one's, and no export is lost.
+        left('hw')
+        self.moves.ends({**r, 'id': 'hw'}, 't60', at, None)
+        self.assertEqual({p.name: p.read_text() for p in (at / 'aborted').glob('handover-*')},
+                         {f'handover-{i}.{k}': v.format(i) for i in reasons for k, v in (('previous.md', 'said before {}'), ('goals', 'goals {}'))})
+        self.assertEqual([(at / f'aborted/{n}').read_text() for n in ('core/core.sqlite', 'entry.json')], ['hw', 'hw'])
+        # The same name again, of an end cut half way, is no reason to write over what is there.
+        (at / 'handover-hw.previous.md').write_text('something else')
+        self.moves.ends({**r, 'id': 'hw'}, 't60', at, None)
+        self.assertEqual({p.read_text() for p in (at / 'aborted').glob('handover-hw.previous.md*')}, {'said before hw', 'something else'})
+
+    def test_a_history_that_does_not_come_out_whole_holds_it_and_the_words_name_where_it_is(self):
+        source, out = self.at / 'rollout.jsonl', self.at / 'previous.md'
+        said = lambda role, text: {'type': 'response_item', 'payload': {'type': 'message', 'role': role, 'content': [{'text': text}]}}  # noqa: E731
+        crosses = {'last': 'codex', 'session': 's1', 'source': str(source), 'seed': 'What it was doing'}
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns(id, session_id, status, native_thread_id) VALUES(5, 60, 'completed', 's1')")
+        for lines in ('', json.dumps(said('user', 'a')), json.dumps(said('user', 'a')) + '\n{"cut'):
+            source.write_text(lines)
+            with self.assertRaisesRegex(Stays, 'last turn was on codex.*handed over whole'):
+                self.moves.hands_over(crosses, out)
+        source.write_text(''.join(json.dumps(said(*s)) + '\n' for s in (('user', 'Where is the well?'), ('assistant', 'Behind the barn'))))
+        crosses = {**self.moves.hands_over(crosses, out), 'harness': 'claude'}
+        self.assertIn('Behind the barn', out.read_text())
+        seed = Moves.seed({'goals': []}, Last(5, 'codex', 's1'), crosses)
+        for part in ('native codex session s1', 'go on in claude', f'(1 and 1), is in {out}', 'What it was doing'):
+            self.assertIn(part, seed)
+        self.assertNotIn('go on in', Moves.seed({'goals': []}, Last(5, 'codex', 's1')))
+
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'
         root.mkdir(parents=True, exist_ok=True)
         (root / 's1.jsonl').write_text('{}\n')
+        self.gateway()
         self.moves.continuity = lambda *_: {'gateway': None, 'native': {'harness': 'claude', 'session': 's1'}, 'reads': {}, 'unread': 'x', 'sessions': ['s1']}
         self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: done(code, json.dumps({'s1': {'goal': goal}})))})
 
@@ -818,7 +1163,7 @@ class Which(unittest.TestCase):
         with self.assertRaisesRegex(Stays, 'cannot be read'):
             self.moves.goals(KEY)
         self.claude(None)
-        self.assertEqual(self.moves.goals(KEY), ('claude', 's1', {'s1': {'goal': None}}, [], ['s1']))
+        self.assertEqual(self.moves.goals(KEY), (Last(None, 'claude', 's1'), {'s1': {'goal': None}}, [], ['s1']))
         (self.at / 'claude/project/s1.jsonl').unlink()
         with self.assertRaisesRegex(Stays, 'not there'):
             self.moves.goals(KEY)
@@ -1020,10 +1365,10 @@ class Which(unittest.TestCase):
             Moves(self.host, open_topic)
 
     def test_the_words_have_no_goal_and_no_text_of_the_topic_but_its_goal(self):
-        seed = Moves.seed({'goals': [{'whose': 'codex', 'status': 'paused', 'objective': 'Plant'}]}, 'codex', 's1')
+        seed = Moves.seed({'goals': [{'whose': 'codex', 'status': 'paused', 'objective': 'Plant'}]}, Last(5, 'codex', 's1'))
         self.assertIn('Plant', seed)
         self.assertIn('NOT set', seed)
-        self.assertNotIn('goal', Moves.seed({'goals': []}, 'codex', 's1'))
+        self.assertNotIn('goal', Moves.seed({'goals': []}, Last(5, 'codex', 's1')))
         self.assertEqual(len(move_topic.STAYS), 2)
 
 

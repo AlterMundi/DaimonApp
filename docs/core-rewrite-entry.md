@@ -76,7 +76,10 @@ for the new owner and it takes nothing.
 What carries over: the conversation's originals with their outcomes,
 history, goal, consultations, stop and workspace path. The old native
 session is carried archived, read-only: a native session of another engine
-(and, for the Integradora, another harness) is not resumed here (C3). The new
+(and, for the Integradora, another harness) is not resumed here (C3). Its
+harness and its id are those of the export's effective session
+(`contract.native.effective`), never the harness of the last turn with an id of
+another place; where the export gives none, none is carried or named. The new
 native session starts from the bridge's continuity seed, built from the
 conversation's history (its latest turns), given once. With `handover.seed_file` (a
 seed file the operator prepared, read as `/v1/renew-file` reads one:
@@ -1887,11 +1890,46 @@ before the flip, the move ends there, nobody is told, and what came since begins
 Withdrawn after the flip, it is no failure of the class. A topic in which no turn ever ran has no
 name to be asked by: that commission is refused at once, and whoever asked reads it. When it cannot be opened, the one who
 asked reads why, and its commission is `blocked` with that; the topic itself reads nothing.
-One that never ran a turn opens with its history and the
-harness chosen for it. If whoever moves the topics does not run, the message waits and
+One that never ran a turn opens with its history and on the
+harness that the Gateway has for it, or, where no topic is named as the model of that one, on the one of new topics.
+That no turn left a native session is something else: one can fail before it has it, or never begin. Such a topic opens too, on
+what the Gateway has for its next turn, but only where a topic is named as the model of that harness, and else it stays and
+says so. Its seed names `handover-ID.previous.md`, what the Gateway keeps of those turns word for word. If whoever moves the topics does not run, the message waits and
 the Gateway says so, as without `moves`. If it stops with messages already waiting (no look
 in twenty minutes), the Gateway says it once in each of those topics and raises one alert
 (`[goal_recovery.alerts]`), which ends when it looks again.
+
+A topic opens on the harness that the Gateway would use for its next turn, whatever its last
+one ran on. The Gateway says which, and with which model and effort: `telecodex continuity next`
+decides it with the functions of its turns (`next_harness_on` in `src/store/new_topic_harness.rs`,
+which `app::routing::portable_topic` uses; `next_turn_on`; `CodexRunner::next_model`): the general by
+`general_harness`; the worker the topic was created with; the harness of its configured target; the one
+recorded when it was first seen; else Codex. Where the last turn ran on the same one nothing
+else is done. Where it did not, its settings (`moves.models`), its servers and the roots of its transcripts in
+the memory are of the new one, with the model and effort that the Gateway has there, and its
+history crosses: its seed has the last turns, as in any move, what was prepared for the change if a
+continuity seed waits, and the path of `handover-ID.previous.md`, all that its last session was given and
+answered, word for word (`scripts/core_native_transcript.py`, as when an entry changes its harness). It
+does not move, and says why, when that last session is not of Codex or Claude, its transcript is not in
+`moves.transcripts` or does not read back whole, the model or effort of its worker cannot be read, a model was chosen for some turns only
+(`/model keep` or `/model return`), or no topic of that harness is named in `moves.models`.
+Of several copies of a session (one in each account or directory it went through) the one that has
+the others whole is read, for the goal and for the history, whatever their dates; where none has, the topic
+does not move. Copies in several directories of one root need the `--transcript` of `goal-read.py`, in the release of the Gateway; one from
+before it refuses them. **A single copy that ends between two records cannot be told from a whole one**: a line that is cut is seen,
+lines that are not there are not. So where a history crosses, the verdict has the time and the kind (`message` or `answer`) of the last exchange of the
+transcript beside the times of the last completed turn that the Gateway has for that session (`last_exchange`, also in `move_dry.py`). It
+decides nothing, because the Gateway's rows are no proof of what ran there: it has completed ones, under the name of the session, for
+answers of the new core, which never were in the transcript, and others that it noted after they ran. Whoever tries the move first
+looks at it by hand: where the Gateway's last completed turn began after the last exchange, its answer has to be found in the
+transcript before that topic moves. A history with messages and no answer does not cross, whatever the Gateway has of its turns: one that failed at
+its delivery may have its answer there.
+A model or effort that the Gateway does not set is not set in the entry either: it is the
+harness's default, not the one of the model topic. A Gateway from before
+`continuity next` cannot say it: no topic moves until it is updated.
+
+What belongs to the release of the Gateway (`adapters/claude/goal-read.py`) is looked for beside its program:
+`gateway_program`, or without it the process that runs with this gateway.toml, wherever that file is.
 
 Each tick measures one topic of the old engine, last used first: its own
 acceptance report, which has to be of a class that is accepted, or be given to it

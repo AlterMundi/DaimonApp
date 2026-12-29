@@ -25,7 +25,7 @@ pub(crate) struct ModelLaunch {
     pub activation: Option<ModelActivation>,
 }
 
-fn launch_on(conn: &Connection, session: i64) -> Result<ModelLaunch> {
+pub(crate) fn launch_on(conn: &Connection, session: i64) -> Result<ModelLaunch> {
     let (standing_model, effort) = conn.query_row(
         "SELECT selection_model,selection_effort FROM sessions WHERE id=?1 AND selection_harness='claude'",
         [session],

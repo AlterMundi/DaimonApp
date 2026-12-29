@@ -176,7 +176,7 @@ class Dry(Moves):
         if lacks:
             why.append('its report')
             try:  # a measure ends at the first thing; here the rest is wanted too
-                self.bundle(key, self.goals(key)[2], at / 'probe.json.gz')
+                self.bundle(key, self.goals(key)[1], at / 'probe.json.gz')
                 v['left'] = self.closes(at)
             except (Stays, OSError, ValueError, subprocess.SubprocessError) as e:
                 why.append(str(e))
@@ -185,7 +185,7 @@ class Dry(Moves):
         for path in at.iterdir():
             path.unlink()
         goals, passes = v.get('goals') or [], v['moves'] and not held
-        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals, 'left': v.get('left'), 'exports': self.lacked is not None, 'missing': self.lacked,
+        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals, 'left': v.get('left'), 'last_exchange': v.get('last_exchange'), 'exports': self.lacked is not None, 'missing': self.lacked,
                 # It ends with its next message, or would if the rest did not hold it.
                 'goal_off': passes and any(g['status'] == 'active' for g in goals)}
 
