@@ -14,7 +14,6 @@ journal_db = "~/.local/state/compaii-telegram/telegram.sqlite3"
 consoles = "~/.local/state/dm-claude-console"
 # User units whose PIDs must not change during a roll (selector and watch).
 protected_units = ["compaii-teledaimon.service", "compaii-telegram-activity.service"]
-# paused_timers = ["daimon-open-topic.timer"]        # stopped during a change; what they started is waited for
 drain_minutes = 10
 watch_minutes = 10
 
@@ -32,14 +31,12 @@ unit = "compaii-teledaimon.service"
 dropin = "zzzzzzzzzzzzzzzz-daimon-deploy.conf"
 watch_minutes = 3
 
-[core]                                               # none = true, alone, where there is no core: the Gateway asks before it goes down
-# The core (docs/daimon-deploy.md#the-core). repo, default_branch and toolchain_bin are those of [gateway].
-releases = "/srv/releases/daimon-core"              # core-COMMIT8/, current, deploy-log.txt
+[core]
+# `core build` for the bodies (docs/daimon-deploy.md#two-commands). repo, default_branch and toolchain_bin are those of [gateway].
 packages = "/srv/build/daimon-core-packages"        # core-COMMIT8.tgz and .json, as every body receives it
 build_worktree = "/srv/worktrees/daimon-core-build"
 cargo_target = "/srv/build/daimon-core-target"
 # cargo = ["flock", "/srv/cargo-build.lock", "cargo"]   # the command, for a host with a queue of builds
-# jobs = 4
 
 [fleet]
 # Fleet propagation (docs/daimon-deploy.md#fleet-propagation)

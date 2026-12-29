@@ -2,7 +2,6 @@
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
 tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
 (`starts`), and that nothing could start and why (`silent`), and what was said of that (`said`). Read by start-topic, daimon-release and the scripts that open a Topic."""
-import fcntl
 import http.client
 import json
 import os
@@ -30,94 +29,27 @@ TOLD = {False: 'The person was not told yet', True: 'The person was told', 'unkn
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
-def carried(gateway):
-    """The releases that a Gateway release carries, by name: of its own commit and of those before it. One built before it had the file `holds` is
-    known to carry only its own."""
-    commits = [json.loads((gateway / 'release.json').read_text())['commit']]
+def knows(release):
+    """Whether this release, of the core or of the Gateway, has the mark that its programs keep the rule of past_the_gateway: `core-rule`, in its own
+    data, put there from its commit when it was packed. Without it, or where it cannot be read, it does not."""
     try:
-        commits += (gateway / 'holds').read_text().split()
-    except FileNotFoundError:
-        pass
-    return {f'core-{c[:8]}' for c in commits}
+        return (release / 'scripts/topic/core-rule').read_text().strip() == '1'
+    except (OSError, ValueError):
+        return False
 
 
 def past_the_gateway(release):
-    """Why the Gateway here does not carry `release`, or None: a new core with an earlier Gateway is the one state that never is. RELEASES/gateway is the
-    folder of its releases: `current` is the one that worked last, and `next` lists every other that could still be started, while there is one: that
-    of a change that goes on or was cut, first, and what the running process and its unit name. All of them have to. Whoever changes the Gateway
-    writes `next` before anything else, and `current` before it takes `next` away: read in this order, one that goes on is seen without a lock."""
-    at = RELEASES / 'gateway'
-    if not at.is_symlink():
-        return None  # no Gateway of this tool here
-    try:
-        going = (at / 'next').read_text().split()
-    except FileNotFoundError:
-        going = []
-    if not (at / 'current').is_symlink():
-        return f'no Gateway is known to work here ({at}/current)'
-    for gateway in (at / 'current', *(at / tag for tag in going)):
-        if release not in carried(gateway):
-            return (f'the Gateway {gateway.resolve().name}{"" if gateway.is_symlink() else ", which can still be started here,"} is of before {release} '
-                    'or not known to carry it: the Gateway goes up first')
+    """Why this release of the core is not to be chosen or started here, or None: a core that is later than the Gateway is the one state that is forbidden.
+    RELEASES/gateway is the folder of the releases of the Gateway of this body, whose `lowest` is never later than one that runs or can start
+    (deploy/daimon-deploy/fleet_body.py). It is made before the first core: where it is not there, no installer keeps this rule."""
+    if not (RELEASES / 'gateway').is_symlink():
+        return None
+    lowest = (RELEASES / 'gateway/lowest').resolve(strict=True)
+    if not knows(RELEASES / release):
+        return f'{release} has no readable mark that it knows the rule of the core'
+    if release.removeprefix('core-') not in (lowest / 'holds').read_text().split():
+        return f'the Gateway {lowest.name} is of before {release}: the Gateway goes up first'
     return None
-
-
-LOCK_FD = 'DAIMON_CORE_LOCK_FD'
-
-
-class Busy(OSError):
-    """Another act that chooses a core or a Gateway goes on."""
-
-
-def alone():
-    """RELEASES/use.lock/held, open and locked: one act at a time chooses a core or the Gateway of this body, from its first look to its last effect.
-    Whoever asks this program within such an act gives it that very file (LOCK_FD): then it is held until the last of them has ended."""
-    path, given = RELEASES / 'use.lock/held', os.environ.get(LOCK_FD)
-    before = None if given else lock_place(RELEASES / 'use.lock', command)
-    lock = os.fdopen(int(given), 'a', closefd=False) if given else open(path, 'a')  # noqa: SIM115 - whoever asks holds it
-    if given and not os.path.samestat(os.fstat(lock.fileno()), path.stat()):
-        raise Busy(f'{LOCK_FD} is not {path}')
-    locked(lock)
-    lock.before = before  # as long as this one
-    return lock
-
-
-def locked(lock):
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock.close()
-        raise Busy(f'another change of the core or of the Gateway goes on ({lock.name} is held)') from None
-
-
-def command(at):
-    """This `daimon-release`, with its rule, in AT/scripts/topic: beside the releases, so that there is one to choose with whatever `current` is."""
-    to = at / 'scripts/topic'
-    to.mkdir(parents=True, exist_ok=True)
-    for name in ('daimon-release', 'releases.py'):
-        shutil.copy2(pathlib.Path(__file__).resolve().parent / name, to)
-
-
-def lock_place(at, fill=lambda _: None):
-    """AT is a folder, with what FILL puts there. In releases from before past_the_gateway it was the lock itself, a file: their `daimon-release use`
-    (use.lock) asks nothing of the Gateway, nor their daimon_deploy.py (.deploy.lock) of the core. With a folder there they end as they take it, with
-    nothing changed, also where `current` is one of them: in that same moment use.lock has the `command` to go on with. The file of before, held,
-    where there was one."""
-    before = None
-    while not at.is_dir():
-        if at.exists():
-            before = open(at, 'a')  # noqa: SIM115 - whoever asks holds it: one of these goes on, or none does until this act has ended
-            locked(before)
-            at.unlink()
-        new = at.with_name(f'.{at.name.strip(".")}.{os.getpid()}')
-        new.mkdir(mode=0o700, exist_ok=True)
-        (new / 'held').touch()
-        fill(new)
-        try:
-            new.rename(at)
-        except OSError:  # another one came first
-            shutil.rmtree(new)
-    return before
 
 
 def current():

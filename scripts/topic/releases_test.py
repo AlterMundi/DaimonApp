@@ -69,45 +69,6 @@ class Case(unittest.TestCase):
         with mock.patch.object(start, 'say'):
             return start.choose(self.at, releases.current())
 
-    def test_none_starts_that_the_gateway_does_not_carry(self):
-        """The Gateway went down since core-new opened here: it is not gone back to, whatever happens to the one that is tried."""
-        for tag, commits in (('g-1', ['old']), ('g-2', ['new', 'old'])):
-            (self.root / 'gateways' / tag).mkdir(parents=True)
-            (self.root / 'gateways' / tag / 'release.json').write_text(releases.json.dumps({'commit': commits[0]}))
-            (self.root / 'gateways' / tag / 'holds').write_text('\n'.join(commits))
-        (self.root / 'gateway').symlink_to(self.root / 'gateways')
-        up, going = self.root / 'gateways/current', self.root / 'gateways/next'
-        up.symlink_to('g-1')
-        opened = {'opened': 'core-new', 'ran': 'core-new'}
-        releases.keep(self.at, opened)
-        self.assertEqual([self.chosen() for _ in range(3)], ['core-old'] * 3)
-        for _ in range(2):
-            with self.assertRaisesRegex(start.Nobody, 'g-1 is of before core-new.*3 tries'):
-                self.chosen()
-        self.assertEqual(start.serving({**opened}, releases.current()), 'core-old')
-        releases.keep(self.at, {**opened, 'refused': {'release': 'core-old', 'since': 100, 'why': 'w'}})  # refused while the later Gateway served
-        self.assertEqual(self.chosen(), 'core-old')
-        # With the later Gateway it is gone back to, unless one that is on its way or could still be started does not carry it.
-        up.unlink()
-        up.symlink_to('g-2')
-        releases.keep(self.at, {**opened, 'refused': {'release': 'core-old', 'since': 100, 'why': 'w'}})
-        self.assertEqual(self.chosen(), 'core-new')
-        going.write_text('g-2\ng-1\n')
-        self.assertEqual(self.chosen(), 'core-old')
-        # `current` of a selector that did not ask: the one before goes on.
-        up.unlink()
-        up.symlink_to('g-1')
-        going.unlink()
-        self.points('core-new', 200)
-        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
-        self.assertEqual([self.chosen(), self.chosen()], ['core-old'] * 2)
-        releases.keep(self.at, opened)  # it runs it already: that is not of here to end
-        self.assertEqual(self.chosen(), 'core-new')
-        # What cannot be read is not known, and nothing is chosen by it.
-        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
-        (self.root / 'gateways/g-1/release.json').unlink()
-        self.assertRaises(releases.Silent, self.chosen)
-
     def test_a_file_names_no_release_and_is_not_changed_twice(self):
         entry = f'{{"adapter": {{"program": "{self.root}/core-old/bin/a", "args": ["{self.root}/current/x"]}}, "dir": "/s/core"}}'
         for text in (UNIT.format(r=self.root), RELAY.format(r=self.root), entry):
@@ -163,6 +124,51 @@ class Case(unittest.TestCase):
                 self.chosen()
         del self.no['core-old']  # it is repaired: the same question opens it
         self.assertEqual(self.chosen(), 'core-old')
+
+    def test_none_starts_that_the_gateway_does_not_carry(self):
+        """The core went down from core-new to core-old, and then the Gateway: core-new, which opened here, is not gone back to, whatever happens
+        to the one that is tried (SabioAstra 4.1)."""
+        for tag, commits in (('g-1', 'old'), ('g-2', 'new\nold')):
+            (self.root / 'gateways' / tag).mkdir(parents=True)
+            (self.root / 'gateways' / tag / 'holds').write_text(commits)
+        for name in ('core-old', 'core-new'):
+            (self.root / name / 'scripts/topic').mkdir(parents=True)
+            (self.root / name / 'scripts/topic/core-rule').write_text('1\n')
+        (self.root / 'gateway').symlink_to(self.root / 'gateways')
+        lowest = self.root / 'gateways/lowest'
+        lowest.symlink_to('g-1')
+        opened = {'opened': 'core-new', 'ran': 'core-new'}
+        refused = {**opened, 'refused': {'release': 'core-old', 'since': 100, 'why': 'w'}}  # while the later Gateway served
+        releases.keep(self.at, opened)
+        self.assertEqual([self.chosen() for _ in range(3)], ['core-old'] * 3)
+        for _ in range(2):
+            with self.assertRaisesRegex(start.Nobody, 'g-1 is of before core-new.*3 tries'):
+                self.chosen()
+        self.assertEqual(start.serving(opened, releases.current()), 'core-old')
+        releases.keep(self.at, refused)
+        self.assertEqual(self.chosen(), 'core-old')
+        # `current` that somebody made by hand: the one that runs goes on, and also one that opened there is asked.
+        self.points('core-new', 200)
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        self.assertEqual([self.chosen(), self.chosen()], ['core-old'] * 2)
+        releases.keep(self.at, opened)
+        with self.assertRaisesRegex(start.Nobody, 'g-1 is of before core-new'):
+            self.chosen()
+        # With the later Gateway it is gone back to.
+        lowest.unlink()
+        lowest.symlink_to('g-2')
+        self.assertEqual(self.chosen(), 'core-new')
+        self.points('core-old', 100)
+        releases.keep(self.at, refused)
+        self.assertEqual(self.chosen(), 'core-new')
+        # One without the mark is not started, and what cannot be read is not known: nothing is chosen by it.
+        (self.root / 'core-old/scripts/topic/core-rule').unlink()
+        self.assertRegex(releases.past_the_gateway('core-old'), 'no readable mark')
+        lowest.unlink()
+        self.assertRaises(releases.Silent, self.chosen)
+        # Where no installer put the releases nothing is judged.
+        (self.root / 'gateway').unlink()
+        self.assertIsNone(releases.past_the_gateway('core-old'))
 
     def package(self, name, state, **instead):
         """A release as it is installed, whose entry says this number of itself. A file that is None is not there."""

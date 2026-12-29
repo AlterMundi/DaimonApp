@@ -5,11 +5,7 @@ daimon-deploy calls it to replace the serving Gateway with a release binary and
 profile without restarting anything else:
 
   select.py --roll BINARY PROFILE SHA256 [--fence UUID] [--recover-resident LOCAL_TURN]
-  select.py --settle BINARY PROFILE SHA256
   select.py --resident-readiness
-
---settle is for a unit whose selector drop-in does not name what it runs, or that runs nothing: the drop-in names BINARY, and only where nothing
-runs the unit is started and verified. It refuses while another binary runs.
 
 A roll arms (or, with --fence, adopts) the Gateway rollout fence, CAS-replaces
 the one selector drop-in, restarts only the Gateway unit (the owner socket stays
@@ -53,8 +49,8 @@ EXIT_SELECTION_FAILED = 70
 FAILED_STOP_SECONDS = 15
 # The serving Gateway answers nothing when every ask of this long ends in silence or 'busy'.
 SILENT_SECONDS = 30
-DEFAULT_DROPIN = daimon_deploy.GATEWAY_DROPIN
-UNITS = daimon_deploy.UNITS
+DEFAULT_DROPIN = 'zzzzzzzzzzzzz-daimon-deploy-gateway.conf'
+UNITS = Path.home() / '.config/systemd/user'
 
 
 # ------------------------------------------------------------------ host access
@@ -678,7 +674,7 @@ def carry_unconfirmed_collectors(binary, live, native):
 
 # ------------------------------------------------------------------ rollout fence
 
-CONTROL_ATTEMPTS = 15
+CONTROL_ATTEMPTS = 5
 # As CANARY_CONTROL_BUSY in daimon_deploy.py: capacity, not a verdict.
 CONTROL_BUSY = re.compile(r'Broken pipe|Connection reset|early eof|unexpected ?end of file|UnexpectedEof|control busy',
                           re.IGNORECASE)
@@ -923,31 +919,6 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
         raise
 
 
-def settle(binary, profile, sha):
-    """The drop-in names BINARY, which is what runs, or nothing runs and it is started. There is no predecessor to keep or to go back to."""
-    binary, profile = Path(binary).resolve(), Path(profile).resolve()
-    if digest(binary) != sha:
-        raise RuntimeError('The selected binary does not match its SHA-256')
-    host = load_host(profile)
-    runs = pid(host.unit)
-    if runs and tuple(Path(a).resolve() for a in argv(runs)[:2]) != (binary, profile):
-        raise RuntimeError('Another binary serves')
-    if not runs:
-        subprocess.run([str(binary), '--preflight', str(profile)], check=True, timeout=18)
-    # The very words of what runs: roll compares them.
-    words = tuple(map(Path, argv(runs)[:2])) if runs else (binary, profile)
-    host.selector.parent.mkdir(parents=True, exist_ok=True)
-    replace(host.selector, host.selector.read_bytes() if host.selector.exists() else None, selection(*words))
-    service('daemon-reload')
-    if runs:
-        return
-    if prop(host.listener, 'ActiveState') != 'active':
-        service('start', host.listener)
-    service('reset-failed', host.unit)
-    restart(host.unit)
-    verify_selected(host, binary, profile)
-
-
 def resident_readiness():
     """Count live cut candidates without printing conversation or custody data."""
     host = load_host()
@@ -976,15 +947,13 @@ def resident_readiness():
             'missing_harnesses': sorted(name for name, count in ready.items() if count == 0)}
 
 
-USAGE = ('Use --roll BINARY PROFILE SHA256 [--fence UUID] [--recover-resident LOCAL_TURN], '
-         '--settle BINARY PROFILE SHA256 or --resident-readiness')
+USAGE = ('Use --roll BINARY PROFILE SHA256 [--fence UUID] [--recover-resident LOCAL_TURN] '
+         'or --resident-readiness')
 
 
 def parse(args):
     if args == ['--resident-readiness']:
         return {'action': 'readiness'}
-    if len(args) == 4 and args[0] == '--settle':
-        return {'action': 'settle', 'binary': args[1], 'profile': args[2], 'sha': args[3]}
     if len(args) < 4 or args[0] != '--roll':
         raise SystemExit(USAGE)
     parsed = {'action': 'roll', 'binary': args[1], 'profile': args[2], 'sha': args[3],
@@ -1010,10 +979,7 @@ def main(args):
         print(json.dumps(resident_readiness(), ensure_ascii=False))
         return 0
     try:
-        if parsed['action'] == 'settle':
-            settle(parsed['binary'], parsed['profile'], parsed['sha'])
-        else:
-            roll(parsed['binary'], parsed['profile'], parsed['sha'], parsed['fence'], parsed['recover'])
+        roll(parsed['binary'], parsed['profile'], parsed['sha'], parsed['fence'], parsed['recover'])
     except Exception as error:  # noqa: BLE001  the receipt holds the details
         print(f'selection failed: {type(error).__name__}: {error}', file=sys.stderr)
         return EXIT_SELECTION_FAILED

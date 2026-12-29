@@ -611,6 +611,7 @@ Counts: keep 207, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 1
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | deploy-gateway | Given a tagged release, when deployed, then a canary is verified and rollback is retained | Release | keep | P | ecosystem | — | — |
 | deploy-fleet | Given the serving release, when the 15-min timer runs, then each body is checked and lag alerts open | Fleet | keep | P | ecosystem | — | — |
+| deploy-body-core | Given a body whose installed releases all know the rule of the core, when its Gateway or its core is changed by name, then a core later than its Gateway is never there, also when it is cut | Fleet | keep | P | ecosystem | — | Responsible: #Rewrite. On the pool host (Ítaca) the installer does not hold the rule yet: it has releases from before it, and goes on with step 5b of the switch-on runbook until none is left, which is also needed before the global Stop is on there. |
 | deploy-teledaimon | Given a TeleDaimon change, when deployed, then the transport restarts from the release | TeleDaimon | doubt | P | ecosystem | — | — |
 | deploy-preventive-sysops | Given the preventive SysOps timer, when installed, then it is in the repo | SysOps | keep | P | ecosystem | — | — |
 

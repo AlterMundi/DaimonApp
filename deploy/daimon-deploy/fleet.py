@@ -18,7 +18,7 @@ Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
     # hold = "reason"                                             # its Gateway is not changed without --force
     ...                                                           # see fleet_body.py load_spec
 
-One act is for one body that is named: `gateway deploy|rollback --body NAME`, `core install|ready|use|status --body NAME`. What it
+One act is for one body that is named: `gateway deploy|rollback --body NAME`, `core install|use|status --body NAME`. What it
 did is what the body has, and nothing of it is kept here: a lost answer is known by reading the body again. `fleet check` (the
 timer) reads every body and publishes or resolves its alert; it changes no body.
 """
@@ -37,6 +37,8 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+
+import fleet_body
 
 HERE = Path(__file__).resolve().parent
 BODY_SCRIPT = HERE / "fleet_body.py"
@@ -135,8 +137,9 @@ def package(release, out_dir):
     host evidence) with sha256 manifests; never the host's profiles or receipts."""
     release, out_dir = Path(release), Path(out_dir)
     done = out_dir / "package.json"
-    holds = (release / "holds").exists()  # a release from before it had that file gets it later
-    if (meta := _read_json(done)) and (meta.get("release"), meta.get("holds")) == (str(release), holds):
+    if not fleet_body.knows(release, "holds", "release.json"):
+        raise ValueError(f"{release} has no readable mark that it knows the rule of the core ({fleet_body.RULE}, holds)")
+    if (meta := _read_json(done)) and meta.get("release") == str(release):
         return meta
     out_dir.mkdir(parents=True, exist_ok=True)
     staging = out_dir / "meta"
@@ -145,8 +148,7 @@ def package(release, out_dir):
     info.pop("outside_release_copies", None)
     (staging / "release.json").write_text(json.dumps(info, indent=1, sort_keys=True) + "\n")
     for name in ("source-head", "holds"):
-        if (release / name).exists():
-            (staging / name).write_text((release / name).read_text())
+        (staging / name).write_text((release / name).read_text())
     rel_lines, conv_lines = [], []
     rel = _tar_tree(release, [*PACKAGE_TREES, "daimon-gateway", "teledaimon"], rel_lines)
     conv = _tar_tree(release, CONVERSATION_TREES, conv_lines)
@@ -157,7 +159,7 @@ def package(release, out_dir):
         (out_dir / name).write_bytes(data)
     (out_dir / "rel.manifest").write_text("\n".join(sorted(rel_lines)) + "\n")
     (out_dir / "conv.manifest").write_text("\n".join(sorted(conv_lines)) + "\n")
-    meta = {"release": str(release), "holds": holds, "tag": info.get("tag"), "commit": info.get("commit"),
+    meta = {"release": str(release), "tag": info.get("tag"), "commit": info.get("commit"),
             "sha256": info.get("sha256"), "files": {"rel": len(rel_lines), "conv": len(conv_lines)},
             "digests": {n: hashlib.sha256((out_dir / n).read_bytes()).hexdigest() for n in ("rel.tgz", "conv.tgz")}}
     _write_json(done, meta)
@@ -197,7 +199,7 @@ def kit_tar(package_dir, body, tag):
 # ---------------------------------------------------------------- the fleet
 
 class Fleet:
-    def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now, holds=None):
+    def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now):
         self.cfg = cfg
         self.bodies = cfg.get("bodies", [])
         names = [b.get("name") for b in self.bodies]
@@ -209,7 +211,6 @@ class Fleet:
         self.publish = publish
         self.history = history or (lambda entry: None)
         self.clock = clock
-        self.holds = holds or (lambda tag: None)  # what a release of the Gateway carries (daimon_deploy.py), or None
 
     # -- target
     def target(self, tag="current"):
@@ -250,7 +251,7 @@ class Fleet:
         out = {"target": target, "bodies": {}}
         for body in self.bodies:
             seen = self.observe(body)
-            keys = ("core", "worked", "previous", "next", "could_start", "changing", "error")
+            keys = ("core", "worked", "back", "cut", "changing", "refuses", "error")
             out["bodies"][body["name"]] = {"serving": seen.get("tag"), "app": seen.get("app_tag"), "drift": seen.get("drift") or {},
                                            "reachable": seen["reachable"], "state": self.how(body, seen, target)[0],
                                            **{k: seen[k] for k in keys if k in seen}}
@@ -262,11 +263,11 @@ class Fleet:
         if not seen["reachable"]:
             return "unreachable", seen.get("error")
         if seen.get("changing"):
-            return "changing", f"it goes to {seen.get('next')}"
+            return "changing", None
         if not seen.get("tag"):
             return "down", "no Gateway of a release runs"
-        if seen.get("next"):
-            return "cut", f"a change to {seen['next']} did not get to its end: the same act again goes on with it"
+        if seen.get("cut"):
+            return "cut", f"a change of the Gateway did not get to its end, with the link at {seen['cut']}: the same act again goes on with it"
         if seen["tag"] != target["tag"]:
             return "behind", "hold: " + str(body["hold"]) if body.get("hold") else None
         if body.get("core_releases") and core != f"core-{(target['commit'] or '')[:8]}":
@@ -317,14 +318,6 @@ class Fleet:
         except (ValueError, IndexError):
             return {"outcome": "unknown", "reason": f"exit {code}: {(err or out).strip()[-400:]}", "now": self.observe(body)}, code or 1
 
-    def tell_what_it_carries(self, body, seen, *tags):
-        """Of each release that counts in BODY for the rule of the core and is from before it had the file `holds`: that file."""
-        for tag in {*tags, *(seen.get("could_start") or []), *(seen.get(k) for k in ("tag", "worked", "previous", "next", "back"))} & set(seen.get("unheld") or []):
-            if text := self.holds(tag):
-                said, code = self.ask(body, "holds", tag, self.send(body, f"holds-{tag}", text.encode()))
-                if code:
-                    raise ValueError(f"{body['name']} was not told what {tag} carries: {said.get('reason')}")
-
     def gateway(self, name, act, tag=None, dry_run=False, force=False):
         """`deploy` of TAG, which this host built and served well, or `rollback`, in the body NAME. (what it says, exit code)."""
         body = self.named(name)
@@ -338,11 +331,12 @@ class Fleet:
         seen = self.observe(body)
         if not seen["reachable"]:
             raise ValueError(f"{name} does not answer: {seen.get('error')}")
+        if seen.get("refuses"):
+            raise ValueError(f"{name}: {'; '.join(seen['refuses'])}; nothing changed")
         if dry_run:
             to = tag or seen.get("back")
             return {"dry_run": True, "body": name, "from": seen.get("tag"), "to": to, "core": seen.get("core"),
-                    "asked_in_the_body_then": "its rest, the checks of the release, and that it carries every core there"}, 0
-        self.tell_what_it_carries(body, seen, tag)
+                    "asked_in_the_body_then": "its rest, the checks of the release, and that no core there is later"}, 0
         if act == "deploy" and tag not in seen.get("staged", []):
             with fleet_lock(self.state_dir / "packages", wait=True):
                 package(built["release"], self.state_dir / "packages" / tag)
@@ -362,9 +356,9 @@ class Fleet:
     def core(self, name, act, *args, package=None):
         """An act of core_release.py in the body NAME. PACKAGE goes with `install`. (what it says, exit code)."""
         body = self.named(name)
-        if act in ("ready", "use"):
-            self.tell_what_it_carries(body, self.observe(body))
-        if package:
+        if package:  # nothing is sent to one that refuses
+            if why := (seen := self.observe(body)).get("refuses") or ([] if seen["reachable"] else [seen.get("error")]):
+                raise ValueError(f"{name}: {'; '.join(map(str, why))}; nothing changed")
             args = (*args, self.send(body, args[0], Path(package).read_bytes()))
         said, code = self.ask(body, "core", json.dumps(body_spec(body)), act, *args)
         if act in ("install", "use"):

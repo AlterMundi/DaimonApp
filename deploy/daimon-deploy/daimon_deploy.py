@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""daimon-deploy: one deploy tool for DaimonApp components (Gateway, TeleDaimon, the core) and for the fleet.
+"""daimon-deploy: one deploy tool for DaimonApp components (Gateway, TeleDaimon) and for the bodies of the fleet.
 
 Releases are built only from tags on the default branch into
-RELEASES/<tag>/ (never edited after the build). RELEASES/current names the last
-one that worked, `previous` the one before it, and `next` the one that a change
-goes to until it is at its end. A deploy takes the component+host lock, drains
-(bounded wait for a quiet Gateway, then a recorded cut with snapshot and
-recovery; with --at-rest it never cuts), selects through the supported selector,
-checks serving, watches, brings the one that worked back if the new one does not
-serve, rehearses the Claude account switch read-only and removes every release
-that none of the three names. A new core with an earlier Gateway is the one state
-that never is: the Gateway goes up before the core and down after it, and each
-command refuses the other order by itself.
+RELEASES/<tag>/ (never edited after the build), with RELEASES/current and
+RELEASES/previous naming the serving and rollback releases. A deploy takes the
+component+host lock, drains (bounded wait for a quiet Gateway, then a recorded
+cut with snapshot and recovery), selects through the supported selector,
+checks serving, watches, rolls back automatically, rehearses the Claude account
+switch read-only and removes every release other than current and previous.
+
+With --body NAME an act is of a body of the fleet and not of this host: gateway
+deploy and rollback, and the core. The core of this host is not installed by it.
 
 Host configuration (never in the repository): ~/.config/daimon-deploy/daimon-deploy.toml
 See docs/daimon-deploy.md. Standard library only.
@@ -24,7 +23,6 @@ import datetime as _dt
 import fcntl
 import hashlib
 import io
-import itertools
 import json
 import os
 import re
@@ -38,12 +36,11 @@ import tomllib
 import uuid
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import core_release  # noqa: E402  (beside this file in every release)
-
 HERE = Path(__file__).resolve().parent
-UNITS = Path.home() / ".config/systemd/user"
-GATEWAY_DROPIN = "zzzzzzzzzzzzz-daimon-deploy-gateway.conf"
+sys.path.insert(0, str(HERE))
+import core_release  # noqa: E402  (beside this file in every release)
+import fleet as fleet_module  # noqa: E402
+
 CONFIG = Path(os.environ.get("DAIMON_DEPLOY_CONFIG", "~/.config/daimon-deploy/daimon-deploy.toml")).expanduser()
 TAG_RE = re.compile(r"^gateway-(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$")
 PLACEHOLDER = "@RELEASE@"
@@ -62,7 +59,6 @@ EXIT_ROLLED_BACK = 71           # a probe failed after selection; previous is se
 EXIT_ROLLBACK_FAILED = 72       # rollback selection failed: inspect
 EXIT_LOCKED = 73                # another deploy holds the component lock
 EXIT_LIVE_CHANGED = 74          # serving binary changed while draining
-DISK_GUARD = 75                 # of cargo's guard of the disk: no room to build yet
 # A rollback selection is retried: the selector restores its predecessor on failure.
 ROLLBACK_SELECT_ATTEMPTS = 3
 ROLLBACK_RETRY_SECONDS = 20.0
@@ -99,10 +95,10 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
-def run(argv, *, check=True, env=None, timeout=None, cwd=None, capture=True, pass_fds=()):
+def run(argv, *, check=True, env=None, timeout=None, cwd=None, capture=True):
     merged = dict(os.environ, **(env or {}))
     result = subprocess.run([str(a) for a in argv], capture_output=capture, text=True, env=merged,
-                            timeout=timeout, cwd=cwd, pass_fds=pass_fds)
+                            timeout=timeout, cwd=cwd)
     if check and result.returncode:
         tail = ((result.stderr or "") + (result.stdout or ""))[-1500:] if capture else ""
         raise Refused(f"{Path(str(argv[0])).name} {' '.join(map(str, argv[1:3]))} failed ({result.returncode}): {tail}")
@@ -157,36 +153,6 @@ def proc_exe(pid):
     return os.path.realpath(f"/proc/{pid}/exe")
 
 
-def cpu_seconds(pid):
-    """What the process PID has used of the processor, or None."""
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-    except (OSError, IndexError, ValueError):
-        return None
-
-
-@contextlib.contextmanager
-def paused(timers, sleep=time.sleep, minutes=15):
-    """What these timers of the user start waits until the end: what one started is waited for, and at the end each that is enabled runs again,
-    also one that an earlier act left stopped when it was cut."""
-    try:
-        for timer in timers:
-            systemctl("stop", timer)
-            service = prop(timer, "Unit") or timer.replace(".timer", ".service")
-            for _ in range(30 * minutes):
-                if not prop(service, "ActiveState").startswith(("activ", "reload")):
-                    break
-                sleep(2)
-            else:
-                raise Refused(f"{service} did not end in {minutes} minutes")
-        yield
-    finally:
-        for timer in timers:
-            if prop(timer, "UnitFileState").startswith("enabled"):
-                systemctl("start", timer, check=False)
-
-
 def refuse_inside(unit):
     cgroup = Path("/proc/self/cgroup").read_text()
     if unit in cgroup:
@@ -195,9 +161,6 @@ def refuse_inside(unit):
 
 # ---------------------------------------------------------------- lock + operator record
 
-HELD = []  # the numbers of the locks of this act, which the selector gets too: a dead parent does not free what its child can still change
-
-
 @contextlib.contextmanager
 def component_lock(releases, component, action, extra_locks=()):
     """One lock per component and host; legacy coordinator locks are held too."""
@@ -205,13 +168,7 @@ def component_lock(releases, component, action, extra_locks=()):
     releases.mkdir(parents=True, exist_ok=True)
     handles = []
     try:
-        of = core_release.topics_of(core_release.TOPIC / "releases.py", releases)
-        try:
-            before = of.lock_place(releases / ".deploy.lock")
-        except of.Busy as error:
-            raise Refused(f"{error} (operator record: {read_json(releases / 'operator.json')})", EXIT_LOCKED) from None
-        handles += [before] if before else []
-        for path in [releases / ".deploy.lock/held", *map(Path, extra_locks)]:
+        for path in [releases / ".deploy.lock", *map(Path, extra_locks)]:
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = open(path, "a")
             try:
@@ -226,12 +183,9 @@ def component_lock(releases, component, action, extra_locks=()):
                   "cgroup": Path("/proc/self/cgroup").read_text().strip().split("::")[-1],
                   "started_at": now_iso()}
         write_json(releases / "operator.json", record)
-        HELD.extend(h.fileno() for h in handles)
         yield record
     finally:
         for handle in reversed(handles):
-            with contextlib.suppress(ValueError):
-                HELD.remove(handle.fileno())
             handle.close()
 
 
@@ -239,20 +193,6 @@ def operator_name():
     import pwd
     return (os.environ.get("DAIMON_DEPLOY_OPERATOR") or os.environ.get("USER")
             or pwd.getpwuid(os.getuid()).pw_name)
-
-
-def cargo_build(command, tree, env):
-    """COMMAND in TREE, with the very toolchain that the tree names. The guard of the disk is waited for, and never lowered."""
-    wanted = tomllib.loads((Path(tree) / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
-    rustc = run(["rustc", "--version"], cwd=str(tree), env=env).stdout.strip()
-    if rustc.split()[1:2] != [wanted]:
-        raise Refused(f"the tree is built with rustc {wanted}, and here is {rustc}")
-    while code := run(command, cwd=str(tree), env=env, timeout=7200, capture=False, check=False).returncode:
-        if code != DISK_GUARD:
-            raise Refused(f"{' '.join(map(str, command[:3]))} failed ({code})")
-        log("no room to build yet")
-        time.sleep(60)
-    return rustc
 
 
 def git_blob_sha(path):
@@ -333,14 +273,6 @@ def set_link(releases, name, target):
     temporary.unlink(missing_ok=True)
     temporary.symlink_to(Path(target))
     os.replace(temporary, link)
-
-
-def going(releases):
-    """The tags of RELEASES/next: the one that a change goes to until it is at its end, and the others that could still be started then."""
-    try:
-        return (Path(releases) / "next").read_text().split()
-    except FileNotFoundError:
-        return []
 
 
 def render(text, release):
@@ -583,16 +515,6 @@ def console_adapter_links(consoles):
     return found
 
 
-def release_order(release):
-    """Tags are of one branch, in the order of their names."""
-    return [int(part) for part in re.findall(r"\d+", Path(release).name)]
-
-
-def percent(before, after, seconds):
-    """Of one processor, or None where it is not known."""
-    return round(100 * (after - before) / seconds, 1) if None not in (before, after) and seconds >= 1 else None
-
-
 def release_of(releases, target):
     """The release directory name a path lies in, or None outside RELEASES."""
     roots = {os.path.realpath(releases), str(Path(releases))}
@@ -632,9 +554,8 @@ def repoint_console_adapters(consoles, releases, release):
 
 
 def gc_plan(releases, keep_extra=(), consoles=None):
-    keep = {p.name for p in (link_target(releases, name) for name in ("current", "previous")) if p} | set(going(releases))
+    keep = {p.name for p in (link_target(releases, "current"), link_target(releases, "previous")) if p}
     keep |= set(keep_extra) | referenced_paths(releases)
-    keep |= {p.name for p in sorted(release_dirs(releases), key=release_order)[-1:]}  # its commands are the ones to use, also after a way back
     # A console adapter link still naming a release keeps it: its hooks run from there.
     keep |= {name for _, target in console_adapter_links(consoles)
              if (name := release_of(releases, target))}
@@ -698,15 +619,11 @@ def console_sessions(root):
                   if p.is_dir() and p.name.isdigit() and (p / "turn-active").exists())
 
 
-# With --at-rest also what a cut would leave to be taken up again: every turn, of a console or a resident too.
-EVERY_TURN = {"running_turns": "SELECT group_concat(id) FROM turns WHERE status IN ('running','observing')"}
-
-
-def quiet_sample(journal, consoles, every=False):
+def quiet_sample(journal, consoles):
     held = json.dumps(console_sessions(consoles))
     with contextlib.closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=4)) as db:
         return {name: db.execute(sql, (held,) if "?1" in sql else ()).fetchone()[0]
-                for name, sql in {**QUIET_CHECKS, **(EVERY_TURN if every else {})}.items()}
+                for name, sql in QUIET_CHECKS.items()}
 
 
 def drain(sample, minutes, settle=5.0, interval=20.0, clock=time.monotonic, sleep=time.sleep):
@@ -766,7 +683,7 @@ def journal_failures(unit, since):
     return [line for line in text.splitlines() if any(f in line for f in FAILURE_LINES)]
 
 
-def watch(unit, binary, profile, others, minutes, interval=10.0, extra=None):
+def watch(unit, binary, profile, others, minutes, interval=30.0, extra=None):
     """Probe every interval for 'minutes'. Returns None when healthy, else the reason."""
     pid = main_pid(unit)
     since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 5))
@@ -1030,9 +947,8 @@ def bindings_in_the_way(release):
 class Gateway:
     name = "gateway"
 
-    def __init__(self, cfg, core=None):
+    def __init__(self, cfg):
         self.cfg = cfg
-        self.core = core or {}  # [core], where a change of the Gateway looks before it goes down
         self.releases = Path(cfg["releases"])
         self.unit = cfg.get("unit", "compaii-telegram.service")
         self.repo = cfg["repo"]
@@ -1043,28 +959,7 @@ class Gateway:
         # The key differs from the retired host 'selector' so an old entry is ignored.
         self.selector = Path(cfg.get("selector_override") or HERE / "select.py")
 
-        self.dropin = UNITS / f"{self.unit}.d" / cfg.get("selector_dropin", GATEWAY_DROPIN)
-
     # -- live
-    def running(self, sleep=time.sleep):
-        """`live`, or None where nothing runs for some seconds: that is what systemd says, and never that it did not answer."""
-        for _ in range(5):
-            if int(prop(self.unit, "MainPID")):
-                with contextlib.suppress(FileNotFoundError, ProcessLookupError):  # it ended meanwhile
-                    return self.live()
-            sleep(1)
-        return None
-
-    def selected(self):
-        """The releases here that the unit would start: by the drop-in of the selector, and by what systemd has read."""
-        written = self.dropin.read_text() if self.dropin.exists() else ""
-        found = re.findall(rf"(?:{re.escape(str(self.releases))}|{re.escape(str(self.releases.resolve()))})/([^/\s;]+)/daimon-gateway(?![\w.-])",
-                           f"{written}\n{prop(self.unit, 'ExecStart')}")
-        return [(self.releases / name).resolve() for name in dict.fromkeys(found)]
-
-    def going(self):
-        return [(self.releases / tag).resolve() for tag in going(self.releases)]
-
     def live(self):
         pid = main_pid(self.unit)
         if not pid:
@@ -1117,7 +1012,6 @@ class Gateway:
             meta = read_json(release / "release.json")
             if meta.get("commit") != commit or sha256(release / "daimon-gateway") != meta.get("sha256"):
                 raise Refused(f"{release} exists but does not match {tag}; releases are never edited")
-            self.holds(tag)
             return meta
         if release.exists():
             raise Refused(f"{release} exists without release.json (interrupted build); remove it first")
@@ -1140,7 +1034,8 @@ class Gateway:
         build_env = {"CARGO_TARGET_DIR": str(target_dir)}
         if self.cfg.get("toolchain_bin"):  # the pinned rust-toolchain.toml channel, when rustup is not on PATH
             build_env["PATH"] = self.cfg["toolchain_bin"] + os.pathsep + os.environ.get("PATH", "")
-        rustc = cargo_build([self.cfg.get("cargo", "cargo"), "build", "--locked", "--release"], tree, build_env)
+        run([self.cfg.get("cargo", "cargo"), "build", "--locked", "--release"], cwd=str(tree), timeout=7200,
+            env=build_env, capture=False)
         staging = self.releases / f".{tag}.staging"
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
@@ -1154,45 +1049,20 @@ class Gateway:
         for item in outside:
             log(f"warning: profile serves {item['path']} instead of the release's {item['release_file']}"
                 f" ({'same bytes' if item['equal'] else 'DIFFERENT bytes'})")
+        rustc = run(["rustc", "--version"], cwd=str(tree), env=build_env, check=False).stdout.strip()
         meta = {"component": "daimon-gateway", "tag": tag, "commit": commit, "branch": self.branch,
                 "sha256": sha256(staging / "daimon-gateway"), "built_at": now_iso(), "rustc": rustc,
                 "profile_sha256": sha256(staging / "gateway.toml"),
                 "outside_release_copies": outside}
         write_json(staging / "release.json", meta)
         (staging / "source-head").write_text(commit + "\n")
-        (staging / "holds").write_text(self.carries(commit))
+        # The cores that it carries, by the names of their releases (scripts/topic/releases.py, past_the_gateway).
+        (staging / "holds").write_text("".join(f"{c[:8]}\n" for c in git(self.repo, "rev-list", commit).stdout.split()))
         (staging / "receipts").mkdir()
         os.replace(staging, release)
         self.preflight(release)
         shutil.rmtree(target_dir / "release" / "incremental", ignore_errors=True)
         return meta
-
-    def carries(self, commit):
-        """The cores that a release of COMMIT carries (scripts/topic/releases.py `carried`): of its commit, which is first, and of every one before."""
-        return "".join(f"{c[:8]}\n" for c in git(self.repo, "rev-list", commit).stdout.split())
-
-    def holds(self, tag):
-        """What the release TAG carries. One that was built before it had the file gets it: its commit is that of its tag, and the rest is of git."""
-        release = self.releases / tag
-        if (release / "holds").exists():
-            return (release / "holds").read_text()
-        commit = git(self.repo, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip()
-        meta = read_json(release / "release.json")
-        if meta and meta.get("commit") != commit:
-            raise Refused(f"{release} is of {meta.get('commit')}, and its tag is of {commit}")
-        text = self.carries(commit)
-        if meta:
-            part = release / ".holds.new"
-            part.write_text(text)
-            part.replace(release / "holds")
-        return text
-
-    def what_it_carries(self, tag):
-        """`holds`, or None where it is not known here."""
-        try:
-            return self.holds(tag)
-        except (Refused, OSError, subprocess.SubprocessError) as error:
-            log(f"what {tag} carries is not known here: {error}")
 
     def render_into(self, staging, final):
         template = self.config_dir / "gateway.toml.in"
@@ -1280,34 +1150,35 @@ class Gateway:
                 sleep(pause)
         return None
 
+    def rollback_failed(self, release, rollback):
+        """Keep current/previous true when the rollback selection failed.
+
+        If the candidate still serves, current names it and previous names the
+        rollback target, so `daimon-deploy gateway rollback` can retry at once
+        instead of refusing a blind rollback (on 2026-12-08 the links were fixed
+        by hand). Returns the serving executable."""
+        try:
+            serving = proc_exe(main_pid(self.unit))
+        except (OSError, Refused, subprocess.SubprocessError):
+            return None
+        if serving == os.path.realpath(Path(release) / "daimon-gateway"):
+            set_link(self.releases, "previous", rollback)
+            set_link(self.releases, "current", release)
+        return serving
+
     def select(self, release, sha, fence=None):
         receipt = Path(release) / "rolling-selection-receipt.json"
         if receipt.exists():  # the selector refuses a dir that already has a receipt
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             archive = Path(release) / "receipts" if (Path(release) / "receipts").is_dir() else Path(release)
             os.replace(receipt, archive / f"{stamp}-rolling-selection-receipt.json")
-        live, binary, profile = self.running(), Path(release) / "daimon-gateway", Path(release) / "gateway.toml"
-        if not live:
-            return self.selector_does(release, "--settle", binary, profile, sha)
-        self.settle(live)
-        return self.selector_does(release, "--roll", binary, profile, sha, *(["--fence", fence] if fence else []))
-
-    def settle(self, live):
-        """The unit starts what runs now: a change that was cut may have left another there."""
-        binary = Path(live["binary"])
-        if self.selected() != [Path(live["exe"]).parent] and not self.selector_does(binary.parent, "--settle", binary, live["profile"], sha256(binary)):
-            raise Refused(f"{self.unit} would not start {binary} again, which is what it runs", EXIT_SELECTION_FAILED)
-
-    def selector_does(self, release, *how):
-        return run([sys.executable, "-B", self.selector, *how], env={"PYTHONPATH": str(release)}, timeout=600, check=False, capture=False,
-                   pass_fds=tuple(HELD)).returncode == 0
+        result = run([sys.executable, "-B", self.selector, "--roll", Path(release) / "daimon-gateway",
+                      Path(release) / "gateway.toml", sha, *(["--fence", fence] if fence else [])],
+                     env={"PYTHONPATH": str(release)}, timeout=600, check=False, capture=False)
+        return result.returncode == 0
 
     def status(self):
-        links = {"would_start": [str(r) for r in self.selected()], "current": str(link_target(self.releases, "current") or ""),
-                 "previous": str(link_target(self.releases, "previous") or ""), "next": going(self.releases),
-                 "operator": read_json(self.releases / "operator.json")}
-        if not (live := self.running()):
-            return {"unit": self.unit, "pid": None, **links}
+        live = self.live()
         managed = live["exe"].startswith(str(self.releases) + "/")
         meta = read_json(Path(live["exe"]).parent / "release.json") if managed else None
         drift = None
@@ -1328,295 +1199,102 @@ class Gateway:
                 "binary_matches_release": bool(meta) and sha256(live["exe"]) == meta.get("sha256"),
                 "drift_from_tag": drift,
                 "outside_release_copies": outside,
-                "tag": meta and meta.get("tag"), "commit": meta and meta.get("commit"), **links}
+                "tag": meta and meta.get("tag"), "commit": meta and meta.get("commit"),
+                "current": str(link_target(self.releases, "current") or ""),
+                "previous": str(link_target(self.releases, "previous") or ""),
+                "operator": read_json(self.releases / "operator.json")}
 
-    # -- one change, up or down
-    def deploy(self, tag, drain_minutes, watch_minutes, dry_run=False, at_rest=False, force=False):
-        """TAG serves and is verified, from whatever there is. Asked again after a cut, it goes on; where it is done, it says so."""
+    # -- deploy
+    def deploy(self, tag, drain_minutes, watch_minutes, dry_run=False, previous=None):
         refuse_inside(self.unit)
-        release = self.releases / str(tag)
-        # A dry run looks at what is built: it fetches, builds and writes nothing.
-        meta = read_json(release / "release.json") if dry_run else self.build(tag)
-        if not meta:
-            raise Refused(f"{tag} is not built, and a dry run does not build it: daimon-deploy gateway build --tag {tag}")
+        meta = self.build(tag)
+        release = self.releases / tag
         if sha256(release / "daimon-gateway") != meta["sha256"]:
             raise Refused("release binary differs from its release.json")
-        with contextlib.nullcontext() if dry_run else self.alone(f"deploy {tag}"):
-            now = Path(live["exe"]).parent if (live := self.running()) else None
-            worked = link_target(self.releases, "current") or now
-            if now == link_target(self.releases, "current") == release.resolve() and self.selected() == [now] and not going(self.releases):
-                return {"serving": tag, "commit": meta["commit"], "already": True}
-            if not worked:
-                raise Refused(f"{self.unit} is not running, and no release that worked is known here")
-            if release_order(release) < release_order(worked):
-                self.refuse_bindings(release, force)
-            self.preflight(release)
-            self.preflight(worked)
-            readiness = run([sys.executable, "-B", self.selector, "--resident-readiness"],
-                            env={"PYTHONPATH": str(release)}, timeout=60, check=False)
-            log("resident readiness:", readiness.stdout.strip() or readiness.stderr.strip()[-300:])
-            if dry_run:
-                return {"dry_run": True, "release": str(release), "sha256": meta["sha256"], "serving": str(now), "worked": str(worked),
-                        "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"], at_rest),
-                        "canary": "configured" if (self.cfg.get("canary") or {}).get("target") else "not_configured"}
-            return self.change("deploy", release, drain_minutes, watch_minutes, at_rest)
-
-    def way_back(self):
-        """The release that `rollback` goes to: where a change going down was cut, the one that it goes to; where one going up was, the one that
-        worked; or the one before that."""
-        to, worked = self.going()[:1], link_target(self.releases, "current")
-        if to and worked and to != [worked]:
-            return min(*to, worked, key=release_order)
-        before = link_target(self.releases, "previous")
-        return before if before and before != worked else worked if to else None
-
-    def rollback(self, watch_minutes, force=False, at_rest=False, drain_minutes=0):
-        """To the last one that worked. It waits for nothing unless it is asked for rest: a Gateway that answers nothing never records that its turns ended."""
-        refuse_inside(self.unit)
-        with self.alone("rollback"):
-            back = self.way_back()
-            if not back:
-                raise Refused("no previous release recorded")
-            live, current = self.running(), link_target(self.releases, "current")
-            if live and Path(live["exe"]).parent != current and not going(self.releases):
-                raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
-            self.refuse_bindings(back, force)
-            return self.change("rollback", back, drain_minutes, watch_minutes, at_rest)
-
-    @staticmethod
-    def refuse_bindings(release, force):
-        if found := [] if force else bindings_in_the_way(release):
-            raise Refused(f"{release.name} may not read the DMK bindings of its profiles: {'; '.join(found)}. With a release "
-                          "that does not, their turns end with no answer. If DMK v4 converted them: to a release that reads both "
-                          "names, going back is safe with --force. To an earlier one, in this order, with the host script of "
-                          "the DMK change: `step3 --back` (the bindings), this rollback, `gateway --back` (the profiles)")
-
-    def under(self, release, worked):
-        """Refuses while there is a core here that RELEASE does not carry."""
-        if folder := self.core.get("releases"):
-            core_release.under(folder, self.releases, release.name)
-        elif release_order(release) < release_order(worked) and self.core.get("none") is not True:
-            raise Refused("the Gateway goes down after the core, and where the core of this host is, is not known: [core] releases in the "
-                          "host configuration, or [core] none = true where there is none")
-
-    def link(self, name, release):
-        if release:
-            set_link(self.releases, name, release)
-        else:
-            (self.releases / name).unlink(missing_ok=True)
-
-    def go_to(self, releases):
-        """RELEASES/next has the tags of these, or is not there."""
-        if not releases:
-            (self.releases / "next").unlink(missing_ok=True)
-            return
-        with open(part := self.releases / ".next.new", "w") as out:
-            out.write("".join(f"{r.name}\n" for r in releases))
-            out.flush()
-            os.fsync(out.fileno())
-        part.replace(self.releases / "next")
-
-    @contextlib.contextmanager
-    def alone(self, action):
-        """One act at a time chooses the Gateway or the core of this host, from its first look to its last effect. What the selector does is of it, also
-        when this process has ended: it has the locks too."""
-        with component_lock(self.releases, self.name, action, self.cfg.get("legacy_locks", [])):
-            if not (cores := self.core.get("releases")):
-                yield
-                return
-            Path(cores).mkdir(mode=0o700, parents=True, exist_ok=True)
-            with core_release.choosing(cores) as lock:
-                HELD.append(lock)
-                try:
-                    yield
-                finally:
-                    HELD.remove(lock)
-
-    def could_start(self):
-        """[the release that runs and those that the unit would start], as this is now."""
-        live = self.running()
-        return list(dict.fromkeys([*([Path(live["exe"]).parent] if live else []), *self.selected()]))
-
-    def change(self, action, release, drain_minutes, watch_minutes, at_rest):
-        """Within `alone`: RELEASE serves, from whatever serves now, or from nothing. Nothing is undone. If RELEASE does not serve, the one that worked comes back, in
-        both directions; it carries every core here, as none was chosen past `current`, which it still is."""
-        release = Path(release).resolve()
-        with contextlib.ExitStack() as held:
-            live, was, can = self.running(), self.going(), self.could_start()
-            now = Path(live["exe"]).parent if live else None
-            if not link_target(self.releases, "current"):
-                if not can:
-                    raise Refused(f"which release {self.unit} starts is not known, and it runs none")
-                self.link("current", can[0])
-            worked = link_target(self.releases, "current")
-            meta = read_json(release / "release.json") or {}
-            entry = {"component": self.name, "tag": release.name, "commit": meta.get("commit"), "sha256": sha256(release / "daimon-gateway"),
-                     "from": str(now), "worked": str(worked)}
-            # A core is chosen while `current` and all of these carry it (daimon-release use).
-            others = [r for r in dict.fromkeys([*was, *can]) if r not in (release, worked)]
-            self.go_to([release, *others])
-            timers, receipts = self.cfg.get("paused_timers", []), release / "receipts"
-            receipts.mkdir(exist_ok=True)
+        live = self.live()
+        if os.path.realpath(live["binary"]) == os.path.realpath(release / "daimon-gateway"):
+            raise Refused(f"{tag} is already serving")
+        rollback = Path(previous) if previous else Path(live["binary"]).parent
+        rb_bin, rb_prof = rollback / "daimon-gateway", rollback / "gateway.toml"
+        if Path(live["binary"]).parent != rollback:
+            raise Refused(f"rollback must be the serving release ({Path(live['binary']).parent})")
+        rb_sha = sha256(rb_bin)
+        self.preflight(release)
+        run([rb_bin, "--preflight", rb_prof], timeout=30)
+        readiness = run([sys.executable, "-B", self.selector, "--resident-readiness"],
+                        env={"PYTHONPATH": str(release)}, timeout=60, check=False)
+        log("resident readiness:", readiness.stdout.strip() or readiness.stderr.strip()[-300:])
+        if dry_run:
+            return {"dry_run": True, "release": str(release), "sha256": meta["sha256"],
+                    "rollback": str(rollback), "rollback_sha256": rb_sha,
+                    "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"]),
+                    "canary": "configured" if (self.cfg.get("canary") or {}).get("target") else "not_configured"}
+        receipts = release / "receipts"
+        with component_lock(self.releases, self.name, f"deploy {tag}", self.cfg.get("legacy_locks", [])):
+            fence = self.admission_pause(live["binary"], live["profile"], 60 * drain_minutes + PAUSE_SELECT_SECONDS)
+            selected = False
             try:
-                for one in {release, worked, *others}:
-                    self.what_it_carries(one.name)
-                self.under(release, worked)
-                if now == release:  # cut after it was chosen
-                    self.settle(live)
-                    held.enter_context(paused(timers))
-                else:
-                    self.choose(action, release, entry, drain_minutes, at_rest, timers, held)
-            except (Refused, core_release.Refused, subprocess.SubprocessError, OSError, sqlite3.Error):
-                with contextlib.suppress(Refused, OSError, subprocess.SubprocessError):
-                    if release in was or release not in self.could_start():  # nothing was chosen, and nothing changed
-                        self.go_to([*was, *(r for r in others if r not in was)])
-                raise
-            if action == "deploy":
-                self.recover_cut(release, receipts / "cut-recovery.json", receipts)
-            beside = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
-            pid, since = main_pid(self.unit), time.monotonic()
-            used = cpu_seconds(pid)
-            reason, entry["canary"] = self.verify_serving(release, receipts, beside, watch_minutes)
-            if not reason and (can := self.could_start()) != [release]:
-                reason = f"{self.unit} runs or would start {', '.join(r.name for r in can)}"
-            entry["cpu_after"] = percent(used, cpu_seconds(pid), time.monotonic() - since)
+                mode, busy = drain(lambda: quiet_sample(self.cfg["journal_db"], self.cfg["consoles"]), drain_minutes)
+                held = paused_count(self.cfg["journal_db"]) if fence else 0
+                log("drain:", mode, busy, f"; new work held by the pause: {held}")
+                now = self.live()
+                if now["exe"] != live["exe"] or now["profile"] != live["profile"]:
+                    raise Refused("serving binary changed while draining; nothing selected", EXIT_LIVE_CHANGED)
+                cut = [sys.executable, "-B", HERE / "cut_recovery.py"]
+                cut_env = {"DAIMON_DEPLOY_JOURNAL": self.cfg["journal_db"]}
+                run([*cut, "snapshot", receipts / "cut-snapshot.json"], env=cut_env, timeout=60)
+                entry = {"component": self.name, "tag": tag, "commit": meta["commit"], "sha256": meta["sha256"],
+                         "from": live["exe"], "drain": mode, "admission_pause": bool(fence), "held": held}
+                if not self.select(release, meta["sha256"], fence):
+                    history(self.releases, {**entry, "outcome": "selection_failed"})
+                    raise Refused("selector failed and restored the predecessor; see rolling-selection-receipt.json",
+                                  EXIT_SELECTION_FAILED)
+                selected = True
+            finally:
+                if fence and not selected:
+                    self.admission_resume(live["binary"], live["profile"], fence)
+            if proc_exe(main_pid(self.unit)) != os.path.realpath(release / "daimon-gateway"):
+                raise Refused("selector reported success but another binary serves", EXIT_SELECTION_FAILED)
+            log("serving", tag, "; recovering cut work")
+            run([*cut, "recover", receipts / "cut-snapshot.json", release / "daimon-gateway",
+                 release / "gateway.toml", receipts / "cut-recovery.json"], env=cut_env, timeout=600, check=False)
+            others = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
+            reason, canary_state = self.verify_serving(release, receipts, others, watch_minutes)
+            entry["canary"] = canary_state
             if reason:
-                self.come_back(action, release, worked, reason, entry, receipts)
-            if release_order(worked) < release_order(release):
-                self.link("previous", worked)
-            self.link("current", release)
-            before = link_target(self.releases, "previous")
-            if before and release_order(before) >= release_order(release):  # after `current`: a cut before it does not forget the way back
-                self.link("previous", None)
-            self.go_to([])
+                log("probe failed:", reason, "; rolling back to", rollback)
+                attempt = self.select_rollback(rollback, rb_sha)
+                if attempt:
+                    entry["rollback_attempts"] = attempt
+                    run([*cut, "recover", receipts / "cut-snapshot.json", rb_bin, rb_prof,
+                         receipts / "cut-recovery-after-rollback.json"], env=cut_env, timeout=600, check=False)
+                    # Recorded for the operator; the rollback itself is already decided.
+                    canary_probe(rb_bin, rb_prof, self.cfg.get("canary"), receipts, "after_rollback")
+                    history(self.releases, {**entry, "outcome": "rolled_back", "reason": reason})
+                    raise Refused(f"rolled back: {reason}", EXIT_ROLLED_BACK)
+                serving = self.rollback_failed(release, rollback)
+                history(self.releases, {**entry, "outcome": "rollback_failed", "reason": reason,
+                                        "rollback_attempts": ROLLBACK_SELECT_ATTEMPTS, "serving": serving})
+                raise Refused(f"ROLLBACK SELECTION FAILED after {ROLLBACK_SELECT_ATTEMPTS} attempts; {serving} serves "
+                              "and current/previous name it; retry with 'daimon-deploy gateway rollback --launch' "
+                              "and inspect the selector receipt", EXIT_ROLLBACK_FAILED)
+            set_link(self.releases, "previous", rollback)
+            set_link(self.releases, "current", release)
             adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, release)
             log("console adapters repointed:", adapters)
-            entry.update(console_adapters=adapters, previous=str(link_target(self.releases, "previous") or ""))
-            if action == "rollback":
-                history(self.releases, {**entry, "outcome": "manual_rollback", "to": str(release)})
-                return {"serving": release.name, **entry}
             rehearsal = account_switch_rehearsal(release)
             write_json(receipts / "account-switch-rehearsal.json", rehearsal)
             log("account switch rehearsal:", rehearsal.get("state"), rehearsal.get("switch_targets"))
-            entry["account_switch"] = rehearsal.get("state")
-            entry["gc"] = gc(self.releases, apply=True, consoles=self.cfg.get("consoles")) if release_order(release) >= release_order(worked) else None
-            history(self.releases, {**entry, "outcome": "serving"})
-            if (receipts / "cut-recovery.json").exists():
-                subprocess.Popen([sys.executable, "-B", HERE / "cut_recovery.py", "verify", receipts / "cut-snapshot.json",
-                                  receipts / "cut-recovery.json", receipts / "cut-verify.json", "120"],
-                                 env=dict(os.environ, DAIMON_DEPLOY_JOURNAL=self.cfg["journal_db"]), stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-            return {"serving": release.name, **entry}
-
-    def choose(self, action, release, entry, drain_minutes, at_rest, timers, held):
-        """RELEASE chosen by the selector at a moment that allows it. With AT_REST nothing is ever cut: what does not come to rest in the time of one
-        pause of the admission goes on, and is waited for again. Where nothing runs there is nothing to wait for."""
-        def sample():
-            return quiet_sample(self.cfg["journal_db"], self.cfg["consoles"], at_rest)
-
-        def rested():
-            try:
-                return not any(sample().values())
-            except sqlite3.Error:  # what cannot be read counts as busy
-                return False
-
-        live, receipts = self.running(), release / "receipts"
-        for _ in itertools.count():
-            if not live:
-                held.enter_context(paused(timers))
-                systemctl("stop", self.unit, timeout=120, check=False)  # one that starts and ends again and again
-                for old in ("cut-snapshot.json", "cut-recovery.json", "cut-recovery-after-rollback.json"):
-                    (receipts / old).unlink(missing_ok=True)
-                if not self.select_rollback(release, entry["sha256"]):
-                    history(self.releases, {**entry, "outcome": "selection_failed"})
-                    raise Refused(f"{release.name} was not started, and nothing ran before; see the output of the selector", EXIT_SELECTION_FAILED)
-                self.ask_the_new(release)
-                return
-            calm = 0
-            while at_rest and calm < 2:
-                calm = calm + 1 if rested() else 0
-                time.sleep(3)
-            with contextlib.ExitStack() as trying:
-                trying.enter_context(paused(timers))
-                used, since = cpu_seconds(live["pid"]), time.monotonic()
-                fence, mode, chosen, asked = None, "none", False, live
-                try:
-                    if action == "deploy" or at_rest:
-                        fence = self.admission_pause(live["binary"], live["profile"], 60 * drain_minutes + PAUSE_SELECT_SECONDS)
-                        mode, busy = drain(sample, drain_minutes)
-                        entry["held"] = paused_count(self.cfg["journal_db"]) if fence else 0
-                        log("drain:", mode, busy, f"; new work held by the pause: {entry['held']}")
-                        if at_rest and mode != "quiet":
-                            log("still busy, and nothing is cut: it is waited for again")
-                            continue
-                    entry.update(drain=mode, admission_pause=bool(fence),
-                                 cpu_before=percent(used, cpu_seconds(live["pid"]), time.monotonic() - since))
-                    if not (there := self.running()):
-                        live = None
-                        continue
-                    if there["exe"] != live["exe"] or there["profile"] != live["profile"]:
-                        raise Refused("serving binary changed while draining; nothing selected", EXIT_LIVE_CHANGED)
-                    if action == "deploy":
-                        run([sys.executable, "-B", HERE / "cut_recovery.py", "snapshot", receipts / "cut-snapshot.json"],
-                            env={"DAIMON_DEPLOY_JOURNAL": self.cfg["journal_db"]}, timeout=60)
-                        for old in ("cut-recovery.json", "cut-recovery-after-rollback.json"):
-                            (receipts / old).unlink(missing_ok=True)
-                        chosen = self.select(release, entry["sha256"], fence)
-                    else:
-                        chosen = bool(self.select_rollback(release, entry["sha256"]))
-                    if not chosen:
-                        history(self.releases, {**entry, "outcome": "selection_failed"})
-                        raise Refused("selector failed and restored the predecessor; see rolling-selection-receipt.json", EXIT_SELECTION_FAILED)
-                finally:
-                    if fence and not chosen:
-                        self.admission_resume(asked["binary"], asked["profile"], fence)
-                if proc_exe(main_pid(self.unit)) != os.path.realpath(release / "daimon-gateway"):
-                    raise Refused("selector reported success but another binary serves", EXIT_SELECTION_FAILED)
-                log("serving", release.name)
-                self.ask_the_new(release)
-                held.push(trying.pop_all())
-                return
-
-    def ask_the_new(self, release, seconds=45, sleep=time.sleep, clock=time.monotonic):
-        """The time in which a new Gateway takes up what it finds, used to ask it. One that leaves two questions in a row without answer goes to the
-        canary at once, which decides."""
-        end, silent = clock() + seconds, 0
-        while silent < 2 and clock() < end:
-            try:
-                answered = not run([release / "daimon-gateway", "--control", release / "gateway.toml", "coordination", "graph", '{"limit":1}'],
-                                   check=False, timeout=5).returncode
-            except (OSError, subprocess.SubprocessError):
-                answered = False
-            silent = 0 if answered else silent + 1
-            sleep(2)
-        log("the new Gateway does not answer: to the canary at once" if silent == 2 else f"the new Gateway answered for {seconds} s")
-
-    def recover_cut(self, release, into, receipts):
-        """What the change cut is taken up again, once: `ask_the_new` was the wait before it."""
-        if (receipts / "cut-snapshot.json").exists() and not into.exists():
-            run([sys.executable, "-B", HERE / "cut_recovery.py", "recover", receipts / "cut-snapshot.json", release / "daimon-gateway",
-                 release / "gateway.toml", into], timeout=600, check=False,
-                env={"DAIMON_DEPLOY_JOURNAL": self.cfg["journal_db"], "DAIMON_DEPLOY_RECOVER_SETTLE_SECONDS": "0"})
-
-    def come_back(self, action, release, worked, reason, entry, receipts):
-        """RELEASE does not serve: the one that worked does again, and this always ends in a refusal. `next` stays until it serves."""
-        if worked == release:
-            history(self.releases, {**entry, "outcome": "down", "reason": reason})
-            raise Refused(f"{release.name} does not serve well ({reason}), and it is the last one that worked: nothing is chosen in its place", EXIT_ROLLBACK_FAILED)
-        log("probe failed:", reason, "; back to", worked)
-        attempt = self.select_rollback(worked, sha256(worked / "daimon-gateway"))
-        if not attempt:
-            serving = proc_exe(main_pid(self.unit))
-            history(self.releases, {**entry, "outcome": "rollback_failed", "reason": reason, "rollback_attempts": ROLLBACK_SELECT_ATTEMPTS, "serving": serving})
-            raise Refused(f"ROLLBACK SELECTION FAILED after {ROLLBACK_SELECT_ATTEMPTS} attempts; {serving} serves; retry with "
-                          f"'daimon-deploy gateway deploy --tag {worked.name} --launch' and inspect the selector receipt", EXIT_ROLLBACK_FAILED)
-        if action == "deploy":
-            self.recover_cut(worked, receipts / "cut-recovery-after-rollback.json", receipts)
-        # Recorded for the operator; that it comes back is already decided.
-        canary_probe(worked / "daimon-gateway", worked / "gateway.toml", self.cfg.get("canary"), receipts, "after_rollback")
-        self.go_to([r for r in self.could_start() if r != worked])
-        history(self.releases, {**entry, "outcome": "rolled_back", "reason": reason, "rollback_attempts": attempt})
-        raise Refused(f"rolled back: {reason}", EXIT_ROLLED_BACK)
+            collected = gc(self.releases, apply=True, consoles=self.cfg.get("consoles"))
+            history(self.releases, {**entry, "outcome": "serving", "rollback": str(rollback),
+                                    "account_switch": rehearsal.get("state"), "gc": collected,
+                                    "console_adapters": adapters})
+            subprocess.Popen([sys.executable, "-B", HERE / "cut_recovery.py", "verify", receipts / "cut-snapshot.json",
+                              receipts / "cut-recovery.json", receipts / "cut-verify.json", "120"],
+                             env=dict(os.environ, **cut_env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            return {"serving": tag, "commit": meta["commit"], "sha256": meta["sha256"], "previous": str(rollback),
+                    "drain": mode, "canary": canary_state, "account_switch": rehearsal.get("state"), "gc": collected}
 
     def verify_serving(self, release, receipts, others, watch_minutes):
         """After selection: the canary, the watch, then the canary again at the end of the watch.
@@ -1633,6 +1311,34 @@ class Gateway:
         last = canary_probe(binary, profile, cfg, receipts, "end_of_watch")
         return canary_reason(last), last["state"]
 
+    def rollback(self, watch_minutes, force=False):
+        refuse_inside(self.unit)
+        current, previous = link_target(self.releases, "current"), link_target(self.releases, "previous")
+        if not previous:
+            raise Refused("no previous release recorded")
+        live = self.live()
+        if Path(live["exe"]).parent != current:
+            raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
+        found = [] if force else bindings_in_the_way(previous)
+        if found:
+            raise Refused(f"{previous.name} may not read the DMK bindings of its profiles: {'; '.join(found)}. With a release "
+                          "that does not, their turns end with no answer. If DMK v4 converted them: to a release that reads both "
+                          "names, going back is safe with --force. To an earlier one, in this order, with the host script of "
+                          "the DMK change: `step3 --back` (the bindings), this rollback, `gateway --back` (the profiles)")
+        with component_lock(self.releases, self.name, "rollback", self.cfg.get("legacy_locks", [])):
+            sha = sha256(previous / "daimon-gateway")
+            if not self.select_rollback(previous, sha):
+                raise Refused("rollback selection failed; predecessor retained", EXIT_SELECTION_FAILED)
+            others = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
+            reason, canary_state = self.verify_serving(previous, previous / "receipts", others, watch_minutes)
+            set_link(self.releases, "current", previous)
+            set_link(self.releases, "previous", current)
+            adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, previous)
+            history(self.releases, {"component": self.name, "outcome": "manual_rollback", "to": str(previous),
+                                    "watch": reason or "ok", "canary": canary_state,
+                                    "console_adapters": adapters})
+            return {"serving": str(previous), "watch": reason or "ok", "canary": canary_state}
+
 
 class TeleDaimon:
     """TeleDaimon runs the Gateway release's own binary (argv0 'teledaimon').
@@ -1644,7 +1350,6 @@ class TeleDaimon:
     def __init__(self, cfg, gateway_cfg):
         self.cfg = cfg
         self.gateway = Gateway(gateway_cfg)
-        self.timers = gateway_cfg.get("paused_timers", [])
         self.unit = cfg.get("unit", "compaii-teledaimon.service")
         self.dropin = Path(cfg.get("dropin_dir", f"~/.config/systemd/user/{self.unit}.d")).expanduser() / \
             cfg.get("dropin", "zzzzzzzzzzzzzzzz-daimon-deploy.conf")
@@ -1706,7 +1411,7 @@ class TeleDaimon:
         live = self.live()
         gateway_pid = main_pid(self.gateway.unit)
         if live["wrapper"] == str(wrapper):
-            return {"serving": release.name, "already": True}
+            raise Refused(f"TeleDaimon already serves {release.name}")
         before = self.dropin.read_text() if self.dropin.exists() else None
         proposed = self.selection(wrapper, profile)
         previous_selection = self.selection(live["wrapper"], live["profile"])
@@ -1715,7 +1420,7 @@ class TeleDaimon:
         receipt = {"phase": "prepared", "from": live, "to": str(wrapper), "gateway_pid": gateway_pid,
                    "dropin_before": before}
         path = release / "receipts" / f"teledaimon-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json"
-        with component_lock(releases, self.name, f"deploy {release.name}"), paused(self.timers):
+        with component_lock(releases, self.name, f"deploy {release.name}"):
             write_json(path, receipt)
             self.write_dropin(before, proposed)
             try:
@@ -1751,148 +1456,6 @@ class TeleDaimon:
 
 
 # ---------------------------------------------------------------- drop-in tidy
-
-# ---------------------------------------------------------------- the core
-
-CORE_BUILDS = (("daimon-entry", "daimon-engine-flag", "daimon-adapter-claude", "daimon-adapter-codex", "daimon-adapter-acp",
-                "daimon-adapter-agy-sdk"),
-               ("daimon-adapter-reference",))  # apart: its features are not to reach the others
-
-
-class Core:
-    """The package of the core of a commit of the default branch, and the releases of the core on this host (core_release.py).
-
-    build makes PACKAGES/core-COMMIT8.tgz with its digest beside it, once the commit's whole run passed; install puts that very file beside
-    the releases that serve; use is `daimon-release use`, and the way back is the same act with the one before, or with none. The three last
-    are the same here and in any body."""
-
-    def __init__(self, cfg, gateway_cfg):
-        if not cfg or not cfg.get("releases") or not cfg.get("packages"):
-            raise Refused("no [core] with releases and packages in the host configuration")
-        self.cfg = cfg
-        self.releases, self.packages = Path(cfg["releases"]), Path(cfg["packages"])
-        self.gateway = Gateway(gateway_cfg, cfg)
-        self.repo, self.branch = gateway_cfg["repo"], gateway_cfg.get("default_branch", "master")
-        self.toolchain = cfg.get("toolchain_bin", gateway_cfg.get("toolchain_bin"))
-
-    def commit(self, value):
-        git(self.repo, "fetch", "-q", "origin", self.branch, "--tags", "--force")
-        commit = git(self.repo, "rev-parse", "--verify", f"{value}^{{commit}}").stdout.strip()
-        if git(self.repo, "merge-base", "--is-ancestor", commit, f"origin/{self.branch}", check=False).returncode:
-            raise Refused(f"{commit[:8]} is not on origin/{self.branch}; releases come only from the default branch")
-        return commit
-
-    def served(self):
-        """The commit of the release that serves here, or None."""
-        name = core_release.serving(self.releases)
-        return (read_json(self.releases / name / core_release.RECORD) or {}).get("commit") if name else None
-
-    def build(self, value, reviewed=None, force=False, only_build=False):
-        commit = self.commit(value)
-        name = core_release.name_of(commit)
-        archive, meta = self.packages / f"{name}.tgz", self.packages / f"{name}.json"
-        if reviewed:
-            if git(self.repo, "merge-base", "--is-ancestor", reviewed, commit, check=False).returncode:
-                raise Refused(f"{commit[:8]} does not hold the reviewed {reviewed[:8]}")
-            if differs := git(self.repo, "diff", "--stat", reviewed, commit).stdout.strip():
-                if not force:
-                    raise Refused(f"{commit[:8]} is not the tree that was reviewed; read the difference, then --force:\n{differs[-3000:]}")
-        before = self.served()
-        if before and git(self.repo, "merge-base", "--is-ancestor", before, commit, check=False).returncode:
-            raise Refused(f"{commit[:8]} does not hold what serves ({before[:8]})")
-        if (done := read_json(meta)) and not only_build:  # what was asked holds of this commit: only now one from before does
-            if done.get("commit") != commit or not archive.is_file() or sha256(archive) != done.get("sha256"):
-                raise Refused(f"{archive} is not what {meta} says; packages are never edited")
-            return done
-        tree, target = Path(self.cfg["build_worktree"]), Path(self.cfg["cargo_target"])
-        ok, free, floor = free_enough(target.parent if target.parent.exists() else "/")
-        if not ok:
-            raise Refused(f"free space {free >> 30} GiB is under the floor {floor >> 30} GiB; free space first")
-        if not tree.exists():
-            git(self.repo, "worktree", "add", "-q", "--detach", str(tree), commit)
-        if git(str(tree), "status", "--porcelain").stdout.strip():
-            raise Refused(f"build worktree {tree} has local changes")
-        git(str(tree), "checkout", "-q", "--detach", commit)
-        gate = [sys.executable, "-B", str(tree / "scripts/v1_acceptance.py"), "--release", commit]
-        # The record of a whole green run comes first; a build ahead of it packs nothing.
-        record = None if only_build else json.loads(run(gate, cwd=str(tree), timeout=600).stdout)
-        # The programs go to other bodies: no folder of this host stays in them, and pack refuses one that has any.
-        private = {Path.home(): "/builder", target: "/target", tree: "/source"}  # the last one that fits is used
-        env = {"CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0",
-               "RUSTFLAGS": " ".join(f"--remap-path-prefix={at}={name}" for at, name in private.items()),
-               **{flags: " ".join(f"-ffile-prefix-map={at}={name}" for at, name in private.items()) for flags in ("CFLAGS", "CXXFLAGS")}}
-        if self.toolchain:
-            env["PATH"] = self.toolchain + os.pathsep + os.environ.get("PATH", "")
-        if self.cfg.get("jobs"):
-            env["CARGO_BUILD_JOBS"] = str(self.cfg["jobs"])
-        cargo = self.cfg.get("cargo", ["cargo"])
-        os.umask(0o022)
-        for packages in CORE_BUILDS:
-            argv = [*cargo, "build", "--release", "--locked", *(a for p in packages for a in ("-p", p))]
-            rustc = cargo_build(argv, tree, env)
-        if git(str(tree), "status", "--porcelain").stdout.strip():
-            raise Refused(f"the build changed {tree}")
-        if only_build:
-            return {"built": commit, "packed": False}
-        run([*gate, "--bin", str(target / "release")], cwd=str(tree), timeout=600)  # its programs say this commit
-        when = int(git(self.repo, "show", "-s", "--format=%ct", commit).stdout)
-        version = (f"{name}\n\nSource: {commit}, tree {git(self.repo, 'rev-parse', commit + '^{tree}').stdout.strip()}\n"
-                   f"{rustc}, cargo build --release --locked\nTopics follow `current`: scripts/topic/daimon-release\n")
-        try:
-            digest = core_release.pack(self.repo, commit, target / "release", record, version, archive, when, private)
-        except core_release.Refused as error:
-            raise Refused(str(error)) from None
-        out = {"name": name, "commit": commit, "sha256": digest, "size": archive.stat().st_size, "built_at": now_iso(), "rustc": rustc}
-        if before:  # a script or an adapter may need one of these
-            packed = {of for of, _ in core_release.tree_files(self.repo, commit).values()}
-            added = git(self.repo, "diff", "--name-only", "--diff-filter=A", before, commit, "--", "adapters", "scripts").stdout.split()
-            out["new_and_not_packed"] = [f for f in added if f not in packed and not re.search(r"(^|/)tests?/|test|\.rs$", f)]
-        write_json(meta, out)
-        return out
-
-    def locked_build(self, *args):
-        with component_lock(self.packages, "core", f"build {args[0]}"):
-            return self.build(*args)
-
-    def package(self, value):
-        """(name, digest, file) of the package of a commit, which was built here."""
-        meta = package_of(self.packages, self.commit(value))
-        return meta["name"], meta["sha256"], self.packages / f"{meta['name']}.tgz"
-
-    def name(self, value):
-        """The name of the release of a commit; `none` for None."""
-        return core_release.name_of(self.commit(value)) if value else core_release.NONE
-
-    def install(self, value):
-        """One that is here already needs no package: it is checked, with what is of this host in its one place."""
-        name = self.name(value)
-        of = (name, None, None) if (self.releases / name).is_dir() else self.package(value)
-        return core_release.install(self.releases, self.gateway.releases, *of)
-
-    def ready(self, value):
-        return core_release.ready(self.releases, self.name(value))
-
-    def use(self, value):
-        """The rule of the core reads which Gateway worked last: nothing else is to serve or to start."""
-        name = self.name(value)
-        with core_release.choosing(self.releases), paused(self.gateway.cfg.get("paused_timers", [])):
-            worked = link_target(self.gateway.releases, "current")
-            if others := [r.name for r in self.gateway.could_start() if r != worked]:
-                raise Refused(f"{others[0]} serves or would start, and the last Gateway that worked is {worked and worked.name}: `gateway deploy` first")
-            for one in filter(None, [worked, *self.gateway.going()]):
-                self.gateway.what_it_carries(one.name)
-            return core_release.use(self.releases, self.gateway.releases, name)
-
-    def status(self):
-        return {**core_release.status(self.releases), "packages": sorted(p.stem for p in self.packages.glob("core-*.tgz"))}
-
-
-def package_of(packages, commit):
-    meta = read_json(Path(packages) / f"{core_release.name_of(commit)}.json") or {}
-    if meta.get("commit") != commit:
-        raise Refused(f"no package of the core of {commit[:8]} in {packages}: daimon-deploy core build --commit {commit}")
-    return meta
-
 
 def parse_dropin(text):
     """Directives of a drop-in as (section, key, value) triples, comments dropped."""
@@ -1969,27 +1532,18 @@ def launch(argv, unit_name):
     return {"launched": unit_name, "follow": f"journalctl --user -u {unit_name} -f"}
 
 
-def fleet_of(cfg, gateway, publish=None):
-    import fleet as fleet_module  # beside this file in every release
-    section = cfg.get("fleet")
-    if not section or not section.get("bodies"):
-        raise Refused("no [[fleet.bodies]] in the host configuration")
-    return fleet_module.Fleet(section, gateway.releases, publish=publish, history=lambda entry: history(gateway.releases, entry),
-                              holds=gateway.what_it_carries)
-
-
 def fleet_command(cfg, gateway, args):
     """fleet status | check: every body read, and with check the alerts. (result, exit code)."""
-    import fleet as fleet_module
+    if args.action not in ("status", "check"):
+        raise Refused(f"fleet has no {args.action}")
+    fleet = fleet_of(cfg, gateway)
     if args.action == "status":
-        return fleet_of(cfg, gateway).status(), EXIT_OK
-    publish = None
-    if (cfg.get("fleet") or {}).get("alerts"):
+        return fleet.status(), EXIT_OK
+    if cfg["fleet"].get("alerts"):
         try:
-            publish = fleet_module.alerts_publisher(cfg["fleet"]["alerts"], HERE.parent.parent)
+            fleet.publish = fleet_module.alerts_publisher(cfg["fleet"]["alerts"], HERE.parent.parent)
         except Exception as error:  # noqa: BLE001 - the bodies are read all the same; the missing alert route is reported
             log("fleet alerts unavailable:", type(error).__name__)
-    fleet = fleet_of(cfg, gateway, publish)
     try:
         with fleet_module.fleet_lock(fleet.state_dir):
             out = fleet.check()
@@ -1999,52 +1553,102 @@ def fleet_command(cfg, gateway, args):
     return out, EXIT_BODY if wrong or "error" in out else EXIT_OK
 
 
+def fleet_of(cfg, gateway):
+    if not (section := cfg.get("fleet")) or not section.get("bodies"):
+        raise Refused("no [[fleet.bodies]] in the host configuration")
+    return fleet_module.Fleet(section, gateway.releases, history=lambda entry: history(gateway.releases, entry))
+
+
 def in_body(cfg, gateway, args):
     """The act of `gateway` or `core` in the body that --body names. (result, exit code)."""
+    if args.launch or args.drain_minutes is not None or args.watch_minutes is not None or (args.dry_run and args.component == "core"):
+        raise Refused("--launch, --drain-minutes and --watch-minutes are of this host, and --dry-run is of the Gateway: a body waits and watches as its entry says")
     fleet = fleet_of(cfg, gateway)
     try:
-        if args.component == "gateway":
-            return fleet.gateway(args.body, args.action, args.tag, args.dry_run, args.force)
-        core = Core(cfg.get("core"), cfg["gateway"])
-        if args.action == "status":
-            return fleet.core(args.body, "status")
-        if args.action == "install":
-            name, digest, package = core.package(args.commit)
-            return fleet.core(args.body, "install", name, digest, package=package)
-        return fleet.core(args.body, args.action, core.name(args.commit))
+        match args.component, args.action:
+            case "gateway", ("deploy" | "rollback"):
+                if (args.action == "deploy") != bool(args.tag):
+                    raise Refused("deploy needs --tag, and rollback takes none")
+                return fleet.gateway(args.body, args.action, args.tag, args.dry_run, args.force)
+            case "core", "status":
+                return fleet.core(args.body, "status")
+            case "core", "install":
+                commit = tagged(gateway, args.commit)
+                meta = read_json(Path(cfg["core"]["packages"]) / f"{core_release.name_of(commit)}.json") or {}
+                if meta.get("commit") != commit:
+                    raise Refused(f"no package of the core of {commit[:8]} here: daimon-deploy core build --commit {commit}")
+                return fleet.core(args.body, "install", meta["name"], meta["sha256"], package=Path(cfg["core"]["packages"]) / f"{meta['name']}.tgz")
+            case "core", "use" if bool(args.commit) != args.none:
+                return fleet.core(args.body, "use", "none" if args.none else core_release.name_of(tagged(gateway, args.commit)))
+        raise Refused(f"{args.component} {args.action} is not of a body, or lacks --commit or --none")
     except ValueError as error:
         raise Refused(str(error)) from None
 
 
-# What each act takes, beside its name. Any other option is refused: one that is typed and not used says what does not happen.
-ACTS = {
-    "status": {"status": ""},
-    "gateway": {"status": "", "tag": "push", "adopt": "rebase_from apply", "build": "tag", "gc": "apply", "tidy": "apply", "rehearse": "", "canary": "",
-                "deploy": "tag body drain_minutes watch_minutes at_rest force dry_run launch",
-                "rollback": "body drain_minutes watch_minutes at_rest force dry_run launch"},
-    "teledaimon": {"status": "", "tidy": "apply", "deploy": "tag watch_minutes dry_run launch"},
-    "core": {"status": "body", "build": "commit reviewed force only_build", "install": "commit body", "ready": "commit none body", "use": "commit none body"},
-    "fleet": {"status": "", "check": ""},
-}
+def tagged(gateway, value):
+    """The commit of VALUE, which is on the default branch."""
+    if not value:
+        raise Refused("--commit is required")
+    git(gateway.repo, "fetch", "-q", "origin", gateway.branch, "--tags", "--force")
+    commit = git(gateway.repo, "rev-parse", "--verify", f"{value}^{{commit}}").stdout.strip()
+    if git(gateway.repo, "merge-base", "--is-ancestor", commit, f"origin/{gateway.branch}", check=False).returncode:
+        raise Refused(f"{commit[:8]} is not on origin/{gateway.branch}; releases come only from the default branch")
+    return commit
 
 
-def refuse_unused(parser, args):
-    if args.action not in ACTS[args.component]:
-        raise Refused(f"{args.component} has no {args.action}")
-    takes = ACTS[args.component][args.action].split()
-    given = [k for k, v in vars(args).items() if k not in ("component", "action") and v != parser.get_default(k)]
-    if unused := [f"--{k.replace('_', '-')}" for k in given if k not in takes]:
-        raise Refused(f"{args.component} {args.action} has no {', '.join(unused)}")
-    if here := [k for k in ("drain_minutes", "watch_minutes", "at_rest") if args.body and getattr(args, k)]:
-        raise Refused(f"--{here[0].replace('_', '-')} is of this host: a body waits and watches as its own entry says (gate_minutes, watch_seconds), and never cuts")
-    if args.component == "gateway" and args.action == "rollback" and args.dry_run and not args.body:
-        raise Refused("gateway rollback has no --dry-run here: `gateway status` says what it goes to")
-    if args.component == "gateway" and args.action == "deploy" and not args.tag:
-        raise Refused("--tag is required")
-    if args.component == "core" and args.action not in ("status",) and bool(args.commit) == args.none:
-        raise Refused("--commit is required" + (", or --none" if "none" in takes else ""))
-    if args.dry_run and getattr(args, "launch", False):
-        raise Refused("a --dry-run restarts nothing: it needs no --launch")
+CORE_BUILDS = (("daimon-entry", "daimon-engine-flag", "daimon-adapter-claude", "daimon-adapter-codex", "daimon-adapter-acp",
+                "daimon-adapter-agy-sdk"),
+               ("daimon-adapter-reference",))  # apart: its features are not to reach the others
+
+
+def build_core(cfg, gateway, value):
+    """PACKAGES/core-COMMIT8.tgz of a commit of the default branch whose whole run passed, with its digest beside it: what every body gets."""
+    commit, repo = tagged(gateway, value), gateway.repo
+    name, packages, tree, target = core_release.name_of(commit), Path(cfg["packages"]), Path(cfg["build_worktree"]), Path(cfg["cargo_target"])
+    archive, meta = packages / f"{name}.tgz", packages / f"{name}.json"
+    if done := read_json(meta):
+        if done.get("commit") != commit or not archive.is_file() or sha256(archive) != done.get("sha256"):
+            raise Refused(f"{archive} is not what {meta} says; packages are never edited")
+        return done
+    ok, free, floor = free_enough(target.parent if target.parent.exists() else "/")
+    if not ok:
+        raise Refused(f"free space {free >> 30} GiB is under the floor {floor >> 30} GiB; free space first")
+    if not tree.exists():
+        git(repo, "worktree", "add", "-q", "--detach", str(tree), commit)
+    if git(str(tree), "status", "--porcelain").stdout.strip():
+        raise Refused(f"build worktree {tree} has local changes")
+    git(str(tree), "checkout", "-q", "--detach", commit)
+    gate = [sys.executable, "-B", str(tree / "scripts/v1_acceptance.py"), "--release", commit]
+    record = json.loads(run(gate, cwd=str(tree), timeout=600).stdout)
+    # The programs go to other bodies: no folder of this host stays in them, and pack refuses one that has any.
+    private = {Path.home(): "/builder", target: "/target", tree: "/source"}  # the last one that fits is used
+    env = {"CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0",
+           "RUSTFLAGS": " ".join(f"--remap-path-prefix={at}={to}" for at, to in private.items()),
+           **{flags: " ".join(f"-ffile-prefix-map={at}={to}" for at, to in private.items()) for flags in ("CFLAGS", "CXXFLAGS")}}
+    if gateway.cfg.get("toolchain_bin"):
+        env["PATH"] = gateway.cfg["toolchain_bin"] + os.pathsep + os.environ.get("PATH", "")
+    os.umask(0o022)
+    for some in CORE_BUILDS:
+        run([*cfg.get("cargo", ["cargo"]), "build", "--release", "--locked", *(a for p in some for a in ("-p", p))], cwd=str(tree), timeout=7200, env=env, capture=False)
+    if git(str(tree), "status", "--porcelain").stdout.strip():
+        raise Refused(f"the build changed {tree}")
+    run([*gate, "--bin", str(target / "release")], cwd=str(tree), timeout=600)  # its programs say this commit
+    rustc = run(["rustc", "--version"], cwd=str(tree), env=env, check=False).stdout.strip()
+    version = f"{name}\n\nSource: {commit}\n{rustc}, cargo build --release --locked\n"
+    digest = core_release.pack(repo, commit, target / "release", record, version, archive, int(git(repo, "show", "-s", "--format=%ct", commit).stdout), private)
+    out = {"name": name, "commit": commit, "sha256": digest, "size": archive.stat().st_size, "built_at": now_iso(), "rustc": rustc}
+    write_json(meta, out)
+    return out
+
+
+def core_here(cfg, gateway, args):
+    """The core of this host is not installed by this tool yet (docs/daimon-deploy.md#this-host)."""
+    if args.action != "build":
+        raise Refused(f"core {args.action} is of a body: --body NAME. This host has releases from before the rule of the core, and goes on with its own way")
+    if not (core := cfg.get("core")):
+        raise Refused("no [core] in the host configuration")
+    with component_lock(core["packages"], "core", f"build {args.commit}"):
+        return build_core(core, gateway, args.commit)
 
 
 def main(argv=None):
@@ -2053,58 +1657,47 @@ def main(argv=None):
     parser.add_argument("component", choices=("gateway", "teledaimon", "core", "fleet", "status"))
     parser.add_argument("action", nargs="?", default="status",
                         choices=("status", "tag", "adopt", "build", "deploy", "rollback", "gc", "tidy", "rehearse",
-                                 "canary", "check", "install", "ready", "use"))
+                                 "canary", "check", "install", "use"))
     parser.add_argument("--tag")
     parser.add_argument("--push", action="store_true", help="tag: push the new tag to origin")
     parser.add_argument("--apply", action="store_true", help="adopt/gc/tidy: change files (default: plan only)")
     parser.add_argument("--rebase-from", action="append", default=[], metavar="DIR")
     parser.add_argument("--drain-minutes", type=float)
     parser.add_argument("--watch-minutes", type=float)
-    parser.add_argument("--dry-run", action="store_true",
-                        help="say what would be done and change nothing; refused where that is not possible")
-    parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
-    parser.add_argument("--body", metavar="NAME", help="gateway deploy, rollback; core install, ready, use, status: in this fleet body, and not here")
-    parser.add_argument("--at-rest", action="store_true",
-                        help="gateway deploy, rollback: never cut a turn; wait for rest, however long. In a body that is always so")
-    parser.add_argument("--none", action="store_true", help="core use, ready: that no core serves")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--commit", help="core: the commit, or a tag")
-    parser.add_argument("--reviewed", help="core build: the reviewed head, whose tree the commit must have")
-    parser.add_argument("--only-build", action="store_true", help="core build: ahead of the commit's run; it packs nothing")
+    parser.add_argument("--none", action="store_true", help="core use: that no core serves")
+    parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
+    parser.add_argument("--body", metavar="NAME", help="gateway deploy, rollback; core install, use, status: in this body of the fleet, and not here")
     parser.add_argument("--force", action="store_true",
                         help="gateway deploy, rollback --body: also a body with a hold, or a release whose canary did not pass here; "
-                             "core build --reviewed: also with another tree; "
-                             "gateway rollback, or deploy of an earlier one: also with DMK bindings that DMK v4 converted, or that could not be read")
+                             "gateway rollback: also with DMK bindings that DMK v4 converted, or that could not be read")
     args = parser.parse_args(argv)
     os.umask(0o077)
     code = EXIT_OK
     try:
-        refuse_unused(parser, args)
         cfg = load_config()
-        gateway = Gateway(cfg["gateway"], cfg.get("core"))
+        gateway = Gateway(cfg["gateway"])
         if args.component == "status":
             out = {"gateway": gateway.status()}
             if "teledaimon" in cfg:
                 out["teledaimon"] = TeleDaimon(cfg["teledaimon"], cfg["gateway"]).status()
         elif args.component == "fleet":
             out, code = fleet_command(cfg, gateway, args)
-        elif args.launch and args.action in ("deploy", "rollback"):
-            out = launch(argv, f"daimon-deploy-{args.component}-{args.action}-{int(time.time())}")
         elif args.body:
             out, code = in_body(cfg, gateway, args)
         elif args.component == "core":
-            core = Core(cfg.get("core"), cfg["gateway"])
-            out = {"status": core.status, "install": lambda: core.install(args.commit),
-                   "ready": lambda: core.ready(args.commit), "use": lambda: core.use(args.commit),
-                   "build": lambda: core.locked_build(args.commit, args.reviewed, args.force, args.only_build),
-                   }[args.action]()
+            out = core_here(cfg, gateway, args)
+        elif args.launch and args.action in ("deploy", "rollback"):
+            out = launch(argv, f"daimon-deploy-{args.component}-{args.action}-{int(time.time())}")
         elif args.component == "gateway":
             drain_m = args.drain_minutes if args.drain_minutes is not None else cfg["gateway"].get("drain_minutes", 10)
             watch_m = args.watch_minutes if args.watch_minutes is not None else cfg["gateway"].get("watch_minutes", 10)
             out = {"status": gateway.status, "tag": lambda: gateway.tag(args.push),
                    "adopt": lambda: gateway.adopt(args.rebase_from, args.apply),
                    "build": lambda: locked_build(gateway, args.tag),
-                   "deploy": lambda: gateway.deploy(args.tag, drain_m, watch_m, args.dry_run, args.at_rest, args.force),
-                   "rollback": lambda: gateway.rollback(watch_m, args.force, args.at_rest, drain_m),
+                   "deploy": lambda: gateway.deploy(args.tag, drain_m, watch_m, args.dry_run),
+                   "rollback": lambda: gateway.rollback(watch_m, args.force),
                    "gc": lambda: gc(gateway.releases, args.apply, consoles=gateway.cfg.get("consoles")),
                    "tidy": lambda: tidy(gateway.unit, args.apply),
                    "rehearse": lambda: account_switch_rehearsal(link_target(gateway.releases, "current")
@@ -2116,7 +1709,8 @@ def main(argv=None):
             td = TeleDaimon(cfg.get("teledaimon", {}), cfg["gateway"])
             watch_m = args.watch_minutes if args.watch_minutes is not None else cfg.get("teledaimon", {}).get("watch_minutes", 3)
             out = {"status": td.status, "deploy": lambda: td.deploy(args.tag, watch_m, args.dry_run),
-                   "tidy": lambda: tidy(td.unit, args.apply)}[args.action]()
+                   "tidy": lambda: tidy(td.unit, args.apply)}.get(args.action, lambda: (_ for _ in ()).throw(
+                       Refused(f"teledaimon has no {args.action}")))()
     except (Refused, core_release.Refused) as refusal:
         log("REFUSED:", refusal)
         return getattr(refusal, "code", EXIT_PRECONDITION)

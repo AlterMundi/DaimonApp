@@ -1,6 +1,7 @@
 scripts/topic/start-topic
 scripts/topic/daimon-release
 scripts/topic/releases.py
+scripts/topic/core-rule
 scripts/topic/open_topic.py
 scripts/topic/move_topic.py
 scripts/topic/move_dry.py

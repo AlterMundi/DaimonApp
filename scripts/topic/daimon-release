@@ -3,11 +3,10 @@
                               release before. First REL is found whole and accepted, and reads the configuration and the state of every Topic,
                               also of the stopped ones, starting nothing. When one of all that fails nothing changes. A unit that names
                               `current` itself while its configuration names a release is first made to name that one: started again
-                              before its crossing, it runs what it ran. One that the Gateway here does not carry is refused.
+                              before its crossing, it runs what it ran. One that is later than the Gateway of this body is refused.
                               While the person has everything paused, a Topic does not cross to a
                               release that would go on: it does when that ends, and this says until when
-daimon-release use none        none serves, as before the first one. Refused while there is a Topic. Only one act that chooses a core or the Gateway
-                              goes on at a time: another one is refused
+daimon-release use none        none serves, as before the first one. Refused while there is a Topic
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 daimon-release close-projects TOPIC REASON  closes what is open for projects in one Topic, for what does not end or cannot be waited for, and starts it on the release
@@ -120,15 +119,13 @@ def reads_pause():
 
 
 def use(release):
-    try:
-        lock = releases.alone()  # noqa: F841 - held until this process ends
-    except OSError as e:
-        sys.exit(f'{e}. Nothing changed')
+    lock = open(releases.RELEASES / 'use.lock', 'a')  # noqa: SIM115 - held until this process ends
+    fcntl.flock(lock, fcntl.LOCK_EX)
     if release == 'none':
         return use_none()
     try:
         why = whole(release) or releases.past_the_gateway(release)
-    except (releases.Silent, OSError, ValueError, KeyError) as e:
+    except (releases.Silent, OSError) as e:
         why = e
     if why:
         sys.exit(f'{why}. Nothing changed')
@@ -187,14 +184,12 @@ def use(release):
 
 def use_none():
     """With the lock of `use` held."""
-    link = releases.RELEASES / 'current'
     if there := [name for name, _ in releases.topics()]:
         sys.exit(f'{", ".join(there)} would have no release to follow. Nothing changed')
-    before = link.resolve().name if link.is_symlink() else None
-    link.unlink(missing_ok=True)
+    (releases.RELEASES / 'current').unlink(missing_ok=True)
     with open(releases.RELEASES / 'deploy-log.txt', 'a') as log:
-        log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: {before} -> none\n')
-    print(f'No release serves now, after {before}')
+        log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: none\n')
+    print('No release serves now')
 
 
 def named(link):

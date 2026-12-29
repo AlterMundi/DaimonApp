@@ -1630,7 +1630,7 @@ request and no way to leave one Topic on another release.
 
 ```sh
 R=/srv/development/debian/releases/daimon-core
-daimon-deploy core use --commit COMMIT             # every Topic crosses by itself; the way back is `use` of the one before
+$R/REL/scripts/topic/daimon-release use REL       # every Topic crosses by itself; the way back is `use` of the one before
 $R/current/scripts/topic/daimon-release status    # who runs what, and why one has not crossed
 ```
 
@@ -1639,11 +1639,10 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   every Topic, the closed ones too (`daimon-entry takes-over`). A Topic is one that
   has served: a model, the files that new ones are made from, is none and needs
   neither secrets nor to run. One that fails changes nothing. Then the link moves, in one step.
-  A REL that the Gateway of this host does not carry is refused: the Gateway goes up first and down
-  last ([two commands](daimon-deploy.md#two-commands), which run the newest `daimon-release` and not that of REL).
-  By hand it is `$R/use.lock/scripts/topic/daimon-release use REL`, which those acts leave there: the one in `current` can be from before this rule, and then ends with nothing changed.
-  `start-topic` asks the same before it starts another release than the one that the Topic has open, also
-  the one before; where neither is carried, the Topic waits as with any other that cannot take it. `use none` takes the link away where there is no Topic.
+- **The Gateway goes first.** Where the installer put the releases (`$R/gateway` is there), `use` refuses a REL
+  that the Gateway of that body does not carry, and `start-topic` starts none, also not the one before
+  ([two commands](daimon-deploy.md#two-commands)). On the pool host nothing judges that yet: whoever goes up or down keeps
+  the order by hand.
 - **The crossing.** Work is ended by the release that began it. The entry looks
   at the link at the end of a turn, before the next one and on its ordinary tick
   (`crates/daimon-core/src/engine/crossing.rs`). At rest is what lets a restart

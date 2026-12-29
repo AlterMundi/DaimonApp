@@ -1,43 +1,38 @@
 #!/usr/bin/env python3
 """The Gateway of one fleet body, inside the body, as root.
 
-  fleet_body.py status SPEC_JSON       read-only: serving tags, units, disk
+  fleet_body.py status SPEC_JSON       read-only: what serves, what was cut, and why an act would be refused
   fleet_body.py install KIT_DIR        stage the release of KIT_DIR; what serves stays
   fleet_body.py serve SPEC_JSON TAG    TAG, which is staged, serves and is verified
-  fleet_body.py back SPEC_JSON         the same, to the last one that worked
-  fleet_body.py core SPEC_JSON ACT ... core_release.py of a staged release, as the body's user
-  fleet_body.py holds TAG FILE         FILE says which cores TAG, which is staged, carries
+  fleet_body.py back SPEC_JSON         the same, to the one before that worked, or out of a change that was cut
+  fleet_body.py core SPEC_JSON ACT ... core_release.py of the release that serves, as the body's user
   fleet_body.py verify SPEC_JSON       read-only verification of the serving release
 
-daimon-deploy (fleet.py) builds KIT_DIR on the pool host from the release that host built (rel.tgz, conv.tgz and their manifests)
-and streams it through the body's maintenance route.
+daimon-deploy (fleet.py) builds KIT_DIR on the pool host from a release that host built and streams it through the body's maintenance route.
+
+One state is forbidden: a core that is later than the Gateway. This works only where every release that is installed knows that rule, by a mark
+in its own data (`knows`). With one that has none, or a live file that does not name the link of 2, every act is refused, says which, and
+changes nothing (`refusals`). It converts nothing.
 
 `serve` goes to TAG from whatever there is, and asked again it goes on; it undoes nothing:
 
-1. REL_ROOT/next names TAG, and every other that could still be started here. No core that one of them does not carry can be chosen from
-   here on, and while a Topic could still run one that TAG does not carry the act is refused (core_release.py under): a new core with an
-   earlier Gateway is the one state that never is.
-2. Zero non-terminal turns are waited for (bounded; busy: nothing changed). The journal is copied beside the others. TAG's own checks
-   pass on copies of the profiles that name it.
-3. The live files name no release: they name the link REL_ROOT/serving, which is of nobody else, and CONV_ROOT/serving-conversation. Those
-   links go to TAG. Then one Gateway restart, and the App. A body whose files still name the release that it starts has them changed
-   once, before that, while the link goes to that same release: only that part of a path changes, on what the file has at that moment.
-4. Verify: the unit serves TAG's binary (sha256 = release.json) and would start it again, the App serves TAG-conversation, health 200, owner
-   control reads and the checks of the specification; the Gateway stays up for a short watch. REL_ROOT/current names TAG, and `previous`
-   the one before when that is an earlier one. `next` goes away when neither the process nor the unit names another.
+1. Zero non-terminal turns are waited for (bounded; busy: nothing changed). TAG's own checks pass on copies of the profiles. The journal is copied.
+2. The unit and the profiles name the link REL_ROOT/serving (and CONV_ROOT/serving-conversation), and no release: whoever runs the machine
+   writes that once. Only this link changes, then one Gateway restart, and the App.
+3. Verify: the unit serves TAG's binary (sha256 = release.json), the App serves TAG-conversation, health 200, owner control reads and the checks
+   of the specification; the Gateway stays up for a short watch. REL_ROOT/current names TAG, and `previous` the one before when it is earlier.
 
-A Gateway that is down is no obstacle: what it would start is read from its unit. One act at a time chooses the Gateway or the core of
-the body, and it is not over while a program that it started goes on (`alone`).
+REL_ROOT/lowest is never later than a Gateway that runs or can start here: going down it goes first, and only then is it looked whether a core
+here is later (core_release.py under); going up it goes last. No core past it is chosen or started (scripts/topic/releases.py): so it holds
+wherever an act is cut, however many times.
 
-If TAG does not serve, the one that worked comes back by step 3, as it is the door of the person. That is the only way back that is taken
-without being asked.
+If TAG does not serve, the one that worked comes back, as it is the door of the person. That is the only way back that is taken without being asked.
 
 Never sends input, replays work, pauses goals or triggers a global Stop. Standard library only.
 """
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import datetime as _dt
 import fcntl
 import hashlib
@@ -66,7 +61,7 @@ EXIT_ROLLED_BACK, EXIT_DOWN, EXIT_BUSY = 71, 72, 75
 MAX_SCAN_BYTES = 4 << 20
 CORE_TOOL = "deploy/daimon-deploy/core_release.py"
 SERVING = "serving"  # REL_ROOT/serving and CONV_ROOT/serving-conversation
-HELD = []  # the numbers of the open locks of this act, the one of the core last
+RULE = "scripts/topic/core-rule"
 
 GATE_CODE = """
 import sqlite3,sys,json
@@ -97,11 +92,6 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def tag_pattern(tag):
-    # gateway-2026.12.10.1 must not match inside gateway-2026.12.10.17
-    return re.compile(re.escape(tag) + r"(?![0-9])")
-
-
 # ---------------------------------------------------------------- specification
 
 def load_spec(value):
@@ -109,7 +99,7 @@ def load_spec(value):
     user = spec.setdefault("service_user", "agent")
     home = Path(spec.setdefault("home", pwd.getpwnam(user).pw_dir))
     spec.setdefault("config", str(home / ".config/daimon-gateway/gateway.toml"))
-    spec.setdefault("search", [ "/etc/systemd/system", str(home / ".config"), str(home / ".local/libexec"),
+    spec.setdefault("search", ["/etc/systemd/system", str(home / ".config"), str(home / ".local/libexec"),
                                 str(home / ".local/state/daimon-conversation/dashboard.toml"),
                                 str(home / ".claude-body/settings.json")])
     spec.setdefault("console_state", str(home / ".local/state/dm-claude-console"))
@@ -134,7 +124,7 @@ def load_spec(value):
 def run(argv, *, input=None, timeout=120, env=None):
     merged = dict(os.environ, **(env or {}))
     return subprocess.run([str(a) for a in argv], input=input, capture_output=True, text=True, timeout=timeout,
-                          env=merged, pass_fds=tuple(HELD))
+                          env=merged)
 
 
 def as_user(spec, argv):
@@ -212,36 +202,6 @@ def wait_quiet(spec, minutes, sleep=time.sleep, clock=time.monotonic):
 
 # ---------------------------------------------------------------- files
 
-def live_files(spec, regex):
-    """Every live text file under the search roots with REGEX in it (not backups or retained preimages)."""
-    found = []
-
-    def skip(name):
-        return ".before" in name or ".candidate" in name or "daimon-seat-proxy-bridge" in name
-
-    def consider(path):
-        try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_SCAN_BYTES:
-                return
-            data = path.read_bytes()
-        except OSError:
-            return
-        if b"\0" not in data[:8192] and regex.search(data):
-            found.append(str(path))
-
-    for root in spec["search"]:
-        root = Path(root)
-        if root.is_file():
-            consider(root)
-            continue
-        for directory, dirs, files in os.walk(root):
-            dirs[:] = [d for d in dirs if d != "backups" and not skip(d) and not d.startswith(".cache")]
-            for name in files:
-                if not skip(name):
-                    consider(Path(directory) / name)
-    return sorted(found)
-
-
 def adapter_links(spec):
     """Console adapter links naming any release (CONSOLE_STATE/<topic>/adapter)."""
     root = Path(spec["console_state"])
@@ -256,82 +216,11 @@ def adapter_links(spec):
     return links
 
 
-def set_link(path, target, staged=".adapter.fleet"):
-    path = Path(path)
-    owner = path.lstat() if path.is_symlink() else None
-    staged = path.with_name(f"{staged}.{os.getpid()}")
+def set_link(path, target):
+    staged = path.with_name(f".{path.name}.new")
     staged.unlink(missing_ok=True)
     staged.symlink_to(target)
-    if owner:
-        os.lchown(staged, owner.st_uid, owner.st_gid)
     os.replace(staged, path)
-
-
-def places(tag):
-    """Where a file names TAG as the release to run: the folder of that release in a path, and nothing that only has the tag in it."""
-    ends = r"(?![\w.-])"
-    return re.compile(rf"(?<![\w.-])({re.escape(str(REL_ROOT))}/){re.escape(tag)}{ends}|"
-                      rf"(?<![\w.-])({re.escape(str(CONV_ROOT))}/){re.escape(tag)}(-conversation){ends}".encode())
-
-
-def naming(text, tag, new):
-    """TEXT with NEW in the places of TAG."""
-    return places(tag).sub(lambda m: (m[1] or m[2]) + new.encode() + (m[3] or b""), text)
-
-
-def exchange(one, other):
-    """The two paths, each in the place of the other, at once."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(-100, os.fsencode(one), -100, os.fsencode(other), 2):  # AT_FDCWD, RENAME_EXCHANGE
-        raise Failed(f"{other} cannot be exchanged in one act: {os.strerror(ctypes.get_errno())}")
-
-
-def beside(path, text):
-    """A new file beside PATH with TEXT, and with its owner, mode and times."""
-    handle, part = tempfile.mkstemp(prefix=".fleet.candidate-", dir=path.parent)
-    with open(handle, "wb") as out:
-        out.write(text)
-        out.flush()
-        os.fsync(out.fileno())
-    was = path.stat()
-    shutil.copystat(path, part)
-    os.chown(part, was.st_uid, was.st_gid)
-    return part
-
-
-def moved(name, tag):
-    """The file NAME names the link where it named TAG. What comes out of its place is looked at: where somebody wrote it meanwhile, it is theirs that
-    goes in, with that one change. Whether it changed."""
-    path = Path(name)
-    data = path.read_bytes()
-    text, parts = naming(data, tag, SERVING), []
-    if text == data:
-        return False
-    for _ in range(20):
-        parts.append(beside(path, text))
-        exchange(parts[-1], path)
-        if (came := Path(parts[-1]).read_bytes()) == data:
-            for part in parts:
-                os.unlink(part)
-            return True
-        data, text = text, naming(came, tag, SERVING)
-    raise Failed(f"{name} is written all the time; what came out of it is in {', '.join(parts)}")
-
-
-def settle(spec, tag):
-    """The link goes to TAG, which is what the unit starts, and the live files that name TAG name the link: what is started stays the same, wherever
-    this is cut."""
-    if link(SERVING) != tag:
-        serve_link(tag)
-    for name in live_files(spec, places(tag)):
-        moved(name, tag)
-    if bad := [code for code in daemon_reload(spec) if code]:
-        raise Failed(f"systemctl daemon-reload ended with {bad}")
-
-
-def serve_link(tag):
-    set_link(CONV_ROOT / f"{SERVING}-conversation", f"{tag}-conversation", f".{SERVING}.new")
-    name_as(SERVING, tag)
 
 
 def verify_manifest(root, manifest):
@@ -373,130 +262,6 @@ def stage(kit, spec, new):
     return steps
 
 
-# ---------------------------------------------------------------- the core
-
-def core_serving(spec):
-    """The release of the core that serves in this body, or None."""
-    link = Path(spec["core_releases"]) / "current"
-    return link.resolve().name if link.exists() else None
-
-
-def tag_key(tag):
-    return tuple(int(part) for part in re.findall(r"\d+", tag or ""))
-
-
-def core_act(spec, act, *args, archive=None):
-    """core_release.py of the newest release staged here, as the body's user and never as root: an earlier one can be from before a rule of now."""
-    staged = sorted((p for p in REL_ROOT.iterdir() if TAG_RE.match(p.name) and (p / CORE_TOOL).is_file()), key=lambda p: tag_key(p.name))
-    if not staged:
-        raise Failed("no release here has the tool of the core: the Gateway goes up first")
-    lock = [f"DAIMON_CORE_LOCK_FD={HELD[-1]}"] if len(HELD) > 1 else []
-    script = [str(a) for a in as_user(spec, [*lock, "python3", "-I", "-B", staged[-1] / CORE_TOOL, act, spec["core_releases"], REL_ROOT, *args])]
-    with contextlib.nullcontext(archive) if archive else open(os.devnull, "rb") as stdin:
-        result = subprocess.run(script, stdin=stdin, capture_output=True, text=True, timeout=1500, cwd="/", pass_fds=tuple(HELD))
-    try:
-        value = json.loads(result.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        value = {"error": (result.stderr or result.stdout).strip()[-500:] or f"exit {result.returncode}"}
-    if result.returncode or "error" in value:
-        raise Failed(f"core {act}: {value.get('error')}")
-    return value
-
-
-# ---------------------------------------------------------------- the releases that worked
-
-def link(name):
-    """The tag that REL_ROOT/NAME names, or None: `current`, the last one that worked; `previous`, the one before it; `serving`, the one that the
-    unit starts."""
-    at = REL_ROOT / name
-    return os.readlink(at) if at.is_symlink() else None
-
-
-def name_as(name, tag):
-    if tag:
-        set_link(REL_ROOT / name, tag, f".{name}.new")
-    else:
-        (REL_ROOT / name).unlink(missing_ok=True)
-
-
-def going():
-    """The tags of REL_ROOT/next: the one that a change goes to until it is at its end, and the others that could still be started then."""
-    try:
-        return (REL_ROOT / "next").read_text().split()
-    except FileNotFoundError:
-        return []
-
-
-def go_to(tags):
-    """REL_ROOT/next has TAGS, or is not there. scripts/topic/releases.py reads it, as another user."""
-    if not tags:
-        (REL_ROOT / "next").unlink(missing_ok=True)
-        return
-    part = REL_ROOT / f".next.{os.getpid()}"
-    with open(part, "w") as out:
-        out.write("".join(f"{tag}\n" for tag in tags))
-        out.flush()
-        os.fsync(out.fileno())
-    part.chmod(0o644)
-    part.replace(REL_ROOT / "next")
-
-
-def starts(spec):
-    """The tags that the unit of the Gateway would start: by its files, and by what systemd has read of them. Where these name a program of the body,
-    by every live file that names the program of a release."""
-    unit = spec["gateway_unit"].removesuffix(".service") + ".service"
-    program = re.compile(re.escape(str(REL_ROOT)) + r"/([^/\s\"']+)/daimon-gateway(?![\w.-])")
-    dropins = {Path(p) for p in ask(unit, "DropInPaths").split()} | set(Path(f"/etc/systemd/system/{unit}.d").glob("*.conf"))
-    written = []
-    for path in filter(None, [ask(unit, "FragmentPath"), *sorted(dropins, key=lambda p: p.name)]):
-        for line in Path(path).read_text().splitlines():
-            if line.strip().startswith("ExecStart="):
-                written = [*written, line] if line.strip() != "ExecStart=" else []
-
-    def tags(texts):
-        return [link(SERVING) if tag == SERVING else tag for text in texts for tag in program.findall(text)]
-    found = tags([*written, ask(unit, "ExecStart")]) or tags(Path(f).read_text(errors="replace") for f in live_files(spec, re.compile(program.pattern.encode())))
-    return list(dict.fromkeys(filter(None, found)))
-
-
-def hold(locks, path):
-    """The lock at PATH, a file that is there, for as long as LOCKS. Its folder may be of the body's user: no link is followed."""
-    lock = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    locks.callback(os.close, lock)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Failed(f"another change of the Gateway or of the core goes on in this body ({path} is held)") from None
-    HELD.append(lock)
-    locks.callback(HELD.remove, lock)
-
-
-@contextlib.contextmanager
-def alone(spec=None):
-    """One act at a time in this body, from its first look to its last effect: every program that it starts has the locks too, so that one which
-    outlives it keeps the others out. With the core, by the lock of `daimon-release use`."""
-    with contextlib.ExitStack() as locks:
-        (REL_ROOT / ".serve.lock").touch()
-        hold(locks, REL_ROOT / ".serve.lock")
-        if spec and spec.get("core_releases") and Path(spec["core_releases"]).is_dir():
-            if not (use := Path(spec["core_releases"]) / "use.lock/held").exists():
-                core_act(spec, "lock")
-            hold(locks, use)
-        yield
-
-
-def changing():
-    """Whether a change goes on now. `next` with none that goes on is of one that was cut."""
-    try:
-        with open(REL_ROOT / ".serve.lock") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    except OSError:
-        pass
-    return False
-
-
 def free_gb(path="/"):
     usage = shutil.disk_usage(path)
     return round(usage.free / 2**30, 1)
@@ -517,13 +282,6 @@ def copy_journal(spec, tag):
     return str(journal)
 
 
-def daemon_reload(spec):
-    out = [run(["systemctl", "daemon-reload"]).returncode]
-    if spec["user_units"]:
-        out.append(run(as_user(spec, ["systemctl", "--user", "daemon-reload"])).returncode)
-    return out
-
-
 # ---------------------------------------------------------------- checks
 
 def control(spec, binary, *args, attempts=12, sleep=time.sleep):
@@ -541,28 +299,20 @@ def control(spec, binary, *args, attempts=12, sleep=time.sleep):
     raise Failed(f"owner control {' '.join(args)}: {str(last)[-300:]}")
 
 
-def candidate_checks(spec, was, tag, sleep=time.sleep):
-    """TAG's preflight, worker and console profile checks, on copies of the profiles that name it where they name the link or WAS, which is what the
-    unit starts: the live ones are not touched."""
-    checks, release = [], REL_ROOT / tag
-
-    @contextlib.contextmanager
-    def copy(name):
-        path = Path(name)
-        into = Path(tempfile.mkdtemp(prefix=".fleet.candidate-", dir=path.parent))
-        try:
-            os.chown(into, path.stat().st_uid, path.stat().st_gid)
-            (into / path.name).write_bytes(naming(naming(path.read_bytes(), was, tag), SERVING, tag))
-            shutil.copystat(path, into / path.name)
-            os.chown(into / path.name, path.stat().st_uid, path.stat().st_gid)
-            yield into / path.name
-        finally:
-            shutil.rmtree(into, ignore_errors=True)
+def candidate_checks(spec, tag, sleep=time.sleep):
+    """TAG's preflight, worker and console profile checks, on copies of the profiles that name it where they name the link."""
+    checks, release, user = [], REL_ROOT / tag, pwd.getpwnam(spec["service_user"])
 
     def check(name, argv, profile, attempts=1):
         for attempt in range(1, attempts + 1):
-            with copy(profile) as candidate:
-                result = run(as_user(spec, [*argv, candidate]), timeout=120)
+            with tempfile.TemporaryDirectory(prefix="fleet-candidate-") as into:
+                copy = Path(into) / Path(profile).name
+                copy.write_text(Path(profile).read_text().replace(f"{REL_ROOT}/{SERVING}/", f"{REL_ROOT}/{tag}/")
+                                .replace(f"{CONV_ROOT}/{SERVING}-conversation", f"{CONV_ROOT}/{tag}-conversation"))
+                shutil.copymode(profile, copy)
+                for path in (into, copy):
+                    os.chown(path, user.pw_uid, user.pw_gid)
+                result = run(as_user(spec, [*argv, copy]), timeout=120)
             if not result.returncode:
                 break
             if attempt < attempts:
@@ -753,7 +503,7 @@ def drift(spec, tag):
             if not ref.startswith(str(REL_ROOT) + "/") and Path(ref).name in owned:
                 copies.setdefault(ref, set()).add(short)
     links = {link: target for link, target in adapter_links(spec).items()
-             if not target.startswith(str(release) + "/")}
+             if not target.startswith((f"{release}/", f"{REL_ROOT}/{SERVING}/"))}
     return {"other_releases": {k: sorted(v) for k, v in sorted(other_releases.items())},
             "release_owned_copies": {k: sorted(v) for k, v in sorted(copies.items())},
             "stale_adapter_links": links}
@@ -785,16 +535,149 @@ def live_files_matching(spec, regex):
     return sorted(found)
 
 
+# ---------------------------------------------------------------- the rule
+
+def link(name):
+    """The tag that REL_ROOT/NAME names, or None: `serving`, what the unit starts; `current`, the last one that worked; `previous`, the one before
+    it; `lowest`, by which the cores are judged."""
+    at = REL_ROOT / name
+    return os.readlink(at) if at.is_symlink() else None
+
+
+def name_as(name, tag):
+    if tag:
+        set_link(REL_ROOT / name, tag)
+    else:
+        (REL_ROOT / name).unlink(missing_ok=True)
+
+
+def serve_link(tag):
+    set_link(CONV_ROOT / f"{SERVING}-conversation", f"{tag}-conversation")
+    name_as(SERVING, tag)
+
+
+def tag_key(tag):
+    """Tags are of one branch, in the order of their names."""
+    return tuple(int(part) for part in re.findall(r"\d+", tag or ""))
+
+
+def knows(release, *files):
+    """Whether RELEASE has the mark that its programs keep the rule of the core, and FILES, which that needs."""
+    try:
+        return (release / RULE).read_text().strip() == "1" and all((release / name).read_text().strip() for name in files)
+    except (OSError, ValueError):
+        return False
+
+
+def cores(spec):
+    """Every release of the core here, whatever its name."""
+    at = Path(spec.get("core_releases") or "/nonexistent")
+    return sorted(p for p in at.iterdir() if p.is_dir() and not p.is_symlink() and p.name != "own" and not p.name.startswith(".")) if at.is_dir() else []
+
+
+def lines(spec):
+    """What whoever runs this machine writes here once, as it is to be written: each line that names the release that serves, with the link in its place."""
+    unit, out = spec["gateway_unit"], []
+    start = ask(unit, "ExecStart")
+    tags = {tag for tag in (serving(spec)["tag"], *(m[1] for m in RELEASE_REF.finditer(start))) if tag}
+    for tag in sorted(tags):
+        concrete = re.compile(rf"(?<![\w.-])(?:({re.escape(str(REL_ROOT))}/){re.escape(tag)}|({re.escape(str(CONV_ROOT))}/){re.escape(tag)}(-conversation))(?![\w.-])")
+        for name in live_files_matching(spec, re.compile(re.escape(tag).encode())):
+            if overridden_exec(name) or any(item in name for item in spec.get("drift_ignore", [])):
+                continue
+            for n, line in enumerate(Path(name).read_text(errors="replace").splitlines(), 1):
+                if (to := concrete.sub(lambda m: (m[1] or m[2]) + SERVING + (m[3] or ""), line)) != line:
+                    out.append(f"{name}:{n}: {to}")
+        out += [f"ln -sfn {REL_ROOT}/{SERVING}{target[len(f'{REL_ROOT}/{tag}'):]} {name}   # as its owner"
+                for name, target in adapter_links(spec).items() if target.startswith(f"{REL_ROOT}/{tag}/")]
+    if (out or not link(SERVING)) and tags:
+        missing = [f"ln -s {t}{end} {root}/{SERVING}{end}" for root, end in ((REL_ROOT, ""), (CONV_ROOT, "-conversation"))
+                   if not (root / f"{SERVING}{end}").is_symlink() for t in sorted(tags)[-1:]]
+        out = [*missing, *out]  # first: a unit that names a link that is not there does not start
+    if not out and f"{REL_ROOT}/{SERVING}/" not in start and not any(
+            f"{REL_ROOT}/{SERVING}/daimon-gateway" in Path(name).read_text(errors="replace") for name in live_files_matching(spec, re.compile(SERVING.encode()))):
+        out.append(f"{unit}: ExecStart={REL_ROOT}/{SERVING}/daimon-gateway ...")
+    if any(re.match(r"/[^:]+\.(?:service|conf):", line) for line in out) or not out and (RELEASE_REF.search(start) or ask(unit, "NeedDaemonReload") == "yes"):
+        out.append("systemctl daemon-reload")
+    return out
+
+
+def refusals(spec, tag=None):
+    """Why nothing is done here, or []. Read only."""
+    out, there, held = [], cores(spec), Path(spec.get("core_releases") or "/nonexistent") / "gateway"
+    if there and not (held.is_symlink() and os.readlink(held) == str(REL_ROOT)):
+        out.append(f"{held} is not a link to {REL_ROOT}: these cores were not put here by this installer: {', '.join(p.name for p in there)}")
+    if there and not link("lowest"):
+        out.append(f"{REL_ROOT}/lowest is not there: by which Gateway the cores here are judged is not known")
+    out += [f"{at} has no readable mark that it knows the rule of the core ({RULE})" for at in there if not knows(at)]
+    names = [tag, link("current"), link("lowest")]
+    if there or link("current"):  # the one from before the first act here, where there is no core, is only what comes back if that act fails
+        names += [link(SERVING), serving(spec)["tag"]]
+    out += [f"{REL_ROOT / name} is not installed here" if not (REL_ROOT / name).is_dir() else
+            f"{REL_ROOT / name} has no readable mark that it knows the rule of the core ({RULE}, holds)"
+            for name in dict.fromkeys(filter(None, names)) if not knows(REL_ROOT / name, "holds", "release.json")]
+    if once := lines(spec):
+        out.append("the live files do not name the link of the installer. Whoever runs this machine writes this once:\n  " + "\n  ".join(once))
+    return out
+
+
+def refuse(spec, tag=None):
+    if why := refusals(spec, tag):
+        raise Failed("; ".join(why) + "; nothing changed")
+
+
+@contextlib.contextmanager
+def alone(spec=None):
+    """One act at a time in this body; and while it goes on no core is chosen: it has the lock of `daimon-release use`."""
+    with contextlib.ExitStack() as locks:
+        own = [(REL_ROOT / ".serve.lock", os.O_CREAT)]
+        for path, more in own + ([(cores(spec)[0].parent / "use.lock", 0)] if spec and cores(spec) else []):
+            lock = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | more, 0o600)
+            locks.callback(os.close, lock)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Failed(f"another change of the Gateway or of the core goes on in this body ({path} is held)") from None
+        yield
+
+
+def changing():
+    try:
+        with open(REL_ROOT / ".serve.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def core_act(spec, act, *args, archive=None):
+    """core_release.py of the last Gateway that worked, as the body's user and never as root."""
+    if not link("current"):
+        raise Failed("no Gateway of this installer worked here yet: it goes up first")
+    script = [str(a) for a in as_user(spec, ["python3", "-I", "-B", REL_ROOT / link("current") / CORE_TOOL, act, spec["core_releases"], REL_ROOT, *args])]
+    with contextlib.nullcontext(archive) if archive else open(os.devnull, "rb") as stdin:
+        result = subprocess.run(script, stdin=stdin, capture_output=True, text=True, timeout=1500, cwd="/")
+    try:
+        value = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        value = {"error": (result.stderr or result.stdout).strip()[-500:] or f"exit {result.returncode}"}
+    if result.returncode or "error" in value:
+        raise Failed(f"core {act}: {value.get('error')}")
+    return value
+
+
 # ---------------------------------------------------------------- commands
 
 def status(spec):
-    state = serving(spec)
+    state, core = serving(spec), Path(spec.get("core_releases") or "/nonexistent") / "current"
     return {"schema": SCHEMA, "at": now_iso(), **state, "drift": drift(spec, state["tag"]),
             "units": {u: show(u, "ActiveState") for u in [spec["gateway_unit"], *spec["watch_units"]]},
-            **({"core": {"serving": core_serving(spec)}} if spec.get("core_releases") else {}),
-            "worked": link("current"), "previous": link("previous"), "next": (going() or [None])[0], "could_start": going()[1:], "back": way_back(),
-            "changing": changing(), "unheld": sorted(p.parent.name for p in REL_ROOT.glob("*/release.json") if TAG_RE.match(p.parent.name) and not (p.parent / "holds").exists()),
-            "free_gb": free_gb(), "staged": sorted(p.name for p in REL_ROOT.iterdir() if TAG_RE.match(p.name) and (CONV_ROOT / f"{p.name}-conversation").is_dir())
+            **({"core": {"serving": core.resolve().name if core.exists() else None}} if spec.get("core_releases") else {}),
+            "worked": link("current"), "back": way_back(), "cut": link(SERVING) if (link("current") or link("previous")) and len({link(n) for n in (SERVING, "current", "lowest")}) > 1 else None,
+            "changing": changing(), "refuses": refusals(spec), "free_gb": free_gb(),
+            "staged": sorted(p.name for p in REL_ROOT.iterdir() if TAG_RE.match(p.name) and (CONV_ROOT / f"{p.name}-conversation").is_dir())
             if REL_ROOT.is_dir() else []}
 
 
@@ -804,114 +687,90 @@ def install(kit):
     tag = spec["tag"]
     if not TAG_RE.match(tag):
         raise Failed(f"invalid tag {tag}")
+    refuse(spec)
     if free_gb() < spec["min_free_gb"]:
         raise Failed(f"only {free_gb()} GB free")
     with alone():
         return {"outcome": "installed", "tag": tag, "stage": stage(kit, spec, tag)}, EXIT_OK
 
 
-def holds(tag, name):
-    """REL_ROOT/TAG/holds, for a release from before it had that file: the commits that it carries, its own first (daimon_deploy.py `Gateway.holds`)."""
-    at, text = REL_ROOT / tag, Path(name).read_text()
-    if not TAG_RE.match(tag) or text.split()[:1] != [json.loads((at / "release.json").read_text())["commit"][:8]]:
-        raise Failed(f"that is not what {tag} carries")
-    with alone():
-        part = at / ".holds.new"
-        part.write_text(text)
-        part.chmod(0o644)
-        part.replace(at / "holds")
-    Path(name).unlink()
-    return {"outcome": "done", "tag": tag, "holds": len(text.split())}, EXIT_OK
-
-
 def way_back():
     """The tag that `back` goes to: where a change going down was cut, the one that it goes to; where one going up was, the one that worked; or
     the one before that."""
-    to, worked = (going() or [None])[0], link("current")
+    to, worked, before = link(SERVING), link("current"), link("previous")
     if to and worked and to != worked:
         return min(to, worked, key=tag_key)
-    before = link("previous")
-    return before if before and before != worked else to and worked
+    return before if worked and before and tag_key(before) < tag_key(worked) else None
 
 
 def serve(spec, tag):
-    """TAG serves and is verified. (what is said of it, exit code)."""
+    """Within `alone`: TAG serves and is verified. (what is said of it, exit code)."""
+    if not TAG_RE.match(tag) or not (CONV_ROOT / f"{tag}-conversation").is_dir():
+        raise Failed(f"{tag} is not installed here")
+    refuse(spec, tag)
     receipt = {"tag": tag, "before": serving(spec)}
-    if not TAG_RE.match(tag) or (gone := [str(p) for p in (REL_ROOT / tag, CONV_ROOT / f"{tag}-conversation") if not p.is_dir()]):
-        raise Failed(f"{tag} is not installed here" + (f": there is no {', '.join(gone)}" if TAG_RE.match(tag) else ""))
-    now, was, can = receipt["before"]["tag"], going(), starts(spec)
+    now, worked, was = receipt["before"]["tag"], link("current"), link("lowest")
+    if receipt["before"]["exe"] and not now:
+        raise Failed(f"the Gateway does not run from {REL_ROOT}: {receipt['before']['exe']}")
     down = not now and is_down(spec)
-    if not can:
-        raise Failed(f"which release {spec['gateway_unit']} starts is not known; it runs {receipt['before']['exe'] or 'nothing'}")
-    if not link("current"):  # of a tool from before these links: what serves is what works
-        name_as("current", now or can[0])
-    worked = link("current")
-    others = [t for t in dict.fromkeys([*was, now, *can]) if t not in (None, tag, worked)]
+    floor = min(filter(None, (tag, now, link(SERVING), was)), key=tag_key) if was else None
 
     def end(outcome, code, reason=None):
         receipt.update(outcome=outcome, after=serving(spec), worked=link("current"), **({"reason": reason} if reason else {}))
         return receipt, code
 
-    def as_before():
-        go_to([*was, *(t for t in dict.fromkeys([*others, now, *can]) if t not in (None, worked, *was))])
-
     def rest(minutes):
         """None at rest; or the end of this act, with nothing changed. A Gateway that is down has no turns to wait for."""
-        quiet = {"nonterminal": 0} if down else wait_quiet(spec, minutes)
-        if quiet["nonterminal"]:
-            as_before()
-            return end("deferred_busy", EXIT_BUSY, f"{quiet['nonterminal']} non-terminal turns; nothing changed")
-        return None
+        quiet = {"nonterminal": 0} if down or now == tag else wait_quiet(spec, minutes)
+        return end("deferred_busy", EXIT_BUSY, f"{quiet['nonterminal']} non-terminal turns; nothing changed") if quiet["nonterminal"] else None
 
-    # A core is chosen while `current` and all of these carry it (daimon-release use).
-    go_to([tag, *others])
-    try:
-        under(spec, tag)
-        if now != tag or can != [tag]:
-            if now != tag and (busy := rest(spec["gate_minutes"])):
-                return busy
-            checks = receipt["candidate_checks"] = candidate_checks(spec, can[0], tag)
-            if bad := [c for c in checks if not c["ok"]]:
-                raise Failed("candidate checks failed: " + ", ".join(f"{c['check']} ({c['detail']})" for c in bad))
-            receipt["journal_copy"] = copy_journal(spec, tag)
-            if now != tag and (busy := rest(5)):  # the checks can take minutes
-                return busy
-        settle(spec, can[0])
-    except (Failed, OSError, subprocess.SubprocessError) as error:
-        as_before()
-        return end("refused", EXIT_USAGE, f"{error}; nothing changed"[:900])
-    receipt["only_have_its_name"] = live_files(spec, re.compile(tag_pattern(can[0]).pattern.encode()))  # in no path that is run: not of this act
-    why = go(spec, tag, receipt)
-    if not why:
-        if tag_key(worked) < tag_key(tag):
+    def under():  # also where a cut left `lowest` there already
+        if cores(spec) and (floor != was or tag_key(tag) < max(tag_key(now), tag_key(worked))):
+            core_act(spec, "under", floor)
+
+    under()  # first with nothing written: it can take long to be at rest
+    if busy := rest(spec["gate_minutes"]):
+        return busy
+    if now != tag:
+        checks = receipt["candidate_checks"] = candidate_checks(spec, tag)
+        if bad := [c for c in checks if not c["ok"]]:
+            raise Failed("candidate checks failed: " + ", ".join(f"{c['check']} ({c['detail']})" for c in bad) + "; nothing changed")
+        receipt["journal_copy"] = copy_journal(spec, tag)
+        if busy := rest(5):  # the checks can take minutes
+            return busy
+    if floor != was:
+        name_as("lowest", floor)
+        try:
+            under()  # again, now that no Topic starts one past it
+        except Failed:
+            name_as("lowest", was)
+            raise
+    if not worked and link(SERVING) != tag:
+        name_as("previous", link(SERVING))  # of before the first act here
+    if not (why := go(spec, tag, receipt)):
+        if worked and tag_key(worked) < tag_key(tag):
             name_as("previous", worked)
         name_as("current", tag)
-        if link("previous") and tag_key(link("previous")) >= tag_key(tag):  # after `current`: a cut before it does not forget the way back
+        before = link("previous")
+        if before and tag_key(before) >= tag_key(tag):  # after `current`: a cut before it does not forget the way back
             name_as("previous", None)
-        go_to([])
+        name_as("lowest", tag)
         return end("serving", EXIT_OK)
-    if worked == tag:
+    back = worked or link("previous")
+    if back in (None, tag):
         return end("down", EXIT_DOWN, why)
-    # The door of the person: the one that worked comes back. It carries every core here: none was chosen past `current`, which it still is.
-    if again := go(spec, worked, receipt):
-        return end("down", EXIT_DOWN, f"{why}; and {worked}, which came back: {again}"[:900])
-    go_to([])
+    # The door of the person: the one that worked comes back. No core here is past `lowest`, which is not later than it.
+    if again := go(spec, back, receipt):
+        return end("down", EXIT_DOWN, f"{why}; and {back}, which came back: {again}"[:900])
+    if worked:
+        name_as("lowest", worked)
     return end("restored", EXIT_ROLLED_BACK, why)
 
 
-def under(spec, tag):
-    """Refused while there is a core here that TAG does not carry. In a body that takes no core yet there is nothing to ask."""
-    if spec.get("core_releases") and Path(spec["core_releases"]).is_dir():
-        core_act(spec, "under", tag)
-
-
 def go(spec, tag, receipt):
-    """The link goes to TAG and its Gateway serves: None, or why it does not. Then nothing here names another to be started."""
+    """The link goes to TAG and its Gateway serves: None, or why it does not."""
     try:
         serve_link(tag)
-        for path, target in adapter_links(spec).items():
-            if target != (its := str(REL_ROOT / tag / "adapters/claude")):
-                set_link(path, its)
         unit = spec["gateway_unit"]
         if serving(spec)["tag"] != tag or ask(unit, "Job") not in ("", "0"):  # one that never went on is as it was
             run(["systemctl", "reset-failed", unit])
@@ -920,29 +779,33 @@ def go(spec, tag, receipt):
             if restarted.returncode:
                 return f"systemctl restart: {restarted.stderr.strip()[-300:]}"
         ok, receipt["checks"] = verify(spec, tag)
-        if ok and (can := starts(spec)) != [tag]:
-            return f"{unit} would start {', '.join(can) or 'what is not known'}"
     except (Failed, OSError, subprocess.SubprocessError) as error:
         return str(error)[:500]
     return None if ok else ", ".join(f"{c['check']} ({c.get('detail', '')})" for c in receipt["checks"] if not c["ok"])[:500]
 
 
 def core(spec, act, args):
-    """What is asked of the core in this body. The rule of the core reads which Gateway worked: nothing else is to serve or to start."""
+    """What is asked of the core in this body."""
     if not spec.get("core_releases"):
         raise Failed("this body has no core_releases in its entry")
-    if act not in ("install", "ready", "use", "status"):
+    if act not in ("install", "use", "status"):
         raise Failed(f"the core has no {act} here")
-    if act in ("ready", "use") and (others := [t for t in dict.fromkeys([serving(spec)["tag"], *starts(spec)]) if t not in (None, link("current"))]):
-        raise Failed(f"the Gateway {others[0]} serves or would start, and the last one that worked is {link('current') or 'not known'}: `gateway deploy` first")
-    if act == "install":
-        name, digest, package = args
-        with open(package, "rb") as archive:
-            value = core_act(spec, act, name, digest, archive=archive)
-        Path(package).unlink()
-    else:
-        value = core_act(spec, act, *args)
-    return {"outcome": "done", **value, "gateway": serving(spec)["tag"], "core": core_serving(spec)}, EXIT_OK
+    if act == "status":
+        return {"outcome": "done", **core_act(spec, act)}, EXIT_OK
+    refuse(spec)
+    with alone():
+        if not (lowest := link("lowest")):
+            raise Failed("no Gateway of this installer worked here yet, or the act of the first one was cut: `gateway deploy` first")
+        if past := [t for t in (serving(spec)["tag"], link(SERVING)) if t and tag_key(t) < tag_key(lowest)]:
+            raise Failed(f"{past[0]} serves or would start, and the cores are judged by {lowest}: `gateway deploy` first")
+        if act == "install":
+            name, digest, package = args
+            with open(package, "rb") as archive:
+                value = core_act(spec, act, name, digest, archive=archive)
+            Path(package).unlink()
+        else:
+            value = core_act(spec, act, *args)
+    return {"outcome": "done", **value}, EXIT_OK
 
 
 def main(argv=None):
@@ -961,26 +824,21 @@ def main(argv=None):
                 said, code = {"tag": tag, "ok": ok, "checks": checks}, EXIT_OK if ok else EXIT_RESTORED
             case ["install", kit]:
                 said, code = install(kit)
-            case ["holds", tag, name]:
-                said, code = holds(tag, name)
-            case ["serve", spec, tag]:
-                with alone(spec := load_spec(spec)):
-                    said, code = serve(spec, tag)
-            case ["back", spec]:
-                with alone(spec := load_spec(spec)):
-                    if not (tag := way_back()):
-                        raise Failed("no earlier release that worked is known here")
-                    said, code = serve(spec, tag)
-            case ["core", spec, act, *args]:
+            case ["serve", spec, *tag] | ["back", spec, *tag] if len(tag) == (argv[0] == "serve"):
                 spec = load_spec(spec)
-                with alone(spec) if act == "use" else contextlib.nullcontext():
-                    said, code = core(spec, act, args)
+                refuse(spec, *tag)  # before there is a lock: where it is refused nothing is made
+                with alone(spec):
+                    if not (to := tag[0] if tag else way_back()):
+                        raise Failed("no earlier release that worked is known here")
+                    said, code = serve(spec, to)
+            case ["core", spec, act, *args]:
+                said, code = core(load_spec(spec), act, args)
             case _:
                 print(__doc__, file=sys.stderr)
                 return EXIT_USAGE
-    except (Failed, OSError, subprocess.SubprocessError) as error:
-        said, code = {"outcome": "refused", "reason": str(error)[:900]}, EXIT_USAGE
-    print(json.dumps({"schema": SCHEMA, "at": now_iso(), **said}))
+    except (Failed, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        said, code = {"outcome": "refused", "reason": str(error)[:4000]}, EXIT_USAGE
+    print(json.dumps({"schema": SCHEMA, "body": json.loads(argv[1]).get("name") if argv[1:2] and argv[1].lstrip().startswith("{") else None, "at": now_iso(), **said}))
     return code
 
 

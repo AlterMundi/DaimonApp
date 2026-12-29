@@ -28,14 +28,23 @@ FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
 ## 1. Package
 
 ```sh
-C=...                                    # the whole merge commit
-daimon-deploy core build --commit $C      # refused without a whole green run of master on it
-daimon-deploy core install --commit $C    # beside the releases that serve; docs/daimon-deploy.md, The core
-PKG=/srv/development/debian/releases/daimon-core/core-${C:0:8}
+W=/srv/development/debian/worktrees/core-rewrite-entry   # or a fresh worktree of master after the merge
+C=$(git -C $W rev-parse --short=8 HEAD)
+python3 -B $W/scripts/v1_acceptance.py --release HEAD || exit 1    # the commit's whole run passed on master
+(cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
+  cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
+PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
+# The binaries say which commit they are of (git gives it to the build). One of a changed tree, or of
+# another commit, is not a release: no acceptance report can be made for it.
+python3 -B $W/scripts/v1_acceptance.py --release HEAD --bin /srv/development/debian/build/rewrite-entry-target/release || exit 1
+mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
+cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
+cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
+cp $W/docs/rewrite-seed.md $PKG/seed/
+cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
+(cd $W && cp --parents $(cat scripts/topic/release-files.txt) $PKG/)   # v1-acceptance-record.json: fetched before with scripts/v1_acceptance.py
+(cd $PKG && find . -type f ! -name release.sha256 -printf '%P\0' | sort -z | xargs -0 sha256sum > release.sha256)
 ```
-
-The seed of a Topic is of this host and not of the package: put it in `$PKG/seed/`, which is
-one folder for every release here.
 
 ## 2. Create the topic (the human's original is required)
 
@@ -331,19 +340,12 @@ stay, and its items not applied yet are held until it is there again.
 
 ```sh
 export XDG_RUNTIME_DIR=/run/user/$(id -u); R=/srv/development/debian/releases/daimon-core
-NEWEST=$(ls -d /srv/development/debian/releases/daimon-gateway/gateway-2* | sort -V | tail -1)  # also with an earlier Gateway: its tool can lack a rule
-D="python3 -B $NEWEST/deploy/daimon-deploy/daimon_deploy.py"
-$D core install --commit COMMIT                    # also for one that is there already: it is checked, and needs no package
-$D core use --commit COMMIT                        # changes nothing if it does not read one of them, or if the Gateway does not carry it, and says which
+$R/REL/scripts/topic/daimon-release use REL        # changes nothing if REL does not read one of them, and says which
 $R/current/scripts/topic/daimon-release status     # until `on another release: 0`
 ```
 
 That is all: each Topic crosses by itself between two of its turns, and the way back is
-`core use` of the release before. The Gateway goes up before the core and down after it
-([two commands](../daimon-deploy.md#two-commands)). The `daimon-release use` of a release from before that
-rule asks nothing of the Gateway: do not use it, also where `current` is one. After the first `core use` it stops by itself, with
-`Is a directory: '$R/use.lock'` and nothing changed. The one to use by hand, without the tool, is in that folder and in no release:
-`python3 $R/use.lock/scripts/topic/daimon-release use core-COMMIT8`. One that has not crossed says what it waits for; let it end, or
+`use` of the release before. One that has not crossed says what it waits for; let it end, or
 ask that Topic to end it. One that did not open goes on in the release it had, with its
 alert: mend it with another release, or `use` the same one again to try once more. One that
 no release can take is asked again by itself every ten minutes: repair what `status` names, or

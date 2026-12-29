@@ -222,9 +222,8 @@ class Topic:
         return [p.read_bytes() for p in (self.at / 'entry.json', self.at / 'projects.json', self.unit)]
 
     def use(self, release, by):
-        """As the runbook says: once an act of now was here, by the one that it left beside the releases, and by that of no release."""
         time.sleep(1.1)  # `current` is set at another moment, in seconds
-        return self.act('use.lock' if (self.found / 'use.lock/scripts').is_dir() else by, 'use', release)
+        return self.act(by, 'use', release)
 
     def act(self, by, *args):
         return subprocess.run([sys.executable, '-B', str(self.found / by / 'scripts/topic/daimon-release'), *args],
@@ -300,9 +299,7 @@ def there_and_back(route, killed):
         kept.back(alpha, 'Next')
         judge.say('Third [fixture:reply=three]')
         wait('its own answer', lambda: 'three' in given(judge), 60)
-        # The launcher of `current` asks nothing of the Gateway: it ends with nothing changed, and says where the one to use is.
-        done = topic.act('current', 'use', 'later')
-        assert done.returncode and str(topic.found / 'use.lock') in done.stderr and (topic.found / 'current').readlink().name == 'earlier', done
+        # The act of the way here is of the launcher that knows nothing.
         done = topic.use('later', by='earlier')
         assert done.returncode == 0, done
         topic.serves('later')
