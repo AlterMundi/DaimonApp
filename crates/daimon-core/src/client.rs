@@ -137,14 +137,15 @@ impl fmt::Debug for ClientId {
 
 /// Whether the core names the client of that word.
 fn named(word: &str) -> bool {
-    let named = [
-        Surface::Telegram,
-        Surface::Web,
-        Surface::Matrix,
-        Surface::Internal,
-    ];
-    named.iter().any(|surface| surface.client() == word)
+    NAMED.iter().any(|surface| surface.client() == word)
 }
+
+const NAMED: [Surface; 4] = [
+    Surface::Telegram,
+    Surface::Web,
+    Surface::Matrix,
+    Surface::Internal,
+];
 
 fn valid(word: &str) -> bool {
     let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
@@ -178,6 +179,7 @@ impl JsonSchema for ClientId {
             "type": "string",
             "description": "The word of a client that the core does not name.",
             "pattern": format!("^[a-z0-9-]{{1,{CLIENT_ID_MAX}}}$"),
+            "not": { "enum": NAMED },
         })
     }
 }

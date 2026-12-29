@@ -17,7 +17,7 @@
 //!   a consultation answered on one engine for a conversation that moved to
 //!   the other travels through the ingress journal as a return.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,6 +55,20 @@ pub struct ConversationBundle {
     pub docs: BTreeMap<String, BTreeMap<String, Value>>,
     /// SHA-256 of the canonical JSON of `docs`.
     pub digest: String,
+}
+
+/// The words of the clients that these documents name.
+fn clients(docs: &Docs) -> BTreeSet<&str> {
+    let named = |kind: &str, at: &str| {
+        let docs = docs.get(kind).into_iter().flat_map(BTreeMap::values);
+        let at = at.to_owned();
+        docs.filter_map(move |doc| doc.pointer(&at)?.as_str())
+    };
+    named("original", "/surface")
+        .chain(named("original", "/return_address/surface"))
+        .chain(named("delivery", "/destination/surface"))
+        .chain(named("conversation", "/home_surface"))
+        .collect()
 }
 
 impl ConversationBundle {
@@ -742,6 +756,19 @@ impl Core {
                             "{kind} {id} belongs to another conversation here"
                         )));
                     }
+                }
+            }
+            // A client that this release does not name comes only with what the
+            // conversation has here already (#1787): an earlier release opens
+            // no record that has another.
+            let here = clients(&mine);
+            for client in clients(&bundle.docs).difference(&here) {
+                let surface: Option<crate::model::Surface> =
+                    serde_json::from_value(Value::from(*client)).ok();
+                if surface.is_none_or(|s| s.admitted().is_err()) {
+                    return Err(CoreError::Import(
+                        "it has a client that this release does not write".into(),
+                    ));
                 }
             }
             // Module records are checked before anything is written (#1823
