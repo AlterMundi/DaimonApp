@@ -147,7 +147,7 @@ window.Conversation = (() => {
       if(preview&&(!imageFile(file)||!previewRoom(file)))return;
       if(!fileAllowed(file) || fileDownloads.has(file.id) || fileDownloads.size>=2 || !file.available)return;
       if(!(file.path?/^stream:[0-9]+:[a-f0-9]{64}$/:/^[a-f0-9-]{36}$/).test(file.id) || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.bytes) || file.bytes<0 || file.bytes>256*1024*1024)return;
-      const controller=new AbortController(),credential=fileCredential(),deadline=setTimeout(()=>controller.abort(),120000);
+      const controller=new AbortController(),credential=fileCredential(),owned=binding,deadline=setTimeout(()=>controller.abort(),120000);
       fileDownloads.set(file.id,controller);fileStatus.set(file.id,"Downloading…");refreshFiles();
       try{
         const response=await fetch(`api/${file.path||`interaction/artifacts/${encodeURIComponent(file.id)}`}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
@@ -156,7 +156,7 @@ window.Conversation = (() => {
         const blob=await response.blob();if(blob.size!==file.bytes)throw Error("Download interrupted. Try the same file again.");
         const {hash,type}=await verifyArtifact(blob,preview);
         if(hash!==file.sha256)throw Error("File verification failed. Nothing was saved.");
-        if(controller.signal.aborted || fileDownloads.get(file.id)!==controller || !fileAllowed(file) || fileCredential()!==credential || files.has(file.id) && files.get(file.id).sha256!==file.sha256)return;
+        if(controller.signal.aborted || fileDownloads.get(file.id)!==controller || !fileAllowed(file) || fileCredential()!==credential || binding!==owned || files.has(file.id) && files.get(file.id).sha256!==file.sha256)return;
         if(preview){
           if(!type)throw Error("This file cannot be shown as an image.");
           if(!previewRoom(file))throw Error("Close another image before opening this one.");
@@ -168,7 +168,7 @@ window.Conversation = (() => {
         }
         const url=URL.createObjectURL(blob),link=node("a");link.href=url;link.download=file.name;link.hidden=true;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
         fileStatus.set(file.id,"Download ready");
-      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401)failed(error);}}
+      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential && binding===owned){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401)failed(error);}}
       finally{clearTimeout(deadline);if(fileDownloads.get(file.id)===controller)fileDownloads.delete(file.id);refreshFiles();}
     }
     let voiceEnabled=false,voiceSuspended=false,captureBusy=false,voiceBusy=false,voiceContext,voiceMode,conversationOnly=false,voiceModePrevious,voiceSession,continuousEnabled=false,nativeEnabled=false,nativeVoiceSession,legacyVoiceSession;
@@ -551,11 +551,17 @@ window.Conversation = (() => {
         window.ReplyListen.apply(button,held.source?listenState(held.source):"listen",text=>`${text} answer`);
       }
     }
-    function writtenListen(box,item,whole){
+    // Whether a message is still the one drawn, in the conversation it was drawn in.
+    function writtenIn(box,item){
+      const owned=binding,generation=inputGeneration;
+      return ()=>binding===owned&&inputGeneration===generation&&writtenBoxes.get(item.id)===box;
+    }
+    function writtenListen(box,item,whole,current){
       const held={},button=window.ReplyListen.create({label:text=>`${text} answer`,onClick:async()=>{
         if(!canListen||readOnly)return;
         try{held.source??={id:item.id,revision:await textDigest(await whole()),kind:"session_message",label:"Conversation",audio_scope:"conversation"};}
-        catch(error){if(error.status===401)failed(error);else box.children[2].textContent="This answer cannot be heard here yet. Try again.";return;}
+        catch(error){if(!current())return;if(error.status===401)failed(error);else box.children[2].textContent="This answer cannot be heard here yet. Try again.";return;}
+        if(!current()||!canListen||readOnly)return;
         return listenSource(held.source);
       }});
       held.button=button;button.hidden=!canListen||readOnly;writtenSources.set(item.id,held);
@@ -580,11 +586,13 @@ window.Conversation = (() => {
           if(!box){
             box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
             const body=node("div",undefined,"reply-text"),actions=node("div",undefined,"reply-actions"),time=node("time",undefined,"message-time");
-            const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
+            const current=writtenIn(box,item);
+            const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
             const whole=async()=>cut?cut.read():item.text;
+            const copied=async()=>{const text=await whole();if(!current())throw Error("This conversation changed. Copy the message again.");return text;};
             setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp);
-            if(item.text)actions.append(copyButton(whole));
-            if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole));
+            if(item.text)actions.append(copyButton(copied));
+            if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole,current));
             box.append(node("h3",item.role==="user"?"You":"Conversation"),body,node("p","","reply-status"),actions);
             if(cut)box.append(cut.note,cut.more);
             if(item.files)showStreamFiles(box,item);
@@ -1273,7 +1281,7 @@ window.Conversation = (() => {
         else if(key&&action==="mute"){if(mutedSessions.has(key))mutedSessions.delete(key);else if(mutedSessions.size<256)mutedSessions.add(key);}
         else if(key&&action==="solo"){if(soloSessions.has(key))soloSessions.delete(key);else if(soloSessions.size<256)soloSessions.add(key);mutedSessions.clear();}
         audioFilterChanged();
-      },files:showStreamFiles,onReady:()=>{syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},onEntry:showWritten,
+      },files:showStreamFiles,copyButton,onReady:()=>{syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},onEntry:showWritten,
       // Topic-history replies use this conversation's single player, voice and
       // Listen permission. The press is the only thing that requests audio.
       listen:{allowed:()=>canListen&&!readOnly,state:source=>listenState(source),
@@ -1389,7 +1397,7 @@ window.Conversation = (() => {
       disableVoice();timeline?.replaceChildren();
       codexVoiceSession?.resetHistory?.();
       publicLiveSession?.resetHistory?.();
-      foregroundCards.clear();written=[];writtenBoxes.clear();
+      foregroundCards.clear();written=[];writtenBoxes.clear();writtenSources.clear();streamFiles.clear();
       inputGeneration++; inputs.clear(); instructions.clear(); inputNewest = 0; inputBinding = inputEntryBinding = undefined;
       latestComposerId = undefined;syncComposerRecovery(); composerNotice("",false);clearFocus();routingChoices=[];
       telegramNewest=0;telegramLoaded=false;

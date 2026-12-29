@@ -20,7 +20,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},files=()=>{},onReady=()=>{},onEntry=()=>{},onRead=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},files=()=>{},copyButton,onReady=()=>{},onEntry=()=>{},onRead=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -486,14 +486,14 @@
       const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
       const reply=[...found.children].find(child=>child.dataset.handoffReply);
       if(reply&&!item.stream)reply.hidden=!item.reply;
-      const status=found.children[2];
-      if(delivery&&status?.className==='reply-status'&&status.textContent!==delivery)status.textContent=delivery;
+      const status=[...found.children].find(child=>child.className==='reply-status');
+      if(delivery&&status&&status.textContent!==delivery)status.textContent=delivery;
       if(item.stream){
         if(item.receipt)found.dataset.receipt=item.receipt;else delete found.dataset.receipt;
         if(item.pending)found.dataset.pending="true";else delete found.dataset.pending;
         if(item.unconfirmed)found.dataset.unconfirmed="true";else delete found.dataset.unconfirmed;
-        if(!delivery&&status?.className==='reply-status'&&!item.local)status.remove();
-        else if(delivery&&status?.className!=='reply-status')found.insertBefore(el('p',delivery,'reply-status'),found.children[2]||null);
+        if(!delivery&&status&&!item.local)status.remove();
+        else if(delivery&&!status)found.insertBefore(el('p',delivery,'reply-status'),found.children[2]||null);
       }
     }
     // A stream item is matched to the selected history only when an action
@@ -547,7 +547,10 @@
       text.hidden=!sourceText&&!!item.files;
       box.append(caption,text);
       if(item.files)files(box,item);
-      const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:el,denied:revoke,show:whole=>{sourceText=whole;renderText();}}):undefined;
+      // A read that this message begins is of this view: it neither changes nor
+      // closes the one that is there when it ends.
+      const began=historyEpoch,current=()=>began===historyEpoch&&box.parentNode===entries;
+      const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:el,current,denied:revoke,show:whole=>{sourceText=whole;renderText();}}):undefined;
       if(item.handoff_acknowledgement&&item.reply&&resultId(item.reply.revision)){
         const reply=button('Reply','Reply to the request question',()=>onReply(copy(item.reply),label));
         reply.dataset.handoffReply="true";box.append(reply);
@@ -571,6 +574,7 @@
       // long paginated replies and ones whose request arrived from Telegram. The
       // exact native event is spoken from the server's canonical text, never the
       // visible preview. Pending, local and acknowledgement rows have no event.
+      const actions=el('div',undefined,'reply-actions');
       const historyEvent=Number.isSafeInteger(item.position)&&typeof item.id==='string'&&/^[a-f0-9]{32}$/.test(item.id)&&activeHistory;
       if(ordinary&&item.role==='assistant'&&!item.pending&&!item.local&&!item.handoff_acknowledgement
           &&(historyEvent||item.stream&&(item.turn_reply||item.spoken))&&expanded&&!expanded.is_entry&&window.ReplyListen){
@@ -583,14 +587,14 @@
             if(!owner.source&&item.spoken){
               // The new core's own event has this reply: its digest says which text is heard.
               let revision;
-              try{revision=await resultRevisionOf(cut?await cut.read():item.text);}catch(error){if(error.status===401||error.status===403){revoke();return;}}
-              if(owned!==historyEpoch)return;
+              try{revision=await resultRevisionOf(cut?await cut.read():item.text);}catch(error){if(current()&&(error.status===401||error.status===403)){revoke();return;}}
+              if(!current()||!canListen())return;
               if(!resultId(revision)){historyStatus.textContent='This reply cannot be heard here yet. Try again.';return;}
               owner.source={id:item.id,revision,kind:'session_message',label:title};
             }else if(!owner.source){
               let found;
-              try{found=await resolveStreamItem(item);}catch(error){if(error.status===401||error.status===403){revoke();return;}}
-              if(owned!==historyEpoch)return;
+              try{found=await resolveStreamItem(item);}catch(error){if(current()&&(error.status===401||error.status===403)){revoke();return;}}
+              if(!current())return;
               if(!Number.isSafeInteger(found?.position)||!/^[a-f0-9]{32}$/.test(found?.id||'')){
                 historyStatus.textContent='This reply cannot be heard here yet. Select the session again.';return;}
               owner.source={id:`session-message:${expanded.id}:${found.position}:${found.id}`,revision:found.revision,kind:'session_message',label:title};
@@ -600,8 +604,16 @@
         listenButton.hidden=!canListen();
         window.ReplyListen.apply(listenButton,(owner.source&&listen.state?.(owner.source))||'listen',text=>`${text} ${title}`);
         listenButtons.set(listenButton,owner);
-        const actions=el('div',undefined,'reply-actions');actions.append(listenButton);box.append(actions);
+        actions.append(listenButton);
       }
+      // Copied whole: a message read in parts, once all of it is here.
+      const copied=ordinary&&item.text&&copyButton?.(async()=>{
+        const text=cut?await cut.read():sourceText;
+        if(!current())throw Error('This conversation changed. Copy the message again.');
+        return text;
+      });
+      if(copied){copied.hidden=!!item.more;actions.append(copied);}
+      if(actions.children.length)box.append(actions);
       if(item.timestamp&&!item.timestamp_estimated){
         const time=el('time');time.dateTime=item.timestamp;
         const stamp=new Date(item.timestamp);
@@ -624,14 +636,14 @@
               if(owned!==historyEpoch)return;
               if(!found||!Number.isSafeInteger(found.position))throw Error('Message unavailable');
               part={position:found.position,id:found.id,revision:found.revision};
-              if(found.text.length>=sourceText.length||!found.more){sourceText=found.text;renderText();offset=found.next;more.hidden=!found.more;return;}
+              if(found.text.length>=sourceText.length||!found.more){sourceText=found.text;renderText();offset=found.next;more.hidden=!found.more;if(copied)copied.hidden=!more.hidden;return;}
               offset=found.next;sourceText=found.text;
             }
             const revision=part.revision||activeHistory?.revision;if(!revision)return;
             const result=await api(`interaction/sessions/${selection.id}?${new URLSearchParams({technical:String(technical),revision,event:part.position,text_offset:offset})}`);
             if(owned!==historyEpoch)return;
             const next=result.items?.[0];if(!next||next.id!==part.id||next.offset!==offset)throw Error('Message changed');
-            sourceText+=next.text;renderText();offset=next.next;more.hidden=!next.more;if(!item.stream)trimHistory(false,box);
+            sourceText+=next.text;renderText();offset=next.next;more.hidden=!next.more;if(copied)copied.hidden=!more.hidden;if(!item.stream)trimHistory(false,box);
           }catch(error){if(owned===historyEpoch){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This message could not be read. Select the session again.';}}
           finally{if(owned===historyEpoch)more.disabled=false;}
         });box.append(more);

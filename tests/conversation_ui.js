@@ -60,6 +60,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
   const api = async (route, body) => {
     const whole=/^gateway\/v1\/stream\/(\d+)\/text$/.exec(route);
+    if(whole&&options.wholeHeld)return new Promise((resolve,reject)=>options.wholeHeld.push({reject,resolve:()=>resolve({schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText})}));
     if(whole){if(options.wholeStatus)throw Object.assign(Error('Synthetic'),{status:options.wholeStatus});return {schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText};}
     const url = new URL(route, "https://fixture.invalid/");
     // Original list/submit/receipt/trace use Gateway client API v1 only.
@@ -186,7 +187,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       .filter(n => direction === "after" ? n > cursor : !cursor || n < cursor);
     if (direction === "before") numbers.reverse();
     const selected = numbers.slice(0, 8);
-    return {binding:"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',can_openai_conversation:options.openaiConversation===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.openaiDefault?false:options.progressive===true,previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,can_open_stream_files:options.streamFiles===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
+    return {binding:options.binding||"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',can_openai_conversation:options.openaiConversation===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.openaiDefault?false:options.progressive===true,previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,can_open_stream_files:options.streamFiles===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
       items:selected.map(source), cursor:{delivery:0,native:selected.at(-1) || cursor},
       newest:{delivery:0,native:Math.max(0,...selected)}, more:numbers.length > 8};
   };
@@ -1798,6 +1799,22 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.deepEqual(rowsOf('stream:5'),[['↓ plan.txt',true,'Files cannot be opened on this device']]);
     options.workspace.hooks.onEntry([]);assert.equal(shown('stream:6'),undefined);
     g.ui.stop();
+    // A read of the conversation that was here says nothing to the one that is here now.
+    const refusal=status=>Object.assign(Error('Synthetic'),{status});
+    for(const text of ['Continue reading','Listen'])for(const end of [one=>one.reject(refusal(403)),one=>one.reject(refusal(401)),one=>one.resolve(),null]){
+      options.binding='fixture';options.wholeHeld=[];const h=boot(false,true,options),timeline=h.nodes.get('#conversation-timeline'),there=id=>timeline.children.find(box=>box.dataset.event===id);
+      h.audio(true);h.replyTexts.set('stream:6',whole);await h.ui.refresh();options.workspace.hooks.onEntry(items);
+      const pressed=deep(there('stream:6'),node=>node.textContent===text&&!node.children?.length)[0].handlers.click();
+      for(let n=0;n<20;n++)await new Promise(setImmediate);assert.equal(options.wholeHeld.length,1);
+      if(!end){ // The same conversation: the refusal stands.
+        options.wholeHeld[0].reject(refusal(401));await pressed;assert.equal(there('stream:8'),undefined);h.ui.stop();continue;
+      }
+      options.binding='another';await h.ui.refresh();options.workspace.hooks.onEntry([items[3]]);assert(there('stream:8'));
+      end(options.wholeHeld[0]);await pressed;for(let n=0;n<50;n++)await new Promise(setImmediate);
+      assert(there('stream:8'),'What is shown now stays');assert.equal(h.audioCalls.length,0,'And nothing of before is heard');
+      h.ui.stop();
+    }
+    options.binding=options.wholeHeld=undefined;
   }
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
