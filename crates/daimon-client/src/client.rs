@@ -43,7 +43,9 @@ pub enum Error {
     /// not say whether the original was retained.
     #[error("access ended: {0}")]
     AccessEnded(String),
-    /// This one is not granted; the rest of the access stands.
+    /// This one is not granted; the rest of the access stands. On a submission
+    /// it does not say whether the original was retained either: the grant is
+    /// checked again after the write.
     #[error("not granted: {0}")]
     Denied(String),
     /// The original was not retained, and it may be changed and sent.
