@@ -1824,13 +1824,19 @@ def cut_line(p):
 
 def one_way_to_pay(p):
     """The proxy and the local pool together are refused, by the check of the
-    entry's start and by the worker, in words that repeat nothing given."""
+    entry's start and by the worker, in words that repeat nothing given. With
+    the proxy alone that check says that the account is of a pool."""
     both = [*p.options(), *Pool.options(p)]
     args = [a.replace('{state_dir}', str(p.root / 'check')) for a in adapter_args(p.route)]
-    said = subprocess.run([program(p.target, p.route), '--harness', 'claude', '--profile', 'sdk' if p.route == 'claude-sdk' else 'agent-sdk',
-                           '--state-dir', str(p.root / 'check'), *args, *[a for o in both for a in ('--option', o)],
-                           *[a for e in p.way() for a in ('--env', e)], '--check-config'],
-                          capture_output=True, text=True, timeout=30)
+
+    def check(options):
+        return subprocess.run([program(p.target, p.route), '--harness', 'claude', '--profile', 'sdk' if p.route == 'claude-sdk' else 'agent-sdk',
+                               '--state-dir', str(p.root / 'check'), *args, *[a for o in options for a in ('--option', o)],
+                               *[a for e in p.way() for a in ('--env', e)], '--check-config'],
+                              capture_output=True, text=True, timeout=30)
+    alone = check(p.options())
+    assert alone.returncode == 0 and json.loads(alone.stdout)['account_pool'] == 'yes', alone
+    said = check(both)
     assert said.returncode == 2 and 'seat-proxy and account-pool exclude each other' in said.stderr, said
     assert str(p.root) not in said.stderr and not said.stdout, said
     w = p.worker(options=both)

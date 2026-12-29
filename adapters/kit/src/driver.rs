@@ -1160,7 +1160,9 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
         Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
             // The model a worker would open with and whose account, for the entry.
             Ok(model) => {
-                let pool = match args.option("account-pool") {
+                // A seat proxy pays from a pool too, the one of its host.
+                let shared = args.option("account-pool").or(args.option("seat-proxy"));
+                let pool = match shared {
                     Some(_) => "yes",
                     None if backend.may_share_an_account() => "may_be",
                     None => "no",
