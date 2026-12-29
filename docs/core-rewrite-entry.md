@@ -2093,7 +2093,14 @@ or today's quota refusal with its reset.
   use is out for both engines as soon as it says so: until its plan window
   resets, or for seven days (the longest window) when it names none. Until the
   pool has recorded that, the adapter keeps it in its state directory and the
-  session does not run, also after a restart. No billing setting is read or changed:
+  session does not run, also after a restart. A turn ends once the pool has
+  recorded what was said in it, or after five seconds without: then
+  `seat-readings-SESSION.json` keeps it as it came, and `seat-out-SESSION.json`,
+  the one file an earlier release of the adapter reads, names the account and
+  until when it is out, by the broker's rule. So a way back at rest loses none.
+  Only where the broker's program itself did not run is that not known: the
+  earlier release then knows nothing of it, and this one tells it when it is
+  back. No billing setting is read or changed:
   whether a seat may go past its plan is set in the organization.
 - **Nothing to read:** the adapter's log and the core name a seat by its slot.
   The account behind it stays inside the broker's process.

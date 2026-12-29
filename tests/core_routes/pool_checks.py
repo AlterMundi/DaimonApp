@@ -1054,13 +1054,58 @@ def on_paid_use(p, before=lambda kept: None):
     w.send(*turn('t2', 'Second [fixture:slow=1500]'))
     until('the prompt did not arrive', lambda: times(w, 'Second'))
     p.file.chmod(0o644)
-    before(next(w.state.glob('seat-out-*.json')))
+    before(next(w.state.glob('seat-readings-*.json')))
     p.limit(origin, 600, status='allowed', isUsingOverage=True, serves=True)
     assert w.wait('outcome', 15, turn='t2')['result']['result'] == 'completed'
     assert w.run('t3', 'Third')['result'] == 'refused_before_work'
     w.p.kill()
     w.p.wait()
-    return native, origin, next(w.state.glob('seat-out-*.json'))
+    return native, origin, next(w.state.glob('seat-readings-*.json'))
+
+
+def seat_out(kept):
+    """The file that the adapter had before `seat-readings`."""
+    return kept.with_name(kept.name.replace('readings', 'out'))
+
+
+def way_back(p, paid):
+    """The adapter before `seat-readings` takes the session over at rest: it
+    reads the accounts that are out, each with until when, and nothing else.
+    `paid`: the pool could not record that its seat is on paid use.
+    With EARLIER_ADAPTERS (a directory of its binaries) that adapter runs."""
+    if paid:
+        native, origin, kept = on_paid_use(p)
+        p.file.chmod(0o600)
+        [out] = json.loads(seat_out(kept).read_text())
+        assert set(out) == {'account', 'until'} and out['until'] > time.time(), out
+    else:
+        w = p.worker()
+        native = w.opened()
+        texts(w.run('t1', 'First'))
+        origin = p.pin(native)
+        p.limit(origin, 1200, status='allowed', serves=True, utilization=.17)
+        texts(w.run('t2', 'Second'))
+        # Recorded before the turn's end was told, so nothing is left to keep.
+        assert p.rows('SELECT status FROM usage WHERE email=? AND utilization=.17', p.email(origin)) == [('allowed',)]
+        kept = next(w.state.glob('seat-readings-*.json'))
+        assert (kept.read_text(), seat_out(kept).read_text()) == ('[]', '[]'), (kept.read_text(), seat_out(kept).read_text())
+        w.close()
+    if earlier := os.environ.get('EARLIER_ADAPTERS'):
+        now, p.target = p.target, earlier
+        w = p.worker(native)
+        w.opened()
+        texts(w.run('b1', 'Back'))
+        assert (p.pin(native) != origin) == paid, p.pin(native)
+        assert not paid or p.rows('SELECT 1 FROM limits WHERE email=?', p.email(origin)), 'not recorded'
+        w.close()
+        p.target = now
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('n1', 'Forward'))
+    assert (p.pin(native) != origin) == paid, p.pin(native)
+    assert kept.read_text() == seat_out(kept).read_text() == '[]', 'something is still untold'
+    for text in ('First', 'Second', 'Forward', *(['Back'] if earlier else [])):
+        assert times(w, text) == 1, (text, w.history())
 
 
 def moved_off(p, native, origin, tid):
@@ -1077,16 +1122,17 @@ def paid_use_unreadable(p):
     """What an earlier worker kept cannot be read: no turn runs on a guess."""
     native, origin, kept = on_paid_use(p)
     p.file.chmod(0o600)
-    text = kept.read_text()
-    for damage in ('no json', '{}', '[{}]', None):
-        kept.chmod(0) if damage is None else kept.write_text(damage)
-        w = p.worker(native)
-        w.opened()
-        assert w.run('t4', 'Third')['result'] == 'refused_before_work', damage
-        w.p.kill()
-        w.p.wait()
-        kept.chmod(0o600)
-        kept.write_text(text)
+    for file in (kept, seat_out(kept)):
+        text = file.read_text()
+        for damage in ('no json', '{}', '[{}]', None):
+            file.chmod(0) if damage is None else file.write_text(damage)
+            w = p.worker(native)
+            w.opened()
+            assert w.run('t4', 'Third')['result'] == 'refused_before_work', (file.name, damage)
+            w.p.kill()
+            w.p.wait()
+            file.chmod(0o600)
+            file.write_text(text)
     moved_off(p, native, origin, 't5')
 
 
@@ -1096,10 +1142,12 @@ def paid_use_no_rename(p):
     blocked = []
 
     def block(kept):
-        blocked.append(kept.with_suffix('.tmp'))
-        blocked[0].mkdir()
+        for file in (kept, seat_out(kept)):
+            blocked.append(file.with_suffix('.tmp'))
+            blocked[-1].mkdir()
     native, origin, kept = on_paid_use(p, block)
-    blocked[0].rmdir()
+    for tmp in blocked:
+        tmp.rmdir()
     p.file.chmod(0o600)
     moved_off(p, native, origin, 't5')
     kept.unlink()
@@ -1130,11 +1178,11 @@ def paid_use_seat_moved(p):
             w.p.wait()
     moved_off(p, native, origin, 't5')
     # A seat that left the pool keeps its limit for when it is back.
-    kept.write_text(json.dumps([{'account': 'gone', 'until': int(time.time()) + 600}]))
+    seat_out(kept).write_text(json.dumps([{'account': 'gone', 'until': int(time.time()) + 600}]))
     w = p.worker(native)
     w.opened()
     texts(w.run('t6', 'Fourth'))
-    assert 'gone' in kept.read_text(), 'forgotten before the pool had it'
+    assert 'gone' in seat_out(kept).read_text(), 'forgotten before the pool had it'
 
 
 def paid_use_seats_renamed(p):
@@ -1454,6 +1502,8 @@ CHECKS = [
     ('paid use counts until the pool has it', paid_use_unrecorded),
     ('what is known of the seats cannot be read', paid_use_unreadable),
     ('paid use is kept where no file can be replaced', paid_use_no_rename),
+    ('the adapter from before goes on where this one stopped, after an ordinary reading', lambda p: way_back(p, False)),
+    ('the adapter from before goes on where this one stopped, with paid use that the pool did not record', lambda p: way_back(p, True)),
     ('paid use stays with a seat that moved', paid_use_seat_moved),
     ('paid use stays with a seat that has another name', paid_use_seats_renamed),
     ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),

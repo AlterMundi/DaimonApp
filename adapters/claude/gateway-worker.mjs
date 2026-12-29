@@ -1,6 +1,6 @@
 // One foreground turn on a Gateway-owned pair of pipes.
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
@@ -1751,13 +1751,22 @@ async function main() {
       : [];
     // Each reading goes to the pool as it comes, while the turn works, for the
     // account this turn was given. Its end, a timeout or an abort takes none away.
-    const readings = [];
+    // One process at a time tells it, with all that came meanwhile.
+    const waiting = [], untold = [];
+    let telling, last;
     const account_id = account && createHash('sha256').update(account.email).digest('hex');
-    const observe = request => subscriptionPool(profile, 'observe', request, AbortSignal.timeout(20_000));
+    const observe = readings => subscriptionPool(profile, 'observe', { readings }, AbortSignal.timeout(20_000));
+    const tell = async () => {
+      while (waiting.length) {
+        const readings = waiting.splice(0);
+        await observe(readings).catch(() => untold.push(...readings));
+      }
+      telling = undefined;
+    };
     function onRateLimit(reading) {
-      const request = { account: account_id, reading, at: Math.floor(Date.now() / 1000) };
-      if (JSON.stringify(readings.at(-1)?.request.reading) === JSON.stringify(reading)) return;
-      readings.push({ request, told: observe(request).then(() => true, () => false) });
+      if (last === (last = JSON.stringify(reading))) return;
+      waiting.push({ id: randomUUID(), account: account_id, reading, at: Math.floor(Date.now() / 1000) });
+      telling ??= tell();
     }
     const outcome = await runClaudeTurn({
       query, broker, expectedBody, toolNames: ['daimon_status'], signal: stop.signal, steering: steerOptions, interruptSignal: targetedInterrupt.signal,
@@ -1832,9 +1841,8 @@ async function main() {
         return committed;
       },
     }).finally(async () => {
-      await Promise.all(readings.map(async ({ request, told }) => {
-        if (!await told) await observe(request).catch(() => console.error('a limit of the subscription was not recorded'));
-      }));
+      await telling;
+      if (untold.length) await observe(untold).catch(() => console.error('a limit of the subscription was not recorded'));
     });
     if (outcome.reason === 'claude_resume_session_missing' && previous) {
       outcome.resumeUnavailable = previous;

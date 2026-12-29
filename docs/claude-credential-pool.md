@@ -218,7 +218,7 @@ numbers only, and the words of a correction:
 | `limit` | a proxied session moved because its slot refused (429, 401) or ran out |
 | `reserve_entered` | every usable slot is at or below the floor (current headroom) |
 | `reserve_left` | a slot is above the floor again |
-| `excluded` | a slot (`key`) is out: `notice`, `cause` (`plan`, `paid`), `until` and the facts `refused`, `permitted`, `consumed`; once for each notice |
+| `excluded` | a slot (`key`) is out: `notice`, `cause` (`plan`, `paid`), `until` and the facts `refused`, `permitted`, `consumed`; for the first notice of its cause |
 | `exclusion_corrected` | the owner took back a wrong `notice` of paid use: `by`, `why` |
 | `adopted_by_proxy` | a pinned session's history was copied into a proxied body directory |
 
@@ -406,8 +406,9 @@ No caller decides what it means. `observe` decides it in one transaction with
 the journal (`provider_reading`): the plan's windows are kept as reported, and
 the account that was asked is out, also where directories were exchanged since.
 The Agent SDK worker, the core's adapter, `pool-call`, the seat proxy and a
-console's transcript all use it. `observe {"account", "reading", "at"}` does it
-from outside and prints `recorded`, `until` and the three facts:
+console's transcript all use it. `observe` does it
+from outside (`{"readings": [...]}`, each with its `id`) and prints for each
+`recorded`, `until` and the three facts:
 
 | Fact | Said by | Effect |
 |---|---|---|
@@ -424,11 +425,15 @@ does not tell while paid use is serving it: its status line carries only the
 plan's windows; a refusal in its transcript does.
 
 **A wrong notice.** `report` shows a slot `limited` with `limitedUntil` and
-`limitedBy`, one entry for each cause with its `notice` number and facts.
+`limitedBy`, one entry for each reading that keeps it out, with its `notice`
+number, cause and facts. The number names that one reading for good and is never
+given again; a reading told again by its `id` is the same notice, also once it
+was corrected.
 `account-pool.py correct POOL NOTICE --by WHO --why WHY` takes back that one
 notice of paid use, for the owner. A refusal of the plan, every other notice
-and an unknown limit of an earlier release stay, and a later reading takes the
-account out again. The journal keeps who corrected it and why.
+and an unknown limit of an earlier release stay: the account is out until the
+last of them ends. A reading that comes later is a notice of its own. At most
+100 are kept for each account and cause, those that end last. The journal keeps who corrected it and why.
 
 ### One gate for every move
 

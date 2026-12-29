@@ -21,20 +21,31 @@ def load(path):
     return broker
 
 
-def record(broker, pool, kept):
-    """Gives the broker what the provider said, as it came. False: the pool has
-    no such account and the account is out, so the adapter keeps it."""
-    if "reading" in kept:
-        told = broker.observe(pool, kept["account"], kept["reading"], at=kept.get("at"))
-        return told["recorded"] or told["until"] is None
-    # An earlier release of the adapter kept only until when.
-    email = broker.account_email(pool, kept["account"])
+def exclude(broker, pool, *, account, until):
+    """What an earlier release of the adapter kept: only until when. False when
+    the pool has no such account, and the adapter keeps the limit."""
+    email = broker.account_email(pool, account)
     if email is None:
         return False
     now = int(time.time())
     with broker.Transaction(pool) as db:
-        broker.exclude(db, pool, email, "unknown", kept["until"], now, now)
+        broker.exclude(db, pool, email, "unknown", until, now, now, f"{account}:{until}")
     return True
+
+
+def record(broker, pool, readings):
+    """Gives the broker what the provider said, as it came, and names what it
+    took. One that is not taken: the pool has no such account and the account
+    is out, so the adapter keeps it."""
+    told = broker.observe_all(pool, readings) if readings else []
+    return [kept["id"] for kept, r in zip(readings, told) if r["recorded"] or r["until"] is None]
+
+
+def meaning(broker, kept):
+    """Until when a reading keeps its account out, by the broker's rule alone:
+    for while the pool cannot record it."""
+    said = broker.provider_reading(kept["reading"], kept["at"])
+    return max((end for end in (said["plan"], said["paid"]) if end is not None), default=None)
 
 
 def tell(count):
@@ -129,16 +140,24 @@ def windows(broker, pool, answer):
 
 def main():
     broker = load(sys.argv[1])
-    pool = broker.load_pool(sys.argv[2])
     request = json.load(sys.stdin)
-    # What the provider said of a seat counts for both engines, before any choice.
-    recorded = [kept["id"] for kept in request["readings"] if record(broker, pool, kept)]
-    taken = take(broker, pool, **request["take"]) if request["take"] else {}
-    print(json.dumps({**taken, "windows": windows(broker, pool, taken), "recorded": recorded}))
+    readings = request["readings"]
+    answer = {"until": {kept["id"]: meaning(broker, kept) for kept in readings}, "recorded": [], "recordedOut": []}
+    try:
+        pool = broker.load_pool(sys.argv[2])
+        # What the provider said of a seat counts for both engines, before any choice.
+        answer["recordedOut"] += [out for out in request["out"] if exclude(broker, pool, **out)]
+        answer["recorded"] += record(broker, pool, readings)
+        taken = take(broker, pool, **request["take"]) if request["take"] else {}
+        answer.update(taken, windows=windows(broker, pool, taken))
+    except Exception as error:  # noqa: BLE001
+        # Only its kind: a message could hold what the pool keeps private.
+        print(f"account pool: {type(error).__name__}", file=sys.stderr)
+        answer["refused"] = "the account pool does not answer"
+    print(json.dumps(answer))
 
 
 try:
     main()
 except Exception as error:  # noqa: BLE001
-    # Only its kind: a message could hold what the pool keeps private.
     sys.exit(f"account pool: {type(error).__name__}")

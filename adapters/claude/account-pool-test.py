@@ -403,7 +403,7 @@ class BrokerTest(unittest.TestCase):
                 before = pooler.report(slots.pool, now=now)["slots"][0]
                 self.assertEqual(before["state"], "available")
                 for _ in range(2):  # told twice, it is one notice
-                    self.assertEqual(self.observed(slots, 0, reading, now=now)["until"], until)
+                    self.assertEqual(self.observed(slots, 0, reading, now=now, ident="it")["until"], until)
                 # Every route that picks a slot, at its next selection.
                 for key in (*keys, f"body:{uuid4()}"):
                     self.assertNotEqual(pooler.lease(slots.pool, key=key, now=now)["slot"], first["slot"])
@@ -442,7 +442,7 @@ class BrokerTest(unittest.TestCase):
             def notices(at=now, index=0):
                 return {n["cause"]: n["notice"] for n in pooler.report(slots.pool, now=at)["slots"][index].get("limitedBy", [])}
             self.observed(slots, 0, {"rateLimitType": "five_hour", "status": "rejected", "resetsAt": now + 600}, now=now)
-            self.observed(slots, 0, paid, now=now)
+            self.observed(slots, 0, paid, now=now, ident="read of another account")
             self.observed(slots, 1, paid, now=now)
             both = notices()
             self.assertEqual(set(both), {"plan", "paid"})
@@ -459,10 +459,53 @@ class BrokerTest(unittest.TestCase):
             for said in ("exclusion_corrected", "read of another account", "owner"):
                 self.assertIn(said, entry)
             # The same reading told again brings nothing back; a later one does.
-            self.observed(slots, 0, paid, at=now, now=now + 5)
+            self.observed(slots, 0, paid, at=now, now=now + 5, ident="read of another account")
             self.assertNotIn("paid", notices(now + 5))
-            self.observed(slots, 0, paid, now=now + 6)
-            self.assertIn("paid", notices(now + 6))
+            self.observed(slots, 0, paid, at=now, now=now + 5)  # in the second of the first one
+            self.assertIn("paid", notices(now + 5))
+
+    def test_a_correction_is_of_the_notice_that_was_seen_and_of_no_other(self):
+        def limited(slots, index, now):
+            return pooler.report(slots.pool, now=now)["slots"][index].get("limitedUntil")
+        def notice(slots, index, now):
+            return pooler.report(slots.pool, now=now)["slots"][index]["limitedBy"][-1]["notice"]
+        said = {"by": "owner", "why": "wrong"}
+        paid = {"rateLimitType": "overage", "status": "allowed"}
+        t = int(time.time())
+        with self.subTest("a later reading is a notice of its own"), tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            self.observed(slots, 0, {"rateLimitType": "five_hour", "status": "allowed", "isUsingOverage": True,
+                                     "resetsAt": t + 360}, now=t)
+            first = notice(slots, 0, t)
+            self.observed(slots, 0, paid, now=t + 8)
+            self.assertEqual(pooler.correct(slots.pool, first, now=t + 10, **said)["limitedUntil"], t + 8 + self.WEEK)
+            self.assertEqual({pooler.select_call(slots.pool, now=t + 10)["slot"] for _ in range(2)}, {"ai002"})
+            # One in the second of a correction, too.
+            second = notice(slots, 0, t + 10)
+            self.assertIsNone(pooler.correct(slots.pool, second, now=t + 10, **said)["limitedUntil"])
+            self.assertEqual(self.observed(slots, 0, paid, now=t + 10)["until"], t + 10 + self.WEEK)
+            self.assertEqual(limited(slots, 0, t + 10), t + 10 + self.WEEK)
+            self.assertEqual({pooler.select_call(slots.pool, now=t + 10)["slot"] for _ in range(2)}, {"ai002"})
+        with self.subTest("a number is never given again"), tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            before = t - 33 * 86400
+            self.observed(slots, 0, {**paid, "overageInUse": True, "rateLimitType": "five_hour", "resetsAt": before + 60},
+                          now=before)
+            first = notice(slots, 0, before)
+            self.observed(slots, 1, paid, now=t)
+            with self.assertRaises(ValueError):
+                pooler.correct(slots.pool, first, now=t, **said)
+            self.assertGreater(notice(slots, 1, t), first)
+            self.assertEqual(limited(slots, 1, t), t + self.WEEK)
+
+    def test_the_notices_of_an_account_are_bounded_and_the_last_to_end_stays(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots, now = FakeSlots(directory, count=2), int(time.time())
+            for n in range(pooler.NOTICES + 20):
+                self.observed(slots, 0, {"rateLimitType": "five_hour", "status": "allowed", "overageInUse": True,
+                                         "resetsAt": now + 10_000 - n}, now=now)
+            slot = pooler.report(slots.pool, now=now)["slots"][0]
+            self.assertEqual((len(slot["limitedBy"]), slot["limitedUntil"]), (pooler.NOTICES, now + 10_000))
 
     def test_a_limit_an_earlier_release_wrote_outlives_a_correction(self):
         with tempfile.TemporaryDirectory() as directory:

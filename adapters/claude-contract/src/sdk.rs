@@ -1481,6 +1481,9 @@ impl Sdk {
             "result" => {
                 self.working = false;
                 self.woken = false;
+                if let Some(pool) = self.pool.as_mut() {
+                    pool.settle();
+                }
                 let ids: Vec<&str> = v["user_message_uuids"]
                     .as_array()
                     .into_iter()
@@ -1606,6 +1609,9 @@ impl Sdk {
     /// notification that cannot come.
     fn process_ended(&mut self) -> Vec<Native> {
         self.working = false;
+        if let Some(pool) = self.pool.as_mut() {
+            pool.settle();
+        }
         let mut out = Vec::new();
         if !self.background.is_empty() {
             self.background.clear();
