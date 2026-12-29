@@ -339,6 +339,40 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         titles = [e['title'] for e in self.home_get('/resources/pair-home', 'Ada')['data']['publications']]
         self.assertEqual(titles, ['Registered note'])
 
+    def test_every_topic_of_the_human_holds_a_grant_that_works(self):
+        outputs = self.root / 'grants-of-topics'
+        def held(thread):
+            return json.loads((outputs / f'{thread}.json').read_text())
+        def works(thread, topic):
+            return self.publisher.authenticate(held(thread)['authorization'], topic)
+        self.assertEqual(self.publisher.enroll_all(outputs), {'enrolled': [1, 7], 'failed': {}})
+        self.assertNotIn('expires', held(7))
+        self.assertFalse((outputs / '8.json').exists())  # another human's
+        works(1, self.entry), works(7, self.worker)
+        # Again: nothing is issued twice.
+        before = held(7)
+        self.assertEqual(self.publisher.enroll_all(outputs)['enrolled'], [])
+        self.assertEqual(held(7), before)
+        # A new topic, one whose grant was revoked and one of another generation.
+        self.publisher.revoke(held(1)['grant_id'])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE sessions SET codex_thread_id='next' WHERE id=2")
+            db.execute("INSERT INTO sessions VALUES(4,100,9,100,NULL,0,'New',0,'')")
+        # An attempt that was cut leaves its file, and its grant does not stay.
+        cut = self.publisher.enroll(self.entry, outputs / '1.json.new')['grant_id']
+        self.assertEqual(self.publisher.enroll_all(outputs), {'enrolled': [1, 7, 9], 'failed': {}})
+        now = {row['thread_id']: self.provider.identity(row) for row in self.provider.bindings()}
+        for thread, topic in now.items():
+            works(thread, topic)
+        records = {path.stem for path in (self.root / 'publisher-grants').glob('*.json')}
+        self.assertEqual(records, {held(thread)['grant_id'] for thread in now})
+        self.assertNotIn(cut, records)
+        # One that cannot be read is told, and the others go on.
+        (outputs / '1.json').write_text('{')
+        (outputs / '9.json').unlink()
+        told = self.publisher.enroll_all(outputs)
+        self.assertEqual((told['enrolled'], list(told['failed'])), ([9], [1]))
+
     def test_foreign_topic_is_never_enrolled(self):
         foreign = next(self.provider.identity(row) for row in [
             {'id': 3, 'chat_id': 100, 'thread_id': 8, 'codex_thread_id': 'foreign'}])

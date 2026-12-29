@@ -169,6 +169,40 @@ class HomePublisher:
             sync_directory(self.root)
             return {'revoked': True}
 
+    def enroll_all(self, outputs):
+        """Every topic of the paired human, a new one too, holds a grant that works: OUTPUTS/THREAD.json,
+        where the kit looks for it. One that works stands as it is; any other is replaced. A topic
+        that fails does not stop the others."""
+        check(self.enabled, 404, 'home_publisher_not_configured')
+        outputs, made, failed = directory(Path(outputs)), [], {}
+        with lock(outputs / 'enroll-all.lock'):
+            for row in self.provider.bindings():
+                thread = row['thread_id']
+                if not thread:
+                    continue
+                output, new = outputs / f'{thread}.json', outputs / f'{thread}.json.new'
+                try:
+                    held = read_json(output) if output.exists() else {}
+                    topic = self.provider.identity(row)
+                    try:
+                        self.authenticate(held.get('authorization'), topic)
+                        continue
+                    except Refusal as error:
+                        if error.status not in (401, 403, 409):
+                            raise
+                    if new.exists():  # an attempt that was cut
+                        self.revoke(read_json(new)['grant_id'])
+                        new.unlink()
+                    self.enroll(topic, new)
+                    os.replace(new, output)
+                    sync_directory(outputs)
+                    if held:
+                        self.revoke(held['grant_id'])
+                    made.append(thread)
+                except (Refusal, ValueError, KeyError, OSError) as error:
+                    failed[thread] = error.reason if isinstance(error, Refusal) else type(error).__name__
+        return {'enrolled': made, 'failed': failed}
+
     # Home ------------------------------------------------------------------
     def binding(self):
         try:
@@ -253,6 +287,8 @@ def main(argv=None):
     enroll.add_argument('topic')
     enroll.add_argument('output', type=Path)
     enroll.add_argument('--seconds', type=int, help='An end of its own; none: it stands until revoked')
+    every = commands.add_parser('enroll-all', help='Every topic without a grant that works gets one, with no end')
+    every.add_argument('outputs', type=Path)
     revoke = commands.add_parser('revoke')
     revoke.add_argument('grant_id')
     args = parser.parse_args(argv)
@@ -262,12 +298,14 @@ def main(argv=None):
     try:
         publisher = HomePublisher(config, provider)
         result = (publisher.enroll(args.topic, args.output, args.seconds) if args.command == 'enroll'
+                  else publisher.enroll_all(args.outputs) if args.command == 'enroll-all'
                   else publisher.revoke(args.grant_id))
     except (Refusal, ValueError, OSError) as error:
         parser.exit(1, (error.reason if isinstance(error, Refusal) else str(error)) + '\n')
     finally:
         provider.close()
     print(json.dumps(result))
+    return 1 if result.get('failed') else 0
 
 
 if __name__ == '__main__':
