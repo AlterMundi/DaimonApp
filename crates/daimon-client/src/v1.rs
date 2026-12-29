@@ -1,0 +1,549 @@
+//! The documents of Gateway client API v1, as they are served.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// The identity of the API in its own answers.
+pub const API: &str = "daimon.gateway-client/v1";
+/// The most events one page of the stream has.
+pub const STREAM_PAGE: usize = 256;
+/// The most instructions one read of `stream.events` may name.
+pub const INSTRUCTION_READ: usize = 128;
+
+/// The words of [`InstructionStatus`].
+pub const INSTRUCTION_STATUSES: [&str; 11] = [
+    "taken",
+    "carried",
+    "received",
+    "queued",
+    "submitting",
+    "steering",
+    "retained_unsent",
+    "accepted",
+    "uncertain",
+    "rejected",
+    "cancelled",
+];
+
+/// Names of the operations a client may be granted.
+pub mod operation {
+    /// Retained history of one topic.
+    pub const TOPIC_HISTORY: &str = "topic.history";
+    /// The same history as server-sent events.
+    pub const TOPIC_EVENTS: &str = "topic.events";
+    /// Retained originals of the conversation.
+    pub const ORIGINAL_LIST: &str = "original.list";
+    /// Hand over one original.
+    pub const ORIGINAL_SUBMIT: &str = "original.submit";
+    /// Read where one original stands.
+    pub const ORIGINAL_RECEIPT: &str = "original.receipt";
+    /// The saved routing observation of one original.
+    pub const ORIGINAL_TRACE: &str = "original.trace";
+    /// Native items of the turn of one original.
+    pub const ORIGINAL_UPDATES: &str = "original.updates";
+    /// The paired person's stream.
+    pub const STREAM_EVENTS: &str = "stream.events";
+}
+
+/// A topic of the paired person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(rename = "topic")]
+pub struct Topic(#[schemars(regex(pattern = "^[a-f0-9]{24}$"))] pub String);
+
+/// An opaque position in the history of one topic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(rename = "cursor")]
+pub struct Cursor(#[schemars(regex(pattern = "^[a-f0-9]{64}:[0-9]{1,19}:[01]$"))] pub String);
+
+/// The identity a client gives to one original, once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(rename = "original")]
+pub struct OriginalId(
+    #[schemars(regex(pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))]
+    pub String,
+);
+
+/// The conversation as it is now; a write names the one it was read with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(rename = "binding")]
+pub struct Binding(#[schemars(regex(pattern = "^[a-f0-9]{64}$"))] pub String);
+
+/// How one operation is called.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "operation", deny_unknown_fields)]
+pub struct Operation {
+    /// The HTTP method.
+    #[schemars(extend("enum" = ["GET", "POST"]))]
+    pub method: String,
+    /// The versioned path.
+    #[schemars(regex(pattern = "^/api/gateway/v1/"))]
+    pub path: String,
+}
+
+/// What the calling credential may use.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "descriptor", deny_unknown_fields)]
+pub struct Descriptor {
+    /// [`API`].
+    #[schemars(extend("const" = API))]
+    pub schema: String,
+    /// The version of the API.
+    #[schemars(extend("const" = 1))]
+    pub api: u32,
+    /// The caller.
+    pub client: Caller,
+    /// The operations it may use, by name (see [`operation`]).
+    #[schemars(extend("propertyNames" = {"enum": [
+        operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
+        operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
+        operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS]}))]
+    pub operations: BTreeMap<String, Operation>,
+    /// The routes of a topic's own being, which no client credential reaches.
+    pub home_publisher: HomePublisher,
+}
+
+/// The kind of credential that called.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline, deny_unknown_fields)]
+pub struct Caller {
+    /// `browser` or `device`.
+    #[schemars(extend("enum" = ["browser", "device"]))]
+    pub kind: String,
+}
+
+/// The scoped publisher of a topic's being.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline, deny_unknown_fields)]
+pub struct HomePublisher {
+    /// The credential it needs.
+    #[schemars(extend("const" = "HomePublisher"))]
+    pub credential: String,
+    /// Its operations, by name.
+    #[schemars(extend("propertyNames" = {"enum": ["home.read", "home.publish", "home.set-visibility"]}))]
+    pub operations: BTreeMap<String, Operation>,
+    /// Where a publication may be hidden.
+    pub surfaces: Vec<Surface>,
+}
+
+/// A place where a Home publication is seen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(rename = "surface")]
+pub struct Surface(#[schemars(extend("enum" = ["web", "holodeck"]))] pub String);
+
+/// One page of the retained history of one topic.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "historyPage", deny_unknown_fields)]
+pub struct HistoryPage {
+    /// The identity of this document.
+    #[schemars(extend("const" = "daimon.gateway-history/v1"))]
+    pub schema: String,
+    /// Originals and answers, in the order of their turns.
+    pub items: Vec<Value>,
+    /// Originals that still wait.
+    pub pending_items: Vec<Value>,
+    /// Replies published outside a turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<ConsoleReply>", length(max = 16))]
+    pub console_replies: Vec<Value>,
+    /// Originals whose turn ended without a confirmed delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<UnconfirmedItem>", length(max = 8))]
+    pub unconfirmed_items: Vec<Value>,
+    /// Where the page before this one starts.
+    pub earlier: Option<Cursor>,
+    /// Where to go on reading.
+    pub resume: Cursor,
+    /// Whether there is more after this page.
+    pub more: bool,
+}
+
+/// What the contract says of a console reply; the row has more.
+#[derive(Serialize, JsonSchema)]
+#[schemars(inline)]
+struct ConsoleReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool", extend("const" = true))]
+    timestamp_estimated: Option<bool>,
+}
+
+/// What the contract says of an unconfirmed original; the row has more.
+#[derive(Serialize, JsonSchema)]
+#[schemars(inline)]
+struct UnconfirmedItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("const" = "user"))]
+    role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool", extend("const" = false))]
+    pending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<String>,
+}
+
+/// The current status of an original, said once by the provider; a reader
+/// shows it and combines nothing. The first that applies: taken: the new core
+/// has it, and it was sent. carried: it was never sent itself, and a later
+/// packet that was taken in carried it; it does not say that it was answered.
+/// received: its session has it and works on it. Otherwise, the phase of its
+/// instruction. A reader shows a word it does not know as not known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(rename = "instructionStatus")]
+pub struct InstructionStatus(#[schemars(extend("enum" = INSTRUCTION_STATUSES))] pub String);
+
+impl InstructionStatus {
+    /// The word, when this version of the contract has it.
+    pub fn known(&self) -> Option<&'static str> {
+        INSTRUCTION_STATUSES
+            .into_iter()
+            .find(|word| *word == self.0)
+    }
+}
+
+/// Where one instruction stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline, deny_unknown_fields)]
+pub struct Standing {
+    /// Its status now.
+    pub status: InstructionStatus,
+    /// The turn it is bound to now; null when it has none.
+    pub local_turn: Option<i64>,
+}
+
+/// Where instructions stand now, by identity. The phase of an event or of a
+/// route is history: it may be past, and it is read only for an instruction
+/// that is not named here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(rename = "instructions")]
+pub struct Instructions(pub BTreeMap<String, Standing>);
+
+/// Result of `stream.events` with `instructions=ID,ID`: only where those
+/// instructions of the paired owner stand now, at most 128. One it does not
+/// have is absent.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "streamInstructions", deny_unknown_fields)]
+pub struct StreamInstructions {
+    /// The identity of this document.
+    #[schemars(extend("const" = "daimon.gateway-stream/v1"))]
+    pub schema: String,
+    /// Where they stand.
+    pub instructions: Instructions,
+}
+
+/// One recorded event: an observation of a row, not proof of delivery or
+/// completion.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline, deny_unknown_fields)]
+pub struct StreamEvent {
+    /// Its place in the stream, in capture order.
+    #[schemars(range(min = 1))]
+    pub seq: i64,
+    /// The person's topic, when its session is one of theirs.
+    pub topic: Option<Topic>,
+    /// The session it was recorded in.
+    pub session_id: Option<i64>,
+    /// `original`, `reply` or `status`.
+    #[schemars(extend("enum" = ["original", "reply", "status"]))]
+    pub kind: String,
+    /// The kind of row it was recorded from.
+    pub source: String,
+    /// That row's identity.
+    pub key: String,
+    /// When it was recorded, or written if that is known.
+    pub at: String,
+    /// Its text, cut at 4000 characters.
+    #[schemars(length(max = 4000))]
+    pub text: Option<String>,
+    /// Its links and facts.
+    pub doc: Option<Map<String, Value>>,
+}
+
+/// Result of `stream.events`: one page of the paired owner's integrator
+/// stream, oldest first. Gateway records every original, reply and status of
+/// every topic at ingest time; SQLite triggers on the source tables are its
+/// only writer. Resume with after; a read with before (0: the newest) returns
+/// the latest events before that sequence, still oldest first, with before and
+/// earlier. topic is the owner's topic identity when the event's session is
+/// one of the owner's bindings. An event is an observation of a recorded row,
+/// not proof of delivery or completion.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "streamPage", deny_unknown_fields)]
+pub struct StreamPage {
+    /// The identity of this document.
+    #[schemars(extend("const" = "daimon.gateway-stream/v1"))]
+    pub schema: String,
+    /// The events.
+    #[schemars(length(max = STREAM_PAGE))]
+    pub items: Vec<StreamEvent>,
+    /// Where the instructions that the events name stand now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Instructions")]
+    pub instructions: Option<Instructions>,
+    /// Where to go on reading.
+    #[schemars(range(min = 0))]
+    pub after: i64,
+    /// Whether there is more after this page.
+    pub more: bool,
+    /// Additive: present on a read with before; the page's first sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64", range(min = 0))]
+    pub before: Option<i64>,
+    /// Additive: present on a read with before; older events exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub earlier: Option<bool>,
+    /// Additive: present on a read with before and topic; the only topic of its
+    /// events. before and earlier are then that topic's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Topic")]
+    pub topic: Option<Topic>,
+}
+
+/// Where the person writes from: context for the daimon, never authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline, deny_unknown_fields)]
+pub struct ClientSurface {
+    /// The client.
+    #[schemars(extend("enum" = ["telegram", "daimonapp-web", "holodeck", "voice"]))]
+    pub surface: String,
+    /// The kind of device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("enum" = ["phone", "tablet", "desktop", "headset"]))]
+    pub device: Option<String>,
+}
+
+/// Body of `original.submit`. The web also sends `reply`, `visual`,
+/// `playback`, `files` and `target`, which this contract does not describe yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "originalSubmit")]
+pub struct OriginalSubmit {
+    /// The conversation it was written in.
+    pub binding: Binding,
+    /// Its identity. The same one with the same words is the same original.
+    pub id: OriginalId,
+    /// The person's words, at most 32 KiB.
+    pub text: String,
+    /// Where it was written from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ClientSurface")]
+    pub client: Option<ClientSurface>,
+}
+
+/// Where one retained original stands: the answer of `original.submit` and
+/// `original.receipt`. It has more fields than these.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "originalReceipt")]
+pub struct OriginalReceipt {
+    /// The identity of this document.
+    #[schemars(extend("const" = "telecodex.conversation-input/v1"))]
+    pub schema: String,
+    /// The original.
+    pub id: OriginalId,
+    /// The person's words, as they were retained.
+    pub text: String,
+    /// How far it went. [`Self::instructions`] says more when it names it.
+    pub phase: String,
+    /// The turn it is bound to.
+    pub local_turn: Option<i64>,
+    /// Whether this very request was the one that retained it.
+    pub new_input: bool,
+    /// Where the instructions it names stand now.
+    #[serde(default)]
+    pub instructions: Instructions,
+    /// The other fields.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub more: Map<String, Value>,
+}
+
+/// One original in a list. It has more fields than these.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct OriginalRow {
+    /// The original.
+    pub id: OriginalId,
+    /// Its place in the list.
+    pub sequence: i64,
+    /// The start of the person's words.
+    pub preview: String,
+    /// How far it went.
+    pub phase: String,
+    /// The turn it is bound to.
+    pub local_turn: Option<i64>,
+    /// The other fields.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub more: Map<String, Value>,
+}
+
+/// Result of `original.list`: the newest originals first. It has more fields
+/// than these.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "originalPage")]
+pub struct OriginalPage {
+    /// The identity of this document.
+    #[schemars(extend("const" = "telecodex.conversation-input-list/v1"))]
+    pub schema: String,
+    /// The conversation as it is now, for the next write.
+    pub binding: Binding,
+    /// The originals.
+    pub items: Vec<OriginalRow>,
+    /// Whether there is more in the direction of the read.
+    pub more: bool,
+    /// Where the instructions they name stand now.
+    #[serde(default)]
+    pub instructions: Instructions,
+}
+
+/// Result of `original.updates`: native reply and progress items associated
+/// with one retained original, oldest first, at most eight. The same object is
+/// returned by the HTTP route and by the owner-local `LocalClient`. An item is
+/// an observation; it is not proof of completion or delivery.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "originalUpdates", deny_unknown_fields)]
+pub struct OriginalUpdates {
+    /// The identity of this document.
+    #[schemars(extend("const" = "daimon.gateway-original-updates/v1"))]
+    pub schema: String,
+    /// The original.
+    pub original: OriginalId,
+    /// Its turn, once it has one.
+    pub turn: Option<OriginalTurn>,
+    /// What was said in it.
+    #[schemars(length(max = 8))]
+    pub items: Vec<OriginalUpdate>,
+}
+
+/// The turn of one original.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline, deny_unknown_fields)]
+pub struct OriginalTurn {
+    /// How it stands.
+    pub status: String,
+    /// When it ended.
+    pub completed_at: Value,
+}
+
+/// One thing said in the turn of an original.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(inline, deny_unknown_fields)]
+pub struct OriginalUpdate {
+    /// Its identity.
+    #[schemars(regex(pattern = "^native:[0-9]+$"))]
+    pub source: String,
+    /// Its text.
+    pub text: String,
+    /// The harness's thread.
+    pub native_thread: Value,
+    /// The harness's turn.
+    pub native_turn: Value,
+    /// The harness's item.
+    pub item: Value,
+    /// `commentary` or `final_answer`, when that is known.
+    #[schemars(extend("enum" = ["commentary", "final_answer", null]))]
+    pub phase: Option<String>,
+    /// When it was observed.
+    pub observed_at: Value,
+}
+
+/// The body of an answer that is not a success.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "failure")]
+pub struct Failure {
+    /// What happened: words for a person, or the fields that were not valid.
+    pub detail: Value,
+    /// A word for the client. `not_submitted`: the original was not retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub code: Option<String>,
+    /// Why it was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub reason: Option<String>,
+    /// False when nothing was retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub submission_attempted: Option<bool>,
+}
+
+/// Body of `home.publish` and `home.set-visibility`. args is Home's own action
+/// input; Home validates it and makes the access decision.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "homeToolInput", deny_unknown_fields)]
+pub struct HomeToolInput {
+    /// The revision it was decided on.
+    #[schemars(length(min = 1, max = 128))]
+    pub expected_revision: String,
+    /// The identity of this action.
+    #[schemars(regex(pattern = "^[A-Za-z0-9._:-]{1,128}$"))]
+    pub idempotency_key: String,
+    /// Home's own input.
+    #[schemars(with = "HomeArgs")]
+    pub args: Map<String, Value>,
+}
+
+/// What the contract says of Home's own input; it has more.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(inline)]
+struct HomeArgs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<Surface>", extend("uniqueItems" = true))]
+    hidden_on: Option<Vec<Surface>>,
+}
+
+/// The answer of a `home.*` operation: `home` for a read, `action` and
+/// `result` for a write.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "homeResult", deny_unknown_fields,
+    extend("oneOf" = [{"required": ["home"]}, {"required": ["action", "result"]}]))]
+pub struct HomeResult {
+    /// [`API`].
+    #[schemars(extend("const" = API))]
+    pub schema: String,
+    /// True.
+    #[schemars(extend("const" = true))]
+    pub ok: bool,
+    /// The topic whose being called.
+    pub topic: Topic,
+    /// The Home, on a read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Map<String, Value>")]
+    pub home: Option<Map<String, Value>>,
+    /// What was done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("enum" = ["home.publish", "home.set-visibility"]))]
+    pub action: Option<String>,
+    /// What came of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Map<String, Value>")]
+    pub result: Option<Map<String, Value>>,
+}
+
+/// A typed refusal of a `home.*` operation.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "refusal", deny_unknown_fields)]
+pub struct Refusal {
+    /// [`API`].
+    #[schemars(extend("const" = API))]
+    pub schema: String,
+    /// False.
+    #[schemars(extend("const" = false))]
+    pub ok: bool,
+    /// Why, in one word.
+    #[schemars(regex(pattern = "^[a-z_]{1,80}$"))]
+    pub reason: String,
+}

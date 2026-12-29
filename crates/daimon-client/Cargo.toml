@@ -1,0 +1,22 @@
+[package]
+name = "daimon-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Gateway client API v1: its types, from which the published JSON Schema is generated, and the client that reads and writes a paired conversation with a device grant"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# All already in the lock file.
+reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
+schemars = "1.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "rt"] }

@@ -19,15 +19,19 @@ in Holodeck, which is the same page) lists, submits, reads receipts and traces
 originals through the v1 routes (`dashboard/web/gateway-client.js`). Holodeck's
 native bridge reads and writes originals only through `LocalClient`, and
 TeleDaimon submits each Telegram update as a v1 `original.submit` on the owner
-socket. The three clients are fixture-qualified together against one Gateway
+socket. The clients are fixture-qualified together against one Gateway
 (see [Conformance](#conformance)). Nothing in this document records a deployment.
 
 ## One versioned surface
 
 All routes live under `/api/gateway/v1`. One JSON Schema,
 [`dashboard/contracts/gateway-client-v1.json`](../dashboard/contracts/gateway-client-v1.json),
-defines the descriptor, history page, Home tool input, Home result and typed
-refusal. A breaking change gets a new path version and schema; v1 stays served
+defines the descriptor, history and stream pages, the originals with their
+receipts and updates, Home tool input, Home result and typed refusal. It is
+generated from the Rust types of `crates/daimon-client/src/v1.rs`
+(`UPDATE_SCHEMA=1 cargo test -p daimon-client --test schema`); a test fails when
+it is stale. A receipt, a list of originals and a submission carry more fields
+than the schema names. A breaking change gets a new path version and schema; v1 stays served
 until its clients have moved.
 
 `GET /api/gateway/v1` returns the descriptor for the calling credential: the API
@@ -102,6 +106,17 @@ table; the page's existing request function keeps credentials, CSRF, timeouts
 and error handling. Image, files, route, retry, voice, uploads, draft, Telegram
 observation, trace text and workspace routes stay where they are.
 
+`crates/daimon-client` is the Rust client of this binding, for the native
+DaimonApp (#1788). It takes the credential file of an enrolled device and has
+the descriptor, the stream (after a sequence, before one, of one topic, or where
+instructions stand), and the list, submission, receipt and updates of originals.
+A call is one request: it tries nothing again and leaves nothing running, so
+dropping it ends it. Its errors say what the client may do next: the access
+ended, this operation is not granted, the original was not sent, nobody can say
+whether it was (read its receipt), the request is not valid, or read again
+later. It reads past fields and words it does not know. It has no method for
+topic history, topic events or trace yet.
+
 `POST /api/interaction/inputs/{id}/voice-again` with `{binding, audio_sha256,
 asked}` asks for a new transcription of a retained recording ("Transcribe
 again", docs/interaction-v02.md). The page sends the `asked` it showed and never
@@ -137,12 +152,13 @@ submission is resolved by reading its receipt, never by submitting again.
 
 ## Conformance
 
-`tests/gateway_client_conformance_io.py BINARY` runs the three client adapters
+`tests/gateway_client_conformance_io.py BINARY --client EXAMPLE` runs the four clients
 against one test Gateway: the release binary as Gateway with the fixture native
 peer and the fake Bot API, the Sessions dashboard served over loopback HTTP on
 that Gateway, the web adapter (`dashboard/web/gateway-client.js` under node,
 driven by `tests/gateway_client_conformance_web.js` with the owner's dashboard
-session), Holodeck's `NativeBridge` from a checkout pinned by commit and file
+session), the Rust client (`crates/daimon-client`, driven by its example
+`gateway_client_conformance` with a device grant), Holodeck's `NativeBridge` from a checkout pinned by commit and file
 SHA-256 (CI checks it out; locally pass `--holodeck CHECKOUT` or
 `HOLODECK_CHECKOUT`) over `LocalClient`, and the same binary as `teledaimon`
 polling the fake Bot API through an owner-socket observer. It checks:
@@ -152,6 +168,10 @@ polling the fake Bot API through an owner-socket observer. It checks:
 - web `original.submit`, identical retry (`new_input: false`), receipt, list,
   trace and updates; Holodeck `inspect`, `lookup`, `submit` (also repeated)
   and `status`; each original reaches the native peer once;
+- the Rust client reads what the others wrote, follows the stream from its
+  cursor with nothing repeated or missing, submits once, and gets each refusal
+  typed; after its grant is revoked every call says that the access ended;
+- what the Gateway served to them is valid against the published schema;
 - web and Holodeck originals appear to the other client with the same IDs
   through `original.list` and `original.receipt`; Holodeck refuses to adopt a
   web original, and reuse of an ID with other bytes is refused;

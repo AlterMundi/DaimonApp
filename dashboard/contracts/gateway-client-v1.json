@@ -1,63 +1,87 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/AlterMundi/DaimonApp/dashboard/contracts/gateway-client-v1.json",
-  "title": "Gateway client API v1",
-  "description": "One schema for web Conversation, Holodeck and TeleDaimon clients and for the scoped Home publisher. Paths are versioned under /api/gateway/v1.",
   "$defs": {
-    "topic": {
-      "type": "string",
-      "pattern": "^[a-f0-9]{24}$"
+    "binding": {
+      "description": "The conversation as it is now; a write names the one it was read with.",
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
     },
     "cursor": {
-      "type": "string",
-      "pattern": "^[a-f0-9]{64}:[0-9]{1,19}:[01]$"
-    },
-    "operation": {
-      "type": "object",
-      "properties": {
-        "method": {
-          "enum": [
-            "GET",
-            "POST"
-          ]
-        },
-        "path": {
-          "type": "string",
-          "pattern": "^/api/gateway/v1/"
-        }
-      },
-      "required": [
-        "method",
-        "path"
-      ],
-      "additionalProperties": false
+      "description": "An opaque position in the history of one topic.",
+      "pattern": "^[a-f0-9]{64}:[0-9]{1,19}:[01]$",
+      "type": "string"
     },
     "descriptor": {
-      "type": "object",
+      "additionalProperties": false,
+      "description": "What the calling credential may use.",
       "properties": {
-        "schema": {
-          "const": "daimon.gateway-client/v1"
-        },
         "api": {
-          "const": 1
+          "const": 1,
+          "description": "The version of the API.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "client": {
-          "type": "object",
+          "additionalProperties": false,
+          "description": "The caller.",
           "properties": {
             "kind": {
+              "description": "`browser` or `device`.",
               "enum": [
                 "browser",
                 "device"
-              ]
+              ],
+              "type": "string"
             }
           },
           "required": [
             "kind"
           ],
-          "additionalProperties": false
+          "type": "object"
+        },
+        "home_publisher": {
+          "additionalProperties": false,
+          "description": "The routes of a topic's own being, which no client credential reaches.",
+          "properties": {
+            "credential": {
+              "const": "HomePublisher",
+              "description": "The credential it needs.",
+              "type": "string"
+            },
+            "operations": {
+              "additionalProperties": {
+                "$ref": "#/$defs/operation"
+              },
+              "description": "Its operations, by name.",
+              "propertyNames": {
+                "enum": [
+                  "home.read",
+                  "home.publish",
+                  "home.set-visibility"
+                ]
+              },
+              "type": "object"
+            },
+            "surfaces": {
+              "description": "Where a publication may be hidden.",
+              "items": {
+                "$ref": "#/$defs/surface"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "credential",
+            "operations",
+            "surfaces"
+          ],
+          "type": "object"
         },
         "operations": {
-          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/operation"
+          },
+          "description": "The operations it may use, by name (see [`operation`]).",
           "propertyNames": {
             "enum": [
               "topic.history",
@@ -70,42 +94,12 @@
               "stream.events"
             ]
           },
-          "additionalProperties": {
-            "$ref": "#/$defs/operation"
-          }
+          "type": "object"
         },
-        "home_publisher": {
-          "type": "object",
-          "properties": {
-            "credential": {
-              "const": "HomePublisher"
-            },
-            "operations": {
-              "type": "object",
-              "propertyNames": {
-                "enum": [
-                  "home.read",
-                  "home.publish",
-                  "home.set-visibility"
-                ]
-              },
-              "additionalProperties": {
-                "$ref": "#/$defs/operation"
-              }
-            },
-            "surfaces": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/surface"
-              }
-            }
-          },
-          "required": [
-            "credential",
-            "operations",
-            "surfaces"
-          ],
-          "additionalProperties": false
+        "schema": {
+          "const": "daimon.gateway-client/v1",
+          "description": "[`API`].",
+          "type": "string"
         }
       },
       "required": [
@@ -115,46 +109,100 @@
         "operations",
         "home_publisher"
       ],
-      "additionalProperties": false
+      "type": "object"
+    },
+    "failure": {
+      "description": "The body of an answer that is not a success.",
+      "properties": {
+        "code": {
+          "description": "A word for the client. `not_submitted`: the original was not retained.",
+          "type": "string"
+        },
+        "detail": {
+          "description": "What happened: words for a person, or the fields that were not valid."
+        },
+        "reason": {
+          "description": "Why it was not.",
+          "type": "string"
+        },
+        "submission_attempted": {
+          "description": "False when nothing was retained.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "detail"
+      ],
+      "type": "object"
     },
     "historyPage": {
-      "type": "object",
+      "additionalProperties": false,
+      "description": "One page of the retained history of one topic.",
       "properties": {
-        "schema": {
-          "const": "daimon.gateway-history/v1"
-        },
-        "items": {
-          "type": "array"
-        },
-        "pending_items": {
-          "type": "array"
-        },
         "console_replies": {
-          "type": "array",
-          "maxItems": 16,
+          "description": "Replies published outside a turn.",
           "items": {
-            "type": "object",
+            "description": "What the contract says of a console reply; the row has more.",
             "properties": {
               "timestamp": {
                 "type": "string"
               },
               "timestamp_estimated": {
-                "const": true
+                "const": true,
+                "type": "boolean"
               }
+            },
+            "type": "object"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "earlier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/cursor"
+            },
+            {
+              "type": "null"
             }
-          }
+          ],
+          "description": "Where the page before this one starts."
+        },
+        "items": {
+          "description": "Originals and answers, in the order of their turns.",
+          "items": true,
+          "type": "array"
+        },
+        "more": {
+          "description": "Whether there is more after this page.",
+          "type": "boolean"
+        },
+        "pending_items": {
+          "description": "Originals that still wait.",
+          "items": true,
+          "type": "array"
+        },
+        "resume": {
+          "$ref": "#/$defs/cursor",
+          "description": "Where to go on reading."
+        },
+        "schema": {
+          "const": "daimon.gateway-history/v1",
+          "description": "The identity of this document.",
+          "type": "string"
         },
         "unconfirmed_items": {
-          "type": "array",
-          "maxItems": 8,
+          "description": "Originals whose turn ended without a confirmed delivery.",
           "items": {
-            "type": "object",
+            "description": "What the contract says of an unconfirmed original; the row has more.",
             "properties": {
-              "role": {
-                "const": "user"
-              },
               "pending": {
-                "const": false
+                "const": false,
+                "type": "boolean"
+              },
+              "role": {
+                "const": "user",
+                "type": "string"
               },
               "timestamp": {
                 "type": [
@@ -162,24 +210,11 @@
                   "null"
                 ]
               }
-            }
-          }
-        },
-        "earlier": {
-          "oneOf": [
-            {
-              "$ref": "#/$defs/cursor"
             },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "resume": {
-          "$ref": "#/$defs/cursor"
-        },
-        "more": {
-          "type": "boolean"
+            "type": "object"
+          },
+          "maxItems": 8,
+          "type": "array"
         }
       },
       "required": [
@@ -190,77 +225,11 @@
         "resume",
         "more"
       ],
-      "additionalProperties": false
-    },
-    "surface": {
-      "enum": [
-        "web",
-        "holodeck"
-      ]
-    },
-    "homeToolInput": {
-      "description": "Body of home.publish and home.set-visibility. args is Home's own action input; Home validates it and makes the access decision.",
-      "type": "object",
-      "properties": {
-        "expectedRevision": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "idempotencyKey": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9._:-]{1,128}$"
-        },
-        "args": {
-          "type": "object",
-          "properties": {
-            "hiddenOn": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/surface"
-              },
-              "uniqueItems": true
-            }
-          }
-        }
-      },
-      "required": [
-        "expectedRevision",
-        "idempotencyKey",
-        "args"
-      ],
-      "additionalProperties": false
+      "type": "object"
     },
     "homeResult": {
-      "type": "object",
-      "properties": {
-        "schema": {
-          "const": "daimon.gateway-client/v1"
-        },
-        "ok": {
-          "const": true
-        },
-        "topic": {
-          "$ref": "#/$defs/topic"
-        },
-        "home": {
-          "type": "object"
-        },
-        "action": {
-          "enum": [
-            "home.publish",
-            "home.set-visibility"
-          ]
-        },
-        "result": {
-          "type": "object"
-        }
-      },
-      "required": [
-        "schema",
-        "ok",
-        "topic"
-      ],
+      "additionalProperties": false,
+      "description": "The answer of a `home.*` operation: `home` for a read, `action` and\n`result` for a write.",
       "oneOf": [
         {
           "required": [
@@ -274,118 +243,85 @@
           ]
         }
       ],
-      "additionalProperties": false
-    },
-    "refusal": {
-      "type": "object",
       "properties": {
-        "schema": {
-          "const": "daimon.gateway-client/v1"
+        "action": {
+          "description": "What was done.",
+          "enum": [
+            "home.publish",
+            "home.set-visibility"
+          ],
+          "type": "string"
+        },
+        "home": {
+          "additionalProperties": true,
+          "description": "The Home, on a read.",
+          "type": "object"
         },
         "ok": {
-          "const": false
+          "const": true,
+          "description": "True.",
+          "type": "boolean"
         },
-        "reason": {
-          "type": "string",
-          "pattern": "^[a-z_]{1,80}$"
+        "result": {
+          "additionalProperties": true,
+          "description": "What came of it.",
+          "type": "object"
+        },
+        "schema": {
+          "const": "daimon.gateway-client/v1",
+          "description": "[`API`].",
+          "type": "string"
+        },
+        "topic": {
+          "$ref": "#/$defs/topic",
+          "description": "The topic whose being called."
         }
       },
       "required": [
         "schema",
         "ok",
-        "reason"
+        "topic"
       ],
-      "additionalProperties": false
+      "type": "object"
     },
-    "original": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-    },
-    "originalUpdates": {
-      "description": "Result of original.updates: native reply and progress items associated with one retained original, oldest first, at most eight. The same object is returned by the HTTP route and by the owner-local LocalClient. An item is an observation; it is not proof of completion or delivery.",
-      "type": "object",
+    "homeToolInput": {
+      "additionalProperties": false,
+      "description": "Body of `home.publish` and `home.set-visibility`. args is Home's own action\ninput; Home validates it and makes the access decision.",
       "properties": {
-        "schema": {
-          "const": "daimon.gateway-original-updates/v1"
-        },
-        "original": {
-          "$ref": "#/$defs/original"
-        },
-        "turn": {
-          "oneOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "object",
-              "properties": {
-                "status": {
-                  "type": "string"
-                },
-                "completed_at": {}
+        "args": {
+          "description": "Home's own input.",
+          "properties": {
+            "hiddenOn": {
+              "items": {
+                "$ref": "#/$defs/surface"
               },
-              "required": [
-                "status",
-                "completed_at"
-              ],
-              "additionalProperties": false
+              "type": "array",
+              "uniqueItems": true
             }
-          ]
+          },
+          "type": "object"
         },
-        "items": {
-          "type": "array",
-          "maxItems": 8,
-          "items": {
-            "type": "object",
-            "properties": {
-              "source": {
-                "type": "string",
-                "pattern": "^native:[0-9]+$"
-              },
-              "text": {
-                "type": "string"
-              },
-              "native_thread": {},
-              "native_turn": {},
-              "item": {},
-              "phase": {
-                "oneOf": [
-                  {
-                    "enum": [
-                      "commentary",
-                      "final_answer"
-                    ]
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "observed_at": {}
-            },
-            "required": [
-              "source",
-              "text",
-              "native_thread",
-              "native_turn",
-              "item",
-              "phase",
-              "observed_at"
-            ],
-            "additionalProperties": false
-          }
+        "expectedRevision": {
+          "description": "The revision it was decided on.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "idempotencyKey": {
+          "description": "The identity of this action.",
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+          "type": "string"
         }
       },
       "required": [
-        "schema",
-        "original",
-        "turn",
-        "items"
+        "expectedRevision",
+        "idempotencyKey",
+        "args"
       ],
-      "additionalProperties": false
+      "type": "object"
     },
     "instructionStatus": {
-      "description": "The current status of an original, said once by the provider; a reader shows it and combines nothing. The first that applies: taken: the new core has it, and it was sent. carried: it was never sent itself, and a later packet that was taken in carried it; it does not say that it was answered. received: its session has it and works on it. Otherwise, the phase of its instruction. A reader shows a word it does not know as not known.",
+      "description": "The current status of an original, said once by the provider; a reader\nshows it and combines nothing. The first that applies: taken: the new core\nhas it, and it was sent. carried: it was never sent itself, and a later\npacket that was taken in carried it; it does not say that it was answered.\nreceived: its session has it and works on it. Otherwise, the phase of its\ninstruction. A reader shows a word it does not know as not known.",
       "enum": [
         "taken",
         "carried",
@@ -398,110 +334,475 @@
         "uncertain",
         "rejected",
         "cancelled"
-      ]
+      ],
+      "type": "string"
     },
     "instructions": {
-      "description": "Where instructions stand now, by identity. The phase of an event or of a route is history: it may be past, and it is read only for an instruction that is not named here.",
-      "type": "object",
       "additionalProperties": {
-        "type": "object",
+        "additionalProperties": false,
+        "description": "Where one instruction stands.",
         "properties": {
-          "status": {
-            "$ref": "#/$defs/instructionStatus"
-          },
           "local_turn": {
             "description": "The turn it is bound to now; null when it has none.",
+            "format": "int64",
             "type": [
               "integer",
               "null"
             ]
+          },
+          "status": {
+            "$ref": "#/$defs/instructionStatus",
+            "description": "Its status now."
           }
         },
         "required": [
           "status",
           "local_turn"
         ],
-        "additionalProperties": false
-      }
+        "type": "object"
+      },
+      "description": "Where instructions stand now, by identity. The phase of an event or of a\nroute is history: it may be past, and it is read only for an instruction\nthat is not named here.",
+      "type": "object"
     },
-    "streamInstructions": {
-      "description": "Result of stream.events with instructions=ID,ID: only where those instructions of the paired owner stand now, at most 128. One it does not have is absent.",
-      "type": "object",
+    "operation": {
+      "additionalProperties": false,
+      "description": "How one operation is called.",
       "properties": {
-        "schema": {
-          "const": "daimon.gateway-stream/v1"
+        "method": {
+          "description": "The HTTP method.",
+          "enum": [
+            "GET",
+            "POST"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "The versioned path.",
+          "pattern": "^/api/gateway/v1/",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "path"
+      ],
+      "type": "object"
+    },
+    "original": {
+      "description": "The identity a client gives to one original, once.",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "originalPage": {
+      "description": "Result of `original.list`: the newest originals first. It has more fields\nthan these.",
+      "properties": {
+        "binding": {
+          "$ref": "#/$defs/binding",
+          "description": "The conversation as it is now, for the next write."
         },
         "instructions": {
-          "$ref": "#/$defs/instructions"
+          "$ref": "#/$defs/instructions",
+          "default": {},
+          "description": "Where the instructions they name stand now."
+        },
+        "items": {
+          "description": "The originals.",
+          "items": {
+            "description": "One original in a list. It has more fields than these.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/original",
+                "description": "The original."
+              },
+              "local_turn": {
+                "description": "The turn it is bound to.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "How far it went.",
+                "type": "string"
+              },
+              "preview": {
+                "description": "The start of the person's words.",
+                "type": "string"
+              },
+              "sequence": {
+                "description": "Its place in the list.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "sequence",
+              "preview",
+              "phase",
+              "local_turn"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "more": {
+          "description": "Whether there is more in the direction of the read.",
+          "type": "boolean"
+        },
+        "schema": {
+          "const": "telecodex.conversation-input-list/v1",
+          "description": "The identity of this document.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "binding",
+        "items",
+        "more",
+        "instructions"
+      ],
+      "type": "object"
+    },
+    "originalReceipt": {
+      "description": "Where one retained original stands: the answer of `original.submit` and\n`original.receipt`. It has more fields than these.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/original",
+          "description": "The original."
+        },
+        "instructions": {
+          "$ref": "#/$defs/instructions",
+          "default": {},
+          "description": "Where the instructions it names stand now."
+        },
+        "local_turn": {
+          "description": "The turn it is bound to.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "new_input": {
+          "description": "Whether this very request was the one that retained it.",
+          "type": "boolean"
+        },
+        "phase": {
+          "description": "How far it went. [`Self::instructions`] says more when it names it.",
+          "type": "string"
+        },
+        "schema": {
+          "const": "telecodex.conversation-input/v1",
+          "description": "The identity of this document.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The person's words, as they were retained.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "id",
+        "text",
+        "phase",
+        "local_turn",
+        "new_input",
+        "instructions"
+      ],
+      "type": "object"
+    },
+    "originalSubmit": {
+      "description": "Body of `original.submit`. The web also sends `reply`, `visual`,\n`playback`, `files` and `target`, which this contract does not describe yet.",
+      "properties": {
+        "binding": {
+          "$ref": "#/$defs/binding",
+          "description": "The conversation it was written in."
+        },
+        "client": {
+          "additionalProperties": false,
+          "description": "Where it was written from.",
+          "properties": {
+            "device": {
+              "description": "The kind of device.",
+              "enum": [
+                "phone",
+                "tablet",
+                "desktop",
+                "headset"
+              ],
+              "type": "string"
+            },
+            "surface": {
+              "description": "The client.",
+              "enum": [
+                "telegram",
+                "daimonapp-web",
+                "holodeck",
+                "voice"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "surface"
+          ],
+          "type": "object"
+        },
+        "id": {
+          "$ref": "#/$defs/original",
+          "description": "Its identity. The same one with the same words is the same original."
+        },
+        "text": {
+          "description": "The person's words, at most 32 KiB.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "binding",
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "originalUpdates": {
+      "additionalProperties": false,
+      "description": "Result of `original.updates`: native reply and progress items associated\nwith one retained original, oldest first, at most eight. The same object is\nreturned by the HTTP route and by the owner-local `LocalClient`. An item is\nan observation; it is not proof of completion or delivery.",
+      "properties": {
+        "items": {
+          "description": "What was said in it.",
+          "items": {
+            "additionalProperties": false,
+            "description": "One thing said in the turn of an original.",
+            "properties": {
+              "item": {
+                "description": "The harness's item."
+              },
+              "native_thread": {
+                "description": "The harness's thread."
+              },
+              "native_turn": {
+                "description": "The harness's turn."
+              },
+              "observed_at": {
+                "description": "When it was observed."
+              },
+              "phase": {
+                "description": "`commentary` or `final_answer`, when that is known.",
+                "enum": [
+                  "commentary",
+                  "final_answer",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "description": "Its identity.",
+                "pattern": "^native:[0-9]+$",
+                "type": "string"
+              },
+              "text": {
+                "description": "Its text.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "text",
+              "native_thread",
+              "native_turn",
+              "item",
+              "phase",
+              "observed_at"
+            ],
+            "type": "object"
+          },
+          "maxItems": 8,
+          "type": "array"
+        },
+        "original": {
+          "$ref": "#/$defs/original",
+          "description": "The original."
+        },
+        "schema": {
+          "const": "daimon.gateway-original-updates/v1",
+          "description": "The identity of this document.",
+          "type": "string"
+        },
+        "turn": {
+          "additionalProperties": false,
+          "description": "Its turn, once it has one.",
+          "properties": {
+            "completed_at": {
+              "description": "When it ended."
+            },
+            "status": {
+              "description": "How it stands.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "completed_at"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "original",
+        "turn",
+        "items"
+      ],
+      "type": "object"
+    },
+    "refusal": {
+      "additionalProperties": false,
+      "description": "A typed refusal of a `home.*` operation.",
+      "properties": {
+        "ok": {
+          "const": false,
+          "description": "False.",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "Why, in one word.",
+          "pattern": "^[a-z_]{1,80}$",
+          "type": "string"
+        },
+        "schema": {
+          "const": "daimon.gateway-client/v1",
+          "description": "[`API`].",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "ok",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "streamInstructions": {
+      "additionalProperties": false,
+      "description": "Result of `stream.events` with `instructions=ID,ID`: only where those\ninstructions of the paired owner stand now, at most 128. One it does not\nhave is absent.",
+      "properties": {
+        "instructions": {
+          "$ref": "#/$defs/instructions",
+          "description": "Where they stand."
+        },
+        "schema": {
+          "const": "daimon.gateway-stream/v1",
+          "description": "The identity of this document.",
+          "type": "string"
         }
       },
       "required": [
         "schema",
         "instructions"
       ],
-      "additionalProperties": false
+      "type": "object"
     },
     "streamPage": {
-      "description": "Result of stream.events: one page of the paired owner's integrator stream, oldest first. Gateway records every original, reply and status of every topic at ingest time; SQLite triggers on the source tables are its only writer. Resume with after; a read with before (0: the newest) returns the latest events before that sequence, still oldest first, with before and earlier. topic is the owner's topic identity when the event's session is one of the owner's bindings. An event is an observation of a recorded row, not proof of delivery or completion.",
-      "type": "object",
+      "additionalProperties": false,
+      "description": "Result of `stream.events`: one page of the paired owner's integrator\nstream, oldest first. Gateway records every original, reply and status of\nevery topic at ingest time; SQLite triggers on the source tables are its\nonly writer. Resume with after; a read with before (0: the newest) returns\nthe latest events before that sequence, still oldest first, with before and\nearlier. topic is the owner's topic identity when the event's session is\none of the owner's bindings. An event is an observation of a recorded row,\nnot proof of delivery or completion.",
       "properties": {
-        "schema": {
-          "const": "daimon.gateway-stream/v1"
+        "after": {
+          "description": "Where to go on reading.",
+          "format": "int64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "before": {
+          "description": "Additive: present on a read with before; the page's first sequence.",
+          "format": "int64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "earlier": {
+          "description": "Additive: present on a read with before; older events exist.",
+          "type": "boolean"
+        },
+        "instructions": {
+          "$ref": "#/$defs/instructions",
+          "description": "Where the instructions that the events name stand now."
         },
         "items": {
-          "type": "array",
-          "maxItems": 256,
+          "description": "The events.",
           "items": {
-            "type": "object",
+            "additionalProperties": false,
+            "description": "One recorded event: an observation of a row, not proof of delivery or\ncompletion.",
             "properties": {
+              "at": {
+                "description": "When it was recorded, or written if that is known.",
+                "type": "string"
+              },
+              "doc": {
+                "additionalProperties": true,
+                "description": "Its links and facts.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "key": {
+                "description": "That row's identity.",
+                "type": "string"
+              },
+              "kind": {
+                "description": "`original`, `reply` or `status`.",
+                "enum": [
+                  "original",
+                  "reply",
+                  "status"
+                ],
+                "type": "string"
+              },
               "seq": {
-                "type": "integer",
-                "minimum": 1
+                "description": "Its place in the stream, in capture order.",
+                "format": "int64",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "session_id": {
+                "description": "The session it was recorded in.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "source": {
+                "description": "The kind of row it was recorded from.",
+                "type": "string"
+              },
+              "text": {
+                "description": "Its text, cut at 4000 characters.",
+                "maxLength": 4000,
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "topic": {
-                "oneOf": [
+                "anyOf": [
                   {
                     "$ref": "#/$defs/topic"
                   },
                   {
                     "type": "null"
                   }
-                ]
-              },
-              "session_id": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "kind": {
-                "enum": [
-                  "original",
-                  "reply",
-                  "status"
-                ]
-              },
-              "source": {
-                "type": "string"
-              },
-              "key": {
-                "type": "string"
-              },
-              "at": {
-                "type": "string"
-              },
-              "text": {
-                "type": [
-                  "string",
-                  "null"
                 ],
-                "maxLength": 4000
-              },
-              "doc": {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "description": "The person's topic, when its session is one of theirs."
               }
             },
             "required": [
@@ -515,31 +816,23 @@
               "text",
               "doc"
             ],
-            "additionalProperties": false
-          }
-        },
-        "instructions": {
-          "$ref": "#/$defs/instructions"
-        },
-        "after": {
-          "type": "integer",
-          "minimum": 0
+            "type": "object"
+          },
+          "maxItems": 256,
+          "type": "array"
         },
         "more": {
+          "description": "Whether there is more after this page.",
           "type": "boolean"
         },
-        "before": {
-          "description": "Additive: present on a read with before; the page's first sequence.",
-          "type": "integer",
-          "minimum": 0
-        },
-        "earlier": {
-          "description": "Additive: present on a read with before; older events exist.",
-          "type": "boolean"
+        "schema": {
+          "const": "daimon.gateway-stream/v1",
+          "description": "The identity of this document.",
+          "type": "string"
         },
         "topic": {
-          "description": "Additive: present on a read with before and topic; the only topic of its events. before and earlier are then that topic's.",
-          "$ref": "#/$defs/topic"
+          "$ref": "#/$defs/topic",
+          "description": "Additive: present on a read with before and topic; the only topic of its\nevents. before and earlier are then that topic's."
         }
       },
       "required": [
@@ -548,7 +841,24 @@
         "after",
         "more"
       ],
-      "additionalProperties": false
+      "type": "object"
+    },
+    "surface": {
+      "description": "A place where a Home publication is seen.",
+      "enum": [
+        "web",
+        "holodeck"
+      ],
+      "type": "string"
+    },
+    "topic": {
+      "description": "A topic of the paired person.",
+      "pattern": "^[a-f0-9]{24}$",
+      "type": "string"
     }
-  }
+  },
+  "$id": "https://github.com/AlterMundi/DaimonApp/dashboard/contracts/gateway-client-v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One schema for web Conversation, Holodeck and TeleDaimon clients and for the scoped Home publisher. Paths are versioned under /api/gateway/v1. Generated from crates/daimon-client/src/v1.rs.",
+  "title": "Gateway client API v1"
 }
