@@ -2161,7 +2161,9 @@ as the entry starts, and so is the socket without `seat-proxy=on`.
   this names no window: Claude (seen with 2.1.354) asks it again for three
   minutes, and then the turn ends the same, with no reset. So it does where the
   loop guard keeps a session on its seat, since a console has to show those
-  words.
+  words. The proxy's own cap of a body's requests a day is no limit of the plan:
+  it names no window, and the turn ends at once, "Not started (quota limit)" too,
+  until 00:00 UTC.
 - **No login serves now, or the provider is not reached** (529). Claude's own
   retries run, about three minutes; then "Not started (harness busy)", kept and
   given again. So it is where a seat is only overloaded and the others have no

@@ -1398,6 +1398,22 @@ def far_without_quota(again=False):
         assert len([t for t in x.texts('Second work') if t.startswith('Reply')]) == 1, x.texts('Second work')
 
 
+def far_over_the_cap():
+    """The proxy's own cap of the body's day, with seats that have quota: told
+    once, at once and until midnight, and no window of the plan is touched."""
+    with far_topic() as (p, x):
+        x.say('First work')
+        wait('its answer', lambda: settled(x, 'First work'))
+        p.cap(True)
+        since = time.time()
+        x.say('Second work')
+        refused_and_kept(x, 'Second work', 'quota limit')
+        assert time.time() - since < 10 and ' at 21:00 on ' in x.texts('Not started')[0], x.texts('Not started')
+        assert not p.asked('Second work') and not p.rows('SELECT 1 FROM limits'), 'a seat was asked, or is out'
+        kept = '\n'.join(f.read_text() for f in (x.root / 'entry').rglob('projects/*/*.jsonl'))
+        assert 'daily_request_cap' in kept and 'not a limit of the Claude plan' in kept, kept[-2000:]
+
+
 def far_broken_socket():
     with far_topic() as (p, x):
         x.say('First work')
@@ -1948,6 +1964,7 @@ if __name__ == '__main__':
          ("P Claude through the seat proxy: a person's turn counts as theirs and what comes by itself does not", whose_turn),
          ('P Claude through the seat proxy: with no quota the person is told once, and the message is answered once', far_without_quota),
          ('P Claude through the seat proxy: ... also when the entry is started again before it is sent again', lambda: far_without_quota(again=True)),
+         ("P Claude through the seat proxy: with the proxy's own cap used up the person is told once, until midnight", far_over_the_cap),
          ('P Claude through the seat proxy: with a broken socket the message is kept, and answered once', far_broken_socket),
          ('P Claude through the seat proxy: with one that hangs the message is kept, and answered once', far_proxy_hangs),
          ('P Claude through the seat proxy: started again between turns, it serves the same session', far_proxy_again),

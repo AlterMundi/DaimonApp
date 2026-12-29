@@ -895,8 +895,9 @@ class Sdk(Harness):
             said = json.loads(answer.read()).get('error', {}).get('message', '')
             of_plan = lambda name: answer.headers.get(f'anthropic-ratelimit-unified-{name}')
             reset, limit = of_plan('reset'), None
-            if answer.status == 429 and of_plan('status') == 'rejected' and of_plan('representative-claim'):
-                limit = {'status': 'rejected', 'rateLimitType': of_plan('representative-claim'),
+            window, final = of_plan('representative-claim'), answer.headers.get('x-should-retry') == 'false'
+            if answer.status == 429 and of_plan('status') == 'rejected' and (window or final):
+                limit = {'status': 'rejected', **({'rateLimitType': window} if window else {}),
                          **({'resetsAt': int(reset)} if reset else {})}
             return answer.status, said, limit
         except (OSError, http.client.HTTPException) as e:
@@ -907,7 +908,8 @@ class Sdk(Harness):
     def unanswered(self, text, continuation):
         """Through a seat proxy (`ANTHROPIC_UNIX_SOCKET`), as 2.1.354 was seen
         with the real one: a 429 that names the window of the plan ends the
-        turn at once (2.1.358 too); any other answer but a 403 it asks for
+        turn at once (2.1.358 too), and so one that says not to ask again
+        (`x-should-retry`); any other answer but a 403 it asks for
         again, says so each time (`api_retry`), and shows the prompt only at the
         end. The real one does it ten times in three minutes; this one, `retries`
         (a file in the state directory) or three times."""

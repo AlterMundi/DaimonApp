@@ -689,6 +689,11 @@ class SeatProxyTest(unittest.TestCase):
         status, body = self.send()
         self.assertEqual(status, 429)
         self.assertIn(b"daily_request_cap", body)
+        self.assertIn(b"not a limit of the Claude plan", body)
+        # No window of the plan, or Claude Code says that the plan ran out; the reset, and no asking again.
+        said, left = self.refusal(final=True)
+        self.assertEqual(set(said), {"status", "reset"})
+        self.assertTrue(0 < left <= 86400 and int(said["reset"]) % 86400 == 0, said)
         self.assertEqual(len(Provider.seen), 5)
 
     def test_all_slots_refused_returns_pool_unavailable(self):
@@ -700,8 +705,8 @@ class SeatProxyTest(unittest.TestCase):
         self.assertIn(b"claude_subscription_pool_unavailable", body)
         self.assertEqual(len(Provider.seen), 2)
 
-    def refusal(self, status=429):
-        """What a refusal says of the plan, and how far its reset is."""
+    def refusal(self, status=429, final=False):
+        """What a refusal says of the plan, and how far its reset is. `final`: not to be asked again."""
         connection = UnixHTTPConnection(str(self.socket))
         connection.request("POST", "/v1/messages", body=b'{"model":"x"}', headers={
             "Authorization": "Bearer placeholder-not-a-secret", "Content-Type": "application/json",
@@ -710,6 +715,7 @@ class SeatProxyTest(unittest.TestCase):
         response.read()
         connection.close()
         self.assertEqual(response.status, status)
+        self.assertEqual(response.getheader("x-should-retry"), "false" if final else None)
         of_plan = {k.lower().removeprefix("anthropic-ratelimit-unified-"): v for k, v in response.getheaders()
                    if k.lower().startswith("anthropic-ratelimit-unified-")}
         return of_plan, int(of_plan.get("reset", 0)) - time.time()

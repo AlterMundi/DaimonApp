@@ -201,6 +201,11 @@ class Proxied(Pool):
             return True
         until('the seat proxy does not serve', serves, 20)
 
+    def cap(self, used):
+        """The body has used up its requests of the day, or none of them."""
+        with contextlib.closing(sqlite3.connect(self.root / 'seat-proxy-state' / 'seat-proxy.sqlite3', timeout=10)) as db, db:
+            db.execute('UPDATE requests SET count=?', (500 if used else 0,))
+
     def down(self):
         """It ends, and leaves its socket with nobody behind it."""
         if self.p:

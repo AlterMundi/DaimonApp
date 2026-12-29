@@ -420,13 +420,25 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             window = resets and ("seven_day" if resets - time.time() > 5 * 3600 else "five_hour")
             self.refuse(429, code, resets, window=window)
 
-        def refuse(self, status, code, resets=None, close=False, window=None):
+        def over_the_cap(self):
+            """The body's own requests of the day are used up: a limit of this
+            proxy, so no window of the plan is named, and Claude Code shows these
+            words as they are. It would ask again for minutes; it is told not to."""
+            midnight = (int(time.time()) // 86400 + 1) * 86400
+            day = time.strftime("%Y-%m-%d", time.gmtime(midnight))
+            self.refuse(429, f"daily_request_cap: this body used up the {cap} requests a day that the owner of the "
+                             "seat proxy allows it. This is not a limit of the Claude plan. It starts again at "
+                             f"{day} 00:00 UTC.", midnight, final=True)
+
+        def refuse(self, status, code, resets=None, close=False, window=None, final=False):
             if close:
                 self.close_connection = True
             kind = {429: "rate_limit_error", 403: "permission_error", 413: "request_too_large",
                     529: "overloaded_error"}.get(status, "invalid_request_error")
             payload = json.dumps({"type": "error", "error": {"type": kind, "message": code}}).encode()
             self.send_response(status)
+            if final:
+                self.send_header("x-should-retry", "false")
             if status == 429:
                 self.send_header("anthropic-ratelimit-unified-status", "rejected")
                 if resets:
@@ -463,8 +475,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                 return self.refuse(400, "invalid_never_moved", close=True)
             payload = self.rfile.read(length) if length else None
             if not allowance.admit(body_name, cap):
-                midnight = (int(time.time()) // 86400 + 1) * 86400
-                return self.out_of_quota("daily_request_cap", midnight)
+                return self.over_the_cap()
             self.headers_sent = False
             try:
                 return self.relay(payload)

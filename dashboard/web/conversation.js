@@ -1155,12 +1155,13 @@ window.Conversation = (() => {
       return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}`;
     }
     function subscriptionLimitText(limit,untaken=false) {
-      const window=limit.window==="five_hour" ? "5-hour usage limit"
-        : ["seven_day","seven_day_opus","seven_day_sonnet"].includes(limit.window) ? "weekly usage limit" : "usage limit";
+      // One with no name may be no limit of the plan: the seat proxy has its own.
+      const window=!limit.window ? "a limit" : limit.window==="five_hour" ? "its 5-hour usage limit"
+        : ["seven_day","seven_day_opus","seven_day_sonnet"].includes(limit.window) ? "its weekly usage limit" : "its usage limit";
       const reset=new Date(limit.resets_at*1000);
       const when=Number.isFinite(limit.resets_at)&&Number.isFinite(reset.getTime())
         ? " Resets "+reset.toLocaleString([], {dateStyle:"short",timeStyle:"short"})+"." : "";
-      return `Claude Code reached its ${window}. Your message is saved${untaken?", but it may not be sent by itself. Check for a reply here before sending it again":""}.${when}`;
+      return `Claude Code reached ${window}. Your message is saved${untaken?", but it may not be sent by itself. Check for a reply here before sending it again":""}.${when}`;
     }
     function routeText(route) {
       if(toolDeclined(route))return `#${route.label}: ${nativeToolDeclinedText}`;

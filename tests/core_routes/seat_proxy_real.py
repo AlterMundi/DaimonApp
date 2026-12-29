@@ -16,6 +16,8 @@ proxy of this host is not touched.
    three that are overloaded.
 6  a call that asks never to be moved reaches one seat, also when Claude Code
    sends it again by itself; one that does not ask reaches the next.
+7  the proxy's own cap of the day is used up: told at once, until midnight, and
+   neither Claude nor the topic says that the plan ran out.
 
 usage: seat_proxy_real.py BIN CLAUDE_EXECUTABLE AGENT_SDK_MODULE
 """
@@ -220,6 +222,18 @@ def main():
         assert moved(p, None) == ('moved', 2)
         assert moved(p, 'x-daimon-never-moved: 1') == ('refused', 1)
         print('PASS a call that asks never to be moved reaches one seat alone', flush=True)
+        Answers.tried = []
+        p.cap(True)
+        since = time.time()
+        x.say('Eighth work')
+        told = wait('the notice', lambda: x.texts('Not started (quota limit)')[2:])
+        assert time.time() - since < 20 and ' at 21:00 on ' in told[0] and not Answers.tried, (told, Answers.tried)
+        x.say('/status', control={'command': '/status', 'args': ''})
+        [status] = wait('the status', lambda: x.texts('Status of '))
+        assert 'weekly limit' not in status, status
+        shown = [r for f in (p.root / 'claude').rglob('*.jsonl') for r in map(json.loads, f.read_text().splitlines()) if r.get('isApiErrorMessage')]
+        assert '(not your usage limit)' in json.dumps(shown[-1]) and 'daily_request_cap' in json.dumps(shown[-1]), shown[-1]
+        print('PASS with the cap of the proxy used up the turn ends at once, and nobody says that the plan ran out', flush=True)
         said = (x.health().get('harness') or {}).get('version')
         print(f'Claude Code {said}', subprocess.run([claude, '--version'], capture_output=True, text=True).stdout.strip())
 

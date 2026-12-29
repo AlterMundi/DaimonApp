@@ -1665,7 +1665,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   });
   await telegramChat.ui.refresh();
   assert.equal(telegramLane.children.length,telegramCount);
-  assert.equal(telegramBubble.children[2].textContent,'Claude Code reached its usage limit. Your message is saved.');
+  assert.equal(telegramBubble.children[2].textContent,'Claude Code reached a limit. Your message is saved.');
   // Without a route it says a hold or a doubt, and otherwise nothing. What an
   // earlier read said does not stay.
   const {portable_phase:_,subscription_limit:_limit,...unrouted}=telegramChat.telegramOriginals.get('telegram:42');
@@ -1691,7 +1691,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.match(untakenStatus('untaken-'+phase,phase),/Your message is saved, but it is not sent by itself\. Send it again\./);
   }
   const untakenLimit=untakenStatus('untaken-limit','claude_rejected',{window:null,resets_at:null});
-  assert.match(untakenLimit,/reached its usage limit\. Your message is saved, but it may not be sent by itself\. Check for a reply here before sending it again\./);
+  assert.match(untakenLimit,/reached a limit\. Your message is saved, but it may not be sent by itself\. Check for a reply here before sending it again\./);
   assert.doesNotMatch(untakenStatus('untaken-limit','claude_replied'),/before sending it again|Send it again/);
   assert(untaken.requests.every(r=>r.body===undefined),'Showing it sends nothing');untaken.ui.stop();
 
@@ -2519,7 +2519,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     };
     assert.deepEqual(Object.keys(said).slice(0,-1).sort(),[...STATUSES].sort());
     const waiting=["queued","submitting","steering"],undelivered=["retained_unsent","uncertain","rejected"];
-    const phases=STATUSES.slice(3),limit={window:null,resets_at:null},limited=/reached its usage limit/;
+    const phases=STATUSES.slice(3),limit={window:null,resets_at:null},limited=/reached a limit/;
     for(const [word,[route,telegram]] of Object.entries(said))for(const phase of phases){
       const why=`${word} against ${phase}`,shown={},ui=boot(false,true,{companion:shown}),panel=boot(),stands={status:word,local_turn:null};
       const original={id:"placed",text:"Placed",sequence:1,phase:"routed",stands,binding:"fixture",recoveries:[{instruction:"i-placed",label:"Alpha"}],
