@@ -18,6 +18,13 @@ adds anything. The current web client gets repairs and what a mandatory
 catalogue row asks for, nothing new. The move from the web retires the web
 client in the same change.
 
+One exception, by Nicolás's word that same day: «Sería bueno que todo quedara
+armado de modo que fuera simple switchear entre gemini y openai como proveedor
+de voz. Si es mucho quilombo y ensucia el código dejá solo openai por ahora».
+Reading aloud and transcribing a clip change provider with their route file
+(#2118); the native app will use the same two pieces. The live conversation
+stays with OpenAI, and its switch belongs to the voice of the native app (#1788).
+
 ## One release for every Topic —25December2026
 
 The Topics of the new core are updated together: one pointer names the release

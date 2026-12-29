@@ -68,6 +68,7 @@ transport and history; do not silently replace them with this default.
 `"provider": "gemini-tts"` with `gemini-3.8-flash-tts` or
 `gemini-3.8-flash-lite-tts` gives the same PCM16 stream, cache and receipts.
 Nothing else changes: point the engine's `binding` at the other route file.
+Its price doubles on 1 January 2027 and is then close to `gpt-realtime-2.1-mini`.
 `instruction` becomes the reading style. The options keep their first names
 (`speech_openai`, `voice_services_default="openai"`): they name the conversation
 engine, not the vendor. `match_conversation_voice` needs an OpenAI route, since
