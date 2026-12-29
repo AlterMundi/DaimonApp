@@ -30,6 +30,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     limited = set()
     unauthorized = set()
     transient = set()
+    resets = 3600  # how far the reset of a limited token is
     # Five-hour utilization the provider reports per token (default: unreported).
     five_hour = {}
 
@@ -53,9 +54,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
         elif token in Provider.limited:
             payload = b'{"type":"error","error":{"type":"rate_limit_error"}}'
             self.send_response(429)
-            self.send_header("anthropic-ratelimit-unified-reset", str(int(time.time()) + 3600))
+            self.send_header("anthropic-ratelimit-unified-reset", str(int(time.time()) + Provider.resets))
             self.send_header("anthropic-ratelimit-unified-5h-status", "rejected")
-            self.send_header("anthropic-ratelimit-unified-5h-reset", str(int(time.time()) + 3600))
+            self.send_header("anthropic-ratelimit-unified-5h-reset", str(int(time.time()) + Provider.resets))
         else:
             payload = (b'{"type":"message","content":[{"type":"text","text":"ok"}],'
                        b'"usage":{"input_tokens":100,"output_tokens":5}}')
@@ -698,6 +699,61 @@ class SeatProxyTest(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertIn(b"claude_subscription_pool_unavailable", body)
         self.assertEqual(len(Provider.seen), 2)
+
+    def refusal(self, status=429):
+        """What a refusal says of the plan, and how far its reset is."""
+        connection = UnixHTTPConnection(str(self.socket))
+        connection.request("POST", "/v1/messages", body=b'{"model":"x"}', headers={
+            "Authorization": "Bearer placeholder-not-a-secret", "Content-Type": "application/json",
+            "x-claude-code-session-id": "11111111-2222-3333-4444-555555555555"})
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        self.assertEqual(response.status, status)
+        of_plan = {k.lower().removeprefix("anthropic-ratelimit-unified-"): v for k, v in response.getheaders()
+                   if k.lower().startswith("anthropic-ratelimit-unified-")}
+        return of_plan, int(of_plan.get("reset", 0)) - time.time()
+
+    def test_no_quota_is_said_as_the_plans_with_its_window(self):
+        # Claude Code ends a turn by a 429 only where it names the window; else it retries for minutes.
+        Provider.limited.update({"Bearer token-a", "Bearer token-b"})
+        said, left = self.refusal()
+        self.assertEqual((said["status"], said["representative-claim"]), ("rejected", "five_hour"))
+        self.assertTrue(3500 < left <= 3600, left)
+        pool = pooler.load_pool(str(self.pool))
+        for account in pool["accounts"]:
+            pooler.record_usage(pool, None, [{"window": "seven_day", "status": "rejected",
+                                              "resetsAt": int(time.time()) + 3 * 86400}],
+                                directory=account["configurationDirectory"])
+        said, left = self.refusal()
+        self.assertEqual((said["status"], said["representative-claim"]), ("rejected", "seven_day"))
+        self.assertTrue(2 * 86400 < left <= 3 * 86400, left)
+
+    def test_what_is_no_lack_of_quota_names_no_window(self):
+        both = {"Bearer token-a", "Bearer token-b"}
+        # One seat out, the other overloaded: Claude Code asks again, and is served.
+        Provider.limited.add("Bearer token-a")
+        Provider.transient.add("Bearer token-b")
+        self.assertEqual(self.refusal(529)[0], {})
+        self.assertEqual(self.send()[0], 200)
+        self.assertEqual(Provider.seen[-1]["auth"], "Bearer token-b")
+        # Every login refused: no reset is known, the first time and after it.
+        with pooler.Transaction(pooler.load_pool(str(self.pool))) as db:
+            db.execute("DELETE FROM limits")
+        Provider.limited.clear()
+        Provider.unauthorized.update(both)
+        self.assertEqual(self.refusal(529)[0], {})
+        self.assertEqual(self.refusal()[0], {"status": "rejected"})
+
+    def test_the_reset_is_said_also_where_the_seat_of_the_session_lost_its_login(self):
+        self.send()
+        mine = Provider.seen[-1]["auth"]
+        Provider.unauthorized.add(mine)
+        Provider.limited.update({"Bearer token-a", "Bearer token-b"} - {mine})
+        for _ in range(2):
+            said, left = self.refusal()
+            self.assertEqual(said["representative-claim"], "five_hour")
+            self.assertTrue(3500 < left <= 3600, left)
 
     def test_configuration_is_closed(self):
         bad = json.loads(self.config.read_text())

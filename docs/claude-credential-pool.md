@@ -503,7 +503,8 @@ alerts. Two rules act on a session:
      with the seat's `resetsAt` and `failoverRefused`, so Gateway's
      ordinary reset wait applies;
    - the seat proxy answers `429` with `claude_pool_failover_refused` and
-     the seat's reset.
+     the seat's reset. It names no window of the plan, so Claude Code asks
+     again for some minutes and then shows those words.
 
    A fresh human message in the session, a later progress verdict, or the
    owner's release allows the move again. An optional early move is simply
@@ -938,6 +939,15 @@ sessions. A slot projected at or below the floor gives its sessions to a slot
 above it at their next request ([Floating above the
 floor](#floating-above-the-floor)). A refusal before work (429 or 401) moves
 the session for that request: the request is sent again on the next slot.
+
+When no slot has quota, or the body's `dailyRequests` are used up, the answer
+is a 429 as the provider gives for the plan's own limit: rejected, with the
+earliest reset and a window of the plan. Claude Code takes a 429 as that only
+with a window; it then ends the turn at once and says when it can go on,
+instead of asking again for about three minutes. The window is the one the
+reset fits (`five_hour` within five hours, else `seven_day`), which need not be
+the one that ran out. Where a seat was passed over for the moment only, or no
+reset is known, no window is named and Claude Code asks again.
 
 The prompt cache is scoped to the provider organization. Measured on a
 disposable VM (one native session, Sonnet):

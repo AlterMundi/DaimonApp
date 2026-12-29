@@ -2151,15 +2151,23 @@ as the entry starts, and so is the socket without `seat-proxy=on`.
   it counts the same; with nobody behind the socket it is refused before work
   too. So it is with a proxy, or its bridge, that listens and hangs: connecting,
   writing and reading have three seconds in all.
-- **No seat has quota** (429). Claude asks again for three minutes before it
-  says so, as 2.1.354 was seen to do, since the proxy names no window of the
-  plan. The adapter stops the turn at the first refusal, and it ends as with
-  the local pool: "Not started (quota limit)", kept and given again. The reset
-  is not known there, so it is given again after the core's own backoff.
+- **No seat has quota** (429). The proxy says it as the provider says that the
+  plan's is used up, with a window and its reset. Claude then ends the turn by
+  itself at once, as with the local pool: "Not started (quota limit)", kept,
+  and given again at the reset. The adapter interrupts nothing, so the model is
+  never told that a person did. The next prompt says whose the copy is that
+  Claude keeps of what was refused, as with the local pool. A proxy from before
+  this names no window: Claude (seen with 2.1.354) asks it again for three
+  minutes, and then the turn ends the same, with no reset. So it does where the
+  loop guard keeps a session on its seat, since a console has to show those
+  words.
 - **No login serves now, or the provider is not reached** (529). Claude's own
   retries run, about three minutes; then "Not started (harness busy)", kept and
-  given again. Where the provider refused the login of every seat, the proxy
-  answers 429 from the second time on, as for no quota, and it is shown so.
+  given again. So it is where a seat is only overloaded and the others have no
+  quota: it can serve a moment later, and the turn goes on, also after a tool.
+  Where the provider refused the login of every seat, the proxy answers 429 from
+  the second time on, with no window: after the same retries it is shown as no
+  quota.
 - **The breaker holds the session** (403). Only what no person began meets it,
   since a person's message ends the hold. It is refused before work, as the
   pool does.

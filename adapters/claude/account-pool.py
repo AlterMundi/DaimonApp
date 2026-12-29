@@ -1973,6 +1973,10 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
     with Transaction(pool) as db:
         candidates, resets = ranked(db, pool, now, exclude=refused)
         candidates = [a for a in candidates if a["configurationDirectory"] is not None]
+        # Those that just refused this request come back too.
+        resets += [reset for email, reset in db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,))
+                   if email in refused]
+        none = {"reason": "claude_subscription_pool_unavailable", **({"resetsAt": min(resets)} if resets else {})}
         pinned = db.execute("SELECT email FROM leases WHERE key=?", (key,)).fetchone()
         if stay and pinned and (pinned[0] in passing or all(a["email"] != pinned[0] for a in candidates)):
             limited = db.execute("SELECT resets FROM limits WHERE email=? AND resets>?", (pinned[0], now)).fetchone()
@@ -1981,7 +1985,7 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
             # The pinned slot is still the session's slot; only this request goes elsewhere.
             others = [a for a in candidates if a["email"] not in passing]
             if not others:
-                return {"reason": "claude_subscription_pool_unavailable"}
+                return none
             return {"slot": others[0]["slot"], "configurationDirectory": others[0]["configurationDirectory"],
                     "moved": False, "temporary": True}
         candidates = [a for a in candidates if a["email"] not in passing]
@@ -2016,10 +2020,7 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
                 load(db, a["email"], now) >= per_slot, order[a["email"]]))
         floor_watch(db, pool, now)
         if account is None:
-            result = {"reason": "claude_subscription_pool_unavailable"}
-            if resets:
-                result["resetsAt"] = min(resets)
-            return result
+            return none
         db.execute("""INSERT INTO leases VALUES(?,?,?) ON CONFLICT(key)
                       DO UPDATE SET email=excluded.email, last=excluded.last""", (key, account["email"], now))
         db.execute("DELETE FROM leases WHERE last<?", (now - 30 * 86400,))

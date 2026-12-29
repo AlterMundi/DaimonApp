@@ -188,9 +188,6 @@ pub struct Sdk {
     /// whoever wrote it, as in the old engine.
     proxy: Option<Proxy>,
     human: bool,
-    /// The proxy has no seat for this turn, which is stopped for that and not
-    /// by a person.
-    seatless: bool,
     /// The native session took a turn: its history must exist.
     started: bool,
     /// Nothing came of the turn's prompt: a seat that refuses it for quota has
@@ -385,7 +382,6 @@ impl Sdk {
         self.working = false;
         (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
-        self.seatless = false;
         let mut extra = vec![
             "-p".into(),
             "--input-format".into(),
@@ -1076,7 +1072,6 @@ impl Sdk {
 
     pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
-        self.seatless = false;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
         self.past.extend(self.answered.drain(..));
@@ -1160,33 +1155,8 @@ impl Sdk {
     }
 
     pub fn interrupt(&mut self, kit: &mut Kit) {
-        self.seatless = false; // a person's Stop is what the turn ends by
         self.trials.stop();
-        self.halt(&kit.next_id("interrupt"));
-    }
-
-    /// The seat proxy says 429 only where no seat can serve the session now,
-    /// or none may. Claude (seen with 2.1.354) does not know that refusal as
-    /// the plan's, which ends a turn at once on a seat of its own: it asks
-    /// again for three minutes, with nobody told. The turn is stopped at the
-    /// first one, so it ends as it does there, and Claude asks no more.
-    fn no_seat(&mut self) {
-        if self.proxy.is_some() && !self.interrupting {
-            self.seatless = true;
-            self.halt(&format!("interrupt-{}", crate::new_id()));
-        }
-    }
-
-    /// How a turn that was stopped ends.
-    fn cut_short(&mut self) -> End {
-        if std::mem::take(&mut self.seatless) {
-            quota(None) // the frame that told it names no reset
-        } else {
-            End::Interrupted
-        }
-    }
-
-    fn halt(&mut self, id: &str) {
+        let id = kit.next_id("interrupt");
         self.interrupting = true;
         if let Some(p) = self.proc.as_mut() {
             p.send(
@@ -1422,7 +1392,6 @@ impl Sdk {
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
             }
-            "system" if v["subtype"] == "api_retry" && v["error_status"] == 429 => self.no_seat(),
             "system" if v["subtype"] == "session_state_changed" => {
                 self.idles = Some(v["state"] == "idle");
                 self.woken &= v["state"] != "idle";
@@ -1564,7 +1533,7 @@ impl Sdk {
                 } else if v["is_error"] != true && v["subtype"] == "success" {
                     End::Completed
                 } else if self.interrupting {
-                    self.cut_short()
+                    End::Interrupted
                 } else if self.proxy.is_some() && proxy::held(v) {
                     End::Unavailable
                 } else if self.limited || v["api_error_status"] == 429 {
@@ -1584,7 +1553,6 @@ impl Sdk {
                     End::Failed(v["subtype"].as_str().unwrap_or("error").into())
                 };
                 self.interrupting = false;
-                self.seatless = false;
                 self.limited = false;
                 self.unserved = false;
                 if let Some(pool) = self.pool.as_mut() {
@@ -1636,7 +1604,7 @@ impl Sdk {
         if answer["terminated"] == true || keeps {
             // Nothing more goes to this process: the next turn starts another.
             self.proc = None;
-            out.push(Native::Ended(self.cut_short()));
+            out.push(Native::Ended(End::Interrupted));
             out.extend(self.process_ended());
         }
         out

@@ -178,7 +178,7 @@ class Proxied(Pool):
             path.chmod(0o600)
         self.provider = far().http.server.ThreadingHTTPServer(('127.0.0.1', 0), provider or far().Provider)
         threading.Thread(target=self.provider.serve_forever, daemon=True).start()
-        for kept in (far().Provider.seen, far().Provider.limited, far().Provider.unauthorized):
+        for kept in (far().Provider.seen, far().Provider.limited, far().Provider.unauthorized, far().Provider.transient):
             kept.clear()
         self.up()
 
@@ -254,13 +254,19 @@ class Proxied(Pool):
     def worker(self, *args, env=(), **more):
         return super().worker(*args, env=[*self.way(), *env], **more)
 
-    def refuse(self, how, seats=('s1', 's2', 's3')):
-        """The provider refuses these seats: `limited` or `unauthorized`."""
+    def refuse(self, how, seats=('s1', 's2', 's3'), resets=3600):
+        """The provider refuses these seats: `limited`, `unauthorized`, or
+        `transient`, which is once each."""
+        far().Provider.resets = resets
         getattr(far().Provider, how).update(f'Bearer token-{s}' for s in seats)
+
+    def serves(self):
+        """The seats have quota, and the pool goes by the reset it was told."""
+        far().Provider.limited.clear()
 
     def serve_again(self):
         """The seats serve, and the pool knows."""
-        far().Provider.limited.clear()
+        self.serves()
         with contextlib.closing(sqlite3.connect(self.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
             db.execute('DELETE FROM limits')
             db.execute('DELETE FROM usage')
@@ -1643,9 +1649,9 @@ def joined(p):
 
 
 def without_quota(p):
-    """No seat has quota: Claude would ask for minutes; the turn is refused at
-    once, as with the local pool. Nothing of it runs later, and given again
-    it runs once."""
+    """No seat has quota: the proxy says it as the provider says the plan's, so
+    Claude ends the turn itself, at once and with the reset, as with the local
+    pool. Nothing of it runs later, and given again it runs once."""
     w = p.worker()
     w.opened()
     texts(w.run('t1', 'First'))
@@ -1653,7 +1659,9 @@ def without_quota(p):
     p.refuse('limited')
     began = time.time()
     result = w.run('t2', 'Second')
-    assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': None}, result
+    reset = result.pop('reset')
+    assert result == {'result': 'refused_before_work', 'reason': 'quota'}, result
+    assert reset and 3500 < reset / 1000 - began < 3700, reset
     assert time.time() - began < 8, 'Claude went on asking'
     asked = len(far().Provider.seen)
     p.serve_again()
@@ -1661,6 +1669,24 @@ def without_quota(p):
     assert len(far().Provider.seen) == asked, 'Claude asked again for a turn that was refused'
     assert texts(w.run('t3', 'Second [fixture:reply=Served]')) == ['Served']
     assert p.counted()[1] == 0
+    assert told(w, 'Second') == [None, 'at least once'], w.history()
+    assert 'interrupted by user' not in json.dumps(w.transcript()), 'the model reads that a person stopped it'
+
+
+def busy_for_the_moment(p):
+    """A seat that is only overloaded serves a moment later, also where another
+    one has no quota: Claude itself asks again, and the turn goes on."""
+    w = p.worker()
+    w.opened()
+    for tid, out, busy in (('t1', ('s3',), ('s1', 's2')), ('t2', (), ('s1', 's2', 's3'))):
+        p.refuse('limited', out)
+        p.refuse('transient', busy)
+        far().Provider.seen.clear()
+        assert texts(w.run(tid, f'Work {tid} [fixture:reply=Served]')) == ['Served']
+        asked = [s['auth'][-2:] for s in far().Provider.seen]
+        assert len(asked) == 4 and set(asked[:3]) == {'s1', 's2', 's3'} and asked[3] in busy, asked
+        assert times(w, f'Work {tid}') == 1, w.history()
+        p.serve_again()
 
 
 def stopped_without_quota(p):
@@ -1878,6 +1904,7 @@ CHECKS = [
     ('through the seat proxy: a seat pays, and only a person\'s turn counts as theirs', through_the_proxy),
     ('through the seat proxy: a message that joins a turn counts as that turn', joined),
     ('through the seat proxy: with no quota the turn is refused at once, and runs once given again', without_quota),
+    ('through the seat proxy: seats that are only busy serve the same turn a moment later, also beside one with no quota', busy_for_the_moment),
     ('through the seat proxy: a Stop with no quota is a Stop', stopped_without_quota),
     ('through the seat proxy: with no login that serves the turn is refused before work', seats_logged_out),
     ('through the seat proxy: a held session refuses what comes by itself, and a person ends the hold', session_held),
@@ -1888,7 +1915,7 @@ CHECKS = [
     ('the seat proxy and the local pool exclude each other', one_way_to_pay),
 ]
 
-PROXIED = (through_the_proxy, joined, without_quota, stopped_without_quota, seats_logged_out, session_held, broken_socket, hung_proxy,
+PROXIED = (through_the_proxy, joined, without_quota, busy_for_the_moment, stopped_without_quota, seats_logged_out, session_held, broken_socket, hung_proxy,
            origin_unconfirmed, cut_line, one_way_to_pay)
 
 # With the pool's early moves on, as the owner's pool has them (Refactor).

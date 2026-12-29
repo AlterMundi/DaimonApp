@@ -6,10 +6,15 @@ its own with no way out: no account is used, nothing is billed, and the seat
 proxy of this host is not touched.
 
 1  a person's turn counts as theirs, and what comes by itself does not.
-2  no seat has quota: the person is told at once, and answered once later.
+2  no seat has quota: the person is told at once, with the reset, and answered
+   once later, also with the core started again between. The model reads that
+   the copy above is the refusal's, and no interrupt that nobody asked for.
 3  nobody behind the socket: the message is kept, and answered once.
 4  the proxy is started again between turns, and in the middle of one.
-5  a call that asks never to be moved reaches one seat, also when Claude Code
+5  after a tool ran, two seats are overloaded and the third has no quota: Claude
+   asks again by itself, the turn is finished and the tool ran once. So with
+   three that are overloaded.
+6  a call that asks never to be moved reaches one seat, also when Claude Code
    sends it again by itself; one that does not ask reaches the next.
 
 usage: seat_proxy_real.py BIN CLAUDE_EXECUTABLE AGENT_SDK_MODULE
@@ -34,7 +39,7 @@ target, claude, module = (str(pathlib.Path(a).resolve()) for a in sys.argv[1:])
 sys.argv[1:] = [f'{target}/daimon-test-entry', f'{target}/daimon-reference-adapter']
 os.environ.setdefault('CORE_JOURNEY_WAIT_SCALE', '3')
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from claude_tasks_real import Model, text  # noqa: E402
+from claude_tasks_real import Model, text, tool  # noqa: E402
 from pool_checks import far  # noqa: E402
 from routes import BRIDGE  # noqa: E402
 from topic_rows import far_topic, refused_and_kept, settled, wait  # noqa: E402
@@ -55,7 +60,7 @@ class Answers(Model):
         Answers.tried.append((self.headers.get('authorization'), raw))
         if Answers.first:
             Answers.first(self.headers.get('authorization'))
-        if self.headers.get('authorization') in Provider.limited:
+        if self.headers.get('authorization') in Provider.limited | Provider.transient:
             return Provider.do_POST(self)
         Provider.seen.append({'auth': self.headers.get('authorization'), 'body': raw, 'path': self.path})
         with Answers.lock:
@@ -64,7 +69,16 @@ class Answers(Model):
             at, Answers.at = Answers.at, None
         if at:
             at()
-        self.says(json.loads(raw), number, *text(f'Answer number {number}'))
+        body, said = json.loads(raw), [text(f'Answer number {number}')]
+        if b'Use the tool' in raw and not results(body):
+            said.append(tool(f'toolu_{number}', 'Bash', command='echo TOOL-DID-RUN | tee -a "$HOME/ran"'))
+        self.says(body, number, *said)
+
+
+def results(body):
+    """What the tools gave since the last message that somebody wrote."""
+    last = body['messages'][-1]['content'] if body['messages'][-1]['role'] == 'user' else body['messages'][-2]['content']
+    return [b for b in last if isinstance(b, dict) and b['type'] == 'tool_result']
 
 
 def args(root):
@@ -84,6 +98,34 @@ def once(p, x, what, since):
     assert original['answers'] == 1 and not x.texts('cannot confirm'), original
     human_at, turns = p.counted()
     assert human_at and human_at >= int(since) and turns == 0, f'{what} did not count as the person: {human_at}, {turns}, {since}'
+
+
+def after_a_tool(p, x, what, out):
+    """The request that brings the tool's result is refused by each seat: `out`
+    of them with no quota, the others overloaded, once."""
+    p.serve_again()
+    (p.root / 'ran').unlink(missing_ok=True)
+    seats = {f'Bearer token-{s}' for s in ('s1', 's2', 's3')}
+    asked = []
+
+    def refuses(token):
+        body = json.loads(Answers.tried[-1][1])
+        if not results(body):
+            return
+        if not asked:
+            Provider.limited.update(sorted(seats - {token})[:out])
+            Provider.transient.update(seats - Provider.limited)
+        asked.append((token, results(body)))
+    Answers.first = refuses
+    since = time.time()
+    x.say(what)
+    once(p, x, what, since)
+    Answers.first = None
+    used = [token for token, _ in asked]
+    assert len(used) == 4 and set(used[:3]) == seats and used[3] not in Provider.limited, used
+    assert all('TOOL-DID-RUN' in json.dumps(r) and not r[0].get('is_error') for _, r in asked), asked
+    assert (p.root / 'ran').read_text() == 'TOOL-DID-RUN\n', 'the tool did not run once'
+    p.serve_again()
 
 
 def moved(p, header):
@@ -125,15 +167,24 @@ def main():
         wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']), 60)
         print('PASS a person\'s turn counts as theirs and what comes by itself does not', flush=True)
 
-        p.refuse('limited')
-        since = time.time()
-        x.say('Second work')
-        refused_and_kept(x, 'Second work', 'quota limit')
-        took = time.time() - since
-        assert took < 20, f'told after {took:.0f} s'
-        p.serve_again()
-        once(p, x, 'Second work', since)
-        print(f'PASS with no quota the person is told ({took:.1f} s) and answered once later', flush=True)
+        for what, again in (('Second work', False), ('Other work', True)):
+            p.refuse('limited', resets=25)
+            since = time.time()
+            x.say(what)
+            wait('the notice', lambda n=1 + again: len(x.texts('Not started (quota limit)')) == n)
+            took = time.time() - since
+            assert took < 20, f'told after {took:.0f} s'
+            p.serves()
+            if again:
+                x.restart()
+            once(p, x, what, since)
+            read = [m['content'] if isinstance(m['content'], str) else ''.join(b.get('text', '') for b in m['content'])
+                    for m in json.loads(Answers.tried[-1][1])['messages'] if m['role'] == 'user']
+            before, note, after = '\n'.join(read).rpartition('[Refusal context: ')
+            assert (before.count(what), after.count(what)) == (1, 1) and note, f'{what}: the model read {read}'
+            assert not any('[Request interrupted by user' in t for t in read), read
+            print(f'PASS with no quota the person is told ({took:.1f} s), and the message is answered once, later'
+                  f'{", the core started again" if again else ""}', flush=True)
 
         p.down()
         since = time.time()
@@ -161,6 +212,10 @@ def main():
         once(p, x, 'Fifth work', since)
         assert p.asked('Fifth work') == 2, 'the request that was cut, and the one that Claude made again'
         print('PASS the proxy started again between turns and in one: the same session goes on, answered once', flush=True)
+
+        for what, out in (('Sixth work', 1), ('Seventh work', 0)):
+            after_a_tool(p, x, f'{what}. Use the tool', out)
+        print('PASS seats only overloaded after a tool, also beside one with no quota: Claude finishes the turn, and the tool ran once', flush=True)
 
         assert moved(p, None) == ('moved', 2)
         assert moved(p, 'x-daimon-never-moved: 1') == ('refused', 1)

@@ -1374,15 +1374,25 @@ def whose_turn():
         assert p.origin(asked) == 'human' and p.asked('Second work') == 1, p.origin(asked)
 
 
-def far_without_quota():
+def far_without_quota(again=False):
+    """The reset is known, so it is sent again then. `again`: the entry is
+    started again meanwhile."""
     with far_topic() as (p, x):
         x.say('First work')
         wait('its answer', lambda: settled(x, 'First work'))
-        p.refuse('limited')
+        p.refuse('limited', resets=15)
         x.say('Second work')
         refused_and_kept(x, 'Second work', 'quota limit')
-        p.serve_again()
+        asked = p.asked('Second work')
+        p.serves()
+        if again:
+            x.restart()
         wait('it is answered', lambda: settled(x, 'Second work'), 60)
+        assert p.asked('Second work') == asked + 1, 'sent again before the reset'
+        first, second = [t for t in history(x) if 'Second work' in t]
+        assert 'Refusal context' not in first and second.startswith('[Refusal context: '), (first, second)
+        kept = [f.read_text() for f in (x.root / 'entry').rglob('projects/*/*.jsonl')]
+        assert any('Second work' in t for t in kept) and not any('interrupted by user' in t for t in kept), kept
         time.sleep(2)
         assert len(x.texts('Not started')) == 1 and p.counted()[1] == 0, x.texts('Not started')
         assert len([t for t in x.texts('Second work') if t.startswith('Reply')]) == 1, x.texts('Second work')
@@ -1937,6 +1947,7 @@ if __name__ == '__main__':
          ('P Claude: the login of an idle seat of its pool is renewed, and the topic keeps its own', idle_logins),
          ("P Claude through the seat proxy: a person's turn counts as theirs and what comes by itself does not", whose_turn),
          ('P Claude through the seat proxy: with no quota the person is told once, and the message is answered once', far_without_quota),
+         ('P Claude through the seat proxy: ... also when the entry is started again before it is sent again', lambda: far_without_quota(again=True)),
          ('P Claude through the seat proxy: with a broken socket the message is kept, and answered once', far_broken_socket),
          ('P Claude through the seat proxy: with one that hangs the message is kept, and answered once', far_proxy_hangs),
          ('P Claude through the seat proxy: started again between turns, it serves the same session', far_proxy_again),

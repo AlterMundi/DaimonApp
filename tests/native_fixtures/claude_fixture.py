@@ -879,7 +879,8 @@ class Sdk(Harness):
 
     def ask_model(self, text):
         """The first request of a turn, by the socket Claude is given for all of
-        them: the status, None where nobody answers, and what was said."""
+        them: the status, None where nobody answers, what was said, and the
+        plan's limit where a refusal names it."""
         line = http.client.HTTPConnection('localhost', timeout=30)
         try:
             line.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -891,39 +892,54 @@ class Sdk(Harness):
                     # Its own, after the prompt: no part of what was typed.
                     {'role': 'system', 'content': [{'type': 'text', 'text': '# Environment'}]}]}))
             answer = line.getresponse()
-            return answer.status, json.loads(answer.read()).get('error', {}).get('message', '')
+            said = json.loads(answer.read()).get('error', {}).get('message', '')
+            of_plan = lambda name: answer.headers.get(f'anthropic-ratelimit-unified-{name}')
+            reset, limit = of_plan('reset'), None
+            if answer.status == 429 and of_plan('status') == 'rejected' and of_plan('representative-claim'):
+                limit = {'status': 'rejected', 'rateLimitType': of_plan('representative-claim'),
+                         **({'resetsAt': int(reset)} if reset else {})}
+            return answer.status, said, limit
         except (OSError, http.client.HTTPException) as e:
-            return None, type(e).__name__
+            return None, type(e).__name__, None
         finally:
             line.close()
 
     def unanswered(self, text, continuation):
         """Through a seat proxy (`ANTHROPIC_UNIX_SOCKET`), as 2.1.354 was seen
-        with the real one: any answer but a 403 it asks for again, says so each
-        time (`api_retry`), and shows the prompt only at the end. The real one
-        does it ten times in three minutes; this one, `retries` (a file in the
-        state directory) or three times."""
+        with the real one: a 429 that names the window of the plan ends the
+        turn at once (2.1.358 too); any other answer but a 403 it asks for
+        again, says so each time (`api_retry`), and shows the prompt only at the
+        end. The real one does it ten times in three minutes; this one, `retries`
+        (a file in the state directory) or three times."""
         if 'ANTHROPIC_UNIX_SOCKET' not in os.environ:
             return False
         kept = self.state / 'retries'
         most = int(kept.read_text()) if kept.exists() else 3
         sent = f'Stop hook feedback:\n{text}' if continuation else text
-        status, said = self.ask_model(sent)
+        status, said, limit = self.ask_model(sent)
         for n in range(1, most + 1):
-            if status in (200, 403):
+            if status in (200, 403) or limit:
                 break
             self.emit({'type': 'system', 'subtype': 'api_retry', 'attempt': n, 'max_retries': most, 'retry_delay_ms': 500,
                        'error_status': status, 'error': {429: 'rate_limit', 529: 'overloaded'}.get(status, 'unknown'),
                        'session_id': self.session})
             if self.nap(500):
                 self.accepted(text)
+                self.entry('user', [{'type': 'text', 'text': '[Request interrupted by user]'}])
                 self.interrupted()
                 return True
-            status, said = self.ask_model(sent)
+            status, said, limit = self.ask_model(sent)
         if status == 200:
             return False
         self.accepted(text)
+        if self.latched:  # stopped while its prompt was going in
+            self.latched = False
+            self.interrupted()
+            return True
         said = f'API Error: {status or ""} {said}'
+        self.entry('assistant', [{'type': 'text', 'text': said}], isApiErrorMessage=True)
+        if limit:
+            self.emit({'type': 'rate_limit_event', 'session_id': self.session, 'rate_limit_info': limit})
         self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session,
                    'error': {403: 'authentication_failed', 429: 'rate_limit', 529: 'server_error'}.get(status, 'unknown'),
                    'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': said}]}})

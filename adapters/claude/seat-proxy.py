@@ -25,7 +25,9 @@ Anthropic API. The response streams back unchanged.
   unusable for ten minutes; a 429 records its reset. When no slot can serve,
   the body gets 529 overloaded_error, which Claude Code retries, whenever one
   was passed over for the moment only (an overload, a token being refreshed),
-  also beside a quota refusal; 429 with the reset where only time helps. A provider
+  also beside a quota refusal. Where only time helps it gets a 429 that names a
+  window of the plan and its reset, so Claude Code ends the turn at once and
+  says when it can go on. A provider
   401 is never passed through (a placeholder login cannot sign in again).
 - Idle slots: nothing on the body refreshes a seat token. Each slot's token is
   refreshed by Claude Code running in that slot on the pool host; keep the
@@ -408,7 +410,17 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
         def log_message(self, *args):
             pass
 
-        def refuse(self, status, code, resets=None, close=False):
+        def out_of_quota(self, code, resets):
+            """No seat has quota, said as the provider says that the plan's is
+            used up: Claude Code takes a 429 as that only with the window it
+            names. It then ends the turn at once, with its reset, instead of
+            asking again for minutes. Which window it was, the pool may not
+            know: one that is over within five hours is named as that. With no
+            reset it is no lack of quota (every login refused), and names none."""
+            window = resets and ("seven_day" if resets - time.time() > 5 * 3600 else "five_hour")
+            self.refuse(429, code, resets, window=window)
+
+        def refuse(self, status, code, resets=None, close=False, window=None):
             if close:
                 self.close_connection = True
             kind = {429: "rate_limit_error", 403: "permission_error", 413: "request_too_large",
@@ -419,6 +431,8 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                 self.send_header("anthropic-ratelimit-unified-status", "rejected")
                 if resets:
                     self.send_header("anthropic-ratelimit-unified-reset", str(resets))
+                if window:
+                    self.send_header("anthropic-ratelimit-unified-representative-claim", window)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -450,7 +464,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             payload = self.rfile.read(length) if length else None
             if not allowance.admit(body_name, cap):
                 midnight = (int(time.time()) // 86400 + 1) * 86400
-                return self.refuse(429, "daily_request_cap", midnight)
+                return self.out_of_quota("daily_request_cap", midnight)
             self.headers_sent = False
             try:
                 return self.relay(payload)
@@ -564,7 +578,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     return self.failover_refused(lease)
                 if "slot" not in lease:
                     if (limited and not momentary) or not (tried or skipped):
-                        return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
+                        return self.out_of_quota("claude_subscription_pool_unavailable", lease.get("resetsAt"))
                     return self.refuse(529, "claude_subscription_pool_unavailable")
                 token = slot_token(lease["configurationDirectory"])
                 if token is None:
