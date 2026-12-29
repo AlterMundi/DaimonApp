@@ -16,20 +16,45 @@ pub(super) struct Lease {
 /// A live controller access for tests of the controller's admission.
 #[cfg(test)]
 pub(super) fn test_lease(shared: &AppShared, token: &str, key: SessionKey, human: i64) {
-    shared
+    lease(shared, token, key, human, 1, None);
+}
+
+/// The live access of one running turn; what closes it is returned.
+#[cfg(test)]
+pub(super) fn test_turn_lease(
+    shared: &AppShared,
+    token: &str,
+    key: SessionKey,
+    human: i64,
+    local_turn: i64,
+    physical: &str,
+) -> CancellationToken {
+    lease(shared, token, key, human, local_turn, Some(physical.into()))
+}
+
+#[cfg(test)]
+fn lease(
+    shared: &AppShared,
+    token: &str,
+    key: SessionKey,
+    human: i64,
+    local_turn: i64,
+    physical: Option<String>,
+) -> CancellationToken {
+    let closed = CancellationToken::new();
+    let lease = Lease {
+        key,
+        human,
+        local_turn,
+        physical: Arc::new(StdMutex::new(physical)),
+        closed: closed.clone(),
+    };
+    let mut leases = shared
         .controller_leases
         .lock()
-        .expect("controller leases poisoned")
-        .insert(
-            token.into(),
-            Lease {
-                key,
-                human,
-                local_turn: 1,
-                physical: Arc::new(StdMutex::new(None)),
-                closed: CancellationToken::new(),
-            },
-        );
+        .expect("controller leases poisoned");
+    leases.insert(token.into(), lease);
+    closed
 }
 
 pub(super) struct Guard {

@@ -95,8 +95,43 @@ pub(super) fn turn_telegram(shared: &Arc<AppShared>, local: Option<i64>) -> Tele
     })
 }
 
+/// For whom [`owner_view`] reads.
+pub(super) enum Reader<'a> {
+    /// The person at their own socket: no turn, so no place to lose.
+    Person,
+    /// The call of a turn.
+    Turn {
+        key: SessionKey,
+        request: &'a crate::execution::ToolInvocation,
+        closed: &'a CancellationToken,
+    },
+}
+
+/// [`owner_read`] off the async threads: it waits for the store and reads it.
+/// A turn can lose its place meanwhile, and the entry is read as it is then:
+/// the outer error says so, and what was read is dropped. The inner result is
+/// the one of the read.
+pub(super) async fn owner_view(
+    app: &App,
+    human: i64,
+    reader: Reader<'_>,
+    args: &str,
+) -> Result<Result<serde_json::Value>> {
+    let (of, args) = (app.clone(), args.to_owned());
+    let read = tokio::task::spawn_blocking(move || owner_read(&of, human, &args)).await;
+    if let Reader::Turn {
+        key,
+        request,
+        closed,
+    } = reader
+    {
+        super::dialogue::validate_turn(&app.shared, key, human, request, closed)?;
+    }
+    Ok(read.unwrap_or_else(|failed| Err(failed.into())))
+}
+
 /// Read-only receiver presentation; no native/model/Telegram operation.
-pub(super) fn owner_read(app: &App, human: i64, args: &str) -> Result<serde_json::Value> {
+fn owner_read(app: &App, human: i64, args: &str) -> Result<serde_json::Value> {
     let cfg = app
         .shared
         .config

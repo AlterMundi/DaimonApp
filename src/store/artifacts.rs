@@ -367,15 +367,19 @@ impl Store {
     }
 }
 
-pub(super) fn views_on(
-    conn: &Connection,
-    human: i64,
-    entry: i64,
-    result: Option<&str>,
-    native: Option<i64>,
-    all: bool,
-) -> Result<Vec<Value>> {
-    let mut q = conn.prepare(&format!(
+/// The artifacts of the message asked. Chosen first: the audience of an artifact
+/// costs a walk through the goals, and this runs once per presented message
+/// under the store's lock.
+const OF_THE_MESSAGE: &str = "a.id IN (SELECT x.id FROM interaction_artifacts x WHERE ?3
+           UNION ALL SELECT x.id FROM interaction_native_messages y CROSS JOIN interaction_artifacts x
+             ON x.native_thread=y.native_thread AND x.native_turn=y.native_turn AND x.native_item=y.item_id
+             WHERE y.rowid=?5
+           UNION ALL SELECT x.id FROM interaction_results y CROSS JOIN interaction_artifacts x
+             ON x.native_thread=y.native_thread AND x.native_turn=y.native_turn AND x.native_item=y.item_id
+             WHERE y.id=?4) AND";
+
+fn views_sql() -> String {
+    format!(
         "SELECT a.id,a.name,a.sha256,a.bytes,a.expires_at,a.source_session,a.source_local,
            (a.phase='ready' AND julianday(a.expires_at)>julianday('now') AND b.present=1),r.id,m.rowid
          FROM interaction_artifacts a JOIN sessions e ON e.id=?2
@@ -385,14 +389,26 @@ pub(super) fn views_on(
            AND m.native_turn=a.native_turn AND m.item_id=a.native_item
          LEFT JOIN interaction_results r ON r.native_thread=a.native_thread
            AND r.native_turn=a.native_turn AND r.item_id=a.native_item
-         WHERE a.human_id=?1 AND e.creator_user_id=?1 AND s.creator_user_id=?1 AND u.allowed=1
+         WHERE {OF_THE_MESSAGE} a.human_id=?1
+           AND e.creator_user_id=?1 AND s.creator_user_id=?1 AND u.allowed=1
            AND (?3 OR r.id=?4 OR m.rowid=?5)
            AND (EXISTS(SELECT 1 FROM interaction_artifact_audiences v
                   WHERE v.artifact=a.id AND v.session_id=e.id AND v.human_id=?1)
                 OR EXISTS({GOAL_RETURN_AUDIENCE_SQL}
                   AND candidate.id=a.id AND c.session_id=e.id))
          ORDER BY a.rowid DESC LIMIT ?6"
-    ))?;
+    )
+}
+
+pub(super) fn views_on(
+    conn: &Connection,
+    human: i64,
+    entry: i64,
+    result: Option<&str>,
+    native: Option<i64>,
+    all: bool,
+) -> Result<Vec<Value>> {
+    let mut q = conn.prepare(&views_sql())?;
     Ok(q.query_map(params![human,entry,all,result,native,if all{128}else{20}],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"sha256":r.get::<_,Option<String>>(2)?,"bytes":r.get::<_,Option<i64>>(3)?,"expires_at":r.get::<_,String>(4)?,"source_session":r.get::<_,i64>(5)?,"source_local":r.get::<_,i64>(6)?,"available":r.get::<_,bool>(7)?,"result_id":r.get::<_,Option<String>>(8)?,"native_source":r.get::<_,Option<i64>>(9)?.map(|id|format!("native:{id}"))})))?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -425,12 +441,27 @@ fn goal_return_audiences_on(conn: &Connection, human: i64, id: Option<&str>) -> 
     Ok(())
 }
 
+/// The message first, then its jobs: what each job copied is read from its
+/// document, and this too runs once per presented message.
+const STATUS: &str = "SELECT j.phase FROM (
+           SELECT ?2 AS id UNION SELECT x.rowid FROM interaction_results r CROSS JOIN interaction_native_messages x
+             ON x.native_thread=r.native_thread AND x.native_turn=r.native_turn AND x.item_id=r.item_id
+             WHERE r.id=?1) asked
+         CROSS JOIN interaction_native_messages m ON m.rowid=asked.id
+         CROSS JOIN interaction_artifact_jobs j ON j.local=m.local_turn
+           AND json_extract(j.doc,'$.output.native')=m.native_thread
+           AND json_extract(j.doc,'$.output.turn')=m.native_turn
+           AND json_extract(j.doc,'$.output.item')=m.item_id
+         ORDER BY j.rowid LIMIT 1";
+
 pub(super) fn status_on(
     conn: &Connection,
     result: Option<&str>,
     native: Option<i64>,
 ) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT j.phase FROM interaction_artifact_jobs j JOIN interaction_native_messages m ON m.local_turn=j.local AND m.native_thread=json_extract(j.doc,'$.output.native') AND m.native_turn=json_extract(j.doc,'$.output.turn') AND m.item_id=json_extract(j.doc,'$.output.item') LEFT JOIN interaction_results r ON r.native_thread=m.native_thread AND r.native_turn=m.native_turn AND r.item_id=m.item_id WHERE r.id=?1 OR m.rowid=?2 LIMIT 1",params![result,native],|r|r.get(0)).optional()?)
+    Ok(conn
+        .query_row(STATUS, params![result, native], |r| r.get(0))
+        .optional()?)
 }
 
 pub(super) fn artifact_job_stage_on(
@@ -815,6 +846,223 @@ mod tests {
             )
             .unwrap(),
             2
+        );
+    }
+    /// A message and its files, each open to `audience`.
+    fn message(s: &Store, local: i64, item: &str, files: i64, hours: i64, audience: &[i64]) {
+        s.record_native_message(
+            local,
+            "old-native",
+            "physical",
+            item,
+            Some("final_answer"),
+            item,
+        )
+        .unwrap();
+        let conn = s.conn.lock().unwrap();
+        let expires = (Utc::now() + Duration::hours(hours)).to_rfc3339();
+        for n in 0..files {
+            let id = format!("{item}-{n}");
+            conn.execute("INSERT INTO interaction_artifacts SELECT ?1,t.id,t.session_id,100,'old-native','physical',?2,?1,NULL,1,?3,'ready' FROM turns t WHERE t.id=?4",params![id,item,expires,local]).unwrap();
+            for session in audience {
+                conn.execute(
+                    "INSERT INTO interaction_artifact_audiences VALUES(?1,?2,100)",
+                    params![id, session],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    /// Messages with a result, with none, of a goal, closed to the entry,
+    /// expired, with no file and with more files than are shown.
+    fn messages() -> (tempfile::NamedTempFile, Store, i64, i64) {
+        let (file, s, local, entry, worker) = setup();
+        let entry = s.get_session(entry).unwrap().unwrap().id;
+        let worker = s.get_session(worker).unwrap().unwrap().id;
+        register(&s, local, "result.txt");
+        register(&s, local, "result-2.txt");
+        message(&s, local, "native", 2, 24, &[entry, worker]);
+        message(&s, local, "goal", 1, 24, &[worker]);
+        message(&s, local, "denied", 1, 24, &[worker]);
+        message(&s, local, "expired", 1, -24, &[entry]);
+        message(&s, local, "none", 0, 24, &[]);
+        message(&s, local, "many", 25, 24, &[entry]);
+        for (item, phase) in [("final", "done"), ("goal", "partial"), ("final", "pending")] {
+            let doc = json!({"output":{"native":"old-native","turn":"physical","item":item}});
+            let job = format!("{item} {phase}");
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_artifact_jobs VALUES(?1,?2,100,?3,?4,'')",
+                params![job, local, doc.to_string(), phase],
+            )
+            .unwrap();
+        }
+        let conn = s.conn.lock().unwrap();
+        conn.execute("INSERT INTO interaction_results(id,local_turn,native_thread,native_turn,item_id,body) VALUES('result',?1,'old-native','physical','final','Output')",[local]).unwrap();
+        let input = Uuid::now_v7().to_string();
+        conn.execute("INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at) VALUES(?1,100,?2,'other-native','accepted','{}','fixture',?3)",params![input,entry,now_string()]).unwrap();
+        conn.execute(
+            "UPDATE interaction_native_messages SET presentation_input=?1 WHERE item_id='goal'",
+            [input],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO interaction_goal_controls VALUES('goal',100,100,1,100,7,'acknowledged',?1,NULL,'fixture')",[json!({"worker_execution":{"local":local,"native":"old-native"}}).to_string()]).unwrap();
+        drop(conn);
+        (file, s, entry, worker)
+    }
+
+    #[test]
+    fn the_files_of_a_message_are_those_that_every_artifact_would_give() {
+        let (_file, s, entry, worker) = messages();
+        let conn = s.conn.lock().unwrap();
+        let sql = views_sql();
+        let before = sql.replace(OF_THE_MESSAGE, "");
+        assert_ne!(sql, before);
+        let run = |sql: &str, human: i64, session: i64, all, result: Option<&str>, row| {
+            let mut q = conn.prepare(sql).unwrap();
+            let limit = if all { 128 } else { 20 };
+            q.query_map(params![human, session, all, result, row, limit], |r| {
+                (0..10)
+                    .map(|n| r.get::<_, rusqlite::types::Value>(n))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let mut q = conn.prepare("SELECT m.item_id,m.rowid,r.id FROM interaction_native_messages m LEFT JOIN interaction_results r ON r.native_thread=m.native_thread AND r.native_turn=m.native_turn AND r.item_id=m.item_id").unwrap();
+        let mut asked: Vec<(String, Option<i64>, Option<String>)> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        asked.push(("unknown".into(), Some(i64::MAX), Some("no-result".into())));
+        let mut seen = std::collections::BTreeMap::new();
+        // As it was asked of every job.
+        let jobs = "SELECT j.phase FROM interaction_artifact_jobs j JOIN interaction_native_messages m ON m.local_turn=j.local AND m.native_thread=json_extract(j.doc,'$.output.native') AND m.native_turn=json_extract(j.doc,'$.output.turn') AND m.item_id=json_extract(j.doc,'$.output.item') LEFT JOIN interaction_results r ON r.native_thread=m.native_thread AND r.native_turn=m.native_turn AND r.item_id=m.item_id WHERE r.id=?1 OR m.rowid=?2 LIMIT 1";
+        let mut phases = Vec::new();
+        for (item, row, result) in &asked {
+            for (result, row) in [
+                (None, *row),
+                (result.as_deref(), None),
+                (result.as_deref(), *row),
+                (None, None),
+            ] {
+                let was: Option<String> = conn
+                    .query_row(jobs, params![result, row], |r| r.get(0))
+                    .optional()
+                    .unwrap();
+                assert_eq!(status_on(&conn, result, row).unwrap(), was, "{item}");
+                phases.extend(was.map(|phase| (item.as_str(), phase)));
+            }
+        }
+        for one in [("final", "done"), ("goal", "partial")] {
+            assert!(phases.contains(&(one.0, one.1.into())), "{phases:?}");
+        }
+        for (item, row, result) in &asked {
+            for human in [100, 101] {
+                for session in [entry, worker] {
+                    for (result, row) in [
+                        (None, *row),
+                        (result.as_deref(), None),
+                        (result.as_deref(), *row),
+                        (None, None),
+                    ] {
+                        for all in [false, true] {
+                            let now = run(&sql, human, session, all, result, row);
+                            assert_eq!(
+                                now,
+                                run(&before, human, session, all, result, row),
+                                "{item}"
+                            );
+                            if human == 100 && session == entry && row.is_some() && !all {
+                                seen.insert(item.as_str(), now.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let expected = [
+            ("denied", 0),
+            ("expired", 1),
+            ("final", 2),
+            ("goal", 1),
+            ("many", 20),
+            ("native", 2),
+            ("none", 0),
+            ("unknown", 0),
+        ];
+        assert_eq!(seen, expected.into());
+        assert!(
+            asked
+                .iter()
+                .any(|(item, _, result)| item == "final" && result.is_some())
+        );
+    }
+
+    /// Asked for every message of a page under the store's lock: what other
+    /// messages have must not make it dearer.
+    #[test]
+    fn the_files_of_a_message_cost_the_same_beside_many_others() {
+        let (_file, s, entry, worker) = messages();
+        let steps = || {
+            let conn = s.conn.lock().unwrap();
+            let mut q = conn
+                .prepare("SELECT m.rowid,r.id FROM interaction_native_messages m LEFT JOIN interaction_results r ON r.native_thread=m.native_thread AND r.native_turn=m.native_turn AND r.item_id=m.item_id WHERE m.item_id NOT LIKE 'other%' ORDER BY m.rowid")
+                .unwrap();
+            let asked: Vec<(i64, Option<String>)> = q
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let cost = |result: Option<&str>, row: Option<i64>| {
+                let mut q = conn.prepare(&views_sql()).unwrap();
+                q.query_map(params![100, entry, false, result, row, 20], |_| Ok(()))
+                    .unwrap()
+                    .for_each(|r| r.unwrap());
+                q.get_status(rusqlite::StatementStatus::VmStep)
+            };
+            asked
+                .iter()
+                .flat_map(|(row, result)| [cost(None, Some(*row)), cost(result.as_deref(), None)])
+                .collect::<Vec<_>>()
+        };
+        let status = || {
+            let conn = s.conn.lock().unwrap();
+            let mut q = conn.prepare(STATUS).unwrap();
+            q.query_row(params!["result", None::<i64>], |_| Ok(()))
+                .unwrap();
+            q.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let (few, status_few) = (steps(), status());
+        let (local, other): (i64, i64) = {
+            let conn = s.conn.lock().unwrap();
+            conn.execute("INSERT INTO turns(session_id,from_user_id,prompt,status,started_at) SELECT session_id,100,'Other','completed',started_at FROM turns", []).unwrap();
+            conn.query_row("SELECT min(id),max(id) FROM turns", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+        };
+        for n in 0..60 {
+            message(&s, local, &format!("other-{n}"), 5, 24, &[entry, worker]);
+        }
+        let many = steps();
+        // Where a key falls in an index may cost a step or two.
+        assert!(
+            few.iter()
+                .zip(&many)
+                .all(|(few, many)| many.abs_diff(*few) < 5),
+            "{few:?} {many:?}"
+        );
+        // Jobs have no index by turn: each of another one costs a comparison,
+        // never the reading of its document.
+        s.conn.lock().unwrap().execute("WITH n(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM n WHERE n<300) INSERT INTO interaction_artifact_jobs SELECT 'other '||n,?1,100,'not a document','done','' FROM n",[other]).unwrap();
+        let status_many = status();
+        assert!(
+            status_many - status_few < 300 * 8,
+            "{status_few} {status_many}"
         );
     }
     #[test]

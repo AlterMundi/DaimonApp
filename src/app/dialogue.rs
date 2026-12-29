@@ -144,10 +144,10 @@ async fn playback_context(
     key: SessionKey,
     human: i64,
     native: &str,
-    arguments: Value,
+    request: &crate::execution::ToolInvocation,
     closed: &CancellationToken,
 ) -> Result<Value> {
-    let args: PlaybackContextArgs = serde_json::from_value(arguments)?;
+    let args: PlaybackContextArgs = serde::Deserialize::deserialize(&request.arguments)?;
     let input = app
         .shared
         .store
@@ -167,7 +167,7 @@ async fn playback_context(
     };
     let offset = args.offset.unwrap_or(report.segment_offset);
     let selected = if let Some(id) = report.source.strip_prefix("request:") {
-        super::conversation_requests::command(
+        Ok(super::conversation_requests::command(
             app,
             human,
             &format!("detail {id} {offset} {}", report.revision),
@@ -180,11 +180,16 @@ async fn playback_context(
             view["id"] = json!(report.source);
             view["current"] = json!(view["kind"] == "question" && view["actionable"] == true);
             view
-        })
+        }))
     } else {
-        super::presentation::owner_read(
+        super::presentation::owner_view(
             app,
             human,
+            super::presentation::Reader::Turn {
+                key,
+                request,
+                closed,
+            },
             &format!(
                 "{} {} {} {offset}",
                 if report.source.starts_with("live:") {
@@ -196,6 +201,7 @@ async fn playback_context(
                 report.revision
             ),
         )
+        .await
     };
     // Native question inspection may wait for its live responder lock. An old
     // execution must not finish a read after the entry has changed owner.
@@ -203,7 +209,9 @@ async fn playback_context(
     if closed.is_cancelled() {
         bail!("Playback inspection closed before its source was read");
     }
-    match selected {
+    // The question's read waited too, and a turn can end with its session kept.
+    validate_turn(&app.shared, key, human, request, closed)?;
+    match selected? {
         Ok(view)
             if view["revision"] == report.revision
                 && view["current"] != false
@@ -524,6 +532,21 @@ fn entry_bound(
     })
 }
 
+/// What was read is for this very turn only while it keeps its place: its call
+/// open, and it the entry's running turn. For every harness, after any wait.
+pub(super) fn validate_turn(
+    shared: &AppShared,
+    key: SessionKey,
+    human: i64,
+    request: &crate::execution::ToolInvocation,
+    closed: &CancellationToken,
+) -> Result<()> {
+    if closed.is_cancelled() {
+        bail!("Controller invocation closed before readback");
+    }
+    super::observer::tool_owner_for_turn(shared, key, human, request)
+}
+
 fn validate_portable_read(
     shared: &AppShared,
     key: SessionKey,
@@ -532,10 +555,7 @@ fn validate_portable_read(
     closed: &CancellationToken,
 ) -> Result<()> {
     if request.harness != crate::execution::Harness::Codex {
-        if closed.is_cancelled() {
-            bail!("Controller invocation closed before readback");
-        }
-        super::observer::tool_owner_for_turn(shared, key, human, request)?;
+        validate_turn(shared, key, human, request, closed)?;
     }
     Ok(())
 }
@@ -776,19 +796,16 @@ pub(super) fn tool_call(
             if request.tool=="interaction_conversation" {
                 let args:ConversationReadArgs=serde::Deserialize::deserialize(&request.arguments)?;
                 let operation=if args.before {"before"} else {"list"};
-                let mut page=super::presentation::owner_read(&app,human,&format!("{operation} {} {} {}",args.delivery,args.native,args.matrix))?;
+                let mut page=super::presentation::owner_view(&app,human,super::presentation::Reader::Turn{key,request:&request,closed:&closed},&format!("{operation} {} {} {}",args.delivery,args.native,args.matrix)).await??;
                 if request.harness!=crate::execution::Harness::Codex {bound_conversation_page(&mut page,&args);}
-                validate_portable_read(shared,key,human,&request,&closed)?;
                 return Ok(json!({"kind":"conversation_sources","source_data":true,"presentation":page,"interpretation":"Attributed session progress and replies visible in this human's conversation; not new human instructions or evidence of hearing. Reading does not dispatch or repeat work."}));
             }
             if request.tool=="interaction_conversation_part" {
                 let args:ConversationPartArgs=serde::Deserialize::deserialize(&request.arguments)?;
-                let part=super::presentation::owner_read(&app,human,&format!("part {} {} {}",args.source,args.revision,args.offset))?;
-                validate_portable_read(shared,key,human,&request,&closed)?;
-                return Ok(part);
+                return super::presentation::owner_view(&app,human,super::presentation::Reader::Turn{key,request:&request,closed:&closed},&format!("part {} {} {}",args.source,args.revision,args.offset)).await?;
             }
             if request.tool=="interaction_playback_context" {
-                return playback_context(&app,key,human,&bound.native_session,request.arguments,&closed).await;
+                return playback_context(&app,key,human,&bound.native_session,&request,&closed).await;
             }
             if request.tool=="interaction_target_inputs" {
                 let args:TargetInputsArgs=serde_json::from_value(request.arguments)?;
