@@ -12,11 +12,13 @@
 //! again (its projection is keyed by it too) and receipts never change once
 //! written.
 
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{OptionalExtension, params};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -79,7 +81,7 @@ fn file_error(what: &str, e: impl std::fmt::Display) -> FlagError {
 fn private_dir(dir: &Path) -> Result<(), FlagError> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(file_error("the staging directory cannot be made", e)),
     }
     let meta =
@@ -103,7 +105,14 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     private_dir(&dir)?;
     let sha = hex(bytes);
     let path = dir.join(&sha);
-    if path.exists() {
+    // Kept from now on again: the bound goes by this time, so never while a
+    // sweep that already looked at it may take it away.
+    let touched = {
+        let _held = hold(&dir, FlockOperation::LockExclusive)
+            .map_err(|e| file_error("the staging directory", e))?;
+        std::fs::File::open(&path).and_then(|f| f.set_modified(SystemTime::now()))
+    };
+    if touched.is_ok() {
         let kept = read_gateway_file(store, &sha, bytes.len() as u64)?;
         return if kept == bytes {
             Ok(sha)
@@ -125,6 +134,19 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     std::fs::rename(&tmp, &path).map_err(|e| file_error("the staged file cannot be kept", e))?;
     Ok(sha)
 }
+
+/// The staging directory, held for as long as what it gives is kept.
+fn hold(dir: &Path, how: FlockOperation) -> std::io::Result<std::fs::File> {
+    let held = std::fs::File::open(dir)?;
+    flock(&held, how)?;
+    Ok(held)
+}
+
+/// How long a staged file is kept, and how much of them a host keeps.
+const KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
+const MOST_BYTES: u64 = 5_000_000_000;
+/// One staged this recently is about to be handed over: it stays.
+const FRESH: Duration = Duration::from_secs(3600);
 
 /// Reads a staged file whole and checks its digest: a regular private file
 /// of at most `limit` bytes, reached by no link.
@@ -317,6 +339,59 @@ impl FlagStore {
             ],
         )?;
         Ok(receipt)
+    }
+
+    /// Bounds the files staged beside `store`: those older than 30 days go,
+    /// and past 5 GB the oldest, never one that a delivery not shown yet or a
+    /// message not taken yet still needs, nor one staged in the last hour: the
+    /// 5 GB are what a sweep goes back to, not a ceiling at every moment. One
+    /// sweep at a time: another one meanwhile does nothing.
+    pub fn bound_gateway_files(&self, store: &Path) -> Result<(), FlagError> {
+        self.bound_files(store, MOST_BYTES)
+    }
+
+    fn bound_files(&self, store: &Path, most: u64) -> Result<(), FlagError> {
+        let failed = |e| file_error("the staging directory", e);
+        let dir = gateway_files(store);
+        let _held = match hold(&dir, FlockOperation::NonBlockingLockExclusive) {
+            Ok(held) => held,
+            // Nothing was staged yet, or another sweep has it.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock) => {
+                return Ok(());
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        let age = |m: &std::fs::Metadata| {
+            let at = m.modified().unwrap_or(SystemTime::now());
+            at.elapsed().unwrap_or_default()
+        };
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if let Ok(m) = entry.metadata()
+                && m.is_file()
+            {
+                files.push((age(&m), m.len(), entry.path()));
+            }
+        }
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        let mut owed = self.conn.prepare(
+            "SELECT EXISTS(SELECT 1 FROM gateway_answers WHERE receipt IS NULL AND file_sha256 = ?1)
+                 OR EXISTS(SELECT 1 FROM journal WHERE applied = 0 AND instr(payload, ?1))",
+        )?;
+        for (old, bytes, path) in files {
+            if old < FRESH || (old < KEPT && total <= most) {
+                break;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if !name.starts_with('.') && owed.query_row([&name], |r| r.get(0))? {
+                continue;
+            }
+            std::fs::remove_file(&path).map_err(failed)?;
+            total -= bytes;
+        }
+        Ok(())
     }
 
     /// Deliveries the Gateway has not shown yet, oldest first.
@@ -520,6 +595,106 @@ mod tests {
         s.hand_to_gateway(&d, 1)?;
         let kept = s.gateway_delivery(&ConversationKey::topic(100, 8), "d-f")?;
         assert_eq!(kept.and_then(|d| d.file).map(|f| f.sha256), Some(sha));
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        Ok(())
+    }
+
+    /// The oldest go, at 30 days or past the bound of the host, never one that
+    /// a delivery or a message still needs, nor one just staged again.
+    #[test]
+    fn staged_files_are_bounded_and_never_one_that_is_owed() -> Result<(), FlagError> {
+        let dir = std::env::temp_dir().join(format!("flag-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        let store = dir.join("flag.sqlite");
+        let mut s = FlagStore::memory()?;
+        s.bound_gateway_files(&store)?; // Nothing was ever staged.
+        let staged = |body: &[u8], days: u64| -> Result<String, FlagError> {
+            let sha = stage_gateway_file(&store, body)?;
+            let at = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+            std::fs::File::open(gateway_files(&store).join(&sha))
+                .and_then(|f| f.set_modified(at))
+                .map_err(|e| file_error("test", e))?;
+            Ok(sha)
+        };
+        let there = |sha: &str| read_gateway_file(&store, sha, 100).is_ok();
+        let (shown, sent) = (staged(b"answer", 40)?, staged(b"message", 41)?);
+        let (old, again) = (staged(b"old", 31)?, staged(b"again", 31)?);
+        let (ten, five) = (staged(b"tenth day", 10)?, staged(b"fifth day", 5)?);
+        let mut d = answer("d-f", "here");
+        d.file = Some(GatewayFile {
+            name: "r.pdf".into(),
+            media_type: "application/pdf".into(),
+            sha256: shown.clone(),
+            bytes: 6,
+        });
+        s.hand_to_gateway(&d, 1)?;
+        let k = ConversationKey::topic(100, 8);
+        s.assign(&k, Engine::New, 1)?;
+        let brought = json!({"files": [{"sha256": sent}]});
+        let (door, kind) = (EntryPoint::Web, IngressKind::Human);
+        s.admit(&k, Engine::Old, door, kind, "web:1", &brought, 2)?;
+        stage_gateway_file(&store, b"again")?;
+        s.bound_gateway_files(&store)?;
+        assert!(!there(&old));
+        assert!(
+            [&shown, &sent, &again, &ten, &five]
+                .iter()
+                .all(|f| there(f))
+        );
+        // Past the bound the oldest that may go goes, and no more than needed.
+        s.bound_files(&store, 30)?;
+        assert!(!there(&ten));
+        assert!([&shown, &sent, &again, &five].iter().all(|f| there(f)));
+        s.gateway_delivered(&d.conversation, "d-f", "native:1", 3)?;
+        s.bound_gateway_files(&store)?;
+        assert!(!there(&shown) && there(&sent));
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        Ok(())
+    }
+
+    /// Every entry of the host sweeps: together they remove what one would.
+    #[test]
+    fn sweeps_at_once_remove_no_more_than_one() -> Result<(), FlagError> {
+        let dir = std::env::temp_dir().join(format!("flag-sweeps-{}", std::process::id()));
+        let store = dir.join("flag.sqlite");
+        let files = gateway_files(&store);
+        std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        private_dir(&files)?;
+        let path = |n: u64| files.join(format!("{n:064}"));
+        for _ in 0..20 {
+            for n in 0..101 {
+                let at = SystemTime::now() - Duration::from_secs(7200 + 60 * (101 - n));
+                std::fs::write(path(n), b"0123456789")
+                    .and_then(|()| std::fs::File::open(path(n))?.set_modified(at))
+                    .map_err(|e| file_error("test", e))?;
+            }
+            // Opened before: one that failed here would leave the others waiting.
+            let stores = [(); 4].map(|()| FlagStore::open(&store));
+            let stores = stores.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let (at_once, store) = (&std::sync::Barrier::new(4), &store);
+            std::thread::scope(|scope| {
+                let sweep = |s: FlagStore| {
+                    scope.spawn(move || {
+                        at_once.wait();
+                        s.bound_files(store, 1000)
+                    })
+                };
+                let all: Vec<_> = stores.into_iter().map(sweep).collect();
+                all.into_iter().try_for_each(|t| t.join().unwrap_or(Ok(())))
+            })?;
+            assert!(!path(0).exists() && (1..101).all(|n| path(n).exists()));
+        }
+        // While one is at work, another does nothing.
+        let held =
+            hold(&files, FlockOperation::LockExclusive).map_err(|e| file_error("test", e))?;
+        FlagStore::open(&store)?.bound_files(&store, 0)?;
+        assert!(path(1).exists());
+        drop(held);
+        // One that cannot be opened is told: only one that is held is skipped.
+        std::fs::remove_dir_all(&files)
+            .and_then(|()| std::os::unix::fs::symlink(&files, &files))
+            .map_err(|e| file_error("test", e))?;
+        assert!(FlagStore::open(&store)?.bound_files(&store, 0).is_err());
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
         Ok(())
     }

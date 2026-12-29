@@ -1720,11 +1720,13 @@ impl SubscriptionLimit {
 
     pub(crate) fn message_for(&self, harness: &str) -> String {
         let window = match self.window.as_deref() {
-            Some("five_hour") => "5-hour usage limit",
-            Some("seven_day" | "seven_day_opus" | "seven_day_sonnet") => "weekly usage limit",
-            _ => "usage limit",
+            Some("five_hour") => "its 5-hour usage limit",
+            Some("seven_day" | "seven_day_opus" | "seven_day_sonnet") => "its weekly usage limit",
+            Some(_) => "its usage limit",
+            // Not named: it may be no limit of the plan (the seat proxy's own cap).
+            None => "a limit",
         };
-        let mut message = format!("{harness} reached its {window}. Your message is saved.");
+        let mut message = format!("{harness} reached {window}. Your message is saved.");
         if let Some(reset) = self
             .resets_at
             .and_then(|time| chrono::DateTime::from_timestamp(time, 0))

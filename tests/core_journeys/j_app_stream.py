@@ -76,9 +76,26 @@ S22. what a turn says while it runs is in the app while it runs, after the
      message it works on, which still waits; an answer with the same words, a
      message of its own in Telegram, is not there twice, nor after a restart.
 
-usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>
+S23. a delivery that a person settles by hand (#1861): the running writer ends
+     the wait of its message and says who ended it, never a receipt of
+     Telegram; one sent again ends by its own; a restart changes nothing.
+S24. files, both ways: named with type, size and digest, and read by the event
+     that names them, once their message is long settled too; not with another
+     digest, by another event, nor for another person; gone, only the name and
+     the size are left. The note of it for the model is not in the message.
+S25. an answer over the 4000 characters: its row keeps its size and says how
+     long the whole is, and the whole is read by its event.
+S27. the same asked in the app with this topic selected: exactly the answer,
+     before the Gateway shows it, whatever words it repeats.
+S26. (only with the earlier release's programs) a store where that column is:
+     the earlier entry and the Gateway write and read on, the Gateway exports a
+     topic, and this release goes on after them.
+
+usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
+With the earlier programs, only S26.
 (daimon-engine-flag is taken from beside daimon-entry)
 """
+import hashlib
 import json
 import pathlib
 import shutil
@@ -379,6 +396,159 @@ def unbound():
         time.sleep(3)
         assert g.rows() == [], g.rows()
         assert [e for e in g.stream() if e['session_id'] == g.moved] == []
+
+
+def settled_by_hand():
+    with Gateway() as g, late_rig(app_stream={'store': str(g.db)}) as x:
+        for how, text, reply in (('arrived', 'First', 'Perdido uno'), ('send_again', 'Second', 'Perdido dos')):
+            x.bot.drop_when = lambda body, reply=reply: reply in body.get('text', '')
+            x.say(f'{text} [fixture:reply={reply}]')
+            lost = wait('the answer uncertain', lambda reply=reply: [
+                d for d in x.observe()['deliveries'] if d['state']['state'] == 'uncertain' and reply in d['text']], 60)[0]
+            x.bot.drop_when = None
+            events = g.until('its message', lambda m, text=text: text in said(m))
+            assert user(g.thread(events), text).get('receipt') != 'done', events
+            code, out = operator(x, 'deliveries')
+            revision = next(d for d in json.loads(out)['uncertain'] if d['id'] == lost['id'])['revision']
+            code, out = operator(x, 'deliveries', '--resolve', lost['id'], '--revision', revision,
+                                 '--as', how, '--reason', 'looked in the topic')
+            assert code == 0, out
+            events = g.until('the end of its message', lambda m, text=text: user(g.thread(m), text).get('receipt') == 'done')
+        assert len([e for e in events if e['kind'] == 'reply' and 'Perdido' in e['text']]) == 2, kinds(events)
+        assert not any(i['pending'] for i in g.thread(events) if i['role'] == 'user'), g.thread(events)
+        # Only the one that Telegram acknowledged has its receipt; the other says who ended it.
+        ended = [e['doc'].get('by_hand') for e in events if (e['doc'] or {}).get('published')]
+        receipts = [bool(o['receipts']['publication']) for o in x.observe()['originals']]
+        assert (ended, receipts) == (['settled', None], [False, True]), (ended, receipts)
+        x.restart()
+        time.sleep(3)
+        assert g.mine() == events, kinds(g.mine())
+
+
+def files_both_ways():
+    body = b'%PDF of the person'
+    with Gateway() as g, rig(g) as x:
+        g.provider.receiver['engine_flag'] = {'store': str(x.root / 'flag.sqlite')}
+        x.bot.files['up'] = body
+        document = {'file_id': 'up', 'file_size': len(body), 'file_name': 'plano ñ.pdf', 'mime_type': 'application/pdf'}
+        x.say(document=document, caption='Look [fixture:file=modelo ñ.glb]')
+        events = g.until('the turn', done(1))
+        named = [(e, f) for e in events for f in (e['doc'] or {}).get('files', [])]
+        want = [('original', 'plano ñ.pdf', 'application/pdf', body),
+                ('reply', 'modelo ñ.glb', 'application/octet-stream', 'modelo ñ.glb'.encode())]
+        assert [(e['kind'], f) for e, f in named] == [
+            (kind, {'name': name, 'media_type': media, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+            for kind, name, media, data in want], named
+        # What the model is told of the file is not for the person, who sees it listed.
+        assert named[0][0]['text'] == 'Look [fixture:file=modelo ñ.glb]', named[0][0]
+        assert '[Gateway kept the Telegram document' in x.observe()['originals'][0]['text']
+
+        def read(event, sha):
+            return g.client.get(f"/api/gateway/v1/stream/{event['seq']}/files/{sha}", headers=g.headers)
+        for (event, ref), (*_, data) in zip(named, want):
+            got = read(event, ref['sha256'])
+            assert (got.status_code, got.content) == (200, data), got
+        (one, up), (_, down) = named
+        assert read(one, down['sha256']).status_code == 404, 'by an event that does not name it'
+        with closing(sqlite3.connect(g.db)) as db, db:
+            db.execute('UPDATE integrator_stream SET human_id=101 WHERE seq=?', (one['seq'],))
+        assert read(one, up['sha256']).status_code == 404, "another person's"
+        (x.root / 'flag.sqlite.files' / down['sha256']).unlink()
+        assert read(named[1][0], down['sha256']).status_code == 410
+        assert down in next(e for e in g.mine() if e['seq'] == named[1][0]['seq'])['doc']['files']
+
+
+LONG = 'ñandú y más ' * 340  # 4080 characters: one message of Telegram, over the stream's bound.
+
+
+def long_answer(g, x, count=1):
+    x.say(f'Tell me all {count} [fixture:reply={LONG}]')
+    events = g.until('the long answer', done(count))
+    return [e for e in events if e['kind'] == 'reply'][-1]
+
+
+def whole(g, event):
+    got = g.client.get(f"/api/gateway/v1/stream/{event['seq']}/text", headers=g.headers)
+    assert got.status_code == 200, got.text
+    return got.json()['text']
+
+
+def cut_answer():
+    with Gateway() as g, rig(g) as x:
+        reply = long_answer(g, x)
+        text = whole(g, reply)
+        assert len(reply['text']) == 4000 and LONG.strip() in text and text.startswith(reply['text']), len(text)
+        assert (reply['doc']['cut'], reply['doc']['chars']) == (True, len(text)) and 'whole' not in reply, reply
+        # The original has the same words: the same bound, and the same read.
+        original = next(e for e in g.mine() if e['kind'] == 'original')
+        assert original['doc']['cut'] and LONG in whole(g, original)
+        x.restart()
+        time.sleep(3)
+        assert whole(g, reply) == text
+
+
+def asked_in_the_app(g, x, reply, n):
+    """Its answer goes to the app's general; its row, and the text the core has."""
+    x.flag('admit', x.key, 'old', 'web', 'human', f'web:in-{n}', json.dumps({
+        'client_id': f'in-{n}', 'text': f'From the app [fixture:reply={reply}]', 'author': 100,
+        'return': {'surface': 'web', 'conversation': f'{CHAT}:1', 'message': f'in-{n}'}}))
+    def rows(events):
+        return [e for e in events if e['kind'] == 'reply' and e['doc']['delivery'] in ids]
+    ids = {d['id']: d['text'] for d in wait('the answer handed to the app', lambda: [
+        d for d in x.observe()['deliveries'] if d['destination']['surface'] == 'web' and d['state']['state'] == 'published'
+        and d['destination']['message'] == f'in-{n}' and d['kind'] == 'answer'])}
+    [event] = rows(g.until('its row', rows))
+    return event, ids[event['doc']['delivery']]
+
+
+ECHO = '#Topic: ' * 500 + 'FINAL'
+
+
+def cut_answer_in_the_app():
+    with Gateway() as g, rig(g) as x:
+        event, text = asked_in_the_app(g, x, ECHO, 1)
+        assert text.count('FINAL') == 1 and event['doc']['cut'], event
+        assert whole(g, event) == text, whole(g, event)[-40:]
+
+
+def beside_the_earlier_release():
+    with Gateway() as g, rig(g) as x:
+        def conflicts():
+            return (x.root / 'entry.log').read_text().count('already holds another row')
+        reply = long_answer(g, x)
+        text = whole(g, reply)
+        x.entry.kill()
+        x.entry.wait(10)
+        x.start(EARLIER / 'daimon-entry')
+        again = long_answer(g, x, 2)
+        app, app_text = asked_in_the_app(g, x, ECHO, 1)
+        x.bot.files['up'] = b'%PDF'
+        x.say(document={'file_id': 'up', 'file_size': 4, 'file_name': 'p.pdf', 'mime_type': 'application/pdf'}, caption='See')
+        noted = next(e for e in g.until('the file', done(3)) if (e['text'] or '').startswith('See'))
+        assert '[Gateway kept' in noted['text'], noted
+        told = conflicts()
+        assert again['seq'] > reply['seq'] and 'cut' not in again['doc'], again
+        before = g.mine()
+        g.j.start()
+        g.j.wait_control_socket(g.j.socket)
+        g.j.admit('Seed owned native context', topic=7)
+        wait('a row of the Gateway', lambda: [e for e in g.stream() if e['source'] == 'interaction_native_messages'
+                                              or e['source'] == 'turns'], 60)
+        g.j.stop()
+        assert g.mine() == before, kinds(g.mine())
+        out = g.j.root / 'exported.json'
+        done_ = subprocess.run([OLD, 'continuity', 'export', '--store', str(g.db), '--topic', f'{CHAT}:{THREAD}',
+                                '--out', str(out), '--floor-gb', '0'], capture_output=True, text=True, timeout=60)
+        assert done_.returncode == 0 and out.exists(), done_.stdout + done_.stderr
+        x.restart()
+        third = long_answer(g, x, 4)
+        assert noted in g.mine()
+        assert third['doc']['cut'] and whole(g, reply) == text, third
+        # What the earlier one cut is whole now too.
+        assert LONG.strip() in whole(g, again)
+        assert whole(g, app) == app_text and 'cut' not in app['doc'], app
+        # It only says that it finds the cut rows other than it writes them.
+        assert conflicts() == told == 2, (x.root / 'entry.log').read_text()
 
 
 def quota_retry():
@@ -804,6 +974,10 @@ def never_input():
 
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
+    if len(sys.argv) > 4:
+        EARLIER = pathlib.Path(sys.argv[4]).resolve()
+        run([('S26 the earlier entry and the Gateway go on where the whole text is', beside_the_earlier_release)])
+        sys.exit()
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
          ("S2 a Stop's interrupted turn reaches the stream", stopped),
          ('S3 a restart adds nothing; a later turn follows in order', restarted),
@@ -825,4 +999,8 @@ if __name__ == '__main__':
          ("S19 another topic's start in a copied directory: refused and told, nothing of before", another_topics),
          ("S20 a session of another owner: nothing written, said in health, its owner kept", another_owner),
          ('S21 what the app shows is never taken as input, by either engine', never_input),
-         ('S22 what a turn says is in the app while it runs, and once', as_it_happens)])
+         ('S22 what a turn says is in the app while it runs, and once', as_it_happens),
+         ('S23 a delivery settled by hand ends the wait of its message', settled_by_hand),
+         ('S24 a file of a message and of an answer, read by its event', files_both_ways),
+         ('S25 an answer cut in its row is read whole', cut_answer),
+         ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app)])

@@ -69,19 +69,18 @@ class Model(http.server.BaseHTTPRequestHandler):
             block, delta = tool('toolu_command', 'Bash', command='sleep 2\necho the end', run_in_background=True)
         elif who == 'sub' and s.case == 'fails':
             return self.out('application/json', b'{"type":"error","error":{"type":"invalid_request_error","message":"broken"}}', 400)
-        self.says(body, number, block, delta)
+        self.says(body, number, (block, delta))
 
-    def says(self, body, number, block, delta):
-        """The model's message of one block, streamed."""
-        stop = 'tool_use' if block['type'] == 'tool_use' else 'end_turn'
-        if block['type'] == 'tool_use':
-            block['input'] = {}
+    def says(self, body, number, *blocks):
+        """The model's message, streamed: each block with its only delta."""
+        stop = 'tool_use' if any(b['type'] == 'tool_use' for b, _ in blocks) else 'end_turn'
         events = [
             {'type': 'message_start', 'message': {
                 'id': f'msg_{number}', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [],
                 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 9, 'output_tokens': 1}}},
-            {'type': 'content_block_start', 'index': 0, 'content_block': block},
-            {'type': 'content_block_delta', 'index': 0, 'delta': delta}, {'type': 'content_block_stop', 'index': 0},
+            *[e for i, (block, delta) in enumerate(blocks) for e in (
+                {'type': 'content_block_start', 'index': i, 'content_block': {**block, **({'input': {}} if block['type'] == 'tool_use' else {})}},
+                {'type': 'content_block_delta', 'index': i, 'delta': delta}, {'type': 'content_block_stop', 'index': i})],
             {'type': 'message_delta', 'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': {'output_tokens': 5}},
             {'type': 'message_stop'}]
         self.out('text/event-stream', ''.join(f'event: {e["type"]}\ndata: {json.dumps(e)}\n\n' for e in events).encode())

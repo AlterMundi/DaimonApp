@@ -36,14 +36,19 @@ def check_reference(files):
 
 def read_file(db,ref):
     check_reference([ref])
-    directory=Path(str(db)+'.files');m=directory.lstat()
+    return read_kept(db,ref['sha256'],ref['size'],MAX_BYTES)
+
+def read_kept(store,sha256,size,most):
+    """The bytes kept beside a store under their digest, checked whole."""
+    if type(size) is not int or not 0<=size<=most:raise ValueError('Not a bounded file')
+    directory=Path(str(store)+'.files');m=directory.lstat()
     if not stat.S_ISDIR(m.st_mode) or m.st_uid!=os.getuid() or m.st_mode&0o077:raise ValueError('Private file storage required')
-    fd=os.open(directory/ref['sha256'],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    fd=os.open(directory/sha256,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     with os.fdopen(fd,'rb') as stream:
         m=os.fstat(stream.fileno())
-        if not stat.S_ISREG(m.st_mode) or m.st_uid!=os.getuid() or m.st_mode&0o077 or m.st_size!=ref['size']:raise ValueError('Original file changed')
-        data=stream.read(MAX_BYTES+1)
-    if len(data)!=ref['size'] or hashlib.sha256(data).hexdigest()!=ref['sha256']:raise ValueError('Original file checksum changed')
+        if not stat.S_ISREG(m.st_mode) or m.st_uid!=os.getuid() or m.st_mode&0o077 or m.st_size!=size:raise ValueError('Original file changed')
+        data=stream.read(most+1)
+    if len(data)!=size or hashlib.sha256(data).hexdigest()!=sha256:raise ValueError('Original file checksum changed')
     return data
 
 def retain_file(db,data,ref):

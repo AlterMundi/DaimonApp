@@ -99,7 +99,14 @@ class Live(unittest.IsolatedAsyncioTestCase):
             # Of another table or human: a change, but not of the stream.
             conn.execute('insert into integrator_stream values(3,101)');conn.commit()
             changed,(other,newest)=await after();self.assertNotEqual(other,now);self.assertEqual(newest,2)
-            look.close();await source.aclose();conn.close()
+            conn.close();await source.aclose()
+            # The store is replaced by another file: it is that one that is looked at.
+            for name in ('conversation.db-wal','conversation.db-shm'):(Path(directory)/name).unlink(missing_ok=True)
+            other=Path(directory)/'restored.db';conn=sqlite3.connect(other)
+            conn.execute('create table integrator_stream(seq integer primary key,human_id int)');conn.execute('insert into integrator_stream values(9,100)')
+            conn.commit();conn.close();before=look()[0];other.replace(db)
+            now,newest=look();self.assertNotEqual(now[0],before[0]);self.assertEqual(newest,9)
+            db.unlink();self.assertRaises(OSError,look);self.assertIsNone(look.db)
 
     async def test_existing_alert_tick_invalidates_only_subscribed_views(self):
         class Provider:

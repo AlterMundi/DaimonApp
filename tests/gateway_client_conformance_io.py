@@ -302,7 +302,7 @@ def qualify(binary, checkout):
         device = json.loads(output.read_text())
         web('use', authorization=device['authorization'], csrf=device['csrf'])
         described = web('descriptor')['body']
-        assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS | {'stream.events'}
+        assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS | {'stream.events', 'event.text'}
         assert web('receipt', id=w['id'])['body']['text'] == w['text']
         grants.revoke(enrolled['grant_id'])
         assert web('descriptor')['status'] == 401 and web('list')['status'] == 401

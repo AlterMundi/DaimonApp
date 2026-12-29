@@ -13,7 +13,8 @@
 //!
 //! With the owner's account pool (`pool.rs`, #1628) both take the
 //! session's Claude seat before each turn, and run a turn that its seat
-//! refused for quota before any work on another one.
+//! refused for quota before any work on another one. A body with no login goes
+//! through the seat proxy of the pool's host instead (`proxy.rs`).
 //!
 //! The Stop hook asks the core before every native
 //! continuation of a goal (J5/J7): the turn's outcome is written first, then
@@ -23,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod pool;
+mod proxy;
 mod sdk;
 mod transcript;
 mod trial;
@@ -272,9 +274,10 @@ impl Backend for Claude {
     fn takes_plugins(&self, _profile: &str) -> bool {
         true
     }
-    /// Claude Code's `--effort` levels (#1846).
+    /// Claude Code's `--effort` levels (#1846), and one way to pay.
     fn check_options(&self, args: &daimon_adapter_kit::Args) -> Result<(), String> {
         const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        proxy::Proxy::configured(args)?;
         match args.option("effort") {
             Some(e) if !EFFORTS.contains(&e) => {
                 Err(format!("effort {e} is not one of {}", EFFORTS.join(", ")))

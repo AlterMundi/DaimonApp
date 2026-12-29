@@ -362,6 +362,25 @@ class BrokerTest(unittest.TestCase):
                 if windows is not None:
                     self.assertEqual(told, windows)
 
+    def test_a_lease_that_asks_to_stay_neither_floats_nor_moves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            stays, floats = f"body:{uuid4()}", f"body:{uuid4()}"
+            seat = pooler.lease(slots.pool, key=stays, now=now, stay=True)["slot"]
+            at = next(a for a in slots.pool["accounts"] if a["slot"] == seat)["configurationDirectory"]
+            other = next(a["slot"] for a in slots.pool["accounts"] if a["slot"] != seat)
+            pooler.lease(slots.pool, key=floats, now=now, skip=[other])
+            pooler.record_usage(slots.pool, None, [{"window": "five_hour", "status": "allowed", "utilization": 0.9,
+                                                    "resetsAt": now + 600}], now=now, directory=at)
+            self.assertEqual(pooler.lease(slots.pool, key=stays, now=now, stay=True)["slot"], seat)
+            self.assertEqual(pooler.lease(slots.pool, key=floats, now=now)["slot"], other)
+            pooler.record_usage(slots.pool, None, [{"window": "five_hour", "status": "rejected", "utilization": 1.0,
+                                                    "resetsAt": now + 600}], now=now, directory=at)
+            refused = {"reason": pooler.FAILOVER_REFUSED, "refused": pooler.NEVER_MOVED, "resetsAt": now + 600}
+            self.assertEqual(pooler.lease(slots.pool, key=stays, now=now, stay=True, guard=True), refused)
+            self.assertEqual(pooler.lease(slots.pool, key=stays, now=now + 601, stay=True)["slot"], seat)
+
     def test_a_committed_move_survives_a_worker_crash_before_gateway_records_the_new_scope(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)

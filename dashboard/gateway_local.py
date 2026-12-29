@@ -61,7 +61,8 @@ class LocalClient:
     """Owner-local binding of Gateway client API v1: same operations and result objects as the HTTP routes, for owner-local adapters that already hold the paired owner's authority."""
 
     OPERATIONS = ("original.list", "original.submit", "original.receipt", "original.lookup",
-                  "original.trace", "original.updates", "topic.history", "stream.events")
+                  "original.trace", "original.updates", "topic.history", "stream.events",
+                  "event.text", "file.read")
 
     def __init__(self, provider):
         self.provider = provider
@@ -114,6 +115,14 @@ class LocalClient:
         if before is None and topic is None:
             return self.provider.integrator_stream(after)
         return self.provider.integrator_stream(after, before=before, topic=topic)
+
+    def text(self, seq):
+        """event.text: {schema, seq, text}, the whole text of one event of the stream."""
+        return self.provider.stream_text(seq)
+
+    def file(self, seq, sha256):
+        """file.read: (its {name, media_type, bytes, sha256}, the bytes) of one file of an event."""
+        return self.provider.stream_file(seq, sha256)
 
     def trace(self, original):
         """original.trace: the saved routing observation of one original."""
