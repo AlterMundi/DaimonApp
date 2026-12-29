@@ -608,6 +608,12 @@ class Sdk(Harness):
         self.late = float(d.get('late_result') or 0) / 1000.0
         # Replies the provider's filter stopped, as the result counts them.
         self.stops = {'safety_stops': int(d['safety_stops'])} if 'safety_stops' in d else {}
+        if d.get('refusal_retry'):
+            # As Claude Code 2.1.354 asks again after the filter stopped a reply.
+            self.emit({'type': 'system', 'subtype': 'informational', 'session_id': self.session, 'content': 'Asked again'})
+            self.emit({'type': 'user', 'parent_tool_use_id': None, 'session_id': self.session, 'uuid': str(uuid.uuid4()),
+                       'refusal_retry': True, 'refused_message_id': 'msg_refused',
+                       'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Go on'}]}})
         if d.get('ask_tool'):
             parts = [f'{p} [tool {"ran" if self.allowed() else "denied"}]' for p in parts]
         if d.get('nested'):

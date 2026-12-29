@@ -238,6 +238,9 @@ pub enum Native {
         /// What is left.
         tasks: Vec<BackgroundTask>,
     },
+    /// What the turn answers may be short of its end (#1637), whichever way it
+    /// then ends.
+    StoppedEarly(EarlyStop),
     /// The native turn ended.
     Ended(End),
     /// The turn's prompt is proven refused before any work. Where the session
@@ -2920,6 +2923,7 @@ impl<B: Backend> Driver<B> {
                     }
                 }
             }
+            Native::StoppedEarly(stopped) => self.stopped_early(&stopped),
             Native::Ended(end) => {
                 // A turn that ends leaves its hooks: what comes now would be
                 // read by nobody.
@@ -3220,12 +3224,17 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// Kept with the turn whose prompt the harness has read, until it ends.
+    fn stopped_early(&mut self, stopped: &EarlyStop) {
+        if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
+            a.stopped_early = Some(stopped.clone());
+        }
+    }
+
     fn ended(&mut self, end: &End) {
         if let End::Incomplete(stopped) = end {
             // It completed; the core is told why it is short (#1637).
-            if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
-                a.stopped_early = Some(stopped.clone());
-            }
+            self.stopped_early(stopped);
             return self.ended(&End::Completed);
         }
         self.tools.clear();

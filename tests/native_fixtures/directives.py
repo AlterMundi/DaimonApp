@@ -35,7 +35,7 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'steer_hand', 'hand_over', 'worker',
         'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'mail', 'remember', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
-        'nested', 'result_only', 'safety_stops', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
+        'nested', 'result_only', 'safety_stops', 'refusal_retry', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
         # the background wakes the session MS after the turn, for wake_slow.
         # With end_first, Claude streams a message's end before the message

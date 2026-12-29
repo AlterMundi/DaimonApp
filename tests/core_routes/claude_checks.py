@@ -372,17 +372,38 @@ def hook_stop(w):
     assert 'remember 1 earlier' in got[0], got
 
 
+FILTERED = {'reason': 'safety_stops', 'can_continue': False}
+
+
 def safety_stopped(w):
     """The provider's filter stopped a reply and Claude asked again by itself:
-    the turn completes, and the core is told. A count of zero, or none, is an
-    ordinary answer."""
+    the turn completes, and the core is told, by the count of the result or by
+    the new request alone. A count of zero, or none, is an ordinary answer."""
     w.opened()
-    told = {'reason': 'safety_stops', 'can_continue': False}
-    for n, (extra, want) in enumerate([('', None), (',safety_stops=0', None), (',safety_stops=1', told), ('', None)]):
+    for n, (extra, want) in enumerate([('', None), (',safety_stops=0', None), (',safety_stops=1', FILTERED), ('', None),
+                                       (',refusal_retry', FILTERED), ('', None)]):
         w.send(*turn(f't{n}', f'Answer [fixture:reply=The answer{extra}]'))
         out = w.wait('outcome', 10, turn=f't{n}')
         assert out and out['result']['result'] == 'completed' and texts(out['result']) == ['The answer'], out
         assert out.get('stopped_early') == want, f'{extra}: {out}'
+
+
+def safety_stopped_goal(w):
+    """With a goal the turn ends at its Stop hook, before the count: the new
+    request told it. The goal's next step is another turn."""
+    w.opened()
+    w.send(goal(1))
+    assert w.wait('goal_synced', 5)
+    w.send(*turn('t1', 'Work [fixture:late_result=400,reply=Started,refusal_retry,safety_stops=1]'))
+    out = w.wait('outcome', 10, turn='t1')
+    assert out and texts(out['result']) == ['Started'], out
+    assert not [e for e in w.seen if e.get('event') == 'continuation_request'], 'the turn did not end at its Stop hook'
+    assert out.get('stopped_early') == FILTERED, out
+    ask = w.wait('continuation_request', 5)
+    w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'refuse', 'reason': 'pending_human_original'}},
+           *turn('t2', 'Two [fixture:slow=600,reply=Second]'))
+    out = w.wait('outcome', 10, turn='t2')
+    assert out and texts(out['result']) == ['Second'] and out.get('stopped_early') is None, out
 
 
 def late_result(w):
@@ -560,6 +581,7 @@ CHECKS = [
     ('3 the final answer after an intermediate text, once', final_after_text, BOTH, {}),
     ('3 a turn that a tool hook ends stopped early', hook_stop, BOTH, {}),
     ('3 a turn with a reply the filter stopped says so', safety_stopped, BOTH, {}),
+    ('3 the same with a goal, whose turn ends before the count', safety_stopped_goal, BOTH, {}),
     ('3 a late result stays with its turn', late_result, BOTH, {}),
     ('3 a continuation owns its answer', continuation, BOTH, {}),
     ('3 a repeated init leaves the running task listed', init_keeps_background, BOTH, {}),

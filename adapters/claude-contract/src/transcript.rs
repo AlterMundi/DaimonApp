@@ -3,7 +3,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use daimon_adapter_kit::End;
+use daimon_adapter_kit::{End, Native};
 use daimon_core::model::EarlyStop;
 use serde_json::Value;
 
@@ -17,16 +17,20 @@ pub fn hook_stopped() -> End {
     })
 }
 
-/// How a turn ended whose result says success. With `safety_stops`, the
-/// provider's filter stopped a reply in it and Claude asked again by itself:
-/// what came may be a stub, and only this count tells.
-pub fn succeeded(result: &Value) -> End {
-    if result["safety_stops"].as_u64().unwrap_or(0) == 0 {
-        return End::Completed;
-    }
-    End::Incomplete(EarlyStop {
-        reason: EarlyStop::SAFETY_STOPS.into(),
-        ..EarlyStop::default()
+/// The provider's filter stopped a reply and Claude asks again by itself: what
+/// comes may be a stub. Claude says it as it asks (`refusal_retry`) and counts
+/// it in the result, which a turn that ends at its Stop hook does not wait for.
+pub fn filtered(v: &Value) -> Option<Native> {
+    let stopped = match v["type"].as_str()? {
+        "user" => v["refusal_retry"] == true && v["parent_tool_use_id"].is_null(),
+        "result" => v["safety_stops"].as_u64().is_some_and(|n| n > 0),
+        _ => false,
+    };
+    stopped.then(|| {
+        Native::StoppedEarly(EarlyStop {
+            reason: EarlyStop::SAFETY_STOPS.into(),
+            ..EarlyStop::default()
+        })
     })
 }
 

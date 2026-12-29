@@ -1410,6 +1410,7 @@ impl Sdk {
                 out.push(Native::Busy);
             }
             "user" => {
+                out.extend(transcript::filtered(v));
                 let ended =
                     transcript::tools(&v["message"]["content"], "tool_result", "tool_use_id");
                 out.extend(ended.into_iter().map(Native::ToolEnd));
@@ -1514,7 +1515,7 @@ impl Sdk {
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
                     transcript::hook_stopped()
                 } else if v["is_error"] != true && v["subtype"] == "success" {
-                    transcript::succeeded(v)
+                    End::Completed
                 } else if self.interrupting {
                     End::Interrupted
                 } else if self.limited || v["api_error_status"] == 429 {
@@ -1543,6 +1544,7 @@ impl Sdk {
                     out.extend(self.said(&v["result"]));
                 }
                 self.last.clear();
+                out.extend(transcript::filtered(v));
                 out.push(Native::Ended(end));
             }
             _ => {}
