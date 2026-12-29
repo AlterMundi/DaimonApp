@@ -1,0 +1,320 @@
+//! The HTTP binding of the API with a device grant.
+
+use std::fmt;
+use std::time::Duration;
+
+use reqwest::{Method, StatusCode, header};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::v1;
+
+/// How long one request may take.
+const DEADLINE: Duration = Duration::from_secs(20);
+/// The same for the bytes of a file, on a slow link.
+const FILE_DEADLINE: Duration = Duration::from_secs(600);
+
+/// The credential file that enrolling a device writes
+/// (`telecodex.companion-device/v1`).
+#[derive(Clone, Deserialize)]
+pub struct Device {
+    /// Where the Gateway is served, scheme and host.
+    pub origin: String,
+    /// The path it is served under.
+    pub prefix: String,
+    /// When the grant ends, in seconds since 1970.
+    pub expires: i64,
+    authorization: String,
+    csrf: String,
+}
+
+impl fmt::Debug for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Device")
+            .field("origin", &self.origin)
+            .field("prefix", &self.prefix)
+            .field("expires", &self.expires)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a call has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The access is gone: this client's view is over. On a submission it does
+    /// not say whether the original was retained.
+    #[error("access ended: {0}")]
+    AccessEnded(String),
+    /// This one is not granted; the rest of the access stands. On a submission
+    /// it does not say whether the original was retained either: the grant is
+    /// checked again after the write.
+    #[error("not granted: {0}")]
+    Denied(String),
+    /// This attempt was refused and wrote nothing. An earlier one with the same
+    /// identity may have been retained, so this does not free the identity: the
+    /// original keeps it, and other words take another.
+    #[error("attempt refused: {0}")]
+    AttemptRefused(String),
+    /// Nobody can say whether the original was retained. Read its receipt with
+    /// the same identity; never send it again with another.
+    #[error("unconfirmed: {0}")]
+    Unconfirmed(String),
+    /// The request is not valid as it is. On a submission it says nothing of an
+    /// earlier one with the same identity.
+    #[error("refused: {0}")]
+    Refused(String),
+    /// Nothing is known now; the same read may be asked again.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// One paired conversation, read and written with a device grant.
+///
+/// A call is one request: nothing is tried again and nothing goes on after it.
+/// Dropping the call ends it, so a view that ends leaves nothing behind.
+#[derive(Clone, Debug)]
+pub struct Client {
+    http: reqwest::Client,
+    base: String,
+    device: Device,
+}
+
+impl Client {
+    /// A client of the Gateway that enrolled this device.
+    pub fn new(device: Device) -> Result<Self, Error> {
+        let base = format!("{}{}", device.origin, device.prefix.trim_end_matches('/'));
+        Self::at(&base, device)
+    }
+
+    /// The same, reached at another address: a tunnel or a test. The credential
+    /// is sent to it, so it is never one that an answer or a message names.
+    pub fn at(base: &str, device: Device) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
+            .timeout(DEADLINE)
+            // The credential goes only where it was enrolled.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| Error::Unavailable(e.to_string()))?;
+        Ok(Self {
+            http,
+            base: format!("{base}/api/gateway/v1"),
+            device,
+        })
+    }
+
+    /// What this grant may use.
+    pub async fn descriptor(&self) -> Result<v1::Descriptor, Error> {
+        self.read("", &[]).await
+    }
+
+    /// `stream.events`: what came after a sequence, oldest first.
+    pub async fn stream_after(&self, after: i64) -> Result<v1::StreamPage, Error> {
+        self.read("/stream", &[("after", after.to_string())]).await
+    }
+
+    /// `stream.events`: the latest events before a sequence (0: the newest),
+    /// oldest first; only those of one topic when it is given.
+    pub async fn stream_before(
+        &self,
+        before: i64,
+        topic: Option<&v1::Topic>,
+    ) -> Result<v1::StreamPage, Error> {
+        let mut query = vec![("before", before.to_string())];
+        if let Some(topic) = topic {
+            query.push(("topic", topic.0.clone()));
+        }
+        self.read("/stream", &query).await
+    }
+
+    /// `stream.events`: only where these instructions stand now, at most
+    /// [`v1::INSTRUCTION_READ`].
+    pub async fn instructions(&self, named: &[String]) -> Result<v1::StreamInstructions, Error> {
+        self.read("/stream", &[("instructions", named.join(","))])
+            .await
+    }
+
+    /// `event.text`: the whole text of one event, which its page may cut. It is
+    /// [`Error::Refused`] when there is no such event or its whole text is not
+    /// kept.
+    pub async fn event_text(&self, seq: i64) -> Result<String, Error> {
+        let whole: v1::EventText = self.read(&format!("/stream/{seq}/text"), &[]).await?;
+        if whole.seq == seq {
+            Ok(whole.text)
+        } else {
+            Err(Error::Unavailable("the answer is of another event".into()))
+        }
+    }
+
+    /// `file.read`: the bytes of one file of an event, checked against what the
+    /// event says of it. It is [`Error::Refused`] when it is no longer kept.
+    pub async fn file(&self, seq: i64, file: &v1::StreamFile) -> Result<Vec<u8>, Error> {
+        let unread = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
+        let other = || Error::Unavailable("the file is not the one the event names".into());
+        if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Refused("the event names no digest of it".into()));
+        }
+        let mut response = self
+            .request(Method::GET, &format!("/stream/{seq}/files/{}", file.sha256))
+            .timeout(FILE_DEADLINE)
+            .send()
+            .await
+            .map_err(unread)?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(failure(
+                status,
+                serde_json::from_slice(&body).unwrap_or_default(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(more) = response.chunk().await.map_err(unread)? {
+            bytes.extend_from_slice(&more);
+            // No more of it is kept than the event says there is.
+            if bytes.len() as u64 > file.bytes {
+                return Err(other());
+            }
+        }
+        if bytes.len() as u64 == file.bytes
+            && format!("{:x}", Sha256::digest(&bytes)) == file.sha256
+        {
+            Ok(bytes)
+        } else {
+            Err(other())
+        }
+    }
+
+    /// `original.list`: the newest originals and the conversation as it is now.
+    pub async fn originals(&self) -> Result<v1::OriginalPage, Error> {
+        self.read("/originals", &[]).await
+    }
+
+    /// `original.submit`. The caller keeps the original until this answers, or
+    /// until its receipt does.
+    pub async fn submit(
+        &self,
+        original: &v1::OriginalSubmit,
+    ) -> Result<v1::OriginalSubmitted, Error> {
+        if let Some(name) = original.said_twice() {
+            return Err(Error::Refused(format!("{name} is said twice")));
+        }
+        let request = self
+            .request(Method::POST, "/originals")
+            .header("x-dashboard-csrf", &self.device.csrf)
+            .header(header::ORIGIN, &self.device.origin)
+            .json(original);
+        let submitted: v1::OriginalSubmitted = match self.answer(request).await {
+            Ok(submitted) => submitted,
+            Err(Answer::Failed(status, body)) => return Err(not_submitted(status, body)),
+            Err(Answer::Unread(detail)) => return Err(Error::Unconfirmed(detail)),
+        };
+        if *submitted.id() == original.id {
+            Ok(submitted)
+        } else {
+            Err(Error::Unconfirmed(OTHER.into()))
+        }
+    }
+
+    /// `original.receipt`: where one original stands.
+    pub async fn receipt(&self, id: &v1::OriginalId) -> Result<v1::OriginalReceipt, Error> {
+        let receipt: v1::OriginalReceipt = self.read(&format!("/originals/{}", id.0), &[]).await?;
+        of(id, &receipt.id)?;
+        Ok(receipt)
+    }
+
+    /// `original.updates`: what was said in the turn of one original.
+    pub async fn updates(&self, id: &v1::OriginalId) -> Result<v1::OriginalUpdates, Error> {
+        let updates: v1::OriginalUpdates = self
+            .read(&format!("/originals/{}/updates", id.0), &[])
+            .await?;
+        of(id, &updates.original)?;
+        Ok(updates)
+    }
+
+    async fn read<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, Error> {
+        let request = self.request(Method::GET, path).query(query);
+        self.answer(request).await.map_err(|answer| match answer {
+            Answer::Failed(status, body) => failure(status, body),
+            Answer::Unread(detail) => Error::Unavailable(detail),
+        })
+    }
+
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, format!("{}{path}", self.base))
+            .header(header::AUTHORIZATION, &self.device.authorization)
+    }
+
+    async fn answer<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, Answer> {
+        let unread = |e: reqwest::Error| Answer::Unread(e.without_url().to_string());
+        let response = request.send().await.map_err(unread)?;
+        let status = response.status();
+        if status.is_success() {
+            let body = response.bytes().await.map_err(unread)?;
+            return serde_json::from_slice(&body)
+                .map_err(|e| Answer::Unread(format!("the answer could not be read: {e}")));
+        }
+        // The status is known by now, also when its body cannot be read.
+        let body = response.bytes().await.unwrap_or_default();
+        let body = serde_json::from_slice(&body).unwrap_or_default();
+        Err(Answer::Failed(status, body))
+    }
+}
+
+/// An answer about another original than the one asked for.
+const OTHER: &str = "the answer is of another original";
+
+fn of(asked: &v1::OriginalId, answered: &v1::OriginalId) -> Result<(), Error> {
+    if asked == answered {
+        Ok(())
+    } else {
+        Err(Error::Unavailable(OTHER.into()))
+    }
+}
+
+/// An answer that is not the document asked for.
+enum Answer {
+    /// The Gateway said no.
+    Failed(StatusCode, v1::Failure),
+    /// There is none, or it could not be read.
+    Unread(String),
+}
+
+/// What a status means to a client, and what its body says.
+fn failure(status: StatusCode, body: v1::Failure) -> Error {
+    let detail = match body.detail {
+        Value::Null => status.to_string(),
+        Value::String(words) => words,
+        fields => fields.to_string(),
+    };
+    match status {
+        StatusCode::UNAUTHORIZED => Error::AccessEnded(detail),
+        StatusCode::FORBIDDEN => Error::Denied(detail),
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => Error::Unavailable(detail),
+        status if status.is_client_error() => Error::Refused(detail),
+        _ => Error::Unavailable(detail),
+    }
+}
+
+/// The same for a submission: what does not say that nothing was written is
+/// unconfirmed.
+fn not_submitted(status: StatusCode, body: v1::Failure) -> Error {
+    let wrote_nothing = body.submission_attempted == Some(false);
+    let doubt = body.code.is_some() && !wrote_nothing;
+    let reason = body.reason.clone();
+    match failure(status, body) {
+        ended @ (Error::AccessEnded(_) | Error::Denied(_)) => ended,
+        Error::Refused(detail) if wrote_nothing => Error::AttemptRefused(reason.unwrap_or(detail)),
+        refused @ Error::Refused(_) if status == StatusCode::BAD_REQUEST && !doubt => refused,
+        Error::Refused(detail) | Error::Unavailable(detail) => Error::Unconfirmed(detail),
+        other => other,
+    }
+}

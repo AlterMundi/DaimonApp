@@ -330,6 +330,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-client"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "daimon-conformance"
 version = "0.1.0"
 dependencies = [

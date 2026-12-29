@@ -1,0 +1,277 @@
+//! What the client makes of answers that the conformance test cannot force.
+
+use daimon_client::{Client, Device, Error, v1};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// A server that gives one answer to its only request, and that request.
+async fn served(answer: String) -> (Client, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut asked = String::new();
+        while !whole(&asked) {
+            let mut read = vec![0; 65536];
+            let size = stream.read(&mut read).await.unwrap();
+            assert_ne!(size, 0, "{asked}");
+            asked.push_str(std::str::from_utf8(&read[..size]).unwrap());
+        }
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        asked
+    });
+    (Client::at(&base, device()).unwrap(), asked)
+}
+
+/// Whether a request is here with all of its body.
+fn whole(request: &str) -> bool {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().unwrap())
+    });
+    body.len() >= length.unwrap_or(0)
+}
+
+fn device() -> Device {
+    serde_json::from_value(
+        json!({"schema": "telecodex.companion-device/v1", "origin": "https://example.test",
+        "prefix": "/sessions", "authorization": "Companion fixture-token", "csrf": "fixture-csrf",
+        "expires": 1, "grant_id": "0"}),
+    )
+    .unwrap()
+}
+
+fn http(status: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn original() -> v1::OriginalSubmit {
+    v1::OriginalSubmit {
+        binding: v1::Binding("b".repeat(64)),
+        id: v1::OriginalId("12345678-1234-4234-8234-123456789012".into()),
+        text: "Hello".into(),
+        client: None,
+        more: serde_json::Map::new(),
+    }
+}
+
+/// A receipt of [`original`], as the Gateway gives it.
+fn receipt() -> serde_json::Value {
+    json!({"schema": "telecodex.conversation-input/v1", "id": original().id, "text": "Hello",
+        "phase": "accepted", "local_turn": null, "new_input": true, "instructions": {}})
+}
+
+#[tokio::test]
+async fn a_submission_without_an_answer_is_unconfirmed() {
+    for answer in [
+        String::new(),
+        http("200 OK", "{\"half\":"),
+        http("503 Service Unavailable", r#"{"detail":"Unconfirmed"}"#),
+        http("502 Bad Gateway", "<html>"),
+        // It says no, and not that it wrote nothing.
+        http(
+            "409 Conflict",
+            r#"{"detail":"Why","code":"not_submitted","submission_attempted":true}"#,
+        ),
+        http("409 Conflict", r#"{"detail":"Why","code":"not_submitted"}"#),
+        http("409 Conflict", "{"),
+        // The answer is of another original.
+        http("200 OK", &{
+            let mut other = receipt();
+            other["id"] = json!("87654321-1234-4234-8234-123456789012");
+            other.to_string()
+        }),
+    ] {
+        let (client, asked) = served(answer.clone()).await;
+        let error = client.submit(&original()).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Unconfirmed(_)),
+            "{answer:?}: {error}"
+        );
+        let asked = asked.await.unwrap().to_lowercase();
+        assert!(asked.starts_with("post /api/gateway/v1/originals "));
+        assert!(asked.contains("x-dashboard-csrf: fixture-csrf"));
+        assert!(asked.contains("origin: https://example.test"));
+    }
+}
+
+#[tokio::test]
+async fn an_original_is_retained_by_either_engine() {
+    let mut unread = receipt();
+    unread.as_object_mut().unwrap().remove("instructions");
+    for answer in [receipt(), unread] {
+        let named = answer.get("instructions").is_some();
+        let (client, _asked) = served(http("200 OK", &answer.to_string())).await;
+        let v1::OriginalSubmitted::Receipt(told) = client.submit(&original()).await.unwrap() else {
+            panic!("{answer}")
+        };
+        // Where its instructions stand could not be read: that is not none.
+        assert_eq!(told.instructions.is_some(), named);
+    }
+    let journaled = json!({"id": original().id, "binding": "b".repeat(64), "phase": "journaled",
+        "entry_binding": [100]});
+    let (client, _asked) = served(http("200 OK", &journaled.to_string())).await;
+    let told = client.submit(&original()).await.unwrap();
+    assert!(matches!(&told, v1::OriginalSubmitted::Journaled(_)));
+    assert_eq!(serde_json::to_value(&told).unwrap(), journaled);
+}
+
+#[tokio::test]
+async fn a_refused_attempt_is_told_as_that() {
+    let body =
+        r#"{"detail":"Why","code":"not_submitted","reason":"R","submission_attempted":false}"#;
+    let (client, _asked) = served(http("409 Conflict", body)).await;
+    let error = client.submit(&original()).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::AttemptRefused(reason) if reason == "R"),
+        "{error}"
+    );
+}
+
+/// What this contract does not describe is sent too: it selects a destination
+/// or attaches a file.
+#[tokio::test]
+async fn a_submission_is_sent_whole() {
+    let given = json!({"binding": "b".repeat(64), "id": original().id, "text": "Hello",
+        "target": "claude", "files": [{"id": "f", "name": "a.txt"}], "reply": {"kind": "topic"},
+        "client": {"surface": "holodeck"}});
+    let read: v1::OriginalSubmit = serde_json::from_value(given.clone()).unwrap();
+    let (client, asked) = served(http("200 OK", &receipt().to_string())).await;
+    client.submit(&read).await.unwrap();
+    let asked = asked.await.unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_str(asked.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(sent, given);
+}
+
+/// A field said twice would be retained with either value.
+#[tokio::test]
+async fn a_submission_that_says_a_field_twice_is_not_sent() {
+    for name in ["binding", "id", "text", "client"] {
+        let mut twice = original();
+        twice.more.insert(name.into(), json!("Another"));
+        let (client, asked) = served(http("200 OK", &receipt().to_string())).await;
+        let error = client.submit(&twice).await.unwrap_err();
+        assert!(matches!(error, Error::Refused(_)), "{name}: {error}");
+        assert!(!asked.is_finished(), "{name}");
+        asked.abort();
+        assert!(asked.await.unwrap_err().is_cancelled(), "{name} was sent");
+    }
+}
+
+#[tokio::test]
+async fn an_ended_access_is_known_by_its_status() {
+    let cut = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 90\r\nconnection: close\r\n\r\n{";
+    let (client, _asked) = served(cut.into()).await;
+    let error = client.stream_after(0).await.unwrap_err();
+    assert!(matches!(error, Error::AccessEnded(_)), "{error}");
+    let (client, _asked) = served(cut.into()).await;
+    let error = client.submit(&original()).await.unwrap_err();
+    assert!(matches!(error, Error::AccessEnded(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_receipt_of_another_original_is_not_taken() {
+    let other = v1::OriginalId("87654321-1234-4234-8234-123456789012".into());
+    let (client, _asked) = served(http("200 OK", &receipt().to_string())).await;
+    let error = client.receipt(&other).await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_read_tells_an_ended_access_from_the_rest() {
+    let body = r#"{"detail":"Why"}"#;
+    let read = async |status: &str| {
+        let (client, _asked) = served(http(status, body)).await;
+        client.stream_after(0).await.unwrap_err()
+    };
+    assert!(matches!(
+        read("401 Unauthorized").await,
+        Error::AccessEnded(_)
+    ));
+    assert!(matches!(read("403 Forbidden").await, Error::Denied(_)));
+    assert!(matches!(read("400 Bad Request").await, Error::Refused(_)));
+    // The credential does not follow a redirect.
+    assert!(matches!(read("302 Found").await, Error::Unavailable(_)));
+    assert!(matches!(
+        read("500 Internal Server Error").await,
+        Error::Unavailable(_)
+    ));
+}
+
+#[tokio::test]
+async fn what_a_later_gateway_adds_is_passed_over() {
+    let page = json!({"schema": "daimon.gateway-stream/v1", "after": 7, "more": false, "new": 1,
+        "instructions": {"i": {"status": "a_new_word", "local_turn": null, "new": 1}},
+        "items": [{"seq": 7, "topic": null, "session_id": null, "kind": "a_new_kind", "source": "s",
+            "key": "k", "at": "", "text": null, "doc": {"files": []}, "new": 1}]});
+    let (client, _asked) = served(http("200 OK", &page.to_string())).await;
+    let page = client.stream_after(6).await.unwrap();
+    assert_eq!(page.items[0].kind, "a_new_kind");
+    assert_eq!(page.instructions.unwrap().0["i"].status.known(), None);
+}
+
+#[tokio::test]
+async fn a_file_is_the_one_its_event_names() {
+    let event = |files: serde_json::Value| -> v1::StreamEvent {
+        serde_json::from_value(json!({"seq": 7, "topic": null, "session_id": null,
+            "kind": "original", "source": "s", "key": "k", "at": "", "text": null,
+            "doc": {"files": files, "cut": true}}))
+        .unwrap()
+    };
+    let hello = json!({"name": "a.txt", "media_type": "text/plain", "bytes": 5,
+        "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"});
+    // One that is said in another way does not take the event with it.
+    let event = event(json!([{"name": "?"}, hello]));
+    let [file] = &event.files()[..] else {
+        panic!("{:?}", event.files())
+    };
+    assert!(event.cut());
+    let (client, asked) = served(http("200 OK", "hello")).await;
+    assert_eq!(client.file(7, file).await.unwrap(), b"hello");
+    let asked = asked.await.unwrap();
+    let path = format!("/api/gateway/v1/stream/7/files/{}", file.sha256);
+    assert!(asked.starts_with(&format!("GET {path} ")), "{asked}");
+    for body in ["hallo", "hell", "hello, and more"] {
+        let (client, _asked) = served(http("200 OK", body)).await;
+        let error = client.file(7, file).await.unwrap_err();
+        assert!(matches!(error, Error::Unavailable(_)), "{body}: {error}");
+    }
+    let (client, _asked) = served(http("410 Gone", r#"{"detail":"No longer kept"}"#)).await;
+    let error = client.file(7, file).await.unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error}");
+    // What an event says is no path of its own.
+    let elsewhere = v1::StreamFile {
+        sha256: "../../originals".into(),
+        ..file.clone()
+    };
+    let (client, asked) = served(http("200 OK", "hello")).await;
+    let error = client.file(7, &elsewhere).await.unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error}");
+    asked.abort();
+    assert!(asked.await.unwrap_err().is_cancelled(), "it was sent");
+}
+
+#[tokio::test]
+async fn a_whole_text_is_of_the_event_asked_for() {
+    let body = json!({"schema": "daimon.gateway-stream/v1", "seq": 7, "text": "All"}).to_string();
+    let (client, _asked) = served(http("200 OK", &body)).await;
+    assert_eq!(client.event_text(7).await.unwrap(), "All");
+    let (client, _asked) = served(http("200 OK", &body)).await;
+    let error = client.event_text(8).await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+}
+
+#[test]
+fn the_credential_is_not_shown() {
+    let shown = format!("{:?}", Client::new(device()).unwrap());
+    assert!(shown.contains("example.test") && !shown.contains("fixture-"));
+}

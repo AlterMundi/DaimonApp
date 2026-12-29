@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Gateway client API v1 conformance: web, Holodeck and TeleDaimon against one Gateway.
+"""Gateway client API v1 conformance: web, Rust, Holodeck and TeleDaimon against one Gateway.
 
 One real Gateway (the release binary named daimon-gateway) runs with the
 fixture native peer and the fake Telegram Bot API in external TeleDaimon mode.
-Its three clients use their own bindings of the same operations:
+Its four clients use their own bindings of the same operations:
 
 - web: dashboard/web/gateway-client.js under node, making real loopback HTTP
   requests to the Sessions dashboard app with the owner's dashboard session;
+- Rust: crates/daimon-client, driven by its example of the same name, over the
+  same HTTP with a device grant;
 - Holodeck: NativeBridge from a pinned checkout of the public Holodeck
   repository, driven through LocalClient on the same Gateway's provider;
 - TeleDaimon: the same release binary named teledaimon, polling the fake Bot
@@ -14,7 +16,9 @@ Its three clients use their own bindings of the same operations:
 
 All identities, peers and output are synthetic; zero model calls.
 
-Usage: gateway_client_conformance_io.py BINARY [--holodeck CHECKOUT]
+Usage: gateway_client_conformance_io.py BINARY --client EXAMPLE --flag ENGINE_FLAG [--holodeck CHECKOUT]
+EXAMPLE: cargo build -p daimon-client --example gateway_client_conformance
+ENGINE_FLAG: cargo build -p daimon-engine-flag
 The Holodeck checkout defaults to $HOLODECK_CHECKOUT, then ./.holodeck.
 """
 from contextlib import closing
@@ -32,8 +36,11 @@ import threading
 import time
 import uuid
 
+import jsonschema
+
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
+sys.path[:0] = [str(ROOT), str(ROOT / 'tests' / 'core_journeys')]
 from topic_projection_io import GATEWAY_CLIENT, OwnerSocketObserver, Projected
 
 # Holodeck main whose integrations/native_bridge.py is a Gateway client v1
@@ -96,13 +103,12 @@ class Conformance(Projected):
                 return json.loads(stream.readline())
 
 
-class Web:
-    """node running the served web adapter against the loopback dashboard."""
+class Driver:
+    """One client in a process of its own: a JSON request and its answer per line."""
 
-    def __init__(self, base):
-        self.process = subprocess.Popen(
-            ['node', str(ROOT / 'tests' / 'gateway_client_conformance_web.js'), base, ORIGIN],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def __init__(self, *command):
+        self.process = subprocess.Popen([str(part) for part in command],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def __call__(self, op, **args):
         self.process.stdin.write(json.dumps({'op': op, 'args': args}) + '\n')
@@ -130,7 +136,7 @@ def serve(app):
     return server, thread, 'http://127.0.0.1:%d' % listener.getsockname()[1]
 
 
-def qualify(binary, checkout):
+def qualify(binary, checkout, rust):
     nb = holodeck_bridge(checkout)
     from dashboard.app import create_app
     from dashboard.companion import Grants
@@ -143,7 +149,7 @@ def qualify(binary, checkout):
     (Path(roles.name) / 'teledaimon').symlink_to(gateway.name)
     j = Conformance(str(gateway))
     j.external = True
-    server = web = None
+    server = web = client = None
     try:
         j.start()
         j.admit('Seed integrating conversation', topic=1)
@@ -155,7 +161,7 @@ def qualify(binary, checkout):
                   'companion': {'enabled': True, 'grants_dir': str(j.root / 'grants')}}
         provider = Provider(config)
         server, served, base = serve(create_app(config, provider, lambda raw, bot: int(raw)))
-        web = Web(base)
+        web = Driver('node', ROOT / 'tests' / 'gateway_client_conformance_web.js', base, ORIGIN)
 
         def originals():
             return j.row('SELECT count(*) FROM conversation_inputs')[0][0]
@@ -304,12 +310,60 @@ def qualify(binary, checkout):
         described = web('descriptor')['body']
         assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS | {'stream.events', 'event.text'}
         assert web('receipt', id=w['id'])['body']['text'] == w['text']
+
+        # The Rust client with the same grant: what it reads is what the others wrote.
+        client = Driver(rust, base, output)
+        # A field this contract does not describe reaches the Gateway, which refuses one it does not take.
+        assert client('submit', original={**w, 'id': str(uuid.uuid4()), 'unknown': 1})['error'] == 'refused'
+        assert client('descriptor')['value'] == described
+        assert client('list')['value']['binding'] == binding
+        assert [i['id'] for i in client('list')['value']['items']] == [interrupted['id'], h['id'], w['id']]
+        assert client('updates', id=w['id'])['value'] == updates
+        # The published schema describes what this Gateway served to them.
+        for definition, value in (('descriptor', described), ('originalSubmit', w), ('originalReceipt', first['body']),
+                                  ('originalReceipt', web('receipt', id=h['id'])['body']), ('originalPage', web('list')['body']),
+                                  ('originalUpdates', updates), ('streamPage', stream['body']), ('failure', refused['body'])):
+            jsonschema.validate(value, {**SCHEMA, '$ref': '#/$defs/' + definition})
+        # From its cursor it reads each event once, and nothing twice after a cut.
+        whole = client('stream_after', after=0)['value']
+        assert [i['seq'] for i in whole['items']][:len(seqs)] == seqs and whole['more'] is False
+        assert client('stream_after', after=whole['after'])['value']['items'] == []
+        newest = client('stream_before', before=0)['value']
+        assert newest['items'] == whole['items'] and newest['after'] == whole['after'] and newest['earlier'] is False
+        older = client('stream_before', before=whole['items'][-1]['seq'])['value']
+        assert older['items'] == whole['items'][:-1] and older['more'] is True
+        r = {'binding': binding, 'id': str(uuid.uuid4()), 'text': 'Original from the Rust client 🧭'}
+        sent = client('submit', original=r)['value']
+        assert sent['new_input'] is True and sent['text'] == r['text'], sent
+        j.wait(lambda: len(j.packets) == 4)
+        assert j.packets[3][1]['clientUserMessageId'] == 'conversation:' + r['id']
+        assert client('submit', original=r)['value']['new_input'] is False
+        j.reply_to('Reply to the Rust original')
+        assert [i['text'] for i in client('updates', id=r['id'])['value']['items']] == ['Reply to the Rust original']
+        assert web('receipt', id=r['id'])['body']['text'] == r['text']
+        after = client('stream_after', after=whole['after'])['value']['items']
+        assert [i['text'] for i in after if i['kind'] == 'original'] == [r['text']], after
+        assert 'Reply to the Rust original' in [i['text'] for i in after if i['kind'] == 'reply'], after
+        # One it does not have is absent.
+        assert client('instructions', named=[str(uuid.uuid4())])['value']['instructions'] == {}
+        # Each refusal says what the client may do next.
+        assert client('submit', original={**r, 'binding': 'f' * 64, 'id': str(uuid.uuid4())})['error'] == 'attempt_refused'
+        assert client('submit', original={**r, 'text': 'Other bytes'})['error'] == 'unconfirmed'
+        assert client('receipt', id=str(uuid.uuid4()))['error'] == 'unavailable'
+        assert client('receipt', id='not an identity')['error'] == 'denied'
+        assert client('stream_after', after=-1)['error'] == 'refused'
+        assert len(j.packets) == 4 and originals() == 4
+        print('PASS Rust client with a device grant: descriptor, stream from its cursor, submit once, receipt and '
+              'updates; read by the web; each refusal typed')
         grants.revoke(enrolled['grant_id'])
         assert web('descriptor')['status'] == 401 and web('list')['status'] == 401
         revoked = web('submit', body={'binding': binding, 'id': str(uuid.uuid4()), 'text': 'Revoked device'})
         assert revoked['status'] == 401, revoked
+        for op, args in (('descriptor', {}), ('stream_after', {'after': 0}), ('list', {}), ('receipt', {'id': r['id']}),
+                         ('submit', {'original': {**r, 'id': str(uuid.uuid4())}})):
+            assert client(op, **args)['error'] == 'access_ended', op
         assert web('login', init_data=str(OWNER))['status'] == 200
-        assert len(j.packets) == 3 and originals() == 3
+        assert len(j.packets) == 4 and originals() == 4
         print('PASS wrong binding (web and Holodeck), another pair and a revoked device grant are refused; nothing written')
 
         # (c) TeleDaimon: a human Telegram update is a v1 original.submit, admitted once.
@@ -358,8 +412,8 @@ def qualify(binary, checkout):
         barrier = j.admit('/status@FixtureBot', topic=1)
         j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (barrier,)) == [('handled',)])
         assert j.row('SELECT count(*) FROM incoming_updates WHERE update_id=?', (echo,)) == [(1,)]
-        assert j.native_turns == before_turns + 1 and len(j.packets) == 3 and originals() == 3
-        assert [i['id'] for i in web('list')['body']['items']][:3] == [interrupted['id'], h['id'], w['id']]
+        assert j.native_turns == before_turns + 1 and len(j.packets) == 4 and originals() == 4
+        assert [i['id'] for i in web('list')['body']['items']][:4] == [r['id'], interrupted['id'], h['id'], w['id']]
         assert not any(w['text'] in m['text'] or h['text'] in m['text'] for m, _ in j.messages)
         print('PASS a Telegram echo of a reply enters no native turn and no original')
 
@@ -373,11 +427,12 @@ def qualify(binary, checkout):
             raise AssertionError('Holodeck served a revoked owner')
         except nb.BridgeError as error:
             assert error.code == 'identity', error.code
-        assert len(j.packets) == 3 and originals() == 3
-        print('PASS Gateway client v1 conformance: web, Holodeck and TeleDaimon on one Gateway; zero models.')
+        assert len(j.packets) == 4 and originals() == 4
+        print('PASS Gateway client v1 conformance: web, Rust, Holodeck and TeleDaimon on one Gateway; zero models.')
     finally:
-        if web is not None:
-            web.close()
+        for driver in (web, client):
+            if driver is not None:
+                driver.close()
         if server is not None:
             server.should_exit = True
             served.join(timeout=10)
@@ -389,13 +444,113 @@ def qualify(binary, checkout):
             roles.cleanup()
 
 
+def owned_by_the_new_core(binary, flag, rust):
+    """The same client when the new core owns the integrating conversation: the
+    original is in the journal of the engines, and has no receipt."""
+    from acceptance import gated
+    from conversation_input_control_io import Inputs
+    from dashboard.app import create_app
+    from dashboard.companion import Grants
+    from dashboard.provider import Provider
+
+    j = Inputs(binary)
+    store = str(j.root / 'flag.sqlite')
+    with open(j.config, 'a') as config:
+        config.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\ncross_engine = true\n')
+    server = client = None
+    try:
+        j.start()
+        j.admit('Seed integrating conversation', topic=1)
+        j.wait(lambda: j.has('Initial goal turn delivered.', 1))
+        j.idle()
+        j.wait_control_socket(j.socket)
+        subprocess.run(gated([flag, store, 'assign', '100:1', 'new']), check=True, stdout=subprocess.DEVNULL, timeout=60)
+
+        def journal():
+            with closing(sqlite3.connect(f'file:{store}?mode=ro', uri=True)) as db:
+                return db.execute("SELECT payload FROM journal WHERE dedup LIKE 'web:%'").fetchall()
+
+        config = {'receiver_config': str(j.config), 'state_dir': str(j.root / 'dashboard'),
+                  'origin': ORIGIN, 'bot_id': 123,
+                  'companion': {'enabled': True, 'grants_dir': str(j.root / 'grants')}}
+        provider = Provider(config)
+        server, served, base = serve(create_app(config, provider, lambda raw, bot: int(raw)))
+        output = j.root / 'device.json'
+        Grants(config, provider).enroll('Conformance device', output, 3600)
+        client = Driver(rust, base, output)
+        original = {'binding': client('list')['value']['binding'], 'id': str(uuid.uuid4()),
+                    'text': 'Original for the new core'}
+        for _ in range(2):
+            told = client('submit', original=original)['value']
+            assert (told['id'], told['binding'], told['phase']) == (original['id'], original['binding'], 'journaled'), told
+            jsonschema.validate(told, {**SCHEMA, '$ref': '#/$defs/originalJournaled'})
+            jsonschema.validate(told, {**SCHEMA, '$ref': '#/$defs/originalSubmitted'})
+        assert client('receipt', id=original['id'])['error'] == 'unavailable'
+        # Other words under its identity: that attempt is refused, and the original stands.
+        assert client('submit', original={**original, 'text': 'Other bytes'})['error'] == 'attempt_refused'
+        # What the stream says of a long answer with a file: the whole of both, and a file only by its own grant.
+        whole, body = 'ñandú ' * 1000, b'\x00bytes'
+        digest = hashlib.sha256(body).hexdigest()
+        doc = {'kind': 'answer', 'cut': True, 'chars': len(whole),
+               'files': [{'name': 'plano ñ.pdf', 'media_type': 'application/pdf', 'bytes': len(body), 'sha256': digest}]}
+        before = client('stream_after', after=0)['value']['after']
+        with closing(sqlite3.connect(provider.receiver['db_path'])) as db, db:
+            # As the new core does before it writes the first one.
+            db.execute('ALTER TABLE integrator_stream ADD COLUMN whole TEXT')
+            db.execute("INSERT INTO integrator_stream(human_id, kind, source, source_key, at, text, doc, whole)"
+                       " VALUES(100, 'reply', 'core_deliveries', '100/100:1/d-1', '2026-12-29T00:00:00Z', ?, ?, ?)", (whole[:4000], json.dumps(doc), whole))
+        [event] = client('stream_after', after=before)['value']['items']
+        assert (event['text'], event['doc']) == (whole[:4000], doc), event
+        assert client('event_text', seq=event['seq'])['value'] == whole
+        assert client('event_text', seq=event['seq'] + 1)['error'] == 'refused'
+        assert client('file', event=event)['error'] == 'denied'
+        output = j.root / 'files.json'
+        Grants(config, provider).enroll('With files', output, 3600, artifact_access=True)
+        with_files = Driver(rust, base, output)
+        try:
+            assert set(with_files('descriptor')['value']['operations']) >= {'event.text', 'file.read'}
+            assert with_files('file', event=event)['error'] == 'refused', 'It is not kept'
+            files = Path(store + '.files')
+            files.mkdir(mode=0o700, exist_ok=True)
+            (files / digest).write_bytes(body)
+            (files / digest).chmod(0o600)
+            assert bytes(with_files('file', event=event)['value']) == body
+        finally:
+            with_files.close()
+        kept = journal()
+        assert len(kept) == 1 and json.loads(kept[0][0])['text'] == original['text'], kept
+        assert not j.packets and j.row('SELECT count(*) FROM conversation_inputs') == [(0,)]
+        print('PASS Rust client while the new core owns the conversation: journaled once, also sent again; '
+              'other words under its ID are a refused attempt; the whole text and the file of an event')
+    finally:
+        if client is not None:
+            client.close()
+        if server is not None:
+            server.should_exit = True
+            served.join(timeout=10)
+        j.close()
+
+
 if __name__ == '__main__':
     arguments = sys.argv[1:]
     checkout = os.environ.get('HOLODECK_CHECKOUT', str(ROOT / '.holodeck'))
+    rust = None
     if '--holodeck' in arguments:
         index = arguments.index('--holodeck')
         checkout = arguments[index + 1]
         del arguments[index:index + 2]
-    if len(arguments) != 1:
+    if '--client' in arguments:
+        index = arguments.index('--client')
+        rust = arguments[index + 1]
+        del arguments[index:index + 2]
+    flag = None
+    if '--flag' in arguments:
+        index = arguments.index('--flag')
+        flag = arguments[index + 1]
+        del arguments[index:index + 2]
+    if len(arguments) != 1 or rust is None or flag is None:
         sys.exit(__doc__)
-    qualify(arguments[0], checkout)
+    # Each program is started from a directory of its own.
+    arguments[0], flag, rust = (str(Path(program).resolve()) for program in (arguments[0], flag, rust))
+    owned_by_the_new_core(arguments[0], flag, rust)
+    qualify(arguments[0], checkout, rust)
