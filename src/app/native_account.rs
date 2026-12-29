@@ -488,17 +488,21 @@ for line in sys.stdin:
             let observed = path.clone();
             let cancelling = tokio::spawn(async move {
                 if mode == "lost" {
-                    let deadline = Instant::now() + Duration::from_secs(1);
-                    while !observed.exists() && Instant::now() < deadline {
+                    // The file is there before what is written to it.
+                    let bound = || {
+                        std::fs::read_to_string(&observed).is_ok_and(|written| written == "bind\n")
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !bound() && Instant::now() < deadline {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    assert!(observed.exists());
+                    assert!(bound());
                     control.cancel();
                 }
             });
             assert!(
                 !tokio::time::timeout(
-                    Duration::from_secs(2),
+                    Duration::from_secs(15), // more than the wait above, less than the owner's own limit
                     owner.bind_or_cancel(&Uuid::now_v7().to_string(), &cancel)
                 )
                 .await

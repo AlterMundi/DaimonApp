@@ -1277,18 +1277,6 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/project_conversations.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" project_conversations
-      - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
-        run: |
-          set -o pipefail
-          python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" conformance
-      - name: Conformance suite on the Antigravity SDK adapter, against the fake localharness (#1789)
-        run: python3 -B tests/core_routes/conformance.py target/debug agy-sdk --jobs 1
-      - name: What each adapter says when it is asked whether its harness is at rest
-        run: python3 -B tests/core_routes/rest_checks.py target/debug
-      - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
-        run: |
-          set -o pipefail
-          python3 -B tests/core_routes/claude_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" claude_checks
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
@@ -1357,6 +1345,23 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" run_all
+      # Here and not in `core`, the longest job: this part is the shortest.
+      - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
+        if: matrix.part == 'parity-new'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" conformance
+      - name: Conformance suite on the Antigravity SDK adapter, against the fake localharness (#1789)
+        if: matrix.part == 'parity-new'
+        run: python3 -B tests/core_routes/conformance.py target/debug agy-sdk --jobs 1
+      - name: What each adapter says when it is asked whether its harness is at rest
+        if: matrix.part == 'parity-new'
+        run: python3 -B tests/core_routes/rest_checks.py target/debug
+      - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
+        if: matrix.part == 'parity-new'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/claude_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" claude_checks
       - name: Kit exclusivity and journal failure checks (M3 review M3-4)
         if: matrix.part == 'kit'
         run: |

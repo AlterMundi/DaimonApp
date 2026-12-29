@@ -36,6 +36,9 @@ def first_delivery(restart, owner_slow=None, profile='journey'):
             # in flight (which could rightly end uncertain, C4). Reconciles
             # 6f20af95 on feat/m3-adapters.
             e.wait('correction and aside answered', lambda o: all((e.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q2', 'p1')), timeout=25)
+            # Settled comes before shown: a kill in between leaves that delivery
+            # uncertain, and it is never sent again (C4).
+            e.wait('correction and aside shown', lambda o: all(any(m['kind'] == 'answer' and e.web_original(o, q)['id'] in m['covers'] for m in e.web_messages('app')) for q in ('q2', 'p1')))
             e.wait('arbiter working', lambda o: any(t['conversation'] == 'arbiter' and t['state'] in ('running', 'finished') for t in o['turns']))
             e.kill()
             e.start()
