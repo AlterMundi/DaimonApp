@@ -225,6 +225,64 @@ fn a_handover_brings_no_other_client() {
     }
 }
 
+/// The reader of a record also takes its fields in order, without their names,
+/// and a client as the one name of an object: none of those brings a client in,
+/// whichever it is.
+#[test]
+fn a_handover_says_its_clients_as_they_are_written() {
+    let mut from = Sim::new();
+    let sid = from.conversation("t", "alpha");
+    from.say("t", "hello");
+    from.serve(&sid, "answer");
+    let now = from.t();
+    from.core
+        .set_home_surface(now, &c("t"), Surface::Telegram)
+        .unwrap();
+    let bundle = from.core.export_conversation(&c("t")).unwrap();
+    for word in ["web", "native-app"] {
+        let in_order = json!([word, "t", null]);
+        let as_a_name = json!({ (word): null });
+        assert!(word != "web" || serde_json::from_value::<ReturnAddress>(in_order.clone()).is_ok());
+        for (kind, at, other) in [
+            ("original", "/return_address", &in_order),
+            ("delivery", "/destination", &in_order),
+            ("original", "/surface", &as_a_name),
+            ("original", "/return_address/surface", &as_a_name),
+            ("delivery", "/destination/surface", &as_a_name),
+            ("conversation", "/home_surface", &as_a_name),
+            ("original", "", &in_order),
+            ("delivery", "", &in_order),
+            ("conversation", "", &in_order),
+        ] {
+            let mut docs = bundle.docs.clone();
+            for doc in docs.get_mut(kind).unwrap().values_mut() {
+                *doc.pointer_mut(at).unwrap() = other.clone();
+            }
+            let other = ConversationBundle::new(c("t"), docs);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("core.sqlite");
+            let mut into = Sim::with(config(), Store::open(&path).unwrap(), caps());
+            let now = into.t();
+            let refused = into.core.import_conversation(now, &other);
+            assert!(
+                matches!(&refused, Err(CoreError::Import(why)) if why.contains("as this core writes it")),
+                "{word} {kind}{at}: {refused:?}"
+            );
+            assert!(documents(&path).is_empty(), "{word} {kind}{at}");
+        }
+    }
+    // A conversation that says no home surface is taken.
+    let mut docs = bundle.docs.clone();
+    for doc in docs.get_mut("conversation").unwrap().values_mut() {
+        doc.as_object_mut().unwrap().remove("home_surface");
+    }
+    let mut into = Sim::new();
+    let now = into.t();
+    into.core
+        .import_conversation(now, &ConversationBundle::new(c("t"), docs))
+        .unwrap();
+}
+
 /// Two identities that are written alike would be two destinations until the
 /// next start, and one from then on.
 #[test]
