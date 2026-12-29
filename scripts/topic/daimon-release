@@ -127,7 +127,8 @@ def no_longer_move(before, release):
         wanted[name] = json.loads(flag.stdout)
     moved = {name for name, _ in releases.topics()}
     closed, unknown = {}, 0
-    with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp:
+    # Not in the folder of the releases: who lists it would take this for one.
+    with tempfile.TemporaryDirectory(prefix='daimon-release-') as tmp:
         def refused(name, report):
             """Why this release refuses it, or None: the same uses, with what its own report would say of itself."""
             asked = pathlib.Path(tmp) / 'report.json'
@@ -146,7 +147,7 @@ def no_longer_move(before, release):
             unknown += not rows
             for row in rows:
                 closed.setdefault(row, []).append(path.parent.name)
-    lines = [f'{release} no longer opens {len(threads)} sleeping Topics that {before} does, for the row {row}: {", ".join(threads)}'
+    lines = [f'By their last reports, {release} no longer opens {len(threads)} sleeping Topics that {before} does, for the row {row}: {", ".join(threads)}'
              for row, threads in sorted(closed.items())]
     if unknown:
         lines.append(f'Whether {release} opens {unknown} more is known when the opener measures them again')
@@ -207,7 +208,7 @@ def use(release):
     try:
         for line in no_longer_move(before, release) if before and before != release else ():
             print(line)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as e:
         print(f'Whether {release} opens the sleeping Topics that {before} does is not known: {type(e).__name__}')
     with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         held = {name: pool.submit(releases.held_until, release, at, tmp) for name, at in all_of_them}

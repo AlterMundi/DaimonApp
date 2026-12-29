@@ -1657,8 +1657,9 @@ $R/REL/scripts/topic/daimon-release use REL       # every Topic crosses by itsel
 $R/current/scripts/topic/daimon-release status    # who runs what, and why one has not crossed
 ```
 
-`use` also says which sleeping topics of the old engine REL would not open at their next message and the release before
-would, by catalog row. It holds nothing.
+`use` also says which sleeping topics of the old engine REL no longer opens and the release before did, by catalog row. It
+compares the two catalogs over the last report the opener kept of each topic, and measures none again: a topic with no report
+is not in it. It holds nothing.
 
 - **`use`** finds REL whole (`release.sha256`) and accepted (its record, of its
   commit), and REL reads the configuration and a private copy of the store of

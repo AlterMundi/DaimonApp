@@ -39,12 +39,13 @@ RestartSec=2
 '''
 ENTRY = releases.entry
 FLAG = '''#!/usr/bin/env python3
-import json, sys
+import json, pathlib, sys
 me = {me!r}
 if len(sys.argv) == 2:
     print(json.dumps({{'schema': 's', 'commit': me, 'catalogue_sha256': me}}))
     sys.exit()
 r = json.load(open(sys.argv[3]))
+assert not [d for d in pathlib.Path(__file__).parents[2].iterdir() if d.name.startswith('.')]
 assert (r['commit'], r['accepted_commit'], r['catalogue_sha256'], r['conversation']) == (me, me, me, sys.argv[2])
 if me in r['refused']:
     print(json.dumps({{'error': r['refused'][me]}}), file=sys.stderr)
@@ -245,9 +246,9 @@ class Case(unittest.TestCase):
         (self.root / 'daimon-open-topic/moves/75').mkdir()  # it could not be measured
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'topics', lambda: [('t60', self.at)]):
             self.assertEqual(serves.no_longer_move('core-old', 'core-new'), [
-                'core-new no longer opens 1 sleeping Topics that core-old does, for the row a-row: 71',
+                'By their last reports, core-new no longer opens 1 sleeping Topics that core-old does, for the row a-row: 71',
                 'Whether core-new opens 1 more is known when the opener measures them again'])
-            self.assertEqual(serves.no_longer_move('core-new', 'core-old'), ['core-old no longer opens 1 sleeping Topics that core-new does, for the row a-row: 74'])
+            self.assertEqual(serves.no_longer_move('core-new', 'core-old'), ['By their last reports, core-old no longer opens 1 sleeping Topics that core-new does, for the row a-row: 74'])
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):
@@ -870,8 +871,8 @@ class Use(unittest.TestCase):
         self.is_there('core-new', 'of core-old')
 
     def test_that_it_is_not_known_what_it_opens_is_said_and_holds_nothing(self):
-        code, said = self.use(sleeping=ValueError('x'))
-        self.assertEqual((code, 'is not known: ValueError' in said), (0, True))
+        code, said = self.use(sleeping=RecursionError('x'))
+        self.assertEqual((code, 'is not known: RecursionError' in said), (0, True))
         self.is_there('core-new', 'of core-old')
 
     def test_told_to_end_before_the_switch_nothing_changes(self):
