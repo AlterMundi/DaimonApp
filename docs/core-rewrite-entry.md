@@ -1685,7 +1685,7 @@ is not in it. It holds nothing.
 - **`start-topic`**, the first time a Topic gets another release: asks it again whether it
   takes the Topic, now with its entry stopped, and the release that ran last, opened or not, whether it left what the other
   would read wrong (`rollback-check --for N`): it wrote the store, so `use` of the one before in the middle of a try is asked the same; keeps in `STATE/before/RELEASE`
-  what the one before wrote (`core/` without `workspace/`, of the last three);
+  what the one before wrote (`core/` without `workspace/`, of the last two);
   starts its relay, and becomes the entry. A release has *opened* when the entry
   answers with its configuration loaded and its session has stayed open for 20 seconds, the same adapter all the time;
   it writes that in `STATE/release.json`. Until then an entry or a relay that ends, an adapter that ends twice before it opens or three times
