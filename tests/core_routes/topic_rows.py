@@ -27,6 +27,9 @@ H. each topic gets its own Home grant: one without a grant has no publisher.
 P. the account pool's seat is the only way to pay a topic's Claude has, and
    it stays with the session across a restart; also while the pool serves an
    owner's component, a body of another machine, and renews an idle login.
+   And the topic of such a body, whose Claude goes out through the seat proxy:
+   which of its turns count as a person's, no quota, a broken socket and a
+   proxy that is started again.
 T. a server of the list that does not connect is told to the model in every
    turn, and shown in /status and health. The person is sent nothing by
    itself. The turns run.
@@ -1330,6 +1333,132 @@ def lent_seat():
     beside(run)
 
 
+@contextlib.contextmanager
+def far_topic(args=None, provider=None, **core):
+    """A topic of a body with no login: its Claude goes out through the seat
+    proxy; yields the proxy, with its pool, and the topic. `args`: of a real
+    Claude (`seat_proxy_real.py`), whose provider is false all the same."""
+    from pool_checks import Proxied
+    p = Proxied(BIN, 'claude-agent-sdk', provider)
+
+    def adapter(_):
+        given = args(p.root) if args else entry_adapter(BIN, 'claude-agent-sdk')['args']
+        return {'args': [*given, *[a for o in p.options() for a in ('--option', o)], *[a for e in p.way() for a in ('--env', e)]]}
+    try:
+        with topic('claude-agent-sdk', adapter, core={'retry_backoff_ms': 3000, 'wait_backoff_ms': 0, **core}) as x:
+            yield p, x
+    finally:
+        p.done()
+
+
+def refused_and_kept(x, text, why):
+    """The person is told once that the message waits, and why."""
+    [told] = wait('the notice', lambda: x.texts(f'Not started ({why})'))
+    assert 'Your message is kept and is sent again at' in told and not x.texts('cannot confirm'), told
+    assert not settled(x, text)
+
+
+def whose_turn():
+    with far_topic(automatic_limit=2, human_goal_limit=2) as (p, x):
+        x.say('First work')
+        wait('its answer', lambda: settled(x, 'First work'))
+        human_at, turns = p.counted()
+        assert human_at and turns == 0 and p.asked('First work') == 1, (human_at, turns)
+        x.say('/goal Paint the hull', control={'command': '/goal', 'args': 'Paint the hull'})
+        wait('two turns by themselves', lambda: p.counted()[1] == 2)
+        assert p.counted()[0] == human_at, 'what came by itself counted as the person'
+        wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
+        x.say('Second work')
+        wait('its answer', lambda: settled(x, 'Second work'))
+        [asked] = [t for t in history(x) if 'Second work' in t]
+        assert p.origin(asked) == 'human' and p.asked('Second work') == 1, p.origin(asked)
+
+
+def far_without_quota(again=False):
+    """The reset is known, so it is sent again then. `again`: the entry is
+    started again meanwhile."""
+    with far_topic() as (p, x):
+        x.say('First work')
+        wait('its answer', lambda: settled(x, 'First work'))
+        p.refuse('limited', resets=15)
+        x.say('Second work')
+        refused_and_kept(x, 'Second work', 'quota limit')
+        asked = p.asked('Second work')
+        p.serves()
+        if again:
+            x.restart()
+        wait('it is answered', lambda: settled(x, 'Second work'), 60)
+        assert p.asked('Second work') == asked + 1, 'sent again before the reset'
+        first, second = [t for t in history(x) if 'Second work' in t]
+        assert 'Refusal context' not in first and second.startswith('[Refusal context: '), (first, second)
+        kept = [f.read_text() for f in (x.root / 'entry').rglob('projects/*/*.jsonl')]
+        assert any('Second work' in t for t in kept) and not any('interrupted by user' in t for t in kept), kept
+        time.sleep(2)
+        assert len(x.texts('Not started')) == 1 and p.counted()[1] == 0, x.texts('Not started')
+        assert len([t for t in x.texts('Second work') if t.startswith('Reply')]) == 1, x.texts('Second work')
+
+
+def far_over_the_cap():
+    """The proxy's own cap of the body's day, with seats that have quota: told
+    once, at once and until midnight, and no window of the plan is touched."""
+    with far_topic() as (p, x):
+        x.say('First work')
+        wait('its answer', lambda: settled(x, 'First work'))
+        p.cap(True)
+        since = time.time()
+        x.say('Second work')
+        refused_and_kept(x, 'Second work', 'quota limit')
+        assert time.time() - since < 10 and ' at 21:00 on ' in x.texts('Not started')[0], x.texts('Not started')
+        assert not p.asked('Second work') and not p.rows('SELECT 1 FROM limits'), 'a seat was asked, or is out'
+        kept = '\n'.join(f.read_text() for f in (x.root / 'entry').rglob('projects/*/*.jsonl'))
+        assert 'daily_request_cap' in kept and 'not a limit of the Claude plan' in kept, kept[-2000:]
+
+
+def far_broken_socket():
+    with far_topic() as (p, x):
+        x.say('First work')
+        wait('its answer', lambda: settled(x, 'First work'))
+        p.down()
+        x.say('Second work')
+        refused_and_kept(x, 'Second work', 'harness unavailable')
+        assert given(x, 'Second work') == 0, 'given to Claude with nobody to serve it'
+        p.up()
+        wait('it is answered', lambda: settled(x, 'Second work'), 60)
+        assert given(x, 'Second work') == p.asked('Second work') == 1, history(x)
+        assert p.counted()[1] == 0, 'the person counted as automatic'
+
+
+def far_proxy_hangs():
+    """The proxy listens and takes nobody: its queue is full."""
+    with far_topic(automatic_limit=1, human_goal_limit=1) as (p, x):
+        x.say('First work')
+        wait('its answer', lambda: settled(x, 'First work'))
+        with p.hung():
+            since = time.time()
+            x.say('Second work')
+            refused_and_kept(x, 'Second work', 'harness unavailable')
+            assert time.time() - since < 10, f'told after {time.time() - since:.0f} s'
+            assert given(x, 'Second work') == 0, 'given to Claude with nobody to serve it'
+        p.up()
+        wait('it is answered', lambda: settled(x, 'Second work'), 60)
+        assert given(x, 'Second work') == p.asked('Second work') == 1, history(x)
+        assert p.counted()[1] == 0 and not x.texts('cannot confirm'), 'the person counted as automatic'
+
+
+def far_proxy_again():
+    with far_topic() as (p, x):
+        for n, what in enumerate(('First', 'Second', 'Third')):
+            x.say(f'{what} work')
+            wait(f'the answer to {what}', lambda w=what: settled(x, f'{w} work'))
+            assert given(x, f'{what} work') == p.asked(f'{what} work') == 1, history(x)
+            p.down()
+            p.up()
+            if n:
+                x.restart()
+        assert p.counted()[1] == 0 and not x.texts('Not started') and not x.texts('cannot confirm')
+        assert len(list((x.root / 'entry' / 'adapter').glob('native-*.json'))) == 1, 'another session'
+
+
 RENEWS = f"""#!{sys.executable}
 import json, os, pathlib, time
 here = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
@@ -1832,6 +1961,13 @@ if __name__ == '__main__':
          ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),
          ('P Claude: a body with no login is lent a seat of its pool, and the topic keeps its own', lent_seat),
          ('P Claude: the login of an idle seat of its pool is renewed, and the topic keeps its own', idle_logins),
+         ("P Claude through the seat proxy: a person's turn counts as theirs and what comes by itself does not", whose_turn),
+         ('P Claude through the seat proxy: with no quota the person is told once, and the message is answered once', far_without_quota),
+         ('P Claude through the seat proxy: ... also when the entry is started again before it is sent again', lambda: far_without_quota(again=True)),
+         ("P Claude through the seat proxy: with the proxy's own cap used up the person is told once, until midnight", far_over_the_cap),
+         ('P Claude through the seat proxy: with a broken socket the message is kept, and answered once', far_broken_socket),
+         ('P Claude through the seat proxy: with one that hangs the message is kept, and answered once', far_proxy_hangs),
+         ('P Claude through the seat proxy: started again between turns, it serves the same session', far_proxy_again),
          ('T Claude: a server that does not connect is told to the model each turn and shown in /status', lambda: server_down('claude-agent-sdk')),
          ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),

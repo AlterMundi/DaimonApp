@@ -7362,6 +7362,14 @@ mod tests {
             window: Some("seven_day".into()),
             resets_at: Some(reset),
         };
+        // One with no name may be another than the plan's: the seat proxy's own cap.
+        let unnamed = crate::interaction::SubscriptionLimit {
+            window: None,
+            ..limit.clone()
+        };
+        assert!(limit.message().contains("reached its weekly usage limit."));
+        let said = unnamed.message();
+        assert!(said.contains("reached a limit.") && said.contains(" Reset at "));
         let conn = store.conn.lock().unwrap();
         conn.execute(
             "UPDATE turns SET status='failed',execution_harness='claude',

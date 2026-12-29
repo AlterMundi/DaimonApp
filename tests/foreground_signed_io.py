@@ -1851,7 +1851,7 @@ state_root={json.dumps(str(state_root))}
             with journey.lock:
                 provider.human_original = str(journey.sequence + 1)
             update = journey.admit(provider.original, topic=7)
-            journey.wait(lambda: journey.has("Claude Code reached its usage limit.", 7) or provider.failure, seconds=40)
+            journey.wait(lambda: journey.has("Claude Code reached a limit.", 7) or provider.failure, seconds=40)
             self.assertIsNone(provider.failure)
             rows = journey.row(
                 "SELECT i.phase,json_extract(i.doc,'$.subscription_limit'),t.status FROM interaction_sources s "
@@ -1859,7 +1859,7 @@ state_root={json.dumps(str(state_root))}
                 "JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') WHERE s.event_id=?", (str(update),))
             self.assertEqual(rows, [("rejected", '{"window":null,"resets_at":null}', "failed")])
             notices = [payload for message,payload in journey.messages
-                       if "Claude Code reached its usage limit." in message["text"]]
+                       if "Claude Code reached a limit." in message["text"]]
             self.assertEqual([payload["reply_parameters"]["message_id"] for payload in notices], [update])
             page = journey.read("input", "telegram-list", "0", "before")["result"]
             original = next(row for row in page["items"] if row["id"] == f"telegram:{update}")
