@@ -238,7 +238,7 @@ class Case(unittest.TestCase):
         for n, release in enumerate(('a', 'b', 'c', 'a', 'd')):
             releases.copy_core(self.at, release)
             os.utime(self.at / 'before' / release, (n, n))
-        self.assertEqual(sorted(p.name for p in self.at.glob('before/*')), ['a', 'c', 'd'])
+        self.assertEqual(sorted(p.name for p in self.at.glob('before/*')), ['a', 'd'])
         self.assertEqual(sorted(p.name for p in self.at.glob('before/d/*')), ['adapter', 'core.sqlite'])
         self.assertTrue((self.at / 'backup-1-core-x').is_dir() and (self.at / 'core/workspace').is_dir())
 
