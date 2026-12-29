@@ -37,6 +37,9 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// After the core went away, what the session writes outside any turn has
 /// this long to end; a running turn is kept until it ends (`owner`).
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// How what a worker left behind ended. Some harnesses do not end with them
+/// every process of a command.
+const CUT: &str = "lost: the process that ran it ended while nobody was here to be told, so it was cut, or goes on with nobody to tell its end";
 /// A journal that could not be written is tried again after this, then after
 /// twice that, up to the longest wait.
 const SAVE_AGAIN: Duration = Duration::from_millis(200);
@@ -144,7 +147,7 @@ pub enum SteerAnswer {
 }
 
 /// One task the harness runs in the background.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackgroundTask {
     /// The harness's id of it; empty where it gives none.
     pub id: String,
@@ -784,12 +787,17 @@ impl Kit {
 
     /// Emits a contract event.
     pub fn emit(event: &AdapterEvent) {
+        Self::sent(event);
+    }
+
+    /// The same: false where it could not be written.
+    fn sent(event: &AdapterEvent) -> bool {
         use std::io::Write as _;
         let Ok(line) = serde_json::to_string(event) else {
-            return;
+            return false;
         };
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
     }
 
     fn recv(&mut self, timeout: Duration) -> Option<Msg> {
@@ -1098,6 +1106,8 @@ pub(crate) struct Driver<B: Backend> {
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
+    /// The turn, stopped by nobody, that the core left this worker with.
+    left_with: Option<TurnId>,
     /// When the harness, asked to stop the turn, is ended instead, and what
     /// for.
     stop_by: Option<(Instant, owner::Stop)>,
@@ -1341,6 +1351,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         hook: None,
         asking: None,
         closing: None,
+        left_with: None,
         stop_by: None,
         sign_at: Instant::now(),
         saves: 0,
@@ -1660,6 +1671,21 @@ fn decline(attempt: AttemptId) {
     });
 }
 
+fn tell_tasks(
+    tasks: &[BackgroundTask],
+    ended: Vec<TaskEnded>,
+    told: Vec<String>,
+    reading: Vec<String>,
+) -> bool {
+    Kit::sent(&AdapterEvent::Background {
+        tasks: tasks.iter().map(|t| t.what.clone()).collect(),
+        ids: tasks.iter().map(|t| t.id.clone()).collect(),
+        ended,
+        told,
+        reading,
+    })
+}
+
 fn emit_late(late: &JLate) {
     Kit::emit(&AdapterEvent::LateText {
         id: late.id.clone(),
@@ -1866,6 +1892,8 @@ impl<B: Backend> Driver<B> {
             let _ = waiting.send(core_away());
         }
         self.sign_at = Instant::now();
+        let left = self.turn.as_ref().filter(|a| a.committed && !a.stopped);
+        self.left_with = left.map(|a| a.id.clone());
         if let Some(a) = self.turn.as_mut() {
             a.waiting.clear();
         }
@@ -1887,6 +1915,7 @@ impl<B: Backend> Driver<B> {
     fn finish_close(&mut self) -> Option<i32> {
         // What the session was still writing outside any turn is kept.
         self.outside_over();
+        self.keep_cut();
         if !self.save() {
             return None;
         }
@@ -2220,6 +2249,12 @@ impl<B: Backend> Driver<B> {
         let recovered = self.recover(recovering);
         self.unsettled.clear();
         self.save();
+        // Listed before the turn it was left with is over, as it was then: the
+        // core records it, and tells its end as any other.
+        let cut = self.journal.cut.clone();
+        if !cut.is_empty() {
+            tell_tasks(&cut, Vec::new(), Vec::new(), Vec::new());
+        }
         Kit::emit(&AdapterEvent::Opened {
             native_session: native,
             identity: IdentityCheck::Attestation {
@@ -2228,6 +2263,20 @@ impl<B: Backend> Driver<B> {
             recovered,
         });
         self.journal.late.iter().for_each(emit_late);
+        if !cut.is_empty() {
+            let ended = cut.into_iter().map(|t| TaskEnded {
+                task: t.what,
+                id: Some(t.id).filter(|id| !id.is_empty()),
+                status: Some(CUT.into()),
+                untold: true,
+                ..TaskEnded::default()
+            });
+            // With nobody there it stays for the next opening.
+            if tell_tasks(&self.background, ended.collect(), Vec::new(), Vec::new()) {
+                self.journal.cut.clear();
+                self.save();
+            }
+        }
         self.tell_transcript();
     }
 
@@ -3070,14 +3119,7 @@ impl<B: Backend> Driver<B> {
 
     /// The background work as it is now, and what changed of it.
     fn tell_background(&self, ended: Vec<TaskEnded>, told: Vec<String>) {
-        let ids: Vec<String> = self.background.iter().map(|t| t.id.clone()).collect();
-        Kit::emit(&AdapterEvent::Background {
-            tasks: self.background.iter().map(|t| t.what.clone()).collect(),
-            ids,
-            ended,
-            told,
-            reading: self.told.clone(),
-        });
+        tell_tasks(&self.background, ended, told, self.told.clone());
     }
 
     fn relocated(&mut self, workspace: &str) -> Result<(), Unmoved> {

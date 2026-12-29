@@ -395,6 +395,14 @@ impl EngineFlag {
             .collect())
     }
 
+    /// Whether the new engine would take a request of the conversation now:
+    /// nothing of it waits in the journal and it is not being moved.
+    pub(crate) fn quiet(&self, k: SessionKey) -> Result<bool> {
+        Ok(self
+            .with(|s| s.quiet(&key(k), Engine::New))?
+            .unwrap_or_default())
+    }
+
     /// What its door did with an instruction of this process, if sent.
     pub(crate) fn handed(&self, instruction: &str) -> Option<Handed> {
         let handed = self.handed.lock().ok()?;

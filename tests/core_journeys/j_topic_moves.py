@@ -673,7 +673,6 @@ def v11():
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         wait('the first request is at work', lambda: read('Count the trees'), 150)
         first = read('Which word?')  # its turn is over; its answer may still be on its way to Telegram
-        second = read('Name the trees')
         # The old engine is cut with one taken and one to go.
         x.j.stop()
         x.j.start()
@@ -683,9 +682,12 @@ def v11():
         time.sleep(8)
         # The account brake (#1911) is lifted by a person's message alone: these are the asker's.
         docs = sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT json_extract(body, '$.author.kind') FROM docs WHERE kind = 'original' AND json_extract(body, '$.text') LIKE '%asked this at%'")
+        # By the core's own record, and not by a look at the right moment: the second came once the turn of the first had ended, and never before it.
+        [(ended, came)] = sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT json_extract(t.body, '$.state.at'), json_extract(b.body, '$.receipts.reception') FROM docs a, docs b, docs t WHERE a.kind = 'original' AND b.kind = 'original'"
+                                   " AND t.kind = 'turn' AND json_extract(a.body, '$.text') LIKE '%Count the trees%' AND json_extract(b.body, '$.text') LIKE '%Name the trees%' AND json_extract(t.body, '$.originals') LIKE '%\"' || a.id || '\"%'")
         said = [t for t in posts(x, 60) if 'tamarind' in t or 'Water the roses' in t]
         [whole] = [p.read_text() for p in (h.state / 'daimon-t60/core/handover').glob('*.left.txt')]
-        counts = {'left': move_of(h, 60)['left'], 'his_first': first, 'one_at_a_time': second, 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')],
+        counts = {'left': move_of(h, 60)['left'], 'his_first': first, 'one_at_a_time': ended <= came, 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')],
                   'ran': [read(t) for t in ('Count the trees', 'Name the trees', 'Cut the hedge', 'Paint the fence')],
                   'cut_told': [x.old_read('and had started in the one before was cut'), x.old_read('2 in all, the last one first')],
                   'who_and_when': read('#Seed existing native conversation asked this at 20'), 'person': [len(posts(x, 60, 'Water the roses')), 'not run' in said[-1], 'tamarind' in said[0]],
@@ -696,7 +698,7 @@ def v11():
                     'new_work': read('Alpha says the well is dry'), 'header': len(posts(x, 60, '[Gateway')), 'lemons': [len(posts(x, 60, '«Come and see the lemons»')), whole.count('Come and see the lemons'), read('Come and see the lemons')],
                     'vine': [len(posts(x, 60, 'Tie up the vine')), whole.count('Tie up the vine'), read('Tie up the vine')]}
         assert old_ones == {'notices': 0, 'answer': 1, 'as_old': True, 'new_work': 0, 'header': 0, 'lemons': [1, 1, 0], 'vine': [1, 1, 0]}, old_ones
-        assert counts == {'left': {'closed': 5, 'asked': 2, 'cut': 2, 'travels': 2, 'told': 1, 'deliveries': {'heartbeat_attention': 2, 'session_return': 1, 'tribu': 1}}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0, 0], 'cut_told': [1, 1], 'who_and_when': 2,
+        assert counts == {'left': {'closed': 5, 'asked': 2, 'cut': 2, 'travels': 2, 'told': 1, 'deliveries': {'heartbeat_attention': 2, 'session_return': 1, 'tribu': 1}}, 'his_first': 1, 'one_at_a_time': True, 'answers': [1, 1], 'ran': [1, 1, 0, 0], 'cut_told': [1, 1], 'who_and_when': 2,
                           'person': [1, True, True], 'authors': [('session',)] * 2, 'open': 2, 'seeded': True}, counts
         report('V11 what it left: his message first, each request once and its answer back, and what he said told once', counts)
 

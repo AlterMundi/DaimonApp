@@ -2551,6 +2551,15 @@ async fn cross_moved(app: &App) -> Result<()> {
             &told_cut(name.as_deref(), &asked),
         )?;
     }
+    // While something of the conversation comes first (his message that opened
+    // it, say) its door refuses any request. Sent one after the other, the
+    // first would be refused and the next one taken, before it.
+    for (m, _) in &waiting {
+        let target = m.instruction.target;
+        if !busy.contains(&target) && !flag.quiet(target)? {
+            busy.insert(target);
+        }
+    }
     for (m, door) in waiting {
         let (i, call) = (&m.instruction, &m.call);
         if busy.contains(&i.target)

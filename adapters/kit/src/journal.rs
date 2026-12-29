@@ -11,6 +11,8 @@ use daimon_core::ids::{AttemptId, TurnId};
 use daimon_core::model::{EarlyStop, RefusalReason, TurnResult};
 use serde::{Deserialize, Serialize};
 
+use crate::driver::BackgroundTask;
+
 /// One attempt handed to the harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JAttempt {
@@ -84,6 +86,9 @@ pub struct Journal {
     /// Texts written outside any turn, oldest first (bounded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub late: Vec<JLate>,
+    /// What the last worker left behind, with nobody there to be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<BackgroundTask>,
 }
 
 const KEEP_TURNS: usize = 64;
