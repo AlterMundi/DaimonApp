@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, Holder, IdentityCheck,
     PersonMessage, ProbeResult, ProjectContext, RecoveredTurn, Request, SteerAck, TaskEnded,
     TopicGoalChange, TurnInput, WaitCondition,
 };
@@ -1095,8 +1095,9 @@ pub(crate) struct Driver<B: Backend> {
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
-    /// When the harness, asked to stop the turn, is ended instead.
-    stop_by: Option<Instant>,
+    /// When the harness, asked to stop the turn, is ended instead, and what
+    /// for.
+    stop_by: Option<(Instant, owner::Stop)>,
     /// The last sign of the turn, or of a core that waits for it.
     sign_at: Instant,
     /// Journals written (test faults only).
@@ -1755,7 +1756,7 @@ impl<B: Backend> Driver<B> {
             .as_ref()
             .is_some_and(|a| a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none());
         if due && self.tools.is_empty() && self.b.at_rest() {
-            self.stop_turn();
+            self.stop_turn(owner::Stop::Leave);
         }
     }
 
@@ -1940,7 +1941,7 @@ impl<B: Backend> Driver<B> {
                     .as_ref()
                     .is_some_and(|a| a.id == turn && a.committed)
                 {
-                    self.stop_turn();
+                    self.stop_turn(owner::Stop::Turn(turn));
                     self.restore_let_go(STOPPED);
                 } else {
                     self.settle_unopened(turn);
@@ -2243,19 +2244,20 @@ impl<B: Backend> Driver<B> {
     /// other waits for nobody and ends, as when its core leaves: the core
     /// starts the next one, at its pace.
     fn open_failed(&mut self, reason: String) {
-        self.tell_unopened(reason, false);
+        self.tell_unopened(reason, false, None);
         if !self.alone && self.lock.is_none() {
             self.on_closed();
         }
     }
 
-    fn tell_unopened(&self, reason: String, waits: bool) {
+    fn tell_unopened(&self, reason: String, waits: bool, holder: Option<Holder>) {
         Kit::emit(&AdapterEvent::OpenFailed {
             reason,
             ended: self.alone,
             account: self.b.no_account(),
             gone: self.kit.history_gone,
             waits,
+            holder,
         });
     }
 

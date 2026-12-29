@@ -247,6 +247,7 @@ impl World {
                         self.event(
                             sid,
                             AdapterEvent::OpenFailed {
+                                holder: None,
                                 reason: "nor open again where it was".into(),
                                 ended: gone,
                                 account: false,

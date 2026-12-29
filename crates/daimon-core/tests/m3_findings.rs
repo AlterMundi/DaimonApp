@@ -138,6 +138,7 @@ fn f9_a_failed_relocation_leaves_the_conversation_where_it_was() {
             s.event(
                 &sid,
                 AdapterEvent::OpenFailed {
+                    holder: None,
                     reason: "nor open again where it was".into(),
                     ended: gone,
                     account: false,

@@ -8,7 +8,7 @@ use super::control::{ResumeEnd, delivery_state, settle_progress};
 use super::door::{Stage, To};
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
-    AdapterEvent, CONTRACT_VERSION, ControllerOp, InterruptSupport, RecoveredTurn, Request,
+    AdapterEvent, CONTRACT_VERSION, ControllerOp, Holder, InterruptSupport, RecoveredTurn, Request,
     SteerAck,
 };
 use crate::error::CoreError;
@@ -18,9 +18,9 @@ use crate::ids::{
 };
 use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
-    DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
-    ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart, ReturnAddress,
-    SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    DeliveryState, EarlyStop, Evidence, EvidenceKind, Failures, FenceReason, InterruptCause,
+    InterruptReason, ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart,
+    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 use crate::provenance::{Born, Provenance, Statement};
 
@@ -145,6 +145,8 @@ impl Core {
                 if relocating.is_none() || !self.state.is_child(&conversation) {
                     self.failures.remove(sid);
                     self.open_again(sid);
+                } else if let Some(f) = self.failures.get_mut(sid) {
+                    f.holder = None; // Nobody keeps it: it opened.
                 }
                 // Before the session serves: what this worker reports as lost
                 // ran in an earlier one, and ends nothing here.
@@ -172,6 +174,7 @@ impl Core {
                 account,
                 gone,
                 waits,
+                holder,
             } => {
                 let link = self.links.entry(sid.clone()).or_default();
                 if ended {
@@ -190,7 +193,9 @@ impl Core {
                 if gone && (self.history_gone(sid) || opened) {
                     return;
                 }
-                self.links.entry(sid.clone()).or_default().gave_up = !waits;
+                let link = self.links.entry(sid.clone()).or_default();
+                link.gave_up = !waits;
+                self.failures.entry(sid.clone()).or_default().holder = holder;
                 self.did_not_open(sid, &reason);
                 if let Some(f) = self.failures.get_mut(sid) {
                     f.account = account;
@@ -1672,19 +1677,14 @@ impl Core {
             && let Some(s) = self.state.sessions.get(sid)
             && let Some(mut c) = self.state.conversations.get(&s.conversation).cloned()
             && !c.told_closed
-            && let ways = project(&c.id).map_or_else(
-                || "what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session.".into(),
-                |p| if self.restarts.contains_key(sid) {
-                    "what is asked about it waits, and I keep asking. Nothing ends that harness by itself.".into()
-                } else {
-                    format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only.")
+            && let text = f.holder.as_ref().map_or_else(
+                || {
+                    let asks = self.restarts.contains_key(sid);
+                    does_not_open(&reason, project(&c.id).as_deref(), asks)
                 },
+                |h| held(h, self.state.is_child(&c.id)),
             )
-            && self.notice_home(
-                &c.id,
-                Vec::new(),
-                format!("The session of this conversation does not open: {reason}. Nothing is lost: {ways}"),
-            )
+            && self.notice_home(&c.id, Vec::new(), text)
         {
             c.told_closed = true;
             self.put_conversation(c);
@@ -1731,6 +1731,24 @@ impl Core {
             .collect();
         for sid in due {
             self.retry_open(&sid);
+        }
+        self.held_under_a_stop();
+    }
+
+    /// Under a Stop the worker that waits for a holder is not replaced, so it
+    /// does not fail again. Its person is told all the same, when the next try
+    /// would have been.
+    fn held_under_a_stop(&mut self) {
+        let now = self.now;
+        let due = |f: &Failures| {
+            f.count == 1 && f.holder.is_some() && f.retry_at.is_some_and(|at| at <= now)
+        };
+        let due: Vec<SessionId> = (self.failures.iter())
+            .filter(|(_, f)| due(f))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in due {
+            self.did_not_open(&sid, "");
         }
     }
 
@@ -2201,4 +2219,40 @@ fn reason_name(r: crate::model::RefusalReason) -> &'static str {
         crate::model::RefusalReason::Busy => "harness busy",
         crate::model::RefusalReason::Unavailable => "harness unavailable",
     }
+}
+
+/// What the human reads once when a session does not open. `asks`: its harness
+/// is to start again first, and is asked whether it rests.
+fn does_not_open(reason: &str, project: Option<&str>, asks: bool) -> String {
+    let ways = project.map_or_else(
+        || "what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session.".into(),
+        |p| if asks {
+            "what is asked about it waits, and I keep asking. Nothing ends that harness by itself.".into()
+        } else {
+            format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only.")
+        },
+    );
+    format!("The session of this conversation does not open: {reason}. Nothing is lost: {ways}")
+}
+
+/// The same where a process that its record names may still write it: nothing
+/// here ends it, somebody does. How is said to whoever keeps this host, not here.
+fn held(by: &Holder, project: bool) -> String {
+    let pid = by.pid;
+    let (es, en) = if project {
+        (
+            "Lo que se le pida queda sin respuesta por ahora",
+            "What is asked of it has no answer for now",
+        )
+    } else {
+        (
+            "Lo que escribas acá queda sin respuesta por ahora",
+            "What you write here has no answer for now",
+        )
+    };
+    let [dicho, told] = by.told();
+    format!(
+        "{es}: un proceso que nombra el registro de esta sesión no la deja abrir (proceso {pid}). {dicho} Lo que se escriba espera, y se contesta cuando termine.\n\n\
+         {en}: a process that this session's record names keeps it from opening (process {pid}). {told} What is written waits, and is answered once that ends."
+    )
 }

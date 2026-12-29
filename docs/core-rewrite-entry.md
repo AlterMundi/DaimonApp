@@ -945,6 +945,11 @@ episodes are:
 - `session_start`: the session did not open three times in a row. Its turns
   never begin, so no failed turn tells it. Only a worker that opens the
   session ends it, also across restarts of the entry.
+- `session_held`: a process that its record names keeps it from opening, seen in
+  two tries in a row, as the person is told. The action says
+  what to look at before anybody ends it by hand; how often this opens counts how often a session
+  waits for somebody. It ends as `session_start`, which is not opened for the
+  same.
 - `identity`: the session fenced as `IdentityRefused`, a standing identity
   file that is not valid (the last valid revision is served), or no valid
   revision at all. In the last case the entry still refuses to start; the
@@ -2268,6 +2273,26 @@ record above. The entry forgets, with the records, the files of processes that
 do not run. Only an empty regular file counts. Anything else with that name is
 left as it is: it ends nobody, and an end asked for goes on and says it.
 
+Only the owner of a session decides its own end, as nobody else knows what it
+has not written. The next worker asks it and waits. By force nothing here ends
+one but the mark of an end that was begun (above). An owner without a core leaves by itself once it has
+nothing more to write.
+
+The interrupt of a turn is passed on to whoever has it, and forces nothing. The
+request says which turn it is of, or that nobody waits (`leave`), and the worker
+that gets it decides when it acts, not whoever asks: an interrupt stops only
+that turn, running or ended and not written yet, and `leave` never gives up an
+answer that is not written. It looks again when the time it gave itself is over:
+if its end would then lose anything but the outcome of that very turn, it stays
+until the disk writes again.
+What an owner said of itself holds for that moment only, and nothing keeps it. A
+worker that hangs, that somebody paused, or that cannot write keeps its session,
+also where it said that it has no core. After 8 s its next worker says once which
+process it is, whether it is stopped and whether it is proven to be of this
+state directory (`open_failed`, `holder`). What it may
+have is not said, as only the process knows. A question to it has one limit for
+connecting, writing and reading: a full queue holds nobody.
+
 One rule holds for what a record names, for the entry and for the next worker
 of the session:
 
@@ -2288,18 +2313,31 @@ stopped or ended only with that proof and with that very lock open. A process
 that no record of this directory names cannot be known here: do not run two
 copies of one state directory.
 
-A session that waits this way has three ways on:
+A session that waits, for either reason, has three ways on:
 
 - By itself: its worker looks at the process four times a second, with no
   model, and opens the session when it ends.
-- Meanwhile what is written waits, unsent. The conversation gets the notice of
-  any session that does not open, once, with the process and its start, and
-  `processes` shows it with `left`.
-- Whoever sees that the process may be ended does it by name, with the three
-  values of `processes`; the entry may be running or not:
-  `daimon-entry end-leftover <config.json> --session ID --pid N --start N`.
-  It ends that process, with all below it, and nothing else, and refuses the
-  worker that has the session now.
+- Meanwhile what is written waits, unsent. From the second try the person reads
+  once in the conversation which process keeps it from opening, and that nothing
+  here ends it (`Holder::told`). It is said to be of an earlier session of this
+  Topic only where that is proven, as above. Where it is not, they read that it
+  may be of another Topic, and that their word is not enough. `held` in the health
+  (`waiting_session` is the one that waits, not the process's) and the alert
+  `session_held` say the same, with its start too, and `processes` shows one that
+  is not proven with `left` and the session its record is of. When another process
+  is in the way, that alert is resolved and opened again.
+- By hand. There is no command for it in this version. That its number, its start
+  and `held` match does not authorise an end: they match too for the worker of
+  another Topic whose record was copied here. Whoever does it looks first at the
+  process's own state directory: the `--state-dir` in `/proc/PID/cmdline` of the
+  worker, or of the worker above it, or for a harness left alone the file of it
+  that `/proc/PID/fd` shows open. Only if that is this entry's `DIR/adapter`,
+  `held` has `proven` and field 22 of `/proc/PID/stat` is still that start is it
+  ended, on the word of the person who waits, with `kill -KILL PID`. The next
+  worker ends the harness it leaves and opens the session. That person decides
+  without knowing for sure whether an answer is lost. If it is of another
+  directory, or that cannot be seen, it is not ended on this person's word: first
+  find out whose it is.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and

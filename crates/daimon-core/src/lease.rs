@@ -14,7 +14,7 @@
 //! not signalled, the session does not open beside it, and the health shows
 //! it. Gone: the session opens. A copy of a state directory, or one that was
 //! moved, has records that name the processes of somebody else. What is not
-//! proven ends by itself, or on an explicit request ([`end_left`]).
+//! proven ends by itself, or somebody ends it by hand.
 //!
 //! A worker is stopped, with all below it, before it is killed. Whoever ends
 //! one writes first, in the state directory, that this exact process is being
@@ -22,10 +22,11 @@
 //! session reads that and finishes the end ([`finish`]).
 
 use std::fs::File;
-use std::io::{Error, ErrorKind};
+use std::io::{Error, ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -166,6 +167,44 @@ impl Lease {
     }
 }
 
+/// Connects to a socket of this host within that time. Where nobody takes
+/// connections and the queue is full, connecting waits, and a timeout set on the
+/// connected stream comes too late.
+///
+/// # Errors
+/// Nobody listens there, or the time is over (`WouldBlock`).
+pub fn connect(socket: &Path, within: Duration) -> std::io::Result<UnixStream> {
+    use rustix::net::{self, AddressFamily, SocketFlags, SocketType, sockopt};
+    let of = net::SocketAddrUnix::new(socket)?;
+    let (unix, stream) = (AddressFamily::UNIX, SocketType::STREAM);
+    let fd = net::socket_with(unix, stream, SocketFlags::CLOEXEC, None)?;
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(within))?;
+    net::connect(&fd, &of)?;
+    Ok(fd.into())
+}
+
+/// A question to the worker that said it is asked at that socket, connected,
+/// written and answered within `wait` in all, or not at all. One that is
+/// stopped is not asked: it does not answer.
+#[must_use]
+pub fn ask(worker: &ProcessId, socket: &Path, request: &Value, wait: Duration) -> Option<Value> {
+    if !worker.goes_on() {
+        return None;
+    }
+    let started = Instant::now();
+    let left = || (wait.checked_sub(started.elapsed())).filter(|left| !left.is_zero());
+    let mut stream = connect(socket, left()?).ok()?;
+    stream.set_write_timeout(left()).ok()?;
+    stream.write_all(format!("{request}\n").as_bytes()).ok()?;
+    let (mut said, mut part) = (Vec::new(), [0; 4096]);
+    while said.last() != Some(&b'\n') {
+        stream.set_read_timeout(Some(left()?)).ok()?;
+        let read = stream.read(&mut part).ok().filter(|read| *read > 0)?;
+        said.extend_from_slice(part.get(..read)?);
+    }
+    serde_json::from_slice(&said).ok()
+}
+
 const ENDING: &str = "ending-";
 
 /// Where it is said that this exact process is being ended. The name says all
@@ -213,8 +252,8 @@ pub fn end(dir: Option<&Path>, worker: &ProcessId, within: Duration) -> bool {
 /// The ends begun in `dir`: where each is said, and of whom.
 fn ends(dir: &Path) -> Vec<(PathBuf, ProcessId)> {
     let of = |file: PathBuf| {
-        let named = file.file_name()?.to_str()?.strip_prefix(ENDING)?;
-        let mut parts = named.splitn(3, '-');
+        let name = file.file_name()?.to_str()?.strip_prefix(ENDING)?;
+        let mut parts = name.splitn(3, '-');
         let p = ProcessId {
             pid: parts.next()?.parse().ok()?,
             start: parts.next()?.parse().ok()?,
@@ -296,38 +335,6 @@ pub fn reap(dir: &Path) {
             Err(e) => eprintln!("{e}"),
         }
     }
-}
-
-/// Ends exactly one process a worker left, with all below it, on an explicit
-/// request that names it (`daimon-entry end-leftover`): what nothing proves to
-/// be of `dir`, or a worker that no longer has its lock. False when no record
-/// in `dir` names it for that session, or it does not run.
-///
-/// # Errors
-/// It is at work for this very session, or it was not seen to end.
-pub fn end_left(dir: &Path, session: &str, pid: u32, start: u64) -> Result<bool, String> {
-    for path in all(dir) {
-        let Ok(Some(lease)) = Lease::read(&path) else {
-            continue;
-        };
-        if lease.session.as_ref().is_none_or(|s| s.0 != session) {
-            continue;
-        }
-        let Some(process) = lease.running().find(|p| p.pid == pid && p.start == start) else {
-            continue;
-        };
-        if lease.holds(dir, &path.with_extension("lock")) {
-            return Err(format!(
-                "process {pid} is of the worker that has this session now, not left by one: stop its turn instead"
-            ));
-        }
-        return if process.terminate(END * 5) {
-            Ok(true)
-        } else {
-            Err(format!("process {pid} was not seen to end: ask again"))
-        };
-    }
-    Ok(false)
 }
 
 /// The processes of a state directory that run now, for a health report, and

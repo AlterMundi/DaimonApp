@@ -10,7 +10,7 @@ use std::sync::Arc;
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, CompactionSupport, ContractVersion, ControllerOp, ControllerReply, HoldCondition,
-    IdentityCheck, ProbeResult, ProjectContext, Request, TurnInput,
+    Holder, IdentityCheck, ProbeResult, ProjectContext, Request, TurnInput,
 };
 use daimon_core::engine::{ArbiterQuota, Paused, ProjectView};
 use daimon_core::ids::{
@@ -875,6 +875,7 @@ fn a_history_that_is_gone_is_begun_again_once_and_told() {
         s.event(
             sid,
             AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "no such session".into(),
                 ended: true,
                 gone: true,
@@ -1333,6 +1334,7 @@ fn a_session_that_did_not_open_is_tried_with_the_next_request() {
         s.event(
             &alpha,
             AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "no network".into(),
                 ended: true,
                 gone: false,
@@ -1434,6 +1436,7 @@ fn a_history_that_is_gone_before_it_served_is_begun_again() {
     s.event(
         &alpha,
         AdapterEvent::OpenFailed {
+            holder: None,
             reason: "no such session".into(),
             ended: true,
             gone: true,
@@ -1657,6 +1660,46 @@ fn a_project_that_runs_what_only_its_adapter_knows_follows_after_it() {
     s.event(&alpha, AdapterEvent::Relocated { workspace });
     s.serve(&alpha, "ruled there");
     assert!(!asked_rest(&mut s, &alpha), "it is to be replaced again");
+}
+
+/// Whoever kept a project's session from opening keeps it no more once it
+/// opened, also while it is still to follow its parent.
+#[test]
+fn a_project_that_opened_and_is_to_move_is_kept_by_nobody() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    s.exit(&alpha);
+    elsewhere(&mut s, &main);
+    ask(&mut s, 2, Some("alpha"), "two");
+    let holder = Holder {
+        pid: 7,
+        start: 1,
+        stopped: false,
+        proven: true,
+    };
+    s.event(
+        &alpha,
+        AdapterEvent::OpenFailed {
+            holder: Some(holder.clone()),
+            reason: "process 7 keeps it".into(),
+            ended: false,
+            account: false,
+            gone: false,
+            waits: true,
+        },
+    );
+    assert_eq!(view(&s, "alpha").held_by, Some(holder));
+    s.boot(&alpha);
+    let seen = view(&s, "alpha");
+    assert_eq!((seen.held_by, seen.failed_opens), (None, 1));
+    let workspace = "/w/elsewhere".to_string();
+    s.event(&alpha, AdapterEvent::Relocated { workspace });
+    s.serve(&alpha, "ruled there");
+    assert_eq!(view(&s, "alpha").failed_opens, 0);
 }
 
 /// One that never says whether it rests, and one from before the question
@@ -2085,6 +2128,7 @@ fn what_a_lost_session_was_asked_is_read_by_the_next() {
     s.event(
         &alpha,
         AdapterEvent::OpenFailed {
+            holder: None,
             reason: "no such session".into(),
             ended: true,
             account: false,

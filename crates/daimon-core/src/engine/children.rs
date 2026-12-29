@@ -53,6 +53,9 @@ pub struct ProjectView {
     pub resident: bool,
     /// How often in a row its session did not open, in this process.
     pub failed_opens: u32,
+    /// Who had it the last time it did not open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<crate::contract::Holder>,
     /// How many sessions it had, this one among them.
     pub sessions: usize,
     /// Where their harnesses keep their histories, as far as they said.
@@ -899,6 +902,7 @@ impl Core {
             failed_opens: session
                 .and_then(|s| self.failures.get(&s.id))
                 .map_or(0, |f| f.count),
+            held_by: session.and_then(|s| self.failures.get(&s.id)?.holder.clone()),
             sessions: had().count(),
             transcripts: had().filter_map(|s| s.transcript.clone()).collect(),
             stopped: self.stopped(id),

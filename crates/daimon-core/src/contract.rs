@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 30,
+    minor: 31,
 };
 
 impl ContractVersion {
@@ -1105,6 +1105,43 @@ pub enum Request {
     },
 }
 
+/// The exact process that keeps a session from opening, as the record of that
+/// session names it (1.31).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Holder {
+    /// Its number.
+    pub pid: u32,
+    /// When it started, as the kernel says it: another process that has the
+    /// number later has another.
+    pub start: u64,
+    /// It was stopped, by a signal or a debugger, when this was said.
+    #[serde(default)]
+    pub stopped: bool,
+    /// It is proven to be of this state directory. No: it may be of another
+    /// conversation, whose record came here.
+    #[serde(default)]
+    pub proven: bool,
+}
+
+impl Holder {
+    /// Whose it is and what whoever may end it has to know, in Spanish and
+    /// English: the same wherever it is told.
+    #[must_use]
+    pub const fn told(&self) -> [&'static str; 2] {
+        if self.proven {
+            [
+                "Es de una sesión anterior de este Topic. Puede estar trabajando, pausado o sin poder escribir algo: si se lo termina, puede perderse una respuesta. Nada acá lo termina: se hace a mano, y solo con la palabra de la persona que espera.",
+                "It is of an earlier session of this Topic. It may be at work, paused or unable to write something: if it is ended, an answer may be lost. Nothing here ends it: that is done by hand, and only with the word of the person who waits.",
+            ]
+        } else {
+            [
+                "No está probado que sea de este Topic: puede ser de otro, y estar trabajando. Nada acá lo termina, y no alcanza con la palabra de quien espera acá: primero hay que saber de quién es.",
+                "It is not proven to be of this Topic: it may be of another one, and at work. Nothing here ends it, and the word of the person who waits here is not enough: first find out whose it is.",
+            ]
+        }
+    }
+}
+
 /// Adapter → Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -1146,6 +1183,10 @@ pub enum AdapterEvent {
         /// that turn's outcome.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gone: bool,
+        /// Whoever still has the session, with `waits` (1.31). Absent: nobody
+        /// has it, or it is not known who.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<Holder>,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {

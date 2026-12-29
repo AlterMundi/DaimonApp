@@ -7,10 +7,11 @@ mod common;
 use common::{Sim, c, caps, config, human};
 use daimon_core::CoreConfig;
 use daimon_core::contract::{
-    AdapterEvent, CONTRACT_VERSION, Descriptor, IdentityCheck, ProbeResult, RecoveredTurn, Request,
+    AdapterEvent, CONTRACT_VERSION, Descriptor, Holder, IdentityCheck, ProbeResult, RecoveredTurn,
+    Request,
 };
 use daimon_core::ids::{HarnessName, OriginalId, SessionId, TurnId};
-use daimon_core::model::{InterruptCause, Spend, TurnResult};
+use daimon_core::model::{InterruptCause, Spend, Surface, TurnResult};
 
 /// A core that starts again with a turn of the one before under way.
 fn restarted(dir: &tempfile::TempDir, later: u64) -> (Sim, SessionId, TurnId, OriginalId) {
@@ -116,6 +117,7 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     s.event(
         &sid,
         AdapterEvent::OpenFailed {
+            holder: None,
             gone: false,
             reason,
             ended: false,
@@ -143,6 +145,7 @@ fn a_worker_opens_the_session_it_could_not_open_before() {
     s.event(
         &sid,
         AdapterEvent::OpenFailed {
+            holder: None,
             reason,
             ended,
             account: false,
@@ -171,6 +174,131 @@ fn a_worker_opens_the_session_it_could_not_open_before() {
     assert_eq!(s.outcome_of(&waits), "settled");
 }
 
+/// #2080: a process of an earlier session has it, and nothing here ends it.
+/// The person is told once, in plain words, and whoever keeps the host sees
+/// which process it is.
+#[test]
+fn a_person_is_told_once_that_an_earlier_session_has_theirs() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.exit(&sid);
+    let waits = s.say("c1", "Hello?");
+    let by = Holder {
+        pid: 4242,
+        start: 99,
+        stopped: true,
+        proven: true,
+    };
+    let fails = |s: &mut Sim| {
+        up(s, &sid);
+        s.event(
+            &sid,
+            AdapterEvent::OpenFailed {
+                reason: "process 4242 (start 99) may still write it".into(),
+                ended: false,
+                account: false,
+                gone: false,
+                waits: true,
+                holder: Some(by.clone()),
+            },
+        );
+    };
+    let notices = |s: &Sim| -> Vec<String> {
+        let all = s.core.pending_deliveries(Surface::Telegram);
+        all.iter().map(|d| d.text.clone()).collect()
+    };
+    fails(&mut s);
+    assert!(notices(&s).is_empty(), "told at the first try");
+    for _ in 0..3 {
+        let ended = s.ended.len();
+        while s.ended.len() == ended {
+            s.advance(60_000);
+        }
+        s.exit(&sid);
+        fails(&mut s);
+    }
+    let told = notices(&s);
+    assert_eq!(told.len(), 1, "{told:?}");
+    for words in [
+        "(proceso 4242)",
+        "(process 4242)",
+        "only with the word of the person who waits",
+    ] {
+        assert!(told[0].contains(words), "{told:?}");
+    }
+    assert!(by.told().iter().all(|t| told[0].contains(t)), "{told:?}");
+    for inside in ["/", "start", "stopped", sid.as_str()] {
+        assert!(!told[0].contains(inside), "{inside}: {told:?}");
+    }
+    // Of one that may be another's it is not said to be its own.
+    let [es, en] = Holder {
+        proven: false,
+        ..by.clone()
+    }
+    .told();
+    assert!(!es.contains("sesión anterior") && !en.contains("earlier session"));
+    assert!(es.contains("de quién es") && en.contains("whose it is"));
+    let held = |s: &Sim| s.obs().conversations[0].held_by.clone();
+    assert_eq!(held(&s), Some(by.clone()));
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session: format!("native-{sid}"),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            recovered: Vec::new(),
+        },
+    );
+    assert_eq!(held(&s), None);
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "Done");
+    assert_eq!(s.outcome_of(&waits), "settled");
+}
+
+/// Under a Stop the worker that waits is not replaced: the person is told when
+/// the next try would have been, once.
+#[test]
+fn a_person_who_stopped_it_is_told_too_who_has_the_session() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Work");
+    let _ = s.start(&sid);
+    s.exit(&sid);
+    up(&mut s, &sid);
+    stop(&mut s);
+    let holder = Some(Holder {
+        pid: 4242,
+        start: 99,
+        stopped: true,
+        proven: true,
+    });
+    s.event(
+        &sid,
+        AdapterEvent::OpenFailed {
+            reason: "process 4242 (start 99) may still write it".into(),
+            ended: false,
+            account: false,
+            gone: false,
+            waits: true,
+            holder,
+        },
+    );
+    let told = |s: &Sim| {
+        let all = s.core.pending_deliveries(Surface::Telegram);
+        let held = all.iter().filter(|d| d.text.contains("(process 4242)"));
+        held.count()
+    };
+    assert_eq!(told(&s), 0);
+    let ended = s.ended.len();
+    for _ in 0..10 {
+        s.advance(60_000);
+    }
+    assert_eq!((told(&s), s.ended.len()), (1, ended));
+    assert_eq!(s.obs().conversations[0].failed_opens, 2);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+}
+
 /// A stop is confirmed when nothing of it can run, not when the session opens:
 /// the worker that cannot open it says whether what ran before has ended.
 #[test]
@@ -189,6 +317,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
             s.event(
                 &sid,
                 AdapterEvent::OpenFailed {
+                    holder: None,
                     reason,
                     ended,
                     account: false,
@@ -318,6 +447,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
         s.event(
             &sid,
             AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "journal: damaged".into(),
                 ended: true,
                 account: false,
@@ -395,6 +525,7 @@ fn a_stopped_conversation_holds_its_failed_open_retry_until_resumed() {
         s.event(
             &sid,
             AdapterEvent::OpenFailed {
+                holder: None,
                 reason: "still closed".into(),
                 ended: false,
                 account: false,
@@ -437,6 +568,7 @@ fn a_stopping_conversation_holds_its_failed_open_retry_until_resumed() {
     s.event(
         &sid,
         AdapterEvent::OpenFailed {
+            holder: None,
             reason: "a process may still write it".into(),
             ended: false,
             account: false,
@@ -500,6 +632,7 @@ fn fails(s: &mut Sim, sid: &SessionId, ended: bool) {
     s.event(
         sid,
         AdapterEvent::OpenFailed {
+            holder: None,
             reason,
             ended,
             account,
