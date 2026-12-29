@@ -98,8 +98,9 @@ pub struct Pool {
     broker: String,
     home: String,
     seat: Option<Seat>,
-    /// What the provider said of this seat's windows, not recorded yet.
-    windows: Vec<Value>,
+    /// What the provider said of this seat, as it came, not recorded yet: the
+    /// broker says what it means.
+    readings: Vec<Value>,
     /// The seats that are out and that the pool has not recorded yet.
     out: Vec<Out>,
     /// Where `out` is kept for the session's next worker.
@@ -218,7 +219,7 @@ impl Pool {
             broker,
             home,
             seat: None,
-            windows: Vec::new(),
+            readings: Vec::new(),
             out: Vec::new(),
             kept,
             held_up: false,
@@ -231,8 +232,6 @@ impl Pool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mut seen = json!({ "window": info["rateLimitType"], "status": info["status"],
-            "utilization": info["utilization"], "resetsAt": info["resetsAt"] });
         // The reset of paid use says nothing of the plan's quota.
         let mut until = info["resetsAt"]
             .as_u64()
@@ -242,8 +241,6 @@ impl Pool {
         let paid = info["isUsingOverage"] == true;
         if paid {
             until = until.or(Some(now + PLAN));
-            seen["status"] = json!("rejected");
-            seen["resetsAt"] = json!(until);
         }
         if let (Some(until), Some(Seat { account, .. }), true) =
             (until, &self.seat, paid || info["status"] == "rejected")
@@ -260,8 +257,8 @@ impl Pool {
                 eprintln!("the limit of the seat: {e}");
             }
         }
-        if self.windows.len() < READINGS {
-            self.windows.push(seen);
+        if self.readings.len() < READINGS {
+            self.readings.push(info.clone());
         }
         paid
     }
@@ -299,7 +296,7 @@ impl Pool {
     fn tell(&mut self, take: &Value) -> Option<Value> {
         let answer = ask(&self.broker, &self.file, &self.request(take))?;
         let answer: Value = serde_json::from_str(&answer).ok()?;
-        self.windows.clear();
+        self.readings.clear();
         let recorded = answer["recorded"].as_array().cloned().unwrap_or_default();
         if !recorded.is_empty() {
             self.out.retain(|o| !recorded.contains(&json!(o.account)));
@@ -312,7 +309,7 @@ impl Pool {
     }
 
     fn request(&self, take: &Value) -> Value {
-        json!({ "directory": self.seat.as_ref().map(|s| &s.directory), "windows": self.windows,
+        json!({ "directory": self.seat.as_ref().map(|s| &s.directory), "readings": self.readings,
                 "out": self.out, "take": take })
     }
 
@@ -324,9 +321,9 @@ impl Pool {
             if !self.out.is_empty() {
                 eprintln!("the pool did not record that the seat is out; it is kept");
             }
-        } else if !self.windows.is_empty() {
+        } else if !self.readings.is_empty() {
             let request = self.request(&Value::Null);
-            self.windows.clear();
+            self.readings.clear();
             let (broker, file) = (self.broker.clone(), self.file.clone());
             std::thread::spawn(move || ask(&broker, &file, &request));
         }

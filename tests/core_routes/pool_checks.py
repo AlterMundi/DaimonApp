@@ -1231,6 +1231,29 @@ def moved_off(p, native, origin, tid):
     w.p.wait()
 
 
+def way_back(p):
+    """The adapter of the release before takes over at rest what this one left.
+    With EARLIER_ADAPTERS (a directory of its binaries) that adapter runs."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    p.limit(p.pin(native), 1200, status='allowed', serves=True, utilization=.17)
+    texts(w.run('t2', 'Second'))
+    until('not recorded', lambda: p.rows('SELECT 1 FROM usage WHERE utilization=.17'))
+    assert next(w.state.glob('seat-out-*.json')).read_text() == '[]'
+    w.close()
+    now, p.target = p.target, os.environ.get('EARLIER_ADAPTERS', p.target)
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('t3', 'Back'))
+    w.close()
+    p.target = now
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('t4', 'Forward'))
+    assert [times(w, t) for t in ('First', 'Second', 'Back', 'Forward')] == [1] * 4, w.history()
+
+
 def paid_use_unreadable(p):
     """What an earlier worker kept cannot be read: no turn runs on a guess."""
     native, origin, kept = on_paid_use(p)
@@ -1585,6 +1608,7 @@ CHECKS = [
     ('a seat on paid use is out', paid_use),
     ('a seat on paid use is out, whatever window it names', paid_use_of_its_own),
     ('paid use counts until the pool has it', paid_use_unrecorded),
+    ('the adapter of the release before goes on where this one stopped', way_back),
     ('what is known of the seats cannot be read', paid_use_unreadable),
     ('paid use is kept where no file can be replaced', paid_use_no_rename),
     ('paid use stays with a seat that moved', paid_use_seat_moved),
