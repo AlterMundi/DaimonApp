@@ -317,6 +317,10 @@ K110 The subagents of a conversation are given its project, each time one
 K111 A turn that outlives its core is told the truth by its tools: of a call that
     was sent, that it may have been done; of one made later, that it was not, and
     that no other is answered in that turn.
+K112 Antigravity over its SDK sends every file it looked at again in each request:
+    once they no longer fit the oldest are left out, the same ones after a restart
+    of the worker, and the session goes on. A request that does not fit without
+    them is refused once, with the reason, and the next turn is served.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -325,6 +329,7 @@ usage: kit_checks.py TARGET_DIR
 import contextlib
 import fcntl
 import hashlib
+import http.server
 import json
 import os
 import pathlib
@@ -4164,6 +4169,50 @@ def k107(route):
         assert cut != task and not any(e.get('told') for e in a.seen[n:]), a.seen[n:]
 
 
+def k112():
+    sent = []
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            sent.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['request']['contents'])
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    def files():
+        return [(len(r['parts']), 'left_out' in r['response'], r['response']['output'])
+                for c in sent[-1] for p in c['parts'] if (r := p.get('functionResponse'))]
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    options = (f'upstream=http://127.0.0.1:{server.server_port}', 'project=p', 'user-agent=fixture')
+    try:
+        with Agy([x for o in options for x in ('--option', o)], 'agy-sdk') as a:
+            token = a.state / '.gemini/antigravity-cli/antigravity-oauth-token'
+            token.parent.mkdir(parents=True)
+            token.write_text(json.dumps({'token': {'access_token': 'x', 'refresh_token': 'x', 'expiry': '2999-01-01T00:00:00Z'}}))
+            token.chmod(0o600)
+            native = a.open()['native_session']
+            assert answer(a.run('t1', 'One [fixture:look=38]')) and files() == [(1, False, 'the file')], files()
+            fits = [(0, True, 'the file'), (1, False, 'the file')]
+            for tid, text in (('t2', 'Two [fixture:look=38]'), ('t3', 'And now?')):
+                got = a.run(tid, text)
+                assert answer(got) and files() == fits, (tid, got, files())
+            a.open(native)
+            assert answer(a.run('t4', 'After a restart')) and files() == fits, files()
+            before = len(sent)
+            got = a.run('t5', 'Too much [fixture:bulk=70]')
+            told = next(e for e in a.seen if e['event'] == 'outcome' and e['turn'] == 't5').get('stopped_early')
+            assert got['result'] == 'completed' and not answer(got) and 'too large to send' in told['reason'], (got, told)
+            assert len(sent) == before, 'the provider was asked'
+            assert answer(a.run('t6', 'And then?')) and files() == fits, files()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def k97(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -5267,6 +5316,7 @@ def main():
                        for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      *((f'K111 {r}: a turn that outlives its core is told what became of its calls', lambda r=r: k111(r))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
+                     ('K112 Antigravity SDK: large files looked at never lock their conversation', k112),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

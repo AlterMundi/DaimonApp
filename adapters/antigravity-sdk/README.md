@@ -289,6 +289,13 @@ agy localharness has not (`BUILTIN_SKILLS` in `src/config.rs`).
   `fetchAvailableModels`. A 503 or 529 is `busy`, and a 401 or 403 that a
   refresh did not fix is `unavailable`. localharness retries a model call at
   most twice.
+- A `view_file` result is in the request as `functionResponse.parts[].inlineData`,
+  and again in every later one. When a request passes 64 MiB (`MAX_BODY`; Code
+  Assist served one of 51 MB, the Gemini API documents 100 MB) the bridge leaves
+  out the oldest files until it fits and says so in `response.left_out`: those
+  `parts` take no text. If it still does not fit the bridge answers 400, nothing
+  is sent, and the turn ends with that reason (`End::Refused`), unless it had
+  worked: then it is uncertain, as any other failure. More than 1 GiB is not read.
 
 ## Risks
 

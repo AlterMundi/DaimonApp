@@ -20,6 +20,14 @@ fn errors_end_turns_by_what_code_assist_said() {
     assert_eq!(classify("Error 503, Message: overloaded", None), End::Busy);
     assert_eq!(classify("Error 401, Message: fake", None), End::Unavailable);
     assert!(matches!(classify("something else", None), End::Failed(_)));
+    // As localharness 0.1.24 tells the bridge's own refusal, and the provider's.
+    let of = |status| format!("Error 400, Message: too large, Status: {status}, Details: []");
+    let refused = End::Refused("too large".into());
+    assert_eq!(classify(&of("BRIDGE"), None), refused);
+    assert!(matches!(
+        classify(&of("INVALID_ARGUMENT"), None),
+        End::Failed(_)
+    ));
 }
 
 #[test]

@@ -29,6 +29,8 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from claude_fixture import CONT, Harness
@@ -271,7 +273,39 @@ class LocalHarness(Harness):
         u = {'promptTokenCount': '100', 'candidatesTokenCount': '5', 'totalTokenCount': '105'}
         self.emit(usageUpdate={'agents': [{'trajectoryId': self.cid, 'usage': u}], 'total': u})
 
+    def asked(self, d):
+        """The model's request, with every file looked at so far, as 0.1.24
+        sends it (only once there is one); the error it met."""
+        looked = self.state / f'looked-{self.cid}'
+        if d.get('look'):
+            with looked.open('a') as f:
+                f.write(d['look'] + '\n')
+        files = looked.read_text().split() if looked.exists() else []
+        if not files and not d.get('bulk'):
+            return None
+        data = [{'inlineData': {'mimeType': 'video/mp4', 'data': 'A' * (int(mb) * 4_000_000 // 3)}} for mb in files]
+        contents = [{'role': 'model', 'parts': [{'functionResponse': {
+            'id': str(i), 'name': 'view_file', 'parts': [x], 'response': {'output': 'the file'}}}]} for i, x in enumerate(data)]
+        contents.append({'role': 'user', 'parts': [{'text': 'x' * (int(d.get('bulk') or 0) * 1_000_000)}]})
+        base = self.config['models'][0]['geminiApiEndpoint']['baseUrl']
+        try:
+            urllib.request.urlopen(f'{base}/v1beta/models/m:streamGenerateContent?alt=sse', json.dumps({'contents': contents}).encode()).read()
+        except urllib.error.HTTPError as e:
+            said = json.loads(e.read())['error']
+            return f"Error {e.code}, Message: {said['message']}, Status: {said['status']}, Details: []"
+        return None
+
     # The Claude fixture's turn, in localharness's events ----------------
+    def turn(self, text, continuation=None):
+        error = self.asked(parse(text))
+        if not error:
+            return super().turn(text, continuation)
+        self.native.received('submit', text)
+        self.accepted(text)
+        self.refused(error, False)
+        self.ws.conn.close()  # as 0.1.24 does after a run that failed
+        sys.exit(0)
+
     def accepted(self, text, steer=False, silent=False):
         self.silent = 'work_first' in parse(text)
         if not steer and not self.continuing:
@@ -350,7 +384,7 @@ class LocalHarness(Harness):
         self.finished()
 
     def refused(self, kind, worked):
-        message = ('model unreachable: Error 429, Message: You have exhausted your capacity on this model.'
+        message = (kind if kind.startswith('Error') else 'model unreachable: Error 429, Message: You have exhausted your capacity on this model.'
                    ', Status: RESOURCE_EXHAUSTED' if kind == 'quota'
                    else 'model unreachable: Error 503, Message: overloaded, Status: UNAVAILABLE')
         self.step_update(self.new_step(), 'STATE_ERROR', 'SOURCE_SYSTEM', 'TARGET_USER',

@@ -26,8 +26,16 @@ use crate::token::{Origin, TokenSource};
 
 /// The one Code Assist host the bridge may call.
 pub const CODE_ASSIST: &str = "https://daily-cloudcode-pa.googleapis.com";
-/// The largest request body localharness may send.
+/// The largest request body sent on. Code Assist served one of 51 MB; the
+/// Gemini API documents 100 MB, Code Assist documents nothing.
 const MAX_BODY: usize = 64 * 1024 * 1024;
+/// The largest one read from localharness, which sends every file the model
+/// looked at again in each request.
+const MAX_READ: usize = 1 << 30;
+/// What the model reads in place of a file that is left out.
+const LEFT_OUT: &str = "This file was left out of the request: the media of this conversation no longer fit. To see it again, view a smaller version of it.";
+/// What the person reads when a conversation cannot be sent at all.
+const TOO_LARGE: &str = "this conversation is too large to send, even without the files looked at in it; /renew opens a new session";
 /// The largest error body kept.
 const MAX_ERROR: u64 = 64 * 1024;
 
@@ -123,8 +131,8 @@ pub fn read_request(from: &mut impl BufRead) -> Result<Request, String> {
                 let _ = from.read_line(&mut line);
                 break;
             }
-            if body.len() + size > MAX_BODY {
-                return Err("a body too large".into());
+            if body.len() + size > MAX_READ {
+                return Err(TOO_LARGE.into());
             }
             let at = body.len();
             body.resize(at + size, 0);
@@ -134,13 +142,55 @@ pub fn read_request(from: &mut impl BufRead) -> Result<Request, String> {
             from.read_line(&mut line).map_err(|e| e.to_string())?;
         }
     } else {
-        if length > MAX_BODY {
-            return Err("a body too large".into());
+        if length > MAX_READ {
+            return Err(TOO_LARGE.into());
         }
         body.resize(length, 0);
         from.read_exact(&mut body).map_err(|e| e.to_string())?;
     }
     Ok(Request { method, path, body })
+}
+
+/// The request within `limit`: when it is larger, the oldest files in it are
+/// left out until it fits, so the next request leaves out the same ones. A
+/// tool's result takes no text among its files: its `response` says it.
+pub fn fit(mut request: Request, limit: usize) -> Result<Request, String> {
+    let mut size = request.body.len();
+    if size <= limit {
+        return Ok(request);
+    }
+    let mut body: Value =
+        serde_json::from_slice(&request.body).map_err(|e| format!("the body: {e}"))?;
+    let mut leaves = |part: &Value| {
+        let file = part["inlineData"]["data"].as_str().map_or(0, str::len);
+        let out = size > limit && file > LEFT_OUT.len();
+        if out {
+            size -= file - LEFT_OUT.len();
+        }
+        out
+    };
+    let contents = body["contents"].as_array_mut().into_iter().flatten();
+    for part in contents.filter_map(|c| c["parts"].as_array_mut()).flatten() {
+        if let Some(result) = part.get_mut("functionResponse") {
+            let Some(files) = result.get_mut("parts").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let all = files.len();
+            files.retain(|f| !leaves(f));
+            if files.len() < all
+                && let Some(said) = result["response"].as_object_mut()
+            {
+                said.insert("left_out".into(), json!(LEFT_OUT));
+            }
+        } else if part.get("thoughtSignature").is_none() && leaves(part) {
+            *part = json!({ "text": LEFT_OUT });
+        }
+    }
+    if size > limit {
+        return Err(TOO_LARGE.into());
+    }
+    request.body = body.to_string().into_bytes();
+    Ok(request)
 }
 
 /// The model and the method of a Gemini API path
@@ -217,8 +267,9 @@ impl Bridge {
         let Ok(read) = conn.try_clone() else { return };
         let mut reader = BufReader::new(read);
         let mut out = conn;
-        let request = match read_request(&mut reader) {
+        let request = match read_request(&mut reader).and_then(|r| fit(r, MAX_BODY)) {
             Ok(r) => r,
+            // The one 400 of the bridge itself: nothing was sent (`classify`).
             Err(e) => {
                 let _ = respond(&mut out, 400, &error_body(400, &e));
                 return;

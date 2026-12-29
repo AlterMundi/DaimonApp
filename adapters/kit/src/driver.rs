@@ -127,6 +127,9 @@ pub enum End {
     Busy,
     /// The harness could not take it.
     Unavailable,
+    /// It was not sent to the model, for this reason, and never can be as it
+    /// is: the person is told, and it is not given again.
+    Refused(String),
     /// The result is unknown.
     Failed(String),
 }
@@ -3275,9 +3278,19 @@ impl<B: Backend> Driver<B> {
                 reason: RefusalReason::Unavailable,
                 reset: None,
             },
-            End::Busy | End::Unavailable | End::Failed(_) | End::Incomplete(_) => {
-                TurnResult::Uncertain
+            End::Refused(why) if !worked => {
+                a.stopped_early = Some(EarlyStop {
+                    reason: why.clone(),
+                    ..EarlyStop::default()
+                });
+                self.accept();
+                self.completed()
             }
+            End::Busy
+            | End::Unavailable
+            | End::Refused(_)
+            | End::Failed(_)
+            | End::Incomplete(_) => TurnResult::Uncertain,
         };
         self.end_turn(result);
     }

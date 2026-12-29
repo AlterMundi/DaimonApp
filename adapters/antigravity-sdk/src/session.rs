@@ -108,6 +108,13 @@ const MAX_FAILURES: usize = 32;
 /// How a turn that ended with an error ends for the kit: the error's text from
 /// localharness and what the bridge saw of Code Assist.
 pub fn classify(error: &str, upstream: Option<&Value>) -> End {
+    // The bridge's own 400: Code Assist was sent nothing.
+    if status_in(error) == Some(400)
+        && let Some((_, said)) = error.split_once("Message: ")
+        && let Some((why, _)) = said.split_once(", Status: BRIDGE")
+    {
+        return End::Refused(why.into());
+    }
     let status = upstream
         .and_then(|u| u["status"].as_u64())
         .or_else(|| status_in(error))
@@ -172,6 +179,8 @@ pub struct Session {
     /// restart of localharness, until the core commits a fresh prompt.
     stopped: bool,
     error: Option<String>,
+    /// The last run failed: localharness closes its connection after it.
+    closes: bool,
     /// Code Assist's refusals told by the bridge in this turn, oldest first,
     /// not yet attributed to a subagent's failure.
     failures: VecDeque<Value>,
@@ -471,6 +480,12 @@ impl Session {
         if runs.works.is_none()
             && runs.background.is_empty()
             && wanted != self.model
+            && let Some(mut p) = self.proc.take()
+        {
+            p.finish(2_000);
+        }
+        // What is written to one that closes is lost.
+        if std::mem::take(&mut self.closes)
             && let Some(mut p) = self.proc.take()
         {
             p.finish(2_000);
@@ -1349,6 +1364,7 @@ impl Session {
                     self.refusal = Some((RefusalReason::Quota, *reset));
                 }
                 self.interrupting = false;
+                self.closes = !s("error").is_empty();
                 self.error = None;
                 self.failures.clear();
                 self.failed_children.clear();
