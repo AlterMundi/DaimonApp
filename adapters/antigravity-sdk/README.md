@@ -293,10 +293,10 @@ agy localharness has not (`BUILTIN_SKILLS` in `src/config.rs`).
   and again in every later one. When a request passes 64 MiB (`MAX_BODY`; Code
   Assist served one of 51 MB, the Gemini API documents 100 MB) the bridge leaves
   out the oldest files until it fits and says so in `response.left_out`: those
-  `parts` take no text. If it still does not fit nothing is sent: the bridge
-  answers 400 and tells the adapter so (`not_sent`), and the turn ends with that
-  reason (`End::Refused`), unless it had worked: then it is uncertain, as any
-  other failure and any 400 of Code Assist. More than 1 GiB is not read.
+  `parts` take no text. If it still does not fit the bridge answers 400 and the
+  turn ends uncertain, as with any other error. Limit: a conversation with more
+  than 64 MiB of plain text ends uncertain in every turn, and nobody proposes
+  `/renew`. More than 1 GiB is not read, with the same end.
 
 ## Risks
 

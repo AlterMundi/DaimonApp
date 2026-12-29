@@ -319,9 +319,9 @@ K111 A turn that outlives its core is told the truth by its tools: of a call tha
     that no other is answered in that turn.
 K112 Antigravity over its SDK sends every file it looked at again in each request:
     once they no longer fit the oldest are left out, the same ones after a restart
-    of the worker, and the session goes on. A request that does not fit without
-    them is refused once, with the reason, and the next turn is served. A 400 of
-    the provider, which got the request, stays uncertain, whatever its body.
+    of the worker, and the session goes on. A turn whose request does not fit
+    without them is uncertain, and the next one is served. So is one that ends by
+    a 400 of the provider, also crossed with a subagent's that did not fit.
 K113 Antigravity over its SDK: a run that fails while a task is behind, with its
     connection open, ends no process: the next turn is served and the task's end told.
 K97 A goal continuation gives the objective in full on the first one, after a
@@ -4209,14 +4209,18 @@ def k112():
             a.open()
             before = len(sent)
             got = a.run('t5', 'Too much [fixture:bulk=70]')
-            told = next(e for e in a.seen if e['event'] == 'outcome' and e['turn'] == 't5').get('stopped_early')
-            assert got['result'] == 'completed' and not answer(got) and 'too large to send' in told['reason'], (got, told)
-            assert len(sent) == before, 'the provider was asked'
+            assert got['result'] == 'uncertain' and len(sent) == before, (got, len(sent))
             assert answer(a.run('t6', 'And then? [fixture:look=1]')) and len(sent) == before + 1, len(sent)
             for tid, body in (('t7', b'remote refused this'), ('t8', b'{"error":{"code":400,"message":"no","status":"INVALID_ARGUMENT"}}')):
                 refusal.append(body)
                 before, got = len(sent), a.run(tid, 'Once more')
                 assert got['result'] == 'uncertain' and len(sent) == before + 1, (tid, got)
+            for steps in ('rl', 'r', 'lr', 'rlc'):
+                a.open()
+                a.run(f'child-{steps}', 'Child [fixture:background=600000,task_type=local_agent]')
+                refusal.append(b'{"error":{"code":400,"message":"remote refusal","status":"INVALID_ARGUMENT"}}')
+                before, got = len(sent), a.run(steps, f'Crossed [fixture:crossed={steps}]')
+                assert got['result'] == 'uncertain' and len(sent) == before + 1, (steps, got)
     finally:
         server.shutdown()
         server.server_close()

@@ -108,12 +108,6 @@ const MAX_FAILURES: usize = 32;
 /// How a turn that ended with an error ends for the kit: the error's text from
 /// localharness and what the bridge saw of Code Assist.
 pub fn classify(error: &str, upstream: Option<&Value>) -> End {
-    // The bridge says that it dropped this request: Code Assist got nothing.
-    if status_in(error) == Some(400)
-        && let Some(why) = upstream.and_then(|u| u["not_sent"].as_str())
-    {
-        return End::Refused(why.into());
-    }
     let status = upstream
         .and_then(|u| u["status"].as_u64())
         .or_else(|| status_in(error))

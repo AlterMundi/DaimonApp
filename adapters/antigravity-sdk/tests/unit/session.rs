@@ -20,14 +20,6 @@ fn errors_end_turns_by_what_code_assist_said() {
     assert_eq!(classify("Error 503, Message: overloaded", None), End::Busy);
     assert_eq!(classify("Error 401, Message: fake", None), End::Unavailable);
     assert!(matches!(classify("something else", None), End::Failed(_)));
-    // Only what the bridge says that it dropped was not sent, whatever the text.
-    let e = "Error 400, Message: no, Status: BRIDGE, Details: []";
-    let dropped = json!({ "relay": "upstream", "status": 400, "not_sent": "too large" });
-    let remote = json!({ "relay": "upstream", "status": 400, "message": "" });
-    let refused = End::Refused("too large".into());
-    assert_eq!(classify(e, Some(&dropped)), refused);
-    assert!(matches!(classify(e, Some(&remote)), End::Failed(_)));
-    assert!(matches!(classify(e, None), End::Failed(_)));
 }
 
 #[test]

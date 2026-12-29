@@ -172,7 +172,7 @@ fn the_limit_is_of_the_body_that_goes_out() {
     assert_eq!(ask(MAX_BODY - around + 1), 400);
     assert_eq!(seen.lock().unwrap().len(), asked, "nothing was sent");
     let told = told.lock().unwrap();
-    assert!(told.iter().any(|v| v["not_sent"] == TOO_LARGE), "{told:?}");
+    assert!(told.iter().all(|v| v["relay"] != "upstream"), "{told:?}");
 }
 
 #[test]

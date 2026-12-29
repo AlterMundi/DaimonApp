@@ -302,7 +302,14 @@ class LocalHarness(Harness):
         if d.get('fails_waiting'):
             self.accepted(text)
             return self.at(self.waited(), error='Error 503, Message: busy')
-        error = self.asked(d)
+        error = None
+        for step in d.get('crossed') or 'r':
+            if step == 'c':
+                self.at('FULLY_IDLE', self.behind[0][1], error=dropped)
+            elif step == 'l':
+                dropped = self.asked({'bulk': '70'})
+            else:
+                error = self.asked({'bulk': '1'} if d.get('crossed') else d)
         if not error:
             return super().turn(text, continuation)
         self.native.received('submit', text)

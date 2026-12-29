@@ -15,8 +15,10 @@ import uuid
 
 # look=MB: Antigravity's SDK face looks at a file of that size, which goes to its
 # model endpoint in every request from then on; bulk=MB: a request with that much text;
+# crossed=STEPS: its run fails by a 400 of the provider (r), crossed with a request of the
+# subagent behind that the bridge drops for its size (l), whose end is told (c) or not;
 # fails_waiting: its run fails while a task is behind, and its connection stays open.
-KEYS = {'look', 'bulk', 'fails_waiting', 'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
+KEYS = {'look', 'bulk', 'crossed', 'fails_waiting', 'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.

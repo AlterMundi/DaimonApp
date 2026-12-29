@@ -34,8 +34,6 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_READ: usize = 1 << 30;
 /// What the model reads in place of a file that is left out.
 const LEFT_OUT: &str = "This file was left out of the request: the media of this conversation no longer fit. To see it again, view a smaller version of it.";
-/// What the person reads when a conversation cannot be sent at all.
-const TOO_LARGE: &str = "this conversation is too large to send, even without the files looked at in it; /renew opens a new session";
 /// The largest error body kept.
 const MAX_ERROR: u64 = 64 * 1024;
 
@@ -132,7 +130,7 @@ pub fn read_request(from: &mut impl BufRead) -> Result<Request, String> {
                 break;
             }
             if body.len() + size > MAX_READ {
-                return Err(TOO_LARGE.into());
+                return Err("a body too large".into());
             }
             let at = body.len();
             body.resize(at + size, 0);
@@ -143,7 +141,7 @@ pub fn read_request(from: &mut impl BufRead) -> Result<Request, String> {
         }
     } else {
         if length > MAX_READ {
-            return Err(TOO_LARGE.into());
+            return Err("a body too large".into());
         }
         body.resize(length, 0);
         from.read_exact(&mut body).map_err(|e| e.to_string())?;
@@ -271,9 +269,6 @@ impl Bridge {
         let request = match read_request(&mut reader) {
             Ok(r) => r,
             Err(e) => {
-                if e == TOO_LARGE {
-                    self.not_sent(None);
-                }
                 let _ = respond(&mut out, 400, &error_body(400, &e));
                 return;
             }
@@ -296,12 +291,6 @@ impl Bridge {
         if let Err(e) = result {
             (self.tell)(json!({ "relay": "bridge_error", "error": e }));
         }
-    }
-
-    /// Tells the adapter that this request is dropped here for its size.
-    fn not_sent(&self, model: Option<&str>) {
-        (self.tell)(json!({ "relay": "upstream", "status": 400, "model": model,
-                            "not_sent": TOO_LARGE }));
     }
 
     /// Keeps the token fresh ahead of its expiry, as agy does while it runs:
@@ -412,10 +401,7 @@ impl Bridge {
             serde_json::from_slice(body).map_err(|e| (502, format!("the body: {e}")))?;
         let id = uuid::Uuid::now_v7().to_string();
         let project = self.project().map_err(|e| (502, e))?;
-        fit(wrap(&project, model, &id, &body), MAX_BODY).ok_or_else(|| {
-            self.not_sent(Some(model));
-            (400, TOO_LARGE.into())
-        })
+        fit(wrap(&project, model, &id, &body), MAX_BODY).ok_or((400, "a body too large".into()))
     }
 
     fn stream(&self, model: &str, body: &[u8], out: &mut TcpStream) -> Result<(), String> {
