@@ -187,8 +187,8 @@ if [ "$1" = --again ]; then
 fi
 # One file is replaced whole or not at all.
 put() { cp -a "$1" "$2.new" && mv -f "$2.new" "$2"; }
-# What it has not finished: a turn, a message the harness did not take, an answer not published.
-owed() { python3 -I "$HERE/owed.py" $S/core/core.sqlite "$@" 2>/dev/null || echo 99; }
+# What it has not finished: a turn, a message the harness did not take, an answer not published. One that cannot be read counts as some, and fails.
+owed() { python3 -I "$HERE/owed.py" $S/core/core.sqlite "$@" 2>/dev/null || { echo 99; return 1; }; }
 # What a stop would cut now, by its store and its processes alone: a stopped entry answers this too, and one that does not serve. Turns and native work are
 # only where an adapter runs, and native work where that one has a harness.
 in_hand() {
@@ -269,7 +269,8 @@ if [ -n "$CLOSE" ]; then
   [ $code = 5 ] && unknown "what closes it does not end, or left something"
   [ $code = 0 ] || { log "not closed: the entry could not be stopped"; exit 1; }
   # One that ended by itself meanwhile may have left something.
-  [ "$(owed)" = 0 ] || { log "not closed: it ended by itself with something that it did not finish"; go_on; exit 3; }
+  left=$(owed) || unknown "it stopped, and what it keeps could not be read"
+  [ "$left" = 0 ] || { log "not closed: it ended by itself with something that it did not finish"; go_on; exit 3; }
   systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null; both_are disabled || unknown "it stopped, and would start with the host"
   nothing_owed || unknown "it stopped, and what it owed could not be taken away"
   log "closed: its state and units stay"; exit 0
