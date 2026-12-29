@@ -389,11 +389,36 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             whole()
             self.assertFalse((outputs / '7.json.new').exists())
         # A file that is not a whole credential is replaced, whatever it holds.
-        for broken in ('', '{', '[]', '{}', json.dumps({**held(1), 'schema': 'other'}), json.dumps({**held(1), 'grant_id': 'f' * 64})):
+        for broken in ('', '{', '[]', '{}', json.dumps({**held(1), 'schema': 'other'}), json.dumps({**held(1), 'grant_id': 'f' * 64}),
+                       json.dumps({**held(1), 'expires': 0}), json.dumps({**held(1), 'expires': 'never'}),
+                       json.dumps(held(1)) + ' ' * 4096):
             with self.subTest(broken=broken[:12]):
                 file(1).write_text(broken)
                 self.assertEqual(every(), {'enrolled': [1], 'failed': {}})
                 whole()
+        # One that fails each time leaves one record at most, and works again once it can.
+        real = os.replace
+        def refused(source, target):
+            if str(target).endswith('/7.json'):
+                raise OSError
+            return real(source, target)
+        sql("UPDATE sessions SET codex_thread_id='refused' WHERE id=2")
+        with patch.object(module.os, 'replace', refused):
+            for _ in range(3):
+                self.assertEqual(every(), {'enrolled': [], 'failed': {7: 'OSError'}})
+                self.assertLessEqual(len(list((self.root / 'publisher-grants').glob('*.json'))), 3)
+        self.assertEqual(every()['enrolled'], [7])
+        whole()
+        # A revocation that another one holds: told, the others go on, and the next pass ends it.
+        sql("UPDATE sessions SET codex_thread_id='busy' WHERE id=1")
+        file(9).unlink()
+        self.publisher.revoke(next(path.stem for path in (self.root / 'publisher-grants').glob('*.json')
+                                   if json.loads(path.read_text())['label'].endswith(':9')))
+        with module.lock(self.root / 'publisher-grants/owner-mutation.lock'):
+            told = every()
+        self.assertEqual((told['enrolled'], list(told['failed'])), ([9], [1]))
+        self.assertEqual(every(), {'enrolled': [1], 'failed': {}})
+        whole()
         # One that fails is told, and the others go on.
         file(1).unlink()
         file(1).mkdir()

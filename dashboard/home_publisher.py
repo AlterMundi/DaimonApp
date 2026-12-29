@@ -25,7 +25,7 @@ from .companion import authority
 from .gateway_local import Refusal  # noqa: F401  (one typed refusal for every Gateway binding)
 from .private_state import private_directory, read_json, write_json
 from .provider import ProviderUnavailable
-from scripts.speech_render import directory, sync_directory, lock
+from scripts.speech_render import RenderError, directory, sync_directory, lock
 
 GRANT = 'daimon.home-topic-publisher-grant/v1'
 CREDENTIAL = 'daimon.home-topic-publisher/v1'
@@ -170,15 +170,14 @@ class HomePublisher:
             return {'revoked': True}
 
     def works(self, output, topic):
-        """Whether a credential file is whole and gives access to this topic."""
+        """The grant of a credential file that is exactly as it was issued and gives access to this topic."""
         try:
             held = read_json(output)
-            token = held['authorization'].removeprefix('HomePublisher ')
-            if (held['schema'], held['topic']) != (CREDENTIAL, topic) \
-                    or held['grant_id'] != hashlib.sha256(token.encode()).hexdigest():
-                return None
             self.authenticate(held['authorization'], topic)
-            return held['grant_id']
+            ident = hashlib.sha256(held['authorization'].removeprefix('HomePublisher ').encode()).hexdigest()
+            ends = {k: v for k, v in read_json(self.root / (ident + '.json')).items() if k == 'expires'}
+            issued = {'schema': CREDENTIAL, 'topic': topic, 'authorization': held['authorization'], 'grant_id': ident, **ends}
+            return ident if output.read_text() == json.dumps(issued) and output.lstat().st_nlink == 1 else None
         except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
             return None
         except Refusal as error:
@@ -189,8 +188,9 @@ class HomePublisher:
     def enroll_all(self, chat, outputs):
         """Every topic of the paired human in this chat, a new one too, holds a grant that works, at
         OUTPUTS/THREAD.json, where the kit looks for it. One that works stands as it is. What is issued
-        here carries its topic in its label: each pass leaves only the one that the file names, so an
-        attempt that was cut leaves nothing behind. A topic that fails does not stop the others."""
+        here carries its topic in its label: each pass first removes those that the file does not name,
+        so an attempt that was cut, or that fails each time, leaves no more than one behind.
+        A topic that fails does not stop the others."""
         check(self.enabled, 404, 'home_publisher_not_configured')
         outputs, made, failed, issued = directory(Path(outputs)), [], {}, {}
         with lock(outputs / 'enroll-all.lock'):
@@ -207,15 +207,15 @@ class HomePublisher:
                 try:
                     topic = self.provider.identity(row)
                     stands = self.works(output, topic)
+                    for ident in issued.get(label, set()) - {stands}:
+                        self.revoke(ident)
                     if not stands:
                         new.unlink(missing_ok=True)
-                        stands = self.enroll(topic, new, label=label)['grant_id']
+                        self.enroll(topic, new, label=label)
                         os.replace(new, output)
                         sync_directory(outputs)
                         made.append(thread)
-                    for ident in issued.get(label, set()) - {stands}:
-                        self.revoke(ident)
-                except (Refusal, ValueError, OSError) as error:
+                except (Refusal, RenderError, ValueError, OSError) as error:
                     failed[thread] = error.reason if isinstance(error, Refusal) else type(error).__name__
         return {'enrolled': made, 'failed': failed}
 
