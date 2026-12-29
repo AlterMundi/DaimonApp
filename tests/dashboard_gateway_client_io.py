@@ -383,6 +383,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             (2, 'reply', 'interaction_native_messages', at(14), 'Internal', {'internal': 1}),
             (2, 'reply', 'core_deliveries', at(15), ' ', {'kind': 'answer'}),
             (2, 'status', 'topic_publications', at(16), 'Running', {'kind': 'handoff_running'}),
+            (14, 'original', 'core_originals', at(11), '', {'role': 'human', 'files': [{'name': 'a photo'}]}),  # Only a file.
             *((10 + n, 'status', 'topic_publications', at(11), 'A request', {'kind': kind})
               for n, kind in enumerate(self.provider.SHOWN_HANDOFFS)),
             (3, 'original', 'interaction_sources', at(9), 'A goal round', {'role': 'authored'})]
@@ -393,8 +394,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             db.executemany('INSERT INTO integrator_stream(human_id,session_id,kind,source,at,text,doc) VALUES(?,?,?,?,?,?,?)', [
                 *((100, *row[:-1], json.dumps(row[-1])) for row in shown),
                 (101, 1, 'original', 'core_originals', at(12), 'Another person', '{"role":"human"}')])
-            told = self.provider.stream_activity(db, [1, 2, 3, *range(10, 14)])
-        self.assertEqual(told, dict.fromkeys((2, 10, 11, 12, 13), 1796641200.0))
+            told = self.provider.stream_activity(db, [1, 2, 3, *range(10, 15)])
+        self.assertEqual(told, dict.fromkeys((2, 10, 11, 12, 13, 14), 1796641200.0))
 
     def test_an_original_names_its_route_and_every_retry(self):
         named = {name: str(uuid.uuid4()) for name in ('route', 'one', 'two')}
@@ -509,7 +510,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual([i['seq'] for i in after['items']], [4, 5, 6])
         self.assertEqual(self.local.stream(6), {'schema': 'daimon.gateway-stream/v1', 'items': [], 'instructions': {}, 'after': 6, 'more': False})
         with patch.object(self.provider, 'STREAM_PAGE', 2):
-            self.assertEqual(self.provider.stream_look()()[1], self.provider.integrator_stream(0, 2, before=0)['after'])
+            with closing(self.provider.stream_look()) as look:
+                self.assertEqual(look()[1], self.provider.integrator_stream(0, 2, before=0)['after'])
             first = self.provider.integrator_stream(0, 2)
         self.assertEqual(([i['seq'] for i in first['items']], first['after'], first['more']), ([1, 3], 3, True))
         # Additive: the latest page before a sequence (0: newest), oldest first.
@@ -598,6 +600,44 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(read(5, who=device).status_code, 403)
         (kept / sha).write_bytes(b'other')
         self.assertEqual(read(5).status_code, 410)
+
+    def test_a_reply_of_the_new_core_is_heard_from_its_event(self):
+        long = 'ñandú 🌟 ' * 700
+        whole = long + '\n<daimon-result>{"requests":[],"covered":[]}</daimon-result>'
+        answer = {'kind': 'answer', 'cut': True, 'chars': len(whole)}
+        rows = [(100, 'reply', 'core_deliveries', '100/100:7/d-1', whole[:4000], answer, whole),
+                (100, 'reply', 'core_deliveries', '100/100:7/d-2', 'A notice', {'kind': 'notice'}, None),
+                (100, 'original', 'core_originals', '100/100:7/o-1', 'Asked', {'role': 'human'}, None),
+                (101, 'reply', 'core_deliveries', '101/100:8/d-1', 'Of another person', {'kind': 'answer'}, None),
+                (100, 'reply', 'core_deliveries', '100/100:7/d-3', 'x' * 4000, {'kind': 'answer', 'cut': True, 'chars': 5000}, None),
+                (100, 'reply', 'core_deliveries', '100/100:/d-4', 'Without a topic', {'kind': 'progress'}, None)]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,human_id INTEGER,
+                session_id INTEGER,kind TEXT,source TEXT,source_key TEXT,at TEXT,text TEXT,doc TEXT,whole TEXT);
+                CREATE TABLE audit_log(action TEXT,details_json TEXT);''')
+            db.executemany("INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole) VALUES(?,2,?,?,?,'t',?,?,?)",
+                           [(*row[:5], json.dumps(row[5]), row[6]) for row in rows])
+        def digest(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+        def part(seq, revision, offset=0, who=self.owner):
+            return self.client.get('/api/interaction/part', params={'source': f'stream:{seq}', 'revision': revision, 'offset': offset}, headers=who)
+        visible, said, offset = long.rstrip(), [], 0
+        while offset is not None:
+            got = part(1, digest(visible), offset)
+            self.assertEqual(got.status_code, 200)
+            value = got.json()
+            self.assertEqual((value['kind'], value['offset'], value['entry_binding'][1]), ('session_message', offset, {'chat_id': 100, 'thread_id': 7}))
+            self.assertLessEqual(len(value['text']), 1600)
+            said.append(value['text'])
+            offset = value['next_offset']
+        self.assertEqual(''.join(said), visible, 'All of it, and only what is shown')
+        self.assertEqual(part(6, digest('Without a topic')).json()['text'], 'Without a topic')
+        # Another text, past its end, not something said, another person's, and one not kept whole.
+        for seq, text, at in ((1, whole[:4000], 0), (1, visible, len(visible)), (2, 'A notice', 0), (3, 'Asked', 0),
+                              (4, 'Of another person', 0), (5, 'x' * 4000, 0), (99, '', 0)):
+            self.assertEqual(part(seq, digest(text), at).status_code, 409, seq)
+        self.assertEqual(part(0, digest('')).status_code, 409)
+        self.assertEqual(part(1, digest(visible), who=self.device()).status_code, 403, 'As the Topic itself')
 
     def test_local_topic_history_is_the_http_page(self):
         page = {'revision': 'c' * 64, 'items': [{'id': 'm', 'text': 'Retained'}], 'before': 4, 'before_scan': False,

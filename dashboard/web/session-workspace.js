@@ -20,7 +20,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},onReady=()=>{},onEntry=()=>{},onRead=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},files=()=>{},onReady=()=>{},onEntry=()=>{},onRead=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -544,7 +544,10 @@
         else text.textContent=sourceText;
       };
       renderText();
+      text.hidden=!sourceText&&!!item.files;
       box.append(caption,text);
+      if(item.files)files(box,item);
+      const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:el,denied:revoke,show:whole=>{sourceText=whole;renderText();}}):undefined;
       if(item.handoff_acknowledgement&&item.reply&&resultId(item.reply.revision)){
         const reply=button('Reply','Reply to the request question',()=>onReply(copy(item.reply),label));
         reply.dataset.handoffReply="true";box.append(reply);
@@ -570,14 +573,21 @@
       // visible preview. Pending, local and acknowledgement rows have no event.
       const historyEvent=Number.isSafeInteger(item.position)&&typeof item.id==='string'&&/^[a-f0-9]{32}$/.test(item.id)&&activeHistory;
       if(ordinary&&item.role==='assistant'&&!item.pending&&!item.local&&!item.handoff_acknowledgement
-          &&(historyEvent||item.stream&&item.turn_reply)&&expanded&&!expanded.is_entry&&window.ReplyListen){
+          &&(historyEvent||item.stream&&(item.turn_reply||item.spoken))&&expanded&&!expanded.is_entry&&window.ReplyListen){
         const owned=historyEpoch,title=expanded.title||label;
         const owner={box,label:title,source:item.stream?undefined:{id:`session-message:${expanded.id}:${item.position}:${item.id}`,
           revision:activeHistory.revision,kind:'session_message',label:title}};
         const listenButton=window.ReplyListen.create({className:'session-message-listen',label:text=>`${text} ${title}`,
           onClick:async()=>{
             if(owned!==historyEpoch||!canListen()||!listenButtons.has(listenButton))return;
-            if(!owner.source){
+            if(!owner.source&&item.spoken){
+              // The new core's own event has this reply: its digest says which text is heard.
+              let revision;
+              try{revision=await resultRevisionOf(cut?await cut.read():item.text);}catch(error){if(error.status===401||error.status===403){revoke();return;}}
+              if(owned!==historyEpoch)return;
+              if(!resultId(revision)){historyStatus.textContent='This reply cannot be heard here yet. Try again.';return;}
+              owner.source={id:item.id,revision,kind:'session_message',label:title};
+            }else if(!owner.source){
               let found;
               try{found=await resolveStreamItem(item);}catch(error){if(error.status===401||error.status===403){revoke();return;}}
               if(owned!==historyEpoch)return;
@@ -601,7 +611,7 @@
         box.append(time);
       }
       let offset=item.next,part=item.stream?undefined:{position:item.position,id:item.id};
-      if(item.cut)box.append(el('p',`This ${item.role==='user'?'message':'answer'} is cut here. The rest cannot be read here yet.`,'note'));
+      if(cut)box.append(cut.note,cut.more);
       if(item.more){
         const more=button('Continue reading','Read the next part of this message',async()=>{
           const owned=historyEpoch,selection=expanded;if(!selection||more.disabled)return;
