@@ -101,6 +101,15 @@ def qualify(binary, output, which=('history', 'core')):
         with sqlite3.connect(native_home / 'state_5.sqlite') as db:
             db.execute('CREATE TABLE threads(id TEXT,rollout_path TEXT,archived INTEGER)')
             db.execute('INSERT INTO threads VALUES(?,?,0)', ('native-topic-7', str(history)))
+        # The page draws the Topic from the stream, where Gateway's triggers
+        # record these same replies; the seed's own answer is not in this history.
+        with sqlite3.connect(j.root / 'state.sqlite') as db:
+            seeded = db.execute("""SELECT m.local_turn,m.native_turn FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn
+                JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=7""").fetchone()
+            db.execute("DELETE FROM integrator_stream WHERE kind='reply' AND source='interaction_native_messages'")
+            for item, text in (('telegram-reply', TELEGRAM_REPLY), ('long-report', LONG_REPLY)):
+                db.execute("""INSERT INTO interaction_native_messages(native_thread,native_turn,item_id,local_turn,phase,text,observed_at,internal_handoff)
+                    VALUES('native-topic-7',?,?,?,'final_answer',?,'2026-12-05T09:14:00Z',0)""", (seeded[1], item, seeded[0], text))
         port = int(os.environ.get('LISTEN_PORT', '18765'))
         origin = f'https://127.0.0.1:{port}'
         config = {'receiver_config': str(j.config), 'state_dir': str(j.root / 'dashboard'), 'origin': origin, 'bot_id': 123,

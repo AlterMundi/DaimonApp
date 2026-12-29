@@ -88,7 +88,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::stream_point::{Switch, Told};
-use crate::{Config, call};
+use crate::{Config, call, media};
 
 /// What the stream keeps of a text, as the old engine's triggers do; the
 /// core keeps the whole text.
@@ -304,7 +304,9 @@ pub(crate) fn rows(
             "voice": matches!(o.kind, daimon_core::model::InputKind::VoiceTranscript)});
         let files = o.attachments.iter();
         let files = files.map(|f| (&f.name, &f.media_type, f.bytes, &f.digest));
-        let (text, whole) = message(&o.text, files, &mut doc);
+        // The note of a kept file is for the model, and the file is listed.
+        let said = media::without_note(&o.text, &o.attachments);
+        let (text, whole) = message(said, files, &mut doc);
         out.push(Row {
             kind: "original",
             source: "core_originals",
@@ -776,7 +778,8 @@ impl Writer {
                     .optional()
                     .map_err(failed)?;
                 let same = held.is_some_and(|(whose, at, text, was)| {
-                    (whose, at, &text) == (human, Some(session), &r.text)
+                    (whose, at) == (human, Some(session))
+                        && (text == r.text || with_note(r, text.as_deref()))
                         && was.is_some_and(|was| was == doc || said(&was, &r.doc))
                 });
                 if same {
@@ -814,6 +817,19 @@ fn keep_whole(tx: &Connection, r: &Row, key: &str) -> rusqlite::Result<()> {
         params![whole, r.source, key, r.kind],
     )
     .map(|_| ())
+}
+
+/// Whether the text that is there is this message's with the model's note of a
+/// file, which an earlier release wrote too: less than its start only where the
+/// bound cut it.
+fn with_note(r: &Row, was: Option<&str>) -> bool {
+    let (Some(was), Some(now)) = (was, r.text.as_deref()) else {
+        return false;
+    };
+    let start = if now.is_empty() { "" } else { "\n" }.to_owned() + media::KEPT_FOR_IT;
+    let note = was.strip_prefix(now).unwrap_or_default();
+    let cut = was.chars().count() == TEXT_BOUND && !note.is_empty() && start.starts_with(note);
+    r.kind == "original" && r.doc["files"].is_array() && (note.starts_with(&start) || cut)
 }
 
 /// Whether the row that is there is this one as an earlier release wrote it,

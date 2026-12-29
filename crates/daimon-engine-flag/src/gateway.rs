@@ -12,7 +12,7 @@
 //! again (its projection is keyed by it too) and receipts never change once
 //! written.
 
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -81,7 +81,7 @@ fn file_error(what: &str, e: impl std::fmt::Display) -> FlagError {
 fn private_dir(dir: &Path) -> Result<(), FlagError> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(file_error("the staging directory cannot be made", e)),
     }
     let meta =
@@ -108,7 +108,8 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     // Kept from now on again: the bound goes by this time, so never while a
     // sweep that already looked at it may take it away.
     let touched = {
-        let _held = hold(&dir, FlockOperation::LockExclusive)?;
+        let _held = hold(&dir, FlockOperation::LockExclusive)
+            .map_err(|e| file_error("the staging directory", e))?;
         std::fs::File::open(&path).and_then(|f| f.set_modified(SystemTime::now()))
     };
     if touched.is_ok() {
@@ -135,10 +136,9 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
 }
 
 /// The staging directory, held for as long as what it gives is kept.
-fn hold(dir: &Path, how: FlockOperation) -> Result<std::fs::File, FlagError> {
-    let failed = |e| file_error("the staging directory", e);
-    let held = std::fs::File::open(dir).map_err(failed)?;
-    flock(&held, how).map_err(|e| failed(e.into()))?;
+fn hold(dir: &Path, how: FlockOperation) -> std::io::Result<std::fs::File> {
+    let held = std::fs::File::open(dir)?;
+    flock(&held, how)?;
     Ok(held)
 }
 
@@ -353,11 +353,13 @@ impl FlagStore {
     fn bound_files(&self, store: &Path, most: u64) -> Result<(), FlagError> {
         let failed = |e| file_error("the staging directory", e);
         let dir = gateway_files(store);
-        if !dir.exists() {
-            return Ok(());
-        }
-        let Ok(_held) = hold(&dir, FlockOperation::NonBlockingLockExclusive) else {
-            return Ok(());
+        let _held = match hold(&dir, FlockOperation::NonBlockingLockExclusive) {
+            Ok(held) => held,
+            // Nothing was staged yet, or another sweep has it.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock) => {
+                return Ok(());
+            }
+            Err(e) => return Err(failed(e)),
         };
         let age = |m: &std::fs::Metadata| {
             let at = m.modified().unwrap_or(SystemTime::now());
@@ -666,23 +668,33 @@ mod tests {
                     .and_then(|()| std::fs::File::open(path(n))?.set_modified(at))
                     .map_err(|e| file_error("test", e))?;
             }
-            let at_once = std::sync::Barrier::new(4);
+            // Opened before: one that failed here would leave the others waiting.
+            let stores = [(); 4].map(|()| FlagStore::open(&store));
+            let stores = stores.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let (at_once, store) = (&std::sync::Barrier::new(4), &store);
             std::thread::scope(|scope| {
-                let sweep = || {
-                    let s = FlagStore::open(&store)?;
-                    at_once.wait();
-                    s.bound_files(&store, 1000)
+                let sweep = |s: FlagStore| {
+                    scope.spawn(move || {
+                        at_once.wait();
+                        s.bound_files(store, 1000)
+                    })
                 };
-                let all: Vec<_> = (0..4).map(|_| scope.spawn(sweep)).collect();
+                let all: Vec<_> = stores.into_iter().map(sweep).collect();
                 all.into_iter().try_for_each(|t| t.join().unwrap_or(Ok(())))
             })?;
             assert!(!path(0).exists() && (1..101).all(|n| path(n).exists()));
         }
         // While one is at work, another does nothing.
-        let held = hold(&files, FlockOperation::LockExclusive)?;
+        let held =
+            hold(&files, FlockOperation::LockExclusive).map_err(|e| file_error("test", e))?;
         FlagStore::open(&store)?.bound_files(&store, 0)?;
         assert!(path(1).exists());
         drop(held);
+        // One that cannot be opened is told: only one that is held is skipped.
+        std::fs::remove_dir_all(&files)
+            .and_then(|()| std::os::unix::fs::symlink(&files, &files))
+            .map_err(|e| file_error("test", e))?;
+        assert!(FlagStore::open(&store)?.bound_files(&store, 0).is_err());
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
         Ok(())
     }

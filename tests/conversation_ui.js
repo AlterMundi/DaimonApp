@@ -46,7 +46,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     };
   }
   const document = {
-    documentElement:{lang:options.language||"en"}, hidden: false, body: element(), addEventListener(name,fn) {subscribe(documentEvents,name,fn);}, createElement: element,
+    documentElement:{dataset:{},lang:options.language||"en"}, hidden: false, body: element(), addEventListener(name,fn) {subscribe(documentEvents,name,fn);}, createElement: element,
     querySelector(selector) {
       if (!nodes.has(selector)) nodes.set(selector, element());
       return nodes.get(selector);
@@ -58,8 +58,12 @@ function boot(readOnly=false,standalone=false,options={}) {
     revision:`revision-${n}`, text_sha256:`sha-${n}`, preview:`Reply ${n}`,...sourceOverrides.get(n)});
   const originals = new Map(), telegramOriginals = new Map(), nativeRequests = new Map(), humanTasks=new Map(), nativePosts = [],taskPosts=[];
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
+  // options.hold keeps each request that matches unanswered: its end is the test's.
+  const heldRequest=route=>options.hold?.match.test(route)&&new Promise((resolve,reject)=>options.hold.calls.push({resolve,reject}));
   const api = async (route, body) => {
+    const kept=heldRequest(route);if(kept)await kept;
     const whole=/^gateway\/v1\/stream\/(\d+)\/text$/.exec(route);
+    if(whole&&options.wholeHeld)return new Promise((resolve,reject)=>options.wholeHeld.push({reject,resolve:()=>resolve({schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText})}));
     if(whole){if(options.wholeStatus)throw Object.assign(Error('Synthetic'),{status:options.wholeStatus});return {schema:'daimon.gateway-stream/v1',seq:Number(whole[1]),text:options.wholeText};}
     const url = new URL(route, "https://fixture.invalid/");
     // Original list/submit/receipt/trace use Gateway client API v1 only.
@@ -186,7 +190,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       .filter(n => direction === "after" ? n > cursor : !cursor || n < cursor);
     if (direction === "before") numbers.reverse();
     const selected = numbers.slice(0, 8);
-    return {binding:"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',can_openai_conversation:options.openaiConversation===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.openaiDefault?false:options.progressive===true,previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,can_open_stream_files:options.streamFiles===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
+    return {binding:options.binding||"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',can_openai_conversation:options.openaiConversation===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.openaiDefault?false:options.progressive===true,previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,can_open_stream_files:options.streamFiles===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
       items:selected.map(source), cursor:{delivery:0,native:selected.at(-1) || cursor},
       newest:{delivery:0,native:Math.max(0,...selected)}, more:numbers.length > 8};
   };
@@ -194,6 +198,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     location:{href:"https://fixture.invalid/?view=conversation"}, history:{replaceState() {}},
     URL, URLSearchParams, Event, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
     fetch:(_route, options) => {
+      const kept=heldRequest(_route);if(kept)return kept;
       if(_route.startsWith('api/gateway/v1/stream/')){fileReads.push(_route);return Promise.resolve(optionsForFixture.fileStatus?new Response('{}',{status:optionsForFixture.fileStatus}):new Response(artifactPayload));}
       if(_route.startsWith('api/interaction/artifacts/'))return Promise.resolve(new Response(artifactPayload,{headers:{'Content-Type':artifactMime,'X-Artifact-Sha256':require('node:crypto').createHash('sha256').update(artifactPayload).digest('hex')}}));
       audioCalls.push(JSON.parse(options.body));
@@ -1798,6 +1803,67 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.deepEqual(rowsOf('stream:5'),[['↓ plan.txt',true,'Files cannot be opened on this device']]);
     options.workspace.hooks.onEntry([]);assert.equal(shown('stream:6'),undefined);
     g.ui.stop();
+    // A read of the conversation that was here says nothing to the one that is here now.
+    const refusal=status=>Object.assign(Error('Synthetic'),{status});
+    for(const text of ['Continue reading','Listen'])for(const end of [one=>one.reject(refusal(403)),one=>one.reject(refusal(401)),one=>one.resolve(),null]){
+      options.binding='fixture';options.wholeHeld=[];const h=boot(false,true,options),timeline=h.nodes.get('#conversation-timeline'),there=id=>timeline.children.find(box=>box.dataset.event===id);
+      h.audio(true);h.replyTexts.set('stream:6',whole);await h.ui.refresh();options.workspace.hooks.onEntry(items);
+      const pressed=deep(there('stream:6'),node=>node.textContent===text&&!node.children?.length)[0].handlers.click();
+      for(let n=0;n<20;n++)await new Promise(setImmediate);assert.equal(options.wholeHeld.length,1);
+      if(!end){ // The same conversation: the refusal stands.
+        options.wholeHeld[0].reject(refusal(401));await pressed;assert.equal(there('stream:8'),undefined);h.ui.stop();continue;
+      }
+      options.binding='another';await h.ui.refresh();options.workspace.hooks.onEntry([items[3]]);assert(there('stream:8'));
+      end(options.wholeHeld[0]);await pressed;for(let n=0;n<50;n++)await new Promise(setImmediate);
+      assert(there('stream:8'),'What is shown now stays');assert.equal(h.audioCalls.length,0,'And nothing of before is heard');
+      h.ui.stop();
+    }
+    options.binding=options.wholeHeld=undefined;options.streamFiles=true;
+    // The same of every other read that can close the view: what a view began
+    // says nothing to a later one, also of the same conversation (A, B, A).
+    const wait=async()=>{for(let n=0;n<40;n++)await new Promise(setImmediate);};
+    const away=async h=>{options.binding='another';await h.ui.refresh();options.binding='fixture';await h.ui.refresh();};
+    const signed=async h=>{h.ui.unauthenticated();h.ui.authenticated();};
+    const many=Array.from({length:60},(_,n)=>({id:`stream:${100+n}`,seq:100+n,role:'assistant',text:`Later ${n}`,timestamp:at(5)}));
+    const plan=h=>deep(h.nodes.get('#conversation-timeline').children.find(box=>box.dataset.event==='stream:7'),node=>node.className==='artifact-file')[0].children[0].handlers.click();
+    const asked={id:'11111111-1111-4111-8111-111111111111',binding:'fixture',text:'Complete original',longTrace:true,sequence:1,phase:'accepted',visual:{width:1,height:1}};
+    const card=h=>h.nodes.get('#conversation-inputs').children[0];
+    const reads=[
+      ['a file',/^api\/gateway\/v1\/stream\/7\/files/,plan,[away,signed]],
+      ['a file whose message left the page',/^api\/gateway\/v1\/stream\/7\/files/,plan,[async()=>options.workspace.hooks.onEntry([...items,...many])]],
+      ['the voice history',/^interaction\/foreground/,async h=>{void h.ui.refresh();},[away,signed]],
+      ['Telegram',/^interaction\/telegram-inputs/,async h=>{void h.ui.refresh();},[signed]],
+      ['the round',/^interaction\?/,async h=>{void h.ui.refresh();},[signed]],
+      ['a selected image',/^api\/interaction\/inputs\/.*\/image/,h=>card(h).children[4].handlers.click(),[away,signed],false],
+      ['a saved text',/\/trace\/original\?/,async h=>{const path=card(h).children[6];path.open=true;await path.children[3].handlers.click();
+        void path.children[2].children[0].children[2].handlers.click();},[away,signed],false]];
+    for(const [name,match,press,leaves,standalone=true] of reads)for(const leave of [...leaves,null]){
+      options.binding='fixture';options.hold=undefined;const h=boot(false,standalone,options);
+      if(!standalone)h.originals.set(asked.id,{...asked});
+      await h.ui.refresh();if(standalone)options.workspace.hooks.onEntry(items);
+      const lane=h.nodes.get(standalone?'#conversation-timeline':'#conversation-answers');
+      const hold=options.hold={match,calls:[]};void press(h);await wait();assert.equal(hold.calls.length,1,name);
+      options.hold=undefined;const [old]=hold.calls;
+      if(leave){await leave(h);await wait();}
+      if(standalone&&!name.includes('left'))options.workspace.hooks.onEntry(items);else if(leave===signed)await h.ui.refresh();
+      const before=lane.children.length;assert(before>0,name);
+      if(match.source.startsWith('^api'))old.resolve(new Response('{}',{status:401}));else old.reject(refusal(401));
+      await wait();
+      if(leave)assert.equal(lane.children.length,before,`${name}: what is shown now stays`);
+      else assert.equal(lane.children.length,0,`${name}: in its own view the refusal stands`);
+      h.ui.stop();
+    }
+    // Scrolled away, a download still ends; and one of another view leaves nothing pending.
+    {
+      options.binding='fixture';const h=boot(false,true,options),status=()=>deep(h.nodes.get('#conversation-timeline').children.find(box=>box.dataset.event==='stream:7'),node=>node.className==='artifact-file')[0].children.map(node=>node.textContent);
+      await h.ui.refresh();options.workspace.hooks.onEntry(items);
+      let hold=options.hold={match:/files/,calls:[]};const first=plan(h);await wait();options.workspace.hooks.onEntry([...items,...many]);
+      hold.calls[0].resolve(new Response(body));await first;options.workspace.hooks.onEntry(items);assert.equal(status()[1],'Download ready');
+      hold=options.hold={match:/files/,calls:[]};void plan(h);await wait();options.hold=undefined;await away(h);options.workspace.hooks.onEntry(items);
+      assert.equal(status()[1],'1 KB');await plan(h);assert.equal(status()[1],'Download ready','It can be asked again at once');
+      hold.calls[0].resolve(new Response('{}',{status:401}));await wait();assert.equal(status()[1],'Download ready');h.ui.stop();
+    }
+    options.binding=undefined;
   }
   const telegramDenied=boot(false,true,{telegramDenied:true});
   await telegramDenied.ui.refresh();
