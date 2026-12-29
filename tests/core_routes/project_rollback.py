@@ -9,8 +9,9 @@ adapters. For each one, with Claude and with Codex over their fixtures: work
 is done for a project, its guide changes under a turn, and the entry is killed
 in the middle of another. The earlier entry then opens the same store with the
 same `entry.json`, finishes what was cut, works on what is new, and repeats
-nothing that was done: it never looks at `projects.json`. This release takes it
-back and works for the project again.
+nothing that was done: one from before the projects never looks at
+`projects.json`, a later one works for the project. This release takes it back
+and works for the project again.
 
 And the conversations kept for projects (#1784): a commission is open, and
 another waits for its turn, when a person closes them for the earlier entry
@@ -84,7 +85,7 @@ def there_and_back(old, route):
             assert given(node).count(answer) == 1, given(node)
         [third] = [p for p in seen if 'Third [fixture' in p]
         [fourth] = [p for p in seen if 'Fourth [fixture' in p]
-        assert 'current context]' not in third and 'current context]' in fourth, (third, fourth)
+        assert ('current context]' in third) == kept.knows_projects(old) and 'current context]' in fourth, (third, fourth)
         assert CRITERION in seen[1] or CRITERION in seen[0], seen
 
 
@@ -106,9 +107,10 @@ def kept_there_and_back(old, route):
         judge.say('Third [fixture:reply=three]')
         wait('its own answer', lambda: 'three' in given(judge), 60)
         kept.back(alpha, 'Waited')
-        # The ledger offers it all again: it has them, and works on none of them twice.
+        # The ledger offers it all again: it has them, and works on none of them twice. One that knows the projects shows what was done there before.
         time.sleep(4)
-        for name, times in (('One', 0), ('Two', 0), ('Waited', 1)):
+        before = int(kept.knows_projects(old))
+        for name, times in (('One', before), ('Two', before), ('Waited', 1)):
             seen = [o for o in judge.observe()['originals'] if f'reply={name}' in o['text']]
             assert sum(len(o['attempts']) for o in seen) == times, (name, seen)
         stop(judge)
@@ -117,7 +119,7 @@ def kept_there_and_back(old, route):
         kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Four')
         kept.back(alpha, 'Four')
         r = kept.of(judge, 'alpha-net')
-        assert r['id'] == session and 'reply=One' in '\n'.join(kept.texts(r)) and 'reply=Waited' not in '\n'.join(kept.texts(r)), r
+        assert r['id'] == session and 'reply=One' in '\n'.join(kept.texts(r)) and ('reply=Waited' in '\n'.join(kept.texts(r))) == kept.knows_projects(old), r
         time.sleep(3)
         assert given(judge).count('three') == 1 and not kept.returns(alpha, 'Two')
         assert [len(kept.returns(alpha, n)) for n in ('One', 'Waited', 'Four')] == [1, 1, 1]

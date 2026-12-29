@@ -15,6 +15,11 @@
 //! it. Gone: the session opens. A copy of a state directory, or one that was
 //! moved, has records that name the processes of somebody else. What is not
 //! proven ends by itself, or on an explicit request ([`end_left`]).
+//!
+//! A worker is stopped, with all below it, before it is killed. Whoever ends
+//! one writes first, in the state directory, that this exact process is being
+//! ended ([`end`]). If they go away before it ended, the next worker of its
+//! session reads that and finishes the end ([`finish`]).
 
 use std::fs::File;
 use std::io::{Error, ErrorKind};
@@ -134,8 +139,16 @@ impl Lease {
 
     /// Ends the harness processes proven to be of `dir`, once the worker is
     /// gone, and returns what runs after that: while there is any, it may
-    /// write the session. Its lock is held by the caller.
+    /// write the session. Its lock is held by the caller. The worker itself,
+    /// which lets the lock go before it is gone, is waited for, unless its end
+    /// was begun ([`end`]): that is finished first.
     pub fn settle(&self, dir: &Path) -> Vec<&ProcessId> {
+        if let Some(worker) = &self.worker
+            && self.proves(dir, worker)
+            && being_ended(dir, worker)
+        {
+            finished(dir, worker, END);
+        }
         let mut runs: Vec<&ProcessId> = self.running().collect();
         if runs.first().copied() != self.worker.as_ref() {
             runs.retain(|p| !(self.proves(dir, p) && p.terminate(END)));
@@ -153,6 +166,104 @@ impl Lease {
     }
 }
 
+const ENDING: &str = "ending-";
+
+/// Where it is said that this exact process is being ended. The name says all
+/// of it, so there is no half-written one, and none for whoever has the number
+/// next. It need not reach the disk: a boot ends the process too.
+fn ending(dir: &Path, p: &ProcessId) -> PathBuf {
+    dir.join(format!("{ENDING}{}-{}-{}", p.pid, p.start, p.boot))
+}
+
+/// Only an empty file of its own says so: anything else that has the name was
+/// not made here, and is neither followed, emptied nor removed. Another
+/// directory may have the same file, as a copy made of links does.
+fn says(file: &Path) -> bool {
+    std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() == 0)
+}
+
+fn unsaid(file: &Path) {
+    if says(file) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Ends a worker with all below it ([`ProcessId::terminate`]), and says so in
+/// its state directory before it touches it, until the end was seen. One not
+/// seen to end stays stopped and does nothing more; it is never let go on.
+#[must_use]
+pub fn end(dir: Option<&Path>, worker: &ProcessId, within: Duration) -> bool {
+    let said = dir.map(|dir| ending(dir, worker));
+    if let Some(said) = said.as_ref().filter(|_| worker.runs())
+        && let Err(e) = File::options().write(true).create_new(true).open(said)
+        // Without the directory it holds no session there.
+        && e.kind() != ErrorKind::NotFound
+        && !says(said)
+    {
+        // A full disk does not keep a person's Stop from ending it.
+        eprintln!("{}: {e}; process {} is ended", said.display(), worker.pid);
+    }
+    let ended = worker.terminate(within);
+    if let Some(said) = said.filter(|_| ended) {
+        unsaid(&said);
+    }
+    ended
+}
+
+/// The ends begun in `dir`: where each is said, and of whom.
+fn ends(dir: &Path) -> Vec<(PathBuf, ProcessId)> {
+    let of = |file: PathBuf| {
+        let named = file.file_name()?.to_str()?.strip_prefix(ENDING)?;
+        let mut parts = named.splitn(3, '-');
+        let p = ProcessId {
+            pid: parts.next()?.parse().ok()?,
+            start: parts.next()?.parse().ok()?,
+            boot: parts.next()?.to_owned(),
+        };
+        (ending(dir, &p) == file && says(&file)).then_some((file, p))
+    };
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter_map(|f| of(f.path())).collect()
+}
+
+/// Whether somebody began to end this very process ([`end`]).
+#[must_use]
+pub fn being_ended(dir: &Path, worker: &ProcessId) -> bool {
+    says(&ending(dir, worker))
+}
+
+/// Finishes the ends begun in `dir` of whoever has this very lock file of it
+/// open: the one that holds it, also before it says so in the record, or one
+/// that waits for it. That each is to end was decided, so which of the two it
+/// is does not matter. One that let the lock go is found by the record
+/// ([`Lease::settle`]).
+pub fn finish(dir: &Path, lock: &Path, within: Duration) {
+    let has = |p: &ProcessId| {
+        let mut open = p.writes_in(dir).into_iter();
+        open.any(|at| at.file_name() == lock.file_name())
+    };
+    for (_, p) in ends(dir) {
+        if p.runs() && has(&p) {
+            finished(dir, &p, within);
+        }
+    }
+}
+
+fn finished(dir: &Path, p: &ProcessId, within: Duration) {
+    if p.pid != std::process::id() && !end(Some(dir), p, within) {
+        eprintln!("process {} does not end", p.pid);
+    }
+}
+
+/// Forgets the ends that nobody was there to see.
+fn forget_ended(dir: &Path) {
+    for (file, p) in ends(dir) {
+        if !p.runs() {
+            unsaid(&file);
+        }
+    }
+}
+
 fn all(dir: &Path) -> impl Iterator<Item = PathBuf> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     let mut files: Vec<PathBuf> = files.map(|e| e.path()).collect();
@@ -165,6 +276,7 @@ fn all(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// held is not touched, nor a process that is not the one written down, nor
 /// anything where that cannot be read or is not proven ([`Lease::proves`]).
 pub fn reap(dir: &Path) {
+    forget_ended(dir);
     for path in all(dir) {
         let Ok(lock) = File::options()
             .write(true)

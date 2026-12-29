@@ -323,6 +323,7 @@ K97 A goal continuation gives the objective in full on the first one, after a
 usage: kit_checks.py TARGET_DIR
 """
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -335,6 +336,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -355,6 +357,7 @@ from acceptance import gated  # noqa: E402
 run_scope.isolate('kit')
 
 TARGET = sys.argv[1]
+BOOT = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
 class Worker:
@@ -1901,6 +1904,441 @@ def said_of(state):
     """The record of the one session of a state directory."""
     [path] = pathlib.Path(state).glob('adapter-*.owner')
     return path, json.loads(path.read_text())
+
+
+def rested(route, body):
+    """A worker that ran one turn and rests; `body` gets it, all its processes,
+    what starts another worker for its session, and the state directory."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-rested-'))
+    state, ws, workers = str(root / 'state'), root / 'ws', []
+    ws.mkdir()
+
+    def worker(native=None, recovering=()):
+        w = Worker(route, state, 'h')
+        workers.append(w)
+        w.send({**open_req(str(ws), native), 'recovering': list(recovering)})
+        return w
+    try:
+        a = worker()
+        native = a.wait('opened', 30)['native_session']
+        submit(a, 't1', 'Hello')
+        assert a.wait('outcome', 30), 'no outcome'
+        tree = [(str(a.p.pid), started_at(a.p.pid)), *below(a.p.pid)]
+        body(a, tree, lambda recovering=(): worker(native, recovering), pathlib.Path(state))
+    finally:
+        for w in workers:
+            if w.p.poll() is None:
+                w.p.send_signal(signal.SIGCONT)
+                w.close()
+        own_processes.end(state)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def every(tree, sig):
+    for pid, _ in tree:
+        os.kill(int(pid), sig)
+
+
+def k112(route):
+    """A worker is stopped before it is killed. One whose end somebody began and
+    did not finish is ended by the next worker of its session, at once, because
+    that is written (`ending-PID-START-BOOT`) of exactly that process."""
+    def write(state, pid, start):
+        said = state / f'ending-{pid}-{start}-{BOOT}'
+        said.touch()
+        return said
+
+    def of_another(core):
+        def body(a, tree, following, state):
+            """One that had this number before, and the worker before this one."""
+            pid, start = tree[0]
+            write(state, pid, int(start) - 1)
+            write(state, int(pid) - 1, start)
+            every(tree, signal.SIGSTOP)
+            if not core:
+                a.p.stdin.close()
+            b = following()
+            assert b.wait('opened', 10) is None, 'opened beside a stopped worker'
+            assert a.p.poll() is None and len(left(tree)) == len(tree), 'ended for the end of another'
+            every(reversed(tree), signal.SIGCONT)
+            if core:
+                a.p.stdin.close()
+            assert b.wait('opened', 20), 'did not open once it left'
+            assert a.p.wait(5) == 0, f'it was ended: {a.p.poll()}'
+        return body
+
+    def being_ended(stopped, core):
+        def body(a, tree, following, state):
+            said = write(state, *tree[0])
+            if stopped:
+                every(tree, signal.SIGSTOP)
+            if not core:
+                a.p.stdin.close()
+            assert following().wait('opened', 10), 'did not open'
+            assert a.p.wait(1) == -signal.SIGKILL, a.p.poll()
+            assert not left(tree), f'opened beside {left(tree)}'
+            assert not said.exists(), 'its end was seen and is not forgotten'
+        return body
+
+    def killed_meanwhile(a, tree, following, state):
+        """Its worker alone was killed by somebody else: what it started is found
+        by the session's record."""
+        write(state, *tree[0])
+        every(tree, signal.SIGSTOP)
+        a.p.kill()
+        a.p.wait()
+        assert following().wait('opened', 10), 'did not open'
+        assert not left(tree), f'opened beside {left(tree)}'
+
+    def copied(linked):
+        def body(a, tree, following, state):
+            """A copy of the directory has the file too, and ends nobody here."""
+            write(state, *tree[0])
+            every(tree, signal.SIGSTOP)
+            copy = state.with_name('copy')
+            shutil.copytree(state, copy, ignore=lambda d, names: [n for n in names if n.endswith('.sock')],
+                            copy_function=os.link if linked else shutil.copy2)
+            native = json.loads(next(copy.glob('adapter-*.json')).read_text())['native']
+            b = Worker(route, str(copy), 'h')
+            try:
+                b.send(open_req(str(state.with_name('ws')), native))
+                assert b.wait('open_failed', 10), 'it does not say what is in the way'
+                assert b.wait('opened', 3) is None, 'opened beside the original'
+                assert a.p.poll() is None and len(left(tree)) == len(tree), 'the original was ended from its copy'
+            finally:
+                b.close()
+                own_processes.end(copy)
+            assert following().wait('opened', 10), 'the original did not open'
+            assert a.p.wait(1) == -signal.SIGKILL, a.p.poll()
+        return body
+
+    for body in (of_another(True), of_another(False), being_ended(True, True), being_ended(True, False),
+                 being_ended(False, True), killed_meanwhile, copied(False), copied(True)):
+        rested(route, body)
+
+
+def asked_at(state, to):
+    """Who has the session is asked at `to` from now on."""
+    path, record = said_of(state)
+    record['socket'], before = str(to), record['socket']
+    tmp = path.with_suffix('.test-tmp')
+    tmp.write_text(json.dumps(record))
+    tmp.replace(path)
+    return before
+
+
+def endings(state):
+    return [p.name for p in pathlib.Path(state).glob('ending-*')]
+
+
+def in_state(pid):
+    return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+
+
+def k112_killed(route):
+    """The one that ends a worker is itself killed, after the first STOP and
+    before the last KILL: the session opens again."""
+    seen = []
+
+    def body(a, tree, following, state):
+        submit(a, 't2', 'Work [fixture:slow=60000]')
+        time.sleep(1)
+        tree = [tree[0], *below(a.p.pid)]
+        a.p.stdin.close()
+        # It does not answer, so its turn's interrupt ends it.
+        asked_at(state, state / 'nowhere.sock')
+        b = following(['t2'])
+        b.send({'op': 'interrupt', 'turn': 't2'})
+        end = time.time() + 15
+        while time.time() < end:
+            try:
+                now = in_state(a.p.pid)
+            except OSError:
+                return
+            if now == 'T':
+                b.p.kill()
+                break
+            if now == 'Z':
+                return
+        b.p.wait()
+        if a.p.poll() is not None:
+            return
+        said = endings(state)
+        assert in_state(a.p.pid) == 'T', in_state(a.p.pid)
+        seen.append(1)
+        # The core waits for its turn, and nobody interrupts it now.
+        assert following(['t2']).wait('opened', 15), 'did not open'
+        assert said == [f'ending-{tree[0][0]}-{tree[0][1]}-{BOOT}'], said
+        assert a.p.wait(1) == -signal.SIGKILL and not left(tree), f'opened beside {left(tree)}'
+        assert not endings(state), endings(state)
+    # The moment between the two is short.
+    for _ in range(20):
+        rested(route, body)
+        if seen:
+            return
+    raise AssertionError('it was never killed between the two')
+
+
+def k112_unpublished(route):
+    """The end of one that has the lock and has not yet said so in the record
+    was begun, and whoever began it is gone, also before the first STOP: the next
+    worker finishes it, and then ends what the record before names."""
+    def body(stopped):
+        def run(a, tree, following, state):
+            path, record = said_of(state)
+            a.p.stdin.close()
+            assert a.p.wait(15) == 0, a.p.poll()
+            # Whoever writes its record waits here for a reader.
+            door = path.with_suffix('.owner-tmp')
+            os.mkfifo(door)
+            b, lock = following(), open(path.with_suffix('.lock'), 'rb')
+            end = time.time() + 10
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    break
+                assert time.time() < end, 'it never took the lock'
+                time.sleep(0.1)
+            lock.close()
+            time.sleep(0.5)
+            assert b.p.poll() is None and said_of(state)[1] == record, 'it wrote its record'
+            # The harness of the worker that the record still names.
+            other = subprocess.Popen(['sleep', '300'])
+            native = {**record['worker'], 'pid': other.pid, 'start': int(started_at(other.pid))}
+            path.write_text(json.dumps({**record, 'natives': [native]}))
+            mark = state / f'ending-{b.p.pid}-{started_at(b.p.pid)}-{BOOT}'
+            mark.touch()
+            if stopped:
+                b.p.send_signal(signal.SIGSTOP)
+            door.unlink()
+            try:
+                assert following().wait('opened', 15), 'did not open'
+                assert b.p.wait(1) == -signal.SIGKILL and not mark.exists(), b.p.poll()
+                assert other.wait(1) == -signal.SIGKILL, 'the record before was lost'
+            finally:
+                other.kill()
+                other.wait()
+        return run
+
+    def waits(a, tree, following, state):
+        """One that only waits for the lock is ended too, and not who has it."""
+        b = following()
+        assert b.wait('opened', 2) is None
+        (state / f'ending-{b.p.pid}-{started_at(b.p.pid)}-{BOOT}').touch()
+        b.p.send_signal(signal.SIGSTOP)
+        c = following()
+        assert c.wait('opened', 4) is None, 'opened beside the one that has it'
+        assert b.p.poll() == -signal.SIGKILL and a.p.poll() is None, (b.p.poll(), a.p.poll())
+        a.p.stdin.close()
+        assert c.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+    for run in (body(True), body(False), waits):
+        rested(route, run)
+
+
+def k112_not_a_mark(route):
+    """What has the name of such a file and is not one, empty and its own, ends
+    nobody and stays as it is."""
+    def linked(state, at):
+        os.link(state.with_name('kept'), at)
+
+    def followed(state, at):
+        state.with_name('empty').touch()
+        at.symlink_to(state.with_name('empty'))
+
+    for take in (linked, followed, lambda state, at: at.mkdir()):
+        def body(a, tree, following, state, take=take):
+            kept = state.with_name('kept')
+            kept.write_text('kept')
+            at = state / f'ending-{a.p.pid}-{started_at(a.p.pid)}-{BOOT}'
+            take(state, at)
+            b = following()
+            assert b.wait('opened', 6) is None, 'opened beside a healthy worker'
+            assert a.p.poll() is None and len(left(tree)) == len(tree), 'a healthy worker was ended'
+            assert kept.read_text() == 'kept' and os.path.lexists(at), 'it was emptied or removed'
+            a.p.stdin.close()
+            assert b.wait('opened', 20) and a.p.wait(5) == 0, a.p.poll()
+        rested(route, body)
+
+
+PTRACE = ctypes.CDLL(None, use_errno=True).ptrace
+PTRACE.argtypes, PTRACE.restype = (ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p), ctypes.c_long
+TRACEME, SYSCALL, DETACH, OPTIONS, SEIZE, INTERRUPT, SYSCALL_INFO = 0, 24, 17, 0x4200, 0x4206, 0x4207, 0x420e
+SYSGOOD, EXITKILL, PIDFD_SEND_SIGNAL = 1, 0x100000, 424
+
+
+def syscalls(pid):
+    """Each stop of this traced process at a system call, until it ends."""
+    sig = 0
+    while True:
+        assert PTRACE(SYSCALL, pid, None, sig) == 0, os.strerror(ctypes.get_errno())
+        _, status = os.waitpid(pid, 0x40000000)
+        if not os.WIFSTOPPED(status):
+            return
+        # Its own signals are given to it; the stops of the trace are not signals.
+        sig = 0 if status >> 16 or os.WSTOPSIG(status) in (signal.SIGTRAP, signal.SIGTRAP | 0x80) else os.WSTOPSIG(status)
+        if os.WSTOPSIG(status) == signal.SIGTRAP | 0x80:
+            yield
+
+
+# Where whoever ends a worker is killed: before the signal that comes after these.
+POINTS = {'after the mark': lambda sent: not sent, 'after the first STOP': lambda sent: len(sent) == 1,
+          'among the KILLs': lambda sent: signal.SIGKILL in sent}
+
+
+def closer(state, pid, start, point):
+    """The real end of a worker (`lease::end`), itself killed at that point.
+    False when it never came to it and carried the end out."""
+    p = subprocess.Popen([str(pathlib.Path(TARGET) / 'daimon-conformance'), '--end-worker', str(state), str(pid), str(start), BOOT],
+                         preexec_fn=lambda: PTRACE(TRACEME, 0, None, None))
+    sent = []
+    try:
+        os.waitpid(p.pid, 0)
+        assert PTRACE(OPTIONS, p.pid, None, SYSGOOD | EXITKILL) == 0
+        for _ in syscalls(p.pid):
+            info = ctypes.create_string_buffer(88)
+            PTRACE(SYSCALL_INFO, p.pid, 88, ctypes.addressof(info))
+            number, _, sig = struct.unpack_from('QQQ', info.raw, 24)
+            if info.raw[0] == 1 and number == PIDFD_SEND_SIGNAL:
+                if POINTS[point](sent):
+                    os.kill(p.pid, signal.SIGKILL)
+                    os.waitpid(p.pid, 0)
+                    return True
+                sent.append(sig)
+        return False
+    finally:
+        p.returncode = 0
+
+
+def stopped_without_its_lock(w, lock):
+    """This worker leaves in order, and is stopped right as it lets its lock go."""
+    pid = w.p.pid
+    assert PTRACE(SEIZE, pid, None, SYSGOOD) == 0, os.strerror(ctypes.get_errno())
+    PTRACE(INTERRUPT, pid, None, None)
+    os.waitpid(pid, 0x40000000)
+    w.p.stdin.close()
+    with open(lock, 'rb') as f:
+        for _ in syscalls(pid):
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            fcntl.flock(f, fcntl.LOCK_UN)
+            os.kill(pid, signal.SIGSTOP)
+            assert PTRACE(DETACH, pid, None, None) == 0
+            while in_state(pid) != 'T':
+                time.sleep(0.001)
+            return
+    raise AssertionError('it ended with its lock')
+
+
+def k112_life(route, states):
+    """Whoever ends a worker is killed half way, with the worker in each state of
+    its life. The next one opens the session in its usual time. Nobody unmarked
+    is ended, and what the record named before is.
+
+    `among the KILLs` cannot be where the worker has nothing below it: before it
+    has the lock it starts no harness, and it ends its harness before it lets the
+    lock go. There the only KILL is its own, and it is ended wherever the closer
+    dies after it, which the test shows.
+
+    One that has not asked for the lock has nothing of any session. It is not
+    looked for, so it stays as it was left, in nobody's way."""
+    alone = ('started, without the lock', 'waiting for the lock', 'lock taken, record not written', 'lock let go, not gone yet')
+
+    def cell(life, point):
+        def body(a, tree, following, state):
+            path, _ = said_of(state)
+            lock, door = path.with_suffix('.lock'), path.with_suffix('.owner-tmp')
+            before = subprocess.Popen(['sleep', '300'])
+            nobody, bare, b = Worker(route, str(state), 'h'), None, a
+
+            def left_before():
+                """The record names one more harness of the worker it is of."""
+                _, record = said_of(state)
+                native = {**record['worker'], 'pid': before.pid, 'start': int(started_at(before.pid))}
+                tmp = path.with_suffix('.test-tmp')
+                tmp.write_text(json.dumps({**record, 'natives': [*record['natives'], native]}))
+                tmp.replace(path)
+
+            def has_it_open():
+                return any(os.path.realpath(p) == str(lock) for p in pathlib.Path(f'/proc/{b.p.pid}/fd').iterdir())
+            try:
+                recovering = ()
+                if life == alone[0]:
+                    a.p.stdin.close()
+                    assert a.p.wait(15) == 0
+                    left_before()
+                    b = bare = Worker(route, str(state), 'h')
+                    assert b.wait('descriptor', 10)
+                elif life == alone[1]:
+                    left_before()
+                    b, end = following(), time.time() + 10
+                    while not has_it_open():
+                        assert time.time() < end, 'it never asked for the lock'
+                        time.sleep(0.05)
+                elif life == alone[2]:
+                    a.p.stdin.close()
+                    assert a.p.wait(15) == 0
+                    # Whoever writes its record waits here for a reader.
+                    os.mkfifo(door)
+                    b, end = following(), time.time() + 10
+                    while pathlib.Path(f'/proc/{b.p.pid}/wchan').read_text() != 'wait_for_partner':
+                        assert time.time() < end, 'it does not write its record'
+                        time.sleep(0.05)
+                    left_before()
+                elif life == alone[3]:
+                    left_before()
+                    # The closer finds it stopped: it would be gone otherwise.
+                    stopped_without_its_lock(a, lock)
+                    assert said_of(state)[1]['worker']['pid'] == a.p.pid
+                else:
+                    recovering = ['t2']
+                    submit(a, 't2', 'Work [fixture:slow=60000]')
+                    time.sleep(1)
+                    left_before()
+                assert has_it_open() == (life not in (alone[0], alone[3]))
+                pid, start = b.p.pid, started_at(b.p.pid)
+                died = closer(state, pid, start, point)
+                over = life in alone and point == 'among the KILLs'
+                assert over or died, 'the end was carried out'
+                assert over or endings(state) == [f'ending-{pid}-{start}-{BOOT}'], endings(state)
+                if life == 'harness left, worker gone':
+                    b.p.kill()
+                    b.p.wait()
+                door.unlink(missing_ok=True)
+                c, asked = following(recovering), time.time()
+                if life == alone[1]:
+                    assert c.wait('opened', 3) is None and a.p.poll() is None, 'the one that has the lock was ended'
+                    a.p.stdin.close()
+                    assert a.p.wait(15) == 0, a.p.poll()
+                    asked = time.time()
+                assert c.wait('opened', 10), 'did not open'
+                print(f'     {life}, {point}: opened after {time.time() - asked:.1f} s', flush=True)
+                if life == alone[0] and not over:
+                    assert b.p.poll() is None
+                else:
+                    assert b.p.wait(1) == -signal.SIGKILL, b.p.poll()
+                assert not left(tree if b is a else []), 'its harness was left'
+                assert before.wait(1) == -signal.SIGKILL, 'the harness of the record before was left'
+                assert nobody.p.poll() is None and c.p.poll() is None, 'one that nobody marked was ended'
+            finally:
+                for w in (nobody, bare):
+                    if w and w.p.poll() is None:
+                        w.p.kill()
+                        w.p.wait()
+                before.kill()
+                before.wait()
+        rested(route, body)
+    failed = []
+    for life in states or (*alone, 'record written, serving', 'harness left, worker gone'):
+        for point in POINTS:
+            try:
+                cell(life, point)
+            except AssertionError as e:
+                failed.append(f'{life}, {point}: {e}')
+    assert not failed, '; '.join(failed)
 
 
 def k22_copy():
@@ -5267,6 +5705,14 @@ def main():
                        for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      *((f'K111 {r}: a turn that outlives its core is told what became of its calls', lambda r=r: k111(r))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
+                     *((f'K112 {r}: {what}', lambda r=r, fn=fn: fn(r)) for what, fn in (
+                         ('a worker whose end was begun is ended by the next one, and no other is', k112),
+                         ('a session opens after the one that ended its worker was killed in between', k112_killed),
+                         ('the end of a worker its record does not name yet is finished too', k112_unpublished),
+                         ('what is no mark of an end ends nobody and is left as it is', k112_not_a_mark),
+                         ('the end of a worker that let its lock go is finished', lambda r: k112_life(r, ['lock let go, not gone yet'])))
+                       for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity')),
+                     ('K112 codex: an end cut half way is finished in every state of a worker', lambda: k112_life('codex', None)),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
 use crate::history::Recall;
 use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, RequestId, SessionId, Timestamp};
+use crate::lease;
 use crate::model::{Author, ReturnAddress, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
@@ -30,6 +32,24 @@ pub trait Launcher: Send {
 
     /// A worker of this harness was started with that command.
     fn started(&self, _harness: &HarnessName) {}
+}
+
+/// The state directory an adapter started with this command takes: the last
+/// it is given, as the adapter reads its arguments (`adapters/kit`, `args`).
+#[must_use]
+pub fn state_dir(cmd: &Command) -> Option<PathBuf> {
+    let mut args = cmd.get_args();
+    let mut dir = None;
+    while let Some(arg) = args.next() {
+        if arg == "--test-faults" || arg == "--check-config" {
+            continue;
+        }
+        let value = args.next();
+        if arg == "--state-dir" {
+            dir = value.map(PathBuf::from);
+        }
+    }
+    dir
 }
 
 /// A message to the host thread.
@@ -58,6 +78,8 @@ struct Worker {
     child: Child,
     /// Who it is, from its start on; none when it ended at once.
     process: Option<ProcessId>,
+    /// Its state directory, where its next worker looks.
+    state: Option<PathBuf>,
     stdin: Option<ChildStdin>,
     generation: u64,
 }
@@ -87,6 +109,8 @@ pub struct Host {
     /// How long a session change waits for the previous worker's end
     /// ([`SWITCH_END`]; shorter in tests).
     switch_end: Duration,
+    /// How long one try to end a worker takes ([`END`]; shorter in tests).
+    end_wait: Duration,
     /// Checks of waiting goals running on their threads, with the flag that
     /// cancels each.
     watches: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -128,8 +152,9 @@ struct Killed {
 /// Ends a worker with all below it and reaps it. True only when that was seen;
 /// otherwise its process is left to find the rest by.
 fn ended(worker: &mut Worker, within: Duration) -> bool {
-    let process = worker.process.as_ref();
-    process.is_none_or(|p| p.terminate(within)) && matches!(worker.child.try_wait(), Ok(Some(_)))
+    let (process, state) = (worker.process.as_ref(), worker.state.as_deref());
+    process.is_none_or(|p| lease::end(state, p, within))
+        && matches!(worker.child.try_wait(), Ok(Some(_)))
 }
 
 /// A cloneable handle to the host thread.
@@ -191,6 +216,7 @@ impl Host {
             unreaped: Vec::new(),
             fail_waits: 0,
             switch_end: SWITCH_END,
+            end_wait: END,
             watches: HashMap::new(),
             reading: std::sync::Arc::new(()),
             watched: PendingReports::new(),
@@ -481,6 +507,7 @@ impl Host {
             Worker {
                 child,
                 process,
+                state: state_dir(&cmd),
                 stdin: Some(stdin),
                 generation,
             },
@@ -498,7 +525,7 @@ impl Host {
         let Some(mut w) = self.workers.remove(session) else {
             return false;
         };
-        let ended = ended(&mut w, END);
+        let ended = ended(&mut w, self.end_wait);
         if self.fail_waits > 0 {
             self.fail_waits -= 1;
         } else if ended {
@@ -747,6 +774,11 @@ impl Host {
         self.switch_end = wait;
     }
 
+    /// How long one try to end a worker takes (for tests).
+    pub fn set_end_wait(&mut self, wait: Duration) {
+        self.end_wait = wait;
+    }
+
     /// Fault injection: the next `n` reaping attempts fail, as a failed
     /// `wait` would. For tests of the stop confirmation.
     pub fn inject_wait_failures(&mut self, n: u32) {
@@ -924,8 +956,9 @@ impl Host {
             self.end(&s);
         }
         for mut killed in std::mem::take(&mut self.unreaped) {
-            // One that cannot be killed would keep this process for ever.
-            let _ = ended(&mut killed.worker, END);
+            // One that cannot be killed would keep this process for ever. It
+            // stays stopped, and its next worker ends it ([`lease::end`]).
+            let _ = ended(&mut killed.worker, self.end_wait);
         }
     }
 }

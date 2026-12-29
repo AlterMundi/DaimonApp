@@ -65,11 +65,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
 "#;
 
 fn frames(log: &std::path::Path) -> Vec<Value> {
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    super::tests::json_lines(log)
 }
 
 async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {

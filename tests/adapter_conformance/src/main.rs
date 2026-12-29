@@ -2,13 +2,36 @@
 //!
 //! Runs the A.4 suite against an adapter under one profile and prints one
 //! line per case. Exit status 0 only when every applicable case passed (R4).
+//!
+//! `daimon-conformance --end-worker <state dir> <pid> <start> <boot>` ends one
+//! worker as the core and the adapters do: for the tests that kill whoever ends
+//! one, half way.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use daimon_conformance::{AdapterSpec, run_profile};
+use daimon_core::lease;
+use daimon_core::process::ProcessId;
+
+fn end_worker(args: &[String]) -> i32 {
+    let [dir, pid, start, boot] = args else {
+        return 2;
+    };
+    let (Ok(pid), Ok(start)) = (pid.parse(), start.parse()) else {
+        return 2;
+    };
+    let boot = boot.clone();
+    let worker = ProcessId { pid, start, boot };
+    let within = Duration::from_secs(10);
+    i32::from(!lease::end(Some(Path::new(dir)), &worker, within))
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--end-worker") {
+        std::process::exit(end_worker(&args[2..]));
+    }
     let mut adapter = None;
     let mut adapter_args = Vec::new();
     let mut profiles = Vec::new();

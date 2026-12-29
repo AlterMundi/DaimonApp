@@ -100,11 +100,7 @@ impl Fixture {
     }
 
     fn starts(&self) -> Vec<Value> {
-        std::fs::read_to_string(&self.log)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        super::tests::json_lines(&self.log)
     }
 
     fn echo(&self) -> (String, String) {

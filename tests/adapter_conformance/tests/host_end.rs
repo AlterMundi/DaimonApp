@@ -3,11 +3,14 @@
 //! conversation stays "stopping"; once the end is observed, "Stopped" is
 //! said once.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use daimon_conformance::{AdapterSpec, Ctx, HUMAN, descriptor, sibling_executable};
 use daimon_core::ids::{ConversationId, HumanId, Timestamp};
+use daimon_core::lease;
 use daimon_core::model::Author;
+use daimon_core::process::ProcessId;
 
 fn stop_state(x: &mut Ctx) -> Option<String> {
     x.obs()
@@ -303,4 +306,90 @@ fn a_handover_called_off_before_a_late_end_gets_its_worker_back() {
     x.host().inject_wait_failures(0);
     x.wait_outcome(&id, "settled").expect("served again");
     assert_eq!(x.host().starts.get(&session).copied(), Some(starts + 1));
+}
+
+/// A Stop is pending, and the host leaves without having seen the end of what
+/// it cancelled. None of it does anything more, whoever is or is not there:
+/// it stays stopped, and it is written which process whoever comes next ends.
+#[test]
+fn what_a_stop_cancelled_never_goes_on_when_the_host_leaves() {
+    let program = sibling_executable("daimon-reference-adapter")
+        .expect("build daimon-adapter-reference before this test");
+    let dir = tempfile::tempdir().expect("dir");
+    // Deep enough that two tries without time do not end it. Every level
+    // writes after a while, with no input to wait for, in a file of its worker:
+    // the script also runs to tell what the adapter can do.
+    let deep = dir.path().join("deep");
+    let text = "#!/bin/sh\nif [ \"$1\" = level ]; then\n  \
+        [ \"$2\" -gt 1 ] && { \"$0\" level $(($2 - 1)) \"$3\" & }\n  \
+        [ \"$2\" = 1 ] && : >\"$0.ready.$3\"\n  sleep 4\n  echo \"$2\" >>\"$0.wrote.$3\"\n  exit\nfi\n\
+        \"$0\" level 12 $$ </dev/null >/dev/null 2>&1 &\nADAPTER \"$@\"\n";
+    let text = text.replace("ADAPTER", &program.display().to_string());
+    std::fs::write(&deep, text).expect("script");
+    std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let mut spec = AdapterSpec {
+        program,
+        args: Vec::new(),
+    };
+    let caps = descriptor(&spec, "end-worker")
+        .expect("descriptor")
+        .capabilities;
+    spec.program.clone_from(&deep);
+    let mut x = Ctx::new(&spec, "end-worker", caps, |_| {}).expect("context");
+    x.host().set_end_wait(Duration::ZERO);
+    x.say("c1", "Long work [fixture:hold]").expect("say");
+    x.wait("running", Duration::from_secs(10), |o| {
+        o.turns.iter().any(|t| t.state == "running")
+    })
+    .expect("running");
+    let ready = || {
+        let files = std::fs::read_dir(dir.path()).expect("dir").flatten();
+        let mut names = files.filter_map(|f| f.file_name().into_string().ok());
+        names.any(|n| {
+            n.strip_prefix("deep.ready.")
+                .is_some_and(|pid| std::path::Path::new("/proc").join(pid).exists())
+        })
+    };
+    x.wait("every level", Duration::from_secs(3), |_| ready())
+        .expect("every level started");
+    let state = x.state_dir();
+    let human = Author::Human {
+        id: HumanId::new(HUMAN),
+    };
+    x.core()
+        .stop(Timestamp::now(), &ConversationId::new("c1"), &human)
+        .expect("stop");
+    x.apply();
+    assert_eq!(stop_state(&mut x).as_deref(), Some("stopping"));
+    x.host().shutdown();
+
+    let said = || -> Vec<ProcessId> {
+        let files = std::fs::read_dir(&state).expect("state").flatten();
+        let names = files.filter_map(|f| f.file_name().into_string().ok());
+        names
+            .filter_map(|n| {
+                let mut parts = n.strip_prefix("ending-")?.splitn(3, '-');
+                Some(ProcessId {
+                    pid: parts.next()?.parse().ok()?,
+                    start: parts.next()?.parse().ok()?,
+                    boot: parts.next()?.to_owned(),
+                })
+            })
+            .collect()
+    };
+    let left = said();
+    let [worker] = &left[..] else {
+        panic!("which one is being ended is not written: {left:?}");
+    };
+    let wrote = dir.path().join(format!("deep.wrote.{}", worker.pid));
+    assert!(worker.runs(), "it ended: nothing was tested");
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(!wrote.exists(), "cancelled work went on");
+    assert!(worker.children_below().expect("below").len() >= 5);
+    // Whoever comes next ends it, and only then is it forgotten.
+    assert!(lease::being_ended(&state, worker));
+    assert!(lease::end(Some(&state), worker, Duration::from_secs(20)));
+    assert!(!worker.runs() && said().is_empty());
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!wrote.exists(), "cancelled work went on");
 }

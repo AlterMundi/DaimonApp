@@ -50,6 +50,8 @@ def inside(command):
     for name in ('tests', 'manager'):
         (scope / name).mkdir()
     (scope / 'tests/cgroup.procs').write_text(str(os.getpid()))
+    # Killed hard, this process cleans nothing: its end of the pipe closes then, and the whole scope goes, units and what the test left alike.
+    watch = subprocess.Popen(['/bin/sh', '-c', f'read -r over || echo 1 >{scope}/cgroup.kill'], stdin=subprocess.PIPE, start_new_session=True)
     with tempfile.TemporaryDirectory(prefix='own-') as at:
         run, home = pathlib.Path(at, 'run'), pathlib.Path(at, 'home')
         (run / 'systemd/user').mkdir(parents=True)
@@ -75,6 +77,7 @@ def inside(command):
             finally:
                 (scope / 'manager/cgroup.kill').write_text('1')
                 manager.wait()
+                watch.communicate(b'over\n')
 
 
 if __name__ == '__main__':

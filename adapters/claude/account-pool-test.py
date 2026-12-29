@@ -1406,6 +1406,14 @@ class PoolBreakerTest(unittest.TestCase):
     GRACE = {"alertRequests": 60, "alertTokens": 10 ** 9, "alertWindow": 600, "humanGrace": 900,
              "requests": 10 ** 6, "tokens": 10 ** 12, "perMinute": 10 ** 6}
 
+    def hold_clock(self):
+        """breaker_alerts sweeps at the wall clock. Held, so that a slow machine does not move the window."""
+        wall = int(time.time())
+        clock = patch.object(pooler.time, "time", return_value=wall)
+        clock.start()
+        self.addCleanup(clock.stop)
+        return wall
+
     def spend_records(self, pool):
         return [(r["state"], r["reason"]) for r in pooler.breaker_alerts(pool) if r["tier"] == "spend"]
 
@@ -1426,8 +1434,7 @@ class PoolBreakerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
             slots.pool["breaker"] = dict(self.GRACE)
-            # breaker_alerts sweeps at the wall clock: the sequence ends now.
-            now = int(time.time()) - 1500
+            now = self.hold_clock() - 1500  # the sequence ends now
             pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now)
             # A burst right after the human message (more than alertRequests in the
             # last window before the grace ends), then a sustained 12 a minute.
@@ -1451,8 +1458,7 @@ class PoolBreakerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
             slots.pool["breaker"] = dict(self.GRACE)
-            # breaker_alerts sweeps at the wall clock: the sequence ends now.
-            now = int(time.time()) - 400
+            now = self.hold_clock() - 400  # the sequence ends now
             pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now - 2000)
             for index in range(60):
                 pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + index)
