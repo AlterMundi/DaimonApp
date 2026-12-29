@@ -388,12 +388,8 @@ pub(crate) fn rows(
         // Posted in the topic, or answered in the app's general to a person
         // who had this topic selected: the Gateway records that one under the
         // general, so the topic's own view would never show it.
-        let at_home = d.destination.conversation == home;
-        let shown = match d.destination.surface {
-            Surface::Telegram => at_home,
-            Surface::Web => !at_home,
-            _ => false,
-        } && visible_to(&d.audience, human)
+        let shown = d.destination.shows(home)
+            && visible_to(&d.audience, human)
             && made_here(&d.id.0, space);
         let running = |t: &daimon_core::ids::TurnId| {
             obs.turns
