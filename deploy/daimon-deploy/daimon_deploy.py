@@ -634,6 +634,7 @@ def repoint_console_adapters(consoles, releases, release):
 def gc_plan(releases, keep_extra=(), consoles=None):
     keep = {p.name for p in (link_target(releases, name) for name in ("current", "previous")) if p} | set(going(releases))
     keep |= set(keep_extra) | referenced_paths(releases)
+    keep |= {p.name for p in sorted(release_dirs(releases), key=release_order)[-1:]}  # its commands are the ones to use, also after a way back
     # A console adapter link still naming a release keeps it: its hooks run from there.
     keep |= {name for _, target in console_adapter_links(consoles)
              if (name := release_of(releases, target))}

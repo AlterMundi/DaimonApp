@@ -149,6 +149,9 @@ class Releases(unittest.TestCase):
                 names = tar.getnames()
             self.assertIn("gateway-2026.12.06.1/receipts/cut-recovery.json", names)
             self.assertNotIn("gateway-2026.12.06.1/daimon-gateway", names)
+            # After a way back the commands are still those of the newest one: without it there would be no way forward.
+            dd.set_link(root, "current", root / "gateway-2026.12.06.2")
+            self.assertEqual(dd.gc(root, apply=False)["would_remove"], [])
 
     def test_console_adapters_follow_the_serving_release_and_keep_theirs_until_then(self):
         # Eko 2026-12-13: consoles 73 and 105 had no Gateway turn since
@@ -2441,6 +2444,18 @@ class CoreRelease(unittest.TestCase):
         (self.releases / "current").unlink()
         core_release.use(self.releases, self.gateways, "core-aaaaaaaa")
         self.assertEqual(by_hand("core-bbbbbbbb"), (1, "core-aaaaaaaa"))
+        # The way forward from there, with no program of `current`: it is where the lock was, from the same moment, and has the rule.
+        place = self.releases / "use.lock"
+        (old / "daimon-release").write_bytes((place / "scripts/topic/daimon-release").read_bytes())
+        self.assertEqual(by_hand("core-bbbbbbbb"), (1, "core-aaaaaaaa"))
+        self.carries("b")
+        self.assertEqual(by_hand("core-bbbbbbbb"), (0, "core-bbbbbbbb"))
+        for left in ("other words", None):  # the two commands leave their own there, also after a cut
+            (place / "scripts/topic/daimon-release").write_text(left) if left else shutil.rmtree(place / "scripts")
+            (place / ".scripts.new").mkdir()
+            core_release.use(self.releases, self.gateways, "core-aaaaaaaa")
+            self.assertEqual((place / "scripts/topic/daimon-release").read_bytes(), (core_release.TOPIC / "daimon-release").read_bytes())
+            self.assertEqual(sorted(p.name for p in place.iterdir()), ["held", "scripts"])
 
     def test_a_topic_counts_for_all_that_it_could_run(self):
         """SabioAstra 3.2: one that runs the earlier core, which is only being tried there, can go back to the later one by itself."""

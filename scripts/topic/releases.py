@@ -73,7 +73,7 @@ def alone():
     """RELEASES/use.lock/held, open and locked: one act at a time chooses a core or the Gateway of this body, from its first look to its last effect.
     Whoever asks this program within such an act gives it that very file (LOCK_FD): then it is held until the last of them has ended."""
     path, given = RELEASES / 'use.lock/held', os.environ.get(LOCK_FD)
-    before = None if given else lock_place(RELEASES / 'use.lock')
+    before = None if given else lock_place(RELEASES / 'use.lock', command)
     lock = os.fdopen(int(given), 'a', closefd=False) if given else open(path, 'a')  # noqa: SIM115 - whoever asks holds it
     if given and not os.path.samestat(os.fstat(lock.fileno()), path.stat()):
         raise Busy(f'{LOCK_FD} is not {path}')
@@ -90,10 +90,19 @@ def locked(lock):
         raise Busy(f'another change of the core or of the Gateway goes on ({lock.name} is held)') from None
 
 
-def lock_place(at):
-    """AT is a folder. In releases from before past_the_gateway it was the lock itself, a file: their `daimon-release use` (use.lock) asks nothing of the
-    Gateway, nor their daimon_deploy.py (.deploy.lock) of the core. With a folder there they end as they take it, with nothing changed. The file of
-    before, held, where there was one."""
+def command(at):
+    """This `daimon-release`, with its rule, in AT/scripts/topic: beside the releases, so that there is one to choose with whatever `current` is."""
+    to = at / 'scripts/topic'
+    to.mkdir(parents=True, exist_ok=True)
+    for name in ('daimon-release', 'releases.py'):
+        shutil.copy2(pathlib.Path(__file__).resolve().parent / name, to)
+
+
+def lock_place(at, fill=lambda _: None):
+    """AT is a folder, with what FILL puts there. In releases from before past_the_gateway it was the lock itself, a file: their `daimon-release use`
+    (use.lock) asks nothing of the Gateway, nor their daimon_deploy.py (.deploy.lock) of the core. With a folder there they end as they take it, with
+    nothing changed, also where `current` is one of them: in that same moment use.lock has the `command` to go on with. The file of before, held,
+    where there was one."""
     before = None
     while not at.is_dir():
         if at.exists():
@@ -103,6 +112,7 @@ def lock_place(at):
         new = at.with_name(f'.{at.name.strip(".")}.{os.getpid()}')
         new.mkdir(mode=0o700, exist_ok=True)
         (new / 'held').touch()
+        fill(new)
         try:
             new.rename(at)
         except OSError:  # another one came first

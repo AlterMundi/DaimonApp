@@ -313,10 +313,24 @@ def choosing(releases):
         return
     os.environ[of.LOCK_FD] = str(lock.fileno())
     try:
+        leave_command(of, Path(releases) / "use.lock")
         yield lock.fileno()
     finally:
         del os.environ[of.LOCK_FD]
         lock.close()
+
+
+def leave_command(of, place):
+    """PLACE has the `daimon-release` of this tool, the newest that is installed: what a person uses with no tool, whatever `current` is."""
+    if all((at := place / "scripts/topic" / n).is_file() and at.read_bytes() == (TOPIC / n).read_bytes() for n in ("daimon-release", "releases.py")):
+        return
+    shutil.rmtree(new := place / ".scripts.new", ignore_errors=True)
+    of.command(new)
+    if (place / "scripts").exists():
+        _exchange(new / "scripts", place / "scripts")
+    else:
+        (new / "scripts").rename(place / "scripts")
+    shutil.rmtree(new)
 
 
 def beside(releases, gateways):

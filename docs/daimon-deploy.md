@@ -119,7 +119,9 @@ folders since the first act of these commands, and so those programs end when th
 (`IsADirectoryError`) with nothing chosen. Before that first act they still work as they did, and one
 that was already waiting for `use.lock` at that moment goes on after it: the first act on a host is
 done with nobody else at it. The commands are always those of the newest release that is
-installed, also when an earlier one serves. To use an earlier program on purpose, a person takes
+installed, also when an earlier one serves, and `gc` keeps that one. In the same moment in which `use.lock` becomes a folder it
+has a `daimon-release` that asks the Gateway, `use.lock/scripts/topic/daimon-release`: the way forward by hand after a way
+back, when the one of `current` knows nothing of this. Each act of the two commands leaves its own there. To use an earlier program on purpose, a person takes
 that folder away.
 
 ## Deploy

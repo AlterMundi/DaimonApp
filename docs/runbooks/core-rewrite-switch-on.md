@@ -331,7 +331,7 @@ stay, and its items not applied yet are held until it is there again.
 
 ```sh
 export XDG_RUNTIME_DIR=/run/user/$(id -u); R=/srv/development/debian/releases/daimon-core
-NEWEST=$(ls -d /srv/development/debian/releases/daimon-gateway/gateway-* | sort -V | tail -1)  # also with an earlier Gateway: its tool can lack a rule
+NEWEST=$(ls -d /srv/development/debian/releases/daimon-gateway/gateway-2* | sort -V | tail -1)  # also with an earlier Gateway: its tool can lack a rule
 D="python3 -B $NEWEST/deploy/daimon-deploy/daimon_deploy.py"
 $D core install --commit COMMIT                    # also for one that is there already: it is checked, and needs no package
 $D core use --commit COMMIT                        # changes nothing if it does not read one of them, or if the Gateway does not carry it, and says which
@@ -341,7 +341,9 @@ $R/current/scripts/topic/daimon-release status     # until `on another release: 
 That is all: each Topic crosses by itself between two of its turns, and the way back is
 `core use` of the release before. The Gateway goes up before the core and down after it
 ([two commands](../daimon-deploy.md#two-commands)). The `daimon-release use` of a release from before that
-rule asks nothing of the Gateway: do not use it. After the first `core use` it stops by itself. One that has not crossed says what it waits for; let it end, or
+rule asks nothing of the Gateway: do not use it, also where `current` is one. After the first `core use` it stops by itself, with
+`Is a directory: '$R/use.lock'` and nothing changed. The one to use by hand, without the tool, is in that folder and in no release:
+`python3 $R/use.lock/scripts/topic/daimon-release use core-COMMIT8`. One that has not crossed says what it waits for; let it end, or
 ask that Topic to end it. One that did not open goes on in the release it had, with its
 alert: mend it with another release, or `use` the same one again to try once more. One that
 no release can take is asked again by itself every ten minutes: repair what `status` names, or

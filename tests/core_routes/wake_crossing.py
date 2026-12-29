@@ -148,6 +148,7 @@ class Topic:
 
     def use(self, release, by):
         time.sleep(1.1)  # `current` is set at another moment, in seconds
+        by = 'use.lock' if (self.found / 'use.lock/scripts').is_dir() else by  # what an act of now left beside the releases
         done = subprocess.run([sys.executable, '-B', str(self.found / by / 'scripts/topic/daimon-release'), 'use', release],
                               capture_output=True, text=True, env={**os.environ, 'DAIMON_CORE_RELEASES': str(self.found)}, timeout=600)
         assert done.returncode == 0 and f'{release} serves now' in done.stdout, done

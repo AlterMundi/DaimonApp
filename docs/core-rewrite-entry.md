@@ -1641,6 +1641,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   neither secrets nor to run. One that fails changes nothing. Then the link moves, in one step.
   A REL that the Gateway of this host does not carry is refused: the Gateway goes up first and down
   last ([two commands](daimon-deploy.md#two-commands), which run the newest `daimon-release` and not that of REL).
+  By hand it is `$R/use.lock/scripts/topic/daimon-release use REL`, which those acts leave there: the one in `current` can be from before this rule, and then ends with nothing changed.
   `start-topic` asks the same before it starts another release than the one that the Topic has open, also
   the one before; where neither is carried, the Topic waits as with any other that cannot take it. `use none` takes the link away where there is no Topic.
 - **The crossing.** Work is ended by the release that began it. The entry looks
