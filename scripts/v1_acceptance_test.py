@@ -228,6 +228,16 @@ class Base(unittest.TestCase):
         kept = f'telegram: `{S1}`'
         self.loses(row(still='a', production=kept), lambda **k: row(production=kept, **k), 'open')
 
+    def test_an_open_part_may_become_the_surface_that_lacks_it(self):
+        kept = f'telegram: `{S1}`'
+        old, new = row(still='a', production=kept), row(production=f'{kept}<br>matrix: missing')
+        self.assertEqual(gate.compare(old, new), [])
+        self.assertTrue(any('production on matrix' in line and 'missing' in line for line in gate.claims(old, new)))
+        # One surface is of one part, and one that the row named already says nothing new.
+        self.loses(row(still='a; b', production=kept), lambda **k: row(production=f'{kept}<br>matrix: missing', **k), 'open')
+        named = f'{kept}<br>matrix: missing'
+        self.loses(row(still='a', production=named), lambda **k: row(production=named, **k), 'open')
+
     def test_a_shown_row_does_not_go_missing(self):
         got = gate.compare(shown(S1), row(production=f'telegram: `{S1}`<br>web: missing'))
         self.assertTrue(any('was shown' in e for e in got))

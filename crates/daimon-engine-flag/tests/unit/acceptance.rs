@@ -68,6 +68,13 @@ fn a_surface_counts_when_it_is_used() {
     );
     assert!(judge(&c, |_| {}).is_ok());
     assert!(refusal(judge(&c, |r| r["evidence"]["surface:web"] = json!(1))).contains("on web"));
+    // One nobody measured is not "unused".
+    let gone = |r: &mut Value| {
+        r["evidence"]
+            .as_object_mut()
+            .map(|e| e.remove("surface:web"));
+    };
+    assert!(refusal(judge(&c, gone)).contains("does not say how much surface:web"));
 }
 
 #[test]

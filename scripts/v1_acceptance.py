@@ -453,7 +453,9 @@ def compare(base_text, text):
                 loses('scenario', f'it has fewer production scenarios on {s}')
         if len(parts(new.open)) > len(parts(was.open)):
             loses('open', 'it has more open parts')
-        elif len(parts(new.open)) < len(parts(was.open)) and not any(
+        # A part that says what one surface lacks may become `SURFACE: missing`, one surface for each part: the row stays missing, and
+        # holds the move of who uses it from there.
+        elif len(parts(was.open)) - len(parts(new.open)) > sum(not named and s not in was.production for s, named in new.production.items()) and not any(
                 x not in was.refs() for named in new.production.values() for x in named):
             loses('open', 'an open part was closed with no new production scenario that shows it')
         if was.shown and not new.shown:
