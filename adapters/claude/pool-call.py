@@ -130,6 +130,15 @@ def usage(final):
     return total, sorted(m for m in models if isinstance(m, str) and len(m) <= 160)
 
 
+def worked(events, final):
+    """Whether the call may have done work: an answer of the model's (Claude Code's own
+    message is `<synthetic>`), tokens counted, or no result to tell by."""
+    return (final is None or any(usage(final)[0].values())
+            or any(type(count) is int and count > 0 for count in (final.get("usage") or {}).values())
+            or any(e.get("type") == "assistant" and (e.get("message") or {}).get("model") != "<synthetic>"
+                   for e in events))
+
+
 def invoke(pool, account, request, names, *, work, run=subprocess.run):
     """Run one Claude Code print call on the slot. Returns (events, final or None, timed_out)."""
     with tempfile.TemporaryDirectory(prefix="pool-call-", dir=work) as home:
@@ -174,7 +183,7 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
         seen = [e["rate_limit_info"] for e in events
                 if e.get("type") == "rate_limit_event" and isinstance(e.get("rate_limit_info"), dict)]
         refused = [info for info in seen
-                   if pooler.observe(pool, info, directory=selected["configurationDirectory"])["refused"]]
+                   if pooler.observe(pool, info, directory=selected["configurationDirectory"])]
         if final is not None and final.get("is_error") is not True and final.get("subtype") == "success":
             try:
                 result = answers(names, final.get("structured_output"))
@@ -185,8 +194,8 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
             return {"state": "complete", "answers": result, "model": models[0] if len(models) == 1 else models,
                     "usage": counted, "slot": selected["slot"], "seconds": round(now() - started, 3)}
         text = final.get("result") if isinstance(final, dict) else None
-        if refused:
-            resets = max((r.get("resetsAt") or 0 for r in refused), default=0) or None
+        if refused and not worked(events, final):
+            resets = max(pooler.number(r.get("resetsAt"), int) or 0 for r in refused) or None
             continue  # The provider refused this slot before any work; another slot may serve.
         if isinstance(text, str) and text.startswith("Not logged in"):
             continue  # Claude Code never reached the provider on this slot.

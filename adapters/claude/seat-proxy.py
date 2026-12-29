@@ -548,8 +548,8 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     connection.request(self.command, self.path, body=payload, headers=headers)
                     response = connection.getresponse()
                     received = response.getheaders()
-                    said = pooler.observe(pool, {"status": response.status, "headers": received},
-                                          directory=lease["configurationDirectory"])
+                    quota = pooler.observe(pool, {"status": response.status, "headers": received},
+                                           directory=lease["configurationDirectory"])
                     refused = response.status in (401, 429)
                     log({"body": body_name, "slot": lease["slot"], "method": self.command,
                          "path": self.path.split("?")[0], "status": response.status, "retry": bool(tried),
@@ -560,7 +560,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                             backoff.mark(lease["slot"])
                             skipped.append(lease["slot"])
                             continue
-                        if not said["refused"]:
+                        if not quota:
                             # A transient 429 (overload, retry-after) is no limit: same slot, next time.
                             skipped.append(lease["slot"])
                             momentary = True

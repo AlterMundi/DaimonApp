@@ -2261,20 +2261,12 @@ def number(value, kind):
 
 
 def provider_reading(reading, now):
-    """(the plan's windows, the facts) of one reading as it came: Claude's `rate_limit_info`,
-    or `{"status": HTTP status, "headers": [[name, value], ...]}` of an answer.
-
-    Three facts are kept apart: the plan `refused`, paid use (beyond the plan) is
-    `permitted`, and it was `consumed`. Claude Code 2.1 says the last in three
-    ways: it served what the plan refused (`isUsingOverage`), it is in use
-    (`overageInUse`), or it is what the reading is about (`overage`).
-    """
+    """(the plan's windows, whether the plan refused) of one reading as it came: Claude's
+    `rate_limit_info`, or `{"status": HTTP status, "headers": [[name, value], ...]}` of an
+    answer. What it says of paid use, beyond the plan, is no refusal of the plan."""
     if "headers" not in reading:
-        windows = [{**reading, "window": reading.get("rateLimitType")}]
-        permitted = reading.get("overageStatus") in ("allowed", "allowed_warning")
-        return windows, {"refused": reading.get("status") == "rejected", "permitted": permitted, "consumed":
-                         True in (reading.get("isUsingOverage"), reading.get("overageInUse"))
-                         or reading.get("rateLimitType") == "overage"}
+        window = reading.get("rateLimitType")
+        return [{**reading, "window": window}], window in WINDOWS and reading.get("status") == "rejected"
     headers = {key.lower(): value for key, value in reading["headers"]}
     said = {key[len(UNIFIED):]: value for key, value in headers.items() if key.startswith(UNIFIED)}
     windows = [{"window": window, "status": said[prefix + "-status"],
@@ -2282,31 +2274,21 @@ def provider_reading(reading, now):
                 "resetsAt": number(said.get(prefix + "-reset"), int)}
                for prefix, window in HEADER_WINDOWS.items() if prefix + "-status" in said]
     named = any(window["status"] == "rejected" for window in windows)
-    refused, limited = named or said.get("status") == "rejected", reading["status"] == 429
-    permitted = said.get("overage-status") in ("allowed", "allowed_warning")
+    refused = named or said.get("status") == "rejected"
     after = number(headers.get("retry-after"), int)
     reset = number(said.get("reset"), int) or (now + after if after else None)
-    if limited and refused and not named and reset:
+    if reading["status"] == 429 and refused and not named and reset:
         windows.append({"window": "five_hour", "status": "rejected", "resetsAt": reset})
-    return windows, {"refused": refused, "permitted": permitted, "consumed":
-                     said.get("status") == "rejected" and permitted and not limited
-                     or said.get("overage-in-use") == "true" or said.get("representative-claim") == "overage"}
+    return windows, refused
 
 
-def observe(pool, reading, *, native=None, directory=None, now=None):
+def observe(pool, reading, *, native=None, directory=None):
     """Record what the provider said, as it came, for the slot of this session or
-    directory: here alone it is decided what it means. Returns its three facts.
-    Paid use is only journaled, once an hour for each slot: no choice reads it."""
-    now = int(time.time()) if now is None else now
-    windows, facts = provider_reading(reading, now)
+    directory: here alone it is decided what it means. Returns whether the plan refused."""
+    now = int(time.time())
+    windows, refused = provider_reading(reading, now)
     record_usage(pool, native, windows, now=now, directory=directory)
-    if facts["consumed"]:
-        with Transaction(pool) as db:
-            pin = None if directory else db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()
-            account = slot_for_directory(pool, directory) if directory else {"email": pin[0]} if pin else None
-            if account is not None:
-                journal_once(db, "paid_use", now, key=owner_slot_name(pool, account["email"]), **facts)
-    return facts
+    return refused
 
 
 def record_usage(pool, native, observations, now=None, directory=None):

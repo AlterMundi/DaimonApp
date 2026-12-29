@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Seat proxy against a fake provider: no network, no real credential."""
-from contextlib import closing
 import http.client
 import http.server
 import importlib.util
@@ -31,8 +30,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
     limited = set()
     unauthorized = set()
     transient = set()
-    # More unified headers of an answer, per token.
-    unified = {}
     # Five-hour utilization the provider reports per token (default: unreported).
     five_hour = {}
 
@@ -62,8 +59,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
             payload = (b'{"type":"message","content":[{"type":"text","text":"ok"}],'
                        b'"usage":{"input_tokens":100,"output_tokens":5}}')
             self.send_response(200)
-            for name, value in Provider.unified.get(token, {}).items():
-                self.send_header("anthropic-ratelimit-unified-" + name, value)
             self.send_header("anthropic-ratelimit-unified-7d-status", "allowed")
             self.send_header("anthropic-ratelimit-unified-7d-utilization", "0.25")
             self.send_header("anthropic-ratelimit-unified-7d-reset", str(int(time.time()) + 86400))
@@ -95,7 +90,6 @@ class SeatProxyTest(unittest.TestCase):
         Provider.seen.clear()
         Provider.limited.clear()
         Provider.five_hour.clear()
-        Provider.unified.clear()
         self.provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=self.provider.serve_forever, daemon=True).start()
         accounts = []
@@ -604,23 +598,6 @@ class SeatProxyTest(unittest.TestCase):
                 self.credential(config, other.removeprefix("Bearer "), 3600)
                 self.assertEqual(self.send(socket_path=socket_path)[0], 200)
                 self.assertEqual(Provider.seen[-1]["auth"], other)
-
-    def test_paid_use_is_written_down_and_changes_no_choice(self):
-        Provider.unified["Bearer token-a"] = {"status": "allowed", "representative-claim": "overage"}
-        self.send()
-        first = Provider.seen[-1]["auth"]
-        Provider.unified["Bearer token-b"] = Provider.unified["Bearer token-a"]
-        self.send()
-        self.assertEqual({s["auth"] for s in Provider.seen}, {first})
-        pool = pooler.load_pool(str(self.pool))
-        self.assertTrue(all(slot["state"] == "available" for slot in pooler.report(pool)["slots"]))
-        self.send("other")
-        self.send("another")
-        with closing(pooler.database(pool)) as db:
-            told = [e for e in pooler.journal_entries(db) if e["kind"] == "paid_use"]
-        self.assertEqual({(e["key"], e["refused"], e["consumed"]) for e in told},
-                         {("slot-a", False, True), ("slot-b", False, True)})
-        self.assertEqual(len(told), 2)
 
     def test_provider_401_is_never_passed_through_and_marks_the_slot(self):
         Provider.limited.add("Bearer token-a")
