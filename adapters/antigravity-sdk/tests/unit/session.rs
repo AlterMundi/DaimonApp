@@ -604,6 +604,46 @@ fn the_main_error_s_own_status_chooses_its_refusal() {
     assert!(matches!(out.last(), Some(Native::Ended(End::Busy))));
 }
 
+/// As localharness 0.1.24 tells them: a kill of a task that had ended, and a
+/// model call that it tries again. Only the turn that ends on one fails.
+#[test]
+fn an_error_that_the_model_answers_after_does_not_end_the_turn() {
+    let killed = ("SOURCE_MODEL", "cannot kill task: task is not running");
+    let retried = ("SOURCE_SYSTEM", "Encountered retryable error");
+    for (source, error) in [killed, retried] {
+        for (answered, told) in [(true, ""), (false, ""), (true, "Error 503, Message: x")] {
+            let (mut s, _sent) = wired(1);
+            s.submit("the prompt").unwrap();
+            s.step_update(&user_step(0, "the prompt"));
+            let step = |n: u64, state: &str, source: &str, text: &str| {
+                json!({ "trajectoryId": "cid", "stepIndex": n, "state": state, "source": source,
+                        "target": "TARGET_USER", "text": text, "errorMessage": "" })
+            };
+            let mut failed = step(1, "STATE_ERROR", source, error);
+            failed["errorMessage"] = json!(error);
+            let mut out = s.step_update(&failed);
+            out.extend(command(&mut s, 2, "STATE_ACTIVE"));
+            out.extend(command(&mut s, 2, "STATE_DONE"));
+            if answered {
+                out.extend(s.step_update(&step(3, "STATE_DONE", "SOURCE_MODEL", "the answer")));
+            }
+            out.extend(s.trajectory(
+                &json!({ "trajectoryId": "cid", "state": "STATE_FULLY_IDLE", "error": told }),
+            ));
+            let parts = out.iter().filter(|n| matches!(n, Native::Part(_)));
+            assert_eq!(parts.count(), usize::from(answered));
+            let Some(Native::Ended(end)) = out.last() else {
+                panic!("no end: {out:?}")
+            };
+            match (answered, told) {
+                (true, "") => assert_eq!(*end, End::Completed),
+                (false, _) => assert_eq!(*end, End::Failed(error.into())),
+                _ => assert_eq!(*end, End::Busy),
+            }
+        }
+    }
+}
+
 /// As localharness 0.1.24 tells a compaction, seen live: a step of its own,
 /// active and then done. It is one, once; a subagent's is none of ours.
 #[test]

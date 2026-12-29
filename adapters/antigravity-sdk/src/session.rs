@@ -1154,9 +1154,16 @@ impl Session {
                     // model's to read, not words of the turn nor its failure.
                     return out;
                 }
-                self.step = Some(key.clone());
                 if state == "STATE_ERROR" {
+                    // The harness's words, not the model's.
                     self.error = Some(str_of("errorMessage"));
+                    out.push(Native::Busy);
+                    return out;
+                }
+                self.step = Some(key.clone());
+                if !text.trim().is_empty() {
+                    // The model answers: the turn did not end on an error before.
+                    self.error = None;
                 }
                 if text.trim().is_empty() {
                     out.push(Native::Busy); // thinking
