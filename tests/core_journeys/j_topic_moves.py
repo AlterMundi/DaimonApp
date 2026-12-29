@@ -682,7 +682,7 @@ def v11():
         time.sleep(8)
         # The account brake (#1911) is lifted by a person's message alone: these are the asker's.
         docs = sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT json_extract(body, '$.author.kind') FROM docs WHERE kind = 'original' AND json_extract(body, '$.text') LIKE '%asked this at%'")
-        # By the core's own record, and not by a look at the right moment: the second came once the turn of the first had ended.
+        # By the core's own record, and not by a look at the right moment: the second came once the turn of the first had ended, and never before it.
         [(ended, came)] = sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT json_extract(t.body, '$.state.at'), json_extract(b.body, '$.receipts.reception') FROM docs a, docs b, docs t WHERE a.kind = 'original' AND b.kind = 'original'"
                                    " AND t.kind = 'turn' AND json_extract(a.body, '$.text') LIKE '%Count the trees%' AND json_extract(b.body, '$.text') LIKE '%Name the trees%' AND json_extract(t.body, '$.originals') LIKE '%\"' || a.id || '\"%'")
         said = [t for t in posts(x, 60) if 'tamarind' in t or 'Water the roses' in t]

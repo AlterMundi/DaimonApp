@@ -1165,6 +1165,13 @@ impl FlagStore {
         )
     }
 
+    /// True when nothing of the conversation waits for `engine` in the journal
+    /// and no handover of it is in progress: what [`FlagStore::try_direct`]
+    /// asks before it grants.
+    pub fn quiet(&self, key: &ConversationKey, engine: Engine) -> Result<bool, FlagError> {
+        quiet_in(&self.conn, key, engine)
+    }
+
     /// True when any conversation has an owner record or a handover in
     /// progress.
     pub fn any_engaged(&self) -> Result<bool, FlagError> {
