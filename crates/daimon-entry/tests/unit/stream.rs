@@ -780,6 +780,34 @@ fn a_cut_answer_is_whole_in_its_row() {
     assert_eq!(under[0].whole, None);
 }
 
+/// A message that an earlier release wrote with the model's note stays as it is
+/// and is no conflict, cut in the note too; other words under its key are one.
+#[test]
+fn a_row_with_the_models_note_is_a_replay() {
+    let note = "\n[Gateway kept the Telegram video of this message for you at /w/v.mp4: ...";
+    for (was, now, conflicts) in [
+        (format!("Look{note}"), "Look", 0),
+        (note[1..].to_owned(), "", 0),
+        (format!("Look{}", &note[..9]), "Look", 0),
+        ("Look at it".to_owned(), "Look", 1),
+        (format!("Other{note}"), "Look", 1),
+    ] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        let with = |text: &str| Row {
+            text: Some(text.into()),
+            ..row("original", "o-e0000000001", 10)
+        };
+        ok(ok(Writer::new(&path, "100", "-1001:8")).write(&[with(&was)]));
+        let done = ok(ok(Writer::new(&path, "100", "-1001:8")).write(&[with(now)]));
+        assert_eq!(done.map(|d| d.conflicting), Some(conflicts), "{was}");
+        let conn = ok(Connection::open(&path));
+        let kept: String =
+            ok(conn.query_row("SELECT text FROM integrator_stream", [], |r| r.get(0)));
+        assert_eq!(kept, was);
+    }
+}
+
 /// What came with a message or an answer is named, and nothing else is said.
 #[test]
 fn a_file_is_named_with_its_type_size_and_digest() {

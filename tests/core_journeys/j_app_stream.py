@@ -82,7 +82,7 @@ S23. a delivery that a person settles by hand (#1861): the running writer ends
 S24. files, both ways: named with type, size and digest, and read by the event
      that names them, once their message is long settled too; not with another
      digest, by another event, nor for another person; gone, only the name and
-     the size are left.
+     the size are left. The note of it for the model is not in the message.
 S25. an answer over the 4000 characters: its row keeps its size and says how
      long the whole is, and the whole is read by its event.
 S27. the same asked in the app with this topic selected: exactly the answer,
@@ -439,6 +439,9 @@ def files_both_ways():
         assert [(e['kind'], f) for e, f in named] == [
             (kind, {'name': name, 'media_type': media, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
             for kind, name, media, data in want], named
+        # What the model is told of the file is not for the person, who sees it listed.
+        assert named[0][0]['text'] == 'Look [fixture:file=modelo ñ.glb]', named[0][0]
+        assert '[Gateway kept the Telegram document' in x.observe()['originals'][0]['text']
 
         def read(event, sha):
             return g.client.get(f"/api/gateway/v1/stream/{event['seq']}/files/{sha}", headers=g.headers)
@@ -519,6 +522,10 @@ def beside_the_earlier_release():
         x.start(EARLIER / 'daimon-entry')
         again = long_answer(g, x, 2)
         app, app_text = asked_in_the_app(g, x, ECHO, 1)
+        x.bot.files['up'] = b'%PDF'
+        x.say(document={'file_id': 'up', 'file_size': 4, 'file_name': 'p.pdf', 'mime_type': 'application/pdf'}, caption='See')
+        noted = next(e for e in g.until('the file', done(3)) if (e['text'] or '').startswith('See'))
+        assert '[Gateway kept' in noted['text'], noted
         told = conflicts()
         assert again['seq'] > reply['seq'] and 'cut' not in again['doc'], again
         before = g.mine()
@@ -534,7 +541,8 @@ def beside_the_earlier_release():
                                 '--out', str(out), '--floor-gb', '0'], capture_output=True, text=True, timeout=60)
         assert done_.returncode == 0 and out.exists(), done_.stdout + done_.stderr
         x.restart()
-        third = long_answer(g, x, 3)
+        third = long_answer(g, x, 4)
+        assert noted in g.mine()
         assert third['doc']['cut'] and whole(g, reply) == text, third
         # What the earlier one cut is whole now too.
         assert LONG.strip() in whole(g, again)
