@@ -77,8 +77,11 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     if openai_speech:
         if not speech or route(openai_speech.binding)['provider'] != 'openai-realtime' or openai_speech.word_timestamps:
             raise ValueError('Explicit OpenAI speech requires its own bounded Realtime route')
+        openai_speech.provider = 'openai-realtime'
         openai_speech.capacity = speech.capacity
         openai_speech.media_retention = speech.media_retention
+        if only_openai:
+            speech.provider = 'openai-realtime'
     services_default = config.get('voice_services_default','current')
     if services_default not in ('current','openai') or services_default=='openai' and openai_speech is None:
         raise ValueError('Configured default voice services unavailable; no fallback')
@@ -1585,6 +1588,10 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if streaming:
             if not engine.streaming or selected.get('kind')=='native_question':
                 raise HTTPException(409,'Streaming speech unavailable; use the ordinary reader')
+            try:
+                encoding = 'pcm_s16le' if engine.receiving_route()['provider'] in PCM_PROVIDERS else 'mp3'
+            except (SpeechUnavailable, RenderError, OSError, ValueError, KeyError):
+                raise HTTPException(409, 'Speech provider unavailable; no fallback') from None
             async def audio_frames():
                 try:
                     async with aclosing(engine.stream(selected)) as frames:
@@ -1605,7 +1612,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 'X-Presentation-Next-Offset':str(selected['next_offset']) if selected['next_offset'] is not None else '',
                 'X-Presentation-End-Offset':str(body['offset']+len(selected['text'])),
                 'X-Presentation-Text-Sha256':hashlib.sha256(selected['text'].encode()).hexdigest(),
-                'X-Presentation-Prefetch':'true','X-Audio-Encoding':('pcm_s16le' if engine.receiving_route()['provider'] in PCM_PROVIDERS else 'mp3'),'X-Playback-Observation':'not_observed'})
+                'X-Presentation-Prefetch':'true','X-Audio-Encoding':encoding,'X-Playback-Observation':'not_observed'})
         try:
             data, rendered = await engine.render(selected, before_synthesis=authorize_synthesis)
             # Retained text, bindings and correction state are rechecked after synthesis.

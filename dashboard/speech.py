@@ -113,6 +113,7 @@ class Speech:
         self.live_response = config.get('live_response',False)
         if type(self.live_response) is not bool:
             raise ValueError('live_response must be a boolean')
+        self.provider = None  # When set, every reading must find this provider in its route.
         self.capacity = asyncio.Semaphore(2)
 
     def selected_voice(self, config, revision):
@@ -137,7 +138,16 @@ class Speech:
         return result
 
     def receiving_route(self):
-        return getattr(self,'frozen_route',None) or speech_render.route(self.binding)
+        if getattr(self,'frozen_route',None):
+            return self.frozen_route
+        route=speech_render.route(self.binding)
+        if self.provider and route['provider']!=self.provider:
+            raise SpeechUnavailable('The selected voice provider is not the configured one; no fallback')
+        return route
+
+    def renderer(self, *extra):
+        only=['--provider',self.provider] if self.provider else []
+        return [sys.executable,str(Path(speech_render.__file__).resolve()),'--binding',str(self.binding),*only,*extra]
 
     async def render(self, source, *, before_synthesis=None):
         if self.capacity.locked():
@@ -195,7 +205,7 @@ class Speech:
         request = json.dumps(payload).encode()
         if getattr(self,'frozen_route',None):
             request=json.dumps({'route':route,'request':payload}).encode()
-        command = [sys.executable, str(Path(speech_render.__file__).resolve()), *(['--reading-route'] if getattr(self,'frozen_route',None) else ['--binding',str(self.binding)])]
+        command = [sys.executable, str(Path(speech_render.__file__).resolve()), '--reading-route'] if getattr(self,'frozen_route',None) else self.renderer()
         child = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
         try:
@@ -252,13 +262,13 @@ class Speech:
             original = await retain_io(retention.begin, source, 'assistant', mime, speech_render.MAX_AUDIO) if retention else None
             audio_hash = hashlib.sha256()
             config_bytes = speech_render.private_bytes(self.binding,16384)
-            command = [sys.executable,str(Path(speech_render.__file__).resolve()),'--binding',str(self.binding),'--stream']
+            command = self.renderer('--stream')
             child = await asyncio.create_subprocess_exec(*command,stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,start_new_session=True,limit=65536)
             total = 0; ended = False
             try:
                 async with asyncio.timeout(self.timeout):
-                    language=speech_render.route(self.binding)['language']
+                    language=self.receiving_route()['language']
                     payload=speech_request(source,language)
                     request={**payload, **({'timing':True} if self.word_timestamps else {})}
                     child.stdin.write(json.dumps(request).encode());await child.stdin.drain();child.stdin.close()

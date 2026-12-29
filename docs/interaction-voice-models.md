@@ -58,3 +58,10 @@ The delay goes from the end of the caller's voice to the first audible reply.
 provider with their route file ([speech](interaction-speech.md)). Talking does not:
 GPT-Live goes from the browser over WebRTC and Gemini through our server, so one
 switch for both belongs to the voice of the native app (#1788).
+
+Known limit of a GPT-Live reading: it ends early only when the transcript is the
+text word by word. The provider may write a number another way ("17:45",
+"diecisiete cuarenta y cinco"), and then the session stays open, and billed,
+until its deadline. Similar words cannot tell a number said in part from one
+said whole, so no looser comparison ends a reading. The reader in use is
+`openai-realtime`, which reports its own end.

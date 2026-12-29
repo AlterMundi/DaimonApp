@@ -894,6 +894,16 @@ class Companion(unittest.TestCase):
             self.assertEqual((response.headers['x-audio-encoding'],response.headers['x-speech-provider']),('pcm_s16le','current'))
             asked=self.client.post('/api/interaction/audio',json={**self.body,'stream':True,'speech_provider':'openai'},headers=self.headers)
         self.assertEqual(asked.status_code,409)
+        openai=self.root/'openai-route.json'
+        openai.write_text(json.dumps({'schema':renderer.SCHEMA,'provider':'openai-realtime',
+            'model':'gpt-realtime-2.1-mini','voice':'cedar','language':'es-AR',
+            'credential_file':str(self.root/'unused-key'),'cache_root':str(self.root/'openai-cache')}));openai.chmod(0o600)
+        self.config['speech_openai']={'binding':str(openai),'streaming_output':True}
+        self.client.close();self.client=self.client_for()
+        openai.write_text(binding.read_text())  # The file changes after the start.
+        for body in ({},{'stream':True}):
+            asked=self.client.post('/api/interaction/audio',json={**self.body,**body,'speech_provider':'openai'},headers=self.headers)
+            self.assertEqual(asked.status_code,409,asked.text)
         with self.assertRaisesRegex(ValueError,'Realtime route'):
             create_app({**self.config,'speech_openai':{'binding':str(binding)}},self.provider,lambda raw,bot:int(raw))
 

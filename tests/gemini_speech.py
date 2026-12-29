@@ -1,8 +1,10 @@
 """Gemini reading and transcription: the contract of the OpenAI routes, one attempt."""
+import asyncio
 import base64
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,7 @@ import httpx
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from scripts import gemini_speech, speech_render as speech
+from dashboard.speech import Speech, SpeechUnavailable, speech_request
 from dashboard.gemini_transcription import GeminiTranscription
 from dashboard.live_transcription import wav_bytes
 from dashboard.openai_live_transcription import InterpretationUnavailable
@@ -69,6 +72,29 @@ class Reading(unittest.TestCase):
                     for _ in range(2):
                         with self.assertRaises(speech.RenderError):speech.render(self.binding,self.request)
                 self.assertEqual(len(self.sent),1)
+
+    def test_a_reader_kept_to_openai_never_gives_a_gemini_reading_after_the_file_changes(self):
+        source={'entry_binding':'synthetic','id':'synthetic','offset':0,'text':'Dale, **CompAII**.','next_offset':None}
+        with self.answers(delta(),done()):seeded=speech.render(self.binding,speech_request(source,'es-AR'))
+        gemini=dict(self.config);engine=Speech({'binding':str(self.binding),'streaming_output':True})
+        async def frames():return [frame async for frame in engine.stream(source)]
+        self.assertEqual(asyncio.run(engine.render(source))[1]['render_id'],seeded['render_id'])
+        self.assertEqual(asyncio.run(frames())[-1]['render_id'],seeded['render_id'])
+        engine.provider='openai-realtime'
+        self.config={**{k:gemini[k] for k in ('schema','language','credential_file','cache_root')},
+            'provider':'openai-realtime','model':'gpt-realtime-2.1-mini','voice':'cedar'}
+        self.write();allowed=engine.receiving_route()
+        self.config=gemini;self.write()
+        async def admitted():pass
+        for ask in (lambda:engine.render(source),lambda:engine.render(source,before_synthesis=admitted),frames):
+            with self.assertRaisesRegex(SpeechUnavailable,'no fallback'):asyncio.run(ask())
+        # The file can change between that check and the renderer's own reading.
+        engine.receiving_route=lambda:allowed
+        with self.assertRaises(SpeechUnavailable):asyncio.run(engine.render(source))
+        with self.assertRaises(SpeechUnavailable):asyncio.run(frames())
+        for extra in ((),('--stream',)):
+            out=subprocess.run(engine.renderer(*extra),input=json.dumps(speech_request(source,'es-AR')).encode(),capture_output=True)
+            self.assertEqual((out.returncode,json.loads(out.stdout)['error']),(1,'speech-provider-mismatch'))
 
     def test_a_broken_line_or_a_completion_after_the_deadline_is_unknown(self):
         good=b'data: '+json.dumps(delta()).encode()+b'\n'

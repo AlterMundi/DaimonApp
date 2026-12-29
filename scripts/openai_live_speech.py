@@ -6,7 +6,6 @@ execution authority. No Responses backend, tools, fallback or automatic retry.
 """
 import base64
 from contextlib import suppress
-from difflib import SequenceMatcher
 import hashlib
 import io
 import json
@@ -52,22 +51,6 @@ def normalized(text):
     return ' '.join(re.findall(r'\w+',text.casefold()))
 
 
-def said_to_the_end(transcript,passage):
-    """Every word was said, also when the provider wrote a number another way.
-
-    It writes "17:45" or "diecisiete cuarenta y cinco" as it likes, and joins or
-    splits a name. A word with no counterpart is a word not said yet: a pause
-    never ends a reading. A reading that ends in such a number waits, as before.
-    """
-    said,text=transcript.split(),passage.split();end=None
-    for kind,a,b,c,d in SequenceMatcher(None,said,text,autojunk=False).get_opcodes():
-        if kind=='replace' and ''.join(said[a:b])==''.join(text[c:d]):kind='equal'
-        if kind=='replace' and not (d-c<=8 and any(ch.isdigit() for word in (*said[a:b],*text[c:d]) for ch in word)):return False
-        if kind in ('delete','insert'):return False
-        end=kind
-    return end=='equal'
-
-
 def render(config,fields,token,max_audio,*,connector=None,progress=None,cancel=None,clock=time.monotonic):
     """One bounded attempt including finalization, with no audio hardware."""
     if cancel is not None and cancel.is_set():raise SpeechError('audition-cancelled-before-connect')
@@ -92,7 +75,7 @@ def render(config,fields,token,max_audio,*,connector=None,progress=None,cancel=N
             now=clock()
             if now>=deadline or closing and now>=close_deadline:raise SpeechError('audition-finalization-unconfirmed')
             if cancel is not None and cancel.is_set():failure=failure or 'audition-cancelled'
-            complete=said_to_the_end(normalized(transcript),normalized(fields['passage']))
+            complete=normalized(transcript)==normalized(fields['passage'])
             if session is not None and (failure or now>=generation_end
                     or pcm and complete and last_audio is not None and now-last_audio>=1):close()
             if session is None and now>=min(generation_end,started+10):

@@ -987,6 +987,7 @@ def main():
     selection.add_argument('--binding', type=Path)
     selection.add_argument('--reading-route',action='store_true',help='Read an internal frozen source-reading route from stdin')
     selection.add_argument('--preview-route',action='store_true',help='Read an internal frozen Live preview route and request from stdin')
+    parser.add_argument('--provider', help='Refuse the binding when its route names another provider')
     parser.add_argument('--stream', action='store_true', help='Emit bounded encoded audio frames from one durable SSE attempt')
     parser.add_argument('--prune', action='store_true', help='Expire completed cached audio without provider calls')
     args = parser.parse_args()
@@ -999,8 +1000,12 @@ def main():
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
             raise RenderError('speech-request-bound')
+        if args.binding:
+            # One reading of the binding decides the provider, the cache lookup and the request.
+            selected=route(args.binding)
+            if args.provider and selected['provider']!=args.provider:raise RenderError('speech-provider-mismatch')
         if args.stream:
-            stream_render(args.binding,json.loads(raw),lambda value: print(json.dumps(value,separators=(',',':')),flush=True))
+            stream_render(selected,json.loads(raw),lambda value: print(json.dumps(value,separators=(',',':')),flush=True))
             return 0
         if args.preview_route or args.reading_route:
             import signal
@@ -1014,7 +1019,7 @@ def main():
             signal.signal(signal.SIGTERM,lambda *_:cancelled.set())
             signal.signal(signal.SIGINT,lambda *_:cancelled.set())
             value=render(selected,body['request'],cancel=cancelled,allow_regenerate=False)
-        else:value = render(args.binding, json.loads(raw))
+        else:value = render(selected, json.loads(raw))
         print(json.dumps(value))
         return 0
     except RenderError as error:
