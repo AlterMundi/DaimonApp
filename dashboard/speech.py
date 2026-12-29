@@ -124,8 +124,8 @@ class Speech:
         if current is None:
             raise SpeechUnavailable('Selected voice is unavailable; no fallback')
         base=speech_render.route(self.binding)
-        if base['provider']!='openai-realtime':
-            raise SpeechUnavailable('Selected voice requires the configured OpenAI reader')
+        if base['provider'] not in speech_render.PCM_PROVIDERS:
+            raise SpeechUnavailable('Selected voice requires the configured PCM reader')
         route={k:base[k] for k in ('schema','cache_root','language','audio_retention_seconds','audio_cache_max_bytes') if k in base}
         route.update(provider='openai-live',model=current['model'],voice=current['voice'],
             credential_file=config['openai_live']['api_key_file'],purpose='read-aloud',timeout_seconds=120,
@@ -247,7 +247,7 @@ class Speech:
             raise SpeechUnavailable('Streaming speech unavailable or occupied')
         async with self.capacity:
             retention = getattr(self, 'media_retention', None)
-            pcm = self.receiving_route()['provider']=='openai-realtime'
+            pcm = self.receiving_route()['provider'] in speech_render.PCM_PROVIDERS
             mime = 'audio/pcm;rate=24000;channels=1;encoding=s16le' if pcm else 'audio/mpeg'
             original = await retain_io(retention.begin, source, 'assistant', mime, speech_render.MAX_AUDIO) if retention else None
             audio_hash = hashlib.sha256()

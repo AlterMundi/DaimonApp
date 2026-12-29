@@ -47,7 +47,7 @@ class Stream:
         if value is None:raise TranscriptionUnavailable('closed')
         return value
     def result(self):
-        return {'text':'Final words','final':True,'model':{'openai':'gpt-live-transcribe','gemini':'gemini-3.5-transcribe-live'}.get(self.selected_provider,'qwen-audio-3.0-realtime-plus'),
+        return {'text':'Final words','final':True,'model':{'openai':'gpt-live-transcribe','gemini':'gemini-transcribe-live-1'}.get(self.selected_provider,'qwen-audio-3.0-realtime-plus'),
                 'pcm_sha256':hashlib.sha256(self.pcm).hexdigest(),
                 'audio_millis':len(self.pcm)*1000//32000}
     def close(self):self.closed=True;self.events.put(None);self.closed_event.set()
@@ -350,7 +350,7 @@ class LiveTranscription(unittest.TestCase):
         original=self.root/self.ident;original.write_bytes(wav_bytes(pcm));original.chmod(0o600)
         value=streaming_result({'streaming_cache_root':str(self.root/'prepared')},original,
                                hashlib.sha256(original.read_bytes()).hexdigest())
-        self.assertEqual(value,{'text':'Final words','streaming_model':'gemini-3.5-transcribe-live'})
+        self.assertEqual(value,{'text':'Final words','streaming_model':'gemini-transcribe-live-1'})
         self.assertEqual(Stream.opened[0].selected_provider,'gemini')
         self.assertEqual(self.provider.resumes,[])
 

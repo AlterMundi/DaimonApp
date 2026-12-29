@@ -23,9 +23,11 @@ class OriginalTranscription:
     model = 'gpt-transcribe'
     endpoint = 'https://api.openai.com/v1/audio/transcriptions'
 
-    def __init__(self, key_file, *, transport=None):
+    def __init__(self, key_file, *, languages=(), transport=None):
         # Reuse the approved custody reader. Fail before an intent/billable call.
         self._key = OpenAILive(key_file)._project_key()
+        # A hint of what the speaker may be speaking, never a translation.
+        self._languages = list(languages)
         self._transport = transport
         self._attempted = False
         self._guard = threading.Lock()
@@ -44,7 +46,7 @@ class OriginalTranscription:
                               timeout=httpx.Timeout(20,connect=5,write=10,pool=5)) as client:
                 with client.stream('POST',self.endpoint,
                         headers={'Authorization':'Bearer '+self._key},
-                        data={'model':self.model},files={'file':('original.wav',data,'audio/wav')}) as response:
+                        data={'model':self.model,**({'languages[]':self._languages} if self._languages else {})},files={'file':('original.wav',data,'audio/wav')}) as response:
                     if response.status_code != 200:
                         rejected=400<=response.status_code<500 and response.status_code!=408
                         raise InterpretationUnavailable('rejected' if rejected else 'unconfirmed',response.status_code)

@@ -63,6 +63,21 @@ global scan. Admission, prepared media, retention and unknown outcomes remain
 bounded as described below. Saved Live voices keep their own compatible WAV
 transport and history; do not silently replace them with this default.
 
+## Gemini, by changing the route
+
+`"provider": "gemini-tts"` with `gemini-3.8-flash-tts` or
+`gemini-3.8-flash-lite-tts` gives the same PCM16 stream, cache and receipts.
+Nothing else changes: point the engine's `binding` at the other route file.
+`instruction` becomes the reading style. The options keep their first names
+(`speech_openai`, `voice_services_default="openai"`): they name the conversation
+engine, not the vendor. `match_conversation_voice` needs an OpenAI route, since
+Avatar takes its voice from it.
+
+A finished clip is transcribed the same way: `"provider": "gemini"`,
+`"model": "gemini-transcribe-1"` in the `interaction_asr.py` binding, instead of
+`openai` and `gpt-transcribe`. Both accept `languages`, such as `["es", "en"]`.
+What was measured is in [voice models](interaction-voice-models.md).
+
 ## Historical provider formats — retained recovery only
 
 The following examples explain existing private bindings, completed media and

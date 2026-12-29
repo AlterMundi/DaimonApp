@@ -636,4 +636,21 @@ class OpenAIOriginal(unittest.TestCase):
         self.cfg['streaming_cache_root']=str(self.root/'legacy');self.write_config()
         with self.assertRaisesRegex(asr.RenderError,'no-fallback'):self.run_asr()
 
+class GeminiOriginal(OpenAIOriginal):
+    """The same owner path; only the binding differs."""
+    test_a_result_of_the_installed_release_is_found_under_its_own_job=None
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(provider='gemini',model='gemini-transcribe-1',languages=['es','es-419'])
+        self.write_config()
+        self.enterContext(patch.object(asr,'gemini_recognizer',lambda *a:asr.openai_recognizer(*a)))
+
+    def test_a_binding_names_its_own_model_and_bounded_languages(self):
+        for change in ({'model':'gpt-transcribe'},{'provider':'openai'},{'languages':'es'},{'languages':['spanish language']},{'languages':['es']*9}):
+            with self.subTest(change=change):
+                good=dict(self.cfg);self.cfg={**good,**change};self.write_config()
+                with self.assertRaises(asr.RenderError):asr.config(self.binding)
+                self.cfg=good
+
+
 if __name__=='__main__':unittest.main()

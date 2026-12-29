@@ -36,9 +36,16 @@ MAX_AUDIO = 8 * 1024 * 1024
 # gpt-live-1 on 2026-12-01 with shutdown on 2027-06-01; it stays selectable only
 # by explicit configuration until then. Recorded gpt-live-1 history stays valid.
 # https://developers.openai.com/api/docs/deprecations
+# gpt-live-1.2 costs the same and adds live video. In Spanish voice calls it began
+# its replies later than 1.1 (docs/interaction-voice-models.md), so it is a choice.
 LIVE_MODEL = 'gpt-live-1.1'
-LIVE_MODELS = ('gpt-live-1.1', 'gpt-live-1')
+LIVE_MODELS = ('gpt-live-1.2', 'gpt-live-1.1', 'gpt-live-1')
 LIVE_SHUTDOWN = {'gpt-live-1': '2027-06-01'}
+GEMINI_SPEECH = 'https://generativelanguage.googleapis.com/v1beta/interactions'
+GEMINI_SPEECH_MODELS = ('gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts')
+# Routes that give mono 24 kHz PCM16 while it is generated. A reader asks this,
+# not the provider's name: changing the voice provider is changing the route.
+PCM_PROVIDERS = ('openai-realtime', 'gemini-tts')
 
 
 def live_model(value=None):
@@ -205,7 +212,7 @@ def route(path):
                'endpoint', 'timeout_seconds', 'audio_retention_seconds', 'audio_cache_max_bytes', 'audio_cache_max_entries',
                'credential_file', 'model', 'instruction', 'rate', 'pitch', 'ssml_breaks', 'purpose'}
     if (not isinstance(value, dict) or set(value) - allowed or value.get('schema') != SCHEMA
-            or value.get('provider') not in ('nvidia-magpie', 'qwen-tts', 'openai-realtime', 'openai-live')
+            or value.get('provider') not in ('nvidia-magpie', 'qwen-tts', 'openai-realtime', 'openai-live', 'gemini-tts')
             or not isinstance(value.get('cache_root'), str)
             or not Path(value['cache_root']).is_absolute()
             or not isinstance(value.get('voice'), str)
@@ -241,9 +248,16 @@ def route(path):
             or len(value.get('instruction','').encode())>2048
             or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
         raise RenderError('invalid-speech-route')
+    if value['provider']=='gemini-tts' and (
+            value.get('model') not in GEMINI_SPEECH_MODELS
+            or not isinstance(value.get('instruction',''),str) or len(value.get('instruction',''))>500
+            or value.get('endpoint',GEMINI_SPEECH)!=GEMINI_SPEECH
+            or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
+        raise RenderError('invalid-speech-route')
     endpoint = value.get('endpoint', ENDPOINT if value['provider'] == 'nvidia-magpie' else
                          'wss://api.openai.com/v1/realtime' if value['provider']=='openai-realtime' else
-                         'wss://api.openai.com/v1/live/sessions' if value['provider']=='openai-live' else None)
+                         'wss://api.openai.com/v1/live/sessions' if value['provider']=='openai-live' else
+                         GEMINI_SPEECH if value['provider']=='gemini-tts' else None)
     if not isinstance(endpoint, str):
         raise RenderError('invalid-synthesis-endpoint')
     parsed = urlsplit(endpoint)
@@ -497,6 +511,14 @@ def render_plan(binding, request):
                 'metadata':{'speech_scope':sha(canonical([request['scope'],config['model'],spoken]))},
                 'max_output_tokens':4096}}
         identity.update(model=config['model'],fields=fields)
+    elif config['provider']=='gemini-tts':
+        style=config.get('instruction','')
+        fields={'model':config['model'],'stream':True,'store':False,
+            'input':[{'type':'user_input','content':[{'type':'text','text':spoken,
+                **({'annotations':[{'type':'speech_metadata','style':style}]} if style else {})}]}],
+            'response_format':{'type':'audio'},
+            'generation_config':{'speech_config':[{'voice':config['voice']}]}}
+        identity.update(model=config['model'],fields=fields)
     elif config['provider']=='openai-live':
         reading=config.get('purpose')=='read-aloud'
         if not reading and len(spoken.split())>40:raise RenderError('audition-passage-exceeds40words')
@@ -582,7 +604,7 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
             generation = state.get('generation', 1) + 1
         if audio_file.exists() or audio_file.is_symlink():
             raise RenderError('orphan-render-no-automatic-retry')
-        if config['provider'] in ('qwen-tts','openai-realtime','openai-live'):
+        if config['provider'] in ('qwen-tts','openai-live',*PCM_PROVIDERS):
             token = private_bytes(config['credential_file'], 16384).decode().strip()
             if not token or any(c.isspace() for c in token):
                 raise RenderError('synthesis-credential-unavailable')
@@ -615,17 +637,18 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
                     write_state(state_file,state)
                 data,receipt=openai_live_speech.render(config,fields,token,MAX_AUDIO,progress=progress,cancel=cancel)
                 state['provider_receipt']={'stage':'session_closed',**receipt}
-            elif config['provider']=='openai-realtime':
+            elif config['provider'] in PCM_PROVIDERS:
                 # Reuse this exact render intent/cache/budget. Only the audio
                 # transport differs; no parallel history or retry registry.
                 try:
-                    from . import openai_speech
+                    from . import gemini_speech, openai_speech
                 except ImportError:
-                    import openai_speech
+                    import gemini_speech, openai_speech
+                transport=openai_speech if config['provider']=='openai-realtime' else gemini_speech
                 def progress(value):
                     state['provider_receipt']=value
                     write_state(state_file,state)
-                data,receipt=openai_speech.render(config,fields,token,MAX_AUDIO,progress=progress,on_pcm=on_pcm)
+                data,receipt=transport.render(config,fields,token,MAX_AUDIO,progress=progress,on_pcm=on_pcm)
                 state['provider_receipt']={'stage':'response_completed',**receipt}
             elif config['provider'] == 'qwen-tts':
                 reply = json.loads(fetch(http, config['timeout_seconds'], json_response=True))
@@ -839,7 +862,7 @@ def stream_render(binding, request, emit):
             or len(request['text']) > 1800 or '\0' in request['text']):
         raise RenderError('invalid-speech-request')
     config = route(binding)
-    if config['provider'] == 'openai-realtime':
+    if config['provider'] in PCM_PROVIDERS:
         return realtime_stream(binding, request, emit)
     if config['provider'] != 'qwen-tts':
         raise RenderError('streaming-provider-unavailable')

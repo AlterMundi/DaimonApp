@@ -847,12 +847,12 @@ class Companion(unittest.TestCase):
             self.assertEqual(previous.status_code,200);self.assertEqual(engines[-1].binding,self.speech.binding)
         self.assertEqual(self.speech.calls,[])
 
-    def test_openai_pcm_stream_uses_canonical_source_and_existing_shared_capacity(self):
+    def test_openai_pcm_stream_uses_canonical_source_and_existing_shared_capacity(self,**route):
         from dashboard.speech import Speech
         binding=self.root/'openai-route.json'
         binding.write_text(json.dumps({'schema':renderer.SCHEMA,'provider':'openai-realtime',
             'model':'gpt-realtime-2.1-mini','voice':'cedar','language':'es-AR',
-            'credential_file':str(self.root/'unused-key'),'cache_root':str(self.root/'openai-cache')}))
+            'credential_file':str(self.root/'unused-key'),'cache_root':str(self.root/'openai-cache'),**route}))
         binding.chmod(0o600)
         self.config['speech_openai']={'binding':str(binding),'incremental_segments':True,'streaming_output':True}
         self.config['voice_services_default']='openai'
@@ -875,6 +875,10 @@ class Companion(unittest.TestCase):
         self.assertEqual(seen[0][0].binding,binding)
         self.assertEqual(seen[0][1]['id'],self.body['source'])
         self.assertEqual(self.speech.calls,[])
+
+    def test_a_gemini_route_streams_through_the_same_engine(self):
+        self.test_openai_pcm_stream_uses_canonical_source_and_existing_shared_capacity(
+            provider='gemini-tts',model='gemini-3.8-flash-tts',voice='Charon')
 
     def test_conversation_speech_respects_web_maintenance_before_any_provider_attempt(self):
         from dashboard.voice_admission import maintenance_guard

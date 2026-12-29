@@ -72,11 +72,12 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     speech = Speech(base_speech) if base_speech else None
     if speech:
         speech.media_retention = MediaRetention(config['media_retention']) if config.get('media_retention') else None
+    from scripts.speech_render import PCM_PROVIDERS, route
     openai_speech = Speech(config['speech_openai']) if config.get('speech_openai') else None
     if openai_speech:
-        from scripts.speech_render import route
-        if not speech or route(openai_speech.binding)['provider'] != 'openai-realtime' or openai_speech.word_timestamps:
-            raise ValueError('Explicit OpenAI speech requires its own bounded Realtime route')
+        # The option keeps its first name; its route may be any PCM provider.
+        if not speech or route(openai_speech.binding)['provider'] not in PCM_PROVIDERS or openai_speech.word_timestamps:
+            raise ValueError('Explicit conversation speech requires its own bounded PCM route')
         openai_speech.capacity = speech.capacity
         openai_speech.media_retention = speech.media_retention
     services_default = config.get('voice_services_default','current')
@@ -1605,7 +1606,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 'X-Presentation-Next-Offset':str(selected['next_offset']) if selected['next_offset'] is not None else '',
                 'X-Presentation-End-Offset':str(body['offset']+len(selected['text'])),
                 'X-Presentation-Text-Sha256':hashlib.sha256(selected['text'].encode()).hexdigest(),
-                'X-Presentation-Prefetch':'true','X-Audio-Encoding':('pcm_s16le' if engine.receiving_route()['provider']=='openai-realtime' else 'mp3'),'X-Playback-Observation':'not_observed'})
+                'X-Presentation-Prefetch':'true','X-Audio-Encoding':('pcm_s16le' if engine.receiving_route()['provider'] in PCM_PROVIDERS else 'mp3'),'X-Playback-Observation':'not_observed'})
         try:
             data, rendered = await engine.render(selected, before_synthesis=authorize_synthesis)
             # Retained text, bindings and correction state are rechecked after synthesis.

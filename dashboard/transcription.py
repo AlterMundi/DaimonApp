@@ -40,7 +40,7 @@ class TranscriptionStream:
             if key in options and (not isinstance(options[key],list) or not 1<=len(options[key])<=limit
                     or any(not isinstance(v,str) or not re.fullmatch(pattern,v) for v in options[key])):
                 raise ValueError('Select bounded live transcription hints')
-        model = 'gpt-live-transcribe' if provider=='openai' else 'gemini-3.5-transcribe-live' if provider == 'gemini' else dict(parse_qsl(url.query, strict_parsing=True)).get('model')
+        model = 'gpt-live-transcribe' if provider=='openai' else 'gemini-transcribe-live-1' if provider == 'gemini' else dict(parse_qsl(url.query, strict_parsing=True)).get('model')
         if provider=='openai':
             valid=endpoint=='wss://api.openai.com/v1/realtime?intent=transcription'
         elif provider == 'gemini':

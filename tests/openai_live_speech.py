@@ -110,6 +110,14 @@ class Preview(unittest.TestCase):
         start=self.socket.sent[0]['session'];self.assertEqual(start['delegation'],{'type':'client'})
         self.assertFalse(start['store']);self.assertNotIn('tools',start)
 
+    def test_numbers_said_another_way_end_the_reading_without_waiting_for_the_deadline(self):
+        self.socket.events[3]={'type':'session.output_transcript.delta','event_id':'words','delta':'Dale, Compái, a las 17:45.'}
+        audio,receipt=self.run_preview()
+        self.assertFalse(receipt['passage_match']);self.assertEqual(audio[:4],b'RIFF')
+        self.assertGreater(receipt['generation_millis'],live.UNMATCHED_QUIET*1000)
+        self.assertLess(receipt['generation_millis'],8000)
+        self.assertEqual(self.connects,1)
+
     def test_primary_audio_without_identity_preserves_repeated_chunks_in_order(self):
         # Actual documented LiveOutputAudioDelta shape; no invented event_id.
         self.socket.events[2] = {'type':'session.output_audio.delta',

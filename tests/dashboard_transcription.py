@@ -148,7 +148,7 @@ class GeminiStreamingTranscription(unittest.TestCase):
 
     def test_manual_transcription_replaces_interim_and_commits_once(self):
         setup = self.socket.sent[0]['setup']
-        self.assertEqual(setup['model'], 'models/gemini-3.5-transcribe-live')
+        self.assertEqual(setup['model'], 'models/gemini-transcribe-live-1')
         self.assertEqual(setup['inputAudioTranscription']['mode'], 'VERBATIM')
         self.assertTrue(setup['realtimeInputConfig']['automaticActivityDetection']['disabled'])
         self.assertNotIn('?', self.connections[0][0][0])
@@ -161,7 +161,7 @@ class GeminiStreamingTranscription(unittest.TestCase):
         self.stream.finish()
         final = self.event({'serverContent': {'inputTranscription': {'text': 'Diecinueve. The command is git status.'}}})
         self.assertEqual(final['type'], 'final')
-        self.assertEqual(self.stream.result()['model'], 'gemini-3.5-transcribe-live')
+        self.assertEqual(self.stream.result()['model'], 'gemini-transcribe-live-1')
         self.assertEqual(self.stream.result()['audio_millis'], 100)
         self.assertEqual(self.socket.sent[1], {'realtimeInput': {'activityStart': {}}})
         self.assertEqual(self.socket.sent[-1], {'realtimeInput': {'activityEnd': {}}})

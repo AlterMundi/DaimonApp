@@ -47,6 +47,12 @@ def connect(endpoint,model,token,timeout):
         timeout=min(timeout,10),suppress_origin=True,redirect_limit=0)
 
 
+# The provider writes numbers in its own way ("17:45", "diecisiete cuarenta y
+# cinco"), so a whole reading may never match its text. Without this, its session
+# stays open, billed and adding silence, until the deadline.
+UNMATCHED_QUIET = 4
+
+
 def normalized(text):
     return ' '.join(re.findall(r'\w+',text.casefold()))
 
@@ -77,7 +83,7 @@ def render(config,fields,token,max_audio,*,connector=None,progress=None,cancel=N
             if cancel is not None and cancel.is_set():failure=failure or 'audition-cancelled'
             complete=normalized(transcript)==normalized(fields['passage'])
             if session is not None and (failure or now>=generation_end
-                    or pcm and complete and last_audio is not None and now-last_audio>=1):close()
+                    or pcm and last_audio is not None and now-last_audio>=(1 if complete else UNMATCHED_QUIET)):close()
             if session is None and now>=min(generation_end,started+10):
                 raise SpeechError('audition-start-unconfirmed')
             if session is not None and not closing and now>=next_silence:
