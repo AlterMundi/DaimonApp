@@ -22,6 +22,7 @@
 #![deny(missing_docs)]
 
 pub mod budget;
+pub mod client;
 pub mod contract;
 pub mod declaration;
 pub mod direction;

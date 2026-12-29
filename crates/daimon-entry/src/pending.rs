@@ -580,7 +580,7 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
         let what = if here(&o.return_address, &o.audience, reply) {
             format!("Your message «{}»", cut(&o.text))
         } else {
-            format!("A message you sent from {}", place(o.surface))
+            format!("A message you sent from {}", place(&o.surface))
         };
         unconfirmed.push(format!(
             "{what}: it is not known whether it was done, or its answer could not be shown. Nothing repeats it; send it again if you still want it."
@@ -601,7 +601,7 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
         let what = if here(&d.destination, &d.audience, reply) {
             format!("{kind} «{}»", cut(&d.text))
         } else {
-            format!("{kind} sent to {}", place(d.destination.surface))
+            format!("{kind} sent to {}", place(&d.destination.surface))
         };
         unconfirmed.push(format!(
             "{what}: it may not have arrived. It is not sent again by itself; ask for it here if you do not see it."
@@ -668,7 +668,7 @@ fn here(address: &ReturnAddress, audience: &Audience, reply: &ReturnAddress) -> 
         && (address.surface, &address.conversation) == (reply.surface, &reply.conversation)
 }
 
-fn place(surface: Surface) -> &'static str {
+fn place(surface: &Surface) -> &str {
     match surface {
         Surface::Telegram => "Telegram",
         Surface::Web => "the app",

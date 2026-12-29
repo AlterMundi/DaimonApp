@@ -671,6 +671,8 @@ impl Host {
         if self.core.applied(key)? {
             return Ok(());
         }
+        // What the core would refuse ends no worker.
+        reply.surface.admitted()?;
         let now = self.now();
         let checked = self
             .core

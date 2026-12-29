@@ -17,7 +17,7 @@
 //!   a consultation answered on one engine for a conversation that moved to
 //!   the other travels through the ingress journal as a return.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,6 +55,42 @@ pub struct ConversationBundle {
     pub docs: BTreeMap<String, BTreeMap<String, Value>>,
     /// SHA-256 of the canonical JSON of `docs`.
     pub digest: String,
+}
+
+/// The words of the clients that these documents name. Refused where one is not
+/// said as this core writes it: what reads a record takes other forms too (its
+/// fields in order, without their names), and a client in one of those would
+/// not be seen here.
+fn clients(docs: &Docs) -> Result<BTreeSet<&str>, CoreError> {
+    let mut words = BTreeSet::new();
+    for (kind, path) in [
+        ("original", &["surface"][..]),
+        ("original", &["return_address", "surface"]),
+        ("delivery", &["destination", "surface"]),
+        ("conversation", &["home_surface"]),
+    ] {
+        for (id, doc) in docs.get(kind).into_iter().flatten() {
+            let mut at = Some(doc);
+            let mut named = true;
+            for field in path {
+                named &= at.is_some_and(Value::is_object);
+                at = at.and_then(|doc| doc.get(field));
+            }
+            match at {
+                Some(Value::String(word)) if named => {
+                    words.insert(word.as_str());
+                }
+                // Only a conversation may have none.
+                None | Some(Value::Null) if named && kind == "conversation" => {}
+                _ => {
+                    return Err(CoreError::Import(format!(
+                        "{kind} {id} does not say its client as this core writes it"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(words)
 }
 
 impl ConversationBundle {
@@ -744,6 +780,19 @@ impl Core {
                     }
                 }
             }
+            // A client that this release does not name comes only with what the
+            // conversation has here already (#1787): an earlier release opens
+            // no record that has another.
+            let here = clients(&mine)?;
+            for client in clients(&bundle.docs)?.difference(&here) {
+                let surface: Option<crate::model::Surface> =
+                    serde_json::from_value(Value::from(*client)).ok();
+                if surface.is_none_or(|s| s.admitted().is_err()) {
+                    return Err(CoreError::Import(
+                        "it has a client that this release does not write".into(),
+                    ));
+                }
+            }
             // Module records are checked before anything is written (#1823
             // review): only this conversation's, canonical and bounded.
             for (id, body) in bundle.docs.get("module").into_iter().flatten() {
@@ -796,7 +845,7 @@ impl Core {
             for (kind, ids) in &bundle.docs {
                 for (id, body) in ids {
                     if !kept(kind, id) {
-                        core.adopt(kind, id, body)?;
+                        crate::client::stored(|| core.adopt(kind, id, body))?;
                     }
                 }
             }

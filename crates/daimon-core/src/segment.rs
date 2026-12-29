@@ -13,7 +13,7 @@ impl Surface {
     pub const fn text_limit(self) -> Option<usize> {
         match self {
             Self::Telegram => Some(4_096),
-            Self::Web | Self::Matrix | Self::Internal => None,
+            Self::Web | Self::Matrix | Self::Internal | Self::Client(_) => None,
         }
     }
 }
