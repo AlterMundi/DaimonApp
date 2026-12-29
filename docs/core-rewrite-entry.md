@@ -2245,6 +2245,7 @@ The unit runs with `KillMode=process`, so a restart ends the entry only.
 | Process | When the worker or the entry ends in order | When its parent is killed |
 |---|---|---|
 | Adapter worker | Its input closes: it finishes its turn, at most 30 min of silence, and leaves | The same |
+| What a turn left running in the background | Lost with its worker, also where the entry died first: it ends, or (a process of a command, with Codex and `agy`) goes on unwatched. The next worker tells it once: the person, and the session in a message | The same as the harness; nobody but the harness's own word tells it |
 | Harness, with its supervisor and bridge | Its worker ends it | Its input closes and it ends; one that does not is ended by the next worker, or by the entry |
 | The owner's MCP servers | Their helper ends them when the harness closes it | The same |
 | `ffmpeg`, the transcriber | The entry ends their group | Their input closes: the group ends at once |

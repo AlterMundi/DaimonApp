@@ -56,7 +56,8 @@ impl<B: Backend> Driver<B> {
             if since.elapsed() >= SETTLE {
                 return Some(runs);
             }
-            std::thread::sleep(LOOK);
+            // What it says meanwhile is read, and stays in order.
+            let _ = self.kit.wait_msg(LOOK, |_| false, |_| false);
         }
     }
 
