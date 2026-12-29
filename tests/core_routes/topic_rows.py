@@ -11,6 +11,8 @@ L. a harness with no native goal, and so no stop hook that asks: the core
 N. the entry dies during a turn: the harness ends it with nobody there, and
    the next start publishes that answer once. The harness goes on and writes
    it in its own store with the entry dead, and is given nothing again.
+   What that turn left in the background is lost with its worker: the person
+   and the session are told, once.
 K. the entry and its harness die together in a turn: the message is not given
    again, the person is told which work is unfinished and that they can ask to
    go on, and their goal goes on by itself in a new turn that says what was
@@ -417,6 +419,31 @@ def cut_by_a_crash(route):
         [original] = [o for o in x.observe()['originals'] if 'Long work' in o['text']]
         counts = given(x, 'Long work'), len(original['attempts']), len(history(x)), len(x.texts('Finished while')), len(x.texts('cannot confirm'))
         assert counts == (1, 1, 3, 1, 0), counts
+
+
+def cut_behind_a_dead_entry(route, behind, before=''):
+    """What a turn leaves in the background with the entry dead is lost with its
+    worker: no core heard of it."""
+    with topic(route) as x:
+        x.say(f'Before [fixture:{before}reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say(f'Long work [fixture:slow=3000,{behind},reply=It runs behind]')
+        at_work(x, 'Long work')
+        x.entry.kill()
+        x.entry.wait(10)
+        wait('its output, with the entry dead', lambda: written(x, 'It runs behind'), 30)
+        wait('its worker leaves', lambda: not own_processes.find(x.root, 'daimon-.*'), 30)
+        x.start()
+        wait('its answer', lambda: x.texts('It runs behind'))
+        [told] = wait('the person is told', lambda: x.texts('Left running when'))
+        wait('the session is told', lambda: given(x, 'lost: the process that ran it ended') and all(t['result'] for t in x.observe()['turns']))
+        x.restart()
+        x.say('After [fixture:reply=And it goes on]')
+        wait('the next answer', lambda: x.texts('And it goes on'))
+        time.sleep(2)
+        told_it = ''.join(history(x)).count('lost: the process that ran it ended')
+        counts = given(x, 'Long work'), told_it, len(x.texts('Left running when')), len(x.texts('It runs behind'))
+        assert counts == (1, 1, 1, 1), (counts, told)
 
 
 def both_die(x):
@@ -1929,6 +1956,14 @@ if __name__ == '__main__':
          ('N Antigravity: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-antigravity')),
          ('N Muse: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-muse')),
          ('N Antigravity SDK: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('agy-sdk')),
+         ('N Codex: two processes left behind with the entry dead are told in one notice',
+          lambda: cut_behind_a_dead_entry('codex', 'leaves=600', before='leaves=601,')),
+         *((f'N {name}: {what} that a turn left behind with the entry dead is told once as lost, to the person and to the session',
+            lambda route=route, behind=behind: cut_behind_a_dead_entry(route, behind)) for name, route, what, behind in (
+                ('Claude', 'claude-agent-sdk', 'a task', 'background=600000'), ('Codex', 'codex', 'a terminal', 'background=600000'),
+                ('Codex', 'codex', 'a process', 'leaves=600'),
+                ('Antigravity', 'acp-antigravity', 'a process', 'leaves=600'),
+                ('Muse', 'acp-muse', 'a process', 'leaves=600'), ('Antigravity SDK', 'agy-sdk', 'a task', 'background=600000'))),
          ('K Claude: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('claude-agent-sdk')),
          ('K Codex: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('codex')),
          ('K Antigravity: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-antigravity')),

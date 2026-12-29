@@ -205,6 +205,9 @@ is given by an `automatedTrigger`, since no hook is open. Seen with the pinned
   on the list until the main agent rests.
 - What a Stop ends, or what ends with localharness's process, is told by the
   adapter ("stopped", "ended with its process"): localharness tells neither.
+- A worker whose core died keeps only the running turn: what that turn leaves
+  in the background ends with it, and the next worker tells it once as lost, to
+  the person and to the session. It is not watched and not started again.
 - A session whose process was killed while it waited for a command says ever
   after that it waits, at rest and to a halt too, however it is closed and
   resumed. With nothing left of this process, that is taken as rest, and to a
