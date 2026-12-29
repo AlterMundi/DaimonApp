@@ -44,6 +44,8 @@ The delay goes from the end of the caller's voice to the first audible reply.
 
 - `gpt-live-1.2` was slower than 1.1 with the same voice, and also with
   `speech_eagerness` at `high`.
+- Part of what `gpt-live-1.2` says over an interruption is an answer to it ("Sí, sí,
+  decime"). A person may find that more natural than silence.
 - GPT-Live has Argentine voices, `calandria`, `compas` and `hornero`. They work on
   both versions.
 - Every turn of `gemini-live-1` counts the whole call again, and no cached tokens
