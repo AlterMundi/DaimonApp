@@ -96,6 +96,14 @@ window.Conversation = (() => {
     const imageFile=file=>(/\.(png|jpe?g|webp)$/i.test(file.name||"")||/^image\/(png|jpeg|webp)$/.test(file.media_type||""))&&file.bytes>0&&file.bytes<=8*1024*1024;
     function closeFilePreview(id){const value=filePreviews.get(id);if(value)URL.revokeObjectURL(value.url);filePreviews.delete(id);}
     const previewRoom=file=>filePreviews.size<4&&[...filePreviews.values()].reduce((n,v)=>n+v.bytes,0)+file.bytes<=16*1024*1024;
+    // Whether the view that is there now is the one that was when this was asked,
+    // and still draws that message. Whatever is read for a view asks this before
+    // it changes or closes the page: one that ends later is of another view,
+    // also when the same conversation is there again.
+    function sameView(box){
+      const owned=binding,generation=inputGeneration;
+      return ()=>binding===owned&&inputGeneration===generation&&(!box||!!box.parentNode);
+    }
     const fileCredential=()=>JSON.stringify(Object.entries(headers()).filter(([key])=>key.toLowerCase()==="authorization"));
     function clearFiles(){for(const work of fileDownloads.values())work.abort();fileDownloads.clear();for(const id of filePreviews.keys())closeFilePreview(id);files.clear();fileStatus.clear();fileJobs=[];canFiles=canStreamFiles=false;}
     function renderFiles(card){
@@ -111,12 +119,12 @@ window.Conversation = (() => {
       for(const file of selected){
         const row=node("div",undefined,"artifact-file"),button=node("button",`↓ ${file.name||"File"}`),status=node("span",fileStatus.get(file.id)||(!fileConnected(file)?"Files connection unavailable":file.available?`${Math.ceil((file.bytes||0)/1024)} KB`:!file.path?"Unavailable or expired":canStreamFiles?"Too large to open here":"Files cannot be opened on this device"),"reply-status");
         button.type="button";button.disabled=!fileConnected(file) || !file.available || fileDownloads.has(file.id) || fileDownloads.size>=2;status.setAttribute("role","status");
-        button.addEventListener("click",()=>downloadFile(file));row.append(button,status);card.files.append(row);
+        button.addEventListener("click",()=>downloadFile(file,false,card.box));row.append(button,status);card.files.append(row);
         const shown=filePreviews.get(file.id);
         if(imageFile(file)){
           const view=node("button",shown?"Close image":"View image");view.type="button";
           view.disabled=!shown&&(!fileConnected(file)||!file.available||fileDownloads.has(file.id)||fileDownloads.size>=2||!previewRoom(file));
-          view.addEventListener("click",()=>{if(filePreviews.has(file.id)){closeFilePreview(file.id);fileStatus.delete(file.id);refreshFiles();}else return downloadFile(file,true);});row.append(view);
+          view.addEventListener("click",()=>{if(filePreviews.has(file.id)){closeFilePreview(file.id);fileStatus.delete(file.id);refreshFiles();}else return downloadFile(file,true,card.box);});row.append(view);
           if(shown&&file.available&&shown.sha256===file.sha256){const image=node("img",undefined,"artifact-image-preview");image.src=shown.url;image.alt=file.name;card.files.append(image);}
         }
       }
@@ -143,11 +151,11 @@ window.Conversation = (() => {
       }
       return {hash,type};
     }
-    async function downloadFile(file,preview=false){
+    async function downloadFile(file,preview,box){
       if(preview&&(!imageFile(file)||!previewRoom(file)))return;
       if(!fileAllowed(file) || fileDownloads.has(file.id) || fileDownloads.size>=2 || !file.available)return;
       if(!(file.path?/^stream:[0-9]+:[a-f0-9]{64}$/:/^[a-f0-9-]{36}$/).test(file.id) || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.bytes) || file.bytes<0 || file.bytes>256*1024*1024)return;
-      const controller=new AbortController(),credential=fileCredential(),owned=binding,deadline=setTimeout(()=>controller.abort(),120000);
+      const controller=new AbortController(),credential=fileCredential(),drawn=sameView(box),deadline=setTimeout(()=>controller.abort(),120000);
       fileDownloads.set(file.id,controller);fileStatus.set(file.id,"Downloading…");refreshFiles();
       try{
         const response=await fetch(`api/${file.path||`interaction/artifacts/${encodeURIComponent(file.id)}`}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
@@ -156,7 +164,7 @@ window.Conversation = (() => {
         const blob=await response.blob();if(blob.size!==file.bytes)throw Error("Download interrupted. Try the same file again.");
         const {hash,type}=await verifyArtifact(blob,preview);
         if(hash!==file.sha256)throw Error("File verification failed. Nothing was saved.");
-        if(controller.signal.aborted || fileDownloads.get(file.id)!==controller || !fileAllowed(file) || fileCredential()!==credential || binding!==owned || files.has(file.id) && files.get(file.id).sha256!==file.sha256)return;
+        if(controller.signal.aborted || fileDownloads.get(file.id)!==controller || !fileAllowed(file) || fileCredential()!==credential || files.has(file.id) && files.get(file.id).sha256!==file.sha256)return;
         if(preview){
           if(!type)throw Error("This file cannot be shown as an image.");
           if(!previewRoom(file))throw Error("Close another image before opening this one.");
@@ -168,7 +176,7 @@ window.Conversation = (() => {
         }
         const url=URL.createObjectURL(blob),link=node("a");link.href=url;link.download=file.name;link.hidden=true;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
         fileStatus.set(file.id,"Download ready");
-      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential && binding===owned){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401)failed(error);}}
+      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401&&drawn())failed(error);}}
       finally{clearTimeout(deadline);if(fileDownloads.get(file.id)===controller)fileDownloads.delete(file.id);refreshFiles();}
     }
     let voiceEnabled=false,voiceSuspended=false,captureBusy=false,voiceBusy=false,voiceContext,voiceMode,conversationOnly=false,voiceModePrevious,voiceSession,continuousEnabled=false,nativeEnabled=false,nativeVoiceSession,legacyVoiceSession;
@@ -551,11 +559,6 @@ window.Conversation = (() => {
         window.ReplyListen.apply(button,held.source?listenState(held.source):"listen",text=>`${text} answer`);
       }
     }
-    // Whether a message is still the one drawn, in the conversation it was drawn in.
-    function writtenIn(box,item){
-      const owned=binding,generation=inputGeneration;
-      return ()=>binding===owned&&inputGeneration===generation&&writtenBoxes.get(item.id)===box;
-    }
     function writtenListen(box,item,whole,current){
       const held={},button=window.ReplyListen.create({label:text=>`${text} answer`,onClick:async()=>{
         if(!canListen||readOnly)return;
@@ -586,7 +589,7 @@ window.Conversation = (() => {
           if(!box){
             box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
             const body=node("div",undefined,"reply-text"),actions=node("div",undefined,"reply-actions"),time=node("time",undefined,"message-time");
-            const current=writtenIn(box,item);
+            const current=sameView(box);
             const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
             const whole=async()=>cut?cut.read():item.text;
             const copied=async()=>{const text=await whole();if(!current())throw Error("This conversation changed. Copy the message again.");return text;};
@@ -742,7 +745,7 @@ window.Conversation = (() => {
       }
       throw Error("Complete message unavailable. Try again.");
     }
-    const foregroundCards=new Map();let foregroundReading=false;
+    const foregroundCards=new Map();let foregroundReading;
     function foregroundCard(value){
       if(!value||value.kind!=="voice_foreground"||value.speaker!=="assistant"||typeof value.text!=="string"||value.text.length>16384)return;
       const derived=value.derived_caption,caption=!!(derived?.draft===true&&typeof derived.parent_source==="string"&&derived.parent_source.length<=128);
@@ -757,12 +760,14 @@ window.Conversation = (() => {
       const observed=new Date((card.original||shown).observed_at*1000).toISOString();messageTime(card.time,observed);placeInTimeline(card.box,'foreground:'+key,observed);
     }
     async function foregroundHistory(){
-      if(foregroundReading)return;foregroundReading=true;
+      if(foregroundReading?.())return;
+      const current=foregroundReading=sameView();
       try{
         const value=await api("interaction/foreground?before=0");
+        if(!current())return;
         for(const item of value.items)foregroundCard(item);
-      }catch(error){if(error.status===401||error.status===403)failed(error);}
-      finally{foregroundReading=false;}
+      }catch(error){if(!current())return;if(error.status===401||error.status===403)failed(error);}
+      finally{if(foregroundReading===current)foregroundReading=undefined;}
     }
     function copyButton(read){
       const button=node("button","Copy");button.type="button";button.className="message-copy";
@@ -1397,6 +1402,7 @@ window.Conversation = (() => {
       disableVoice();timeline?.replaceChildren();
       codexVoiceSession?.resetHistory?.();
       publicLiveSession?.resetHistory?.();
+      clearFiles();
       foregroundCards.clear();written=[];writtenBoxes.clear();writtenSources.clear();streamFiles.clear();
       inputGeneration++; inputs.clear(); instructions.clear(); inputNewest = 0; inputBinding = inputEntryBinding = undefined;
       latestComposerId = undefined;syncComposerRecovery(); composerNotice("",false);clearFocus();routingChoices=[];
@@ -1452,15 +1458,15 @@ window.Conversation = (() => {
       if(nextOffset===null || nextOffset===undefined)return;
       const more=node("button","Read more saved text");more.type="button";section.append(more);
       more.addEventListener("click",async()=>{
-        const owned=inputGeneration,offset=nextOffset;more.disabled=true;
+        const current=sameView(),offset=nextOffset;more.disabled=true;
         try {
           const value=await api(`interaction/inputs/${encodeURIComponent(card.value.id)}/trace/${encodeURIComponent(source)}?offset=${offset}`);
-          if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
+          if(!current())return;
           if(value.id!==card.value.id || value.source!==source || value.offset!==offset)throw new Error("Wrong saved text");
           text.textContent+=value.text;nextOffset=value.next_offset;
           card.traceText.set(source,{text:text.textContent,nextOffset});
           more.hidden=nextOffset===null;more.textContent="Read more saved text";
-        }catch(e){more.textContent="Read unavailable; try again";if([401,403].includes(e.status))failed(e);}
+        }catch(e){if(!current())return;more.textContent="Read unavailable; try again";if([401,403].includes(e.status))failed(e);}
         finally{more.disabled=false;}
       });
     }
@@ -1518,20 +1524,20 @@ window.Conversation = (() => {
           const references=Array.isArray(card.value.visual)?card.value.visual:[card.value.visual];
           const showLabel=references.length>1?`Show images (${references.length})`:"Show selected image";
           if(!imageView.hidden){imageView.hidden=true;imageView.replaceChildren();imageButton.textContent=showLabel;return;}
-          const owned=inputGeneration,controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),20000);imageButton.disabled=true;imageButton.textContent="Loading images…";
+          const current=sameView(),controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),20000);imageButton.disabled=true;imageButton.textContent="Loading images…";
           try{
             const views=[];
             for(const [index,ref] of references.entries()){
               const response=await fetch(`api/interaction/inputs/${encodeURIComponent(card.value.id)}/image?index=${index}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
               if(!response.ok)throw Object.assign(Error("Image unavailable"),{status:response.status});
               const bitmap=await createImageBitmap(await response.blob());
-              if(owned!==inputGeneration){bitmap.close();return;}
+              if(!current()){bitmap.close();return;}
               const view=node("canvas");view.className="input-visual";view.width=bitmap.width;view.height=bitmap.height;const context=view.getContext("2d");context.drawImage(bitmap,0,0);bitmap.close();
               if(ref.point){context.strokeStyle="#fff";context.lineWidth=Math.max(3,ref.width/200);context.beginPath();context.arc(ref.point.x,ref.point.y,Math.max(6,ref.width/80),0,2*Math.PI);context.stroke();}
               view.setAttribute("role","img");view.setAttribute("aria-label",`Captured image ${index+1} of ${references.length}.`+(ref.point?` Selected point X ${ref.point.x}, Y ${ref.point.y}.`:" Whole image; no point selected."));views.push(view);
             }
             imageView.replaceChildren(...views);imageView.hidden=false;imageButton.textContent=references.length>1?"Hide images":"Hide selected image";
-          }catch(e){status.textContent="Selected image unavailable. The message was not resent.";if([401,403].includes(e.status))failed(e);}
+          }catch(e){if(!current())return;status.textContent="Selected image unavailable. The message was not resent.";if([401,403].includes(e.status))failed(e);}
           finally{clearTimeout(deadline);imageButton.disabled=false;if(imageView.hidden)imageButton.textContent=showLabel;}
         });
         const trace=node("details",undefined,"routing-trace"),traceSummary=node("summary","Show routing path"),traceState=node("p","","note"),traceContent=node("div"),traceRefresh=node("button","Refresh route");
@@ -1745,7 +1751,7 @@ window.Conversation = (() => {
         }
         failures.telegram=false;
         if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order.";
-      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=owned===inputGeneration&&lost(e);if(e.status===401)failed(e);}
+      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=owned===inputGeneration&&lost(e);if(e.status===401&&owned===inputGeneration)failed(e);}
       finally{telegramReading=false;rereads?.settled();}
     }
     $("#conversation-sent").addEventListener("toggle",()=>refreshTelegram());
@@ -2344,7 +2350,7 @@ window.Conversation = (() => {
       if (error.status === 401 || error.status === 403) {
         hostSurface?.disconnect();draftState?.bind();avatarWorkshop?.reset();
         onUnauthorized?.(error);
-        workspace?.reset();clearFiles();
+        workspace?.reset();
         pause("access");stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
         $("#conversation-answers").replaceChildren();
         $("#conversation-results").replaceChildren();
@@ -2477,6 +2483,8 @@ window.Conversation = (() => {
         textObserver?.observe(card.box);
       }
     }
+    // The view of the round of reads: only page() below replaces it on purpose.
+    let roundView=()=>true;
     async function page(cursor, direction, rememberHistory = true) {
       const value = await api(`interaction?${new URLSearchParams({...cursor, direction})}`);
       if (binding && value.binding !== binding) {
@@ -2495,7 +2503,7 @@ window.Conversation = (() => {
       companion?.configure?.(value.expression_pack,value.expression_pack_sha256);
       avatarWorkshop?.bind(value.binding);
       companion?.observe(value.activity);
-      binding = value.binding;hostSurface?.bind(binding);timing?.bind(binding);loadPositions();loadSessionMutes();canReportPlayback=value.can_report_playback===true;canReportWordPosition=value.can_report_word_position===true;canLimitCaptureQuestions=value.can_limit_capture_questions===true;canReplyUpdates=value.can_reply_updates===true;
+      binding = value.binding;roundView=sameView();hostSurface?.bind(binding);timing?.bind(binding);loadPositions();loadSessionMutes();canReportPlayback=value.can_report_playback===true;canReportWordPosition=value.can_report_word_position===true;canLimitCaptureQuestions=value.can_limit_capture_questions===true;canReplyUpdates=value.can_reply_updates===true;
       canBudgets=!readOnly && value.can_view_coordination===true;
       if(budgetView)budgetView.hidden=!canBudgets;
       if(!canBudgets)budgetEpisodes?.replaceChildren();
@@ -2658,7 +2666,7 @@ window.Conversation = (() => {
       }
       let saved=refreshSavedInputs();
       drainText();
-      reading = true;questionRefreshPending=!readOnly;
+      reading = true;roundView=sameView();questionRefreshPending=!readOnly;
       $("#conversation-refresh").disabled = true;
       try {
         const previousBinding=binding;
@@ -2710,7 +2718,7 @@ window.Conversation = (() => {
         await refreshTelegram();
         for(const card of inputs.values())if(card.trace.open)await readTrace(card);
         drainVoice();failures.page=false;
-      } catch (e) { failures.page=lost(e);failed(e); }
+      } catch (e) { failures.page=lost(e);if(roundView())failed(e); }
       finally { reading = false; $("#conversation-refresh").disabled = false;
         if(refreshAgain){refreshAgain=false;setTimeout(()=>refresh(true),0);}
         rereads?.settled();
