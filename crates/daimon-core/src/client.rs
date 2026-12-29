@@ -3,12 +3,15 @@
 //! client can do, never for which one it is.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
+use crate::error::CoreError;
 use crate::model::{ReturnAddress, Surface};
 
 /// The most characters the word of a client has.
@@ -17,50 +20,131 @@ pub const CLIENT_ID_MAX: usize = 32;
 /// The word of a client: lowercase letters, digits and hyphens, at most
 /// [`CLIENT_ID_MAX`].
 ///
-/// [`ClientId::new`] is the only way in for a word from outside. What is
-/// already stored is read as it is and written back as it was, also when it is
-/// no such word: a record never keeps the core from opening. That one is not
-/// shown ([`ClientId::as_str`]) and no new message takes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct ClientId(&'static str);
+/// A word from outside that is none is not read. What the record already has in
+/// the place of one is read as it is and written back as it was
+/// ([`stored`]): a record never keeps the core from opening. It is not shown
+/// ([`ClientId::as_str`]) nor told to an adapter as a client.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientId(Word);
 
-/// Each word is kept once, for as long as the process runs: a surface stays a
-/// value that is copied. They are as many as the clients of the record.
-static WORDS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Word {
+    /// A word, and how many of these bytes it has.
+    Valid([u8; CLIENT_ID_MAX], usize),
+    /// What a record has in the place of one.
+    Damaged(&'static str),
+}
+
+/// What records have in the place of a word: each is kept once and for as long
+/// as the process runs, so that a surface is a value that is copied. Only
+/// [`stored`] adds to it, and the core has all that it reads in memory anyway.
+static DAMAGED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+
+thread_local! {
+    static STORED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reads a document of the record: one that has no word where a client goes is
+/// read all the same.
+pub(crate) fn stored<T>(read: impl FnOnce() -> T) -> T {
+    /// Back to what it was, also when the reading panics.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            STORED.set(self.0);
+        }
+    }
+    let _before = Before(STORED.replace(true));
+    read()
+}
 
 impl ClientId {
-    /// The client of that word, where it is one.
+    /// The client of that word, where it is one and not one of those the core
+    /// names: a client has one identity, and that is theirs.
     #[must_use]
     pub fn new(word: &str) -> Option<Self> {
-        valid(word).then(|| Self::kept(word))
+        if !valid(word) || named(word) {
+            return None;
+        }
+        let mut bytes = [0; CLIENT_ID_MAX];
+        bytes
+            .get_mut(..word.len())?
+            .copy_from_slice(word.as_bytes());
+        Some(Self(Word::Valid(bytes, word.len())))
     }
 
-    /// Whether it is a word that a message may come with.
+    fn damaged(word: &str) -> Self {
+        let mut all = DAMAGED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = all.get(word) {
+            return Self(Word::Damaged(known));
+        }
+        let known: &'static str = Box::leak(word.into());
+        all.insert(known);
+        Self(Word::Damaged(known))
+    }
+
+    /// Whether it is a word, and not what a damaged record has in its place.
     #[must_use]
-    pub fn is_valid(self) -> bool {
-        valid(self.0)
+    pub fn is_valid(&self) -> bool {
+        matches!(self.0, Word::Valid(..))
     }
 
     /// The word, as it may be shown and told to a harness.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         if self.is_valid() {
-            self.0
+            self.written()
         } else {
-            "a client not known"
+            UNKNOWN
         }
     }
 
-    fn kept(word: &str) -> Self {
-        let mut words = WORDS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = words.get(word) {
-            return Self(known);
+    /// As the record has it.
+    fn written(&self) -> &str {
+        match &self.0 {
+            Word::Valid(bytes, length) => bytes
+                .get(..*length)
+                .and_then(|word| std::str::from_utf8(word).ok())
+                .unwrap_or(UNKNOWN),
+            Word::Damaged(word) => word,
         }
-        let known: &'static str = Box::leak(word.into());
-        words.insert(known);
-        Self(known)
     }
+}
+
+/// What is shown of a client that has no word.
+const UNKNOWN: &str = "a client not known";
+
+impl Surface {
+    /// Whether the core takes something new from this client or for it: this
+    /// release, from the ones it names and no other. What it takes is written,
+    /// and an earlier release opens no record that has another word: the first
+    /// one that takes more changes this and raises `STATE` of the entry
+    /// (`rollback.rs`). What is already in the record is served all the same.
+    pub(crate) fn admitted(self) -> Result<(), CoreError> {
+        match self {
+            Self::Client(id) => Err(CoreError::Rejected(format!(
+                "nothing is taken from or for the client {id:?} yet"
+            ))),
+            Self::Telegram | Self::Web | Self::Matrix | Self::Internal => Ok(()),
+        }
+    }
+}
+
+impl fmt::Debug for ClientId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// Whether the core names the client of that word.
+fn named(word: &str) -> bool {
+    let named = [
+        Surface::Telegram,
+        Surface::Web,
+        Surface::Matrix,
+        Surface::Internal,
+    ];
+    named.iter().any(|surface| surface.client() == word)
 }
 
 fn valid(word: &str) -> bool {
@@ -68,9 +152,20 @@ fn valid(word: &str) -> bool {
     (1..=CLIENT_ID_MAX).contains(&word.len()) && word.chars().all(plain)
 }
 
+impl Serialize for ClientId {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(self.written())
+    }
+}
+
 impl<'de> Deserialize<'de> for ClientId {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        Cow::<'de, str>::deserialize(from).map(|word| Self::kept(&word))
+        let word = Cow::<'de, str>::deserialize(from)?;
+        match Self::new(&word) {
+            Some(client) => Ok(client),
+            None if STORED.get() && !named(&word) => Ok(Self::damaged(&word)),
+            None => Err(D::Error::custom("no word of a client that is not named")),
+        }
     }
 }
 
@@ -170,5 +265,33 @@ impl ReturnAddress {
             Place::OfAll => self.conversation != home,
             Place::Unknown => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(word: &str) -> Option<Surface> {
+        serde_json::from_value(word.into()).ok()
+    }
+
+    /// Only what a record has is kept, whatever its size: nothing that comes
+    /// from outside counts for what the next record may have.
+    #[test]
+    fn what_is_no_word_is_read_from_the_record_alone() {
+        let long = "X".repeat(1 << 20);
+        for word in ["Not a word", "", &long] {
+            assert_eq!(read(word), None);
+            let kept = stored(|| read(word));
+            assert!(kept.is_some());
+            assert_eq!(serde_json::to_value(kept).ok(), Some(word.into()));
+            assert_eq!(kept, stored(|| read(word)), "one identity");
+            assert_eq!(read(word), None);
+        }
+        assert_eq!(stored(|| read("telegram")), Some(Surface::Telegram));
+        assert_eq!(stored(|| read("native-app")), read("native-app"));
+        let known = DAMAGED.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(known.len(), 3);
     }
 }

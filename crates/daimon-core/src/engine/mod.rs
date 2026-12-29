@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::client::Place;
+use crate::client::{Place, stored};
 use crate::contract::{AdapterConfig, Capabilities, Descriptor, ProbeResult, Request};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
@@ -822,7 +822,7 @@ fn decode<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, Core
     store
         .load(kind)?
         .iter()
-        .map(|body| serde_json::from_str(body).map_err(CoreError::from))
+        .map(|body| stored(|| serde_json::from_str(body)).map_err(CoreError::from))
         .collect()
 }
 

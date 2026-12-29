@@ -22,7 +22,7 @@ use daimon_core::contract::{
 };
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, RequestId, SessionId, SystemClock, Timestamp, TurnId};
-use daimon_core::model::{Author, GoalStatus, RefusalReason, TurnResult};
+use daimon_core::model::{Author, GoalStatus, RefusalReason, ReturnAddress, TurnResult};
 use daimon_core::{Core, CoreConfig, CoreError, Store};
 
 fn operator() -> Author {
@@ -588,4 +588,37 @@ fn the_host_renews_only_once_the_previous_worker_is_seen_to_end() {
         .renew_session(&c("c1"), operator(), "refused thread".into(), None)
         .unwrap();
     assert_eq!(at(&host), (2, Some(second)));
+}
+
+/// A renewal that the core would refuse for where its reply goes ends no
+/// worker: this release takes nothing for a client it does not name.
+#[test]
+fn a_renewal_told_to_another_client_leaves_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let first = s.conversation("c1", "alpha");
+    s.say("c1", "hello");
+    s.serve(&first, "answered");
+    let now = s.now + 10;
+    drop(s);
+    let core = Core::open(Store::open(&path).unwrap(), config(), Timestamp(now)).unwrap();
+    let mut host = Host::new(core, Box::new(Sleeper), Box::new(SystemClock));
+    host.apply();
+    let reply = ReturnAddress {
+        surface: serde_json::from_value("native-app".into()).unwrap(),
+        conversation: "c1".into(),
+        message: None,
+    };
+    let refused = host.renew_or_tell("k", &c("c1"), human(), "stuck", reply);
+    assert!(
+        matches!(refused, Err(CoreError::Rejected(_))),
+        "{refused:?}"
+    );
+    assert!(!host.core.applied("k").unwrap());
+    // Longer than a worker that ended waits for the next one.
+    host.run_until(Duration::from_millis(400), |_| false)
+        .unwrap();
+    assert_eq!(host.starts.get(&first), Some(&1), "{:?}", host.trace);
+    assert_eq!(host.core.observe().conversations[0].revision, 1);
 }

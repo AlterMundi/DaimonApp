@@ -584,6 +584,7 @@ impl Core {
         change: &TopicGoalChange,
         person: Option<&PersonAsked>,
     ) -> Result<OriginalId, CoreError> {
+        incoming.admitted()?;
         self.run(now, |core| {
             let (conversation, by) = (incoming.conversation.clone(), incoming.author.clone());
             let received = core.receive_inner(incoming)?;

@@ -321,6 +321,7 @@ impl Core {
         }
         let mut original = None;
         if let Some(incoming) = c.original {
+            incoming.admitted()?;
             let received = self.receive_inner(incoming)?;
             if !received.duplicate
                 && let Some(charge) = c.charge

@@ -509,6 +509,7 @@ impl Core {
         reason: &str,
         reply: ReturnAddress,
     ) -> Result<bool, CoreError> {
+        reply.surface.admitted()?;
         let reason = human_renew_reason(reason);
         self.run(now, |core| {
             match core.renew_told(conversation, by, reason, None, Some(reply.clone())) {
@@ -537,6 +538,7 @@ impl Core {
         reply: ReturnAddress,
         error: CoreError,
     ) -> Result<(), CoreError> {
+        reply.surface.admitted()?;
         let why = match &error {
             CoreError::Busy(_) => {
                 "a turn is running; send /renew again once it has ended".to_string()
@@ -691,6 +693,7 @@ impl Core {
         conversation: &ConversationId,
         surface: Surface,
     ) -> Result<(), CoreError> {
+        surface.admitted()?;
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             if conv.home_surface != Some(surface) {
@@ -3255,6 +3258,7 @@ impl Core {
         address: crate::model::ReturnAddress,
         text: String,
     ) -> Result<(), CoreError> {
+        address.surface.admitted()?;
         self.run(now, |core| {
             core.notice(None, address, Vec::new(), text);
             Ok(())
@@ -3270,6 +3274,7 @@ impl Core {
         text: String,
         (topic, state): (&str, &str),
     ) -> Result<(), CoreError> {
+        address.surface.admitted()?;
         self.run(now, |core| {
             core.notice(None, address, Vec::new(), text);
             core.meta_writes
@@ -3286,6 +3291,7 @@ impl Core {
         text: String,
         (topic, state): (&str, &str),
     ) -> Result<(), CoreError> {
+        address.surface.admitted()?;
         self.run(now, |core| {
             for id in core.notice(None, address, Vec::new(), text) {
                 if let Some(mut d) = core.state.deliveries.get(&id).cloned() {

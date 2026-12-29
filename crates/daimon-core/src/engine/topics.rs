@@ -119,6 +119,7 @@ impl Core {
         name: &str,
         reply: ReturnAddress,
     ) -> Result<(), CoreError> {
+        reply.surface.admitted()?;
         let conv = self
             .state
             .conversations
