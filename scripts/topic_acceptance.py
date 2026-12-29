@@ -90,7 +90,9 @@ MEASURES = {
     'surface:voice': 'SELECT count(*) FROM live_context WHERE chat = :chat AND topic = :topic',
     'surface:matrix': f'SELECT (SELECT count(*) FROM interaction_matrix_inbox WHERE entry_session IN {S})'
                       f' + (SELECT count(*) FROM interaction_matrix_requests WHERE entry_session IN {S})'
-                      f' + (SELECT count(*) FROM conversation_matrix_publications WHERE entry_session IN {S})',
+                      f' + (SELECT count(*) FROM conversation_matrix_publications WHERE entry_session IN {S})'
+                      # A public mention in the tribe, also the person's own. One written privately in Telegram is an admission only.
+                      f" + (SELECT count(*) FROM conversation_inputs WHERE session_id IN {S} AND json_type(doc, '$.tribu_source') = 'object')",
     'matrix': f'SELECT (SELECT count(*) FROM interaction_matrix_inbox WHERE entry_session IN {S})'
               f' + (SELECT count(*) FROM interaction_matrix_requests WHERE entry_session IN {S})'
               ' + (SELECT count(*) FROM tribu_admissions WHERE chat_id = :chat AND topic_id = :topic)',
