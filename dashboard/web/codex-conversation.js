@@ -3,11 +3,11 @@
 // its recovery actions never submit ASR, ordinary Send or a backend turn.
 window.CodexConversation=(()=>{
   const supported=()=>!!(window.RTCPeerConnection&&window.StreamingVoice?.supported()&&window.VoiceInput?.recoveryStore&&window.indexedDB);
-  function create({headers,getBinding,onState=()=>{},onCaption=()=>{},onItem=()=>{},onRecovery=()=>{},onHistory=()=>{}}){
+  function create({forView,headers,getBinding,onState=()=>{},onCaption=()=>{},onItem=()=>{},onRecovery=()=>{},onHistory=()=>{}}){
     const recovery=window.VoiceInput?.recoveryStore('codex_voice');
     let socket,peer,channel,media,capture,unsubscribe,audio,visit,binding,active=false,starting=false,closing=false;
     let epoch=0,parts=[],bytes=0,total=0,ordinal=0,seconds=600,finishAck,closeAck,chain=Promise.resolve(),durable=Promise.resolve(),timer,fragmentParts=[],fragmentBytes=0,segment,persistingFragments=0;
-    let audible=true,paused=false,connected=false,restored,restoring,historyBefore,historyGeneration=0,openingCount=0,unlockCapture;
+    let audible=true,paused=false,connected=false,restored,restoring,historyBefore,openingCount=0,unlockCapture;
     let admission,admissionDeadline,mediaVisit,captureEpoch=0,renewing=false,failureTimer,rejectOpening,replacementRequested=false,terminalClose=false;
     let activityAbort,activityObserver,outputLevel=0,inputLevel=0;
     const originals=new Map();
@@ -320,28 +320,29 @@ window.CodexConversation=(()=>{
       finally{if(rejectOpening===ownedReject)rejectOpening=undefined;openingCount--;}
     }
     async function restoreHistory(older=false){
-      const selected=getBinding(),generation=historyGeneration;
+      const selected=getBinding();
       if(!older&&restored===selected)return;
       if(restoring)return restoring;
       if(older&&(!historyBefore||restored!==selected))return;
       const cursor=older?historyBefore:undefined;
       onHistory({loading:true,more:!!historyBefore});
       restoring=(async()=>{
-        if((active||starting)&&binding!==selected)await hold('Conversation changed.');
-        binding=selected;await review();if(getBinding()!==selected||historyGeneration!==generation)throw Error('Voice history binding changed');
-        const value=await request('visits'+(cursor?'?before='+encodeURIComponent(cursor):''));
-        if(getBinding()!==selected||historyGeneration!==generation)throw Error('Voice history binding changed');
+        const value=await forView(async()=>{
+          if((active||starting)&&binding!==selected)await hold('Conversation changed.');
+          binding=selected;await review();
+          return request('visits'+(cursor?'?before='+encodeURIComponent(cursor):''));
+        });
         if(value.more&&(!/^[a-f0-9-]{36}$/.test(value.before||'')||value.before===cursor))throw Error('Voice history cursor changed');
         for(const entry of value.visits||[])for(const item of entry.items||[])onItem({visit:entry.id,item,observed_at:entry.created_at});
         historyBefore=value.more?value.before:undefined;restored=selected;
         onHistory({loading:false,more:!!historyBefore});
       })();
       try{return await restoring;}
-      catch(error){if(getBinding()===selected&&historyGeneration===generation)onHistory({loading:false,more:!!historyBefore,error:true,older});throw error;}
+      catch(error){if(!error.ended)onHistory({loading:false,more:!!historyBefore,error:true,older});throw error;}
       finally{restoring=undefined;}
     }
     return {start:()=>start(),reconnect:()=>start(),hold,restoreHistory,
-      resetHistory:()=>{historyGeneration++;restored=historyBefore=undefined;onHistory({loading:false,more:false});},
+      resetHistory:()=>{restored=historyBefore=undefined;onHistory({loading:false,more:false});},
       retry:async original=>{if(original.binding!==getBinding())throw Error('Recording belongs to a different conversation');binding=original.binding;
         if(original.captureStop==='interrupted_prefix')return withVisitLock(original.codex_visit,async()=>{
           const status=await request(`visits/${original.codex_visit}`);if(status.state!=='closed'||status.capture_prefix_retention!=='v1')throw Error('Original voice visit is not closed or prefix recovery is unavailable');

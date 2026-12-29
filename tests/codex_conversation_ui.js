@@ -1,4 +1,5 @@
 // Native browser control/capture with synthetic RTC/microphone; zero inference.
+const door=require('./page_door.js');
 const assert=require('node:assert/strict'),fs=require('node:fs'),crypto=require('node:crypto').webcrypto;
 const source=fs.readFileSync('dashboard/web/codex-conversation.js','utf8');
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -41,7 +42,7 @@ async function fixture(){
  }
  const api=new Function('window','navigator','document','crypto','WebSocket','RTCPeerConnection','Audio','fetch',source+';return window.CodexConversation;')(
   window,navigator,{hidden:false},crypto,Socket,Peer,Audio,fetch);
- const engine=api.create({headers:()=>({'x-dashboard-csrf':'action'}),getBinding:()=>binding,
+ const engine=api.create({forView:door(()=>binding),headers:()=>({'x-dashboard-csrf':'action'}),getBinding:()=>binding,
   onState:v=>states.push(v),onRecovery:v=>recoveryValues=v});
  assert.equal(await engine.start(),true);assert.equal(engine.active,true);
  listener({pcm:new Uint8Array(32000).buffer});listener({pcm:new Uint8Array(32000).buffer});
@@ -127,7 +128,7 @@ async function captureDeadlineFixture(){
   recording:{ordinal:put.ordinal,audio_sha256:put.audio_sha256,audio_bytes:options.body.size,native_replay:'never'}})};}
  const api=new Function('window','navigator','document','crypto','WebSocket','RTCPeerConnection','Audio','fetch','setTimeout','clearTimeout',source+';return window.CodexConversation;')(
   window,{locks:locks(),mediaDevices:{getUserMedia:async()=>media}},{hidden:false},crypto,Socket,Peer,class{pause(){}},fetch,setTimer,clearTimer);
- const engine=api.create({headers:()=>({'x-dashboard-csrf':'action'}),getBinding:()=>binding});
+ const engine=api.create({forView:door(()=>binding),headers:()=>({'x-dashboard-csrf':'action'}),getBinding:()=>binding});
  assert.equal(await engine.start(),true);listener({pcm:new Uint8Array(32000).buffer});
  // Seven seconds of SDP negotiation must not move the capture budget's deadline.
  now=599000;for(const timer of [...timers].sort((a,b)=>a.at-b.at))if(timer.at<=now&&timers.delete(timer))timer.fn();
@@ -154,15 +155,15 @@ async function historyFixture(){
  const unexpected=()=>{throw Error('Reading history must not open voice or capture');};
  const api=new Function('window','navigator','document','crypto','WebSocket','RTCPeerConnection','Audio','fetch',source+';return window.CodexConversation;')(
   window,{mediaDevices:{getUserMedia:unexpected}},{hidden:false},crypto,unexpected,unexpected,unexpected,fetch);
- const engine=api.create({headers:()=>({}),getBinding:()=>binding,onItem:v=>items.push(v),onHistory:v=>states.push(v)});
+ const engine=api.create({forView:door(()=>binding),headers:()=>({}),getBinding:()=>binding,onItem:v=>items.push(v),onHistory:v=>states.push(v)});
  await engine.restoreHistory();assert.deepEqual(items.map(v=>v.item.text),['Recent conversation']);
  await assert.rejects(engine.restoreHistory(true));assert.equal(states.at(-1).error,true);assert.equal(states.at(-1).older,true);
  await engine.restoreHistory(true);assert.deepEqual(items.map(v=>v.item.text),['Recent conversation','Earlier correction']);
  assert.equal(states.at(-1).more,false);await engine.restoreHistory(true);assert.equal(calls.length,3);
- const next=api.create({headers:()=>({}),getBinding:()=>binding,onItem:v=>items.push(v)});
+ let resets=0;const next=api.create({forView:door(()=>binding+resets),headers:()=>({}),getBinding:()=>binding,onItem:v=>items.push(v)});
  delay=true;const pending=next.restoreHistory();while(!delayed)await sleep(1);binding='b'.repeat(64);delayed();
  await assert.rejects(pending);assert.equal(items.length,2,'Late old-binding history must not enter the new conversation');
- delayed=undefined;const sameBinding=next.restoreHistory();while(!delayed)await sleep(1);next.resetHistory();delayed();
+ delayed=undefined;const sameBinding=next.restoreHistory();while(!delayed)await sleep(1);resets++;next.resetHistory();delayed();
  await assert.rejects(sameBinding);assert.equal(items.length,2,'Invalidated same-binding history must not repopulate a reset view');
  delay=false;await next.restoreHistory();assert.equal(items.length,3,'Reset cache permits the current history to load again');
  assert(!calls.some(v=>/transcrib|inputs/.test(v.pathname)));
@@ -220,7 +221,7 @@ async function renewalFixture(){
  }
  const api=new Function('window','navigator','document','crypto','WebSocket','RTCPeerConnection','Audio','fetch','setTimeout','clearTimeout','Date',source+';return window.CodexConversation;')(
   window,{locks:locks(),mediaDevices:{getUserMedia:async()=>{permissions++;return media;}}},{hidden:false},crypto,Socket,Peer,Audio,fetch,setTimer,clearTimer,DateClock);
- const engine=api.create({headers:()=>({'x-dashboard-csrf':'action'}),getBinding:()=>binding,onState:value=>states.push(value)});
+ const engine=api.create({forView:door(()=>binding),headers:()=>({'x-dashboard-csrf':'action'}),getBinding:()=>binding,onState:value=>states.push(value)});
  async function until(test){for(let n=0;n<200&&!test();n++)await sleep(1);assert(test(),'Synthetic continuation did not settle');await sleep(2);}
  function frame(value){listener({pcm:new Uint8Array(32000).fill(value).buffer});}
  function terminal(socket,ready=true){

@@ -101,7 +101,7 @@
   // reads the rest. read() is that whole text, for whoever else needs it.
   // current(): whether the message is still in the view that began the read.
   // One that ends later says nothing to the view that took its place.
-  function cutControl(item, { api, make, show, current, denied }) {
+  function cutControl(item, { api, make, show, denied }) {
     const cut = `This ${item.role === "user" ? "message" : "answer"} is cut here.`;
     const note = make("p", cut, "note"), more = make("button", "Continue reading");
     let known;
@@ -113,12 +113,9 @@
       if (more.disabled) return;
       more.disabled = true;
       try {
-        const text = await read();
-        if (!current()) return;
-        show(text);
+        show(await read());
         note.hidden = more.hidden = true;
       } catch (error) {
-        if (!current()) return;
         if (error?.status === 401 || error?.status === 403) denied(error);
         note.textContent = error?.status === 410 ? cut + " The rest cannot be read here yet." : cut + " The rest could not be read. Try again.";
       } finally { more.disabled = false; }

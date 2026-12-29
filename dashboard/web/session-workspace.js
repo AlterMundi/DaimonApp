@@ -550,7 +550,7 @@
       // A read that this message begins is of this view: it neither changes nor
       // closes the one that is there when it ends.
       const began=historyEpoch,current=()=>began===historyEpoch&&box.parentNode===entries;
-      const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:el,current,denied:revoke,show:whole=>{sourceText=whole;renderText();}}):undefined;
+      const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:el,denied:()=>{if(current())revoke();},show:whole=>{sourceText=whole;renderText();}}):undefined;
       if(item.handoff_acknowledgement&&item.reply&&resultId(item.reply.revision)){
         const reply=button('Reply','Reply to the request question',()=>onReply(copy(item.reply),label));
         reply.dataset.handoffReply="true";box.append(reply);

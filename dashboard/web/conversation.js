@@ -19,7 +19,16 @@ window.Conversation = (() => {
     element.dateTime=date.toISOString();
     element.title=date.toLocaleString(locale,{dateStyle:"full",timeStyle:"long",hour12:false});
   }
-  function mount({api, headers, setCsrf, modeChanged, telegram, readOnly=false, standalone=false, onUnauthorized}) {
+  function mount({api:ask, headers, setCsrf, modeChanged, telegram, readOnly=false, standalone=false, onUnauthorized}) {
+    // The one door where the page reads. A read is only for the view that asked
+    // for it: once that one is over, neither its result nor its refusal passes.
+    let inputGeneration=0;
+    async function forView(read){
+      const asked=inputGeneration;
+      try{return await read();}
+      finally{if(asked!==inputGeneration)throw Object.assign(Error("This conversation changed. Try again."),{ended:true});}
+    }
+    const api=(...request)=>forView(()=>ask(...request));
     let hostedTopic,hostedResult;
     function closeHostedResult(){hostedResult?.close();hostedResult=undefined;}
     async function openHostedResult(room,current){
@@ -96,14 +105,6 @@ window.Conversation = (() => {
     const imageFile=file=>(/\.(png|jpe?g|webp)$/i.test(file.name||"")||/^image\/(png|jpeg|webp)$/.test(file.media_type||""))&&file.bytes>0&&file.bytes<=8*1024*1024;
     function closeFilePreview(id){const value=filePreviews.get(id);if(value)URL.revokeObjectURL(value.url);filePreviews.delete(id);}
     const previewRoom=file=>filePreviews.size<4&&[...filePreviews.values()].reduce((n,v)=>n+v.bytes,0)+file.bytes<=16*1024*1024;
-    // Whether the view that is there now is the one that was when this was asked,
-    // and still draws that message. Whatever is read for a view asks this before
-    // it changes or closes the page: one that ends later is of another view,
-    // also when the same conversation is there again.
-    function sameView(box){
-      const owned=binding,generation=inputGeneration;
-      return ()=>binding===owned&&inputGeneration===generation&&(!box||!!box.parentNode);
-    }
     const fileCredential=()=>JSON.stringify(Object.entries(headers()).filter(([key])=>key.toLowerCase()==="authorization"));
     function clearFiles(){for(const work of fileDownloads.values())work.abort();fileDownloads.clear();for(const id of filePreviews.keys())closeFilePreview(id);files.clear();fileStatus.clear();fileJobs=[];canFiles=canStreamFiles=false;}
     function renderFiles(card){
@@ -155,14 +156,16 @@ window.Conversation = (() => {
       if(preview&&(!imageFile(file)||!previewRoom(file)))return;
       if(!fileAllowed(file) || fileDownloads.has(file.id) || fileDownloads.size>=2 || !file.available)return;
       if(!(file.path?/^stream:[0-9]+:[a-f0-9]{64}$/:/^[a-f0-9-]{36}$/).test(file.id) || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.bytes) || file.bytes<0 || file.bytes>256*1024*1024)return;
-      const controller=new AbortController(),credential=fileCredential(),drawn=sameView(box),deadline=setTimeout(()=>controller.abort(),120000);
+      const controller=new AbortController(),credential=fileCredential(),deadline=setTimeout(()=>controller.abort(),120000);
       fileDownloads.set(file.id,controller);fileStatus.set(file.id,"Downloading…");refreshFiles();
       try{
-        const response=await fetch(`api/${file.path||`interaction/artifacts/${encodeURIComponent(file.id)}`}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
-        if(!response.ok)throw Object.assign(Error(response.status===410?"This file is no longer kept.":response.status===503&&file.path?"The file could not be read now. Try again.":"File unavailable or access changed."),{status:response.status});
-        if(!file.path&&response.headers.get("X-Artifact-Sha256")!==file.sha256)throw Error("File changed. Refresh before downloading.");
-        const blob=await response.blob();if(blob.size!==file.bytes)throw Error("Download interrupted. Try the same file again.");
-        const {hash,type}=await verifyArtifact(blob,preview);
+        const {blob,hash,type}=await forView(async()=>{
+          const response=await fetch(`api/${file.path||`interaction/artifacts/${encodeURIComponent(file.id)}`}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
+          if(!response.ok)throw Object.assign(Error(response.status===410?"This file is no longer kept.":response.status===503&&file.path?"The file could not be read now. Try again.":"File unavailable or access changed."),{status:response.status});
+          if(!file.path&&response.headers.get("X-Artifact-Sha256")!==file.sha256)throw Error("File changed. Refresh before downloading.");
+          const blob=await response.blob();if(blob.size!==file.bytes)throw Error("Download interrupted. Try the same file again.");
+          return {blob,...await verifyArtifact(blob,preview)};
+        });
         if(hash!==file.sha256)throw Error("File verification failed. Nothing was saved.");
         if(controller.signal.aborted || fileDownloads.get(file.id)!==controller || !fileAllowed(file) || fileCredential()!==credential || files.has(file.id) && files.get(file.id).sha256!==file.sha256)return;
         if(preview){
@@ -176,7 +179,7 @@ window.Conversation = (() => {
         }
         const url=URL.createObjectURL(blob),link=node("a");link.href=url;link.download=file.name;link.hidden=true;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
         fileStatus.set(file.id,"Download ready");
-      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401&&drawn())failed(error);}}
+      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401&&box.parentNode)failed(error);}}
       finally{clearTimeout(deadline);if(fileDownloads.get(file.id)===controller)fileDownloads.delete(file.id);refreshFiles();}
     }
     let voiceEnabled=false,voiceSuspended=false,captureBusy=false,voiceBusy=false,voiceContext,voiceMode,conversationOnly=false,voiceModePrevious,voiceSession,continuousEnabled=false,nativeEnabled=false,nativeVoiceSession,legacyVoiceSession;
@@ -430,7 +433,7 @@ window.Conversation = (() => {
       line:$("header .header-tools"),panel:$("#conversation-attention"),localOnly:true,onChange:count=>voiceMode?.attention(count),
       getItems:()=>[...(requestControls.attentionItems?.()||[]),...(taskControls?.attentionItems?.()||[]),...internalAttentionItems()]
     });
-    const attachedFiles = readOnly ? undefined : window.FileInput?.mount({headers,getBinding:()=>binding,unauthorized:failed,maxFiles:8-(hostSurface?.reservedFiles||0),maxBytes:40*1024*1024-(hostSurface?.reservedBytes||0)});
+    const attachedFiles = readOnly ? undefined : window.FileInput?.mount({forView,headers,getBinding:()=>binding,unauthorized:failed,maxFiles:8-(hostSurface?.reservedFiles||0),maxBytes:40*1024*1024-(hostSurface?.reservedBytes||0)});
     const visual = readOnly ? undefined : window.VisualInput?.mount({headers,getBinding:()=>binding,unauthorized:failed});
     let transcriptPreview,editedPreview;
     function previewTranscript(value){
@@ -559,12 +562,12 @@ window.Conversation = (() => {
         window.ReplyListen.apply(button,held.source?listenState(held.source):"listen",text=>`${text} answer`);
       }
     }
-    function writtenListen(box,item,whole,current){
+    function writtenListen(box,item,whole){
       const held={},button=window.ReplyListen.create({label:text=>`${text} answer`,onClick:async()=>{
         if(!canListen||readOnly)return;
-        try{held.source??={id:item.id,revision:await textDigest(await whole()),kind:"session_message",label:"Conversation",audio_scope:"conversation"};}
-        catch(error){if(!current())return;if(error.status===401)failed(error);else box.children[2].textContent="This answer cannot be heard here yet. Try again.";return;}
-        if(!current()||!canListen||readOnly)return;
+        try{held.source??={id:item.id,revision:await forView(async()=>textDigest(await whole())),kind:"session_message",label:"Conversation",audio_scope:"conversation"};}
+        catch(error){if(error.status===401&&box.parentNode)failed(error);else box.children[2].textContent="This answer cannot be heard here yet. Try again.";return;}
+        if(!box.parentNode||!canListen||readOnly)return;
         return listenSource(held.source);
       }});
       held.button=button;button.hidden=!canListen||readOnly;writtenSources.set(item.id,held);
@@ -589,13 +592,11 @@ window.Conversation = (() => {
           if(!box){
             box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
             const body=node("div",undefined,"reply-text"),actions=node("div",undefined,"reply-actions"),time=node("time",undefined,"message-time");
-            const current=sameView(box);
-            const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
+            const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,denied:error=>box.parentNode&&failed(error),show:whole=>setReplyText(body,whole)}):undefined;
             const whole=async()=>cut?cut.read():item.text;
-            const copied=async()=>{const text=await whole();if(!current())throw Error("This conversation changed. Copy the message again.");return text;};
             setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp);
-            if(item.text)actions.append(copyButton(copied));
-            if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole,current));
+            if(item.text)actions.append(copyButton(whole));
+            if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole));
             box.append(node("h3",item.role==="user"?"You":"Conversation"),body,node("p","","reply-status"),actions);
             if(cut)box.append(cut.note,cut.more);
             if(item.files)showStreamFiles(box,item);
@@ -760,14 +761,13 @@ window.Conversation = (() => {
       const observed=new Date((card.original||shown).observed_at*1000).toISOString();messageTime(card.time,observed);placeInTimeline(card.box,'foreground:'+key,observed);
     }
     async function foregroundHistory(){
-      if(foregroundReading?.())return;
-      const current=foregroundReading=sameView();
+      if(foregroundReading===inputGeneration)return;
+      const view=foregroundReading=inputGeneration;
       try{
         const value=await api("interaction/foreground?before=0");
-        if(!current())return;
         for(const item of value.items)foregroundCard(item);
-      }catch(error){if(!current())return;if(error.status===401||error.status===403)failed(error);}
-      finally{if(foregroundReading===current)foregroundReading=undefined;}
+      }catch(error){if(error.status===401||error.status===403)failed(error);}
+      finally{if(foregroundReading===view)foregroundReading=undefined;}
     }
     function copyButton(read){
       const button=node("button","Copy");button.type="button";button.className="message-copy";
@@ -796,8 +796,8 @@ window.Conversation = (() => {
     }
     async function copySource(card){
       if(!card)throw Error("Message unavailable. Refresh before copying.");
-      const source=card.source,owned=binding;
-      const valid=()=>binding===owned && cards.get(source.id)===card && card.source.revision===source.revision;
+      const source=card.source;
+      const valid=()=>cards.get(source.id)===card && card.source.revision===source.revision;
       if(card.expanded && card.offset===null && valid())return replyText(card.body);
       return copyParts(offset=>part(source,offset),valid);
     }
@@ -884,8 +884,8 @@ window.Conversation = (() => {
           card.claudeBody=node("div",undefined,"reply-text");
           card.claudeRead=node("button","Read full reply");card.claudeRead.type="button";
           card.claudeRead.addEventListener("click",async()=>{
-            const owned=inputGeneration,id=card.value.id,message=card.value.claude_reply?.message_id;
-            const valid=()=>owned===inputGeneration && inputs.get(id)===card && card.value.claude_reply?.message_id===message;
+            const id=card.value.id,message=card.value.claude_reply?.message_id;
+            const valid=()=>inputs.get(id)===card && card.value.claude_reply?.message_id===message;
             card.claudeRead.disabled=true;
             try{
               card.claudeFull=await copyParts(async offset=>{
@@ -923,8 +923,8 @@ window.Conversation = (() => {
     }
     async function readInputText(card,automatic=false){
       if(card.textLoading || inputs.get(card.value.id)!==card)return;
-      const owned=inputGeneration,id=card.value.id,preview=card.value.preview;
-      const valid=()=>owned===inputGeneration && inputs.get(id)===card && card.value.preview===preview;
+      const id=card.value.id,preview=card.value.preview;
+      const valid=()=>inputs.get(id)===card && card.value.preview===preview;
       card.textLoading=true;card.check.disabled=true;if(automatic)card.autoRevision=preview;
       try{
         let parts=0;
@@ -1064,9 +1064,9 @@ window.Conversation = (() => {
     const draftState=readOnly?undefined:window.ConversationSurface?.mountDraft?.({field:draft,api,
       busy:()=>posting||captureBusy||!!transcriptPreview,
       async check(id,text){
-        const owned=inputGeneration,selected=inputBinding,observation=++inputObservation;
+        const selected=inputBinding,observation=++inputObservation;
         const result=observeInstructions(await api(gatewayClient().receipt(id)),observation);
-        if(owned!==inputGeneration||!selected||selected!==inputBinding||result.id!==id||!result.phase)return;
+        if(!selected||selected!==inputBinding||result.id!==id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==selected)return;
         // The exact confirmed original may no longer be in the loaded history
@@ -1077,9 +1077,9 @@ window.Conversation = (() => {
       },
       async retry(original){
         if(posting||captureBusy||!ready||original.binding!==binding||inputBinding!==binding)return;
-        const owned=inputGeneration,observation=++inputObservation;
+        const observation=++inputObservation;
         const result=observeInstructions(await api(gatewayClient().submit(),{...original,client:gatewayClient().client()}),observation);
-        if(owned!==inputGeneration||result.id!==original.id||!result.phase)return;
+        if(result.id!==original.id||!result.phase)return;
         const receipt=draftReceipt(result);
         if(receipt.binding!==original.binding)return;
         hostSurface?.status(result);
@@ -1148,7 +1148,7 @@ window.Conversation = (() => {
       composerNotice(phaseText(value),!!(limitOf(value) || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || toolDeclined(value.routing)) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection','not_submitted'].includes(value.phase) || (!value.phase && !value.routing));
     }
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
-    let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
+    let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputObservation = 0, latestComposerId;
     let telegramNewest=0,telegramLoaded=false,telegramReading=false;
     // A Telegram message says its delivery on itself, beside the phase of its
     // input.
@@ -1234,11 +1234,11 @@ window.Conversation = (() => {
       draft.focus();
     });
     async function showCommands(){
-      const read=++commandRead, owned=inputGeneration, version=focusVersion;
+      const read=++commandRead, version=focusVersion;
       const context=inputReference();
       const topic=context?.source?.startsWith("session:")?context:workspace?.capture()?.reference;
       const query=topic?new URLSearchParams({source:topic.source,revision:topic.revision}):null;
-      const current=()=>read===commandRead && owned===inputGeneration && version===focusVersion;
+      const current=()=>read===commandRead && version===focusVersion;
       commandPanel.hidden=false;
       commandList.textContent="Loading commands…";
       try {
@@ -1317,15 +1317,14 @@ window.Conversation = (() => {
     async function routeInput(card,frozen) {
       if(readOnly || card.routeBusy || inputs.get(card.value.id)!==card)return;
       card.routePending=frozen;card.routeBusy=true;renderRoute(card);
-      const owned=inputGeneration,observation=++inputObservation;
+      const observation=++inputObservation;
       try {
         const result=observeInstructions(await api(`interaction/inputs/${card.value.id}/route`,frozen),observation);
-        if(owned===inputGeneration && inputs.get(card.value.id)===card)inputCard(result,observation);
+        if(inputs.get(card.value.id)===card)inputCard(result,observation);
       } catch(e) {
-        if(owned!==inputGeneration)return;
         card.routeNote.textContent="Selection unconfirmed. Check message status before choosing again.";
         if(e.status===401 || e.status===403)failed(e);
-      } finally {if(owned===inputGeneration){card.routeBusy=false;renderRoute(card);}}
+      } finally {card.routeBusy=false;renderRoute(card);}
     }
     function renderRoute(card) {
       const selected=card.select.value||"";
@@ -1413,12 +1412,12 @@ window.Conversation = (() => {
     }
     async function readTrace(card) {
       if (card.traceBusy) return;
-      const owned=inputGeneration,observation=++inputObservation;
+      const observation=++inputObservation;
       card.traceBusy=true;card.traceRefresh.disabled=true;
       card.traceState.textContent="Reading saved routing evidence…";
       try {
         const value=observeInstructions(await api(gatewayClient().trace(card.value.id)),observation);
-        if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
+        if(inputs.get(card.value.id)!==card)return;
         if(value.id!==card.value.id || value.schema!=="telecodex.conversation-trace/v1")throw new Error("Wrong routing observation");
         const original=node("section");
         original.append(node("h3",value.voice?"Voice transcript":"Original text"),node("p",value.text||"No transcript is confirmed yet.","reply-text"));
@@ -1445,7 +1444,6 @@ window.Conversation = (() => {
         card.traceContent.replaceChildren(...stages);
         card.traceState.textContent=`Saved input: ${value.phase}. Observation only; no message was resent.`;
       } catch(e) {
-        if(owned!==inputGeneration || inputs.get(card.value.id)!==card)return;
         card.traceState.textContent="Routing observation unavailable. Previous evidence is retained; nothing was resent.";
         if([401,403].includes(e.status))failed(e);
       } finally {card.traceBusy=false;card.traceRefresh.disabled=false;}
@@ -1458,15 +1456,14 @@ window.Conversation = (() => {
       if(nextOffset===null || nextOffset===undefined)return;
       const more=node("button","Read more saved text");more.type="button";section.append(more);
       more.addEventListener("click",async()=>{
-        const current=sameView(),offset=nextOffset;more.disabled=true;
+        const offset=nextOffset;more.disabled=true;
         try {
           const value=await api(`interaction/inputs/${encodeURIComponent(card.value.id)}/trace/${encodeURIComponent(source)}?offset=${offset}`);
-          if(!current())return;
           if(value.id!==card.value.id || value.source!==source || value.offset!==offset)throw new Error("Wrong saved text");
           text.textContent+=value.text;nextOffset=value.next_offset;
           card.traceText.set(source,{text:text.textContent,nextOffset});
           more.hidden=nextOffset===null;more.textContent="Read more saved text";
-        }catch(e){if(!current())return;more.textContent="Read unavailable; try again";if([401,403].includes(e.status))failed(e);}
+        }catch(e){more.textContent="Read unavailable; try again";if([401,403].includes(e.status))failed(e);}
         finally{more.disabled=false;}
       });
     }
@@ -1506,8 +1503,8 @@ window.Conversation = (() => {
         const check = node("button", "Check status / read message"); check.type = "button";
         const retry = node("button", "Retry this same message"); retry.type = "button"; retry.hidden = true;
         const actions = node("div", undefined, "reply-actions"); const voiceAgain=node("button","Transcribe again");voiceAgain.type="button";voiceAgain.hidden=true;actions.append(check,retry);const copy=copyButton(async()=>{
-          const selected=card.value,owned=inputGeneration;
-          const valid=()=>inputGeneration===owned && inputs.get(selected.id)===card;
+          const selected=card.value;
+          const valid=()=>inputs.get(selected.id)===card;
           if(!valid())throw Error("Message changed. Try again.");
           if(typeof selected.text==="string")return selected.text;
           return copyParts(async offset=>{
@@ -1524,20 +1521,21 @@ window.Conversation = (() => {
           const references=Array.isArray(card.value.visual)?card.value.visual:[card.value.visual];
           const showLabel=references.length>1?`Show images (${references.length})`:"Show selected image";
           if(!imageView.hidden){imageView.hidden=true;imageView.replaceChildren();imageButton.textContent=showLabel;return;}
-          const current=sameView(),controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),20000);imageButton.disabled=true;imageButton.textContent="Loading images…";
+          const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),20000);imageButton.disabled=true;imageButton.textContent="Loading images…";
           try{
             const views=[];
             for(const [index,ref] of references.entries()){
-              const response=await fetch(`api/interaction/inputs/${encodeURIComponent(card.value.id)}/image?index=${index}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
-              if(!response.ok)throw Object.assign(Error("Image unavailable"),{status:response.status});
-              const bitmap=await createImageBitmap(await response.blob());
-              if(!current()){bitmap.close();return;}
+              const bitmap=await forView(async()=>{
+                const response=await fetch(`api/interaction/inputs/${encodeURIComponent(card.value.id)}/image?index=${index}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
+                if(!response.ok)throw Object.assign(Error("Image unavailable"),{status:response.status});
+                return createImageBitmap(await response.blob());
+              });
               const view=node("canvas");view.className="input-visual";view.width=bitmap.width;view.height=bitmap.height;const context=view.getContext("2d");context.drawImage(bitmap,0,0);bitmap.close();
               if(ref.point){context.strokeStyle="#fff";context.lineWidth=Math.max(3,ref.width/200);context.beginPath();context.arc(ref.point.x,ref.point.y,Math.max(6,ref.width/80),0,2*Math.PI);context.stroke();}
               view.setAttribute("role","img");view.setAttribute("aria-label",`Captured image ${index+1} of ${references.length}.`+(ref.point?` Selected point X ${ref.point.x}, Y ${ref.point.y}.`:" Whole image; no point selected."));views.push(view);
             }
             imageView.replaceChildren(...views);imageView.hidden=false;imageButton.textContent=references.length>1?"Hide images":"Hide selected image";
-          }catch(e){if(!current())return;status.textContent="Selected image unavailable. The message was not resent.";if([401,403].includes(e.status))failed(e);}
+          }catch(e){status.textContent="Selected image unavailable. The message was not resent.";if([401,403].includes(e.status))failed(e);}
           finally{clearTimeout(deadline);imageButton.disabled=false;if(imageView.hidden)imageButton.textContent=showLabel;}
         });
         const trace=node("details",undefined,"routing-trace"),traceSummary=node("summary","Show routing path"),traceState=node("p","","note"),traceContent=node("div"),traceRefresh=node("button","Refresh route");
@@ -1555,15 +1553,14 @@ window.Conversation = (() => {
         card.checkStatus = async () => {
           if(card.checking)return;
           card.checking=true;syncComposerRecovery();
-          const owned = inputGeneration, observation = ++inputObservation;
+          const observation = ++inputObservation;
           check.disabled = true;
           try {
             const result = observeInstructions(await api(gatewayClient().receipt(value.id)),observation);
-            if (owned !== inputGeneration || inputs.get(value.id) !== card) return;
+            if (inputs.get(value.id) !== card) return;
             inputCard(result, observation);
             if(savedWaiting(card.value))status.textContent="Still in queue · waiting for a turn";
           } catch (e) {
-            if (owned !== inputGeneration) return;
             if (observation >= card.observed) status.textContent = phaseText(card.value) + " Status check unavailable.";
             if (e.status === 401 || e.status === 403) failed(e);
           } finally { card.checking=false;check.disabled = false;syncComposerRecovery(); }
@@ -1572,14 +1569,13 @@ window.Conversation = (() => {
         retry.addEventListener("click", async () => {
           const recovery=savedRecovery(card);
           if (readOnly || (card.value.phase && !recovery) || retry.disabled) return;
-          const owned = inputGeneration, observation = ++inputObservation;
+          const observation = ++inputObservation;
           card.retryBusy=true;retry.disabled = true;
           try {
             const result = recovery ? await api(`interaction/inputs/${card.value.id}/retry`,{binding:card.value.binding,instruction:recovery.instruction}) : await api(gatewayClient().submit(), {client:gatewayClient().client(),id:card.value.id,binding:card.value.binding,text:card.value.text,...(card.value.reply?{reply:card.value.reply}:{}),...(card.value.visual?{visual:card.value.visual}:{}),...(card.value.files?.length?{files:card.value.files}:{}),...(card.value.playback?{playback:card.value.playback}:{})});
             observeInstructions(result,observation);
-            if (owned === inputGeneration) inputCard(result, observation);
+            inputCard(result, observation);
           } catch(e) {
-            if (owned !== inputGeneration) return;
             if (recovery)card.retryNeedsCheck=true;
             if (observation >= card.observed) status.textContent = phaseText(card.value) + (recovery?" Recovery unconfirmed. Check saved status before trying again.":" The same message identity was used.");
             if (e.status === 401 || e.status === 403) failed(e);
@@ -1588,14 +1584,13 @@ window.Conversation = (() => {
         actions.append(voiceAgain);
         voiceAgain.addEventListener("click", async () => {
           if (voiceAgain.hidden || card.voiceAgainBusy) return;
-          const owned = inputGeneration, observation = ++inputObservation, again=card.value.voice_again;
+          const observation = ++inputObservation, again=card.value.voice_again;
           card.voiceAgainBusy=true;renderVoiceAgain(card);status.textContent="Asking for a new transcription…";
           try {
             // `asked` is the one on this card. Repeating the request cannot transcribe twice.
             const result=await api(`interaction/inputs/${card.value.id}/voice-again`,{binding:card.voiceEntry,audio_sha256:card.value.voice.audio_sha256,asked:again.asked});
-            if (owned === inputGeneration) {inputCard(observeInstructions(result,observation), observation);status.textContent=phaseText(card.value);}
+            inputCard(observeInstructions(result,observation), observation);status.textContent=phaseText(card.value);
           } catch(e) {
-            if (owned !== inputGeneration) return;
             status.textContent = phaseText(card.value) + (card.value.phase==="preparation_unconfirmed"&&card.value.voice_again?.offered===true?" The request was not confirmed. You can press again: it is not transcribed twice.":"");
             if (e.status === 401 || e.status === 403) failed(e);
           } finally {card.voiceAgainBusy=false;renderVoiceAgain(card);}
@@ -1712,11 +1707,9 @@ window.Conversation = (() => {
       return card;
     }
     async function inputPage(before = 0, direction = "before", remember = true) {
-      const owned = inputGeneration, observation = ++inputObservation;
+      const observation = ++inputObservation;
       const result = await api(gatewayClient().list({before,direction,draft:!!draftState&&before===0&&direction==='before'}));
-      if (owned !== inputGeneration) return;
       if (result.binding !== binding) throw new Error("Conversation changed. Refresh before sending.");
-      if (inputBinding && inputBinding !== result.binding) {resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();}
       inputBinding = result.binding;
       inputEntryBinding = Array.isArray(result.entry_binding)&&result.entry_binding.length===4?result.entry_binding:undefined;
       observeInstructions(result,observation);
@@ -1729,9 +1722,8 @@ window.Conversation = (() => {
       return result;
     }
     async function telegramPage(before=0,direction="before") {
-      const owned=inputGeneration,observation=++inputObservation;
+      const observation=++inputObservation;
       const result=observeInstructions(await api(`interaction/telegram-inputs?before=${before}&direction=${direction}`),observation);
-      if(owned!==inputGeneration)return;
       if(result.binding!==binding || result.schema!=="telecodex.telegram-input-list/v1")throw new Error("Telegram observation binding changed");
       for(const value of result.items)inputCard(value,observation);
       showWritten(written);
@@ -1741,17 +1733,17 @@ window.Conversation = (() => {
     }
     async function refreshTelegram() {
       if(telegramReading || !enabled || !ready || (!standalone && !$("#conversation-sent").open))return;
-      const owned=inputGeneration;telegramReading=true;
+      telegramReading=true;
       try {
         if(!telegramLoaded)await telegramPage();
         else {
           let more=true;
           for(let n=0;n<4 && more;n++){const page=await telegramPage(telegramNewest,"after");more=!!page?.more;if(n===3 && more)refreshAgain=true;}
-          if(owned===inputGeneration)await telegramPage();
+          await telegramPage();
         }
         failures.telegram=false;
-        if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order.";
-      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=owned===inputGeneration&&lost(e);if(e.status===401&&owned===inputGeneration)failed(e);}
+        $("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order.";
+      }catch(e){if(!e.ended)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=lost(e);if(e.status===401)failed(e);}
       finally{telegramReading=false;rereads?.settled();}
     }
     $("#conversation-sent").addEventListener("toggle",()=>refreshTelegram());
@@ -1821,7 +1813,6 @@ window.Conversation = (() => {
         draftState?.attempt(original);
         workspace?.previewSubmission?.(reply,id,text);
         const result=observeInstructions(await api(gatewayClient().submit(),{...original,client:gatewayClient().client()}),observation);
-        if (owned !== inputGeneration) return;
         if(result.id!==id || result.binding!==undefined&&result.binding!==selectedBinding || !result.phase)throw Error('Wrong message receipt');
         hostSurface?.status(result);retainedCorrection(result);
         const confirmed = inputCard(result, observation,selectedBinding);
@@ -1834,7 +1825,7 @@ window.Conversation = (() => {
         if (draft.value === text) draft.value = "";
         inputNotice(confirmed.value);
       } catch (e) {
-        if (owned !== inputGeneration) return;
+        if(e.ended)return;
         if(e.visualReselection){workspace?.settlePreview?.(id,"discarded");draftState?.unsent(id);inputCard({id,phase:"reselection"},observation);composerNotice("Select the image again, then send. This attempt did not submit the message.");return;}
         if(e.notSubmitted!==undefined){workspace?.settlePreview?.(id,"discarded");draftState?.unsent(id);inputCard({id,phase:"not_submitted",refusal:e.notSubmitted},observation);composerNotice(`Not sent. ${e.notSubmitted||"The Gateway refused this message."} Your message is still in the composer.`);return;}
         const retained = inputs.get(id)?.value;
@@ -2483,8 +2474,6 @@ window.Conversation = (() => {
         textObserver?.observe(card.box);
       }
     }
-    // The view of the round of reads: only page() below replaces it on purpose.
-    let roundView=()=>true;
     async function page(cursor, direction, rememberHistory = true) {
       const value = await api(`interaction?${new URLSearchParams({...cursor, direction})}`);
       if (binding && value.binding !== binding) {
@@ -2503,7 +2492,7 @@ window.Conversation = (() => {
       companion?.configure?.(value.expression_pack,value.expression_pack_sha256);
       avatarWorkshop?.bind(value.binding);
       companion?.observe(value.activity);
-      binding = value.binding;roundView=sameView();hostSurface?.bind(binding);timing?.bind(binding);loadPositions();loadSessionMutes();canReportPlayback=value.can_report_playback===true;canReportWordPosition=value.can_report_word_position===true;canLimitCaptureQuestions=value.can_limit_capture_questions===true;canReplyUpdates=value.can_reply_updates===true;
+      binding = value.binding;hostSurface?.bind(binding);timing?.bind(binding);loadPositions();loadSessionMutes();canReportPlayback=value.can_report_playback===true;canReportWordPosition=value.can_report_word_position===true;canLimitCaptureQuestions=value.can_limit_capture_questions===true;canReplyUpdates=value.can_reply_updates===true;
       canBudgets=!readOnly && value.can_view_coordination===true;
       if(budgetView)budgetView.hidden=!canBudgets;
       if(!canBudgets)budgetEpisodes?.replaceChildren();
@@ -2514,7 +2503,7 @@ window.Conversation = (() => {
       else if(value.artifacts?.state==="unavailable")filesConnected=false;
       else {filesConnected=true;fileJobs=value.artifacts?.jobs||[];files.clear();for(const card of cards.values())for(const file of card.source.artifacts||[])files.set(file.id,file);for(const file of value.artifacts?.items||[])files.set(file.id,file);}
       refreshFiles();
-      await goalControls?.observe(value.goal_controls);
+      await forView(()=>goalControls?.observe(value.goal_controls));
       lastVoiceCapabilities=value;openaiConversationAvailable=value.can_openai_conversation===true;
       microphone?.configure(value.can_speak,conversationServices!=='openai'&&(value.previous_can_stream_transcribe??value.can_stream_transcribe),value.streaming_transcription_mode,conversationServices==='openai'&&value.openai_can_stream_transcribe);
       providerNativeEnabled=value.can_converse_native===true&&window.NativeConversation?.supported()===true;
@@ -2546,7 +2535,7 @@ window.Conversation = (() => {
       if(direction==="after")for(const source of sources)if(!["matrix_inbox","matrix_response","matrix_visibility"].includes(source.kind))companion?.reply(source);
       for(const source of [...sources].sort((a,b)=>(Date.parse(a.observed_at)||0)-(Date.parse(b.observed_at)||0))){
         if(active?.source.kind==="integrator_live" && active.source.native_turn===source.native_turn && active.source.native_item===source.native_item)rememberPosition();
-        const reconciled=canSpeakLive && (direction==="after" || liveSpeech?.needsReconcile(source))?await liveSpeech?.reconcile(source,part):undefined;
+        const reconciled=canSpeakLive && (direction==="after" || liveSpeech?.needsReconcile(source))?await forView(()=>liveSpeech?.reconcile(source,part)):undefined;
         if(reconciled?.changed)cancelPreparedMessage(source);
         if(reconciled?.changed && active?.source.kind==="integrator_live" && active.source.native_turn===source.native_turn && active.source.native_item===source.native_item)
           stop("The confirmed response changed. Its updated text remains available.");
@@ -2596,7 +2585,7 @@ window.Conversation = (() => {
     let refreshAgain = false, questionRefreshPending = false, inputRefresh;
     // The page of a conversation has no poller: it reads after a notice. What
     // failed or still waits is read again without one (live.js).
-    const lost=error=>window.InteractionLive?.lost(error)??false;
+    const lost=error=>!error.ended&&(window.InteractionLive?.lost(error)??false);
     const failures={page:false,inputs:false,telegram:false};
     const UNDER_WAY=new Set(["requested",...SENDING,...CLAUDE_UNDER_WAY,...gatewayClient().UNDER_WAY]);
     // A hosted page without a Topic does not read them: nor do they count.
@@ -2619,40 +2608,36 @@ window.Conversation = (() => {
     }});
     // Newer messages push a recording off the page read above: one still being
     // transcribed is read by its id until it settles, a few at a time.
-    async function readPreparing(seen,owned) {
+    async function readPreparing(seen) {
       const waiting=[...inputs.values()].filter(card=>card.value.voice&&card.value.phase==="preparing"&&card.value.origin_kind!=="telegram"&&!card.value.retired&&!seen.has(card.value.id))
         .sort((a,b)=>(a.voiceRead||0)-(b.voiceRead||0)).slice(0,4);
       for(const card of waiting){
         const observation=card.voiceRead=++inputObservation;
         try{
           const result=await api(gatewayClient().receipt(card.value.id));
-          if(owned!==inputGeneration)return;
           inputCard(observeInstructions(result,observation),observation);
-        }catch(error){if(owned!==inputGeneration||[401,403].includes(error.status))throw error;}
+        }catch(error){if(error.ended||[401,403].includes(error.status))throw error;}
       }
     }
     function refreshSavedInputs() {
       if(!binding)return;
       if(inputRefresh)return inputRefresh;
-      const owned=inputGeneration;
       inputRefresh=(async()=>{
         try {
           if(!inputBinding)await inputPage();
           else {
             let more=true;
-            for(let n=0;n<4 && more && owned===inputGeneration;n++){
+            for(let n=0;n<4 && more;n++){
               const result=await inputPage(inputNewest,"after");
-              more=!!result?.more;
+              more=!!result.more;
             }
-            if(owned===inputGeneration){
-              const latest=await inputPage(0,"before",false),seen=new Set((latest?.items||[]).map(value=>value.id));
-              await readPreparing(seen,owned);
-            }
+            const latest=await inputPage(0,"before",false);
+            await readPreparing(new Set((latest.items||[]).map(value=>value.id)));
           }
           failures.inputs=false;
         }catch(error){
-          failures.inputs=owned===inputGeneration&&lost(error);
-          if(owned===inputGeneration && [401,403].includes(error.status))failed(error);
+          failures.inputs=lost(error);
+          if([401,403].includes(error.status))failed(error);
         }
       })().finally(()=>{inputRefresh=undefined;rereads?.settled();});
       return inputRefresh;
@@ -2664,9 +2649,11 @@ window.Conversation = (() => {
         void refreshSavedInputs();
         return;
       }
+      // A reader that keeps its own refusal goes through the door here too, so
+      // that the round ends with its view.
       let saved=refreshSavedInputs();
       drainText();
-      reading = true;roundView=sameView();questionRefreshPending=!readOnly;
+      reading = true;questionRefreshPending=!readOnly;
       $("#conversation-refresh").disabled = true;
       try {
         const previousBinding=binding;
@@ -2691,7 +2678,7 @@ window.Conversation = (() => {
         if(binding!==previousBinding&&readsTopics())void workspace?.refresh(binding);
         // Resolve current questions before starting newly observed speech. Input
         // history, Telegram and inspector reads do not gate useful playback.
-        const questionsCurrent=readOnly || await requestControls.refresh();
+        const questionsCurrent=readOnly || await forView(()=>requestControls.refresh());
         if(!readOnly && questionsCurrent){
           const questions=requestControls.audioSources?.()||[];
           presentState({question:questions.length>0});
@@ -2714,11 +2701,11 @@ window.Conversation = (() => {
             }
           }
         }
-        if(!readOnly){await taskControls?.refresh();await internalControls?.refresh();}
+        if(!readOnly){await forView(()=>taskControls?.refresh());await forView(()=>internalControls?.refresh());}
         await refreshTelegram();
         for(const card of inputs.values())if(card.trace.open)await readTrace(card);
         drainVoice();failures.page=false;
-      } catch (e) { failures.page=lost(e);if(roundView())failed(e); }
+      } catch (e) { failures.page=lost(e);if(!e.ended)failed(e); }
       finally { reading = false; $("#conversation-refresh").disabled = false;
         if(refreshAgain){refreshAgain=false;setTimeout(()=>refresh(true),0);}
         rereads?.settled();
@@ -2870,7 +2857,8 @@ window.Conversation = (() => {
         }
       }
     }
-    async function requestAudio(source,offset,controller,onBufferedPart){
+    const requestAudio=(...request)=>forView(()=>fetchAudio(...request));
+    async function fetchAudio(source,offset,controller,onBufferedPart){
       const deadline=setTimeout(()=>controller.abort(),145000),speechProvider=conversationServices==='openai'?'openai':undefined;
       try{
         const response = await fetch("api/interaction/audio", {method:"POST",credentials:"same-origin",
@@ -3150,7 +3138,7 @@ window.Conversation = (() => {
         else playerStatus();}
     });
     if(standalone&&!readOnly&&microphone)codexVoiceSession=window.CodexConversation?.create({
-      headers,getBinding:()=>binding,
+      forView,headers,getBinding:()=>binding,
       onCaption:text=>voiceMode?.update({caption:text}),
       onItem:value=>{
         if(!value||!value.item||!['user','assistant'].includes(value.item.role)||typeof value.item.text!=='string'||value.item.text.length>16384)return;
@@ -3221,7 +3209,7 @@ window.Conversation = (() => {
         }
         return current;
       }
-      publicLiveSession=window.PublicLiveConversation.create({headers,getBinding:()=>binding,getBackend:()=>voiceChoice==='gpt-live-native'?'native':undefined,
+      publicLiveSession=window.PublicLiveConversation.create({forView,headers,getBinding:()=>binding,getBackend:()=>voiceChoice==='gpt-live-native'?'native':undefined,
         onUsage:value=>{if(value.binding===binding)liveUsage?.observe(value);},
         onCaption:text=>{if(isPublicLive()&&voiceMode?.active)voiceMode.update({caption:text});},
         onItem:value=>{speech=renderPublicTranscript([value],speech);},
@@ -3273,7 +3261,7 @@ window.Conversation = (() => {
       onSuspend:()=>voiceSession?.hold('Microphone paused. Review your recording before speaking again.'),
       onLeave:({returnToText=false}={})=>{
         avatarVoiceAdmissions.clear();
-        const direct=voiceModePrevious?.continuous, owner=binding, observed=inputGeneration,publicVoice=voiceSession===publicLiveSession;
+        const direct=voiceModePrevious?.continuous, observed=inputGeneration,publicVoice=voiceSession===publicLiveSession;
         let held;
         if(direct){held=voiceSession?.hold();microphone.continuousOwner(false);void microphone.reviewContinuous(voiceSession?.originals||[]);captureBusy=false;}
         else held=microphone?.hold();conversationOnly=false;
@@ -3283,7 +3271,7 @@ window.Conversation = (() => {
         if(voiceEngine)voiceEngine.disabled=!!voiceSession?.active;
         if(returnToText&&direct){
           const reconcile=()=>{
-            if(binding===owner&&inputGeneration===observed&&!document.hidden&&!voiceMode?.active){
+            if(inputGeneration===observed&&!document.hidden&&!voiceMode?.active){
               void refresh(true);
               if(publicVoice)void publicLiveSession?.reconcileHistory?.().catch(()=>{});
             }

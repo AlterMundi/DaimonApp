@@ -1,4 +1,5 @@
 // Public Live WebRTC lifecycle/capture races, no provider or device access.
+const door=require('./page_door.js');
 const assert=require('node:assert/strict'),fs=require('node:fs'),crypto=require('node:crypto').webcrypto;
 const source=fs.readFileSync('dashboard/web/openai-live.js','utf8');
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -89,7 +90,7 @@ function fixture({nativeChoice=false,entryReview=false,modeMismatch=false,review
   window,navigator,{hidden:false},crypto,Socket,Peer,class{constructor(){this.paused=true;audios.push(this);}play(){this.paused=false;return Promise.resolve();}pause(){this.paused=true;}},fetch,
   {timeout(ms){const controller=new AbortController();networkClocks.push({ms,controller});return controller.signal;}},
   (run,ms)=>{if(continuous&&ms>470000&&ms<490000)timers.push(run);return setTimeout(run,ms);});
- let recovered=[];const engine=api.create({headers:()=>({'X-Dashboard-CSRF':'action'}),getBinding:()=>selectedBinding||binding,getBackend:()=>selectedBackend,onHistory:value=>historyStates.push(value),
+ let recovered=[];const engine=api.create({forView:door(()=>selectedBinding||binding),headers:()=>({'X-Dashboard-CSRF':'action'}),getBinding:()=>selectedBinding||binding,getBackend:()=>selectedBackend,onHistory:value=>historyStates.push(value),
   onState:value=>{states.push(value);if(throwClosingState&&value.working)throw Error('Synthetic presentation failure during close');},onItem:value=>items.push(value),onCaption:text=>captions.push(text),onHistoryItems:batch=>{historyBatches.push(batch);items.push(...batch);},onUsage:value=>{usage.push(value);if(usageFailure)throw Error('Diagnostic failed');},onRecovery:value=>{recovered=value;}});
  async function start(reconnect=false,options){
   const started=reconnect?engine.reconnect():engine.start(options);await until(()=>peers.at(-1)?.listeners.has('icegatheringstatechange'));

@@ -59,7 +59,7 @@ function boot(readOnly=false,standalone=false,options={}) {
   const originals = new Map(), telegramOriginals = new Map(), nativeRequests = new Map(), humanTasks=new Map(), nativePosts = [],taskPosts=[];
   let losePost = false, offlinePost = false, heldPost, heldInputs, heldRequests, heldStatus, heldRoute, routePhase="accepted", submitPhase = "accepted";
   // options.hold keeps each request that matches unanswered: its end is the test's.
-  const heldRequest=route=>options.hold?.match.test(route)&&new Promise((resolve,reject)=>options.hold.calls.push({resolve,reject}));
+  const heldRequest=route=>options.hold?.match.test(route)&&new Promise((resolve,reject)=>options.hold.calls.push({route,resolve,reject}));
   const api = async (route, body) => {
     const kept=heldRequest(route);if(kept)await kept;
     const whole=/^gateway\/v1\/stream\/(\d+)\/text$/.exec(route);
@@ -1852,6 +1852,48 @@ function boot(readOnly=false,standalone=false,options={}) {
       if(leave)assert.equal(lane.children.length,before,`${name}: what is shown now stays`);
       else assert.equal(lane.children.length,0,`${name}: in its own view the refusal stands`);
       h.ui.stop();
+    }
+    // Nor does a late answer draw: once the view ended, nothing asked before
+    // shows anything, whichever read ends first, until a read of the view after it.
+    const ROUND=/^interaction\?/,ORIGINALS=/^gateway\/v1\/originals/;
+    const begun=async(match,seen=options)=>{
+      options.binding='fixture';options.hold=undefined;const h=boot(false,true,seen),lane=h.nodes.get('#conversation-timeline');
+      h.originals.set(asked.id,{...asked});await h.ui.refresh();assert(lane.children.length>0);
+      h.addReplies(1);const hold=options.hold={match,calls:[]};void h.ui.refresh();await wait();
+      return {h,lane,hold,drawn:()=>lane.children.length+h.nodes.get('#conversation-answers').children.length,
+        of:route=>hold.calls.find(call=>route.test(call.route))};
+    };
+    const back=async({h,lane},name)=>{
+      options.hold=undefined;h.ui.authenticated();await h.ui.refresh(true);await wait();
+      assert(lane.children.some(box=>box.dataset.sourceId==='native:9'),`${name}: the view after it reads again`);h.ui.stop();
+    };
+    for(const status of [401,403,undefined])for(const [first,late] of [[ORIGINALS,ROUND],[ROUND,ORIGINALS]]){
+      const name=`${status||'signed out'}, ${late.source} late`,view=await begun(/./),{h,hold,drawn,of}=view;
+      assert(of(first)&&of(late),name);
+      if(status)of(first).reject(refusal(status));else h.ui.unauthenticated();
+      await wait();assert.equal(drawn(),0,name);
+      const asked=hold.calls.length;of(late).resolve();await wait();
+      assert.equal(drawn(),0,`${name}: nothing is drawn`);assert.equal(hold.calls.length,asked,`${name}: and nothing follows`);
+      if(!status)of(first).resolve();
+      for(const call of hold.calls)call.reject(refusal(503));
+      await wait();assert.equal(drawn(),0,name);await back(view,name);
+    }
+    for(const match of [/^interaction\/foreground/,/^interaction\/telegram-inputs/,/^interaction\/requests/,/^interaction\/tasks/]){
+      const view=await begun(match),{h,hold,drawn}=view;assert(hold.calls.length,String(match));
+      const then=options.hold={match:/./,calls:[]};await signed(h);
+      const said=h.nodes.get('#conversation-state').textContent;hold.calls[0].resolve();await wait();
+      assert.equal(drawn(),0,String(match));assert.equal(then.calls.length,0,`${match}: nothing follows`);
+      assert.equal(h.nodes.get('#conversation-state').textContent,said);await back(view,String(match));
+    }
+    // The change of conversation that the round reads renews it: it goes on, and
+    // what was asked for the one before stays out.
+    {
+      const {h,lane,hold,of}=await begun(/./);options.hold={match:ORIGINALS,calls:[]};options.binding='another';
+      for(const call of hold.calls)if(call!==of(ORIGINALS))call.resolve();
+      await wait();const shown=lane.children.length;assert(lane.children.some(box=>box.dataset.sourceId==='native:9'));
+      assert.match(h.nodes.get('#conversation-state').textContent,/^$|available/);
+      of(ORIGINALS).reject(refusal(401));await wait();assert.equal(lane.children.length,shown,'The round that changed it goes on');
+      options.hold=undefined;h.ui.stop();
     }
     // Scrolled away, a download still ends; and one of another view leaves nothing pending.
     {

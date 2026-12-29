@@ -3,7 +3,7 @@
 // originals and trusted sideband sources; it never commits synthetic turns.
 window.PublicLiveConversation=(()=>{
   const supported=()=>!!(window.RTCPeerConnection&&window.StreamingVoice?.supported()&&window.VoiceInput?.recoveryStore&&window.indexedDB&&navigator.locks?.request);
-  function create({headers,getBinding,getBackend=()=>undefined,onState=()=>{},onItem=()=>{},onHistoryItems=items=>items.forEach(onItem),onCaption=()=>{},onRecovery=()=>{},onHistory=()=>{},onUsage=()=>{}}){
+  function create({forView,headers,getBinding,getBackend=()=>undefined,onState=()=>{},onItem=()=>{},onHistoryItems=items=>items.forEach(onItem),onCaption=()=>{},onRecovery=()=>{},onHistory=()=>{},onUsage=()=>{}}){
     // Keep the existing two-store,20MiB/128-record budget across ALL engines.
     // The historical key/name does not select the provider or replay an input.
     const recovery=window.VoiceInput.recoveryStore('codex_voice'),originals=new Map(),confirmed=new Set(),seals=new Map();
@@ -12,7 +12,7 @@ window.PublicLiveConversation=(()=>{
     let bytes=0,total=0,ordinal=0,parts=[],fragmentParts=[],fragmentBytes=0,segment;
     let durable=Promise.resolve(),uploads=Promise.resolve(),persisting=0,sourceBoundary;
     let captureLocks,releaseMicrophone;
-    let restored,restoring,historyBefore,historyGeneration=0,historyFailed,answeredVisit;
+    let restored,restoring,historyBefore,historyFailed,answeredVisit;
     let replacementReview,voiceContinuation,outputLevel=0,inputLevel=0;
     const inputMeter=window.ConversationVoiceMode?.meter?.(value=>{inputLevel=value;state();});
     const digest=async blob=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))].map(v=>v.toString(16).padStart(2,'0')).join('');
@@ -502,14 +502,14 @@ window.PublicLiveConversation=(()=>{
       }catch(error){if(owned===epoch&&!closing)await hold(error.name==='NotAllowedError'?'Microphone access was denied.':'Voice paused. Your original audio is kept.','activation_failed');return false;}
     }
     async function reconcileHistory(){
-      const selected=binding,ended=answeredVisit,generation=historyGeneration;
-      const current=()=>ended&&visit===ended&&getBinding()===selected&&historyGeneration===generation&&!active&&!starting&&!closing;
+      const selected=binding,ended=answeredVisit;
+      const current=()=>ended&&visit===ended&&answeredVisit===ended&&getBinding()===selected&&!active&&!starting&&!closing;
       if(!current())return;
       if(restoring)try{await restoring;}catch{/* A fresh read can recover the exact ended visit. */}
       if(current())await restoreHistory(false,true,ended);
     }
     async function restoreHistory(older=false,explicit=false,exactVisit){
-      const selected=getBinding(),generation=historyGeneration;
+      const selected=getBinding();
       const failed=historyFailed?.binding===selected;
       if(explicit&&!older&&!exactVisit&&failed)exactVisit=historyFailed.visit;
       if(failed&&!explicit||!older&&!exactVisit&&restored===selected&&!failed)return;
@@ -517,16 +517,15 @@ window.PublicLiveConversation=(()=>{
       if(older&&(!historyBefore||restored!==selected))return;
       const cursor=older?historyBefore:undefined;
       const ended=()=>visit===exactVisit&&answeredVisit===exactVisit&&!active&&!starting&&!closing;
-      const sameBinding=()=>getBinding()===selected&&historyGeneration===generation;
-      const current=()=>sameBinding()&&(!exactVisit||ended());
+      const current=()=>!exactVisit||ended();
       if(exactVisit&&!current())return;
       const deadline=exactVisit?AbortSignal.timeout(15000):undefined;
-      const read=async path=>{
+      const read=path=>forView(async()=>{
         const response=await fetch(new URL('api/interaction/voice/gpt-live/visits'+path,window.location.href),{
           headers:{...headers(),'x-voice-binding':selected},signal:deadline||AbortSignal.timeout(15000)});
-        if(!response.ok||!current())throw Error('Voice history unavailable');
+        if(!response.ok)throw Error('Voice history unavailable');
         const value=await response.json();if(!current())throw Error('Voice history changed');return value;
-      };
+      });
       onHistory({loading:true,more:!!historyBefore});
       restoring=(async()=>{
         // Local recording recovery must not delay the saved transcript.
@@ -574,15 +573,15 @@ window.PublicLiveConversation=(()=>{
       })();
       try{return await restoring;}
       catch(error){
-        if(current()){
+        if(!error.ended&&current()){
           historyFailed={binding:selected,visit:exactVisit};
           onHistory({loading:false,more:!!historyBefore,error:true,older});
-        }else if(sameBinding())onHistory({loading:false,more:!!historyBefore});
+        }else if(!error.ended)onHistory({loading:false,more:!!historyBefore});
         throw error;
       }
       finally{restoring=undefined;}
     }
-    return {start,hold,reconnect:()=>start({continuation:true}),restoreHistory,reconcileHistory,resetHistory:()=>{historyGeneration++;restored=historyBefore=historyFailed=answeredVisit=undefined;onHistory({loading:false,more:false});},
+    return {start,hold,reconnect:()=>start({continuation:true}),restoreHistory,reconcileHistory,resetHistory:()=>{restored=historyBefore=historyFailed=answeredVisit=undefined;onHistory({loading:false,more:false});},
       retry:async value=>{
         if(value.native_fragment||value.downloadOnly)throw Error('Download the retained audio fragment for review');
         return withLock(value.voice_visit,()=>upload(value));
