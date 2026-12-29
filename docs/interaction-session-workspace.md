@@ -172,6 +172,11 @@ audience in either mode.
   `QUALIFICATION_OUTPUT` to a new absolute directory. Its one server/browser
   close at completion; screenshots/report are limited to 4 MiB. No providers,
   private production transcripts, actual microphone or physical hearing claim.
+- `tests/conversation_lost_access_browser.js`: the whole web page in Chromium
+  when its access is lost. The page ends: it is emptied and loads again by its
+  usual entrance, nothing asked before is read on or drawn, and the draft, the
+  unconfirmed message and the stored recording come back. A 403 of the session
+  list alone closes only that panel. `DASHBOARD_WEB` selects the assets.
 - `tests/side_rail_layout_browser.js`: the standalone conversation's side-rail
   layout (layout study alternative 3, "Riel lateral") in Chromium with the
   shipped assets and synthetic fixtures at 390x844, 1366x736, 2560x1440 and

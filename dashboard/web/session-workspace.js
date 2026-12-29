@@ -20,7 +20,7 @@
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
-  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},files=()=>{},copyButton,onReady=()=>{},onEntry=()=>{},onRead=()=>{},listen={},stream=window.IntegratorStream?.create({api})}){
+  function mount({timeline,api,toolbarHost,noticeHost,hosted=false,portableDeliveryText=()=>undefined,daimonName='Daimon',onTarget=()=>{},focusComposer=()=>{},onReply=()=>{},audio=()=>({}),onAudio=()=>{},files=()=>{},copyButton,onReady=()=>{},onEntry=()=>{},onRead=()=>{},denied=()=>false,listen={},stream=window.IntegratorStream?.create({api})}){
     if(!timeline?.parentNode)return;
     const shell=el('section',undefined,'session-workspace'),toolbar=el('div',undefined,'session-workspace-toolbar');
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
@@ -379,7 +379,7 @@
       }catch(error){
         if(owned!==epoch)return;
         if(error.status===403||error.status===401){
-          revoke();
+          revoke(error);
         }else {observeStatusFailure();listFailed=lost(error);}
       }finally{if(owned===epoch){loading=false;tell();}}
     }
@@ -428,8 +428,10 @@
           next?.id===item.id&&next.offset===offset?next:null;
       }};
     }
-    function revoke(){
-      clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;resetStream();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
+    // A 403 can be of this panel only: it closes, also for the list being read.
+    function revoke(error){
+      if(error.status===401&&denied(error))return;
+      epoch++;loading=false;clearStatusFailure();retryStatus.hidden=true;allowed=false;complete=false;resetStream();entryTold=undefined;entryItems=[];listFailed=historyFailed=false;onEntry([]);inventory.clear();rows.clear();list.replaceChildren();clearHistory();view.hidden=true;timeline.hidden=false;
       shell.hidden=false;rail.hidden=true;toolbar.hidden=hosted||!selected();
       status.textContent=selected()?'Session workspace access is unavailable. Return the input to the conversation, or restore access.':'';
       onReady(false);
@@ -565,7 +567,7 @@
             const ack=(Array.isArray(page.handoff_acknowledgements)?page.handoff_acknowledgements:[])
               .find(value=>typeof value?.id==='string'&&value.id.endsWith(':'+item.publication)&&resultId(value.reply?.revision));
             if(ack)onReply(copy(ack.reply),label);else historyStatus.textContent='This request question no longer takes a reply.';
-          }catch(error){if(current()){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This request question could not be read. Select the session again.';}}
+          }catch(error){if(current()){if(error.status===401||error.status===403)revoke(error);else historyStatus.textContent='This request question could not be read. Select the session again.';}}
         });
         reply.dataset.handoffReply="true";box.append(reply);
       }
@@ -587,13 +589,13 @@
             if(!owner.source&&item.spoken){
               // The new core's own event has this reply: its digest says which text is heard.
               let revision;
-              try{revision=await resultRevisionOf(cut?await cut.read():item.text);}catch(error){if(current()&&(error.status===401||error.status===403)){revoke();return;}}
+              try{revision=await resultRevisionOf(cut?await cut.read():item.text);}catch(error){if(current()&&(error.status===401||error.status===403)){revoke(error);return;}}
               if(!current()||!canListen())return;
               if(!resultId(revision)){historyStatus.textContent='This reply cannot be heard here yet. Try again.';return;}
               owner.source={id:item.id,revision,kind:'session_message',label:title};
             }else if(!owner.source){
               let found;
-              try{found=await resolveStreamItem(item);}catch(error){if(current()&&(error.status===401||error.status===403)){revoke();return;}}
+              try{found=await resolveStreamItem(item);}catch(error){if(current()&&(error.status===401||error.status===403)){revoke(error);return;}}
               if(!current())return;
               if(!Number.isSafeInteger(found?.position)||!/^[a-f0-9]{32}$/.test(found?.id||'')){
                 historyStatus.textContent='This reply cannot be heard here yet. Select the session again.';return;}
@@ -644,7 +646,7 @@
             if(owned!==historyEpoch)return;
             const next=result.items?.[0];if(!next||next.id!==part.id||next.offset!==offset)throw Error('Message changed');
             sourceText+=next.text;renderText();offset=next.next;more.hidden=!next.more;if(copied)copied.hidden=!more.hidden;if(!item.stream)trimHistory(false,box);
-          }catch(error){if(current()){if(error.status===401||error.status===403)revoke();else historyStatus.textContent='This message could not be read. Select the session again.';}}
+          }catch(error){if(current()){if(error.status===401||error.status===403)revoke(error);else historyStatus.textContent='This message could not be read. Select the session again.';}}
           finally{if(owned===historyEpoch)more.disabled=false;}
         });box.append(more);
       }
@@ -920,7 +922,7 @@
         onReady(true);
       }catch(error){
         if(owned===historyEpoch){
-          if(error.status===401||error.status===403)revoke();
+          if(error.status===401||error.status===403)revoke(error);
           else {
             if(error.status===409)clearHistory();
             if(error.status===409&&!recovered)return history(undefined,true);

@@ -31,7 +31,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       addEventListener(name, fn) { this.handlers[name] = fn; },
       append(...children) { this.appendCalls=(this.appendCalls||0)+1;for(const child of children){if(child.parentNode&&child.parentNode!==this)child.remove();child.parentNode=this;const at=this.children.indexOf(child);if(at>=0)this.children.splice(at,1);this.children.push(child);} },
       prepend(...children) {for(const child of [...children].reverse())this.insertBefore(child,this.children[0]);},
-      replaceChildren(...children) { this.children = children; },
+      replaceChildren(...children) { for(const child of this.children)if(child?.parentNode===this)child.parentNode=undefined;this.children=[];this.append(...children); },
       insertBefore(child, before) {
         if(child.parentNode&&child.parentNode!==this)child.remove();child.parentNode=this;
         const previous = this.children.indexOf(child);
@@ -1823,20 +1823,19 @@ function boot(readOnly=false,standalone=false,options={}) {
     // says nothing to a later one, also of the same conversation (A, B, A).
     const wait=async()=>{for(let n=0;n<40;n++)await new Promise(setImmediate);};
     const away=async h=>{options.binding='another';await h.ui.refresh();options.binding='fixture';await h.ui.refresh();};
-    const signed=async h=>{h.ui.unauthenticated();h.ui.authenticated();};
     const many=Array.from({length:60},(_,n)=>({id:`stream:${100+n}`,seq:100+n,role:'assistant',text:`Later ${n}`,timestamp:at(5)}));
     const plan=h=>deep(h.nodes.get('#conversation-timeline').children.find(box=>box.dataset.event==='stream:7'),node=>node.className==='artifact-file')[0].children[0].handlers.click();
     const asked={id:'11111111-1111-4111-8111-111111111111',binding:'fixture',text:'Complete original',longTrace:true,sequence:1,phase:'accepted',visual:{width:1,height:1}};
     const card=h=>h.nodes.get('#conversation-inputs').children[0];
     const reads=[
-      ['a file',/^api\/gateway\/v1\/stream\/7\/files/,plan,[away,signed]],
+      ['a file',/^api\/gateway\/v1\/stream\/7\/files/,plan,[away]],
       ['a file whose message left the page',/^api\/gateway\/v1\/stream\/7\/files/,plan,[async()=>options.workspace.hooks.onEntry([...items,...many])]],
-      ['the voice history',/^interaction\/foreground/,async h=>{void h.ui.refresh();},[away,signed]],
-      ['Telegram',/^interaction\/telegram-inputs/,async h=>{void h.ui.refresh();},[signed]],
-      ['the round',/^interaction\?/,async h=>{void h.ui.refresh();},[signed]],
-      ['a selected image',/^api\/interaction\/inputs\/.*\/image/,h=>card(h).children[4].handlers.click(),[away,signed],false],
+      ['the voice history',/^interaction\/foreground/,async h=>{void h.ui.refresh();},[away]],
+      ['Telegram',/^interaction\/telegram-inputs/,async h=>{void h.ui.refresh();},[]],
+      ['the round',/^interaction\?/,async h=>{void h.ui.refresh();},[]],
+      ['a selected image',/^api\/interaction\/inputs\/.*\/image/,h=>card(h).children[4].handlers.click(),[away],false],
       ['a saved text',/\/trace\/original\?/,async h=>{const path=card(h).children[6];path.open=true;await path.children[3].handlers.click();
-        void path.children[2].children[0].children[2].handlers.click();},[away,signed],false]];
+        void path.children[2].children[0].children[2].handlers.click();},[away],false]];
     for(const [name,match,press,leaves,standalone=true] of reads)for(const leave of [...leaves,null]){
       options.binding='fixture';options.hold=undefined;const h=boot(false,standalone,options);
       if(!standalone)h.originals.set(asked.id,{...asked});
@@ -1845,7 +1844,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       const hold=options.hold={match,calls:[]};void press(h);await wait();assert.equal(hold.calls.length,1,name);
       options.hold=undefined;const [old]=hold.calls;
       if(leave){await leave(h);await wait();}
-      if(standalone&&!name.includes('left'))options.workspace.hooks.onEntry(items);else if(leave===signed)await h.ui.refresh();
+      if(standalone&&!name.includes('left'))options.workspace.hooks.onEntry(items);
       const before=lane.children.length;assert(before>0,name);
       if(match.source.startsWith('^api'))old.resolve(new Response('{}',{status:401}));else old.reject(refusal(401));
       await wait();

@@ -9,6 +9,7 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async () => ({state:"not_configured", csrf:"fixture-csrf",attention:{schema:"telecodex.alert-attention/v1",level:"unknown",count:0,symbol:"⚪"}})}), mode=false, shared=false) {
   const monitor=mode===true, standalone=mode==='conversation', device=monitor||standalone;
   const nodes = new Map(), requests = [], timers = new Map();
+  let emptied=0,reloads=0;
   let nextTimer = 0, monitorHeaders, signIns=0, unauthorized;
   const saved = new Map();
   const element = () => ({
@@ -19,7 +20,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
     close() {}, showModal() {}, querySelectorAll() { return []; },
   });
   const document = {
-    hidden: true,
+    hidden: true, body: { replaceChildren() { emptied++; } },
     documentElement: { dataset: shared?{sharedAuth:'true'}:{} },
     querySelector(selector) {
       if (!nodes.has(selector)) nodes.set(selector, element());
@@ -35,7 +36,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
       DaimonHomeAccess:{createClient(){return {async signIn(){signIns++;return {status:'redirecting'};}};}},
       ...(device?{Conversation:{mount(options){monitorHeaders=options.headers;unauthorized=options.onUnauthorized;options.modeChanged(true,true);return {authenticated(){},refresh:async()=>{}};}}}:{}) },
     sessionStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)},
-    URL, location:{href:"https://fixture.invalid/sessions/"+(device?"?view="+(monitor?"monitor":"conversation"):""),origin:"https://fixture.invalid",pathname:"/sessions/"},
+    URL, location:{href:"https://fixture.invalid/sessions/"+(device?"?view="+(monitor?"monitor":"conversation"):""),origin:"https://fixture.invalid",pathname:"/sessions/",reload(){reloads++;}},
     AbortController,
     AbortSignal,
     crypto: { randomUUID: () => "synthetic-action-nonce" },
@@ -60,7 +61,7 @@ function boot(fetchImpl, alertsImpl = () => Promise.resolve({ok:true, json:async
     clearInterval() {},
   });
   vm.runInContext(source, context);
-  return { context, nodes, requests, timers, headers:()=>monitorHeaders(), saved, signIns:()=>signIns, expire:()=>unauthorized({status:401}) };
+  return { context, nodes, requests, timers, headers:()=>monitorHeaders(), saved, signIns:()=>signIns, expire:(status=401,shown=true)=>unauthorized({status},shown), ended:()=>[emptied,reloads] };
 }
 
 const fixtureToken = "f".repeat(43);
@@ -136,8 +137,8 @@ const hung = (options) => new Promise((resolve, reject) => {
   const staleAlert=boot(()=>staleAccessDenied?Promise.resolve({ok:false,status:401,json:async()=>({})}):alertAccess(),()=>new Promise(resolve=>finishOld=resolve),'conversation',true);
   await settle();staleAccessDenied=true;staleAlert.expire();
   finishOld({ok:true,json:async()=>alertSnapshot});await settle();await settle();
-  assert.equal(staleAlert.nodes.get('#conversation-alerts-toggle').hidden,true,'A delayed response cannot restore a cleared alert view after sign-in expiry');
-  assert.equal(staleAlert.nodes.get('#incidents').children.length,0);
+  assert.deepEqual(staleAlert.ended(),[1,1]);
+  assert(!JSON.stringify(staleAlert.nodes.get('#incidents')?.children.map(n=>n.textContent)||[]).includes(alertSnapshot.incidents?.[0]?.title||'Synthetic'),'A delayed response shows no alert after the access ended');
   // A previously authorized Sessions action cannot repaint the Conversation list.
   let finishAck;
   const lateAck=boot((route)=>route==='api/session'?ok():route==='api/alerts/acknowledge'
@@ -161,10 +162,15 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(shared.saved.size,0,'Shared auth must not copy its session into JS storage');
   assert.equal(shared.signIns(),0,'A remembered session reconnects without another login');
   assert.equal(shared.headers().Authorization,undefined);
-  shared.expire();
-  assert.equal(shared.nodes.get('#feedback').children[0].textContent,'Sign in again to reconnect.');
-  assert.equal(shared.nodes.get('#feedback').children[1].textContent,'Sign in');
-  assert.equal(shared.signIns(),0,'Expiry exposes login without replaying work or silently starting another ceremony');
+  // Lost access ends the page: emptied and loaded again once, and nothing is asked meanwhile.
+  shared.expire(403,false);assert.deepEqual(shared.ended(),[0,0],'Refused before it showed anything: it would load for ever');
+  let late;shared.context.fetch=()=>new Promise(resolve=>{late=resolve;});
+  const pending=vm.runInContext("api('interaction/tasks')",shared.context);
+  shared.expire();shared.expire(403);assert.deepEqual(shared.ended(),[1,1]);
+  late({ok:true,json:async()=>({items:['late']})});await assert.rejects(pending,/ended/);
+  shared.context.fetch=()=>assert.fail('Nothing is read after the end');
+  assert.throws(()=>shared.headers(),/ended/);
+  for(const read of ["api('interaction/tasks')","sharedAccess()"])await assert.rejects(vm.runInContext(read,shared.context),/ended/);
   for(const status of [401,403,503]){
     const denied=boot(()=>Promise.resolve({ok:false,status,json:async()=>({})}),undefined,'conversation',true);
     await settle();

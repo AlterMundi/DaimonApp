@@ -15,7 +15,7 @@ class Element{
   getBoundingClientRect(){return {top:0,bottom:0};}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows,lang,onEntry,onRead,files,copyButton}={}){
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows,lang,onEntry,onRead,files,copyButton,denied}={}){
   const document={createElement:tag=>new Element(tag)},window={navigator:lang?{language:lang}:undefined,localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
   let observer;
   window.IntersectionObserver=class{
@@ -27,13 +27,14 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   const reference=(n,revision='a')=>({source:`session:${n}`,revision:revision.repeat(64)});
   const observedAt=Date.now()/1000;
   const row=(id,title,n)=>({id,title,audio_key:`100:${n}`,destination:reference(n),latest_reply:{...reference(n),source:`session:${n}/42`},fresh:true,execution:'idle',goal_state:'absent',last_activity_at:observedAt});
-  let pendingItems, completedItems, acknowledgementItems, consoleReplies, unconfirmedItems, sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,resultRevision,now=Date.now();
+  let heldList, pendingItems, completedItems, acknowledgementItems, consoleReplies, unconfirmedItems, sessions=[row('b','Busy work',7),row('a','Earlier work',8),{...row('entry','Conversation',1),is_entry:true,destination:null,latest_reply:null}],deny=false,held,truncated=false,failHistory=false,failWorkspace=false,historyFailures=[],scanPage=false,resultRevision,now=Date.now();
   const timers=new Map();let timerId=0;const noticePanel=noticeHost?new Element('aside'):undefined;if(noticePanel)root.append(noticePanel);
   const reads=[],targets=[],replies=[],focuses=[],audioCalls=[],mutes=new Set(),solos=new Set();
   async function api(route){
     reads.push(route);
     if(deny)throw Object.assign(Error('No workspace'),{status:403});
     if(route==='interaction/sessions'&&failWorkspace)throw Object.assign(Error('Synthetic metadata outage'),{status:503});
+    if(route==='interaction/sessions'&&heldList){const list=heldList;heldList=undefined;await list;}
     if(route==='interaction/sessions')return {schema:'daimon.session-workspace/v1',sessions,truncated,default_filter:defaultFilter};
     // The integrator stream (stream.events) when a fixture serves it; an
     // older Gateway without it is the session-view fallback below.
@@ -50,7 +51,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   if(sessionRows)sessions=sessionRows(row);
   vm.runInNewContext(fs.readFileSync('dashboard/web/live.js','utf8'),{window,document,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
   vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,crypto:globalThis.crypto,TextEncoder,Uint8Array,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
-  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,onEntry,onRead,files,copyButton,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
+  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,onEntry,onRead,files,copyButton,denied,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
     audio:row=>({muted:mutes.has(row.id),solo:solos.has(row.id),filtered:mutes.size+solos.size>0}),
     onAudio:(action,row)=>{audioCalls.push([action,row?.id]);if(action==='mute'){if(mutes.has(row.id))mutes.delete(row.id);else mutes.add(row.id);}if(action==='solo'){if(solos.has(row.id))solos.delete(row.id);else solos.add(row.id);}if(action==='reset'){mutes.clear();solos.clear();}control.syncAudio();}});
   const all=()=>{const result=[];const visit=n=>{result.push(n);n.children.forEach(visit);};visit(root);return result;};
@@ -63,6 +64,7 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
     showResult(visible=true){observer.callback([...observer.nodes].map(target=>({
       target,isIntersecting:visible,intersectionRatio:visible?1:0
     })));},
+    holdList(){let release;heldList=new Promise(resolve=>{release=resolve;});return release;},
     holdHistory(){let release;held=new Promise(resolve=>{release=resolve;});return release;}};
 }
 // The rendered order of one selected topic for a session-view payload, as
@@ -567,6 +569,18 @@ if(require.main===module)(async()=>{
     assert(log.children.some(box=>box.textContent.includes('Retained answer')),'Loaded history stays visible');
     const histStatus=statesView.all().find(n=>n.className==='session-history-status');
     assert(!histStatus.textContent.includes('Conversation unavailable'),histStatus.textContent);
+  }
+  // Refused while a list is being read: with a 403 only this panel closes, and the
+  // old list opens nothing; a 401 is of the whole page, which ends itself.
+  for(const [status,ends] of [[403,false],[401,false],[401,true]]){
+    const asked=[],view=boot({denied:error=>{asked.push(error.status);return ends;}});
+    await view.control.refresh('binding');const release=view.holdList(),list=view.control.refresh('binding');
+    view.failHistory(status);view.byText('Busy work').click();await tick();await tick();
+    assert.deepEqual(asked,status===401?[401]:[]);if(ends)continue;
+    const reads=view.reads.length;assert.equal(view.rows().length,0);
+    release();await list;await tick();
+    assert.equal(view.rows().length,0,'An old list does not open the closed panel');
+    assert.equal(view.control.canSend(),false);assert.equal(view.reads.length,reads);
   }
   console.log('Session workspace: exact reply, pin/expand/Back, stale generation, late history, technical view, audio and grant loss passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

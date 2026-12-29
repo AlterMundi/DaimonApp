@@ -96,14 +96,6 @@ window.Conversation = (() => {
     const imageFile=file=>(/\.(png|jpe?g|webp)$/i.test(file.name||"")||/^image\/(png|jpeg|webp)$/.test(file.media_type||""))&&file.bytes>0&&file.bytes<=8*1024*1024;
     function closeFilePreview(id){const value=filePreviews.get(id);if(value)URL.revokeObjectURL(value.url);filePreviews.delete(id);}
     const previewRoom=file=>filePreviews.size<4&&[...filePreviews.values()].reduce((n,v)=>n+v.bytes,0)+file.bytes<=16*1024*1024;
-    // Whether the view that is there now is the one that was when this was asked,
-    // and still draws that message. Whatever is read for a view asks this before
-    // it changes or closes the page: one that ends later is of another view,
-    // also when the same conversation is there again.
-    function sameView(box){
-      const owned=binding,generation=inputGeneration;
-      return ()=>binding===owned&&inputGeneration===generation&&(!box||!!box.parentNode);
-    }
     const fileCredential=()=>JSON.stringify(Object.entries(headers()).filter(([key])=>key.toLowerCase()==="authorization"));
     function clearFiles(){for(const work of fileDownloads.values())work.abort();fileDownloads.clear();for(const id of filePreviews.keys())closeFilePreview(id);files.clear();fileStatus.clear();fileJobs=[];canFiles=canStreamFiles=false;}
     function renderFiles(card){
@@ -155,7 +147,7 @@ window.Conversation = (() => {
       if(preview&&(!imageFile(file)||!previewRoom(file)))return;
       if(!fileAllowed(file) || fileDownloads.has(file.id) || fileDownloads.size>=2 || !file.available)return;
       if(!(file.path?/^stream:[0-9]+:[a-f0-9]{64}$/:/^[a-f0-9-]{36}$/).test(file.id) || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.bytes) || file.bytes<0 || file.bytes>256*1024*1024)return;
-      const controller=new AbortController(),credential=fileCredential(),drawn=sameView(box),deadline=setTimeout(()=>controller.abort(),120000);
+      const controller=new AbortController(),credential=fileCredential(),deadline=setTimeout(()=>controller.abort(),120000);
       fileDownloads.set(file.id,controller);fileStatus.set(file.id,"Downloading…");refreshFiles();
       try{
         const response=await fetch(`api/${file.path||`interaction/artifacts/${encodeURIComponent(file.id)}`}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
@@ -176,7 +168,7 @@ window.Conversation = (() => {
         }
         const url=URL.createObjectURL(blob),link=node("a");link.href=url;link.download=file.name;link.hidden=true;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
         fileStatus.set(file.id,"Download ready");
-      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401&&drawn())failed(error);}}
+      }catch(error){if(fileDownloads.get(file.id)===controller && fileCredential()===credential){fileStatus.set(file.id,error.name==="AbortError"?"Download stopped. You can try again.":error.message||"File unavailable.");if(error.status===401&&box.parentNode)failed(error);}}
       finally{clearTimeout(deadline);if(fileDownloads.get(file.id)===controller)fileDownloads.delete(file.id);refreshFiles();}
     }
     let voiceEnabled=false,voiceSuspended=false,captureBusy=false,voiceBusy=false,voiceContext,voiceMode,conversationOnly=false,voiceModePrevious,voiceSession,continuousEnabled=false,nativeEnabled=false,nativeVoiceSession,legacyVoiceSession;
@@ -559,12 +551,12 @@ window.Conversation = (() => {
         window.ReplyListen.apply(button,held.source?listenState(held.source):"listen",text=>`${text} answer`);
       }
     }
-    function writtenListen(box,item,whole,current){
+    function writtenListen(box,item,whole){
       const held={},button=window.ReplyListen.create({label:text=>`${text} answer`,onClick:async()=>{
         if(!canListen||readOnly)return;
         try{held.source??={id:item.id,revision:await textDigest(await whole()),kind:"session_message",label:"Conversation",audio_scope:"conversation"};}
-        catch(error){if(!current())return;if(error.status===401)failed(error);else box.children[2].textContent="This answer cannot be heard here yet. Try again.";return;}
-        if(!current()||!canListen||readOnly)return;
+        catch(error){if(!box.parentNode)return;if(error.status===401)failed(error);else box.children[2].textContent="This answer cannot be heard here yet. Try again.";return;}
+        if(!box.parentNode||!canListen||readOnly)return;
         return listenSource(held.source);
       }});
       held.button=button;button.hidden=!canListen||readOnly;writtenSources.set(item.id,held);
@@ -589,13 +581,11 @@ window.Conversation = (() => {
           if(!box){
             box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
             const body=node("div",undefined,"reply-text"),actions=node("div",undefined,"reply-actions"),time=node("time",undefined,"message-time");
-            const current=sameView(box);
-            const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
+            const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current:()=>!!box.parentNode,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
             const whole=async()=>cut?cut.read():item.text;
-            const copied=async()=>{const text=await whole();if(!current())throw Error("This conversation changed. Copy the message again.");return text;};
             setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp);
-            if(item.text)actions.append(copyButton(copied));
-            if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole,current));
+            if(item.text)actions.append(copyButton(whole));
+            if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole));
             box.append(node("h3",item.role==="user"?"You":"Conversation"),body,node("p","","reply-status"),actions);
             if(cut)box.append(cut.note,cut.more);
             if(item.files)showStreamFiles(box,item);
@@ -760,14 +750,14 @@ window.Conversation = (() => {
       const observed=new Date((card.original||shown).observed_at*1000).toISOString();messageTime(card.time,observed);placeInTimeline(card.box,'foreground:'+key,observed);
     }
     async function foregroundHistory(){
-      if(foregroundReading?.())return;
-      const current=foregroundReading=sameView();
+      if(foregroundReading)return;
+      const read=foregroundReading={};
       try{
         const value=await api("interaction/foreground?before=0");
-        if(!current())return;
+        if(foregroundReading!==read)return;
         for(const item of value.items)foregroundCard(item);
-      }catch(error){if(!current())return;if(error.status===401||error.status===403)failed(error);}
-      finally{if(foregroundReading===current)foregroundReading=undefined;}
+      }catch(error){if(foregroundReading===read&&(error.status===401||error.status===403))failed(error);}
+      finally{if(foregroundReading===read)foregroundReading=undefined;}
     }
     function copyButton(read){
       const button=node("button","Copy");button.type="button";button.className="message-copy";
@@ -1276,7 +1266,7 @@ window.Conversation = (() => {
       draft.focus?.();compose.scrollIntoView?.({block:"nearest"});
     }
     let rereads;
-    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,onRead:()=>rereads?.settled(),portableDeliveryText,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
+    const workspace=standalone&&!readOnly?window.SessionWorkspace?.mount({timeline,api,denied:failed,onRead:()=>rereads?.settled(),portableDeliveryText,hosted:!!hostSurface,toolbarHost:$("#conversation-compose-bar"),noticeHost:$("#conversation-compose-notices .composer-notice-panel"),daimonName:$("#conversation-daimon")?.textContent,
       onTarget:()=>{clearFocus();syncTitleControls();syncWorkspaceAudio();syncRuntimeSummary();},
       focusComposer:()=>draft.focus?.({preventScroll:true}),onReply:selectFocus,
       audio:row=>{const key=workspaceAudioKey(row);return {muted:mutedSessions.has(key),solo:soloSessions.has(key),filtered:mutedSessions.size>0||soloSessions.size>0};},
@@ -1403,7 +1393,7 @@ window.Conversation = (() => {
       codexVoiceSession?.resetHistory?.();
       publicLiveSession?.resetHistory?.();
       clearFiles();
-      foregroundCards.clear();written=[];writtenBoxes.clear();writtenSources.clear();streamFiles.clear();
+      foregroundReading=undefined;foregroundCards.clear();written=[];writtenBoxes.clear();writtenSources.clear();streamFiles.clear();
       inputGeneration++; inputs.clear(); instructions.clear(); inputNewest = 0; inputBinding = inputEntryBinding = undefined;
       latestComposerId = undefined;syncComposerRecovery(); composerNotice("",false);clearFocus();routingChoices=[];
       telegramNewest=0;telegramLoaded=false;
@@ -1458,15 +1448,15 @@ window.Conversation = (() => {
       if(nextOffset===null || nextOffset===undefined)return;
       const more=node("button","Read more saved text");more.type="button";section.append(more);
       more.addEventListener("click",async()=>{
-        const current=sameView(),offset=nextOffset;more.disabled=true;
+        const offset=nextOffset;more.disabled=true;
         try {
           const value=await api(`interaction/inputs/${encodeURIComponent(card.value.id)}/trace/${encodeURIComponent(source)}?offset=${offset}`);
-          if(!current())return;
+          if(!card.box.parentNode)return;
           if(value.id!==card.value.id || value.source!==source || value.offset!==offset)throw new Error("Wrong saved text");
           text.textContent+=value.text;nextOffset=value.next_offset;
           card.traceText.set(source,{text:text.textContent,nextOffset});
           more.hidden=nextOffset===null;more.textContent="Read more saved text";
-        }catch(e){if(!current())return;more.textContent="Read unavailable; try again";if([401,403].includes(e.status))failed(e);}
+        }catch(e){if(!card.box.parentNode)return;more.textContent="Read unavailable; try again";if([401,403].includes(e.status))failed(e);}
         finally{more.disabled=false;}
       });
     }
@@ -1524,20 +1514,20 @@ window.Conversation = (() => {
           const references=Array.isArray(card.value.visual)?card.value.visual:[card.value.visual];
           const showLabel=references.length>1?`Show images (${references.length})`:"Show selected image";
           if(!imageView.hidden){imageView.hidden=true;imageView.replaceChildren();imageButton.textContent=showLabel;return;}
-          const current=sameView(),controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),20000);imageButton.disabled=true;imageButton.textContent="Loading images…";
+          const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),20000);imageButton.disabled=true;imageButton.textContent="Loading images…";
           try{
             const views=[];
             for(const [index,ref] of references.entries()){
               const response=await fetch(`api/interaction/inputs/${encodeURIComponent(card.value.id)}/image?index=${index}`,{headers:headers(),credentials:"same-origin",signal:controller.signal});
               if(!response.ok)throw Object.assign(Error("Image unavailable"),{status:response.status});
               const bitmap=await createImageBitmap(await response.blob());
-              if(!current()){bitmap.close();return;}
+              if(!box.parentNode){bitmap.close();return;}
               const view=node("canvas");view.className="input-visual";view.width=bitmap.width;view.height=bitmap.height;const context=view.getContext("2d");context.drawImage(bitmap,0,0);bitmap.close();
               if(ref.point){context.strokeStyle="#fff";context.lineWidth=Math.max(3,ref.width/200);context.beginPath();context.arc(ref.point.x,ref.point.y,Math.max(6,ref.width/80),0,2*Math.PI);context.stroke();}
               view.setAttribute("role","img");view.setAttribute("aria-label",`Captured image ${index+1} of ${references.length}.`+(ref.point?` Selected point X ${ref.point.x}, Y ${ref.point.y}.`:" Whole image; no point selected."));views.push(view);
             }
             imageView.replaceChildren(...views);imageView.hidden=false;imageButton.textContent=references.length>1?"Hide images":"Hide selected image";
-          }catch(e){if(!current())return;status.textContent="Selected image unavailable. The message was not resent.";if([401,403].includes(e.status))failed(e);}
+          }catch(e){if(!box.parentNode)return;status.textContent="Selected image unavailable. The message was not resent.";if([401,403].includes(e.status))failed(e);}
           finally{clearTimeout(deadline);imageButton.disabled=false;if(imageView.hidden)imageButton.textContent=showLabel;}
         });
         const trace=node("details",undefined,"routing-trace"),traceSummary=node("summary","Show routing path"),traceState=node("p","","note"),traceContent=node("div"),traceRefresh=node("button","Refresh route");
@@ -1751,7 +1741,7 @@ window.Conversation = (() => {
         }
         failures.telegram=false;
         if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram and app/device inputs share the retained capture order.";
-      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=owned===inputGeneration&&lost(e);if(e.status===401&&owned===inputGeneration)failed(e);}
+      }catch(e){if(owned===inputGeneration)$("#conversation-telegram-state").textContent="Telegram observation unavailable. Saved app/device inputs remain visible; nothing was resent.";failures.telegram=owned===inputGeneration&&lost(e);if(e.status===401)failed(e);}
       finally{telegramReading=false;rereads?.settled();}
     }
     $("#conversation-sent").addEventListener("toggle",()=>refreshTelegram());
@@ -2341,6 +2331,7 @@ window.Conversation = (() => {
     // not an explicit decision to pause spoken replies.
     const transientConnectionError=error=>["TypeError","AbortError"].includes(error.name) || error.status>=500;
     function failed(error) {
+      if(error.status===401||error.status===403){pause("access");stop();if(onUnauthorized?.(error,!!binding&&!error.kept))return true;}
       showResponseDraft();
       // A metadata refresh is not the independently authorized native socket.
       // Only actual access rejection closes both; that socket checks its actor
@@ -2349,9 +2340,8 @@ window.Conversation = (() => {
       presentState({connected:false},!keepNative);
       if (error.status === 401 || error.status === 403) {
         hostSurface?.disconnect();draftState?.bind();avatarWorkshop?.reset();
-        onUnauthorized?.(error);
         workspace?.reset();
-        pause("access");stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
+        cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
         $("#conversation-answers").replaceChildren();
         $("#conversation-results").replaceChildren();
       } else if(!keepNative&&!(standalone && voiceEnabled && !voiceSuspended && transientConnectionError(error)))pause("observation");
@@ -2483,8 +2473,6 @@ window.Conversation = (() => {
         textObserver?.observe(card.box);
       }
     }
-    // The view of the round of reads: only page() below replaces it on purpose.
-    let roundView=()=>true;
     async function page(cursor, direction, rememberHistory = true) {
       const value = await api(`interaction?${new URLSearchParams({...cursor, direction})}`);
       if (binding && value.binding !== binding) {
@@ -2503,7 +2491,7 @@ window.Conversation = (() => {
       companion?.configure?.(value.expression_pack,value.expression_pack_sha256);
       avatarWorkshop?.bind(value.binding);
       companion?.observe(value.activity);
-      binding = value.binding;roundView=sameView();hostSurface?.bind(binding);timing?.bind(binding);loadPositions();loadSessionMutes();canReportPlayback=value.can_report_playback===true;canReportWordPosition=value.can_report_word_position===true;canLimitCaptureQuestions=value.can_limit_capture_questions===true;canReplyUpdates=value.can_reply_updates===true;
+      binding = value.binding;hostSurface?.bind(binding);timing?.bind(binding);loadPositions();loadSessionMutes();canReportPlayback=value.can_report_playback===true;canReportWordPosition=value.can_report_word_position===true;canLimitCaptureQuestions=value.can_limit_capture_questions===true;canReplyUpdates=value.can_reply_updates===true;
       canBudgets=!readOnly && value.can_view_coordination===true;
       if(budgetView)budgetView.hidden=!canBudgets;
       if(!canBudgets)budgetEpisodes?.replaceChildren();
@@ -2666,7 +2654,7 @@ window.Conversation = (() => {
       }
       let saved=refreshSavedInputs();
       drainText();
-      reading = true;roundView=sameView();questionRefreshPending=!readOnly;
+      reading = true;questionRefreshPending=!readOnly;
       $("#conversation-refresh").disabled = true;
       try {
         const previousBinding=binding;
@@ -2718,7 +2706,7 @@ window.Conversation = (() => {
         await refreshTelegram();
         for(const card of inputs.values())if(card.trace.open)await readTrace(card);
         drainVoice();failures.page=false;
-      } catch (e) { failures.page=lost(e);if(roundView())failed(e); }
+      } catch (e) { failures.page=lost(e);failed(e); }
       finally { reading = false; $("#conversation-refresh").disabled = false;
         if(refreshAgain){refreshAgain=false;setTimeout(()=>refresh(true),0);}
         rereads?.settled();
@@ -3301,7 +3289,7 @@ window.Conversation = (() => {
       // What was just said, at its notice; the round reads everything else.
       follow(){if(enabled&&ready&&readsTopics())workspace?.follow();},
       identity:value=>hostSurface?.identity(value), stop:disableVoice,
-      unauthenticated() { hostSurface?.disconnect();ready=false; failed({status:401,message:document.documentElement.dataset.sharedAuth==='true'?"Sign in again to reconnect.":"Open your conversation access file to reconnect."}); },
+      unauthenticated(kept=false) { hostSurface?.disconnect();ready=false; return failed({status:401,kept,message:"Open your conversation access file to reconnect."}); },
       authenticated() { ready = true; $("#conversation-open").disabled = false; }};
   }
   return {mount};

@@ -15,7 +15,7 @@ function boot(){
   downloads.push({url,options});return{ok:true,status:200,blob:async()=>new Blob([retained.values().next().value])};
  }};
  vm.runInNewContext(fs.readFileSync('dashboard/web/files.js','utf8'),context);
- return{nodes,uploads,downloads,saved,access,context,ui:context.window.FileInput.mount({headers:()=>({'Authorization':'Companion fixture','X-Dashboard-Csrf':'fixture'}),getBinding:()=> 'binding',unauthorized(error){access.push(error.status);}}),
+ const bound={now:'binding'};return{nodes,uploads,downloads,saved,access,context,bound,ui:context.window.FileInput.mount({headers:()=>({'Authorization':'Companion fixture','X-Dashboard-Csrf':'fixture'}),getBinding:()=>bound.now,unauthorized(error){access.push(error.status);}}),
  async choose(names){element('#conversation-files').files=names.map(([name,data])=>({name,size:Buffer.byteLength(data),type:name.endsWith('.pdf')?'application/pdf':'application/octet-stream',arrayBuffer:async()=>new TextEncoder().encode(data).buffer}));await element('#conversation-files').handlers.change();}};
 }
 (async()=>{
@@ -44,7 +44,7 @@ function boot(){
  // A transfer of an earlier view: its refusal is not for the one that follows.
  for(const begin of [f=>f.ui.capture(),f=>f.ui.download({name:'a',size:1,sha256:'0'},'fixture',0)]){
   const late=boot();await late.choose([['file.txt','text']]);let answer;late.context.fetch=()=>new Promise(resolve=>{answer=resolve;});
-  const pending=begin(late);late.ui.reset();answer({ok:false,status:401});await assert.rejects(pending);assert.deepEqual(late.access,[]);
+  const pending=begin(late);late.bound.now='another';late.ui.reset();answer({ok:false,status:401});await assert.rejects(pending);assert.deepEqual(late.access,[]);
  }
  console.log('PASS opaque original bytes/order, authenticated verified downloads, access revocation, preparation/remove race, frozen consumption and retry; zero models');
 })().catch(e=>{console.error(e);process.exitCode=1;});

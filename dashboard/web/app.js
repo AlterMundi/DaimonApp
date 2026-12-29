@@ -7,8 +7,17 @@ const deviceMode = monitorOnly || standaloneConversation;
 const tg = deviceMode ? undefined : window.Telegram?.WebApp;
 let deviceAuthorization;
 let sharedConversationConnected = false;
-let sharedSignInAction, sharedAccessRead;
+let sharedAccessRead;
+// Losing the access ends the page: it is emptied and loads again, by its usual
+// entrance. Until the browser replaces it, nothing is read or handed over.
+let ended = false;
+function live() {if(ended)throw Error('This page ended');}
+function endPage() {
+  if(!ended){ended=true;document.body.replaceChildren();location.reload();}
+  return true;
+}
 async function sharedAccess() {
+  live();
   if(sharedAccessRead)return sharedAccessRead;
   sharedAccessRead=(async()=>{
     const response=await fetch("api/interaction/access",{credentials:"same-origin",redirect:"error",cache:"no-store",signal:AbortSignal.timeout(10000)});
@@ -74,6 +83,7 @@ function recoveryLabel(value) {
   return `Goal recovery · ${availability}${label}${next}`;
 }
 function authorizationHeaders() {
+  live();
   if(deviceMode){
     if(sharedConversationConnected)return {};
     if(standaloneConversation && document.documentElement.dataset.sharedAuth==='true')throw Error('Sign in to your conversation');
@@ -153,6 +163,8 @@ async function api(route, body) {
         if(value.code==="not_submitted"&&value.submission_attempted===false)error.notSubmitted=String(value.reason||"");
         throw error;
       }
+      // What was asked with an access that is gone is not handed over.
+      if(route!=="session")authorizationHeaders();
       return value;
     }
   } catch (e) {
@@ -515,7 +527,7 @@ async function refreshConversationAlerts() {
   }).catch(error=>{
     if(!current())return;
     if(error.status===403){clearConversationAlerts();conversationAlertsDenied=true;return;}
-    if(error.status===401){clearConversationAlerts();authenticated=false;conversationView?.unauthenticated?.();sharedSignInAction?.();return;}
+    if(error.status===401){clearConversationAlerts();authenticated=false;conversationView?.unauthenticated?.();return;}
     // A failed optional read does not stop speech or lose the conversation draft.
     const button=$("#conversation-alerts-toggle");button.hidden=false;button.dataset.level="unknown";button.textContent="⚪";
     button.title="Alerts unavailable";button.setAttribute("aria-label","Open alerts · unavailable");
@@ -742,7 +754,9 @@ const conversationView = window.Conversation?.mount({
   telegram: tg,
   readOnly: monitorOnly,
   standalone: standaloneConversation,
-  onUnauthorized: error => { if(error.status===401)sharedSignInAction?.(); },
+  // Not one that was refused before it showed anything: it would load for ever.
+  // Nor Telegram's, whose launch cannot be used twice.
+  onUnauthorized: (error, shown) => deviceMode && (shown || error.status===401 && sharedConversationConnected) && endPage(),
 });
 (async () => {
   if(standaloneConversation && document.documentElement.dataset.sharedAuth === 'true'){
@@ -767,12 +781,6 @@ const conversationView = window.Conversation?.mount({
         void refresh(true);return true;
       }).catch(error=>{accessUnavailable(error.status);return false;}).finally(()=>{reconnecting=undefined;});
       return reconnecting;
-    };
-    sharedSignInAction=()=>{
-      clearConversationAlerts();sharedConversationConnected=false;authenticated=false;
-      $('#conversation-account').textContent='';$('#conversation-account').hidden=true;
-      accessUnavailable(401,'Sign in again to reconnect.');
-      void reconnect();
     };
     accessButton.addEventListener('click',async()=>{
       accessButton.disabled=true;
@@ -842,9 +850,9 @@ const conversationView = window.Conversation?.mount({
       }
       await refresh(true);schedule();
     }
-    function clearCredential(){clearConversationAlerts();accessVersion++;deviceAuthorization=undefined;csrf=undefined;authenticated=false;conversationView?.unauthenticated?.();document.title=title;sessionStorage.removeItem(storageKey);}
+    function clearCredential(){clearConversationAlerts();accessVersion++;deviceAuthorization=undefined;csrf=undefined;authenticated=false;conversationView?.unauthenticated?.(true);document.title=title;sessionStorage.removeItem(storageKey);}
     file.addEventListener('change',async()=>{
-      clearConversationAlerts();const version=++accessVersion;authenticated=false;conversationView?.unauthenticated?.();
+      clearConversationAlerts();const version=++accessVersion;authenticated=false;conversationView?.unauthenticated?.(true);
       try{const selected=file.files?.[0];if(!selected || selected.size>4096)throw Error('Select the small operator-issued access file');await openCredential(JSON.parse(await selected.text()),version);}
       catch(error){if(version===accessVersion){clearCredential();feedback.replaceChildren(label,el('p',error.message));}}
       finally{file.value='';}
