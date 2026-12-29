@@ -65,3 +65,5 @@ text word by word. The provider may write a number another way ("17:45",
 until its deadline. Similar words cannot tell a number said in part from one
 said whole, so no looser comparison ends a reading. The reader in use is
 `openai-realtime`, which reports its own end.
+Before a person uses that GPT-Live reader again, its cost comes first: refuse
+the selection or shorten the deadline.
