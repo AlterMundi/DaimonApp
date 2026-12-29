@@ -257,10 +257,54 @@ if(require.main===module)(async()=>{
     const told=()=>born.all().find(node=>node.textContent==='You can read this conversation here, but you cannot write to it from here yet.').hidden;
     assert.equal(told(),false,'And the page says so');
     const shown=log(born).children.map(box=>[box.children[1].textContent.slice(0,1),
-      box.children.some(child=>child.textContent==='This answer is cut here. The rest cannot be read here yet.'),
+      box.children.some(child=>child.textContent==='This answer is cut here.'),
       box.children.some(child=>child.textContent==='Continue reading')]);
-    assert.deepEqual(shown,[['Q',false,false],['x',false,false],['y',true,false],['w',false,false],['z',false,true]]);
+    assert.deepEqual(shown,[['Q',false,false],['x',false,false],['y',true,true],['w',false,false],['z',false,true]]);
     born.byText('Earlier work').click();await settle();assert.equal(told(),true,'One with a destination is written to');
+  }
+
+  // What the new core wrote is read whole, heard and opened from its own event.
+  {
+    const c=journal(),topicId='7'.repeat(24),sha='a'.repeat(64),whole='y'.repeat(4000)+' 🌟 the end',results={},started=[],shown=[];
+    const core=(kind,key,text,doc)=>c.add(topicId,kind,kind==='original'?'core_originals':'core_deliveries',key,text,doc);
+    const file={name:'plan ñ.pdf',media_type:'application/pdf',bytes:5,sha256:sha};
+    core('original','o-1','',{channel:'telegram:9',role:'human',input_id:'o-1',files:[file]});
+    core('reply','d-1','Short answer',{kind:'answer'});
+    const cut=core('reply','d-2',whole.slice(0,3999),{kind:'answer',cut:true,chars:Array.from(whole).length});
+    core('reply','d-3','plan ñ.pdf',{kind:'file',files:[file,{name:'bad',bytes:1,sha256:'x'}]});
+    core('reply','d-4','A notice',{kind:'notice'});core('reply','d-5','Working on it',{kind:'progress'});
+    core('reply','d-6','  ',{kind:'answer'});
+    const pages=server(c.events),asked=[];let fails;
+    const born=boot({portableDeliveryText:label,files:(box,item)=>shown.push([box.dataset.event,[...item.files].map(one=>one.name)]),
+      listen:{allowed:()=>true,state:()=>'listen',start:source=>{started.push({...source});}},
+      streamPages:route=>{
+        const one=/^gateway\/v1\/stream\/(\d+)\/text$/.exec(route);if(!one)return pages(route);
+        asked.push(route);if(fails)throw Object.assign(Error('Synthetic'),{status:fails});
+        return {schema:'daimon.gateway-stream/v1',seq:Number(one[1]),text:whole};
+      }});
+    born.setSessions(born.getSessions().concat({...born.getSessions()[0],id:topicId,title:'Lab',destination:null,latest_reply:null,view_available:true}));
+    await born.control.refresh('binding');await settle();born.byText('Lab').click();await settle();
+    const boxes=()=>log(born).children,listens=box=>{const found=[];const visit=node=>{if(node.className?.includes?.('session-message-listen'))found.push(node);node.children.forEach(visit);};visit(box);return found;};
+    assert.deepEqual(boxes().map(box=>[box.children[1].textContent.slice(0,5),!!box.children[1].hidden,listens(box).length]),
+      [['',true,0],['Short',false,1],['yyyyy',false,1],['',true,0],['A not',false,0],['Worki',false,1]]);
+    assert.deepEqual(shown,[['stream:1',['plan ñ.pdf']],['stream:4',['plan ñ.pdf']]],'A message with only a file is there, and a file without its digest is not');
+    const digest=text=>require('node:crypto').createHash('sha256').update(text).digest('hex'),box=boxes()[2];
+    await listens(boxes()[1])[0].click();await settle();
+    assert.deepEqual(started.at(-1),{id:'stream:2',revision:digest('Short answer'),kind:'session_message',label:'Lab'});assert.equal(asked.length,0);
+    const more=box.children.find(node=>node.textContent==='Continue reading'),note=box.children.find(node=>node.textContent==='This answer is cut here.');
+    for(const [status,says] of [[410,'The rest cannot be read here yet.'],[503,'The rest could not be read. Try again.']]){
+      fails=status;await more.click();await settle();
+      assert.deepEqual([note.textContent,!!more.hidden,more.disabled],['This answer is cut here. '+says,false,false]);
+    }
+    await listens(box)[0].click();await settle();assert.equal(started.length,1,'What cannot be read whole is not heard in part');
+    fails=undefined;await listens(box)[0].click();await settle();
+    assert.deepEqual([started.at(-1).id,started.at(-1).revision],['stream:'+cut,digest(whole)],'The whole text is heard');
+    await more.click();await settle();
+    assert.deepEqual([box.children[1].textContent===whole,note.hidden,more.hidden],[true,true,true]);
+    assert.equal(asked.length,4,'It is read once');
+    c.add(topicId,'reply','core_deliveries','d-7','Later',{kind:'answer'});await born.control.refresh('binding');await settle();
+    assert.equal(boxes()[2].children[1].textContent,whole,'And stays whole when more arrives');
+    assert(!born.reads.some(route=>route.startsWith('interaction/sessions/'+topicId)));
   }
 
   // The integrating conversation keeps its own timeline: it is told the latest

@@ -1459,6 +1459,11 @@ jobs:
           cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
           cargo build --locked -p telecodex
           python3 -B tests/core_routes/pause_crossing.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex target/debug/daimon-engine-flag earlier-release 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_crossing
+      - name: The app's stream, whole texts included, is written and read by the release before too
+        if: matrix.part == 'rollback'
+        run: |
+          python3 -m pip install -r dashboard/requirements.lock
+          python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex earlier-release/bin
       - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json

@@ -15,7 +15,7 @@ class Element{
   getBoundingClientRect(){return {top:0,bottom:0};}
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows,lang,onEntry,onRead}={}){
+function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=false,hosted=false,portableDeliveryText,listen,streamPages,sessionRows,lang,onEntry,onRead,files}={}){
   const document={createElement:tag=>new Element(tag)},window={navigator:lang?{language:lang}:undefined,localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)}},root=new Element('main'),timeline=new Element('div');root.append(timeline);
   let observer;
   window.IntersectionObserver=class{
@@ -49,8 +49,8 @@ function boot({storage=new Map(),defaultFilter,daimonName='Daimon',noticeHost=fa
   if(streamPages)vm.runInNewContext(fs.readFileSync('dashboard/web/integrator-stream.js','utf8'),{window,Promise,Map,Set,JSON,Number,Error,Object,Math,Array,String});
   if(sessionRows)sessions=sessionRows(row);
   vm.runInNewContext(fs.readFileSync('dashboard/web/live.js','utf8'),{window,document,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
-  vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
-  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,onEntry,onRead,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
+  vm.runInNewContext(fs.readFileSync('dashboard/web/session-workspace.js','utf8'),{window,document,crypto:globalThis.crypto,TextEncoder,Uint8Array,URLSearchParams,Map,Set,JSON,Number,Error,Date:class extends Date{static now(){return now;}},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:id=>timers.delete(id)});
+  const control=window.SessionWorkspace.mount({timeline,api,daimonName,hosted,portableDeliveryText,listen,onEntry,onRead,files,noticeHost:noticePanel,onTarget:()=>targets.push(true),focusComposer:()=>focuses.push(true),onReply:(ref,title)=>replies.push({ref,title}),
     audio:row=>({muted:mutes.has(row.id),solo:solos.has(row.id),filtered:mutes.size+solos.size>0}),
     onAudio:(action,row)=>{audioCalls.push([action,row?.id]);if(action==='mute'){if(mutes.has(row.id))mutes.delete(row.id);else mutes.add(row.id);}if(action==='solo'){if(solos.has(row.id))solos.delete(row.id);else solos.add(row.id);}if(action==='reset'){mutes.clear();solos.clear();}control.syncAudio();}});
   const all=()=>{const result=[];const visit=n=>{result.push(n);n.children.forEach(visit);};visit(root);return result;};

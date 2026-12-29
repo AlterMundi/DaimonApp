@@ -1630,6 +1630,10 @@ fn send_file(
         eprintln!("daimon-entry: the bytes of {} are not here", d.id.0);
         return Some(Sent::Unacknowledged);
     };
+    // Before it goes: the core lets go of the bytes once it is delivered.
+    if config.app_stream.is_some() && crate::stream::visible_to(&d.audience, &config.human) {
+        crate::stream::stage(&config.flag_store, &d.id.0, &bytes);
+    }
     let upload = |method: &str, field: &str| {
         let (kind, body) = form(&address(d), field, file, &bytes);
         post(config, method, &kind, &body, FILE_WAIT)

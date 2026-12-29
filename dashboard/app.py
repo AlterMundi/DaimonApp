@@ -690,6 +690,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         except (ProviderUnavailable, OSError, ValueError):
             raise HTTPException(503, 'Integrating conversation unavailable; refresh before continuing') from None
         can_files=bool(getattr(provider,'receiver',{}).get('interaction',{}).get('artifact_store')) and (dict(session).get('scope') is None or dict(session).get('scope')=='interaction_only' and dict(session).get('artifact_access') is True)
+        from .gateway_client import client_operations
+        stream_files='file.read' in client_operations(session)
         files={}
         if can_files:
             try:
@@ -716,7 +718,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 'voice_services_only':'openai' if only_openai else None,
                 'previous_can_stream_speech':bool(not only_openai and speech and speech.streaming),
                 'previous_can_speak_live_response':bool(not only_openai and speech and speech.live_response),
-                'can_download_files':can_files,'artifacts':files,
+                'can_download_files':can_files,'can_open_stream_files':stream_files,'artifacts':files,
                 'can_speak':bool(getattr(provider, 'receiver', {}).get('voice')),
                 'can_converse_native':bool(getattr(app.state,'native_voice_enabled',False) and dict(session).get('scope')!='monitor_readonly'),
                 'can_converse_codex':bool(can_codex_voice and dict(session).get('scope')!='monitor_readonly'),
@@ -863,6 +865,34 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise HTTPException(503, 'Integrator stream unavailable; read again from the same cursor') from None
         await authorize_async(request)
         return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
+
+    async def stream_read(request, read, *named):
+        await authorize_async(request)
+        from starlette.concurrency import run_in_threadpool
+        try:
+            result = await run_in_threadpool(read, *named)
+        except ValueError:
+            raise HTTPException(404, 'No such stream event') from None
+        except LookupError:
+            raise HTTPException(410, 'This is no longer kept') from None
+        except (ProviderUnavailable, OSError, sqlite3.Error):
+            raise HTTPException(503, 'Integrator stream unavailable') from None
+        await authorize_async(request)
+        return result
+
+    @app.get('/api/gateway/v1/stream/{seq}/text')
+    async def stream_text(request: Request, seq: int):
+        """event.text: the whole text of one event."""
+        return JSONResponse(await stream_read(request, provider.stream_text, seq), headers={'Cache-Control': 'private, no-store'})
+
+    @app.get('/api/gateway/v1/stream/{seq}/files/{sha256}')
+    async def stream_file(request: Request, seq: int, sha256: str):
+        """file.read: the bytes of one file of an event."""
+        from urllib.parse import quote
+        ref, data = await stream_read(request, provider.stream_file, seq, sha256)
+        return Response(content=data, media_type='application/octet-stream', headers={
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+            'Content-Disposition': "attachment; filename*=UTF-8''" + quote(ref['name'], safe='')})
 
     @app.get('/api/gateway/v1/originals/{ident}/updates')
     async def conversation_input_updates(request: Request, ident: str):
@@ -1166,7 +1196,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     def require_session_reply_grant(session,source):
         # A topic-history reply is readable only by a device that can open that
         # session view. Listen adds no audience beyond the existing grant.
-        if isinstance(source,str) and source.startswith('session-message:') and not workspace_granted(session):
+        if isinstance(source,str) and source.startswith(('session-message:', 'stream:')) and not workspace_granted(session):
             raise HTTPException(403,'This device has no complete session workspace grant')
 
     def require_pin_grant(session,reply):
