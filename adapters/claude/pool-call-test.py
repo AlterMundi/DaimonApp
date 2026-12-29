@@ -28,15 +28,21 @@ emit({"type": "system", "subtype": "init"})
 if mode == "nologin":
     emit({"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in · Please run /login"})
 elif mode.startswith("worked"):
-    _, kind, sign = mode.split()
-    if sign == "text":
+    _, kind, sign, *end = mode.split()
+    if sign in ("text", "both"):
         emit({"type": "assistant", "message": {"model": "claude-haiku-5-5", "content": [{"type": "text", "text": "par"}],
               "usage": {"input_tokens": 9, "output_tokens": 3}}})
-    emit({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": int(time.time()) + 3600,
-          **({} if kind == "none" else {"rateLimitType": kind})}})
+    if kind != "unsaid":
+        emit({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": int(time.time()) + 3600,
+              **({} if kind == "none" else {"rateLimitType": kind})}})
+    said = "Not logged in · Please run /login" if end == ["login"] else ""
+    if said:
+        emit({"type": "assistant", "error": "authentication_failed",
+              "message": {"model": "<synthetic>", "content": [{"type": "text", "text": said}]}})
     if sign != "cut":
-        emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "",
-              "modelUsage": {"claude-haiku-5-5": {"inputTokens": 9, "outputTokens": 3}} if sign == "usage" else {},
+        emit({"type": "result", "subtype": "success" if said else "error_during_execution", "is_error": True,
+              "result": said,
+              "modelUsage": {"claude-haiku-5-5": {"inputTokens": 9, "outputTokens": 3}} if sign in ("usage", "both") else {},
               "usage": {"input_tokens": 9 if sign == "counted" else 0, "output_tokens": 0}})
 elif mode == "limited":
     emit({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
@@ -140,8 +146,16 @@ class PoolCallTest(unittest.TestCase):
         (self.slots["b"] / "mode").write_text("nologin")
         with self.assertRaises(caller.Rejected):
             caller.call(self.pool, request("memory_0"), work=self.work)
-        (self.slots["a"] / "mode").write_text("ok")
-        self.assertEqual(caller.call(self.pool, request("memory_0"), work=self.work)["state"], "complete")
+        self.assertEqual((len(self.calls("a")), len(self.calls("b"))), (1, 1))
+        (self.slots["b"] / "mode").write_text("ok")
+        for mode in ("nologin", "worked unsaid none login"):
+            (self.slots["a"] / "mode").write_text(mode)
+            with pooler.Transaction(self.pool) as db:
+                db.execute("DELETE FROM cursor")
+            before = len(self.calls("a")), len(self.calls("b"))
+            result = caller.call(self.pool, request("memory_0"), work=self.work)
+            self.assertEqual((result["state"], result["slot"]), ("complete", "slot-b"))
+            self.assertEqual((len(self.calls("a")), len(self.calls("b"))), (before[0] + 1, before[1] + 1))
 
     def test_invalid_output_or_provider_error_is_never_sent_again(self):
         for mode in ("broken", "error"):
@@ -155,7 +169,10 @@ class PoolCallTest(unittest.TestCase):
 
     def test_a_refusal_after_work_or_not_of_the_plans_quota_is_never_sent_again(self):
         for mode in ("overage text", "none text", "overage none", "none none",
-                     "five_hour text", "five_hour usage", "five_hour counted", "five_hour cut"):
+                     "five_hour text", "five_hour usage", "five_hour counted", "five_hour cut",
+                     # A login that fails at the end does not undo the work before it.
+                     *(f"{kind} {sign} login" for kind in ("five_hour", "unsaid")
+                       for sign in ("both", "text", "usage", "counted"))):
             with self.subTest(mode=mode):
                 (self.slots["a"] / "mode").write_text("worked " + mode)
                 (self.slots["a"] / "calls").unlink(missing_ok=True)

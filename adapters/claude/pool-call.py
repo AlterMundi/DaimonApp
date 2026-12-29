@@ -193,8 +193,11 @@ def call(pool, request, *, work, run=subprocess.run, now=time.time):
             counted, models = usage(final)
             return {"state": "complete", "answers": result, "model": models[0] if len(models) == 1 else models,
                     "usage": counted, "slot": selected["slot"], "seconds": round(now() - started, 3)}
-        text = final.get("result") if isinstance(final, dict) else None
-        if refused and not worked(events, final):
+        if worked(events, final):  # Every way to a second slot is below this line.
+            return {"state": "failed", "code": "provider_error", "remote_completion": "unknown",
+                    "slot": selected["slot"]}
+        text = final.get("result")
+        if refused:
             resets = max(pooler.number(r.get("resetsAt"), int) or 0 for r in refused) or None
             continue  # The provider refused this slot before any work; another slot may serve.
         if isinstance(text, str) and text.startswith("Not logged in"):

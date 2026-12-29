@@ -404,9 +404,9 @@ and whether the plan refused. What a reading says of paid use, beyond the plan,
 is no refusal of the plan and is not recorded. The core's adapter keeps the rule
 it had for its own sessions: `isUsingOverage` takes the seat out.
 
-`pool-call` sends a request to a second slot only when the plan refused and the
-call did no work: no answer of the model, no tokens counted, and a result that
-says so.
+`pool-call` sends a request to a second slot only when the call did no work (no
+answer of the model, no tokens counted, and a result that came) and the plan
+refused it or the slot is logged out.
 
 ### One gate for every move
 
@@ -1105,8 +1105,10 @@ connections from any other context ID before reading them; incus assigns the
 ID, and the guest cannot choose it. The service selects a slot with
 `account-pool.py select-call` (headroom ranking, no pin), records the
 call's usage windows for that slot, and moves to a second slot only when the
-first was refused before any work (quota) or is logged out. `pool-call.py call
-<socket> < request.json` sends one request by hand.
+first did no work and was refused (quota) or is logged out. After an answer of
+the model, counted tokens or no result, a refusal or a failed login is
+`provider_error` with completion `unknown`, and nothing is sent again.
+`pool-call.py call <socket> < request.json` sends one request by hand.
 
 ## Inventory (ITACA, 2026-12-05)
 
