@@ -521,5 +521,7 @@ if __name__ == '__main__':
         del arguments[index:index + 2]
     if len(arguments) != 1 or rust is None or flag is None:
         sys.exit(__doc__)
+    # Each program is started from a directory of its own.
+    arguments[0], flag, rust = (str(Path(program).resolve()) for program in (arguments[0], flag, rust))
     owned_by_the_new_core(arguments[0], flag, rust)
     qualify(arguments[0], checkout, rust)
