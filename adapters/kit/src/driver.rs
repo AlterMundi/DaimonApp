@@ -787,12 +787,17 @@ impl Kit {
 
     /// Emits a contract event.
     pub fn emit(event: &AdapterEvent) {
+        Self::sent(event);
+    }
+
+    /// The same: false where it could not be written.
+    fn sent(event: &AdapterEvent) -> bool {
         use std::io::Write as _;
         let Ok(line) = serde_json::to_string(event) else {
-            return;
+            return false;
         };
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
     }
 
     fn recv(&mut self, timeout: Duration) -> Option<Msg> {
@@ -1669,14 +1674,14 @@ fn tell_tasks(
     ended: Vec<TaskEnded>,
     told: Vec<String>,
     reading: Vec<String>,
-) {
-    Kit::emit(&AdapterEvent::Background {
+) -> bool {
+    Kit::sent(&AdapterEvent::Background {
         tasks: tasks.iter().map(|t| t.what.clone()).collect(),
         ids: tasks.iter().map(|t| t.id.clone()).collect(),
         ended,
         told,
         reading,
-    });
+    })
 }
 
 fn emit_late(late: &JLate) {
@@ -2264,9 +2269,11 @@ impl<B: Backend> Driver<B> {
                 untold: true,
                 ..TaskEnded::default()
             });
-            tell_tasks(&self.background, ended.collect(), Vec::new(), Vec::new());
-            self.journal.cut.clear();
-            self.save();
+            // With nobody there it stays for the next opening.
+            if tell_tasks(&self.background, ended.collect(), Vec::new(), Vec::new()) {
+                self.journal.cut.clear();
+                self.save();
+            }
         }
         self.tell_transcript();
     }

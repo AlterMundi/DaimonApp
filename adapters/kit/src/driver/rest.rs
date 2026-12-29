@@ -97,7 +97,7 @@ impl<B: Backend> Driver<B> {
         of_harness.still(self.left_running())
     }
 
-    fn left_running(&self) -> std::io::Result<Vec<String>> {
+    pub(super) fn left_running(&self) -> std::io::Result<Vec<String>> {
         let own = |exe: &Path| self.b.runs_program(&self.kit, exe);
         self.kit.left_running(self.b.bridged(&self.kit), own)
     }

@@ -303,6 +303,9 @@ impl<B: Backend> Driver<B> {
         if ours {
             self.sign_at = Instant::now();
             working = std::mem::take(&mut self.busy) || !self.tools.is_empty() || unsaved;
+            if request["stop"] == true && request["leave"] != true {
+                self.left_with = None; // Somebody stopped it after all.
+            }
             if request["stop"] == true && self.stop_by.is_none() {
                 let turn = request["turn"].as_str().map(TurnId::new);
                 let by = turn.filter(|_| request["leave"] != true);
@@ -389,11 +392,9 @@ impl<B: Backend> Driver<B> {
         };
         let mut cut = self.background.clone();
         if cut.is_empty() {
-            // A harness that cannot tell shows no cut; a process seen does.
-            let seen = |w: &String| w.contains("processes of the harness: ");
-            let what = self.still_runs();
-            let what = what.filter(|w| seen(w) || !w.contains("does not"));
-            cut.extend(what.map(|what| BackgroundTask {
+            // Only what is seen, once the harness's last helpers had time to end.
+            let left = self.still_runs().and_then(|_| self.left_running().ok());
+            cut.extend(left.into_iter().flatten().map(|what| BackgroundTask {
                 id: self.kit.next_id("cut"),
                 what,
             }));

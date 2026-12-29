@@ -424,8 +424,8 @@ def cut_behind_a_dead_entry(route):
     with topic(route) as x:
         x.say('Before [fixture:reply=First]')
         wait('the first answer', lambda: x.texts('First'))
-        # The agent of `agy` tells no end of its work: there it is a process.
-        behind = 'leaves=600' if route == 'acp-antigravity' else 'background=600000'
+        # Where no list of the harness names it, it is a process.
+        behind = 'background=600000' if route in ('claude-agent-sdk', 'agy-sdk') else 'leaves=600'
         x.say(f'Long work [fixture:slow=3000,{behind},reply=It runs behind]')
         at_work(x, 'Long work')
         x.entry.kill()
