@@ -6,6 +6,7 @@ import http.client
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import signal
@@ -37,6 +38,19 @@ Restart=on-failure
 RestartSec=2
 '''
 ENTRY = releases.entry
+FLAG = '''#!/usr/bin/env python3
+import json, sys
+me = {me!r}
+if len(sys.argv) == 2:
+    print(json.dumps({{'schema': 's', 'commit': me, 'catalogue_sha256': me}}))
+    sys.exit()
+r = json.load(open(sys.argv[3]))
+assert (r['commit'], r['accepted_commit'], r['catalogue_sha256'], r['conversation']) == (me, me, me, sys.argv[2])
+if me in r['refused']:
+    print(json.dumps({{'error': r['refused'][me]}}), file=sys.stderr)
+    sys.exit(1)
+print('{{}}')
+'''
 
 
 class Case(unittest.TestCase):
@@ -215,6 +229,25 @@ class Case(unittest.TestCase):
         self.package('core-old', 1)
         with fails('daimon-engine-flag', busy), self.assertRaisesRegex(SystemExit, 'core-old is whole and accepted is not known: BlockingIOError. Nothing changed'):
             serves.use('core-old')
+
+    def test_a_release_says_which_sleeping_topics_it_no_longer_opens(self):
+        for name in ('core-old', 'core-new'):
+            (self.root / name / 'bin').mkdir()
+            flag = self.root / name / 'bin/daimon-engine-flag'
+            flag.write_text(FLAG.format(me=name))
+            flag.chmod(0o755)
+        row = '1:2 would lose 1:\n- a-row (used: always): open: x\nClear a row'
+        for thread, refused in (('70', {}), ('71', {'core-new': row}), ('72', {'core-old': row, 'core-new': row}), ('73', {'core-new': 'does not say how much x is used'}),
+                                ('60', {'core-new': row}), ('74', {'core-old': row})):
+            at = self.root / 'daimon-open-topic/moves' / thread
+            at.mkdir(parents=True)
+            (at / 'acceptance.json').write_text(json.dumps({'conversation': f'1:{thread}', 'commit': 'older', 'refused': refused}))
+        (self.root / 'daimon-open-topic/moves/75').mkdir()  # it could not be measured
+        with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'topics', lambda: [('t60', self.at)]):
+            self.assertEqual(serves.no_longer_move('core-old', 'core-new'), [
+                'core-new no longer opens 1 sleeping Topics that core-old does, for the row a-row: 71',
+                'Whether core-new opens 1 more is known when the opener measures them again'])
+            self.assertEqual(serves.no_longer_move('core-new', 'core-old'), ['core-old no longer opens 1 sleeping Topics that core-new does, for the row a-row: 74'])
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):
@@ -792,11 +825,17 @@ class Use(unittest.TestCase):
             replace(path, to)
             self.step('after')
         for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'topics', lambda: [('t60', self.root)]), (releases, 'not_taken', lambda *_, **__: None),
-                                (releases, 'half', lambda *_: {self.unit: 'of core-old'}), (serves, 'whole', lambda _: None),
+                                (releases, 'half', lambda *_: {self.unit: 'of core-old'}), (serves, 'whole', lambda _: None), (serves, 'no_longer_move', self.sleeping),
                                 (serves.subprocess, 'run', reload), (pathlib.Path, 'replace', renames)):
             patch = mock.patch.object(of, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def sleeping(self, *releases):
+        self.assertEqual(releases, ('core-old', 'core-new'))
+        if self.at.get('sleeping'):
+            raise self.at['sleeping']
+        return ['core-new no longer opens 2 sleeping Topics']
 
     def step(self, name):
         self.steps.append(name)
@@ -824,6 +863,16 @@ class Use(unittest.TestCase):
     @staticmethod
     def breaks():
         raise subprocess.CalledProcessError(1, 'daemon-reload')
+
+    def test_what_the_release_no_longer_opens_is_said_and_holds_nothing(self):
+        code, said = self.use()
+        self.assertEqual((code, 'no longer opens 2' in said), (0, True))
+        self.is_there('core-new', 'of core-old')
+
+    def test_that_it_is_not_known_what_it_opens_is_said_and_holds_nothing(self):
+        code, said = self.use(sleeping=ValueError('x'))
+        self.assertEqual((code, 'is not known: ValueError' in said), (0, True))
+        self.is_there('core-new', 'of core-old')
 
     def test_told_to_end_before_the_switch_nothing_changes(self):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
