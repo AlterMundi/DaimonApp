@@ -422,6 +422,8 @@ access decision; the publisher only selects the actor and destination.
 
 1. The paired human (owner) enrolls a grant for one current topic:
    `python -m dashboard.home_publisher --config CONFIG enroll TOPIC OUTPUT`.
+   `enroll-all CHAT DIR` gives one with no end to every topic of that chat that has none
+   that works, at `DIR/THREAD.json`: run before the opener looks, it makes every topic be born with it.
    Enrollment refuses a topic that is not the paired human's current binding.
    The credential file names the topic and a `HomePublisher` authorization.
    It has no end: it stands until `revoke GRANT_ID` removes it (`--seconds`
