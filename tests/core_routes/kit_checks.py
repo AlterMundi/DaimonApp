@@ -338,6 +338,8 @@ K119 Antigravity over its SDK sends every file it looked at again in each reques
     of the worker, and the session goes on. A turn whose request does not fit
     without them is uncertain, and the next one is served. So is one that ends by
     a 400 of the provider, also crossed with a subagent's that did not fit.
+K121 What a turn left behind when its core died is told by the first worker that
+    somebody hears; a turn stopped after that death left nothing to tell.
 K120 Antigravity over its SDK: a run that fails while a task is behind, with its
     connection open, ends no process: the next turn is served and the task's end told.
 K97 A goal continuation gives the objective in full on the first one, after a
@@ -2035,6 +2037,41 @@ def k22():
         assert not ends(state)
     for route in ('acp-antigravity', 'claude-agent-sdk'):
         left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
+
+
+def k121_stopped():
+    """A Stop that comes after the core died: no loss is made of its turn."""
+    def body(a, following, state):
+        a.p.stdin.close()
+        b, seen = following(['t1'], stop=True), []
+        assert b.wait('opened', 40, seen), seen
+        assert a.p.wait(5) == 5, 'it was not ended for the Stop: this shows nothing'
+        b.wait('nothing', 3, seen)
+        told = [e for e in seen if e['event'] == 'late_text' or e['event'] == 'background' and (e['tasks'] or e['ended'])]
+        assert not told, told
+    left_turn('codex', 'Work [fixture:slow=60000,soak=held,deaf]', body)
+
+
+def k121_unread():
+    """What was left behind is told by the first worker somebody hears."""
+    def body(a, following, state):
+        a.p.stdin.close()
+        assert a.p.wait(30) == 0, 'it did not leave in order'
+        reads, writes = os.pipe()
+        os.close(reads)
+        b = following(['t1'], before=lambda: os.dup2(writes, 1))
+        os.close(writes)
+        b.close()
+
+        def ends():
+            w, seen = following(['t1']), []
+            assert w.wait('opened', 30, seen), seen
+            w.wait('nothing', 2, seen)
+            w.close()
+            return [e['id'] for got in seen if got['event'] == 'background' for e in got.get('ended', []) if e.get('untold')]
+        first, second = ends(), ends()
+        assert (len(first), second) == (1, []), (first, second)
+    left_turn('codex', 'Work [fixture:slow=2000,soak=unread,leaves=600]', body)
 
 
 def said_of(state):
@@ -6286,6 +6323,8 @@ def main():
                      ('K120 Antigravity SDK: a failed run ends no process with a task behind', k120),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
+                     ('K121 a Stop after the core died makes no loss of its turn', k121_stopped),
+                     ('K121 what was left behind waits for a worker that is heard', k121_unread),
                      ('K114 a move that is not confirmed is said, and the session serves where it was', k114),
                      ('K115 after a move the turns work in the new directory', k115),
                      ('K116 only where Codex says that it has the session confirms a move', k116),
