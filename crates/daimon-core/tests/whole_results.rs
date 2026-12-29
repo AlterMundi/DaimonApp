@@ -484,16 +484,20 @@ fn a_filtered_reply_is_told_without_asking_for_it_again() {
     ] {
         let mut s = Sim::new();
         let sid = s.conversation("c1", "alpha");
-        s.say("c1", "a question");
+        let own = s.say("c1", "a question");
         let (turn, _) = s.start(&sid);
         s.stop_early(&sid, &turn, text, (EarlyStop::SAFETY_STOPS, false));
         let notes = notices(&s);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].text.contains(told), "{}", notes[0].text);
-        assert!(!notes[0].text.contains("continue"), "{}", notes[0].text);
+        for asked in ["continue", "ask again"] {
+            assert!(!notes[0].text.contains(asked), "{}", notes[0].text);
+        }
         let turns = s.obs().turns;
         let ended = turns.iter().find(|t| t.id == turn).unwrap();
         let stopped = ended.stopped_early.as_ref().unwrap();
         assert_eq!(stopped.reason, "safety_stops");
+        let open = matches!(s.original(&own).phase, Phase::Unanswered { .. });
+        assert_eq!(open, text.is_none());
     }
 }

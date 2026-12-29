@@ -393,6 +393,23 @@ def safety_stopped(w):
         assert out.get('stopped_early') == want, f'{extra}: {out}'
 
 
+def safety_stopped_and_hook(w):
+    """One answer of the turn is filtered and a hook ends the other, a
+    correction that runs next: the filter is what is told, in any order."""
+    w.opened()
+    filtered, hook = 'reply=Filtered,refusal_retry,safety_stops=1', 'hook_stop'
+    for n, (first, second) in enumerate(((hook, filtered), (filtered, hook))):
+        w.send(*turn(f't{n}', f'Try it [fixture:queue_steers,work_first=speak,tool_ms=1000,{first}]'))
+        assert w.wait('accepted', 10, turn=f't{n}')
+        w.send(steer(f't{n}', f'a-{n}', f'Correction [fixture:{second}]'))
+        out = w.wait('outcome', 15, turn=f't{n}')
+        said = {'Filtered', 'I try once more'}
+        assert out and said <= set(texts(out['result'])), out
+        acks = [(e['attempt'], e['ack']) for e in w.seen if e.get('event') == 'steered']
+        assert acks[n:] == [(f'a-{n}', 'incorporated')], acks
+        assert out.get('stopped_early') == FILTERED, out
+
+
 def safety_stopped_goal(w):
     """With a goal the turn ends at its Stop hook, before the count: the new
     request told it. The goal's next step is another turn."""
@@ -586,6 +603,7 @@ CHECKS = [
     ('3 the final answer after an intermediate text, once', final_after_text, BOTH, {}),
     ('3 a turn that a tool hook ends stopped early', hook_stop, BOTH, {}),
     ('3 a turn with a reply the filter stopped says so', safety_stopped, BOTH, {}),
+    ('3 the same where a hook ends the other answer, in any order', safety_stopped_and_hook, BOTH, {}),
     ('3 the same with a goal, whose turn ends before the count', safety_stopped_goal, BOTH, {}),
     ('3 a late result stays with its turn', late_result, BOTH, {}),
     ('3 a continuation owns its answer', continuation, BOTH, {}),

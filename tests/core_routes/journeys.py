@@ -870,26 +870,47 @@ def j31_safety_stop(route):
     """Claude ends such a turn with success and asks again by itself. The answer
     is delivered, one notice tells the person, and the turn's document says it
     to whoever reads the store; an ordinary answer has neither. The only text
-    may be from before the stop: the notice claims no order."""
+    may be from before the stop: the notice claims no order. With no text the
+    message stays open, and nobody is told to ask again. In a turn that a hook
+    also ends, before or after, the filter is what is told."""
     e = entry(route)
+
+    def told(o, u, want):
+        """The answers and notices of the update's turn, whose mark is `want`."""
+        tid = e.telegram_original(o, u)['obligation']['state']['turn']
+        with contextlib.closing(sqlite3.connect(f'file:{e.root}/state/core.sqlite?mode=ro', uri=True, timeout=10)) as db:
+            [doc] = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'turn' AND id = ?", (tid,))]
+            sent = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'delivery'")]
+        assert doc['state']['result']['result'] == 'completed', doc
+        assert doc.get('stopped_early') == ({'reason': 'safety_stops', 'can_continue': False} if want else None), doc
+        said = [(d['kind'], d['text']) for d in sent if d['turn'] == tid]
+        return tid, [t for k, t in said if k == 'answer'], [t for k, t in said if k == 'notice']
+
     try:
-        for n, (how, answer, told) in enumerate([
+        for n, (how, answer, want) in enumerate([
                 ('reply=Answer 0,safety_stops=1', 'Answer 0', True),
                 ('reply=Answer 1,safety_stops=0', 'Answer 1', False),
                 ('reply=Answer 2', 'Answer 2', False),
                 ('work_first=speak,reply_empty,refusal_retry,safety_stops=1', 'Understood: Question 3', True)]):
             u, _ = e.bot.send(*TOPIC, f'Question {n} [fixture:{how}]')
-            obs = tg_settled(e, u)
-            tid = e.telegram_original(obs, u)['obligation']['state']['turn']
-            with contextlib.closing(sqlite3.connect(f'file:{e.root}/state/core.sqlite?mode=ro', uri=True, timeout=10)) as db:
-                [doc] = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'turn' AND id = ?", (tid,))]
-                sent = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'delivery'")]
-            assert doc['state']['result']['result'] == 'completed', doc
-            assert doc.get('stopped_early') == ({'reason': 'safety_stops', 'can_continue': False} if told else None), doc
-            said = [(d['kind'], d['text']) for d in sent if d['turn'] == tid]
-            assert [t for k, t in said if k == 'answer'] == [answer], said
-            assert [t for k, t in said if k == 'notice'] == [FILTERED] * told, said
+            _, said, notices = told(tg_settled(e, u), u, want)
+            assert (said, notices) == ([answer], [FILTERED] * want), (said, notices)
         e.wait('the notice shown', lambda _: shown(e, TOPIC, FILTERED))
+        filtered, hook = 'reply=Second,refusal_retry,safety_stops=1', 'hook_stop'
+        for first, second in ((hook, filtered), (filtered, hook)):
+            u, _ = e.bot.send(*TOPIC, f'Try it [fixture:queue_steers,work_first=speak,tool_ms=1500,{first}]')
+            e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
+            v, _ = e.bot.send(*TOPIC, f'Correction [fixture:{second}]')
+            tg_settled(e, u)
+            obs = tg_settled(e, v)
+            (one, said, notices), (other, *_) = told(obs, u, True), told(obs, v, True)
+            assert one == other, 'the correction had a turn of its own'
+            assert all(any(t in s for s in said) for t in ('I try once more', 'Second')), said
+            assert notices == [FILTERED], notices
+        u, _ = e.bot.send(*TOPIC, 'Try [fixture:reply_empty,refusal_retry,safety_stops=1]')
+        obs = e.wait_outcome(lambda o: e.telegram_original(o, u), 'unanswered', timeout=30)
+        about = [d['text'] for d in obs['deliveries'] if e.telegram_original(obs, u)['id'] in d['covers']]
+        assert len(about) == 1 and 'the turn has no text.]' in about[0] and 'ask again' not in about[0], about
     finally:
         e.close()
 
