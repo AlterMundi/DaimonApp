@@ -1298,7 +1298,7 @@ jobs:
       matrix:
         part: [journeys-old, journeys-new, parity-old, parity-new, kit-1, kit-2, stop-pool, agent-sdk, soak, rollback]
     env:
-      EARLIER_RELEASE: 8db9e5c6e5e248c77087ab3a8ef7e4965907dca5
+      EARLIER_RELEASE: c8ddcf55634443199773cc5678389389c1d379c5
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
       # condition holds, so this only lengthens a real failure.
