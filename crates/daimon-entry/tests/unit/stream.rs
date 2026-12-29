@@ -785,18 +785,31 @@ fn a_cut_answer_is_whole_in_its_row() {
 #[test]
 fn a_row_with_the_models_note_is_a_replay() {
     let note = "\n[Gateway kept the Telegram video of this message for you at /w/v.mp4: ...";
-    for (was, now, conflicts) in [
-        (format!("Look{note}"), "Look", 0),
-        (note[1..].to_owned(), "", 0),
-        (format!("Look{}", &note[..9]), "Look", 0),
-        ("Look at it".to_owned(), "Look", 1),
-        (format!("Other{note}"), "Look", 1),
+    let (long, some) = ("x".repeat(TEXT_BOUND - 9), json!([{"name": "v.mp4"}]));
+    for (was, now, files, conflicts) in [
+        (format!("Look{note}"), "Look", &some, 0),
+        (note[1..].to_owned(), "", &some, 0),
+        (format!("{long}{}", &note[..9]), &*long, &some, 0),
+        // With no file, or cut where the bound does not.
+        (format!("Look{note}"), "Look", &Value::Null, 1),
+        (format!("{long}{}", &note[..9]), &*long, &Value::Null, 1),
+        (format!("Look{}", &note[..9]), "Look", &some, 1),
+        ("Look[".to_owned(), "Look", &some, 1),
+        ("Look\n".to_owned(), "Look", &some, 1),
+        (format!("Look{}", &note[1..]), "Look", &some, 1),
+        (format!("{long} and more."), &*long, &some, 1),
+        ("Look at it".to_owned(), "Look", &some, 1),
+        (format!("Other{note}"), "Look", &some, 1),
     ] {
         let dir = ok(tempfile::tempdir());
         let path = store(dir.path(), true);
-        let with = |text: &str| Row {
-            text: Some(text.into()),
-            ..row("original", "o-e0000000001", 10)
+        let with = |text: &str| {
+            let mut r = row("original", "o-e0000000001", 10);
+            r.text = Some(text.into());
+            if files.is_array() {
+                r.doc["files"] = files.clone();
+            }
+            r
         };
         ok(ok(Writer::new(&path, "100", "-1001:8")).write(&[with(&was)]));
         let done = ok(ok(Writer::new(&path, "100", "-1001:8")).write(&[with(now)]));

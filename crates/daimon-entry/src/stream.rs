@@ -819,11 +819,17 @@ fn keep_whole(tx: &Connection, r: &Row, key: &str) -> rusqlite::Result<()> {
     .map(|_| ())
 }
 
-/// Whether the text that is there is this message's with the model's note, which
-/// an earlier release wrote too, cut at the bound.
+/// Whether the text that is there is this message's with the model's note of a
+/// file, which an earlier release wrote too: less than its start only where the
+/// bound cut it.
 fn with_note(r: &Row, was: Option<&str>) -> bool {
-    let note = was.and_then(|was| was.strip_prefix(r.text.as_deref()?));
-    r.kind == "original" && note.is_some_and(media::begins_note)
+    let (Some(was), Some(now)) = (was, r.text.as_deref()) else {
+        return false;
+    };
+    let start = if now.is_empty() { "" } else { "\n" }.to_owned() + media::KEPT_FOR_IT;
+    let note = was.strip_prefix(now).unwrap_or_default();
+    let cut = was.chars().count() == TEXT_BOUND && !note.is_empty() && start.starts_with(note);
+    r.kind == "original" && r.doc["files"].is_array() && (note.starts_with(&start) || cut)
 }
 
 /// Whether the row that is there is this one as an earlier release wrote it,
