@@ -796,7 +796,7 @@ impl Core {
             for (kind, ids) in &bundle.docs {
                 for (id, body) in ids {
                     if !kept(kind, id) {
-                        core.adopt(kind, id, body)?;
+                        crate::client::stored(|| core.adopt(kind, id, body))?;
                     }
                 }
             }

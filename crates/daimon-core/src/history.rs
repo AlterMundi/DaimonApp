@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::de::DeserializeOwned;
 
+use crate::client::stored;
 use crate::contract::{HistoryAsk, PairedHuman};
 use crate::engine::{APART, STANDS};
 use crate::events::{CoreEvent, EventKind};
@@ -301,7 +302,11 @@ impl<'a> Record<'a> {
                 self.cut = true;
                 break;
             }
-            match row.get_ref(0)?.as_str().map(serde_json::from_str) {
+            match row
+                .get_ref(0)?
+                .as_str()
+                .map(|body| stored(|| serde_json::from_str(body)))
+            {
                 Ok(Ok(doc)) => take(doc),
                 _ => self.unread += 1,
             }
@@ -698,7 +703,7 @@ impl<'a> Record<'a> {
             })
             .ok()?;
         rows.flatten()
-            .filter_map(|b| serde_json::from_str::<Delivery>(&b).ok())
+            .filter_map(|b| stored(|| serde_json::from_str::<Delivery>(&b)).ok())
             .filter(|d| d.kind == DeliveryKind::Notice)
             .filter(|d| Readers::of(&d.audience).allow(self.reader.alone.as_ref()))
             .filter(|d| d.conversation.as_ref() == Some(&self.reader.conversation))

@@ -67,6 +67,20 @@ fn change(path: &Path, word: &str) -> BTreeMap<(String, String), Value> {
     changed
 }
 
+/// The client of a record that has that word, or what is there in its place.
+fn of_a_record(word: &str) -> Surface {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    s.conversation("t", "alpha");
+    s.say("t", "first");
+    let now = s.now;
+    drop(s);
+    change(&path, word);
+    let s = Sim::reopen(&path, config(), caps(), now + 10);
+    s.core.home_address(&c("t")).unwrap().surface
+}
+
 fn read(word: &str) -> Surface {
     serde_json::from_value(json!(word)).unwrap()
 }
@@ -99,6 +113,7 @@ fn a_word_from_outside_is_checked() {
     let long = "a".repeat(CLIENT_ID_MAX + 1);
     for word in ["", "App", "a b", "a\nb", "a_b", "ñ", &long] {
         assert_eq!(ClientId::new(word), None, "{word:?}");
+        assert!(serde_json::from_value::<Surface>(json!(word)).is_err());
     }
     assert!(serde_json::from_value::<Surface>(json!(7)).is_err());
 }
@@ -117,7 +132,7 @@ fn nothing_new_of_another_client_is_taken() {
     s.core.receive(now, sent.clone()).unwrap();
     let before = documents(&path);
     for word in ["native-app", "Not a word"] {
-        let (other, now) = (read(word), s.t());
+        let (other, now) = (of_a_record(word), s.t());
         let address = incoming(Surface::Web, other).return_address;
         let text = || "hello".to_owned();
         let mut again = sent.clone();
@@ -197,7 +212,9 @@ fn an_adapter_is_told_no_damaged_word() {
 #[test]
 fn a_record_with_another_client_opens_and_keeps_its_word() {
     let damaged = "No es\nuna palabra ".repeat(9);
-    for word in ["daimonapp-native", damaged.as_str()] {
+    // Longer than anything that is kept for a client, and a word after it.
+    let long = "X".repeat(1 << 20);
+    for word in [damaged.as_str(), &long, "daimonapp-native"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("core.sqlite");
         let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
@@ -211,7 +228,7 @@ fn a_record_with_another_client_opens_and_keeps_its_word() {
         assert_eq!(changed.len(), 2, "one original and its answer");
 
         let mut s = Sim::reopen(&path, config(), caps(), now + 10);
-        let surface = read(word);
+        let surface = s.core.home_address(&c("t")).unwrap().surface;
         let pending = s.core.pending_deliveries(surface);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].destination.surface, surface);

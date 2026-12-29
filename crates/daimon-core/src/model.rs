@@ -37,7 +37,7 @@ pub enum Surface {
 impl Surface {
     /// The client's name, as an owner's description of a person names it
     /// (`telegram`, `web`, `matrix`, `internal`), or the word of any other.
-    pub fn client(self) -> &'static str {
+    pub fn client(&self) -> &str {
         match self {
             Surface::Telegram => "telegram",
             Surface::Web => "web",

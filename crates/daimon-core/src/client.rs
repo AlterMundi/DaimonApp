@@ -2,12 +2,13 @@
 //! (#1787): so that a new client needs no new release of the core.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::error::CoreError;
 use crate::model::Surface;
@@ -18,63 +19,99 @@ pub const CLIENT_ID_MAX: usize = 32;
 /// The word of a client: lowercase letters, digits and hyphens, at most
 /// [`CLIENT_ID_MAX`].
 ///
-/// [`ClientId::new`] checks a word from outside. What is already stored is read
-/// as it is and written back as it was, also when it is no such word: a record
-/// never keeps the core from opening. That one is not shown
+/// A word from outside that is none is not read. What the record already has in
+/// the place of one is read as it is and written back as it was
+/// ([`stored`]): a record never keeps the core from opening. It is not shown
 /// ([`ClientId::as_str`]) nor told to an adapter as a client.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct ClientId(&'static str);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientId(Word);
 
-/// The most bytes that all the words of a process have together. Each is kept
-/// once and for as long as it runs, so that a surface is a value that is copied:
-/// what has no room is not read, as before there was any other client.
-const WORDS_MAX: usize = 64 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Word {
+    /// A word, and how many of these bytes it has.
+    Valid([u8; CLIENT_ID_MAX], usize),
+    /// What a record has in the place of one.
+    Damaged(&'static str),
+}
 
-static WORDS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+/// What records have in the place of a word: each is kept once and for as long
+/// as the process runs, so that a surface is a value that is copied. Only
+/// [`stored`] adds to it, and the core has all that it reads in memory anyway.
+static DAMAGED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+
+thread_local! {
+    static STORED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reads a document of the record: one that has no word where a client goes is
+/// read all the same.
+pub(crate) fn stored<T>(read: impl FnOnce() -> T) -> T {
+    /// Back to what it was, also when the reading panics.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            STORED.set(self.0);
+        }
+    }
+    let _before = Before(STORED.replace(true));
+    read()
+}
 
 impl ClientId {
     /// The client of that word, where it is one and not one of those the core
     /// names: a client has one identity, and that is theirs.
     #[must_use]
     pub fn new(word: &str) -> Option<Self> {
-        if valid(word) && !named(word) {
-            Self::kept(word)
-        } else {
-            None
-        }
-    }
-
-    fn kept(word: &str) -> Option<Self> {
-        let mut words = WORDS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = words.get(word) {
-            return Some(Self(known));
-        }
-        let used: usize = words.iter().map(|known| known.len()).sum();
-        if used + word.len() > WORDS_MAX {
+        if !valid(word) || named(word) {
             return None;
         }
+        let mut bytes = [0; CLIENT_ID_MAX];
+        bytes
+            .get_mut(..word.len())?
+            .copy_from_slice(word.as_bytes());
+        Some(Self(Word::Valid(bytes, word.len())))
+    }
+
+    fn damaged(word: &str) -> Self {
+        let mut all = DAMAGED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = all.get(word) {
+            return Self(Word::Damaged(known));
+        }
         let known: &'static str = Box::leak(word.into());
-        words.insert(known);
-        Some(Self(known))
+        all.insert(known);
+        Self(Word::Damaged(known))
     }
 
     /// Whether it is a word, and not what a damaged record has in its place.
     #[must_use]
-    pub fn is_valid(self) -> bool {
-        valid(self.0)
+    pub fn is_valid(&self) -> bool {
+        matches!(self.0, Word::Valid(..))
     }
 
     /// The word, as it may be shown and told to a harness.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         if self.is_valid() {
-            self.0
+            self.written()
         } else {
-            "a client not known"
+            UNKNOWN
+        }
+    }
+
+    /// As the record has it.
+    fn written(&self) -> &str {
+        match &self.0 {
+            Word::Valid(bytes, length) => bytes
+                .get(..*length)
+                .and_then(|word| std::str::from_utf8(word).ok())
+                .unwrap_or(UNKNOWN),
+            Word::Damaged(word) => word,
         }
     }
 }
+
+/// What is shown of a client that has no word.
+const UNKNOWN: &str = "a client not known";
 
 impl Surface {
     /// Whether the core takes something new from this client or for it: this
@@ -114,13 +151,20 @@ fn valid(word: &str) -> bool {
     (1..=CLIENT_ID_MAX).contains(&word.len()) && word.chars().all(plain)
 }
 
+impl Serialize for ClientId {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(self.written())
+    }
+}
+
 impl<'de> Deserialize<'de> for ClientId {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
         let word = Cow::<'de, str>::deserialize(from)?;
-        if named(&word) {
-            return Err(D::Error::custom("the core names this client"));
+        match Self::new(&word) {
+            Some(client) => Ok(client),
+            None if STORED.get() && !named(&word) => Ok(Self::damaged(&word)),
+            None => Err(D::Error::custom("no word of a client that is not named")),
         }
-        Self::kept(&word).ok_or_else(|| D::Error::custom("no room for another client"))
     }
 }
 
@@ -142,17 +186,26 @@ impl JsonSchema for ClientId {
 mod tests {
     use super::*;
 
-    /// What it keeps has an end: past it a new word is not read, and those that
-    /// are known stand. No other unit test reads a client that is not named.
+    fn read(word: &str) -> Option<Surface> {
+        serde_json::from_value(word.into()).ok()
+    }
+
+    /// Only what a record has is kept, whatever its size: nothing that comes
+    /// from outside counts for what the next record may have.
     #[test]
-    fn the_words_that_are_kept_have_a_limit() {
-        let read = |word: &str| serde_json::from_value::<Surface>(word.into()).ok();
-        let first = read("Bad 0");
-        assert!(first.is_some());
-        let long = "x".repeat(1_000);
-        let kept = (1..1_000).take_while(|n| read(&format!("Bad {n} {long}")).is_some());
-        assert!((60..=65).contains(&kept.count()));
-        assert_eq!(read("Bad 0"), first);
-        assert_eq!(read("telegram"), Some(Surface::Telegram));
+    fn what_is_no_word_is_read_from_the_record_alone() {
+        let long = "X".repeat(1 << 20);
+        for word in ["Not a word", "", &long] {
+            assert_eq!(read(word), None);
+            let kept = stored(|| read(word));
+            assert!(kept.is_some());
+            assert_eq!(serde_json::to_value(kept).ok(), Some(word.into()));
+            assert_eq!(kept, stored(|| read(word)), "one identity");
+            assert_eq!(read(word), None);
+        }
+        assert_eq!(stored(|| read("telegram")), Some(Surface::Telegram));
+        assert_eq!(stored(|| read("native-app")), read("native-app"));
+        let known = DAMAGED.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(known.len(), 3);
     }
 }
