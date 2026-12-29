@@ -320,7 +320,10 @@ K111 A turn that outlives its core is told the truth by its tools: of a call tha
 K112 Antigravity over its SDK sends every file it looked at again in each request:
     once they no longer fit the oldest are left out, the same ones after a restart
     of the worker, and the session goes on. A request that does not fit without
-    them is refused once, with the reason, and the next turn is served.
+    them is refused once, with the reason, and the next turn is served. A 400 of
+    the provider, which got the request, stays uncertain, whatever its body.
+K113 Antigravity over its SDK: a run that fails while a task is behind, with its
+    connection open, ends no process: the next turn is served and the task's end told.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -4170,13 +4173,14 @@ def k107(route):
 
 
 def k112():
-    sent = []
+    sent, refusal = [], []
 
     class Provider(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             sent.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['request']['contents'])
-            self.send_response(200)
+            self.send_response(400 if refusal else 200)
             self.end_headers()
+            self.wfile.write(refusal.pop() if refusal else b'')
 
         def log_message(self, *_):
             pass
@@ -4202,15 +4206,31 @@ def k112():
                 assert answer(got) and files() == fits, (tid, got, files())
             a.open(native)
             assert answer(a.run('t4', 'After a restart')) and files() == fits, files()
+            a.open()
             before = len(sent)
             got = a.run('t5', 'Too much [fixture:bulk=70]')
             told = next(e for e in a.seen if e['event'] == 'outcome' and e['turn'] == 't5').get('stopped_early')
             assert got['result'] == 'completed' and not answer(got) and 'too large to send' in told['reason'], (got, told)
             assert len(sent) == before, 'the provider was asked'
-            assert answer(a.run('t6', 'And then?')) and files() == fits, files()
+            assert answer(a.run('t6', 'And then? [fixture:look=1]')) and len(sent) == before + 1, len(sent)
+            for tid, body in (('t7', b'remote refused this'), ('t8', b'{"error":{"code":400,"message":"no","status":"INVALID_ARGUMENT"}}')):
+                refusal.append(body)
+                before, got = len(sent), a.run(tid, 'Once more')
+                assert got['result'] == 'uncertain' and len(sent) == before + 1, (tid, got)
     finally:
         server.shutdown()
         server.server_close()
+
+
+def k113():
+    with Agy((), 'agy-sdk') as a:
+        a.open()
+        a.run('t1', 'First [fixture:background=4000]')
+        assert a.run('t2', 'Second [fixture:fails_waiting=1]')['reason'] == 'busy'
+        assert answer(a.run('t3', 'Next'))
+        a.until('the end of the task', lambda: a.w.wait('background', 0.2, a.seen) and any(e.get('ended') for e in a.seen))
+        ended = [t['status'] for e in a.seen for t in e.get('ended', [])]
+        assert ended == ['completed'], ended
 
 
 def k97(route):
@@ -5317,6 +5337,7 @@ def main():
                      *((f'K111 {r}: a turn that outlives its core is told what became of its calls', lambda r=r: k111(r))
                        for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')),
                      ('K112 Antigravity SDK: large files looked at never lock their conversation', k112),
+                     ('K113 Antigravity SDK: a failed run ends no process with a task behind', k113),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

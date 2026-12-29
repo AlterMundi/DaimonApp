@@ -196,6 +196,7 @@ pub fn main(argv: &[String]) -> i32 {
                  "user_agent": user_agent }),
     );
     let code = pump(ws, &mut child, &out);
+    line(&out, &json!({ "relay": "closed" }));
     end(&mut child);
     code
 }

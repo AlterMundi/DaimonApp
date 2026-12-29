@@ -20,14 +20,14 @@ fn errors_end_turns_by_what_code_assist_said() {
     assert_eq!(classify("Error 503, Message: overloaded", None), End::Busy);
     assert_eq!(classify("Error 401, Message: fake", None), End::Unavailable);
     assert!(matches!(classify("something else", None), End::Failed(_)));
-    // As localharness 0.1.24 tells the bridge's own refusal, and the provider's.
-    let of = |status| format!("Error 400, Message: too large, Status: {status}, Details: []");
+    // Only what the bridge says that it dropped was not sent, whatever the text.
+    let e = "Error 400, Message: no, Status: BRIDGE, Details: []";
+    let dropped = json!({ "relay": "upstream", "status": 400, "not_sent": "too large" });
+    let remote = json!({ "relay": "upstream", "status": 400, "message": "" });
     let refused = End::Refused("too large".into());
-    assert_eq!(classify(&of("BRIDGE"), None), refused);
-    assert!(matches!(
-        classify(&of("INVALID_ARGUMENT"), None),
-        End::Failed(_)
-    ));
+    assert_eq!(classify(e, Some(&dropped)), refused);
+    assert!(matches!(classify(e, Some(&remote)), End::Failed(_)));
+    assert!(matches!(classify(e, None), End::Failed(_)));
 }
 
 #[test]
@@ -641,6 +641,34 @@ fn an_error_that_the_model_answers_after_does_not_end_the_turn() {
                 _ => assert_eq!(*end, End::Busy),
             }
         }
+    }
+}
+
+/// What the model had said before the error, told again, is no answer to it.
+#[test]
+fn a_repeated_step_does_not_clear_an_error() {
+    let step = |state: &str, text: &str| {
+        json!({ "trajectoryId": "cid", "stepIndex": 1, "state": state, "source": "SOURCE_MODEL",
+                "target": "TARGET_USER", "text": text })
+    };
+    let failed = json!({ "trajectoryId": "cid", "stepIndex": 2, "state": "STATE_ERROR",
+        "source": "SOURCE_SYSTEM", "errorMessage": "real failure" });
+    for (before, after, end) in [
+        ("STATE_DONE", "first", End::Failed("real failure".into())),
+        ("STATE_ACTIVE", "first", End::Failed("real failure".into())),
+        ("STATE_ACTIVE", "first and more", End::Completed),
+    ] {
+        let (mut s, _sent) = wired(1);
+        s.submit("the prompt").unwrap();
+        s.step_update(&user_step(0, "the prompt"));
+        s.step_update(&step(before, "first"));
+        s.step_update(&failed);
+        s.step_update(&step("STATE_DONE", after));
+        let out = s.trajectory(&json!({ "trajectoryId": "cid", "state": "STATE_FULLY_IDLE" }));
+        assert!(
+            matches!(out.last(), Some(Native::Ended(e)) if *e == end),
+            "{before} {after}: {out:?}"
+        );
     }
 }
 

@@ -108,10 +108,9 @@ const MAX_FAILURES: usize = 32;
 /// How a turn that ended with an error ends for the kit: the error's text from
 /// localharness and what the bridge saw of Code Assist.
 pub fn classify(error: &str, upstream: Option<&Value>) -> End {
-    // The bridge's own 400: Code Assist was sent nothing.
+    // The bridge says that it dropped this request: Code Assist got nothing.
     if status_in(error) == Some(400)
-        && let Some((_, said)) = error.split_once("Message: ")
-        && let Some((why, _)) = said.split_once(", Status: BRIDGE")
+        && let Some(why) = upstream.and_then(|u| u["not_sent"].as_str())
     {
         return End::Refused(why.into());
     }
@@ -179,8 +178,8 @@ pub struct Session {
     /// restart of localharness, until the core commits a fresh prompt.
     stopped: bool,
     error: Option<String>,
-    /// The last run failed: localharness closes its connection after it.
-    closes: bool,
+    /// The last run failed: localharness may close its connection.
+    failed: bool,
     /// Code Assist's refusals told by the bridge in this turn, oldest first,
     /// not yet attributed to a subagent's failure.
     failures: VecDeque<Value>,
@@ -484,11 +483,17 @@ impl Session {
         {
             p.finish(2_000);
         }
-        // What is written to one that closes is lost.
-        if std::mem::take(&mut self.closes)
-            && let Some(mut p) = self.proc.take()
+        // After a failed run localharness closes its connection some moments
+        // later, and does not read what is written meanwhile. One that is not
+        // seen to close goes on, with its tasks.
+        if std::mem::take(&mut self.failed)
+            && let Some(p) = self.proc.as_mut()
         {
-            p.finish(2_000);
+            let closed = |v: &Value| v["relay"] == "closed";
+            let seen = kit.wait_for_or_end(p.generation, Duration::from_secs(2), closed);
+            if !matches!(seen, Err(false)) {
+                p.finish(5_000);
+            }
         }
         if self.proc.as_mut().is_some_and(Proc::alive) {
             return Ok(());
@@ -736,6 +741,13 @@ impl Session {
                     self.report(kit, "upstream", v);
                 }
                 "token" => self.report(kit, "token", v),
+                "closed" => {
+                    // Nothing written to it now is read: it is over.
+                    if let Some(p) = self.proc.as_mut() {
+                        p.finish(5_000);
+                    }
+                    return self.exited(generation);
+                }
                 "bridge_error" | "failed" => {
                     eprintln!("relay: {v}");
                     self.report(kit, "bridge", v);
@@ -1161,8 +1173,9 @@ impl Session {
                     return out;
                 }
                 self.step = Some(key.clone());
-                if !text.trim().is_empty() {
-                    // The model answers: the turn did not end on an error before.
+                let new = self.texts.get(&key) != Some(&text) && !self.parted.contains(&key);
+                if new && !text.trim().is_empty() {
+                    // The model goes on: the turn did not end on an error before.
                     self.error = None;
                 }
                 if text.trim().is_empty() {
@@ -1171,7 +1184,7 @@ impl Session {
                     if self.parted.insert(key.clone()) {
                         out.push(Native::Part(text.clone()));
                     }
-                } else if self.texts.get(&key) != Some(&text) && !self.parted.contains(&key) {
+                } else if new {
                     out.push(Native::Text(text.clone()));
                 }
                 self.texts.insert(key, text);
@@ -1371,7 +1384,7 @@ impl Session {
                     self.refusal = Some((RefusalReason::Quota, *reset));
                 }
                 self.interrupting = false;
-                self.closes = !s("error").is_empty();
+                self.failed = !s("error").is_empty();
                 self.error = None;
                 self.failures.clear();
                 self.failed_children.clear();

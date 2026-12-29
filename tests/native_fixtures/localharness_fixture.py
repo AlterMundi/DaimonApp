@@ -287,9 +287,10 @@ class LocalHarness(Harness):
         contents = [{'role': 'model', 'parts': [{'functionResponse': {
             'id': str(i), 'name': 'view_file', 'parts': [x], 'response': {'output': 'the file'}}}]} for i, x in enumerate(data)]
         contents.append({'role': 'user', 'parts': [{'text': 'x' * (int(d.get('bulk') or 0) * 1_000_000)}]})
-        base = self.config['models'][0]['geminiApiEndpoint']['baseUrl']
+        model = self.config['models'][0]
+        url = f"{model['geminiApiEndpoint']['baseUrl']}/v1beta/models/{model['name']}:streamGenerateContent?alt=sse"
         try:
-            urllib.request.urlopen(f'{base}/v1beta/models/m:streamGenerateContent?alt=sse', json.dumps({'contents': contents}).encode()).read()
+            urllib.request.urlopen(url, json.dumps({'contents': contents}).encode()).read()
         except urllib.error.HTTPError as e:
             said = json.loads(e.read())['error']
             return f"Error {e.code}, Message: {said['message']}, Status: {said['status']}, Details: []"
@@ -297,12 +298,18 @@ class LocalHarness(Harness):
 
     # The Claude fixture's turn, in localharness's events ----------------
     def turn(self, text, continuation=None):
-        error = self.asked(parse(text))
+        d = parse(text)
+        if d.get('fails_waiting'):
+            self.accepted(text)
+            return self.at(self.waited(), error='Error 503, Message: busy')
+        error = self.asked(d)
         if not error:
             return super().turn(text, continuation)
         self.native.received('submit', text)
+        self.entry('user', text)
         self.accepted(text)
         self.refused(error, False)
+        time.sleep(0.05)
         self.ws.conn.close()  # as 0.1.24 does after a run that failed
         sys.exit(0)
 
