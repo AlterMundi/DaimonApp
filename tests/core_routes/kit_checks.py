@@ -1052,7 +1052,7 @@ def k73b():
             # refused to the core, and the one the core sends after the reset
             # names the label of the process it reaches.
             owner_list(p.root, servers)
-            resets = [p.limit(s, 3) for s in ('s2', 's3') if s != origin] + [p.limit(origin, 600)]
+            resets = [p.limit(s, 10) for s in ('s2', 's3') if s != origin] + [p.limit(origin, 600)]
             refused = w.run('t3', 'Waits')
             assert refused['result'] == 'refused_before_work' and refused['reason'] == 'quota', refused
             time.sleep(max(0, min(resets) - time.time()) + 0.2)
