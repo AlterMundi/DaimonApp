@@ -169,37 +169,53 @@ class HomePublisher:
             sync_directory(self.root)
             return {'revoked': True}
 
-    def enroll_all(self, outputs):
-        """Every topic of the paired human, a new one too, holds a grant that works: OUTPUTS/THREAD.json,
-        where the kit looks for it. One that works stands as it is; any other is replaced. A topic
-        that fails does not stop the others."""
+    def works(self, output, topic):
+        """Whether a credential file is whole and gives access to this topic."""
+        try:
+            held = read_json(output)
+            token = held['authorization'].removeprefix('HomePublisher ')
+            if (held['schema'], held['topic']) != (CREDENTIAL, topic) \
+                    or held['grant_id'] != hashlib.sha256(token.encode()).hexdigest():
+                return None
+            self.authenticate(held['authorization'], topic)
+            return held['grant_id']
+        except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
+            return None
+        except Refusal as error:
+            if error.status not in (401, 403):
+                raise
+            return None
+
+    def enroll_all(self, chat, outputs):
+        """Every topic of the paired human in this chat, a new one too, holds a grant that works, at
+        OUTPUTS/THREAD.json, where the kit looks for it. One that works stands as it is. What is issued
+        here carries its topic in its label: each pass leaves only the one that the file names, so an
+        attempt that was cut leaves nothing behind. A topic that fails does not stop the others."""
         check(self.enabled, 404, 'home_publisher_not_configured')
-        outputs, made, failed = directory(Path(outputs)), [], {}
+        outputs, made, failed, issued = directory(Path(outputs)), [], {}, {}
         with lock(outputs / 'enroll-all.lock'):
+            for record in self.root.glob('*.json'):
+                try:
+                    issued.setdefault(read_json(record)['label'], set()).add(record.stem)
+                except (ValueError, KeyError, TypeError, OSError):
+                    continue
             for row in self.provider.bindings():
                 thread = row['thread_id']
-                if not thread:
+                if row['chat_id'] != chat or not thread or thread < 0:
                     continue
-                output, new = outputs / f'{thread}.json', outputs / f'{thread}.json.new'
+                output, new, label = outputs / f'{thread}.json', outputs / f'{thread}.json.new', f'every topic {chat}:{thread}'
                 try:
-                    held = read_json(output) if output.exists() else {}
                     topic = self.provider.identity(row)
-                    try:
-                        self.authenticate(held.get('authorization'), topic)
-                        continue
-                    except Refusal as error:
-                        if error.status not in (401, 403, 409):
-                            raise
-                    if new.exists():  # an attempt that was cut
-                        self.revoke(read_json(new)['grant_id'])
-                        new.unlink()
-                    self.enroll(topic, new)
-                    os.replace(new, output)
-                    sync_directory(outputs)
-                    if held:
-                        self.revoke(held['grant_id'])
-                    made.append(thread)
-                except (Refusal, ValueError, KeyError, OSError) as error:
+                    stands = self.works(output, topic)
+                    if not stands:
+                        new.unlink(missing_ok=True)
+                        stands = self.enroll(topic, new, label=label)['grant_id']
+                        os.replace(new, output)
+                        sync_directory(outputs)
+                        made.append(thread)
+                    for ident in issued.get(label, set()) - {stands}:
+                        self.revoke(ident)
+                except (Refusal, ValueError, OSError) as error:
                     failed[thread] = error.reason if isinstance(error, Refusal) else type(error).__name__
         return {'enrolled': made, 'failed': failed}
 
@@ -288,6 +304,7 @@ def main(argv=None):
     enroll.add_argument('output', type=Path)
     enroll.add_argument('--seconds', type=int, help='An end of its own; none: it stands until revoked')
     every = commands.add_parser('enroll-all', help='Every topic without a grant that works gets one, with no end')
+    every.add_argument('chat', type=int)
     every.add_argument('outputs', type=Path)
     revoke = commands.add_parser('revoke')
     revoke.add_argument('grant_id')
@@ -298,7 +315,7 @@ def main(argv=None):
     try:
         publisher = HomePublisher(config, provider)
         result = (publisher.enroll(args.topic, args.output, args.seconds) if args.command == 'enroll'
-                  else publisher.enroll_all(args.outputs) if args.command == 'enroll-all'
+                  else publisher.enroll_all(args.chat, args.outputs) if args.command == 'enroll-all'
                   else publisher.revoke(args.grant_id))
     except (Refusal, ValueError, OSError) as error:
         parser.exit(1, (error.reason if isinstance(error, Refusal) else str(error)) + '\n')

@@ -341,36 +341,64 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def test_every_topic_of_the_human_holds_a_grant_that_works(self):
         outputs = self.root / 'grants-of-topics'
-        def held(thread):
-            return json.loads((outputs / f'{thread}.json').read_text())
-        def works(thread, topic):
-            return self.publisher.authenticate(held(thread)['authorization'], topic)
-        self.assertEqual(self.publisher.enroll_all(outputs), {'enrolled': [1, 7], 'failed': {}})
+        file = lambda thread: outputs / f'{thread}.json'
+        held = lambda thread: json.loads(file(thread).read_text())
+        every = lambda: self.publisher.enroll_all(100, outputs)
+        def sql(*statements):
+            with closing(sqlite3.connect(self.db)) as db, db:
+                for statement in statements:
+                    db.execute(statement)
+        def whole():
+            """Each topic of the chat works with its own file, and there is one record for each."""
+            rows = {row['thread_id']: self.provider.identity(row) for row in self.provider.bindings() if row['chat_id'] == 100}
+            for thread, topic in rows.items():
+                self.assertEqual(self.publisher.works(file(thread), topic), held(thread)['grant_id'])
+            self.assertEqual({path.stem for path in (self.root / 'publisher-grants').glob('*.json')},
+                             {held(thread)['grant_id'] for thread in rows})
+        self.assertEqual(every(), {'enrolled': [1, 7], 'failed': {}})
         self.assertNotIn('expires', held(7))
-        self.assertFalse((outputs / '8.json').exists())  # another human's
-        works(1, self.entry), works(7, self.worker)
-        # Again: nothing is issued twice.
+        self.assertFalse(file(8).exists())  # another human's
+        whole()
+        # Again, and with the same number in another chat of the same human: nothing is issued.
+        sql("INSERT INTO sessions VALUES(5,200,7,100,'elsewhere',0,'Elsewhere',0,'')")
         before = held(7)
-        self.assertEqual(self.publisher.enroll_all(outputs)['enrolled'], [])
-        self.assertEqual(held(7), before)
+        self.assertEqual((every()['enrolled'], held(7)), ([], before))
         # A new topic, one whose grant was revoked and one of another generation.
         self.publisher.revoke(held(1)['grant_id'])
-        with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("UPDATE sessions SET codex_thread_id='next' WHERE id=2")
-            db.execute("INSERT INTO sessions VALUES(4,100,9,100,NULL,0,'New',0,'')")
-        # An attempt that was cut leaves its file, and its grant does not stay.
-        cut = self.publisher.enroll(self.entry, outputs / '1.json.new')['grant_id']
-        self.assertEqual(self.publisher.enroll_all(outputs), {'enrolled': [1, 7, 9], 'failed': {}})
-        now = {row['thread_id']: self.provider.identity(row) for row in self.provider.bindings()}
-        for thread, topic in now.items():
-            works(thread, topic)
-        records = {path.stem for path in (self.root / 'publisher-grants').glob('*.json')}
-        self.assertEqual(records, {held(thread)['grant_id'] for thread in now})
-        self.assertNotIn(cut, records)
-        # One that cannot be read is told, and the others go on.
-        (outputs / '1.json').write_text('{')
-        (outputs / '9.json').unlink()
-        told = self.publisher.enroll_all(outputs)
+        sql("UPDATE sessions SET codex_thread_id='next' WHERE id=2", "INSERT INTO sessions VALUES(4,100,9,100,NULL,0,'New',0,'')")
+        self.assertEqual(every(), {'enrolled': [1, 7, 9], 'failed': {}})
+        whole()
+        # Cut at each step of a replacement: the next pass ends it, and leaves no record of the cut one.
+        import dashboard.home_publisher as module
+        class Cut(BaseException):
+            pass
+        for number, (owner, name) in enumerate(((module.os, 'open'), (module.json, 'dump'), (module.os, 'replace'), (self.publisher, 'revoke'))):
+            sql(f"UPDATE sessions SET codex_thread_id='cut-{number}' WHERE id=2")
+            real = getattr(owner, name)
+            def cut(*args, **more):
+                # Of the publisher's own writes only, not of the records'.
+                if name in ('open', 'replace') and not str(args[0]).endswith('.json.new'):
+                    return real(*args, **more)
+                if name == 'dump' and 'authorization' not in args[0]:
+                    return real(*args, **more)
+                raise Cut
+            # As a process that ends there: what would tidy up after an error does not run either.
+            with self.subTest(name), patch.object(owner, name, cut), patch.object(Path, 'unlink', lambda *a, **k: None):
+                self.assertRaises(Cut, every)
+            every()
+            whole()
+            self.assertFalse((outputs / '7.json.new').exists())
+        # A file that is not a whole credential is replaced, whatever it holds.
+        for broken in ('', '{', '[]', '{}', json.dumps({**held(1), 'schema': 'other'}), json.dumps({**held(1), 'grant_id': 'f' * 64})):
+            with self.subTest(broken=broken[:12]):
+                file(1).write_text(broken)
+                self.assertEqual(every(), {'enrolled': [1], 'failed': {}})
+                whole()
+        # One that fails is told, and the others go on.
+        file(1).unlink()
+        file(1).mkdir()
+        file(9).unlink()
+        told = every()
         self.assertEqual((told['enrolled'], list(told['failed'])), ([9], [1]))
 
     def test_foreign_topic_is_never_enrolled(self):
