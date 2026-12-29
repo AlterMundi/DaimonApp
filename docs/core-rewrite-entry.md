@@ -2065,6 +2065,10 @@ or today's quota refusal with its reset.
   pin in the pool, so it is the same after a restart. If it is limited,
   expired or logged out, the broker moves the session: it copies the history,
   checks it, moves the pin, and Claude resumes the same native session there.
+  A Claude at rest ends before the copy: it writes lines of its own to its
+  history until then (`last-prompt`, `mode`, `cost-state`), and with those the
+  copy it leaves would be no beginning of the history that goes on. The broker
+  replaces such a one only after ten minutes with nobody writing it.
 - **Early moves.** With `"proactiveMoves": true` in the pool file, a session
   also moves once its seat passes the broker's threshold (80 % used, or more
   with a fast burn, at most 90 %) and another verified seat has at least 15

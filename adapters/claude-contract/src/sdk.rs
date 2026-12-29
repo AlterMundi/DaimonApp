@@ -341,6 +341,10 @@ fn waits() -> [(&'static str, String); 2] {
 /// How long the end of a native turn may follow its Stop hook.
 const NATIVE_END: Duration = Duration::from_secs(10);
 
+/// How long a Claude at rest may take to end before its history is copied: it
+/// writes its last lines.
+const LAST_LINES_MS: u64 = 2_000;
+
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
 
@@ -713,8 +717,9 @@ impl Sdk {
     /// at every turn boundary, so that a move that is due (the seat is out,
     /// or past the pool's early threshold) happens there. `ending`: the
     /// native turn is at its end (its Stop hook), so it is not cut. Claude
-    /// ends if it runs on another one, or if its work was cut for the move;
-    /// says whether Claude must start again.
+    /// ends for a move, also for one that then does not come about, and where
+    /// it runs in another directory. Says whether the session has another
+    /// account now, and not whether Claude ended.
     fn sit(&mut self, kit: &mut Kit, ending: bool) -> Result<bool, String> {
         self.refusal = None;
         if self.pool.is_none() {
@@ -752,6 +757,7 @@ impl Sdk {
             workspace: &self.workspace,
             started: self.started,
             idle,
+            alive: self.proc.is_some(),
             busy,
             human: kit.from_person,
         };
@@ -763,6 +769,14 @@ impl Sdk {
         let cut_generation = &mut self.cut_generation;
         let mut outgoing = None;
         let cut = |c: &Cut| {
+            if idle {
+                // Nothing is cut. It ends by itself, so that what it writes to
+                // its history as it does goes along with the session.
+                if let Some(mut p) = proc.take() {
+                    p.finish(LAST_LINES_MS);
+                }
+                return Ok(());
+            }
             // What ran is kept on the disk first, from the list of background
             // tasks Claude gave (#1798), each as not settled yet: the new
             // Claude is told of it whenever it starts, by this worker or the
@@ -791,10 +805,11 @@ impl Sdk {
         match taken {
             Ok(Taken {
                 moved,
+                restart,
                 transcript,
                 usage,
             }) => {
-                if moved {
+                if restart {
                     self.proc = None;
                 }
                 self.transcript = transcript;
@@ -1208,7 +1223,8 @@ impl Sdk {
     /// back with its next native turn, not in a continuation that its Stop
     /// hook takes (seen in 2.1.354), so that continuation is the next turn.
     pub fn continues(&mut self, kit: &mut Kit) -> Continues {
-        if self.pool.is_some() && self.sit(kit, true) != Ok(false) {
+        // It is a new one also where a move that ended it did not come about.
+        if self.pool.is_some() && (self.sit(kit, true).is_err() || self.proc.is_none()) {
             return Continues::NewProcess;
         }
         let missed = kit.not_connected.clone();

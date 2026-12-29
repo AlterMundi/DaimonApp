@@ -66,7 +66,7 @@ def stay(broker, pool, native, current):
     return current
 
 
-def take(broker, pool, *, native, home, workspace, started, idle, human, busy=False):
+def take(broker, pool, *, native, home, workspace, started, idle, human, busy=False, alive=False):
     """The session's own seat while it has quota, or else the one it moved to.
 
     `idle`: Claude runs nothing that its end would cut. `busy`: Claude has
@@ -76,7 +76,12 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
     idle is otherwise answered with `cut` and the seats: the adapter ends
     Claude, records what ran, and asks again (#1794). That is a seat that is
     out, whose work cannot go on anyway, or an early move at the end of a
-    native turn (its Stop hook), which cuts nothing."""
+    native turn (its Stop hook), which cuts nothing. `alive`: a Claude that
+    does nothing has its process still. It is answered `cut` too, so that it
+    ends before the copy: it writes lines of its own to its history until
+    then, and with those the copy it leaves is no part of the history that
+    went on, so the broker takes the session back there only ten minutes
+    later."""
     def history(account):
         return broker.transcript_paths(account["configurationDirectory"], workspace, native)[1]
 
@@ -108,7 +113,7 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
     early = bool(offer) and offer.get("reason") == "headroom"
     if offer and not idle and early and busy:
         chosen, offer = stay(broker, pool, native, offer["from"]), None
-    elif offer and not idle:
+    elif offer and (alive or not idle):
         return {"cut": "headroom" if early else "quota", "from": offer["from"].get("slot"),
                 "to": offer["to"]["slot"]}
     elif early:

@@ -41,6 +41,8 @@ pub struct Session<'a> {
     pub started: bool,
     /// Claude does nothing that its end would cut: it may move.
     pub idle: bool,
+    /// Its process is there, at rest or not: it writes to its history.
+    pub alive: bool,
     /// Claude has subagents or commands in the background, or is inside a
     /// native turn of its own (one its background work woke): an early move
     /// waits until it is not.
@@ -58,8 +60,9 @@ struct Out {
     until: u64,
 }
 
-/// A move that is due while Claude works (#1794): its work is cut, the
-/// session moves, and the work is taken up again on the new seat.
+/// A move that is due while Claude is there: it ends before its history is
+/// copied. Where it works (#1794) that work is cut, and taken up again on the
+/// new seat.
 pub struct Cut {
     /// `headroom` (an early move, past the pool's threshold) or `quota` (the
     /// seat is out).
@@ -71,8 +74,11 @@ pub struct Cut {
 
 /// The seat a turn takes.
 pub struct Taken {
-    /// Claude must start again: another seat, or its work was cut.
+    /// It is another account: what the one before refused may be given here.
+    /// The same one under another name, or in another directory, is not.
     pub moved: bool,
+    /// Claude does not run there: another account, or another directory.
+    pub restart: bool,
     /// The history the seat holds.
     pub transcript: Option<String>,
     /// How much of the seat's plan is used.
@@ -328,11 +334,11 @@ impl Pool {
 
     /// Takes the session's seat for a turn and puts it in the harness's
     /// environment, once what the provider said of it is recorded. Returns
-    /// whether Claude must start again, and the history the seat holds.
+    /// whether it is another account, and the history the seat holds.
     ///
-    /// Called at a turn boundary only. Where a move is due while Claude works,
-    /// `cut` ends Claude with its background work first (#1794), once what
-    /// ran is kept: where it cannot be, nothing is cut and the turn is
+    /// Called at a turn boundary only. Where a move is due while Claude is
+    /// there, `cut` ends it first, and with it its background work (#1794), once
+    /// what ran is kept: where it cannot be, nothing is cut and the turn is
     /// refused before work. The seat is
     /// then asked for again, for a Claude that runs nothing, and the history
     /// is copied only once no process writes it.
@@ -351,7 +357,7 @@ impl Pool {
         let human = (!self.held_up || session.idle || !session.human).then_some(session.human);
         self.held_up = false;
         let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
-                           "idle": session.idle, "busy": session.busy, "human": human });
+                           "idle": session.idle, "alive": session.alive, "busy": session.busy, "human": human });
         let mut answer = self.answer(&take);
         let mut was_cut = false;
         if let (Some(why), Some(to)) = (answer["cut"].as_str(), answer["to"].as_str()) {
@@ -362,14 +368,19 @@ impl Pool {
                 to: to.into(),
             };
             eprintln!(
-                "rotating seat: {} on {} -> {}; its work is cut and resumed",
+                "rotating seat: {} on {} -> {}{}",
                 if c.why == "quota" {
                     "quota exhausted"
                 } else {
                     "quota nearly used"
                 },
                 c.from,
-                c.to
+                c.to,
+                if session.idle {
+                    ""
+                } else {
+                    "; its work is cut and resumed"
+                }
             );
             if let Err(e) = cut(&c) {
                 // What runs could not be kept: nothing is ended for the move,
@@ -381,7 +392,7 @@ impl Pool {
             was_cut = true;
             // The breaker counted this turn already: the second ask leaves it out.
             let again = json!({ "native": session.native, "home": self.home, "workspace": workspace,
-                                "started": session.started, "idle": true, "busy": false, "human": null });
+                                "started": session.started, "idle": true, "alive": false, "busy": false, "human": null });
             answer = self.answer(&again);
         }
         let text = |field: &str| answer[field].as_str().map(String::from);
@@ -413,15 +424,18 @@ impl Pool {
             directory,
             account,
         };
-        let moved = self.seat.as_ref() != Some(&seat);
-        if moved {
+        let before = self.seat.as_ref();
+        let moved = before.is_none_or(|b| b.account != seat.account);
+        let restart = moved || before.is_none_or(|b| b.directory != seat.directory);
+        if before != Some(&seat) {
             eprintln!("Claude seat: {}", seat.slot);
             args.env.retain(|(k, _)| k != CONFIG_DIR);
             args.env.push((CONFIG_DIR.into(), seat.directory.clone()));
             self.seat = Some(seat);
         }
         Ok(Taken {
-            moved: moved || was_cut,
+            moved,
+            restart,
             transcript: answer["transcript"].as_str().map(String::from),
             usage: usage(&answer["windows"]),
         })

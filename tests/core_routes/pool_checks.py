@@ -403,6 +403,33 @@ def never_given(p):
     assert told(w, 'Third') == [None], w.history()
 
 
+def returns(p):
+    """A session goes back at once to a seat it left: Claude wrote lines of its
+    own there as it ended, and they went with it. No copy is set aside, and
+    the history has every turn."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t0', 'First'))
+    (w.state / 'closes').touch()
+    been = [p.pin(native)]
+    for n in range(4):
+        p.limit(been[-1], 600)
+        assert texts(w.run(f'm{n}', f'Move {n} [fixture:reply=Served {n}]')) == [f'Served {n}']
+        been.append(p.pin(native))
+        assert been[-1] != been[-2], been
+        (p.seat(been[-2]) / 'limit.json').unlink()
+        with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('DELETE FROM limits')
+            db.execute('DELETE FROM usage')
+    assert len(set(been)) < len(been), been
+    asked = p.prompts(been[-1], native)
+    assert all(any(f'Move {n}' in said for said in asked) for n in range(4)) and 'First' in asked[0], asked
+    assert not list(p.root.glob('pool/**/*.diverged-*')), 'a copy was set aside'
+    [now] = p.seat(been[-1]).glob(f'projects/*/{native}.jsonl')
+    for left in p.root.glob(f'pool/s?/projects/*/{native}.jsonl'):
+        assert now.read_bytes().startswith(left.read_bytes()), f'{left} has lines that the session lost'
+
+
 def every_seat(p):
     """Two seats are out and nobody knew: the third one runs it."""
     w = p.worker()
@@ -909,6 +936,62 @@ def early_move(p):
     p.used(target, 0.85)
     texts(w.run('t3', 'Third'))
     assert p.pin(native) == target
+
+
+def early_not_moved(p):
+    """An early move that does not come about, as the other seats hold a history
+    of their own, is no move: a refusal that names no reset ends the turn, and
+    the message is not given to the same seat again."""
+    w, native, origin = early(p)
+    [held] = p.seat(origin).glob(f'projects/*/{native}.jsonl')
+    p.used(origin, 0.81)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+        other = p.seat(s) / held.relative_to(p.seat(origin))
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(held.read_bytes() + (json.dumps({'type': 'mode', 'sessionId': native}) + '\n').encode())
+        other.chmod(0o600)
+    p.limit(origin, 600, undated=True)
+    refused = w.run('t2', 'Second')
+    assert refused['result'] == 'refused_before_work', refused
+    assert p.pin(native) == origin and times(w, 'Second') == 1, w.history()
+    (p.seat(origin) / 'limit.json').unlink()
+    assert 'remember' in texts(w.run('t3', 'Third'))[0]
+    assert p.pin(native) == origin and times(w, 'Third') == 1 and not noted(w), w.history()
+
+
+def renamed(p, directory=False):
+    """The pool's owner changes the name of a seat, or its `directory`, while
+    it refuses a message: it is the same account, which is not given it again.
+    Claude runs where the seat is now."""
+    w, native, origin = early(p)
+    p.limit(origin, 600, undated=True)
+    w.send(*turn('t2', 'Second [fixture:slow=1600]'))
+    until('it was not given', lambda: times(w, 'Second'), 20)
+    pool = json.loads(p.file.read_text())
+    [seat] = [a for a in pool['accounts'] if a['slot'] == origin]
+    if directory:
+        other = p.root / 'pool' / 'elsewhere'
+        shutil.copytree(p.seat(origin), other)
+        (other / 'limit.json').unlink()
+        seat['configurationDirectory'] = str(other)
+    else:
+        seat['slot'] = 'renamed'
+    changed = p.file.with_suffix('.new')
+    changed.write_text(json.dumps(pool))
+    changed.chmod(0o600)
+    changed.replace(p.file)
+    if directory:  # the broker keeps a session where it was, until it has it elsewhere
+        with contextlib.closing(sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)) as db, db:
+            db.execute('UPDATE pins SET config=?', (str(other),))
+    refused = w.wait('outcome', 30, turn='t2')['result']
+    assert refused['result'] == 'refused_before_work', refused
+    assert times(w, 'Second') == 1 and not p.rows('SELECT 1 FROM transitions'), w.history()
+    (p.seat(origin) / 'limit.json').unlink()
+    assert 'remember' in texts(w.run('t3', 'Third'))[0]
+    assert times(w, 'Third') == 1 and json.loads((w.state / 'seat.json').read_text())['slot'] == seat['slot'], w.history()
+    if directory:
+        assert any('Third' in x for x in p.prompts('elsewhere', native)), 'Claude runs in the old directory'
 
 
 def early_waits_for_work(p):
@@ -1462,6 +1545,7 @@ CHECKS = [
     ('every seat is tried before the turn is refused', every_seat),
     ('a prompt after a refusal says so, and no other does', refusals_told),
     ('a step of a goal that went nowhere is no refusal of the provider', never_given),
+    ('a session goes back at once to a seat it left, with its whole history', returns),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
     ('a session keeps its seat, also across a restart', stays),
@@ -1483,6 +1567,9 @@ CHECKS = [
     ('a turn that background work woke on a seat that is out is cut', own_turn_cut),
     ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),
     ('at 81 % used, with a seat at 30 %, it moves at the next turn', early_move),
+    ('an early move that does not come about gives the message once', early_not_moved),
+    ('a seat that has another name now is given the message once', renamed),
+    ('... and so is one in another directory, where Claude then runs', functools.partial(renamed, directory=True)),
     ('an early move waits while subagents and background work run, also over a stop before commit', early_waits_for_work),
     ('an early move cuts nothing over a worker restart', early_waits_over_a_restart),
     ('a seat that is out: a stop before commit still resumes the cut work, apart from the next request', stopped_before_commit),
@@ -1518,7 +1605,7 @@ CHECKS = [
 ]
 
 # With the pool's early moves on, as the owner's pool has them (Refactor).
-EARLY = (early_move, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
+EARLY = (early_move, early_not_moved, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
 
 
 def main():
