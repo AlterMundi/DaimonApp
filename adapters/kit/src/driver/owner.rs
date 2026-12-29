@@ -391,10 +391,17 @@ impl<B: Backend> Driver<B> {
             return;
         };
         let mut cut = self.background.clone();
-        if cut.is_empty() {
-            // Only what is seen, once the harness's last helpers had time to end.
-            let left = self.still_runs().and_then(|_| self.left_running().ok());
-            cut.extend(left.into_iter().flatten().map(|what| BackgroundTask {
+        // Once the harness's last helpers had time to end.
+        if cut.is_empty() && self.still_runs().is_some() {
+            // The list of a harness that names its work, or else what is seen.
+            let caps = self.b.capabilities(&self.kit.args.profile);
+            let lists = caps.is_some_and(|c| c.background.is_some());
+            let listed = lists.then(|| self.b.runs(&mut self.kit).background);
+            let mut left = listed.unwrap_or_default();
+            if left.is_empty() {
+                left = self.left_running().unwrap_or_default();
+            }
+            cut.extend(left.into_iter().map(|what| BackgroundTask {
                 id: self.kit.next_id("cut"),
                 what,
             }));
@@ -403,11 +410,14 @@ impl<B: Backend> Driver<B> {
             return;
         }
         let what: Vec<&str> = cut.iter().map(|t| t.what.as_str()).collect();
+        let what = what.join("; ");
         let text = format!(
-            "[Left running when the process that ran it had to end: {}. It was cut, or goes on with nobody to tell its end; it is not started again by itself.]",
-            what.join("; ")
+            "[Left running when the process that ran it had to end: {what}. It was cut, or goes on with nobody to tell its end; it is not started again by itself.]"
         );
         self.keep_late(Some(turn), &text);
+        // One notice of the turn, for the session too.
+        cut.truncate(1);
+        cut[0].what = what;
         self.journal.cut = cut;
     }
 
