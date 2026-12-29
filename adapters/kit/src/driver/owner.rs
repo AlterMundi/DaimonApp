@@ -11,7 +11,7 @@
 
 use std::fs::{File, TryLockError};
 
-use daimon_core::lease::{Lease, Place};
+use daimon_core::lease::{self, Lease, Place};
 use daimon_core::process::ProcessId;
 
 use super::{
@@ -83,7 +83,8 @@ impl<B: Backend> Driver<B> {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        let path = path.with_extension("owner");
+        let lock = path;
+        let path = lock.with_extension("owner");
         let awaited = recovering.first();
         let mut stop: Option<Instant> = None;
         let mut answered: Option<Instant> = None;
@@ -96,6 +97,8 @@ impl<B: Backend> Driver<B> {
         let taken = loop {
             // Who may still write this session, and is not followed or ended.
             let blocked;
+            // Their end was begun: whoever did it is gone, or not done yet.
+            lease::finish(&state, &lock, END);
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
                 // writer anyone can follow. It ends, or it is waited for.
@@ -114,7 +117,6 @@ impl<B: Backend> Driver<B> {
                     // One that cannot be asked is waited for, and so is one
                     // that is not proven to be of this directory with this
                     // very lock: it is not asked, stopped or ended.
-                    let lock = path.with_extension("lock");
                     let mut owner = Lease::default();
                     blocked = match Lease::read(&path).map(Option::unwrap_or_default) {
                         Ok(named) if named.holds(&state, &lock) => {
@@ -148,7 +150,7 @@ impl<B: Backend> Driver<B> {
                             > answered
                                 .filter(|at| *at > since)
                                 .map_or(UNANSWERED, |_| STOP_WAIT + LEAVE)
-                        && !worker.terminate(END)
+                        && !lease::end(Some(&state), worker, END)
                     {
                         eprintln!("the previous worker does not end");
                     }
