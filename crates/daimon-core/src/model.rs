@@ -28,17 +28,22 @@ pub enum Surface {
     Matrix,
     /// Inside the core: module returns and consultations between conversations.
     Internal,
+    /// Any other client, by its own word (#1787). This release reads it and
+    /// writes none: see `STATE` in the entry's `rollback.rs`.
+    #[serde(untagged)]
+    Client(crate::client::ClientId),
 }
 
 impl Surface {
     /// The client's name, as an owner's description of a person names it
-    /// (`telegram`, `web`, `matrix`, `internal`).
+    /// (`telegram`, `web`, `matrix`, `internal`), or the word of any other.
     pub fn client(self) -> &'static str {
         match self {
             Surface::Telegram => "telegram",
             Surface::Web => "web",
             Surface::Matrix => "matrix",
             Surface::Internal => "internal",
+            Surface::Client(id) => id.as_str(),
         }
     }
 }

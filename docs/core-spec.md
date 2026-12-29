@@ -1020,7 +1020,10 @@ words, or nothing, and `account` in `open_failed`: the harness says that nobody 
 1.28 the `history` controller call and `reading` in `background`;
 1.29 `waits` in `open_failed`; 1.30 `project`
 in `prepare`, `continue`, `restore` and the requests, `project_given`, the
-`project` call and an `open_failed` that says the session is `gone`. 1.18 to 1.20 are of no release.
+`project` call and an `open_failed` that says the session is `gone`; 1.31 who
+still has a session, in `open_failed`; 1.32 an input's `surface` may be the word
+of a client that the core does not name (lowercase letters, digits and hyphens,
+at most 32; #1787). 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 

@@ -226,6 +226,13 @@ impl Core {
                 duplicate: true,
             });
         }
+        for surface in [incoming.surface, incoming.return_address.surface] {
+            if let Surface::Client(id) = surface
+                && !id.is_valid()
+            {
+                return Err(CoreError::Rejected("no such word for a client".into()));
+            }
+        }
         // Routine attention never resets the count or lifts a brake: only
         // the evidence a goal waits for does (#1823, design §9.3).
         if incoming.wake == WakeClass::Evidence {

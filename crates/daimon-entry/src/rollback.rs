@@ -68,6 +68,10 @@ const NEW_SETTINGS: [&str; 14] = [
 ///    see;
 /// 4. a memory binding that DMK v4 converted (#2022): it refuses that schema,
 ///    and its sessions would go on with no memory and no word of it.
+///
+/// The first release that writes a message or a delivery of a client that the
+/// core does not name (`Surface::Client`, #1787) takes the next number: one from
+/// before that surface does not open a record that has it.
 pub(crate) const STATE: u32 = 4;
 /// The first number whose release reads the pause.
 pub(crate) const PAUSES: u32 = 2;

@@ -1176,6 +1176,11 @@
       ],
       "type": "object"
     },
+    "ClientId": {
+      "description": "The word of a client that the core does not name.",
+      "pattern": "^[a-z0-9-]{1,32}$",
+      "type": "string"
+    },
     "ClientIdentifier": {
       "additionalProperties": false,
       "description": "One client's identifier of a person.",
@@ -3277,8 +3282,7 @@
       ]
     },
     "Surface": {
-      "description": "Where an original came from and where its answer goes.",
-      "oneOf": [
+      "anyOf": [
         {
           "const": "telegram",
           "description": "A Telegram chat or topic.",
@@ -3298,8 +3302,13 @@
           "const": "internal",
           "description": "Inside the core: module returns and consultations between conversations.",
           "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ClientId",
+          "description": "Any other client, by its own word (#1787). This release reads it and\nwrites none: see `STATE` in the entry's `rollback.rs`."
         }
-      ]
+      ],
+      "description": "Where an original came from and where its answer goes."
     },
     "TaskEnded": {
       "description": "How one task of the harness ended, as the harness said it.",
