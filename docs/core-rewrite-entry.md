@@ -1749,7 +1749,8 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   relay is stopped last. A unit of its own does it (`closing-daimon-N`) and is the only one that lets go what it stopped, however it ends; nobody starts
   the entry before that unit is down. What a stop owes is in `STATE/stopping` until it is
   settled: the processes that it stopped, by PID and start, which alone are let go; and `restart`, from before anything that can keep the entry down until
-  the act is complete or it is seen to run with nothing held and not told to end. No act says that it is done while that file is there. If the end is not seen or left something
+  the act is complete or it is seen to run with nothing held and not told to end. Only the act that takes the entry down owes it: a state that cannot be
+  read, or one that is off, is owed no start. No act says that it is done while that file is there. If the end is not seen or left something
   (exit 5), or who asked did not live, the next tick of `open_topic.py` settles it (`--again`), also for a Topic set up by hand; one that owes no start is
   never started. `scripts/topic/stop_matrix_test.py` breaks each act at each command that it runs (`--all`, over an hour; CI runs each command of each act
   once). No other thing stops an entry: a main process of 0
