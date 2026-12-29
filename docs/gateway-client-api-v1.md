@@ -394,8 +394,17 @@ memory, and reads only what is missing of what is seen.
   characters) and the reply to the latest request question resolve the
   message in the per-topic history (`interaction/sessions/{id}`) only when
   pressed, and then use its existing part reads and Listen source. That
-  history does not have what the new core wrote: a message of it that fills the
-  4000 characters says that it is cut, and offers no Continue reading.
+  history does not have what the new core wrote, so its own event is read: a
+  message that is cut says so, and Continue reading, Copy and Listen use
+  `event.text`; Listen names it `stream:SEQ`, with the SHA-256 of the whole
+  visible text as its revision, under the session-workspace grant. If the rest
+  is not there yet (410), the page says that too. The integrating
+  conversation's timeline does the same.
+- **Files.** The `doc.files` of a message are listed below it and opened with
+  `file.read`, checked against their digest before they are saved or shown. A
+  message with files and no text is a message. `can_open_stream_files` in the
+  presentation says whether this credential may open them; without it, and
+  above 50 MB, they are only named.
 - **What opens.** A topic opens when it has a destination or when the stream has
   a message of it that the page shows, also one born in the new core, which has no
   per-topic history; without a destination it is read only. Its last activity,

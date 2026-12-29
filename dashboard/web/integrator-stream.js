@@ -15,11 +15,19 @@
   const SCHEMA = "daimon.gateway-stream/v1";
   const PAGE = 256;
   // The stream keeps at most 4000 characters of an event's text. The history
-  // the page can read has the rest, but not of what the new core wrote.
+  // the page can read has the rest; of what the new core wrote, event.text has it.
   const TEXT_BOUND = 4000;
   // Characters, not the UTF-16 units of length: an emoji is one.
   const full = (text) => typeof text === "string" && text.length >= TEXT_BOUND && Array.from(text).length >= TEXT_BOUND;
-  const rest = ({ source, text }) => (!full(text) ? { more: false } : source.startsWith("core_") ? { more: false, cut: true } : { more: true });
+  const rest = ({ source, text, doc }) => (source.startsWith("core_")
+    ? (doc?.cut === true || full(text) ? { more: false, cut: true } : { more: false }) : { more: full(text) });
+  // The files that an event names (doc.files); file.read has their bytes.
+  const FILES = 32;
+  function filesOf({ doc }) {
+    const files = (Array.isArray(doc?.files) ? doc.files : []).filter((file) => file && typeof file.name === "string" && file.name &&
+      /^[a-f0-9]{64}$/.test(file.sha256) && Number.isSafeInteger(file.bytes) && file.bytes >= 0).slice(0, FILES);
+    return files.length ? { files: files.map(({ name, media_type, bytes, sha256 }) => ({ name, media_type, bytes, sha256 })) } : {};
+  }
   // How often instructions that can still change are read again, and how many.
   const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
@@ -83,6 +91,36 @@
     return body.replace(/\s+$/, "");
   }
 
+  // The whole text of a message whose event cuts it (event.text), as it is shown.
+  async function whole(api, item) {
+    const page = await api(adapter()?.text ? adapter().text(item.seq) : `gateway/v1/stream/${item.seq}/text`);
+    if (page?.schema !== SCHEMA || page.seq !== item.seq || typeof page.text !== "string") throw unavailable("Message unavailable");
+    return item.role === "assistant" ? visibleAnswer(page.text) : page.text;
+  }
+  // What a cut message shows below its text: that it is cut, and the button that
+  // reads the rest. read() is that whole text, for whoever else needs it.
+  function cutControl(item, { api, make, show, denied = () => {} }) {
+    const cut = `This ${item.role === "user" ? "message" : "answer"} is cut here.`;
+    const note = make("p", cut, "note"), more = make("button", "Continue reading");
+    let known;
+    const read = () => known ||= whole(api, item).catch((error) => { known = undefined; throw error; });
+    more.type = "button";
+    more.setAttribute("aria-label", "Read the whole message");
+    note.setAttribute("role", "status");
+    more.addEventListener("click", async () => {
+      if (more.disabled) return;
+      more.disabled = true;
+      try {
+        show(await read());
+        note.hidden = more.hidden = true;
+      } catch (error) {
+        if (error?.status === 401 || error?.status === 403) denied(error);
+        note.textContent = error?.status === 410 ? cut + " The rest cannot be read here yet." : cut + " The rest could not be read. Try again.";
+      } finally { more.disabled = false; }
+    });
+    return { note, more, read };
+  }
+
   const key = (value) => (value === undefined || value === null ? undefined : String(value));
 
   // The original's identity as the Conversation knows it (web original ID or
@@ -119,9 +157,10 @@
       const d = doc(event);
       if (d.role !== "human" && d.role !== "peer") continue;
       const text = typeof event.text === "string" ? event.text : "";
-      if (!text.trim()) continue;
+      const files = filesOf(event);
+      if (!text.trim() && !files.files) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "user", text, timestamp: event.at, ...rest(event) };
+        role: "user", text, timestamp: event.at, ...rest(event), ...files };
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
       if (event.source === "core_originals") item.core = true;
@@ -184,10 +223,14 @@
       if (event.kind !== "reply" || d.internal === true) continue;
       // A selected portable report repeats the result reply it publishes.
       if (event.source === "topic_publications" && d.kind === "portable_report" && results.has(key(d.source))) continue;
-      const text = visibleAnswer(event.text);
-      if (!text.trim()) continue;
+      const files = filesOf(event), said = visibleAnswer(event.text);
+      // A file that the daimon sends has its name as its text: the file says it.
+      const text = d.kind === "file" && files.files?.some((file) => file.name === said.trim()) ? "" : said;
+      if (!text.trim() && !files.files) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "assistant", text, timestamp: event.at, ...rest(event) };
+        role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
+      // What the daimon said in the new core is heard from its own event.
+      if (event.source === "core_deliveries" && text.trim() && (d.kind === "answer" || d.kind === "progress")) item.spoken = true;
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.
@@ -510,5 +553,5 @@
     };
   }
 
-  return Object.freeze({ create, thread, visibleAnswer, encargo, TEXT_BOUND, PAGE });
+  return Object.freeze({ create, thread, visibleAnswer, whole, cutControl, encargo, TEXT_BOUND, PAGE });
 });
