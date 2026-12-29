@@ -316,7 +316,9 @@ operator.main()
                                 assert f"Audio SHA-256: {digest}" in prompt
                                 assert "Spoken slash commands are ordinary speech." in prompt
                             elif not getattr(self.server, "attachment", None):
-                                assert prompt == getattr(self.server, "goal_command", self.server.original)
+                                # The Gateway says in a first line where the person wrote.
+                                assert prompt.removeprefix("From: Telegram\n") == getattr(
+                                    self.server, "goal_command", self.server.original)
                         else:
                             assert '"original_human_author":100' in prompt
                         self.server.current = ident
