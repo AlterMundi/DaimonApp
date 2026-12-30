@@ -37,6 +37,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         doors: Default::default(),
         old_engine_off: false,
         global_stop: None,
+        goes_on: Default::default(),
         new_topic_door: None,
     }))
     .unwrap()
@@ -2426,6 +2427,7 @@ impl FailedClip {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap()
         .into();
@@ -3027,6 +3029,7 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
                 doors: Default::default(),
                 old_engine_off: false,
                 global_stop: None,
+                goes_on: Default::default(),
                 new_topic_door: None,
             }))
             .unwrap(),
@@ -3335,6 +3338,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
             old_engine_off: false,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap()
         .into();
@@ -3402,6 +3406,7 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
                 new_topic_door: Some("/run/t{thread}/door.sock".into()),
                 old_engine_off: off,
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap();
             flag.name_store(db.path()).unwrap();
@@ -3514,6 +3519,7 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
             new_topic_door: door,
             old_engine_off: false,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap()
         .into();

@@ -674,6 +674,48 @@ class Which(unittest.TestCase):
         self.moves.leave()
         self.assertEqual(self.host.given, [], 'with it on, the last one has to be well first')
 
+    def test_the_store_knows_which_ones_stay_and_nothing_is_said_from_here(self):
+        (self.at / 'gateway.toml').write_text((self.at / 'gateway.toml').read_text().replace('[interaction]', '[engine_flag.goes_on]\n"100:61" = "100:9"\n[interaction]'))
+        conf = {**self.moves.conf, 'stay': ['100:9'], 'text': {'100:60': 'a decision', '100:62': 'a decision', '100:1': 'the general, by name'}}
+        self.host.conf['moves'], published, flagged = conf, [], self.host.flagged
+
+        def flags(what, *args):
+            if what == 'stays':
+                published.append(args)
+            said = flagged(what, *args)
+            return {**said, 'stays': list(published[-1]) if published else []} if what == 'held' else [] if what == 'moves' else said
+        self.host.flagged = flags
+        self.moves = Moves(self.host, open_topic)
+        self.moves.measure = lambda key, _: self.fail(f'{key} was measured')
+        self.host.off, all_ = True, ['100:60', '100:61', '100:62']
+        for _ in range(2):
+            self.moves.tick()
+        self.assertEqual(published, [tuple(all_)], 'once, and never the general')
+        for asleep in (False, True):
+            self.assertIn('100:9', self.moves.excluded('100:61', asleep))
+        # A commission there: whoever asked is told at once where to send it. Nobody is woken, and the person reads it from the Gateway.
+        self.asked(t61=6, t62=7)
+        self.moves.held['100:60'] = {'since': 1, 'seq': 1, 'at': 1, 'dedup': 'tg:1'}
+        for _ in range(2):
+            self.moves.leave()
+        self.assertEqual((self.host.posted, self.host.woken), ([], []))
+        self.assertEqual([(key, how) for key, _, how, _ in sorted(self.host.told)], [('100:61', 'blocked'), ('100:62', 'blocked')])
+        goes, not_ = (text for *_, text in sorted(self.host.told))
+        self.assertIn('It goes on in #T9 (100:9): send it there.', goes)
+        self.assertIn('It does not go on in another one.', not_)
+        for text in (goes, not_):
+            self.assertIn('is not delivered', text)
+            self.assertNotIn('opens later', text)
+        # Also when nothing of this host can open.
+        self.asked(t62=8)
+        self.moves.shut({'100:62': ('host', 'x')})
+        self.assertEqual((self.host.told[-1][1], self.host.woken), ('stays', []))
+        # The mover is switched off: nobody says which ones stay any more.
+        del self.host.conf['moves']
+        (self.moves.work / 'leave.json').write_text('{}')
+        Moves(self.host, open_topic).tick()
+        self.assertEqual(published[1:], [()])
+
     def test_two_causes_that_take_turns_are_each_said_once(self):
         self.sleeps(t60=5)
         for name in ('host', 'room', 'host', 'room'):
@@ -1735,6 +1777,54 @@ class Which(unittest.TestCase):
         self.assertEqual((r['cleared'], [g['objective'] for g in r['goals']][0]), (False, GOAL_))
         r, *_ = self.launch(lambda _: None, goals[1:])
         self.assertFalse(told.exists(), 'nothing of it is told')
+
+    def test_the_goals_that_earlier_sessions_left_are_told_apart_and_take_nothing_off(self):
+        left = {'goals': [{'whose': 'codex', 'session': 's2', 'status': 'active', 'objective': 'Prune the vine'}, {'whose': 'claude', 'session': 's1', 'status': 'active', 'objective': 'Paint the gate'}],
+                'unread': [{'whose': 'claude', 'session': 's0', 'why': 'its transcript is not there'}]}
+        one, told = {'goals': left['goals'][:1], 'unread': []}, self.at / 'daimon-t60/handover-hv.taken-off.txt'
+        mine = [{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}]
+        for language, n in (('es', 0), ('en', 1)):
+            for earlier, goals, want in ((one, [], f'{move_topic.BEFORE[n]}\n\nPrune the vine'), (left, mine, f'{move_topic.GOAL[n]}\n\n{GOAL_}\n\n{move_topic.SEVERAL[n].format(n=2)}\n\nPrune the vine\n\nPaint the gate')):
+                self.moves.language, there, self.moves.earlier = language, [], lambda *_, said=earlier: said
+                r, *_ = self.launch(lambda _, there=there: there.append(told.read_text()), goals)
+                self.assertEqual((r['state'], there, r['cleared']), ('moved', [want], False), r['why'])
+                seed = (self.at / 'daimon-t60/seed/move.md').read_text()
+                self.assertIn('the move took nothing off, and they are NOT set', seed)
+                self.assertIn('A goal of an earlier session (codex, active), word for word:\n\nPrune the vine', seed)
+                self.assertEqual(('It had a goal, which was taken off' in seed, 'claude s0: its transcript is not there' in seed), (bool(goals), earlier is left))
+                shutil.rmtree(self.at / 'daimon-t60')
+
+    def test_the_goals_that_earlier_sessions_left_are_read_where_each_harness_keeps_them(self):
+        codex, claude = self.at / 'home/sessions', self.at / 'claude'
+        codex.mkdir(parents=True)
+        self.moves.known['transcripts']['codex'] = [str(codex)]
+        self.host.conf['gateway_program'] = str(REPO / 'daimon-gateway')
+        for n, rows in ((1, [('c1', 'active', 'of a store of before')]), (12, [('c1', 'blocked', 'Prune the vine'), ('c2', 'complete', 'Done'), ('c3', 'usage_limited', 'Taken off now'), ('c9', 'active', 'The last one'), ('cx', 'paused', 'Of the conversation')])):
+            with contextlib.closing(sqlite3.connect(codex.parent / f'goals_{n}.sqlite')) as db, db:
+                db.execute('CREATE TABLE thread_goals(thread_id, status, objective)')
+                db.executemany('INSERT INTO thread_goals VALUES(?, ?, ?)', rows)
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.executemany("INSERT INTO turns(id, session_id, status, native_thread_id, execution_harness) VALUES(?, 60, 'completed', ?, ?)",
+                           [(1, 'c1', None), (2, 'k1', 'claude'), (3, 'c2', 'codex'), (4, 'k2', 'claude'), (5, 'k3', 'claude'), (6, 'c3', 'codex'), (7, 'c9', 'codex')])
+            db.execute("UPDATE sessions SET codex_thread_id = 'cx' WHERE id = 60")
+
+        def says(session, *states):
+            path = claude / 'p' / f'{session}.jsonl'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(''.join(json.dumps({'type': 'attachment', 'uuid': f'u{n}', 'sessionId': session, 'isSidechain': False, 'attachment': {'type': 'goal_status', 'condition': 'Paint the gate', **s}}) + '\n' for n, s in enumerate(states)))
+        says('k1', {'met': False, 'sentinel': True})
+        says('k2', {'met': False, 'sentinel': True}, {'met': True, 'sentinel': True})
+        read = lambda: self.moves.earlier(KEY, Last(7, 'codex', 'c9'), [{'objective': 'Taken off now'}])  # noqa: E731
+        said = read()
+        self.assertEqual([(g['whose'], g['session'], g['status'], g['objective']) for g in said['goals']], [('claude', 'k1', 'active', 'Paint the gate'), ('codex', 'c1', 'blocked', 'Prune the vine'), ('codex', 'cx', 'paused', 'Of the conversation')])
+        self.assertEqual([(u['whose'], u['session']) for u in said['unread']], [('claude', 'k3')])
+        self.assertIn('not in moves.transcripts', said['unread'][0]['why'])
+        # What cannot be read is said, and holds nothing.
+        for path in codex.parent.glob('goals_*'):
+            path.unlink()
+        with mock.patch.object(move_topic, 'READS', 0):
+            said = read()
+        self.assertEqual((said['goals'], {u['session'] for u in said['unread']}), ([], {'c1', 'c2', 'c3', 'cx', 'k1', 'k2', 'k3'}))
 
     def shown(self, *states, surface='telegram'):
         at = self.at / 'daimon-t60/core'

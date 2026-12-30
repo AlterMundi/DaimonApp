@@ -15,6 +15,7 @@ fn with_door(app: &mut App, dir: &TempDir, telegram: bool) {
         new_topic_door: Some("/run/t{thread}/door.sock".into()),
         old_engine_off: false,
         global_stop: None,
+        goes_on: Default::default(),
     }))
     .unwrap()
     .into();
@@ -402,6 +403,7 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
         new_topic_door: Some("/run/t{thread}/door.sock".into()),
         old_engine_off: true,
         global_stop: None,
+        goes_on: Default::default(),
     }))
     .unwrap()
     .into();
@@ -436,6 +438,180 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
         .await
         .unwrap();
     assert_eq!(shown(&app), told);
+}
+
+/// Where nobody answers any more the person is told that, where it goes on and
+/// what becomes of what they wrote, in their language and with no promise, once
+/// for the messages that come together. What they wrote is kept and never runs.
+#[tokio::test]
+async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later() {
+    use crate::config::HumanRequestLanguage::{En, Es};
+    use crate::engine_flag::Route;
+    for (language, goes_on, says) in [
+        (
+            En,
+            true,
+            &[
+                "Nobody answers",
+                "goes on in “Orchard”",
+                "write it in “Orchard”",
+            ][..],
+        ),
+        (
+            En,
+            false,
+            &[
+                "Nobody answers",
+                "open a new conversation and write it there",
+            ],
+        ),
+        (
+            Es,
+            true,
+            &[
+                "ya no contesta nadie",
+                "sigue en «Orchard»",
+                "escribilo en «Orchard»",
+            ],
+        ),
+        (
+            Es,
+            false,
+            &["ya no contesta nadie", "abrí una conversación nueva"],
+        ),
+    ] {
+        let (mut app, db, dir, mut driver) = general_on(Engine::New);
+        let store = &app.shared.store;
+        let defaults = &app.shared.session_defaults;
+        let orchard = SessionKey::new(100, Some(9));
+        for (k, title) in [(B, "Garden"), (orchard, "Orchard")] {
+            store.ensure_session(k, 100, defaults).unwrap();
+            store.set_explicit_session_title(k, title).unwrap();
+        }
+        let old = key(B).as_str().to_owned();
+        driver.say_stays(std::slice::from_ref(&old)).unwrap();
+        let open = |off: bool| {
+            let config = EngineFlagConfig {
+                store: dir.path().join("flag.sqlite"),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                new_topic_door: Some("/run/t{thread}/door.sock".into()),
+                old_engine_off: off,
+                global_stop: None,
+                goes_on: (goes_on.then(|| (old.clone(), "100:9".to_owned())))
+                    .into_iter()
+                    .collect(),
+            };
+            let flag = EngineFlag::open(Some(&config)).unwrap();
+            flag.name_store(db.path()).unwrap();
+            flag.into()
+        };
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.telegram.human_request_language = language;
+        shared.engine_flag = open(true);
+        let writes = |app: &App, id: &str| {
+            let payload = || json!({"text": "Hello", "author": 100, "client_id": id});
+            let kind = IngressKind::Human;
+            let dedup = format!("web:{id}");
+            let flag = &app.shared.engine_flag;
+            flag.admit(B, EntryPoint::Web, kind, &dedup, payload)
+                .unwrap()
+        };
+        for id in ["one", "two"] {
+            assert_eq!(writes(&app, id), Route::Journaled);
+            new_core::say_asleep(&app, B, id, None);
+        }
+        let told = shown(&app);
+        assert_eq!(told.len(), 1, "{told:?}");
+        for part in says.iter().chain(&["#Garden: "]) {
+            assert!(told[0].contains(part), "{part}: {told:?}");
+        }
+        for promise in ["opening", "abriendo", "when it opens", "cuando abra"] {
+            assert!(!told[0].contains(promise), "{told:?}");
+        }
+        // Both are closed, and nothing of it is opened.
+        assert!(driver.held(100).unwrap().is_empty());
+        assert_eq!(driver.journal(&key(B)).unwrap().len(), 2, "and kept");
+        // A Stop has its own answer, also right after another one.
+        let (_, stop) = new_core::stays_asleep(&app.shared, B, true)
+            .unwrap()
+            .unwrap();
+        let stop = stop.unwrap();
+        let nothing = if matches!(language, Es) {
+            "Acá no hay nada en marcha"
+        } else {
+            "Nothing is running here"
+        };
+        assert!(stop.starts_with(nothing), "{stop}");
+        // One that this engine would not say is not one that stays.
+        assert!(
+            new_core::stays_asleep(&app.shared, orchard, false)
+                .unwrap()
+                .is_none()
+        );
+
+        // The old engine again: it answers what comes now, and none of that.
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.engine_flag = open(false);
+        assert!(
+            new_core::stays_asleep(&app.shared, B, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(writes(&app, "three"), Route::Here(_)));
+        assert!(driver.claim(Engine::Old, now(), 9).unwrap().is_empty());
+    }
+}
+
+/// What the app could not show is not closed: the person is told when this runs
+/// again, and then it is.
+#[tokio::test]
+async fn what_they_wrote_is_closed_only_once_they_were_told() {
+    let (mut app, db, dir, driver) = general_on(Engine::New);
+    let store = &app.shared.store;
+    let defaults = &app.shared.session_defaults;
+    store.ensure_session(B, 100, defaults).unwrap();
+    driver.say_stays(&[key(B).as_str().to_owned()]).unwrap();
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.telegram.enabled = false;
+    shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+        store: dir.path().join("flag.sqlite"),
+        topics: vec!["*".into()],
+        cross_engine: false,
+        doors: Default::default(),
+        new_topic_door: Some("/run/t{thread}/door.sock".into()),
+        old_engine_off: true,
+        global_stop: None,
+        goes_on: Default::default(),
+    }))
+    .unwrap()
+    .into();
+    let payload = || json!({"text": "Hello", "author": 100, "client_id": "one"});
+    let flag = &app.shared.engine_flag;
+    flag.name_store(db.path()).unwrap();
+    flag.admit(B, EntryPoint::Web, IngressKind::Human, "web:one", payload)
+        .unwrap();
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON integrator_stream BEGIN SELECT RAISE(FAIL, 'full'); END",
+    )
+    .unwrap();
+    new_core::say_asleep(&app, B, "one", None);
+    assert_eq!(driver.held(100).unwrap().len(), 1, "nobody told them");
+    conn.execute_batch("DROP TRIGGER full").unwrap();
+    // It came long ago: whoever took it is not about to say it.
+    rusqlite::Connection::open(dir.path().join("flag.sqlite"))
+        .unwrap()
+        .execute("UPDATE journal SET at = at - 61000", [])
+        .unwrap();
+    for _ in 0..2 {
+        telegram_ingress::tell_those_that_stay(&app).await.unwrap();
+    }
+    let told = shown(&app);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Nobody answers"), "{told:?}");
+    assert!(driver.held(100).unwrap().is_empty());
 }
 
 /// The general, too, with the files of the message as the new engine reads them.

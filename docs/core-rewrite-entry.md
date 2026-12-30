@@ -2001,6 +2001,11 @@ engine's; after a Stop of the person it is off. One that cannot be put back so i
 its text is told in the topic. A Codex goal begins its count of use again; one with a token
 budget partly spent would have all of it again, so it is not put back.
 
+A goal that an earlier session of the topic left with no end (Codex keeps it beside its transcripts, Claude in the transcript) runs nowhere: it holds
+nothing, and the move takes nothing off. It is told apart from the one that was taken off, as what is not set and was not running: in the seed, in the
+list, the dry run and the report of the sweep, and once to the person, in the same notice of the core. They have thirty seconds to be read; one that could not be is
+said in the seed, with why.
+
 Each move is a scenario of its class, on the topic itself: the message that moved it has
 one answer, published. Until then no other topic gets leave, so there is one at a time. An
 answer of a completed turn whose delivery is not confirmed holds no class either, and is not
@@ -2088,6 +2093,24 @@ with that entry in `watch.entries`. One that is there sleeps until it had a turn
 core each time, and nothing else says it: an opener of an earlier release may enrol one that sleeps, with no effect. The mover enrols it by the same fact, at every tick, so a cut leaves nothing undone; its key and its
 moment stay. A move that is undone leaves no key. `sweep start` refuses unless the kit that is installed answers `"asleep": "woke-by-turn/v1"` to `sueno_watch.py rules`. Limit: one that wakes while
 an opener that does not know who sleeps serves is asked once a release that does is back, or by the recovery.
+
+**One that never moves.** Its owner says so in one of two places, and with `old_engine_off` its person is told the truth there:
+
+```toml
+[engine_flag.goes_on]          # of the Gateway's gateway.toml
+"CHAT:OLD" = "CHAT:NEW"        # nobody can move OLD, and it goes on in NEW
+```
+
+or in `moves.text` (`CHAT:THREAD` and the reason), which goes on nowhere. `goes_on` is written there alone: the Gateway and the mover both read it, and it needs
+nothing in `text`. The mover says to the store on each tick which ones stay (`daimon-engine-flag STORE stays KEY...`), and the Gateway reads that. What a person sends to one
+of them, in Telegram or in the app, is answered by the Gateway: nobody answers there any more, what they wrote is kept and is not delivered by itself, what was said there can still be
+read, and where to go on, the conversation by its title or a new one. It is said once for what comes together (a minute), in the language of the host, and
+a Stop has its own answer. Once it is told, what they wrote is closed in the journal (`taken_by = 'nobody'`): it is kept there for good, and neither engine
+ever takes it, also with the old engine on again or if the conversation moves after all. If it cannot be told, it waits and is told at the next pass. Nobody is woken for it. Who commissions
+something to one reads where to send it, and it is `blocked`. With the old engine on, one of `goes_on` whose earlier session is not there says the same instead of a promise to
+try again, and what was written ends there unsent; one of `text` says that it is not certain that it can go on.
+`moves.stay` is another thing: somebody moves that one by hand, or the sweep does, closed, and what is written there waits for it. A Gateway from before this
+does not start with `goes_on` in its configuration: take it out before going back to one.
 
 **One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the
 report of its class is not valid, or while nobody opens entries, is held as one that sleeps: what they write waits in the journal,

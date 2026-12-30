@@ -112,6 +112,49 @@ pub struct EngineFlagConfig {
     /// there that could serve does not read a pause (`installed::GlobalStop`).
     #[serde(default)]
     pub global_stop: Option<PathBuf>,
+    /// The conversations that nobody can move, and the one in which each goes
+    /// on (`CHAT:OLD` = `CHAT:NEW`): what a person writes in the old one is
+    /// answered with where to write it, by this Gateway, and whoever moves the
+    /// others (`scripts/topic/move_topic.py`) reads it here and leaves it. With
+    /// the old engine on, only where the session of the old one is not there.
+    /// A Gateway from before this refuses to start with it.
+    #[serde(default)]
+    pub goes_on: BTreeMap<String, String>,
+}
+
+/// A conversation that stays with the old engine: where it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stays {
+    /// In another one (`EngineFlagConfig::goes_on`).
+    In(SessionKey),
+    /// In none: whoever moves the others says that this one stays.
+    Nowhere,
+}
+
+/// Reads `goes_on`: conversations as they are written everywhere else, and the
+/// place to write is one where somebody answers.
+fn goes_on(config: &EngineFlagConfig) -> Result<BTreeMap<String, SessionKey>> {
+    let read = |name: &str| {
+        name.split_once(':')
+            .and_then(|(chat, thread)| {
+                Some(SessionKey {
+                    chat_id: chat.parse().ok()?,
+                    thread_id: thread.parse().ok()?,
+                })
+            })
+            .filter(|k| k.thread_id > 0 && key(*k).as_str() == name)
+            .with_context(|| format!("[engine_flag] goes_on: {name} is not CHAT:THREAD of a Topic"))
+    };
+    let mut out = BTreeMap::new();
+    for (old, new) in &config.goes_on {
+        read(old)?;
+        anyhow::ensure!(
+            !config.goes_on.contains_key(new),
+            "[engine_flag] goes_on: {old} goes on in {new}, which goes on in another one or in itself"
+        );
+        out.insert(old.clone(), read(new)?);
+    }
+    Ok(out)
 }
 
 /// What the new engine's door did with a request of this engine.
@@ -158,6 +201,8 @@ pub(crate) struct EngineFlag {
     off: bool,
     /// `EngineFlagConfig::global_stop`.
     global_stop: GlobalStop,
+    /// `EngineFlagConfig::goes_on`.
+    goes_on: BTreeMap<String, SessionKey>,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
@@ -225,6 +270,7 @@ impl EngineFlag {
             path: None,
             off: false,
             global_stop: GlobalStop::Off,
+            goes_on: BTreeMap::new(),
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -245,6 +291,7 @@ impl EngineFlag {
                 .is_none_or(|door| door.starts_with('/') && door.contains("{thread}")),
             "[engine_flag] new_topic_door is an absolute path with {{thread}}"
         );
+        let goes_on = goes_on(config)?;
         let mut store =
             FlagStore::open(&config.store).context("Could not open the engine flag store")?;
         // This process starts: the handlers of an earlier one are gone and
@@ -261,6 +308,7 @@ impl EngineFlag {
             path: Some(config.store.clone()),
             off: config.old_engine_off,
             global_stop: GlobalStop::asked(config.global_stop.as_deref()),
+            goes_on,
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -299,6 +347,42 @@ impl EngineFlag {
     /// what arrives for it waits, and the person is told so.
     pub(crate) fn asleep(&self, k: SessionKey) -> Result<bool> {
         Ok(self.off && !self.foreign(k)?)
+    }
+
+    /// Whether a conversation of this engine stays with it, and where it goes
+    /// on: by `goes_on`, or because whoever moves the others says so. Never one
+    /// that the new engine has, or that moves now.
+    pub(crate) fn stays(&self, k: SessionKey) -> Result<Option<Stays>> {
+        let id = key(k);
+        let named = self.goes_on.get(id.as_str());
+        let stays = match named {
+            Some(new) => Some(Stays::In(*new)),
+            None => (self.with(|s| s.stays())?)
+                .is_some_and(|all| all.iter().any(|one| one == id.as_str()))
+                .then_some(Stays::Nowhere),
+        };
+        Ok(match stays {
+            Some(_) if self.foreign(k)? || self.handover_in_progress(k)? => None,
+            stays => stays,
+        })
+    }
+
+    /// The last item that came for the conversation.
+    pub(crate) fn last_item(&self, k: SessionKey) -> Result<Option<u64>> {
+        Ok(self.with(|s| s.last_item(&key(k)))?.flatten())
+    }
+
+    /// Closes what this person wrote, up to `seq`, in one that stays, once they
+    /// were told: it is kept, and no engine takes it later.
+    pub(crate) fn close_told(&self, k: SessionKey, human: i64, seq: u64) -> Result<u64> {
+        Ok(self
+            .with(|s| s.close_told(&key(k), human, seq))?
+            .unwrap_or_default())
+    }
+
+    /// When the last thing came that was closed so.
+    pub(crate) fn last_told(&self, k: SessionKey) -> Result<Option<u64>> {
+        Ok(self.with(|s| s.last_told(&key(k)))?.flatten())
     }
 
     /// The new core serves here: a conversation of it at least, or this
@@ -1310,6 +1394,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         assert_eq!(
@@ -1393,6 +1478,7 @@ mod tests {
                 old_engine_off: false,
                 new_topic_door: None,
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap();
             assert!(f.foreign(rewrite).unwrap());
@@ -1420,6 +1506,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             global_stop: None,
+            goes_on: Default::default(),
             new_topic_door: None,
         }))
         .unwrap();
@@ -1447,6 +1534,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off: off,
                 global_stop: None,
+                goes_on: Default::default(),
                 new_topic_door: None,
             }))
             .unwrap()
@@ -1498,6 +1586,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         assert_eq!(f.door(rewrite).unwrap(), Some(door));
@@ -1539,6 +1628,7 @@ mod tests {
             doors: Default::default(),
             new_topic_door: door.map(str::to_string),
             global_stop: None,
+            goes_on: Default::default(),
             old_engine_off: false,
         };
         for bad in ["door.sock", "/run/door.sock"] {
@@ -1583,6 +1673,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         let mut answered = |id: &str| {
@@ -1611,6 +1702,70 @@ mod tests {
         assert!(f.results(topic(9), "kept").unwrap().is_empty());
     }
 
+    /// `goes_on` says where a conversation that nobody moves goes on, and is
+    /// refused where it says it badly. The ones that whoever moves the others
+    /// says too go on nowhere. None of them once the new engine has it, or
+    /// while it moves.
+    #[test]
+    fn a_conversation_that_stays_goes_on_where_its_owner_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let with = |goes_on: &[(&str, &str)]| {
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: path.clone(),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                old_engine_off: true,
+                new_topic_door: None,
+                global_stop: None,
+                goes_on: (goes_on.iter())
+                    .map(|(old, new)| (old.to_string(), new.to_string()))
+                    .collect(),
+            }))
+        };
+        for bad in [
+            &[("garden", "100:8")][..],
+            &[("100:7", "orchard")],
+            &[("100:7", "100")],
+            &[("100:07", "100:8")],
+            &[("+100:7", "100:8")],
+            &[("100:0", "100:8")],
+            &[("100:7", "100:7")],
+            &[("100:7", "100:8"), ("100:8", "100:9")],
+        ] {
+            assert!(with(bad).is_err(), "{bad:?}");
+        }
+        let topic = |thread| SessionKey::new(100, Some(thread));
+        let f = with(&[("100:7", "100:9"), ("100:6", "100:9")]).unwrap();
+        let mut driver = FlagStore::open(&path).unwrap();
+        driver
+            .say_stays(&["100:7", "100:8"].map(String::from))
+            .unwrap();
+        let stays = |thread| f.stays(topic(thread)).unwrap();
+        assert_eq!(
+            [7, 8, 9, 6].map(stays),
+            [
+                Some(Stays::In(topic(9))),
+                Some(Stays::Nowhere),
+                None,
+                Some(Stays::In(topic(9)))
+            ]
+        );
+        let h = driver
+            .begin(&key(topic(8)), Engine::New, now(), 60_000)
+            .unwrap();
+        assert_eq!(stays(8), None, "it moves");
+        driver.abort(&h.id, "x", now()).unwrap();
+        assert_eq!(stays(8), Some(Stays::Nowhere));
+        for thread in [6, 8] {
+            driver
+                .assign(&key(topic(thread)), Engine::New, now())
+                .unwrap();
+            assert_eq!(stays(thread), None, "it is of the new one");
+        }
+    }
+
     /// A topic with leave moves at its message, once: only opted in, with the
     /// door of those topics, at rest, and never for an item applied from the
     /// journal. Its requests find the door that its entry was given.
@@ -1628,6 +1783,7 @@ mod tests {
                 old_engine_off,
                 new_topic_door: door.map(str::to_string),
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap()
         };
@@ -1679,6 +1835,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         const OTHER: SessionKey = SessionKey {
@@ -1735,6 +1892,7 @@ mod tests {
                 old_engine_off,
                 new_topic_door: None,
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap()
         };

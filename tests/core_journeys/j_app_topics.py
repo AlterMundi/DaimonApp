@@ -21,6 +21,9 @@ T5. the sweep moves one of its Topics asleep, with a goal that it takes off. The
     there, once; the core tells them of the goal, once, whatever the answer says;
     and the memory asks it from then on.
 T6. the same, where it was kept closed: what they wrote waits, and /resume opens it.
+T7. with the engine before switched off, a Topic that nobody moves goes on in another one:
+    what the person sends it from the app is answered there with that, once, and is kept;
+    nobody is woken, and the engine before, on again, runs nothing of it.
 
 usage: j_app_topics.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [T1 ...]
 """
@@ -231,5 +234,37 @@ def t6():
     report('T6 one that the sweep moved closed keeps what its person sends from the app until /resume, and then answers and tells them of its goal', *swept_asleep(['100:7']))
 
 
+def switched(x, off, more=''):
+    x.j.stop()
+    lines = ['cross_engine = false\n', 'cross_engine = true\nold_engine_off = true\n']
+    text = x.j.config.read_text()
+    assert text.count(lines[not off]) == 1
+    x.j.config.write_text(text.replace(*lines[::1 if off else -1]) + more)
+    x.j.start()
+    x.j.wait_control_socket(x.j.socket)
+
+
+def t7():
+    with being((GENERAL, TOPIC), accepted=False) as (x, h):
+        x.entry(GENERAL, 'General')
+        x.entry(TOPIC, 'Rewrite')
+        h.configure(**moves(h))
+        ran = lambda: x.j.row('SELECT count(*) FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.thread_id = 7')[0][0]  # noqa: E731
+        before = ran()
+        switched(x, True, f'[engine_flag.goes_on]\n"100:7" = "{TOPIC}"\n')
+        told = lambda: [t['text'] for k in (GENERAL, '100:7') for t in x.answers('Nobody answers in this conversation any more', k)]  # noqa: E731
+        x.write('#Alpha Which word? [fixture:reply=A-tamarind]')
+        wait('they are told', told, 60)
+        x.write('#Alpha And now?')
+        time.sleep(15)
+        rows = lambda: sqlite3.connect(x.store).execute("SELECT count(*), sum(taken_by = 'nobody') FROM journal WHERE conversation = '100:7'").fetchall()  # noqa: E731
+        asleep = {'told': len(told()), 'where': 'it goes on in “' in told()[0], 'kept': rows(), 'alerts': h.told(), 'moves': move_of(h, 7)['state']}
+        switched(x, False)
+        time.sleep(15)
+        report('T7 one that stays says in the app that nobody answers there and where it goes on, and what was sent to it is kept and never runs', {
+            **asleep, 'ran': ran() - before, 'answers': sum(len(x.answers('A-tamarind', k)) for k in (GENERAL, '100:7'))},
+            {'told': 1, 'where': True, 'kept': [(2, 2)], 'alerts': [], 'moves': None, 'ran': 0, 'answers': 0})
+
+
 if __name__ == '__main__':
-    run_cases({'T1': t1, 'T2': t2, 'T3': t3, 'T4': t4, 'T5': t5, 'T6': t6}, 4)
+    run_cases({'T1': t1, 'T2': t2, 'T3': t3, 'T4': t4, 'T5': t5, 'T6': t6, 'T7': t7}, 4)

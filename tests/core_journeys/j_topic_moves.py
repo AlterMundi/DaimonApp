@@ -182,6 +182,13 @@ V54. the sweep moves one whose Stop waits in its journal after words, one with a
     `/stop status`, also with an ID, and `/interrupt` with words after it stop none: each is answered.
 V55. what moves it is cut once its goal is off, before the flip and after it, also in the sweep, and the
     openers are then of an earlier release: the goal is back as it was, or is told once.
+V56. with the old engine off, one that goes on in another (`goes_on`) and one that stays as text
+    and goes on nowhere: its person reads that nobody answers there, what becomes of what they wrote
+    and where to write, once, and a Stop has its answer. Whoever commissions something to them reads the
+    same, and it is blocked. Nobody is woken, nothing waits, and the one it goes on in opens. The old
+    engine on again runs nothing of what was written, and answers what comes then.
+V57. an earlier session left a goal that did not end: at the message that moves it, its person is told
+    of that goal once, as one that is not set, and the Topic is told too. Nothing is taken off or set.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -2564,7 +2571,78 @@ def v52():
         report('V52 the notice of what was cut is told once, also when the old engine stops before it is sent', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V46': v46, 'V47': v47, 'V48': v48, 'V49': v49, 'V50': v50, 'V51': v51, 'V52': v52, 'V54': v54, 'V55': v55}
+def v56():
+    with moving() as (x, h):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard'), (62, 'Meadow')):
+            topic(x, thread, name)
+        key = '{}:{}'.format
+        h.configure(moves={**h.moves, 'text': {key(x.chat, 62): 'its history cannot be handed over'}})
+        since = sleeps(x, more=f'[engine_flag.goes_on]\n"{key(x.chat, 60)}" = "{key(x.chat, 61)}"\n')
+        wait('the store has the ones that stay', lambda: sql_read(x.store, "SELECT value FROM meta WHERE key = 'stays' AND value LIKE '%:60%' AND value LIKE '%:62%'"), 60)
+        nobody = lambda t: gateway(x, t, 'Nobody answers in this conversation any more')  # noqa: E731
+        for thread in (60, 62):
+            x.j.admit('Are you there?', topic=thread)
+            wait('its person is told', lambda t=thread: nobody(t), 60)
+            x.j.admit('And now?', topic=thread)
+            x.j.admit('/stop', topic=thread)
+            wait('its Stop is answered', lambda t=thread: gateway(x, t, 'Nothing is running here'), 60)
+        roses, grass = commissions(x, h, ('Garden', 'roses'), ('Meadow', 'grass'))
+        wait('each is blocked', lambda: [stands(x, c) for c in (roses, grass)] == ['blocked'] * 2, 300)
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=61)
+        wait('the one it goes on in opens', lambda: posts(x, 61, 'the word is tamarind'), 200)
+        time.sleep(15)
+        kept_ = lambda t: [d for d, in sql_read(x.store, f"SELECT count(*) FROM journal WHERE conversation = '{key(x.chat, t)}' AND taken_by = 'nobody'")]  # noqa: E731
+        why = [' '.join(b['text'] for _, b in events_of(x, c)) for c in (roses, grass)]
+        everything = lambda t: ' '.join(gateway(x, t, ''))  # noqa: E731
+        asleep = {'told': [len(nobody(t)) for t in (60, 62)], 'where': ['write it in “Orchard”' in nobody(60)[0], 'open a new conversation' in nobody(62)[0]],
+                  'promises': [w for t in (60, 62) for w in ('I am opening', 'when it opens', 'moved by hand') if w in everything(t)], 'opener': [posts(x, t) for t in (60, 62)],
+                  'asked': [f'{key(x.chat, 61)}' in why[0] or 'topic 61' in why[0], 'does not go on in another one' in why[1]], 'kept': [kept_(t) for t in (60, 62)], 'waits': [untaken(x, t) for t in (60, 62)],
+                  'moves': [events(x, t) for t in (60, 62)], 'woken': woken(x), 'alerts': h.told(), 'old_turns': turns(x, since)}
+        assert asleep == {'told': [1, 1], 'where': [True, True], 'promises': [], 'opener': [[], []], 'asked': [True, True], 'kept': [[3], [3]], 'waits': [[], []], 'moves': [[], []], 'woken': [], 'alerts': [], 'old_turns': 0}, (asleep, why, everything(60), everything(62))
+        for word, commission in (('roses', roses), ('grass', grass)):
+            x.say(f'No need of commission {commission}, which is still open [fixture:report=declined:not needed]')
+            wait(f'the {word} is withdrawn', lambda c=commission: obligation(x, c)[0][1] == 'withdrawn', 60)
+        since = sleeps(x, off=False)
+        time.sleep(15)
+        again = [turns(x, since), old(x, 60), old(x, 62)]
+        x.j.admit('And today?', topic=60)
+        wait('the old engine answers it', lambda: old(x, 60) == 2, 60)
+        time.sleep(5)
+        counts = {**asleep, 'again': again, 'answered': [old(x, 60), old(x, 62)]}
+        assert counts == {**asleep, 'again': [0, 1, 1], 'answered': [2, 1]}, counts
+        report('V56 with the old engine off, one that stays says that nobody answers and where to go on, and nothing written there runs later', counts)
+
+
+def v57():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        x.j.admit('And the word plum', topic=60)
+        wait('the old engine answers', lambda: old(x, 60) == 2, 60)
+        # Its first turn was in another session, whose goal was paused when the conversation went on in a new one.
+        sql(x, "UPDATE turns SET native_thread_id = 'the-earlier-one' WHERE id = (SELECT min(t.id) FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.thread_id = 60)")
+        with contextlib.closing(sqlite3.connect(h.home / 'goals_1.sqlite')) as db, db:
+            db.execute('CREATE TABLE thread_goals(thread_id TEXT, status TEXT, objective TEXT)')
+            db.executemany('INSERT INTO thread_goals VALUES(?, ?, ?)', [('the-earlier-one', 'paused', 'Plant every tree'), ('of-another-topic', 'active', 'Dig a well')])
+        h.configure(moves=h.moves)
+        movable(x, h, 60)
+        listed = json.loads((h.state / 'daimon-open-topic/moves/60/verdict.json').read_text())['earlier_goals']
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 150)
+        r = ended(h, 60, 'moved')
+        wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 60)
+        wait('the goal is told', lambda: posts(x, 60, 'Plant every tree'), 60)
+        time.sleep(8)
+        [seed] = [t for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json') if (t := json.loads(p.read_text()).get('seed'))]
+        told_ = posts(x, 60, 'Plant every tree')
+        counts = {'listed': listed, 'told': len(told_), 'as_it_is': 'An earlier session of this Topic left a goal' in told_[0] and 'It is not set' in told_[0], 'taken_off': [r['goals'], r['cleared']],
+                  'seed': 'A goal of an earlier session' in seed and 'Plant every tree' in seed, 'of_another': sum('Dig a well' in t for t in (seed, *posts(x, 60))),
+                  'set': sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT count(*) FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.goal.objective') IS NOT NULL")[0][0],
+                  'answers': len(posts(x, 60, 'the word is tamarind')), 'alerts': h.told()}
+        assert counts == {'listed': [{'whose': host_entry.HARNESS, 'status': 'paused'}], 'told': 1, 'as_it_is': True, 'taken_off': [[], False], 'seed': True, 'of_another': 0, 'set': 0, 'answers': 1, 'alerts': []}, (counts, told_)
+        report('V57 a goal that an earlier session left with no end is told once at the move, to the person and to the Topic, and is not set', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V46': v46, 'V47': v47, 'V48': v48, 'V49': v49, 'V50': v50, 'V51': v51, 'V52': v52, 'V54': v54, 'V55': v55, 'V56': v56, 'V57': v57}
 
 if __name__ == '__main__':
     run_cases(CASES | {'V53': v53}, 2)

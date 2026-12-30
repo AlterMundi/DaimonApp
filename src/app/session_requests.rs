@@ -1303,7 +1303,7 @@ pub(super) fn answer_new_engine_within(app: &App, patience: Patience) -> Result<
             continue;
         };
         let event = format!("{id}:gateway:{what}:{}", standing.target.id);
-        if what == "unopened" {
+        if matches!(what, "unopened" | "stays") {
             let text = format!("[Gateway] The request is blocked. {why}");
             if let Err(error) = flag.tell_asked(&taken.obligation.executor, what, true, &text) {
                 tracing::warn!(request = %id, "A notice to the new engine waits: {error:#}");
@@ -1340,7 +1340,7 @@ fn notice(
     seen: std::time::Duration,
     patience: Patience,
 ) -> Option<(bool, &'static str, String)> {
-    use crate::engine_flag::Handed;
+    use crate::engine_flag::{Handed, Stays};
     use crate::store::NewEngineState as State;
     if kept {
         return (seen >= patience.ended).then(|| {
@@ -1361,6 +1361,27 @@ fn notice(
     };
     let queued =
         std::time::Duration::from_millis(crate::engine_flag::now().saturating_sub(taken.taken_at));
+    let target = standing.target.target;
+    let stays = (flag.asleep(target).unwrap_or(false))
+        .then(|| flag.stays(target).ok().flatten())
+        .flatten();
+    if let (State::Queued, None, Some(stays)) = (&standing.state, &door, stays) {
+        let said = |e: &String| e.contains(daimon_engine_flag::OPENER);
+        let on = match stays {
+            Stays::In(new) => format!("It goes on in topic {}: send it there.", new.thread_id),
+            Stays::Nowhere => "It does not go on in another one.".to_string(),
+        };
+        return (seen >= patience.ended && !taken.events.iter().any(said)).then(|| {
+            (
+                false,
+                "stays",
+                format!(
+                    "Nobody answers in that topic any more: it stays with the engine that is \
+                     switched off. {on} Yours is not delivered: withdraw it."
+                ),
+            )
+        });
+    }
     match (&standing.state, door) {
         (State::Decided(why), _) => Some((true, "decided", why.clone())),
         (State::Ended(why), _) if seen >= patience.ended => {

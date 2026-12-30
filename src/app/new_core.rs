@@ -17,7 +17,7 @@
 //!   the app conversation, where the audio client speaks it, and records its
 //!   receipt.
 use super::*;
-use crate::engine_flag::{EntryPoint, IngressKind, Route};
+use crate::engine_flag::{EntryPoint, IngressKind, Route, Stays};
 use crate::store::ReturnDispatch;
 use serde_json::{Value, json};
 
@@ -520,6 +520,111 @@ pub(super) fn answer_in_app(
 /// topic is being opened.
 const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
 
+/// The messages that come together to a conversation where nobody answers have
+/// one answer.
+const STAYS_SAID_MS: u64 = 60 * 1_000;
+
+/// What a person reads in a conversation that stays with the old engine: that
+/// nobody answers there, what becomes of what they sent, and where to go on. It
+/// promises nothing. `engine`: the old engine serves, and could not go on here.
+pub(super) fn stays_text(shared: &AppShared, stays: Stays, stop: bool, engine: bool) -> String {
+    let spanish = super::silence::spanish(shared);
+    let title = |new: SessionKey| {
+        let session = shared.store.get_session(new).ok().flatten();
+        session
+            .and_then(|s| s.session_title)
+            .filter(|t| !t.trim().is_empty())
+    };
+    let read = if spanish {
+        "Lo que se habló acá se puede seguir leyendo."
+    } else {
+        "What was said here can still be read."
+    };
+    match (stays, spanish) {
+        (Stays::In(new), true) => {
+            let place = title(new).map_or("otra conversación".into(), |t| format!("«{t}»"));
+            if stop {
+                format!("Acá no hay nada en marcha: esta conversación sigue en {place}. {read}")
+            } else {
+                format!(
+                    "En esta conversación ya no contesta nadie: sigue en {place}. Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. Si querés una respuesta, escribilo en {place}. {read}"
+                )
+            }
+        }
+        (Stays::In(new), false) => {
+            let place = title(new).map_or("another conversation".into(), |t| format!("“{t}”"));
+            if stop {
+                format!("Nothing is running here: this conversation goes on in {place}. {read}")
+            } else {
+                format!(
+                    "Nobody answers in this conversation any more: it goes on in {place}. Your message is kept here, but it is not delivered by itself and will not be answered later. If you want an answer, write it in {place}. {read}"
+                )
+            }
+        }
+        (Stays::Nowhere, true) if engine => {
+            format!(
+                "Tu mensaje quedó guardado, pero esta conversación no pudo seguir: su sesión anterior no está disponible. No es seguro que se pueda recuperar. {read} Para seguir ahora, abrí una conversación nueva."
+            )
+        }
+        (Stays::Nowhere, false) if engine => {
+            format!(
+                "Your message is kept, but this conversation could not go on: its earlier session is not available. It is not certain that it can be recovered. {read} To go on now, open a new conversation."
+            )
+        }
+        (Stays::Nowhere, true) if stop => {
+            format!(
+                "Acá no hay nada en marcha, y en esta conversación ya no contesta nadie. {read}"
+            )
+        }
+        (Stays::Nowhere, false) if stop => {
+            format!(
+                "Nothing is running here, and nobody answers in this conversation any more. {read}"
+            )
+        }
+        (Stays::Nowhere, true) => {
+            format!(
+                "En esta conversación ya no contesta nadie. Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. {read} Para seguir, abrí una conversación nueva y escribilo ahí."
+            )
+        }
+        (Stays::Nowhere, false) => {
+            format!(
+                "Nobody answers in this conversation any more. Your message is kept here, but it is not delivered by itself and will not be answered later. {read} To go on, open a new conversation and write it there."
+            )
+        }
+    }
+}
+
+/// What came lately from this person to a conversation that stays, with this
+/// engine switched off: until where it goes, and what they are to be told, if
+/// they were not a moment ago. `None`: it is not one that stays.
+pub(super) fn stays_asleep(
+    shared: &AppShared,
+    k: SessionKey,
+    stop: bool,
+) -> Result<Option<(u64, Option<String>)>> {
+    let flag = &shared.engine_flag;
+    if !flag.asleep(k)? {
+        return Ok(None);
+    }
+    let (Some(stays), Some(until)) = (flag.stays(k)?, flag.last_item(k)?) else {
+        return Ok(None);
+    };
+    let now = crate::engine_flag::now();
+    let told = flag
+        .last_told(k)?
+        .is_some_and(|at| now.saturating_sub(at) < STAYS_SAID_MS);
+    let text = (stop || !told).then(|| stays_text(shared, stays, stop, false));
+    Ok(Some((until, text)))
+}
+
+/// Closes what they were told of. A failure leaves it waiting: the next pass
+/// tells them again and closes it (`tell_those_that_stay`).
+pub(super) fn close_told(shared: &AppShared, k: SessionKey, human: i64, until: u64) {
+    if let Err(error) = shared.engine_flag.close_told(k, human, until) {
+        tracing::warn!("What a person wrote where nobody answers is not closed yet: {error:#}");
+    }
+}
+
 /// What a person is told of a message to a conversation of the switched-off
 /// old engine (`old_engine_off`): kept, not running, and when it will. Where
 /// its topics open by themselves on the new one, that this one is being opened,
@@ -600,7 +705,19 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
     if !app.shared.engine_flag.asleep(k).unwrap_or(false) {
         return;
     }
-    let Some(text) = asleep_text(app, k, human, false) else {
+    let stays = stays_asleep(&app.shared, k, false).unwrap_or_else(|error| {
+        tracing::warn!("Whether a conversation stays is not known: {error:#}");
+        None
+    });
+    let text = match &stays {
+        Some((_, text)) => text.clone(),
+        None => asleep_text(app, k, human, false).map(str::to_owned),
+    };
+    let until = stays.map(|(until, _)| until);
+    let Some(text) = text else {
+        if let Some(until) = until {
+            close_told(&app.shared, k, human, until);
+        }
         return;
     };
     let at = at.map(|at| format!("{}:{}", at.chat_id, at.thread_id));
@@ -610,10 +727,14 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
         &crate::engine_flag::key(k),
         at.as_deref(),
         Some(client),
-        text.to_owned(),
+        text,
     );
-    if let Err(error) = said {
-        tracing::warn!("Could not say that the old engine is off: {error:#}");
+    match (said, until) {
+        (Ok(()), Some(until)) => close_told(&app.shared, k, human, until),
+        (Ok(()), None) => {}
+        (Err(error), _) => {
+            tracing::warn!("Could not say that the old engine is off: {error:#}");
+        }
     }
 }
 

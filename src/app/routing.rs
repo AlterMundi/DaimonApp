@@ -986,12 +986,46 @@ fn claim_held_original_notice(store: &crate::store::Store, id: &str) -> bool {
     }
 }
 
+/// In a conversation that stays (`EngineFlagConfig::goes_on`, or as whoever moves
+/// the others says), the truth in the place of a promise. Where it goes on in
+/// another one, the original is retired first: it is kept and shown, and no retry
+/// delivers it behind its person's back. False: it is not one of those, or that
+/// could not be done, and the ordinary notice says what happens.
+fn notice_stays(shared: &Arc<AppShared>, input: &Instruction) -> bool {
+    use crate::engine_flag::Stays;
+    let done = || -> Result<bool> {
+        let Some(stays) = shared.engine_flag.stays(input.target)? else {
+            return Ok(false);
+        };
+        let text = super::new_core::stays_text(shared, stays, false, true);
+        match stays {
+            Stays::In(_) => {
+                (shared.store).original_owner_retire_unsent(&input.id, input.human_id)?;
+            }
+            // It is still tried again: this is said once.
+            Stays::Nowhere if !claim_held_original_notice(&shared.store, &input.id) => {
+                return Ok(true);
+            }
+            Stays::Nowhere => {}
+        }
+        notice_original(shared.clone(), input.origin.clone(), text);
+        Ok(true)
+    };
+    done().unwrap_or_else(|error| {
+        tracing::warn!("What a conversation that stays says is the ordinary notice: {error:#}");
+        false
+    })
+}
+
 pub(super) fn notice_native_session_unavailable(
     shared: Arc<AppShared>,
     input: &Instruction,
     local_turn: i64,
     reason: &str,
 ) {
+    if notice_stays(&shared, input) {
+        return;
+    }
     let gateway_delivers = shared
         .config
         .interaction

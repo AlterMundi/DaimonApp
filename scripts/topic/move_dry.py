@@ -185,7 +185,7 @@ class Dry(Moves):
         for path in at.iterdir():
             path.unlink()
         goals, passes = v.get('goals') or [], v['moves'] and not held
-        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals, 'left': v.get('left'), 'last_exchange': v.get('last_exchange'), 'exports': self.lacked is not None, 'missing': self.lacked,
+        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals, 'earlier_goals': v.get('earlier_goals'), 'earlier_goals_unread': v.get('earlier_goals_unread'), 'left': v.get('left'), 'last_exchange': v.get('last_exchange'), 'exports': self.lacked is not None, 'missing': self.lacked,
                 # It ends with its next message, or would if the rest did not hold it.
                 'goal_off': passes and any(g['status'] == 'active' for g in goals)}
 

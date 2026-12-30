@@ -364,6 +364,10 @@ fn put_handover(tx: &Transaction<'_>, h: &Handover) -> Result<(), FlagError> {
 /// ([`FlagStore::may_move`]).
 const MAY_MOVE: &str = "may_move:";
 
+/// Who took what a person wrote in a conversation that stays with the engine
+/// that is switched off ([`FlagStore::close_told`]): no engine ever takes it.
+const NOBODY: &str = "nobody";
+
 /// For how long one look of whoever moves the topics speaks for it
 /// ([`FlagStore::mover_looks`]): longer than one move and one measure.
 const MOVER_MS: u64 = 20 * 60 * 1_000;
@@ -766,7 +770,7 @@ fn unclaimed_in(
 ) -> Result<u64, FlagError> {
     let cursor = cursor_in(conn, key, engine)?;
     Ok(u(conn.query_row(
-        "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND seq > ?2",
+        "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND seq > ?2 AND taken_by IS NOT 'nobody'",
         params![key.as_str(), i(cursor)],
         |r| r.get::<_, i64>(0),
     )?) + waiting_in(conn, key, engine, false)?.len() as u64)
@@ -1704,6 +1708,7 @@ impl FlagStore {
                    AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = j.conversation)
                    AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)
                    AND (?3 IS NULL OR j.conversation = ?3)
+                   AND j.taken_by IS NOT '{NOBODY}'
                  ORDER BY j.seq LIMIT ?2"
             ),
             &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX), &only],
@@ -1882,11 +1887,13 @@ impl FlagStore {
     /// claimed item not yet applied stays: its engine applies it again
     /// after a crash or a failed pass (cross-check item 3). A finished
     /// command loses only its payload: its id and how it ended stay, so the
-    /// same id sent again is never a new command.
+    /// same id sent again is never a new command. What a person wrote where
+    /// nobody answers stays: this is where it is kept
+    /// ([`FlagStore::close_told`]).
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
         let n = tx.execute(
-            "DELETE FROM journal WHERE at < ?1 AND applied = 1
+            "DELETE FROM journal WHERE at < ?1 AND applied = 1 AND taken_by IS NOT 'nobody'
                AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
                AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
                    AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
@@ -2019,6 +2026,90 @@ impl FlagStore {
     /// result, or what another being asks, which are no commissions of theirs.
     pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
         held_in(&self.conn, human)
+    }
+
+    /// The conversations that stay with the engine that is switched off, as
+    /// whoever moves the others decided it (`moves.text` and
+    /// `goes_on` of `scripts/topic/move_topic.py`).
+    pub fn stays(&self) -> Result<Vec<String>, FlagError> {
+        let kept = self.kept("stays")?;
+        Ok(kept
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    /// Says which ones stay: these and no other.
+    pub fn say_stays(&self, keys: &[String]) -> Result<(), FlagError> {
+        if self.stays()? != keys {
+            self.keep("stays", &json!(keys))?;
+        }
+        Ok(())
+    }
+
+    /// Closes what this person wrote in a conversation that stays, up to `seq`,
+    /// once they were told that nobody answers there: words, files, commands
+    /// and a Stop. It is kept in the journal, and no engine takes it, not even
+    /// this one switched on again or a new one that the conversation moves to
+    /// later. Nothing, unless it still sleeps and no move goes on. Returns how
+    /// many it closed.
+    pub fn close_told(
+        &mut self,
+        key: &ConversationKey,
+        human: i64,
+        seq: u64,
+    ) -> Result<u64, FlagError> {
+        let tx = self.tx()?;
+        if !off_in(&tx)?
+            || owner_in(&tx, key)?.kept_by() != Engine::Old
+            || handover_of(&tx, key)?.is_some()
+        {
+            return Ok(0);
+        }
+        let mut closed = 0;
+        for e in waits_asleep(&tx, key)? {
+            if e.seq <= seq && (says(&e, human) || e.is_stop()) {
+                closed += tx.execute(
+                    "UPDATE journal SET taken_by = ?1, applied = 1 WHERE seq = ?2 AND taken_by IS NULL",
+                    params![NOBODY, i(e.seq)],
+                )?;
+            }
+        }
+        // An earlier release takes whatever is after the position: it passes
+        // these, unless something that is not closed waits before them.
+        let until: Option<i64> = tx.query_row(
+            "SELECT MAX(seq) FROM journal WHERE conversation = ?1 AND taken_by = ?2
+               AND seq < COALESCE((SELECT MIN(seq) FROM journal WHERE conversation = ?1 AND applied = 0), ?3)",
+            params![key.as_str(), NOBODY, i64::MAX],
+            |r| r.get(0),
+        )?;
+        if let Some(until) = until.map(u)
+            && until > cursor_in(&tx, key, Engine::Old)?
+        {
+            set_cursor(&tx, key, Engine::Old, until)?;
+        }
+        tx.commit()?;
+        Ok(closed as u64)
+    }
+
+    /// The last item that came for this conversation.
+    pub fn last_item(&self, key: &ConversationKey) -> Result<Option<u64>, FlagError> {
+        let seq: Option<i64> = self.conn.query_row(
+            "SELECT MAX(seq) FROM journal WHERE conversation = ?1",
+            params![key.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(seq.map(u))
+    }
+
+    /// When the last thing came that was closed so in this conversation.
+    pub fn last_told(&self, key: &ConversationKey) -> Result<Option<u64>, FlagError> {
+        let at: Option<i64> = self.conn.query_row(
+            "SELECT MAX(at) FROM journal WHERE conversation = ?1 AND taken_by = ?2",
+            params![key.as_str(), NOBODY],
+            |r| r.get(0),
+        )?;
+        Ok(at.map(u))
     }
 
     /// Whether the conversation may move at a message of now.

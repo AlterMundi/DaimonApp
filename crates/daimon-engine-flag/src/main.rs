@@ -283,8 +283,12 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             store.mover_looked(t).map_err(|e| e.to_string())?;
             let off = store.is_off().map_err(|e| e.to_string())?;
             let held = if off { store.held(human) } else { Ok(Vec::new()) };
-            Ok(json!({"off": off, "held": held.map_err(|e| e.to_string())?}))
+            let stays = store.stays().map_err(|e| e.to_string())?;
+            Ok(json!({"off": off, "held": held.map_err(|e| e.to_string())?, "stays": stays}))
         }
+        // And which conversations stay with the engine that is switched off:
+        // the Gateway says there that nobody answers.
+        "stays" => value(store.say_stays(&args[1..])),
         // How the opening of a conversation stands, for whoever commissioned
         // something to it.
         "tell-asked" => {

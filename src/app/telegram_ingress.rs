@@ -310,6 +310,11 @@ pub(super) async fn engine_flag_pass(app: &App) {
             tracing::warn!("Topics of the new engine not known yet: {error:#}");
         }
         if app.shared.engine_flag.old_engine_off()
+            && let Err(error) = tell_those_that_stay(app).await
+        {
+            tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+        }
+        if app.shared.engine_flag.old_engine_off()
             && let Err(error) = open_asleep(app)
         {
             tracing::warn!("The topics that sleep wait: {error:#}");
@@ -765,15 +770,54 @@ async fn say_asleep(app: &App, update: &Update) {
     }
     let stop =
         stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
-    let Some(text) = super::new_core::asleep_text(app, key, from.id, stop) else {
-        return;
+    let stays = super::new_core::stays_asleep(shared, key, stop).unwrap_or_else(|error| {
+        tracing::warn!("Whether a conversation stays is not known: {error:#}");
+        None
+    });
+    let text = match &stays {
+        Some((_, text)) => text.clone(),
+        None => super::new_core::asleep_text(app, key, from.id, stop).map(str::to_owned),
     };
-    if let Err(error) = app
-        .send_plain_status(message.chat.id, message.message_thread_id, text)
-        .await
+    if let Some(text) = text
+        && let Err(error) = app
+            .send_plain_status(message.chat.id, message.message_thread_id, &text)
+            .await
     {
         tracing::warn!("Could not say that the old engine is off: {error:#}");
+        return;
     }
+    if let Some((until, _)) = stays {
+        super::new_core::close_told(shared, key, from.id, until);
+    }
+}
+
+/// What the paired human wrote in one that stays and that nobody told them of
+/// yet: the word on it failed, or it stays since after they wrote. They are told
+/// where they are, and it is closed.
+pub(super) async fn tell_those_that_stay(app: &App) -> Result<()> {
+    let shared = &app.shared;
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    for held in shared.engine_flag.held(cfg.human_id)? {
+        let key = conversation_key(held.conversation.as_str());
+        let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id) else {
+            continue;
+        };
+        // Whoever took the message is about to say it.
+        let old = crate::engine_flag::now().saturating_sub(held.at) >= 30_000;
+        if !held.person || !old {
+            continue;
+        }
+        if let Some((until, text)) = super::new_core::stays_asleep(shared, key, false)? {
+            if let Some(text) = text {
+                let id = format!("stays-{}", held.seq);
+                super::new_core::say_where_they_are(app, key, &id, &text).await?;
+            }
+            super::new_core::close_told(shared, key, cfg.human_id, until);
+        }
+    }
+    Ok(())
 }
 
 /// Begins the move of a topic whose paired human just wrote in it, when it
@@ -840,6 +884,9 @@ fn open_asleep(app: &App) -> Result<()> {
         let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id && k.thread_id > 0) else {
             continue;
         };
+        if shared.engine_flag.stays(key)?.is_some() {
+            continue;
+        }
         if !held.person {
             held.asked = commissioned(shared, held.asked)?;
             if held.stopped || held.asked.is_empty() {
