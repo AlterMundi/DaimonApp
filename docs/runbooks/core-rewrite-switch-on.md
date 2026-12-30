@@ -377,6 +377,8 @@ back to from before that setting: such a release does not know how to serve it. 
 `current` is set to one stays on the release it has, keeps serving, and its health says "this
 being has no Telegram, and REL cannot serve a being without it"; `rollback-check` says it too. `use REL` asks
 first, says that same sentence once, and changes nothing: also while none of its Topics has opened yet.
+A release says it by its number (`state` of `takes-over`, 5 or more), and by nothing else: with less, or no answer, `current` stays.
+The release that brought `app_home` itself says 4, so it is not one to go back to either.
 To take a change back there, publish a later release without it. Never add `telegram` to go
 back: the being has no bot, and its person would read nothing.
 

@@ -333,6 +333,20 @@ class Case(unittest.TestCase):
         self.assertEqual(self.chosen(), 'core-new')
 
 
+def reads(_, what, file, **__):
+    """How an entry from before `app_home` reads its configuration: field by field, as they come, and it ends at the first that it cannot take."""
+    assert what == 'takes-over'
+    for name, value in json.loads(pathlib.Path(file).read_text(), object_pairs_hook=list):
+        if name not in ('conversation', 'telegram'):
+            return mock.Mock(returncode=1, stdout=json.dumps({'ok': False, 'state': 4, 'incompatible': True, 'error': f'bad config: unknown field `{name}`, expected one of `dir`'}))
+        if name == 'telegram' and value is None:
+            return mock.Mock(returncode=1, stdout=json.dumps({'ok': False, 'state': 4, 'incompatible': True, 'error': 'bad config: invalid type: null, expected a string'}))
+    return mock.Mock(returncode=0, stdout=json.dumps({'ok': True, 'state': 4, 'error': None}))
+
+
+BEFORE = os.environ.get('DAIMON_RELEASE_BEFORE_APP_HOME')  # the folder of an installed release that does not know `app_home`
+
+
 class Answers(unittest.TestCase):
     """What the releases say is yes, no, or not known. `core-old` is from before something that `core-new` keeps open. Only their programs are stood in for."""
 
@@ -347,6 +361,7 @@ class Answers(unittest.TestCase):
             (self.root / d).mkdir()
         self.points('core-new', 100)
         self.relays = start.relay_runs
+        self.states = {'core-old': 1, 'core-new': 2}
         self.instead, self.open, self.asked = {}, False, []  # what one says in place of its answer; whether something is open; what was asked
         self.posts = mock.MagicMock()
         for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'STATE', self.root), (releases, 'topics', lambda: [('t60', self.at)]),
@@ -362,7 +377,7 @@ class Answers(unittest.TestCase):
         self.asked.append((release, what, *args))
         if instead := self.instead.get((release, what)):
             return instead()
-        said = {'takes-over': {'ok': True, 'state': 1 + (release == 'core-new'), 'error': None},
+        said = {'takes-over': {'ok': True, 'state': self.states[release], 'error': None},
                 'rollback-check': {'ok': not self.open, 'blockers': ['open work'] * self.open}}.get(what, {'ok': True})
         return mock.Mock(returncode=int(not said['ok']), stdout=releases.json.dumps(said), stderr='')
 
@@ -417,7 +432,8 @@ class Answers(unittest.TestCase):
                 releases.takes('core-old', self.at, 'core-new')
 
     def test_one_that_cannot_serve_a_being_with_no_telegram_says_so_in_one_sentence(self):
-        """By its own word on the setting, also where it is of before a release said whether a no is for good."""
+        """By its number, also where it is of before a release said whether a no is for good."""
+        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'app_home': '100:1'}))
         want = 'this being has no Telegram, and core-old cannot serve a being without it'
         for more in ({}, {'incompatible': True}):
             no = json.dumps({'ok': False, 'state': 1, 'error': 'bad config: unknown field `app_home`, expected one of `dir`', **more})
@@ -442,8 +458,14 @@ class Answers(unittest.TestCase):
                 self.instead = {('core-old', 'takes-over'): self.times_out}
                 self.assertRegex(self.use('core-old'), 'does not answer(.|\n)*Nothing changed$')
                 self.assertEqual((self.root / 'current').resolve().name, 'core-new')
-                # One that knows the setting may have another reason not to take what is no Topic yet.
-                self.instead = {('core-old', 'takes-over'): lambda: mock.Mock(returncode=1, stdout='{"ok": false, "state": 1, "error": "no store"}', stderr='')}
+                # Its number is its word on it: one that is less, or no number, is no yes, whatever it says besides, or does not.
+                for said in ('{"ok": false, "state": 4, "error": "no store"}', '{"ok": true, "state": 4, "error": null}', '{"ok": true, "error": null}', '{"ok": true, "state": "5"}',
+                             '{"ok": true, "state": true}', '[]', ''):
+                    self.instead = {('core-old', 'takes-over'): lambda said=said: mock.Mock(returncode=1, stdout=said, stderr='')}
+                    self.assertRegex(self.use('core-old'), '(cannot serve|does not answer)(.|\n)*Nothing changed$')
+                    self.assertEqual((self.root / 'current').resolve().name, 'core-new')
+                # One that serves such a being may have another reason not to take what is no Topic yet.
+                self.instead = {('core-old', 'takes-over'): lambda: mock.Mock(returncode=1, stdout='{"ok": false, "state": 5, "error": "no store"}', stderr='')}
                 self.assertIn('core-old serves now', self.use('core-old'))
                 # Where there is Telegram nobody is asked, whatever its name is.
                 (self.at / file).write_text(json.dumps({'conversation': {'id': '100:60', 'name': 'app_home'}, 'app_home': None}))
@@ -452,11 +474,39 @@ class Answers(unittest.TestCase):
                 self.assertEqual(self.asked, [])
             (self.at / file).unlink()
 
+    ORDERS = ({'app_home': '100:1', 'telegram': None}, {'telegram': None, 'app_home': '100:1'}, {'app_home': '100:1'})
+
+    def test_what_holds_a_release_back_is_not_the_order_of_the_fields(self):
+        """An older one ends at a null `telegram`, and says nothing of the setting after it. Its number is the same in every order."""
+        for topics in ([], [('t60', self.at)]):
+            for more in self.ORDERS:
+                for file in ('entry.json', 'entry.json.next'):
+                    with self.subTest(more=more, file=file, topics=len(topics)), mock.patch.object(releases, 'topics', lambda topics=topics: topics), mock.patch.object(releases, 'entry', reads):
+                        for f in self.at.glob('entry.json*'):
+                            f.unlink()
+                        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'telegram': 'http://127.0.0.1:9/bot'}))
+                        (self.at / file).write_text(json.dumps({'conversation': {'id': '100:60'}, **more}))
+                        self.assertRegex(self.use('core-old'), 'core-old cannot serve a being without it\n(.|\n)*Nothing changed$')
+                        self.assertEqual((self.root / 'current').resolve().name, 'core-new')
+
+    @unittest.skipUnless(BEFORE, 'no release from before `app_home` is given')
+    def test_a_real_release_from_before_is_held_back(self):
+        old = pathlib.Path(BEFORE)
+        for more in self.ORDERS:
+            with self.subTest(more=more), mock.patch.object(releases, 'topics', list), mock.patch.object(releases, 'entry', ENTRY):
+                (self.root / old.name).unlink(missing_ok=True)
+                (self.root / old.name).symlink_to(old)
+                (self.at / 'entry.json').unlink(missing_ok=True)
+                (self.at / 'entry.json.next').write_text(json.dumps({'conversation': {'id': '100:60'}, **more}))
+                self.assertRegex(self.use(old.name), 'cannot serve a being without it\nNothing changed$')
+                self.assertEqual((self.root / 'current').readlink().name, 'core-new')
+
     def in_the_app(self):
         """Its being has no Telegram: the store of what the Gateway shows."""
         store = str(self.root / 'flag')
         (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'app_home': '100:1', 'flag_store': store}))
         app_fake.install(self.root / 'core-new')
+        self.states['core-new'] = releases.APP_HOME
         return store
 
     def test_what_a_start_says_of_a_being_with_no_telegram_goes_to_the_app_once(self):

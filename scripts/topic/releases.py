@@ -150,7 +150,7 @@ class Silent(Exception):
     """Not known: a release gave no answer in time, could not run or look, or said what is none. It is no refusal, and is asked again."""
 
 
-NO_TELEGRAM = 'unknown field `app_home`'  # how a release from before a being with no Telegram refuses the configuration of one
+APP_HOME = 5  # APP_HOME of crates/daimon-entry/src/rollback.rs: the first number whose release serves a being with no Telegram
 IN_APP = 'this being has no Telegram, and {} cannot serve a being without it'
 
 
@@ -163,8 +163,8 @@ def says(release, what, at, *args, tmp=None):
         problem = said.get('error') or 'what it says is no answer'
         if what == 'takes-over':
             no = said['ok'] is False
-            # Its own word that it does not know this setting is a no of whatever release.
-            if no and NO_TELEGRAM in said['error']:
+            # Its number is its word on such a being, whatever else it says of it.
+            if type(said['state']) is int and said['state'] < APP_HOME and in_app(json.loads((at / 'entry.json').read_text())):
                 return IN_APP.format(release), said
             left, known = [said['error']] if no else [], type(said['state']) is int and (said.get('incompatible') is True if no else not said.get('error'))
             if no and 'incompatible' not in said:
@@ -198,12 +198,13 @@ def takes(release, at, wrote=None, tmp=None):
     return None, None
 
 
-def unserved(release, but=()):
+def unserved(release):
     """Why it is not known that `release` serves a being with no Telegram, where this host has one: by any entry of it, also of a Topic that never opened
-    yet, or of the model of all, which `topics` does not count. `but`: those that are asked whole. Only its word on that setting counts."""
+    yet, or of the model of all, which `topics` does not count. Its number says it (`APP_HOME`), also with an answer that is no to that entry: what the
+    answer says besides is no word on it."""
     for path in sorted([*STATE.glob('daimon-*/entry.json'), *STATE.glob('daimon-*/entry.json.next')]):
         try:
-            if path.parent in but or not in_app(json.loads(path.read_text())):
+            if not in_app(json.loads(path.read_text())):
                 continue
         except (OSError, ValueError, AttributeError):
             continue
@@ -211,7 +212,7 @@ def unserved(release, but=()):
             said = json.loads(entry(release, 'takes-over', path, seconds=ANSWERS).stdout)
             if type(said['state']) is not int:
                 raise ValueError
-            return IN_APP.format(release) if NO_TELEGRAM in (said['error'] or '') else None
+            return IN_APP.format(release) if said['state'] < APP_HOME else None
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
             return f'{release} does not answer whether it serves a being with no Telegram: {type(e).__name__}'
     return None

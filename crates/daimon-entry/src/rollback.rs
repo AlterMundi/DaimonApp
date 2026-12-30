@@ -67,16 +67,24 @@ const NEW_SETTINGS: [&str; 14] = [
 /// 3. the conversations kept for projects (#1784), whose open work it does not
 ///    see;
 /// 4. a memory binding that DMK v4 converted (#2022): it refuses that schema,
-///    and its sessions would go on with no memory and no word of it.
+///    and its sessions would go on with no memory and no word of it;
+/// 5. a being that is only in the app (`app_home`, #2129): it does not serve
+///    one. The number is the only word on it: what an earlier entry says of
+///    such a configuration depends on the order of its settings.
 ///
 /// The first release that writes a message or a delivery of a client that the
 /// core does not name (`Surface::Client`, #1787) takes the next number: one from
 /// before that surface does not open a record that has it.
-pub(crate) const STATE: u32 = 4;
+pub(crate) const STATE: u32 = 5;
 /// The first number whose release reads the pause.
 pub(crate) const PAUSES: u32 = 2;
 /// The first number whose release serves the conversations kept for projects.
 pub(crate) const PROJECTS: u32 = 3;
+/// The first number whose release reads the memory bindings of DMK v4.
+const MEMORIES: u32 = 4;
+/// The first number whose release serves a being that is only in the app.
+/// `scripts/topic/releases.py` has it too.
+pub(crate) const APP_HOME: u32 = 5;
 /// How the blocker of a pause begins.
 const PAUSED: &str = "everything is paused until ";
 /// Ends every other blocker that is over by itself: with one, the entry that
@@ -307,20 +315,15 @@ const NEW_CORE_SETTINGS: [&str; 3] = [
 /// The settings of this release in a configuration, which an earlier entry
 /// refuses: each one a blocker.
 fn refused_settings(raw: &Value) -> Vec<String> {
-    // Nothing to remove where it is set: it is where the person is.
-    let only_app = raw.get("app_home").map(|home| {
-        if home.is_null() {
-            return remove("app_home");
-        }
-        "this being is only in DaimonApp (`app_home`), which no earlier release serves".to_string()
-    });
+    // Where it is set there is nothing to remove, and `check` says it.
+    let no_home = raw.get("app_home").filter(|home| home.is_null());
     let core = |k: &&str| raw.get("core").is_some_and(|c| c.get(*k).is_some());
     (NEW_SETTINGS.iter())
         .filter(|k| raw.get(**k).is_some())
         .map(|key| (*key).to_string())
         .chain((NEW_CORE_SETTINGS.iter().filter(|k| core(k))).map(|key| format!("core.{key}")))
         .map(|key| remove(&key))
-        .chain(only_app)
+        .chain(no_home.map(|_| remove("app_home")))
         .collect()
 }
 
@@ -370,8 +373,9 @@ pub(crate) struct Found {
 /// of projects is left for it ([`Core::leave_for_earlier`]): an error where this
 /// entry is not down, or that fails. With `only_looks` nothing is left, and the
 /// entry may run. The pause is read once, for all that is said of it. A
-/// release that serves projects is asked of the memory bindings and of nothing
-/// else: the store is not opened.
+/// release that serves projects is asked of the memory bindings, where it does
+/// not read those of DMK v4, and of the being's home, and of nothing else: the
+/// store is not opened.
 pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, String> {
     if reads >= STATE {
         return Ok(Found::default());
@@ -382,7 +386,14 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
         format!("{PAUSED}{until}: wait for it, or the person sends /resume all")
     }));
     let (_, config) = configuration(path)?;
-    blockers.extend(converted_bindings(&config)?);
+    if reads < APP_HOME && config.app_home.is_some() {
+        blockers.push(
+            "this being is only in DaimonApp (`app_home`), which no earlier release serves".into(),
+        );
+    }
+    if reads < MEMORIES {
+        blockers.extend(converted_bindings(&config)?);
+    }
     let mut owes = false;
     if reads < PROJECTS {
         let view = core_view(&config, &[])?;
