@@ -1118,8 +1118,14 @@ class FleetPropagation(unittest.TestCase):
             (units / "a.service.d").mkdir(parents=True)
             (units / "a.service").write_text(f"ExecStart=/usr/bin/python3 {home}/libexec/matrix_operator.py\n")
             (units / "a.service.d/50-release.conf").write_text(f"[Service]\nExecStart=\nExecStart={release}/scripts/matrix_operator.py\n")
-            (units / "open.service").write_text(
-                f"ExecStart={home}/.local/share/daimon-core/releases/current/scripts/matrix_operator.py\n")
+            # The core's own release is not a copy; loose files beside it, in it or in no release are.
+            cores = home / ".local/share/daimon-core/releases"
+            (cores / "core-1").mkdir(parents=True)
+            (cores / "core-1/release.sha256").write_text(f"{'0' * 64}  scripts/matrix_operator.py\n")
+            (cores / "current").symlink_to("core-1")
+            loose = [f"{cores}/{p}matrix_operator.py" for p in ("", "current/", "manual/")]
+            (units / "open.service").write_text("".join(f"ExecStart={ref}\n" for ref in (
+                f"{cores}/current/scripts/matrix_operator.py", f"{cores}/core-1/scripts/matrix_operator.py", *loose)))
             (units / "bridge.service").write_text(f"ExecStart={home}/bridge/console-hook.py\n")
             state = home / "consoles"
             (state / "53").mkdir(parents=True)
@@ -1135,7 +1141,7 @@ class FleetPropagation(unittest.TestCase):
                 fleet_body.REL_ROOT = original
                 fleet_body.RELEASE_REF = re.compile(re.escape(str(original)) + r"/(gateway-[0-9.]+?)(?=/)")
             self.assertEqual(sorted(found["release_owned_copies"]),
-                             [f"{home}/libexec/console-hook.py", f"{home}/old/matrix_operator.py"])
+                             sorted([f"{home}/libexec/console-hook.py", f"{home}/old/matrix_operator.py", *loose]))
             self.assertEqual(list(found["other_releases"]), ["gateway-2026.12.10.8"])
             self.assertEqual(list(found["stale_adapter_links"]), [str(state / "53/adapter")])
 
