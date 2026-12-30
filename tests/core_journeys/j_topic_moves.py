@@ -151,6 +151,8 @@ V44. with the old engine off, no `moves`, and new Topics not accepted on the new
 V45. the same with `moves`, whose gate refuses it: its person is told why, once, whoever
     repairs is woken, and a commission by its name is kept and `blocked` with why. Repaired,
     both are done once.
+V52. V11, and the old engine is stopped when it has written down the notice of what was cut
+    and not yet sent it: whoever asked is told once it runs again, once.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -161,6 +163,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 from j_topic_open import COMMIT, REPO, cli, host, host_entry, posts, report, run_cases, validate, wait
@@ -1891,7 +1894,38 @@ def v45():
         report('V45 with the old engine off, a new Topic that the gate refuses can be asked by its name: whoever asked reads why, and repaired it answers its person and does it once', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45}
+def v52():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        leaves(x)
+        h.configure(moves=h.moves)
+        movable(x, h, 60)
+        notice = lambda: x.j.row("SELECT i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id = i.input_id WHERE s.channel = 'local-session-result'"  # noqa: E731
+                                 " AND json_extract(i.doc, '$.text') LIKE '%was cut%'")
+        held, go, answers = threading.Event(), threading.Event(), x.j.handle_extra_rpc
+
+        def extra(m, send):  # the session of whoever asked is slow to come back
+            if m.get('method') == 'thread/resume' and m['params'].get('threadId') == 'native-topic-7' and not go.is_set():
+                held.set()
+                go.wait(60)
+                return True
+            return answers(m, send)
+        x.j.handle_extra_rpc = extra
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('the notice is on its way', lambda: held.is_set() and notice(), 180)
+        x.j.stop()
+        on_its_way = [notice(), sql_read(x.store, "SELECT receipt IS NOT NULL FROM obligation_events WHERE event_id LIKE 'moved:cut:%'"), x.old_read('was cut')]
+        go.set()
+        x.j.start()
+        wait('the cut one is told', lambda: x.old_read('was cut'), 60)
+        wait('both answers are back', lambda: x.old_read('they are all lindens') and x.old_read('there are nine trees'), 180)
+        time.sleep(4)
+        counts = {'on_its_way': on_its_way, 'told': x.old_read('was cut'), 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')], 'phase': notice()}
+        assert counts == {'on_its_way': [[('queued',)], [(1,)], 0], 'told': 1, 'answers': [1, 1], 'phase': [('accepted',)]}, counts
+        report('V52 the notice of what was cut is told once, also when the old engine stops before it is sent', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V52': v52}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)
