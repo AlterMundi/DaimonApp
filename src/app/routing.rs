@@ -2706,27 +2706,29 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     if request.is_none() && flag.enabled() {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         let of_app = source.channel == "conversation" && source.origin.message_id.is_none();
-        // The conversation they chose may have changed since: then it is not
-        // handed over, nor does it move anything. Looked at before the move
-        // that it begins; what the journal already has goes on.
+        // The conversation they chose may have changed since: then it goes to
+        // none, and its card shows it. While a Stop or a maintenance holds it,
+        // it stays queued. Both before any move and any admission; what the
+        // journal already has goes on, and begins no move for a changed one.
         let dedup = format!("instruction:{}", i.id);
-        let changed = of_app
-            && flag.admitted(&dedup)?.is_none()
-            && !app
-                .shared
-                .store
-                .conversation_pin_dispatch_allowed(human, &i.id)?;
+        let mut same = true;
+        if of_app {
+            use crate::store::ConversationPin as Pin;
+            let pin = app.shared.store.conversation_pin(human, &i.id, i.target)?;
+            same = pin == Pin::Same;
+            if !same && flag.admitted(&dedup)?.is_none() {
+                if pin == Pin::Changed {
+                    app.shared.store.interaction_cancel_unsent(&i.id, human)?;
+                }
+                return Ok(());
+            }
+        }
         // It is the message that moves its topic, as one of Telegram is: from
         // here on it waits in the journal with the move.
-        if of_app && !changed && !source.text.trim_start().starts_with('/') {
+        if of_app && same && !source.text.trim_start().starts_with('/') {
             super::telegram_ingress::moves_from_app(app, i.target, human)?;
         }
         if of_app && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?) {
-            if changed {
-                // Its card shows it.
-                app.shared.store.interaction_cancel_unsent(&i.id, human)?;
-                return Ok(());
-            }
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
             // Its files go with it, as with a message to the general.
             let (files, visual) = app

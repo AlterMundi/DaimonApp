@@ -456,9 +456,29 @@ fn save_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
     )?;
     Ok(())
 }
+/// See [`Store::conversation_pin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConversationPin {
+    /// It is the one that was chosen, or none was.
+    Same,
+    /// Something holds one of its ends for now.
+    Held,
+    /// It is not that one any more.
+    Changed,
+}
+
 impl Store {
     /// Exact retained pin provenance, including current owner and generation.
     pub fn conversation_pinned_instruction(&self, human: i64, instruction: &str) -> Result<bool> {
+        self.pinned_instruction(human, instruction, &|k| self.moved(k))
+    }
+
+    fn pinned_instruction(
+        &self,
+        human: i64,
+        instruction: &str,
+        moved: &dyn Fn(SessionKey) -> bool,
+    ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let source:Option<(String,String)>=conn.query_row(
             "SELECT source.event_id,i.doc FROM interaction_instructions i JOIN interaction_sources source ON source.id=i.input_id WHERE i.id=?1 AND source.human_id=?2 AND source.channel='conversation'",
@@ -476,9 +496,7 @@ impl Store {
             return Ok(false);
         };
         let (expected, focus, _) =
-            selected_destination_on(&conn, human, input.entry, &reference.source, &|k| {
-                self.moved(k)
-            })?;
+            selected_destination_on(&conn, human, input.entry, &reference.source, moved)?;
         let selected: crate::interaction::Instruction = serde_json::from_str(&raw)?;
         Ok(*reference == expected
             && selected.target == focus.target
@@ -490,25 +508,73 @@ impl Store {
     /// Revalidate a retained session pin at every native admission boundary.
     /// Ordinary routes keep their existing admission contract.
     pub fn conversation_pin_dispatch_allowed(&self, human: i64, instruction: &str) -> Result<bool> {
-        let pinned = {
-            let conn = self.conn.lock().expect("store mutex poisoned");
-            let id: Option<String> = conn.query_row(
-                "SELECT source.event_id FROM interaction_instructions i JOIN interaction_sources source ON source.id=i.input_id WHERE i.id=?1 AND source.human_id=?2 AND source.channel='conversation'",
-                params![instruction, human], |r| r.get(0)).optional()?;
-            match id {
-                Some(id) => super::conversation_inputs::read_on(&conn, &id, human)?
-                    .reply
-                    .is_some_and(|r| r.source.starts_with("session:")),
-                None => false,
-            }
-        };
-        if !pinned {
+        if self.pinned_input(human, instruction)?.is_none() {
             return Ok(true);
         }
         // Missing or retired pin authority is a refusal, never an ordinary route.
         Ok(self
             .conversation_pinned_instruction(human, instruction)
             .unwrap_or(false))
+    }
+
+    /// The input of an instruction, where its person chose the destination.
+    fn pinned_input(&self, human: i64, instruction: &str) -> Result<Option<ConversationInput>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let id: Option<String> = conn.query_row(
+            "SELECT source.event_id FROM interaction_instructions i JOIN interaction_sources source ON source.id=i.input_id WHERE i.id=?1 AND source.human_id=?2 AND source.channel='conversation'",
+            params![instruction, human], |r| r.get(0)).optional()?;
+        let Some(id) = id else { return Ok(None) };
+        let input = super::conversation_inputs::read_on(&conn, &id, human)?;
+        let pinned = |r: &ConversationReply| r.source.starts_with("session:");
+        Ok(input.reply.as_ref().is_some_and(pinned).then_some(input))
+    }
+
+    /// Whether the destination that a person chose is still the one they chose,
+    /// before their message is handed to whoever has it. A Stop or a maintenance
+    /// that holds either end says nothing of that yet: it is looked at again once
+    /// that ends. A read that fails is an error, never a change.
+    pub(crate) fn conversation_pin(
+        &self,
+        human: i64,
+        instruction: &str,
+        target: SessionKey,
+    ) -> Result<ConversationPin> {
+        let Some(input) = self.pinned_input(human, instruction)? else {
+            return Ok(ConversationPin::Same);
+        };
+        {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            for key in [input.entry, target] {
+                if super::stopping::fenced_on(&conn, key)?
+                    || super::maintenance_writer_held_on(&conn, key)?
+                {
+                    return Ok(ConversationPin::Held);
+                }
+            }
+        }
+        let unread = std::cell::RefCell::new(None);
+        let moved = |k| match self.engine_flag.get().map(|flag| flag.foreign(k)) {
+            Some(Ok(moved)) => moved,
+            Some(Err(e)) => {
+                unread.replace(Some(e));
+                false
+            }
+            None => false,
+        };
+        let same = self.pinned_instruction(human, instruction, &moved);
+        if let Some(e) = unread.take() {
+            return Err(e);
+        }
+        match same {
+            Ok(true) => Ok(ConversationPin::Same),
+            Err(e)
+                if e.downcast_ref::<rusqlite::Error>()
+                    .is_some_and(|e| !matches!(e, rusqlite::Error::QueryReturnedNoRows)) =>
+            {
+                Err(e)
+            }
+            _ => Ok(ConversationPin::Changed),
+        }
     }
 
     /// Current owned targets for an explicit UI pin, not router enrollment.

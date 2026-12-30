@@ -16,6 +16,7 @@ mod conversation_entry;
 mod conversation_inputs;
 pub(crate) use conversation_inputs::{LIVE_RECEIPT, PortableSteerBegin, PrivateMatrixOrigin};
 mod conversation_routing;
+pub(crate) use conversation_routing::ConversationPin;
 pub use conversation_routing::{
     ConversationFocus, ConversationReply, ConversationRouteAction, ConversationRouting,
 };

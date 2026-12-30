@@ -145,7 +145,9 @@ async fn a_message_is_not_handed_to_a_conversation_that_changed_since() {
     handed(&mut driver, garden, Engine::Old);
     driver.may_move(&[key(garden)], now() + 60_000).unwrap();
     routing::dispatch(&app, &back, 100).await.unwrap();
+    assert_eq!(phase(&back), Cancelled);
     assert_eq!(driver.handover(&key(garden)).unwrap(), None);
+    // the first one still waits there, and nothing entered behind it
     assert_eq!(given(&driver, garden).len(), 1);
     handed(&mut driver, garden, Engine::New);
 
@@ -167,6 +169,53 @@ async fn a_message_is_not_handed_to_a_conversation_that_changed_since() {
     assert_eq!(given(&driver, garden).len(), 2);
     assert!(store.interaction_back_from_journal(&handed).unwrap());
     assert!(!store.interaction_back_from_journal(&stale).unwrap());
+}
+
+/// While a Stop holds either end, the message waits here: it is not handed, moves
+/// nothing and is not said to be unsent. Once that ends it is handed, unless the
+/// Stop retired what had been given before it.
+#[tokio::test]
+async fn a_message_for_a_held_conversation_waits_until_that_ends() {
+    use crate::interaction::TransportPhase::{Cancelled, Queued};
+    for held in [A, B] {
+        for retired in [false, true] {
+            let (mut app, db, dir, mut driver) = general_with_bee(Engine::Old);
+            with_door(&mut app, &dir, true);
+            driver.may_move(&[key(B)], now() + 60_000).unwrap();
+            let sent = given_to(&app, B, "go on with it");
+            let sql = rusqlite::Connection::open(db.path()).unwrap();
+            let target = json!({"scope": "topic", "targets": [{"key": held}]});
+            sql.execute(
+                "INSERT INTO stop_operations(id,human,nonce,phase,document)
+                 VALUES('stop',100,'one','stopped',?1)",
+                [target.to_string()],
+            )
+            .unwrap();
+            let phase = || {
+                let one = app.shared.store.interaction_instruction(&sent, 100);
+                one.unwrap().unwrap().phase
+            };
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            assert_eq!(phase(), Queued, "{held:?}");
+            assert_eq!(driver.handover(&key(B)).unwrap(), None);
+            assert!(given(&driver, B).is_empty());
+
+            sql.execute("UPDATE stop_operations SET phase='released'", [])
+                .unwrap();
+            if retired {
+                sql.execute(
+                    "INSERT OR REPLACE INTO bot_state(key,value)
+                     VALUES('stop_admission_epoch:100','another')",
+                    [],
+                )
+                .unwrap();
+            }
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            assert_eq!(phase(), Cancelled);
+            assert_eq!(given(&driver, B).len(), usize::from(!retired));
+            assert_eq!(driver.handover(&key(B)).unwrap().is_some(), !retired);
+        }
+    }
 }
 
 /// A goal for the selected topic is a command as any other: it moves nothing.
