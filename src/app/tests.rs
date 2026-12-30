@@ -330,6 +330,7 @@ impl Drop for CodexHomeGuard {
 fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
     Config {
         goal_recovery: crate::config::GoalRecoveryConfig::default(),
+        alerts: crate::config::AlertsConfig::default(),
         voice: None,
         interaction: None,
         identity_prompt: None,
@@ -521,6 +522,7 @@ pub(super) fn sample_app() -> (App, NamedTempFile) {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        alerts_wakeup: tokio::sync::Notify::new(),
         handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
@@ -3560,6 +3562,7 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        alerts_wakeup: tokio::sync::Notify::new(),
         handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,
@@ -3751,6 +3754,7 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
         heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
         goal_recovery_wakeup: tokio::sync::Notify::new(),
+        alerts_wakeup: tokio::sync::Notify::new(),
         handoff_ready: tokio::sync::Notify::new(),
         telegram_dispatchers: Default::default(),
         config,

@@ -1702,6 +1702,160 @@ async fn a_new_core_general_reaches_the_gateway_duties() {
     assert!(refused.contains("consult"), "{refused}");
 }
 
+/// A general that began on the new core has no native session of this engine,
+/// and every duty answers it as it answers one that had a session.
+#[tokio::test]
+async fn a_general_with_no_native_session_reaches_the_same_duties() {
+    let id = "018f0000-0000-7000-8000-000000000001";
+    let calls = [
+        ("heartbeat_control", json!({"action": "status"})),
+        (
+            "heartbeat_source",
+            json!({"return_id": id, "source": id, "revision": "r", "offset": 0}),
+        ),
+        ("matrix_response", json!({"action": "pending"})),
+        ("matrix_status", json!({"message_id": id})),
+        (
+            "matrix_reported",
+            json!({"message_id": id, "revision": "r"}),
+        ),
+        ("workflow_status", json!({"workflow": id})),
+        ("workflow_attention", json!({})),
+        ("workflow_advance", json!({"workflow": id, "revision": "r"})),
+        (
+            "workflow_question",
+            json!({"question": id, "revision": "r", "offset": 0}),
+        ),
+        (
+            "workflow_supersede",
+            json!({"workflow": id, "revision": "r", "input_ref": id}),
+        ),
+        (
+            "workflow_finish",
+            json!({"workflow": id, "revision": "r", "checkpoint": "done"}),
+        ),
+        (
+            "workflow_result",
+            json!({"workflow": id, "step": "s", "revision": "r", "offset": 0}),
+        ),
+        (
+            "attention_source",
+            json!({"return_id": id, "revision": "r", "offset": 0}),
+        ),
+        (
+            "attention_reported",
+            json!({"return_id": id, "revision": "r"}),
+        ),
+        ("goal_inspect", json!({"selector": "self"})),
+        ("coordination_graph", json!({})),
+        (
+            "live_context",
+            json!({"action": "read", "dialogue": id, "full": true}),
+        ),
+    ];
+    let mut answers = Vec::new();
+    for had_one in [true, false] {
+        let (mut app, db, _dir, _driver) = general_on(Engine::New);
+        let body = json!({"kind": "body", "being_ref": format!("dm:being:v1:{}", "A".repeat(43)), "embodiment_id": id});
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+                "matrix_inbox_channel": "tribe",
+                "matrix_transport": {"command": ["/bin/false"], "source": body, "timeout_seconds": 5}}))
+            .unwrap(),
+        );
+        if !had_one {
+            let sql = rusqlite::Connection::open(db.path()).unwrap();
+            // As a topic is made: nothing of a native session, no generation spent.
+            sql.execute_batch(
+                "DROP TRIGGER conversation_entry_replaced;
+                 UPDATE sessions SET codex_thread_id=NULL WHERE thread_id=7;",
+            )
+            .unwrap();
+        }
+        let mut said = Vec::new();
+        for (operation, arguments) in &calls {
+            let call =
+                json!({"conversation": "100:7", "operation": operation, "arguments": arguments});
+            let answer =
+                stopping::command(&app, 100, &format!("new-core controller {call}"), None).await;
+            let answer = match answer {
+                Ok(value) => format!(
+                    "{:?}",
+                    value.as_object().map(|v| v.keys().collect::<Vec<_>>())
+                ),
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    let refused = error.contains("binding") || error.contains("identity");
+                    assert!(!refused, "{operation}: {error}");
+                    error
+                }
+            };
+            said.push((*operation, answer));
+        }
+        answers.push(said);
+    }
+    assert_eq!(answers[0], answers[1]);
+    // They were reached: what can be read with nothing there is read.
+    let read: Vec<_> = (answers[1].iter())
+        .filter(|(_, answer)| answer.starts_with("Some("))
+        .map(|(operation, _)| *operation)
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "heartbeat_control",
+            "matrix_response",
+            "workflow_attention",
+            "goal_inspect",
+            "coordination_graph"
+        ]
+    );
+}
+
+/// The goal of a topic of the new core is that core's: reading it here says
+/// so, and asks nothing of the old engine's native server.
+#[tokio::test]
+async fn the_goal_of_a_new_core_topic_is_read_without_the_old_engines_harness() {
+    let (mut app, _db, dir, mut driver) = general_on(Engine::New);
+    let (binary, asked) = (dir.path().join("codex"), dir.path().join("asked"));
+    std::fs::write(
+        &binary,
+        format!("#!/bin/sh\necho x >> {}\n", asked.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.codex = CodexRunner::new(binary);
+    shared.config.interaction = Some(
+        serde_json::from_value(
+            json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+            "targets": [{"topic_id": B.thread_id, "name": "Garden"}]}),
+        )
+        .unwrap(),
+    );
+    app.shared
+        .store
+        .set_session_codex_thread(B, "native-garden")
+        .unwrap();
+    let call = json!({"conversation": "100:7", "operation": "goal_inspect",
+        "arguments": {"selector": "t8"}});
+    let call = format!("new-core controller {call}");
+    // Of the old engine still: its native server is asked, as always.
+    let old = stopping::command(&app, 100, &call, None).await.unwrap();
+    assert_eq!(old["availability"], "unknown", "{old}");
+    assert!(asked.exists());
+    std::fs::remove_file(&asked).unwrap();
+    driver.assign(&key(B), Engine::New, now()).unwrap();
+    let new = stopping::command(&app, 100, &call, None).await.unwrap();
+    assert_eq!(new["availability"], "new_core", "{new}");
+    assert_eq!(new["target_binding"], old["target_binding"]);
+    assert_eq!(new["native_thread"], old["native_thread"]);
+    assert!(!asked.exists(), "the old engine's harness was asked");
+}
+
 /// #1785: only this Gateway's general, only while the new core owns it, and
 /// only for its owner.
 #[tokio::test]
@@ -3188,7 +3342,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
         let k = SessionKey::new(100, Some(88));
         let owner = driver.owner(&key(k)).unwrap();
         assert_eq!(
-            owner.engine == Engine::New,
+            owner.engine == Some(Engine::New),
             born,
             "{on} {opener} {class:?} {entry}"
         );
@@ -3209,6 +3363,123 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
                 .unwrap();
             assert_eq!(route, crate::engine_flag::Route::Journaled);
             assert_eq!(driver.waiting().unwrap().len(), 1);
+        }
+    }
+}
+
+/// With this engine switched off, a topic the paired human opens while the new
+/// one takes none is held with what they write, told once, and goes to it whole
+/// once it takes new ones, also after a restart here. One with a Stop, and any
+/// while this engine serves, stay.
+#[tokio::test]
+async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
+    let update = |id: i64, more: Value| -> crate::telegram::Update {
+        let mut message = json!({"message_id":id,"message_thread_id":88,
+            "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Human"}});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        serde_json::from_value(json!({"update_id":id,"message":message})).unwrap()
+    };
+    let here = daimon_engine_flag::acceptance::commit();
+    let k = SessionKey::new(100, Some(88));
+    for (off, stop, born) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let (mut app, db, dir, mut driver) = flagged_app();
+        driver.opener_worked(now()).unwrap();
+        let open = || {
+            let flag = EngineFlag::open(Some(&EngineFlagConfig {
+                store: dir.path().join("flag.sqlite"),
+                topics: vec![],
+                cross_engine: false,
+                doors: Default::default(),
+                new_topic_door: Some("/run/t{thread}/door.sock".into()),
+                old_engine_off: off,
+                global_stop: None,
+            }))
+            .unwrap();
+            flag.name_store(db.path()).unwrap();
+            flag
+        };
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.interaction = super::tests::cold_interaction_config(
+            dir.path().join("unused.sqlite"),
+            dir.path().into(),
+            100,
+        )
+        .interaction;
+        shared.engine_flag = open().into();
+        app.process_update(update(
+            2000,
+            json!({"forum_topic_created":{"name":"Garden","icon_color":123}}),
+        ))
+        .await
+        .unwrap();
+        let unrecorded = (!off).then_some(Engine::Old);
+        assert_eq!(driver.owner(&key(k)).unwrap().engine, unrecorded);
+        let says = |id: i64, text: &str| {
+            let stop = matches!(text, "/stop");
+            let payload = || {
+                let mut v = serde_json::to_value(update(id, json!({"text": text}))).unwrap();
+                if stop {
+                    v["x_control"] = json!({"command": "/stop", "args": ""});
+                }
+                v
+            };
+            let kind = if stop {
+                IngressKind::Control
+            } else {
+                IngressKind::Human
+            };
+            let flag = &app.shared.engine_flag;
+            flag.admit(k, EntryPoint::Telegram, kind, &format!("tg:{id}"), payload)
+                .unwrap()
+        };
+        let route = says(2001, "Hello");
+        if !off {
+            assert!(matches!(route, crate::engine_flag::Route::Here(_)));
+        } else {
+            assert_eq!(route, crate::engine_flag::Route::Journaled);
+            let told = || new_core::asleep_text(&app, k, 100, false);
+            assert!(told().unwrap().contains("could not open this new Topic"));
+            says(2002, "And this?");
+            assert_eq!(told(), None);
+        }
+        if stop {
+            says(2003, "/stop");
+        }
+        let look = |app: App| async move {
+            unopened::run(&app, 100, None, &mut None).await.unwrap();
+        };
+        look(app.clone()).await;
+        assert_eq!(driver.owner(&key(k)).unwrap().engine, unrecorded);
+
+        // This Gateway starts again, and the report of the class is valid.
+        let accepted = json!({"commit": here, "report_sha256": "r", "words": {},
+            "until": now() + 60_000, "class": "class:goal"});
+        rusqlite::Connection::open(dir.path().join("flag.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO meta VALUES('common_topic', '{\"class\":\"class:goal\"}'), ('class:goal', ?1)",
+                [accepted.to_string()],
+            )
+            .unwrap();
+        Arc::get_mut(&mut app.shared).unwrap().engine_flag = open().into();
+        look(app.clone()).await;
+        assert_eq!(
+            driver.owner(&key(k)).unwrap().engine,
+            if born { Some(Engine::New) } else { unrecorded },
+            "{off} {stop}"
+        );
+        assert_eq!(driver.conversation_named("garden").unwrap().is_some(), born);
+        let waiting = driver.waiting().unwrap();
+        assert_eq!(waiting.first().map(|w| w.items), born.then_some(2));
+        if born {
+            assert_eq!(driver.old_history(&key(k)), Ok(0));
         }
     }
 }

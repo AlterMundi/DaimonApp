@@ -27,7 +27,6 @@ pub(super) async fn run(app: App) {
     {
         return;
     }
-    let mut unopened = None;
     let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
     let mut muse_capacity = super::execution_status::WorkerCapacityCache::default();
     let mut agy_capacity = super::execution_status::WorkerCapacityCache::default();
@@ -47,19 +46,12 @@ pub(super) async fn run(app: App) {
                 std::future::pending::<()>().await;
             }
         };
-        let identity_fault = async {
-            match &app.shared.config.identity_prompt {
-                Some(identity) => identity.fault_changed().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
+        let on_the_clock = tokio::select! {
             _=app.shared.shutdown.cancelled()=>return,
-            _=app.shared.goal_recovery_wakeup.notified()=>{},
-            _=identity_fault=>{},
-            _=interval.tick()=>{},
-            _=held_wakeup=>{},
-        }
+            _=app.shared.goal_recovery_wakeup.notified()=>false,
+            _=interval.tick()=>true,
+            _=held_wakeup=>false,
+        };
         if let Some(human) = session_holds
             && super::session_requests::run_due_holds(
                 &app,
@@ -114,181 +106,11 @@ pub(super) async fn run(app: App) {
         }
         // Topics that keep repeating the same reply: stop their loops once.
         super::repetition_guard::run_pending(&app).await;
-        if let Some(human) = session_holds {
-            // An invalid standing identity is loud (#1602).
-            if super::identity_alerts::run(&app, human, settings.alerts.as_ref())
-                .await
-                .is_err()
-            {
-                tracing::warn!("Standing identity alerts remain pending");
-            }
-            // Repeatedly failing topics raise one incident and tell the human once.
-            tell_failing_topics(&app, human, settings.alerts.as_ref());
-            // With the old engine off: nobody opens the topics that wait.
-            if super::unopened::run(&app, human, settings.alerts.as_ref(), &mut unopened)
-                .await
-                .is_err()
-            {
-                tracing::warn!("What waits with nobody to open it is not told yet");
-            }
-            // The daimon itself is told in its general conversation.
-            if super::topic_failure_alerts::run(&app, human).await.is_err() {
-                tracing::warn!("Topic failure alerts to the general remain pending");
-            }
-        }
-        let mailbox_alerts = app
-            .shared
-            .config
-            .interaction
-            .as_ref()
-            .is_some_and(|cfg| cfg.mailbox_observation());
-        if (codex_enabled || mailbox_alerts || session_holds.is_some())
-            && let Some(settings) = &settings.alerts
-            && publish_alerts(&app, settings, codex_enabled).await.is_err()
-        {
-            tracing::warn!(
-                "Goal recovery Alerts acceptance unavailable; immutable projection retained"
-            );
+        // What this pass or its wake changed may be an alert (`alert_loop`).
+        if !on_the_clock {
+            app.shared.alerts_wakeup.notify_one();
         }
     }
-}
-
-/// The failure notices and all-clears of the human's topics, in the configured
-/// language, each in its own thread.
-pub(super) fn tell_failing_topics(
-    app: &App,
-    human: i64,
-    alerts: Option<&crate::config::GoalRecoveryAlerts>,
-) {
-    let shared = &app.shared;
-    let voice = crate::store::NoticeVoice {
-        spanish: matches!(
-            shared.config.telegram.human_request_language,
-            crate::config::HumanRequestLanguage::Es
-        ),
-        general: shared.config.interaction.as_ref().map(|cfg| cfg.entry()),
-        general_projected: shared
-            .config
-            .interaction
-            .as_ref()
-            .is_some_and(|cfg| super::topic_publications::enabled(shared, cfg.entry(), human)),
-    };
-    let now = Utc::now().timestamp();
-    match shared
-        .store
-        .turn_failure_guard_prepare(human, alerts, now, &voice)
-    {
-        Ok(noticed) => {
-            for key in noticed {
-                super::topic_publications::wake(shared.clone(), key);
-            }
-        }
-        Err(_) => tracing::warn!("Topic turn-failure observation remains pending"),
-    }
-}
-
-async fn publish_alerts(
-    app: &App,
-    settings: &crate::config::GoalRecoveryAlerts,
-    goals: bool,
-) -> Result<()> {
-    if goals {
-        app.shared.store.goal_recovery_alerts_prepare(settings)?;
-    }
-    // Mail that stays untaken shares the same Alerts adapter and outbox.
-    if let Some(cfg) = app.shared.config.interaction.as_ref()
-        && cfg.mailbox_observation()
-        && cfg.human_id == settings.human_id
-    {
-        app.shared.store.mailbox_alerts_prepare(
-            settings,
-            cfg.human_id,
-            cfg.entry(),
-            Utc::now().timestamp_millis(),
-        )?;
-    }
-    // A Messaging lane that reads a moved inbox or stops offering retained
-    // mail raises one incident through the same outbox.
-    if let Some(cfg) = app.shared.config.interaction.as_ref()
-        && cfg.human_id == settings.human_id
-    {
-        app.shared.store.heartbeat_lane_alerts_prepare(
-            settings,
-            cfg.human_id,
-            cfg.entry(),
-            super::heartbeat::mailbox_source(cfg).as_ref(),
-            Utc::now().timestamp_millis(),
-        )?;
-    }
-    // One projection the service refuses does not hold the ones behind it.
-    let until = tokio::time::Instant::now() + Duration::from_secs(32);
-    let mut accepted = 0;
-    let mut refused = Ok(());
-    for payload in app.shared.store.goal_recovery_alerts_due(settings)? {
-        if app.shared.shutdown.is_cancelled() {
-            return Ok(());
-        }
-        if accepted == 4 || tokio::time::Instant::now() >= until {
-            break;
-        }
-        match publish_alert(app, settings, &payload).await {
-            Ok(()) => accepted += 1,
-            Err(error) => {
-                tracing::warn!(
-                    incident = payload["incident_id"].as_str(),
-                    problem_code = payload["problem_code"].as_str(),
-                    "Alert not accepted: {error:#}"
-                );
-                refused = Err(error);
-            }
-        }
-    }
-    refused
-}
-
-async fn publish_alert(
-    app: &App,
-    settings: &crate::config::GoalRecoveryAlerts,
-    payload: &serde_json::Value,
-) -> Result<()> {
-    use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let input = serde_json::to_vec(payload)?;
-    anyhow::ensure!(input.len() <= 16384, "Safe alert projection exceeded bound");
-    let mut child = tokio::process::Command::new(&settings.command[0])
-        .args(&settings.command[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("Alert adapter input unavailable")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("Alert adapter output unavailable")?;
-    let observed: Result<serde_json::Value> = tokio::time::timeout(Duration::from_secs(8), async {
-        stdin.write_all(&input).await?;
-        drop(stdin);
-        let mut raw = Vec::new();
-        stdout.take(32769).read_to_end(&mut raw).await?;
-        anyhow::ensure!(raw.len() <= 32768, "Alert adapter response exceeded bound");
-        anyhow::ensure!(
-            child.wait().await?.success(),
-            "Alert adapter acceptance unavailable"
-        );
-        Ok(serde_json::from_slice(&raw)?)
-    })
-    .await
-    .context("Alert adapter deadline exceeded")?;
-    // One deadline includes stdin, response and process exit. Upserts may replay exact content;
-    // native goal writes and Telegram delivery claims never use this path.
-    app.shared
-        .store
-        .goal_recovery_alert_accepted(payload, &observed?)
 }
 
 async fn tick(app: &App, batch: usize) -> Result<()> {

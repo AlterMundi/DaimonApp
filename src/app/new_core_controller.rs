@@ -17,8 +17,9 @@
 //! its owner, and the general's retained binding still holds. The operations
 //! are those of the general's catalog that are model-free and need no human
 //! original of this engine; the handlers are the ones the old engine's
-//! controller calls, with the general's retained binding as their identity
-//! and the flag journal as the physical turn of the batches it holds.
+//! controller calls, with the general's own identity
+//! (`Store::general_identity`; it needs no native session of this engine) and
+//! the flag journal as the physical turn of the batches it holds.
 use super::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -243,12 +244,7 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
         arguments.is_object() && arguments.to_string().len() <= 16000,
         "Expected bounded object arguments"
     );
-    let native = app
-        .shared
-        .store
-        .get_session(key)?
-        .and_then(|s| s.codex_thread_id)
-        .context("The general has no retained binding identity")?;
+    let native = app.shared.store.general_identity(key, human)?;
     super::observer::tool_owner(&app.shared, key, human, &native)?;
     // The batches the new core holds were handed over through the journal:
     // that is their physical turn (`store::heartbeat::bridge`).
@@ -299,7 +295,7 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
             super::matrix::tool(app, key, human, &native, arguments, &closed, false, None).await
         }
         "live_context" => super::dialogue::live_context(app, key, human, arguments).await,
-        "goal_inspect" => super::goals::inspect(app, human, arguments).await,
+        "goal_inspect" => super::goal_inspection::inspect(app, human, arguments).await,
         "coordination_graph" => Ok(serde_json::to_value(app.shared.store.coordination_graph(
             human,
             key.chat_id,

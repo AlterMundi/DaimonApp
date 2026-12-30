@@ -502,7 +502,8 @@ const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
 /// What a person is told of a message to a conversation of the switched-off
 /// old engine (`old_engine_off`): kept, not running, and when it will. Where
 /// its topics open by themselves on the new one, that this one is being opened,
-/// once for the messages that come together.
+/// once for the messages that come together. Of a new topic that nobody ever
+/// served and that nobody opens, once, that it could not be opened yet.
 pub(super) fn asleep_text(
     app: &App,
     k: SessionKey,
@@ -512,14 +513,15 @@ pub(super) fn asleep_text(
     let shared = &app.shared;
     let flag = &shared.engine_flag;
     let spanish = super::silence::spanish(shared);
-    let opens = flag.opens_asleep().unwrap_or(false)
-        && k.thread_id > 0
+    let theirs = k.thread_id > 0
         && shared
             .config
             .interaction
             .as_ref()
             .is_some_and(|cfg| cfg.human_id == human && cfg.chat_id == k.chat_id);
-    if opens {
+    let opens = theirs && flag.opens_asleep().unwrap_or(false);
+    let unborn = theirs && !opens && super::unopened::unborn(shared, k).unwrap_or(false);
+    if opens || unborn {
         if stop {
             return Some(if spanish {
                 "Listo: no abro este Topic. Lo que escribiste queda guardado. Para seguir, mandá /resume y lo abro."
@@ -530,8 +532,13 @@ pub(super) fn asleep_text(
         let id = crate::engine_flag::key(k);
         let held = flag.held(human).unwrap_or_default();
         if let Some(held) = held.iter().find(|h| h.conversation == id) {
-            let together = |before| held.at.saturating_sub(before) < OPENING_SAID_MS;
-            if held.before.is_some_and(together) {
+            // One that nobody opens was told so with the first that came since.
+            let nobody = (flag.nobody_opens_since().ok().flatten()).filter(|_| unborn);
+            let told = |before| match nobody {
+                Some(since) => before >= since,
+                None => held.at.saturating_sub(before) < OPENING_SAID_MS,
+            };
+            if held.before.is_some_and(told) {
                 return None;
             }
             if held.stopped {
@@ -539,6 +546,13 @@ pub(super) fn asleep_text(
                     "Este Topic está detenido. Tu mensaje está guardado y no se contesta hasta que mandes /resume. No hace falta reenviarlo."
                 } else {
                     "This Topic is stopped. Your message is kept and is not answered until you send /resume. You need not send it again."
+                });
+            }
+            if unborn {
+                return Some(if spanish {
+                    "Todavía no pude abrir este Topic nuevo, así que nadie lo atiende por ahora. Tu mensaje está guardado y se contesta acá, en orden, cuando se abra. No hace falta reenviarlo."
+                } else {
+                    "I could not open this new Topic yet, so nothing is working on it yet. Your message is kept and is answered here, in order, when it opens. You need not send it again."
                 });
             }
             return Some(if spanish {

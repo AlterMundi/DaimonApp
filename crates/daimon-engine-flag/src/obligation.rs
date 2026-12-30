@@ -247,7 +247,7 @@ fn undelivered(
         return Ok(Err(receipt));
     }
     let requester = ConversationKey::new(requester);
-    if owner_in(tx, &requester)?.engine != by || handover_of(tx, &requester)?.is_some() {
+    if owner_in(tx, &requester)?.kept_by() != by || handover_of(tx, &requester)?.is_some() {
         return Err(FlagError::Conflict(requester));
     }
     Ok(Ok((obligation, kind, state, admitted)))
@@ -583,14 +583,16 @@ impl FlagStore {
     }
 
     /// Events not yet delivered whose requester `engine` owns now, with no
-    /// handover in progress (oldest first): the ones it must apply.
+    /// handover in progress (oldest first): the ones it must apply. The old
+    /// engine's Gateway also tells those of one that sleeps
+    /// ([`crate::Owner::kept_by`]).
     pub fn pending_events(&self, engine: Engine) -> Result<Vec<ObligationEvent>, FlagError> {
         let all = self.events_where(NOT_RECEIVED, &[])?;
         let mut out = Vec::new();
         for e in all {
             let r = &e.obligation.requester;
             // An open withdrawal intent keeps its events waiting (crosscheck 6).
-            if owner_in(&self.conn, r)?.engine == engine
+            if owner_in(&self.conn, r)?.kept_by() == engine
                 && handover_of(&self.conn, r)?.is_none()
                 && !crate::intent::closes(&self.conn, &e.obligation.id)?
             {

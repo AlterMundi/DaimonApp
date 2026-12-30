@@ -2468,6 +2468,10 @@ pub(super) async fn resend_through_doors(app: &App) {
             .store
             .engine_flag_instruction_human(&o.instruction)
         {
+            // What waited for its topic to open, and this Gateway started again.
+            if flag.old_engine_off() {
+                let _ = app.shared.store.requeue_for_door(&o.instruction);
+            }
             // Its reason is recorded, and logged once.
             let _ = dispatch(app, &o.instruction, human).await;
         }

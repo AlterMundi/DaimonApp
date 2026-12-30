@@ -730,12 +730,7 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     let fields: Vec<_> = args.split_whitespace().collect();
     let cfg = super::routing::profile(&app.shared)?;
     anyhow::ensure!(cfg.human_id == human, "Workflow owner mismatch");
-    let native = app
-        .shared
-        .store
-        .get_session(cfg.entry())?
-        .and_then(|s| s.codex_thread_id)
-        .context("Existing entry native binding required")?;
+    let native = app.shared.store.general_identity(cfg.entry(), human)?;
     let [verb, id, rest @ ..] = fields.as_slice() else {
         bail!("Expected workflow status ID, result ID STEP REVISION OFFSET or recover ID REVISION");
     };

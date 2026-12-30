@@ -60,7 +60,7 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
         if fields.len() != 2 {
             bail!("Expected goal inspect CHAT TOPIC");
         }
-        return super::goals::inspect_target(
+        return super::goal_inspection::inspect_target(
             app,
             human,
             SessionKey::new(fields[0].parse()?, Some(fields[1].parse()?)),
@@ -135,7 +135,10 @@ pub(super) async fn tool(
                     &request.native_session,
                 )?;
             let targets = if integrator && !delegated {
-                super::goals::resolve_goal_target(&super::routing::profile(&app.shared)?, selector)
+                super::goal_inspection::resolve_goal_target(
+                    &super::routing::profile(&app.shared)?,
+                    selector,
+                )
             } else {
                 app.shared
                     .store
@@ -531,7 +534,7 @@ pub(super) fn delegated_call(
                     let selector=selected.selector.strip_prefix('#').unwrap_or(&selected.selector);
                     let targets=app.shared.store.goal_delegated_targets(human,key,selector)?;
                     if targets.len()!=1 {return Ok(json!({"kind":"clarification_required","candidates":targets,"read_only":true}));}
-                    super::goals::inspect_target(&app,human,targets[0]).await
+                    super::goal_inspection::inspect_target(&app,human,targets[0]).await
                 }
                 "goal_prepare"|"goal_status"|"goal_execute" => tool(&app,key,human,&request,&operation,args,&closed).await,
                 _=>bail!("Unsupported delegated goal operation"),

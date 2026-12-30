@@ -801,6 +801,9 @@ fn open_asleep(app: &App) -> Result<()> {
                 continue;
             }
         }
+        if held.person {
+            known_by_name(shared, key)?;
+        }
         let at_rest = || shared.store.topic_at_rest(key, cfg.human_id);
         let by = Some((&held, cfg.human_id));
         if shared.engine_flag.moves_by_message(key, by, at_rest)? {
@@ -811,6 +814,17 @@ fn open_asleep(app: &App) -> Result<()> {
                 "This topic slept, and opens on the new core by what the person wrote, or by a commission"
             );
         }
+    }
+    Ok(())
+}
+
+/// A topic that the new core did not take when its person opened it, and where
+/// they wrote since, can be asked by its name like one that it took
+/// (`know_born_topics`): what is asked waits there with what they wrote.
+fn known_by_name(shared: &AppShared, key: SessionKey) -> Result<()> {
+    let listed = format!("engine_flag_born:{}:{}", key.chat_id, key.thread_id);
+    if shared.store.bot_state_value(&listed)?.is_none() && super::unopened::unborn(shared, key)? {
+        shared.store.save_bot_state(&listed, "1")?;
     }
     Ok(())
 }

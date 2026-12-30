@@ -553,7 +553,7 @@ fn converge(handle: &HostHandle, flag: &Flag, conv: &str) {
             .map(|h| h.id.clone())
             .collect();
         let retired = core.is_retired(&id, LOCAL);
-        if owner.engine == me {
+        if owner.engine == Some(me) {
             match handover {
                 // Ours and settled: a copy left dormant by the flip is
                 // activated; a hold left by an aborted handover is released.
