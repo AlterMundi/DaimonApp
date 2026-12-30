@@ -347,7 +347,6 @@ class Memory:
 class Moves:
     def __init__(self, host, tools):
         self.host, self.t = host, tools  # open_topic itself: its files, its locks and its words
-        self.prepared = {}  # {CHAT:THREAD: the harness that the Gateway said when its entry was prepared}
         self.conf = host.conf.get('moves')
         self.off, self.held, self.classes = False, {}, []  # the old engine is switched off, and what waits for Topics that sleep: {CHAT:THREAD: the last of it}, what the person said or, with no `person`, what others commissioned
         self.state, self.work = tools.STATE, tools.STATE / 'daimon-open-topic/moves'
@@ -784,7 +783,7 @@ class Moves:
         {last, session, source: its transcript (these None for one that left no session), seed: what the Gateway has prepared for its next turn | None}.
         One that goes on in the same harness has `same`, and its transcript is looked for in `hands_over`."""
         n = self.next(key)
-        harness = self.prepared[key] = n['harness']
+        harness = n['harness']
         prepared = {'last': None, 'session': None, 'source': None, 'seed': n['seed']} if last.session is None and (n['seed'] or not last.never) else None
         if last.never and not self.conf['models'].keys() & {key, harness}:
             # Nothing to go on with, and no model is named for what the owner has there: it opens like a new one, with all that those have.
@@ -888,30 +887,17 @@ class Moves:
         if not named or not own or pathlib.Path(named).resolve() != pathlib.Path(own).resolve():  # a link to it is as good
             raise Stays(f'the Gateway would look for its door at {named or "no place"} ([engine_flag] of its gateway.toml), and its entry opens {own or "none"}: nothing asked of it would reach it')
 
-    def next_of(self, key):
-        """Where the Gateway runs its next turn, for the report: only the servers of that harness are asked for. If it cannot be known now, all are.
-        It has to be what its entry was prepared with (`opens`)."""
-        try:
-            now = self.next(key)['harness']
-        except (Passes, OSError, ValueError, KeyError, subprocess.SubprocessError):
-            return []
-        if now != self.prepared.get(key):
-            raise Passes(f'the Gateway had it go on in {self.prepared.get(key)} when its entry was prepared, and now in {now}')
-        return ['--next', now]
-
     def report(self, key, entry, out, given_to, sessions):
         self.one_door(key, entry)
         own = self.conf.get('own', {}).get(key, [])
         copies = [p for s in sessions for p in self.copies(s)]
         logs = [a for d in self.conf.get('mcp_logs', ()) for a in ('--mcp-logs', d)]
-        done = self.host.report(key, entry, out, given_to, *own, *logs, *self.next_of(key), *(['--session', *copies] if copies else []))
+        done = self.host.report(key, entry, out, given_to, *own, *logs, *(['--session', *copies] if copies else []))
         if done.returncode or not out.is_file():
             raise Stays(f'its acceptance report did not pass: {(done.stderr + done.stdout).strip()[-1500:]}')
         said = json.loads(done.stdout)
         if not given_to and not own:  # its class has to take it too, and says if it was stopped
             said = self.host.flagged('class', key, out)
-        if before := json.loads(out.read_text()).get('mcp_servers', {}).get('left_before'):  # what it had where it does not go on, and nobody asks for
-            said = {**said, 'left_before': before}
         return said
 
     def bundle(self, key, reads, out):
@@ -1001,8 +987,7 @@ class Moves:
             (at / 'staged').mkdir(mode=0o700)
             self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, model,
                             {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
-            said = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions)
-            v.update({'class': said.get('class')}, **({'left_before': said['left_before']} if 'left_before' in said else {}))
+            v['class'] = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions).get('class')
             spent = 0
             if crosses:
                 crosses = self.hands_over(crosses, at / 'staged/previous.md')

@@ -2,8 +2,7 @@
 //!
 //! `ADAPTER --profile P --state-dir D [--native PROGRAM] [--native-arg A]...
 //! [--version-arg A]... [--env K=V]... [--env-file K=PATH]... [--option K=V]... [--mcp-servers LIST]
-//! [--plugin-dir DIRECTORY]... [--test-faults] [--check-config] [--check-body]
-//! [--check-servers CONVERSATION]`
+//! [--plugin-dir DIRECTORY]... [--test-faults] [--check-config] [--check-body]`
 //!
 //! `{state_dir}` in a native argument, a version argument or an environment
 //! value is replaced by the state directory. The harness gets exactly the
@@ -13,10 +12,6 @@
 //! `--check-config` reads the configuration and exits: 0, or 2 with the reason.
 //! `--check-body` prints whether the Matrix body that the harness signs as is
 //! verified now (`body`: null without one), and exits: it starts nothing.
-//! `--check-servers CONVERSATION` prints what a native start of it would make
-//! of the owner's list now (`servers`: each with its state, and the reason of
-//! one left out; `wait_for_the_body`: those that lack only a verified Matrix
-//! body), and exits: it starts nothing either.
 //!
 //! Helpers the harness launches (stripped of any environment):
 //! `ADAPTER --mcp SOCKET [--placeholder K=V]...`, `ADAPTER --hook SOCKET EVENT`
@@ -56,9 +51,6 @@ pub struct Args {
     pub plugins: Vec<PathBuf>,
     /// Only say how the Matrix body stands (`--check-body`).
     pub check_body: bool,
-    /// Only say which of the owner's servers a native start of this
-    /// conversation would give (`--check-servers`).
-    pub check_servers: Option<String>,
     /// Only check the configuration (`--check-config`).
     pub check: bool,
     /// Backend options.
@@ -179,7 +171,6 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
             }
             "--check-config" => a.check = true,
             "--check-body" => a.check_body = true,
-            "--check-servers" => a.check_servers = Some(value()?),
             "--tool" => tools.push(value()?),
             "--signs-as" => {
                 signs_as = Some(pair(&value()?).map(|(h, list)| (h, PathBuf::from(list)))?);

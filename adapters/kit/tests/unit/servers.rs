@@ -481,52 +481,6 @@ fn the_offer_names_only_the_bodies_it_accepted() {
     );
 }
 
-/// What `--check-servers` prints is this same offer: a memory whose custody and
-/// binding agree with each other, but are of another harness's body, is left out
-/// with its reason, and one of this harness is not.
-#[test]
-fn what_becomes_of_a_memory_of_another_harness_is_said() {
-    let dir = tempfile::tempdir().expect("dir");
-    let said = |body: &str| {
-        let binding = json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": body,
-                              "pools": [{ "name": "shared" }] });
-        let binding = private(
-            dir.path(),
-            &format!("{}.json", body.replace(':', "-")),
-            &binding.to_string(),
-        );
-        let list = json!({ "servers": [{ "name": "dmk_recall", "command": "/bin/sh",
-            "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body } }] });
-        let list = private(
-            dir.path(),
-            &format!("list-{}.json", body.replace(':', "-")),
-            &list.to_string(),
-        );
-        let command = ["--profile", "p", "--state-dir", "/s", "--mcp-servers"].map(String::from);
-        let mut command = command.to_vec();
-        command.extend([
-            list.display().to_string(),
-            "--check-servers".into(),
-            "100:8".into(),
-        ]);
-        let Ok(crate::args::Mode::Adapter(asked)) = crate::args::parse(&command) else {
-            panic!("it is the adapter's own command");
-        };
-        let conversation =
-            ConversationId::new(asked.check_servers.as_deref().expect("its conversation"));
-        offer_for(&asked, "codex", &["/helper".into()], &conversation)
-            .said()
-            .to_vec()
-    };
-    let own = said("codex:host:x");
-    assert_eq!(own.len(), 1, "{own:?}");
-    assert_eq!(own[0]["name"], "dmk_recall");
-    assert_eq!(own[0]["state"], "configured", "{own:?}");
-    let other = said("antigravity:host:x");
-    assert_eq!(other[0]["state"], "left_out", "{other:?}");
-    assert!(other[0]["reason"].is_string(), "{other:?}");
-}
-
 /// The standing text is composed from the offer the harness runs with, once
 /// it took out what it cannot run (Codex leaves out a server its own
 /// configuration also defines): the DMK recall server left out takes its
@@ -600,6 +554,7 @@ fn the_standing_text_follows_the_final_offer() {
     assert_eq!(theirs.bodies(), full.bodies());
     assert!(theirs.curates());
     assert_eq!(composer.standing(&theirs), text);
+
     // The report says what the harness's own definition limits, and only there.
     let limit = serde_json::json!(["read"]);
     theirs.kept_with("dmk", "enabled_tools", &limit);
@@ -717,17 +672,6 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
-    let other = private(
-        dir.path(),
-        "other",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "claude:x",
-                 "pools": [{ "name": "shared" }] })
-        .to_string(),
-    );
-    let curator = |name: &str, binding: &Path, body: &str| {
-        json!({ "name": name, "command": "/bin/sh", "harnesses": ["codex"],
-            "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body } })
-    };
     let mut memory = plain("dmk");
     memory["custody"] =
         json!({ "kind": "dmk_recall", "binding": recall, "being_ref": "b", "body_ref": "x" });
@@ -736,9 +680,6 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
         plain("dmk_curate"),
         plain("matrix_foundation"),
         memory,
-        // Of another harness's body, or with no binding: it lacks more than the Matrix body.
-        curator("dmk_curate_other", &other, "claude:x"),
-        curator("dmk_curate_unbound", &dir.path().join("none"), "x"),
     ];
     let given = |harness: &str| {
         let list = private(dir.path(), harness, &json!({ "servers": all }).to_string());
@@ -758,12 +699,10 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
             gated.count(),
             why,
             offer.bodies().len(),
-            offer.waits().to_vec(),
             offer.report,
         )
     };
-    let (names, _, why, bodies, waits, report) = given("codex");
-    assert_eq!(waits, ["dmk_curate", "matrix_foundation"]);
+    let (names, _, why, bodies, report) = given("codex");
     // Memory is still read, and its binding names this body to nobody.
     assert_eq!((names, bodies), (vec!["dmk".to_string()], 0));
     assert!(why.is_some_and(|w| w.contains("cannot be read")));
@@ -777,7 +716,6 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
             .is_some_and(|r| r.contains("signs as is not verified"))
     );
     // Another harness, for which no body is selected.
-    let (names, gated, why, bodies, waits, _) = given("claude");
+    let (names, gated, why, bodies, _) = given("claude");
     assert_eq!((names.len(), gated, why, bodies), (3, 0, None, 1));
-    assert!(waits.is_empty());
 }

@@ -452,144 +452,6 @@ class Report(unittest.TestCase):
         self.assertEqual(lost('matrix_chat'), ['matrix_foundation'])
         self.assertEqual(lost('matrix_foundation', 'matrix_chat'), [])
 
-    def test_only_the_memory_of_the_being_stands_for_the_dmk_of_codex(self):
-        """Where Codex has another `dmk` of its own, the entry's goes by the name `dmk_recall` (`thread_params` leaves out one with the same name)."""
-        (self.dir / 'codex/config.toml').write_text('[mcp_servers.dmk]\ncommand = "x"\n')
-        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'codex', 'one')")
-        servers, binding = self.dir / 'mcp.json', self.dir / 'binding.json'
-        custody = {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'B', 'body_ref': 'codex:b'}
-        adapter = self.dir / 'adapter'
-
-        def lost(name='dmk_recall', state='configured', of='codex', code=0, waits=False, **more):
-            adapter.write_text('#!/bin/sh\n[ "$7 $#" = "--state-dir 12" ] || exit 3\n' + f"echo '{json.dumps({'harness': of, 'servers': [{'name': name, 'state': state}], 'wait_for_the_body': [name] * waits})}'\nexit {code}\n")
-            adapter.chmod(0o700)
-            self.entry['adapter'] = {'program': str(adapter), 'profile': 'p', 'args': ['--option', 'a=b'], 'mcp_servers': str(servers)}
-            servers.write_text(json.dumps({'servers': [{'name': name, 'custody': custody, **more}]}))
-            return self.make()['mcp_servers']['lost']
-        self.assertEqual(lost(), [])
-        self.assertEqual(lost(harnesses=['codex']), [])
-        for other in ({'custody': None}, {'custody': {'kind': 'private_file', 'path': '/x'}}, {'harnesses': ['claude']}, {'name': 'dmk_curate'}):
-            self.assertEqual(lost(**other), ['dmk'], other)
-        self.assertEqual(lost(state='left_out', waits=True), [], 'it lacks only the Matrix body, which comes back by itself')
-        # Whose the binding is, and all else that its adapter checks before a start, is for the adapter to say: of that harness, and that it would give it.
-        for unsaid in ({'state': 'left_out'}, {'state': 'not_selected'}, {'of': 'antigravity'}, {'code': 2}):
-            for name in ('dmk_recall', 'dmk'):
-                self.assertEqual(lost(name, **unsaid), ['dmk'], unsaid)
-            self.assertEqual(self.make()['mcp_servers']['not_confirmed'], ['dmk'])
-        lost()
-        self.entry['adapter']['program'] = str(self.dir / 'none')
-        self.assertEqual(self.make()['mcp_servers']['lost'], ['dmk'])
-
-    def test_the_memory_of_another_harness_is_none_by_the_adapter_itself(self):
-        """With the adapter of this release, where it is built (DAIMON_CODEX_ADAPTER): the rule is its own."""
-        program = os.environ.get('DAIMON_CODEX_ADAPTER')
-        if not program:
-            self.skipTest('no adapter')
-        (self.dir / 'codex/config.toml').write_text('[mcp_servers.dmk]\ncommand = "x"\n')
-        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'codex', 'one')")
-        servers, binding = self.dir / 'mcp.json', self.dir / 'binding.json'
-        self.entry['adapter'] = {'program': program, 'profile': 'app-server', 'mcp_servers': str(servers)}
-        for body, missing in (('codex:b', []), ('antigravity:b', ['dmk'])):
-            for path, content in ((binding, {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'B', 'body_ref': body, 'pools': [{'name': 'main'}]}),
-                                  (servers, {'servers': [{'name': 'dmk_recall', 'command': '/bin/true', 'custody': {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'B', 'body_ref': body}}]})):
-                path.write_text(json.dumps(content))
-                path.chmod(0o600)
-            self.assertEqual(self.make()['mcp_servers']['lost'], missing, body)
-
-    def test_only_the_servers_of_the_harness_of_the_next_turn_are_asked_for(self):
-        """What it had in another one it has not there today either: it is named, and the move is not held for it."""
-        (self.dir / 'codex/config.toml').write_text('[mcp_servers.posts]\nurl = "https://posts.example/mcp"\n')
-        self.owner.write_text(json.dumps({'mcpServers': {'cad': {}}}))
-        turn = lambda harness, native, at: self.db.execute('INSERT INTO turns(session_id, execution_harness, native_thread_id, started_at) VALUES(1, ?, ?, ?)', (harness, native, at))  # noqa: E731
-        turn('claude', 'one', '2026-12-01T10:00:00+00:00')
-        turn('codex', 'two', '2026-12-08T10:00:00+00:00')
-        one, servers = self.dir / 'one.jsonl', self.dir / 'mcp.json'
-        one.write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__drive__read'}]}}))
-        self.entry['adapter'] = {'mcp_servers': str(servers)}
-
-        def judge(goes_on, *names, sessions=(one,), entry=None):
-            self.entry['conversation']['harness'] = entry or goes_on or 'claude'
-            servers.write_text(json.dumps({'servers': [{'name': n} for n in names]}))
-            r = self.make(goes_on=goes_on, sessions=sessions)
-            return r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['mcp_servers']['left_before']
-        of = lambda harness, at, calls=None: [{'harness': harness, 'ran': True, 'calls': calls, 'last_turn_there': at}]  # noqa: E731
-        posts, claudes = {'posts': of('codex', '2026-12-08')}, {'cad': of('claude', '2026-12-01'), 'drive': of('claude', '2026-12-01', 1)}
-        self.assertEqual(judge('codex'), (['posts'], False, claudes), 'its next turn is in Codex: it would lose it')
-        self.assertEqual(judge('codex', 'posts'), ([], True, claudes))
-        self.assertEqual(judge('claude', 'cad', 'drive'), ([], True, posts), 'its next turn is in Claude, which does not have it: named')
-        self.assertEqual(judge('claude', 'cad', 'drive', 'posts'), ([], True, {}), 'its entry gives it all the same')
-        self.assertEqual(judge('claude', 'drive'), (['cad'], False, posts), 'what Claude has today, with no turn there since')
-        self.assertEqual(judge('claude', 'cad'), (['drive'], False, posts), 'and what its session of Claude called')
-        for unknown in (None, 'another'):
-            self.assertEqual(judge(unknown, 'cad', 'drive', entry='claude'), (['posts'], False, {}), 'where it runs next is not known: all are asked for')
-        # A session of Claude that is not here may have used any server of Claude.
-        self.assertFalse(judge('claude', 'cad', 'drive', sessions=())[1])
-        self.assertTrue(judge('codex', 'posts', sessions=())[1])
-        # One that both had is lost with the move, and not left before it.
-        self.owner.write_text(json.dumps({'mcpServers': {'cad': {}, 'posts': {}}}))
-        self.assertEqual(judge('claude', 'cad', 'drive'), (['posts'], False, {}))
-
-    def test_a_next_turn_takes_nothing_off_that_its_entry_would_lose(self):
-        """Where the Gateway goes on counts only for an entry of that same harness."""
-        (self.dir / 'codex/config.toml').write_text('[mcp_servers.posts]\nurl = "https://posts.example/mcp"\n')
-        self.owner.write_text(json.dumps({'mcpServers': {'cad': {}}}))
-        servers, one = self.dir / 'mcp.json', self.dir / 'one.jsonl'
-        servers.write_text(json.dumps({'servers': [{'name': 'cad'}]}))
-        one.write_text('{}')
-        self.entry['adapter'] = {'mcp_servers': str(servers)}
-        turn = lambda harness: self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, ?, 'one')", (harness,))  # noqa: E731
-
-        def lost(entry, goes_on):
-            self.entry['conversation']['harness'] = entry
-            r = self.make(goes_on=goes_on, sessions=[one])
-            return r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['mcp_servers']['left_before']
-        turn('codex')
-        turn('claude')
-        self.assertEqual(lost('claude', 'claude')[:2], ([], True), 'both are the same: only its servers')
-        for goes_on in ('claude', None, 'another'):
-            self.assertEqual(lost('codex', goes_on), (['posts'], False, {}), goes_on)
-        for goes_on in ('codex', None, 'another'):
-            self.assertEqual(lost('claude', goes_on), (['posts'], False, {}), goes_on)
-        self.db.execute("DELETE FROM turns WHERE execution_harness = 'codex'")
-        self.assertEqual(lost('codex', None), (['posts'], False, {}), 'it never ran there, and its entry does')
-        self.db.execute('DELETE FROM turns')
-        self.assertEqual(lost('codex', 'codex'), (['posts'], False, {}), 'it never ran, and its next turn would have it')
-
-    def test_a_server_that_only_the_logs_of_claude_name_is_told_and_one_never_used_is_not_said_to_be_given(self):
-        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, started_at, completed_at) VALUES(1, 'claude', 'gone', '@1795831800', '@1795831800'),"
-                        " (1, 'claude', 'here', '@1795831900', '@1795831900'), (1, 'codex', 'two', '@1795832000', '@1795832000')")
-        self.owner.write_text('{}')
-        here = self.dir / 'here.jsonl'
-        here.write_text(json.dumps({'attachment': {'addedNames': ['mcp__mail__send']}}))  # there it was only offered
-        with unittest.mock.patch.object(report, 'logged_servers', lambda db, session, *_: {'mail'} if session == 'gone' else None):
-            left = self.make(goes_on='codex', sessions=[here])['mcp_servers']
-        self.assertEqual((left['from_mcp_logs'], left['lost']), ({'gone': ['mail']}, []))
-        self.assertEqual(left['left_before'], {'mail': [{'harness': 'claude', 'ran': True, 'calls': None, 'last_turn_there': '2026-11-28'}]})
-        # A session that nobody can read is no server: it is told apart.
-        self.assertEqual(self.make(goes_on='codex', sessions=[here])['mcp_servers']['left_before'], {})
-        self.assertEqual(self.make(goes_on='codex', sessions=[here])['mcp_servers']['sessions_not_read'], ['the claude session gone', 'the codex session two'])
-        # Chosen for it, and never a turn there.
-        self.db.execute("DELETE FROM turns WHERE execution_harness = 'claude'")
-        self.db.execute("INSERT INTO new_topic_harness VALUES(1, 'claude')")
-        self.owner.write_text(json.dumps({'mcpServers': {'cad': {}}}))
-        self.assertEqual(self.make(goes_on='codex')['mcp_servers']['left_before'], {'cad': [{'harness': 'claude', 'ran': False, 'calls': None, 'last_turn_there': None}]})
-        said = report.left_words('100:8', self.make(goes_on='codex')['mcp_servers'])
-        self.assertEqual(len(said), 1)
-        self.assertIn('cad is configured for 100:8 in claude, where it never had a turn', said[0])
-        self.assertNotIn('given', said[0])
-        self.assertNotIn('called', said[0])
-        [said] = report.left_words('100:8', left)
-        self.assertIn('mail was given to 100:8 in claude, where its last turn was on 2026-11-28', said)
-        self.assertNotIn('called', said)
-
-    def test_a_home_publisher_of_another_harness_is_still_one_that_it_had(self):
-        self.wanted['rows'].append({'used': ['mcp:home'], 'settings': ['mcp:home'], 'surfaces': {}})
-        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one'), (1, 'codex', 'two')")
-        one = self.dir / 'one.jsonl'
-        one.write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__home_publisher__publish'}]}}))
-        self.assertEqual(self.make(goes_on='codex', sessions=[one])['home_publisher']['old_engine'], 'had')
-        self.assertEqual(self.make(goes_on='codex')['home_publisher'], self.make()['home_publisher'], 'one not read is as unknown as it was')
-
     def test_the_tribe_chat_of_a_console_is_the_matrix_chat_of_an_entry(self):
         """A console gives the body's own messages under another name: they are not lost with `matrix_chat`, and nothing else stands for them."""
         self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one')")
@@ -1023,18 +885,13 @@ class Report(unittest.TestCase):
         (release / 'bin/daimon-engine-flag').chmod(0o755)
         (self.dir / 'wanted').write_text(wanted)
         (self.dir / 'entry.json').write_text(json.dumps({**self.entry, 'flag_store': str(self.dir / 'flag')}))
-        (self.dir / 'consoles').write_text('{}')
         (self.dir / 'tools').mkdir()
         for tool in ('sh', 'cat'):
             (self.dir / 'tools' / tool).symlink_to(shutil.which(tool))
         self.db.commit()
-        def made(consoles):
-            return subprocess.run([sys.executable, '-B', release / 'scripts/topic_acceptance.py', '100:8', '--entry', self.dir / 'entry.json',
-                                   '--flag', release / 'bin/daimon-engine-flag', '--store', self.store, '--gateway', self.gateway, '--consoles', self.dir / consoles,
-                                   '--out', self.dir / 'report.json'], cwd=self.dir, env={'PATH': str(self.dir / 'tools'), 'HOME': str(self.dir)}, capture_output=True, text=True)
-        done = made('none')
-        self.assertEqual((done.returncode, 'no report: there is no ' in done.stderr), (1, True), 'a selection of consoles that is not there is not none')
-        done = made('consoles')
+        done = subprocess.run([sys.executable, '-B', release / 'scripts/topic_acceptance.py', '100:8', '--entry', self.dir / 'entry.json',
+                               '--flag', release / 'bin/daimon-engine-flag', '--store', self.store, '--gateway', self.gateway, '--consoles', self.dir / 'none',
+                               '--out', self.dir / 'report.json'], cwd=self.dir, env={'PATH': str(self.dir / 'tools'), 'HOME': str(self.dir)}, capture_output=True, text=True)
         self.assertEqual((done.returncode, json.loads(done.stdout or '{}')), (0, {'asked': '100:8'}), done.stderr)
         self.assertEqual(json.loads((self.dir / 'report.json').read_text())['accepted_commit'], COMMIT)
         # The opener is whole there too.

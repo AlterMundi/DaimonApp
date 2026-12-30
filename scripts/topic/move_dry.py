@@ -68,11 +68,10 @@ class Host(open_topic.Host):
         sessions = own[own.index('--session') + 1:] if '--session' in own else ()
         own = own[:len(own) - len(sessions) - bool(sessions)]
         logs = self.conf['moves'].get('mcp_logs', ())
-        own, goes_on = (own[:-2], own[-1]) if own[-2:-1] == ('--next',) else (own, None)
         if own != tuple(a for d in logs for a in ('--mcp-logs', d)):
             raise Stays('it has a report of its own (moves.own), which is made by hand')
         try:
-            made = gate.make(key, gate.read_entry(entry), self.conf['old_store'], self.conf['gateway'], self.wanted, self.wanted, sessions=sessions, new_topics=self.doors, mcp_logs=logs, goes_on=goes_on)
+            made = gate.make(key, gate.read_entry(entry), self.conf['old_store'], self.conf['gateway'], self.wanted, self.wanted, sessions=sessions, new_topics=self.doors, mcp_logs=logs)
             open_topic.private(out, json.dumps(made))
             self.lost = made['mcp_servers']['lost']
             code, said = gate.judge(self.binaries / 'daimon-engine-flag', key, out, None, None)
