@@ -307,8 +307,11 @@ const NEW_CORE_SETTINGS: [&str; 3] = [
 /// The settings of this release in a configuration, which an earlier entry
 /// refuses: each one a blocker.
 fn refused_settings(raw: &Value) -> Vec<String> {
-    // Nothing to remove: it is where the person is.
-    let only_app = raw.get("app_home").map(|_| {
+    // Nothing to remove where it is set: it is where the person is.
+    let only_app = raw.get("app_home").map(|home| {
+        if home.is_null() {
+            return remove("app_home");
+        }
         "this being is only in DaimonApp (`app_home`), which no earlier release serves".to_string()
     });
     let core = |k: &&str| raw.get("core").is_some_and(|c| c.get(*k).is_some());

@@ -1385,9 +1385,11 @@ pub(crate) fn assign_owner(
     // Its name too, where somebody opens the entry it has not yet (#1778): a
     // request to it by name waits for that entry. Where nobody does, it has
     // no name until its entry says it, and such a request is declined at once.
+    // In the app alone nothing else shows it: it is always written down, or
+    // whoever opens entries would not find it later.
     let recorded = |s: &mut daimon_engine_flag::FlagStore| {
         s.assign(&key, Engine::New, now())?;
-        if s.opener_works(now()).unwrap_or(false) {
+        if config.app_home.is_some() || s.opener_works(now()).unwrap_or(false) {
             s.register_conversation(&key, &t.name, now())?;
         }
         Ok::<_, daimon_engine_flag::FlagError>(())

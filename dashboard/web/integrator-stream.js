@@ -19,7 +19,10 @@
   const TEXT_BOUND = 4000;
   // Characters, not the UTF-16 units of length: an emoji is one.
   const full = (text) => typeof text === "string" && text.length >= TEXT_BOUND && Array.from(text).length >= TEXT_BOUND;
-  const rest = ({ source, text, doc }) => (source.startsWith("core_")
+  // What Gateway shows in a conversation on its own: a status of an original, or
+  // what the new core says to one with no native thread to carry it.
+  const noticed = (event) => event.source === "audit_log" && event.kind === "reply" && event.doc?.kind === "original_notice";
+  const rest = ({ source, text, doc }) => (source.startsWith("core_") || source === "audit_log"
     ? (doc?.cut === true || full(text) ? { more: false, cut: true } : { more: false }) : { more: full(text) });
   // The files that an event names (doc.files); file.read has their bytes.
   const FILES = 32;
@@ -258,7 +261,7 @@
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
       // What the daimon said in the new core is heard from its own event.
-      if (event.source === "core_deliveries" && text.trim() && (d.kind === "answer" || d.kind === "progress")) item.spoken = true;
+      if (text.trim() && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.
@@ -543,19 +546,25 @@
       if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic), instructions); entry.threadVersion = entry.version; }
       return entry.thread;
     }
-    // The latest messages of the new core in one topic. It writes there what
-    // was said in Telegram, which the integrating conversation's own reads do
-    // not have. Read back from the newest event, so a long history costs nothing,
+    // The latest messages of one topic that the integrating conversation's own
+    // reads do not have: what the new core wrote there (what was said in
+    // Telegram, or in the app of a being without it), and what Gateway shows there on
+    // its own. With them the originals that Gateway shows and the new core only says
+    // the state of (one said by voice): their card takes it from here.
+    // Read back from the newest event, so a long history costs nothing,
     // and in the order it was recorded: what still waits is not the newest.
     function core(topic, count) {
-      const all = events(topic), found = [];
+      const all = events(topic), found = [], followed = new Set();
+      const own = (event) => event.source !== "conversation_inputs" || followed.has(key(event.doc?.input_id) ?? event.key);
       let messages = 0;
       for (let at = all.length - 1; at >= 0 && messages < count; at--) {
-        if (!all[at].source.startsWith("core_")) continue;
-        found.push(all[at]);
-        if (all[at].kind !== "status") messages++;
+        const event = all[at];
+        if (!event.source.startsWith("core_") && !noticed(event) && event.source !== "conversation_inputs") continue;
+        if (event.source === "core_originals" && key(event.doc?.event_id)) followed.add(key(event.doc.event_id));
+        found.push(event);
+        if (event.kind !== "status" && own(event)) messages++;
       }
-      return thread(found.reverse()).sort((a, b) => a.seq - b.seq);
+      return thread(found.reverse().filter(own)).sort((a, b) => a.seq - b.seq);
     }
     function reset() {
       generation++;

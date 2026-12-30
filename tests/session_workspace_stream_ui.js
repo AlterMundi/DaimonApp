@@ -418,6 +418,53 @@ if(require.main===module)(async()=>{
     view.setSessions(listed);await view.control.refresh('binding');await settle();assert.equal(told.at(-1).length,240);
     view.deny();await view.control.refresh('binding');await settle();assert.equal(told.at(-1).length,0,'Without the grant nothing stays');
   }
+  // The general of a being that is only in the app, through what the page is given
+  // (onEntry): what Gateway shows there for the new core, with no thread of the
+  // general to carry it, and how far a voice message went, whose card is Gateway's.
+  for(const native of [false,true]){
+    const c=journal(),told=[],core=(kind,source,key,text,doc)=>c.add('entry',kind,source,key,text,doc);
+    const status=(key,doc)=>core('status','core_originals',key,null,doc),turn=(id,is)=>core('status','core_turns',`${id}:${is}`,null,{local_turn:id,status:is});
+    // As new_core_answer_show leaves it: on the general's thread, whose card is Gateway's, or as a notice in the stream.
+    const says=(id,text,files)=>native?c.reply('entry',id,text,`newcore:1:1:${id}`)
+      :c.add('entry','reply','audit_log',id,text,{kind:'original_notice',notice:true,origin:{chat_id:1,thread_id:1,message_id:null},...(files?{files}:{})});
+    const view=boot({streamPages:server(c.events),onEntry:items=>told.push(items)}),name=native?'with a thread':'with no thread';
+    const shown=async()=>{await view.control.refresh('binding');await settle();return [...told.at(-1)].map(item=>[item.role,item.text||item.files?.[0].name,item.receipt]);};
+    const asked=(id,text)=>core('original','core_originals',`o-${id}`,text,{channel:'conversation',role:'human',input_id:`o-${id}`,event_id:id});
+    asked('in-1','Hello');status('o-in-1:accepted',{input_id:'o-in-1',event_id:'in-1',phase:'accepted',local_turn:'t-1'});turn('t-1','running');
+    assert.deepEqual(await shown(),[['user','Hello','working']],name);
+    turn('t-1','completed');says(51,'Good morning');status('o-in-1:answered',{input_id:'o-in-1',event_id:'in-1',phase:'answered',local_turn:'t-1',published:true});
+    const answer=native?[]:[['assistant','Good morning',undefined]];
+    assert.deepEqual(await shown(),[['user','Hello','done'],...answer],`${name}: the answer is there when it is told as answered`);
+    // A file, whose name is its text, and a failure that is said.
+    says(52,'plan.pdf',[{name:'plan.pdf',media_type:'application/pdf',bytes:7,sha256:'a'.repeat(64)}]);
+    asked('in-2','And this?');turn('t-2','failed');status('o-in-2:accepted',{input_id:'o-in-2',event_id:'in-2',phase:'accepted',local_turn:'t-2'});says(53,'It could not be answered.');
+    const second=[['user','And this?','failed'],...(native?[]:[['assistant','It could not be answered.',undefined]])],file=native?[]:[['assistant','plan.pdf',undefined]];
+    assert.deepEqual(await shown(),[['user','Hello','done'],...answer,...file,...second],`${name}: a file and a failure`);
+    if(!native){
+      const [item]=told.at(-1).filter(item=>item.files);
+      assert.deepEqual([item.text,item.files.length,item.seq],['',1,c.events.find(event=>event.key===52).seq],'It opens from its own event');
+      assert.equal(told.at(-1).find(item=>item.text==='Good morning').spoken,true,'It can be heard');
+    }
+    // By voice: Gateway has the message, and the new core only says what becomes of it.
+    const before=(await shown()).length,voice=()=>[...told.at(-1)].filter(item=>item.input_id==='v-1').map(item=>[item.text,item.receipt]);
+    core('original','conversation_inputs','v-1','',{channel:'conversation',role:'human',input_id:'v-1',phase:'preparing',voice:true});
+    core('status','conversation_inputs','v-1:retained','Spoken',{input_id:'v-1',phase:'retained'});core('status','conversation_inputs','v-1:journaled',null,{input_id:'v-1',phase:'journaled'});
+    assert.equal((await shown()).length,before,'Until the new core has it, its card says how it is');
+    const spoken=(key,doc)=>status(`o-v:${key}`,{input_id:'o-v',event_id:'v-1',local_turn:'t-3',...doc});
+    spoken('queued',{phase:'queued'});await shown();assert.deepEqual(voice(),[['Spoken','received']],name);
+    turn('t-3','running');spoken('accepted',{phase:'accepted'});await shown();assert.deepEqual(voice(),[['Spoken','working']],name);
+    turn('t-3','completed');says(54,'I heard you');spoken('answered',{phase:'answered',published:true});await shown();
+    assert.deepEqual(voice(),[['Spoken','done']],name);
+    // What was typed for the older engine has its card there, and nothing more.
+    core('original','conversation_inputs','in-9','To the older engine',{channel:'conversation',role:'human',input_id:'in-9'});
+    const all=await shown();assert(!all.some(row=>row[1]==='To the older engine'));
+    assert.equal(new Set(told.at(-1).map(item=>item.id)).size,all.length);assert.equal(all.filter(row=>row[1]==='I heard you').length,native?0:1);
+  }
+  // One of more than the stream keeps says that it is cut, and is read whole.
+  {
+    const j=journal();j.add('entry','reply','audit_log','1','x'.repeat(4000),{kind:'original_notice',notice:true});
+    assert.equal(IntegratorStream.thread(j.events)[0].cut,true);
+  }
   // 3. Switch latency with the live history size: about 50,000 events, 5,000
   // of them in the selected topic, read through the stream pages.
   const big=journal();
