@@ -157,8 +157,7 @@ async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
             serde_json::from_value(json!({"transcriber_label": "fixture",
                 "transcription_command": ["/bin/sh", "-c", script, "voice"],
                 "transcription_profiles": {"openai-live": {"transcriber_label": "live",
-                    "transcription_command": ["/bin/false"],
-                    "completed_transcription_command": ["/bin/sh", "-c", script, "voice"]}}}))
+                    "transcription_command": ["/bin/sh", "-c", script, "voice"]}}}))
             .unwrap(),
         );
         shared.config.interaction.as_mut().unwrap().targets =
