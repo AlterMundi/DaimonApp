@@ -359,7 +359,8 @@ fn admit_selected_with_origin_on(
     let target_row: Option<(i64, Option<String>)> = tx.query_row(
         "SELECT s.id,s.codex_thread_id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
          WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
-         AND (?4 OR s.codex_thread_id IS NOT NULL OR s.force_fresh_thread=1)",
+         AND (?4 OR s.codex_thread_id IS NOT NULL OR s.force_fresh_thread=1
+              OR EXISTS(SELECT 1 FROM bot_state b WHERE b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id))",
         params![target.chat_id,target.thread_id,source.human_id,route.is_some()], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let (session, native) =

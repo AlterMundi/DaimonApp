@@ -134,8 +134,8 @@ pub enum Admission {
         seq: u64,
         /// It was already journaled under the same dedup key.
         duplicate: bool,
-        /// The owner at the time of the admission.
-        owner: Engine,
+        /// The owner at the time of the admission ([`crate::Owner::engine`]).
+        owner: Option<Engine>,
         /// A handover was in progress.
         handover: bool,
     },

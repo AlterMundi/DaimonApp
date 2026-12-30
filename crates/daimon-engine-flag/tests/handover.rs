@@ -92,7 +92,7 @@ fn default_owner_is_the_old_engine_and_ingress_is_direct() {
     assert!(matches!(
         human(&mut s, Engine::New, "web:1", 2),
         Admission::Journaled {
-            owner: Engine::Old,
+            owner: Some(Engine::Old),
             handover: false,
             ..
         }
@@ -156,7 +156,7 @@ fn move_journals_everything_during_the_handover_and_the_incoming_engine_takes_it
     assert_eq!(
         owner,
         Owner {
-            engine: Engine::New,
+            engine: Some(Engine::New),
             revision: 1,
             position: 0
         }
@@ -164,7 +164,7 @@ fn move_journals_everything_during_the_handover_and_the_incoming_engine_takes_it
     assert!(matches!(
         late_return(&mut s, Engine::Old, "ret:2", 19),
         Admission::Journaled {
-            owner: Engine::New,
+            owner: Some(Engine::New),
             ..
         }
     ));
@@ -180,7 +180,7 @@ fn move_journals_everything_during_the_handover_and_the_incoming_engine_takes_it
     assert!(matches!(
         human(&mut s, Engine::Old, "tg:12", 23),
         Admission::Journaled {
-            owner: Engine::New,
+            owner: Some(Engine::New),
             handover: false,
             ..
         }
@@ -252,7 +252,7 @@ fn a_human_stop_at_any_step_before_the_flip_aborts_and_leaves_the_conversation_w
             matches!(outcome, StopOutcome::Aborted { .. }),
             "step {stop_after}: {outcome:?}"
         );
-        assert_eq!(outcome.owner().engine, Engine::Old);
+        assert_eq!(outcome.owner().engine, Some(Engine::Old));
         assert!(matches!(s.flip(&h.id, || 5), Err(FlagError::NoHandover(_))));
         assert_eq!(s.owner(&key()).unwrap(), Owner::DEFAULT);
         // The message sent during the aborted handover goes to the owner.
@@ -271,7 +271,7 @@ fn a_stop_after_the_conditional_write_belongs_to_the_new_owner() {
         outcome,
         StopOutcome::AfterFlip {
             owner: Owner {
-                engine: Engine::New,
+                engine: Some(Engine::New),
                 revision: 1,
                 ..
             }
@@ -379,7 +379,7 @@ fn a_crash_on_each_side_of_the_flip_leaves_exactly_the_owner_the_write_names() {
         } else {
             (Engine::Old, Engine::New)
         };
-        assert_eq!(owner.engine, owner_engine);
+        assert_eq!(owner.engine, Some(owner_engine));
         assert!(s.handover(&key()).unwrap().is_none());
         assert!(claimed_dedups(&mut s, other, 4).is_empty());
         assert_eq!(claimed_dedups(&mut s, owner_engine, 4), vec!["tg:at-flip"]);
@@ -418,7 +418,7 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
     assert_eq!(
         owner,
         Owner {
-            engine: Engine::Old,
+            engine: Some(Engine::Old),
             revision: 2,
             position: 2
         }
@@ -490,8 +490,14 @@ fn an_item_the_owner_took_is_its_own_when_its_entry_point_retries_it() {
 fn assign_names_the_owner_of_a_new_conversation_only() {
     let mut s = FlagStore::memory().unwrap();
     let k = ConversationKey::new("app");
-    assert_eq!(s.assign(&k, Engine::New, 1).unwrap().engine, Engine::New);
-    assert_eq!(s.assign(&k, Engine::New, 2).unwrap().engine, Engine::New);
+    assert_eq!(
+        s.assign(&k, Engine::New, 1).unwrap().engine,
+        Some(Engine::New)
+    );
+    assert_eq!(
+        s.assign(&k, Engine::New, 2).unwrap().engine,
+        Some(Engine::New)
+    );
     assert!(matches!(
         s.assign(&k, Engine::Old, 3),
         Err(FlagError::Conflict(_))

@@ -243,7 +243,7 @@ impl FlagStore {
         let locks = locked();
         let mut all = Vec::new();
         for (conversation, owner) in self.owners()? {
-            if owner.engine != Engine::New {
+            if owner.engine != Some(Engine::New) {
                 continue;
             }
             let (name, state, detail): Said = said

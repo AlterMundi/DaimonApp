@@ -2047,6 +2047,16 @@ down (`Core::attached`).
 **The first ones.** With `moves.only`, no topic outside that list moves, whatever the others say. With `old_engine_off`, one that never
 had a turn in the old engine is no move and is not held by that list: a person who opens a topic
 while the class of new topics is not accepted would have nobody to answer there.
+
+**One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the
+report of its class is not valid, or while nobody opens entries, is held as one that sleeps: what they write waits in the journal,
+they are told, and there is an alert. Once they wrote there it can be asked by its name, and a commission waits with the rest, through a restart of
+the Gateway too.
+With `moves` it opens as above. Without it, the person reads once that it could not be opened yet, the Gateway's alert is open
+while anything waits that no Stop holds (`[alerts]`, looked at each `interval_seconds`), and as soon as the core takes new topics the
+Gateway gives it this one with all that waits (`FlagStore::assign_held`): it is a birth like any other, with its gate. What a Stop
+holds stays until `/resume`; one of which the old engine had anything, or whose move ever began, only moves.
+
 Only words, a file or a voice of the person begin a move: a rename, an icon or a pin do not, and
 none begins while a voice is still being written down. Switching `moves` off with one half way
 undoes it whole: each move keeps the settings it began with.

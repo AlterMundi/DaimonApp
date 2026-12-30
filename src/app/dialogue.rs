@@ -895,7 +895,7 @@ pub(super) fn tool_call(
                 return Ok(serde_json::to_value(graph)?);
             }
             if request.tool=="interaction_goal_inspect" {
-                return super::goals::inspect(&app,human,request.arguments).await;
+                return super::goal_inspection::inspect(&app,human,request.arguments).await;
             }
             if request.tool=="interaction_questions" {
                 return super::conversation_requests::questions(&app,human,key,&bound.native_session,request.arguments,&closed).await;

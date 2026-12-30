@@ -1,8 +1,8 @@
 //! Tell the human (Alerts) and the daimon's general conversation when the
 //! standing identity file is invalid, and again once it is valid (#1602).
-//! Each recovery tick reads the file as a turn would, so a bad edit is found
-//! within one tick even when no turn runs; a serving read that finds a new
-//! fault wakes the tick at once. Nothing is retried or replayed here.
+//! Each pass of the alert loop reads the file as a turn would, so a bad edit is found
+//! within one pass even when no turn runs; a serving read that finds a new
+//! fault wakes the loop at once. Nothing is retried or replayed here.
 use super::*;
 use crate::store::{IdentityAlert, TopicAlertStage};
 
