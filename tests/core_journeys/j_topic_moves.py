@@ -1845,6 +1845,8 @@ def v44():
         [grass] = commissions(x, h, ('Meadow', 'grass'))
         wait('whoever asked reads that it waits', lambda: stands(x, grass) == 'blocked', 180)  # the Gateway gives the opener a minute and a half
         wait('there is an alert', alerts, 150)
+        # Without its receipt, a restart sends the same one again.
+        wait('it has its receipt', lambda: sql_read(x.j.root / 'state.sqlite', "SELECT 1 FROM goal_recovery_alert_outbox WHERE incident LIKE 'topics-not-opened-%' AND receipt IS NOT NULL"), 30)
         again(x)
         time.sleep(15)
         held = {'told': len(shut()), 'said': len(gateway(x, 62, '')), 'alerts': alerts(), 'kept': len(untaken(x, 62)), 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'],
