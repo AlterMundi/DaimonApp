@@ -1843,7 +1843,7 @@ def v44():
         wait('it is told that it could not open', shut, 30)
         x.j.admit('And the gate?', topic=62)
         [grass] = commissions(x, h, ('Meadow', 'grass'))
-        wait('whoever asked reads that it waits', lambda: stands(x, grass) == 'blocked', 90)
+        wait('whoever asked reads that it waits', lambda: stands(x, grass) == 'blocked', 180)  # the Gateway gives the opener a minute and a half
         wait('there is an alert', alerts, 150)
         again(x)
         time.sleep(15)

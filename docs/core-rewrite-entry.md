@@ -2050,7 +2050,8 @@ while the class of new topics is not accepted would have nobody to answer there.
 
 **One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the
 report of its class is not valid, or while nobody opens entries, is held as one that sleeps: what they write waits in the journal,
-they are told, and there is an alert. Once they wrote there it can be asked by its name, and a commission waits with the rest.
+they are told, and there is an alert. Once they wrote there it can be asked by its name, and a commission waits with the rest, through a restart of
+the Gateway too.
 With `moves` it opens as above. Without it, the person reads once that it could not be opened yet, the Gateway's alert is open
 while anything waits (`[goal_recovery.alerts]`, looked at each `interval_seconds`), and as soon as the core takes new topics the
 Gateway gives it this one with all that waits (`FlagStore::assign_held`): it is a birth like any other, with its gate. What a Stop
