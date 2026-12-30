@@ -55,7 +55,10 @@ STATE/daimon-open-topic/moves/leave.json has the last times that there was no ro
 If this program stops looking, the Gateway says so in the Topics that wait and raises one alert (src/app/unopened.rs).
 
 It opens on the harness that the Gateway would use for its next turn (`continuity next`, which decides it with the functions of its own turns), whatever its
-last turn ran on: its settings, its servers and its place in the memory are of that one. Where both are the same nothing else is done. Where they differ it
+last turn ran on: its settings, its servers and its place in the memory are of that one. Where both are the same it gets, like any other, a file with all that
+its last session was given and answered, and it is told of it; one whose transcript is not there or not whole moves all the same, and is told that. An answer
+that the harness gave by itself (a task in the background ended, with no turn of the Gateway) is only in there: the last ones that the Gateway does not have
+are also in what it is told, wherever it goes on. Where they differ it
 gets the model and the effort that the Gateway has for it there, and its history crosses: the last things that were said, as in any move, and a file with
 all that its last session was given and answered, which it is told of. It does not move while that cannot be whole: a transcript that is not there, of which
 there are copies that say different things, or that is not of codex or claude; a model or an effort that the Gateway cannot read, a model chosen for some turns only, or no model named in moves.models for that harness.
@@ -67,6 +70,7 @@ The move has five minutes, whoever stops: after them the store ends it by itself
 STATE/daimon-tTHREAD/move.json before it is taken; a tick that finds one half way ends it, and never goes on with it.
 """
 import contextlib
+import datetime
 import functools
 import json
 import os
@@ -94,6 +98,8 @@ SLOW = 30  # seconds after its message when the person is told that it is being 
 PART = 3500  # characters of a goal in one message
 RETRIES = (300, 1800)  # seconds until one that sleeps is tried again by itself: so many times for one message
 LOOKS = 1800  # seconds that a refusal holds for one that sleeps while its person waits
+ONLY_THERE, ONLY_THERE_BYTES = 6, 12 * 1024  # of the last answers that the Gateway does not have, what the seed quotes (it has as many of the last turns)
+READS = 30  # seconds for the transcript of one that goes on in the same harness, which moves without it too
 SOON = 15  # seconds that a refusal holds which may pass by itself; twice as long each time, up to LOOKS
 KEPT = 50  # times without room that leave.json keeps, the last ones
 RESTS = 90  # seconds that one with leave may take to be at rest before its person is told
@@ -171,6 +177,14 @@ def within(part, whole):
     """Whether every line of a transcript is in another one, in the same order. The last one may be cut."""
     with open(part, 'rb') as lines, open(whole, 'rb') as of:
         return all(any(line.rstrip(b'\n') == there.rstrip(b'\n') or not line.endswith(b'\n') and there.startswith(line) for there in of) for line in lines)
+
+
+def moment(at):
+    """Seconds of a time as a transcript or the Gateway writes it, or None."""
+    try:
+        return datetime.datetime.fromisoformat(at).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 class Memory:
@@ -745,7 +759,8 @@ class Moves:
 
     def opens(self, key, last):
         """On which harness it opens, the Topic whose settings it gets, and what crosses to it that its import does not carry: None, or
-        {last, session, source: its transcript (these None for one that left no session), seed: what the Gateway has prepared for its next turn | None}."""
+        {last, session, source: its transcript (these None for one that left no session), seed: what the Gateway has prepared for its next turn | None}.
+        One that goes on in the same harness has `same`, and with no source why it has none (`lacks`)."""
         n = self.next(key)
         harness = n['harness']
         prepared = {'last': None, 'session': None, 'source': None, 'seed': n['seed']} if last.session is None and (n['seed'] or not last.never) else None
@@ -762,7 +777,7 @@ class Moves:
         if (has := model.entry['conversation']['harness']) != harness and has in KNOWN:
             raise Stays(f'{turned}, and {model.name}, which is named as the model of it (moves.models), runs on {has}')
         if last.harness == harness:
-            return harness, model, None
+            return harness, model, self.stays_there(last) if last.session else None
         if n['temporary']:
             raise Stays(f'{turned}, with a model that was chosen for some turns only ({n["temporary"]} are left): /model keep or /model return in the Topic')
         if n['unread']:
@@ -777,6 +792,14 @@ class Moves:
         args += [a for option in ('model', 'effort') if n[option] for a in ('--option', f'{option}={n[option]}')]
         model.entry = {**model.entry, 'adapter': {**adapter, 'args': args}}
         return harness, model, {'last': last.harness, 'session': last.session, 'source': str(self.source(turned, last.harness, last.session)), 'seed': n['seed']} if last.session else prepared
+
+    def stays_there(self, last):
+        """What crosses to one that goes on in the same harness. It never holds the move."""
+        crosses = {'last': last.harness, 'session': last.session, 'source': None, 'seed': None, 'same': True}
+        try:
+            return {**crosses, 'source': str(self.source(f'it goes on in {last.harness}', last.harness, last.session))}
+        except (Stays, OSError) as e:
+            return {**crosses, 'lacks': str(e)}
 
     def source(self, turned, last, session):
         """The transcript of its last session. Whoever goes on elsewhere has nothing else of what was said there word for word."""
@@ -803,16 +826,49 @@ class Moves:
         """All that was said in its last session, readable for any harness, as when an entry changes its own (daimon-entry switch-harness)."""
         if not crosses['session']:
             return crosses
-        turned = f'its last turn was on {crosses["last"]}, and it goes on elsewhere: its history cannot be handed over whole'
+        if not crosses.get('same'):
+            return self.whole(crosses, out, lambda: 60)
+        ends = time.monotonic() + READS
+        if crosses['source']:
+            try:
+                return self.whole(crosses, out, lambda: max(ends - time.monotonic(), 0.001))
+            except (Stays, OSError, ValueError, subprocess.SubprocessError) as e:
+                out.unlink(missing_ok=True)
+                why = f'it was not read in {READS} s' if isinstance(e, subprocess.TimeoutExpired) else str(e)
+                crosses = {**crosses, 'source': None, 'lacks': why[-300:]}
+        return {**crosses, 'last_exchange': {'transcript': None, 'why': crosses['lacks'], 'gateway': self.completed(crosses['session'])}}
+
+    def whole(self, crosses, out, left):
+        """`left`: the seconds that each reading of it may take."""
+        turned = f'its last turn was on {crosses["last"]}, and it goes on {"there" if crosses.get("same") else "elsewhere"}: its history cannot be handed over whole'
         for what in ('export', 'verify'):
-            done = self.t.run(sys.executable, '-B', TRANSCRIPT, what, crosses['source'], out, timeout=60)
+            done = self.t.run(sys.executable, '-B', TRANSCRIPT, what, crosses['source'], out, timeout=left())
             if done.returncode:
                 raise Stays(f'{turned}: {(done.stderr or done.stdout).strip()[-200:]}')
             if what == 'export':
                 said = json.loads(done.stdout)
         if not said['turn_inputs'] or not said['answers']:
             raise Stays(f'{turned}: its transcript has {said["turn_inputs"]} messages and {said["answers"]} answers')
-        return {**crosses, 'to': str(out), 'inputs': said['turn_inputs'], 'answers': said['answers'], 'last_exchange': {'transcript': said['last'], 'gateway': self.completed(crosses['session'])}}
+        done = self.t.run(sys.executable, '-B', TRANSCRIPT, 'last', crosses['source'], 10 * ONLY_THERE, timeout=left())
+        if done.returncode:
+            raise Stays(f'{turned}: {(done.stderr or done.stdout).strip()[-200:]}')
+        only = self.only_there(crosses['session'], json.loads(done.stdout))
+        return {**crosses, 'to': str(out), 'inputs': said['turn_inputs'], 'answers': said['answers'], 'only_there': only,
+                'last_exchange': {'transcript': said['last'], 'gateway': self.completed(crosses['session']), 'only_there': len(only)}}
+
+    def only_there(self, session, answers):
+        """Of the last `answers` of a transcript, the ones after the last that the Gateway has as an answer of that session: nothing of the Gateway says them.
+        One that repeats the words of an earlier turn is not that one's: it came after its row was written."""
+        lines = lambda text: '\n' + '\n'.join(filter(None, map(str.strip, text.splitlines()))) + '\n'  # noqa: E731
+        has = [(lines(text), moment(at)) for text, at in self.host.read(
+            self.host.conf['old_store'], 'SELECT assistant_text, completed_at FROM turns WHERE native_thread_id = ? AND assistant_text IS NOT NULL', session)]
+        only = []
+        for a in reversed(answers):
+            text, at = lines(a['text']), moment(a['at'])
+            if any(text in told and (at is None or written is None or at <= written + 60) for told, written in has):
+                break
+            only.insert(0, a)
+        return only
 
     def completed(self, session):
         """When the last turn of that native session that the Gateway has as completed was, or None. It is told beside the last one of the transcript and
@@ -929,7 +985,7 @@ class Moves:
             if self.lives(last.session):
                 raise Passes('a process of this host still has its native session')
             harness, model, crosses = self.opens(key, last)
-            v.update(harness=harness, **({'last_harness': last.harness} if crosses and last.session else {}), goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
+            v.update(harness=harness, **({'last_harness': last.harness} if crosses and last.session and not crosses.get('same') else {}), goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
             # The same files that its move would have, and the same way to judge them.
             shutil.rmtree(at / 'staged', ignore_errors=True)
@@ -937,11 +993,14 @@ class Moves:
             self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, model,
                             {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
             v['class'] = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions).get('class')
+            spent = 0
             if crosses:
+                began = time.time()
                 v['last_exchange'] = self.hands_over(crosses, at / 'staged/previous.md').get('last_exchange')
+                spent = time.time() - began if crosses.get('same') else 0  # bounded apart (READS), and no reason to stay
             self.bundle(key, reads, at / 'probe.json.gz')
             v['left'] = self.closes(at)
-            if (took := time.time() - v['at']) > MEASURES:
+            if (took := time.time() - v['at'] - spent) > MEASURES:
                 raise Stays(f'its report and its export take {took:.0f} s here, and a move has {LEASE} for all')
             v['moves'] = True
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
@@ -1115,12 +1174,41 @@ class Moves:
                else 'where none of its turns left a native session: they failed before they had one, or never began. ')
         return (f'This conversation moved to the new core by itself, at {by}. Until here it ran in the old engine, '
                 + ran + 'Its files, and what it left running outside its turns (a recording, a unit), are where they were: nothing of it was stopped or moved.\n'
-                + (f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there, and that session is not yours: you have of it the last things that were said, and no more. '
+                + (Moves.of_the_same(crosses) if crosses and crosses.get('same')
+                   else f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there, and that session is not yours: you have of it the last things that were said, and no more. '
                    f'All of what that session was given and what it answered, word for word ({crosses["inputs"]} and {crosses["answers"]}), is in {crosses["to"]}. Read there what you need before you say that something is not known or was not said.\n' if crosses and crosses['session']
                    else f'\nWhat was written in it is not lost: what the Gateway keeps of those turns ({crosses["turns"]}), word for word, is in {crosses["to"]}. What has no answer there got none from you: '
                    'read it before you answer, and do not say that nothing was asked.\n' if crosses and not last.never else '')
+                + Moves.quoted((crosses or {}).get('only_there'))
                 + (f'\nWhat the Gateway had prepared for its next turn:\n\n{crosses["seed"].strip()}\n' if crosses and crosses['seed'] else '')
                 + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again; they are told so with its text. Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
+
+    @staticmethod
+    def of_the_same(crosses):
+        if not crosses.get('to'):
+            return (f'\nThe transcript of that session was not found whole ({crosses["lacks"]}). You have of it what the Gateway kept of its turns, and no more: what you said there '
+                    'with no turn of the Gateway, when a task in the background ended for one, is not here. Do not say that something was not said: say that you do not have it.\n')
+        return (f'\nYou go on in the same harness, in a new session: you have of that one the last things that were said, and no more. All of what it was given and what it answered, '
+                f'word for word ({crosses["inputs"]} and {crosses["answers"]}), is in {crosses["to"]}. Read there what you need before you say that something is not known or was not said.\n')
+
+    @staticmethod
+    def quoted(only):
+        """The last answers that only the transcript has, word for word: as many as the seed has of the last turns, and the newest one always."""
+        if not only:
+            return ''
+        said, room = [], ONLY_THERE_BYTES
+        for a in reversed(only[-ONLY_THERE:]):
+            text = a['text'].strip()
+            size = len(text.encode())
+            if size > room:
+                if said:
+                    break
+                half = ONLY_THERE_BYTES // 2
+                text = text.encode()[:half].decode(errors='ignore') + '\n[... the middle is only in the file ...]\n' + text.encode()[-half:].decode(errors='ignore')
+            room -= size
+            said.insert(0, f'- at {a["at"]}:\n`````\n' + text.replace('`````', "'''''") + '\n`````\n')
+        return (f'\nAfter the last answer that the Gateway has of that session, you said this in it too. The Gateway never had it, so it is not among the last turns that are told further '
+                f'down: it came after that answer{", and these are the last ones of more, which are in the file" if len(said) < len(only) else ""}.\n\n' + '\n'.join(said))
 
     def ends(self, r, name, at, lock):
         """How it ended is what the store says, never what a step returned."""

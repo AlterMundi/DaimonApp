@@ -1929,8 +1929,12 @@ one ran on. The Gateway says which, and with which model and effort: `telecodex 
 decides it with the functions of its turns (`next_harness_on` in `src/store/new_topic_harness.rs`,
 which `app::routing::portable_topic` uses; `next_turn_on`; `CodexRunner::next_model`): the general by
 `general_harness`; the worker the topic was created with; the harness of its configured target; the one
-recorded when it was first seen; else Codex. Where the last turn ran on the same one nothing
-else is done. Where it did not, its settings (`moves.models`), its servers and the roots of its transcripts in
+recorded when it was first seen; else Codex. Where the last turn ran on the same one, the
+file with all that its last session was given and answered (below) is written too and its seed names it; a transcript
+that is not there, does not read back whole or takes more than 30 s does not hold the move, and the seed says that it was not found.
+An answer that the harness gave by itself, when a task in the background ended, is of no turn of the Gateway: the last ones that only
+the transcript has are quoted in the seed (6 at most, 12 KiB), on the same harness and on another, and `last_exchange` has how
+many (`only_there`). Where the last turn ran on another one, its settings (`moves.models`), its servers and the roots of its transcripts in
 the memory are of the new one, with the model and effort that the Gateway has there, and its
 history crosses: its seed has the last turns, as in any move, what was prepared for the change if a
 continuity seed waits, and the path of `handover-ID.previous.md`, all that its last session was given and

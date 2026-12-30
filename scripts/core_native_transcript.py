@@ -27,7 +27,8 @@ In the export, in order:
 `export SOURCE OUT` writes OUT with mode 0600 (refusing a symlink) and prints
 the counts. `verify SOURCE OUT` checks, from both files, that the turn inputs
 and answers are as many in the export as in the source and that the first and
-last of each match the source word for word; exit 0 when they do.
+last of each match the source word for word; exit 0 when they do. `last SOURCE N`
+prints, as JSON, the last N answers that say something, the newest last.
 """
 import json
 import os
@@ -178,14 +179,23 @@ def verify(source, out):
     return report
 
 
+def last(source, n):
+    said = [{'at': r.get('created_at'), 'text': r['content']} for r in steps(source)
+            if r.get('type') == 'PLANNER_RESPONSE' and (r.get('content') or '').strip()]
+    return said[-n:]
+
+
 def main(argv):
-    if len(argv) != 3 or argv[0] not in ('export', 'verify'):
+    if len(argv) != 3 or argv[0] not in ('export', 'verify', 'last'):
         print(__doc__.split('\n\n')[0], file=sys.stderr)
-        print('usage: core_native_transcript.py export|verify SOURCE.jsonl OUT.md', file=sys.stderr)
+        print('usage: core_native_transcript.py export|verify SOURCE.jsonl OUT.md | last SOURCE.jsonl N', file=sys.stderr)
         return 2
     command, source, out = argv
     if command == 'export':
         print(json.dumps(export(source, out)))
+        return 0
+    if command == 'last':
+        print(json.dumps(last(source, int(out))))
         return 0
     report = verify(source, out)
     print(json.dumps(report))
