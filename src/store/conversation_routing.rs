@@ -577,6 +577,42 @@ impl Store {
         }
     }
 
+    /// This message waits until the conversation that its person chose can take
+    /// it (see [`Self::conversation_pin`]), also after a restart.
+    pub(crate) fn conversation_choice_waits(&self, instruction: &str, human: i64) -> Result<()> {
+        self.save_bot_state(&format!("choice_waits:{instruction}"), &human.to_string())
+    }
+
+    /// Those that wait and need not any more: each is given once.
+    pub(crate) fn conversation_choices_freed(&self) -> Result<Vec<(String, i64)>> {
+        let waiting: Vec<(String, i64)> = {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            let mut q = conn.prepare(
+                "SELECT substr(key,14),CAST(value AS INTEGER) FROM bot_state
+                 WHERE key>='choice_waits:' AND key<'choice_waits;' ORDER BY rowid",
+            )?;
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut freed = vec![];
+        for (id, human) in waiting {
+            let one = self.interaction_instruction(&id, human)?;
+            let waits = match one.filter(|i| i.phase == crate::interaction::TransportPhase::Queued)
+            {
+                Some(i) => !matches!(
+                    self.conversation_pin(human, &id, i.target),
+                    Ok(ConversationPin::Same | ConversationPin::Changed)
+                ),
+                None => false,
+            };
+            if !waits {
+                self.take_bot_state(&format!("choice_waits:{id}"))?;
+                freed.push((id, human));
+            }
+        }
+        Ok(freed)
+    }
+
     /// Current owned targets for an explicit UI pin, not router enrollment.
     pub(crate) fn conversation_command_topic(
         &self,

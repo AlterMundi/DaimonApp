@@ -2248,21 +2248,24 @@ pub(super) fn dispatch_admission_allowed(
     i: &Instruction,
     local_started: bool,
 ) -> Result<bool> {
-    admission_checked(shared, i, local_started, false)
+    admission_checked(shared, i, local_started, false, false)
 }
 
 /// The worker's check of the root it is about to run. A refusal retires that
 /// root's attempt alone: the inputs that queued behind it stay in its run for
 /// the end-of-turn pass that follows, each checked against its own admission.
 pub(super) fn worker_dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Result<bool> {
-    admission_checked(shared, i, false, true)
+    admission_checked(shared, i, false, true, false)
 }
 
+/// `decided`: whether the conversation that its person chose is still that one
+/// was decided in this same act, and is not asked twice.
 fn admission_checked(
     shared: &Arc<AppShared>,
     i: &Instruction,
     local_started: bool,
     own_attempt_only: bool,
+    decided: bool,
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
@@ -2280,9 +2283,10 @@ fn admission_checked(
         && shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result";
     if (route != selected && !general_return)
         || (!local_started && !shared.store.interaction_target_execution_allowed(i)?)
-        || !shared
-            .store
-            .conversation_pin_dispatch_allowed(i.human_id, &i.id)?
+        || (!decided
+            && !shared
+                .store
+                .conversation_pin_dispatch_allowed(i.human_id, &i.id)?)
         || i.admission_epoch.as_deref() != Some(current.as_str())
         || !shared
             .store
@@ -2703,25 +2707,37 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // the journal (`interaction_back_from_journal`).
     let flag = &app.shared.engine_flag;
     let asleep = flag.asleep(i.target)?;
+    let mut decided = false;
     if request.is_none() && flag.enabled() {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         let of_app = source.channel == "conversation" && source.origin.message_id.is_none();
-        // The conversation they chose may have changed since: then it goes to
-        // none, and its card shows it. While a Stop or a maintenance holds it,
-        // it stays queued. Both before any move and any admission; what the
+        // Whether the conversation they chose is still that one is decided here
+        // once, before any move and any admission. If it changed, the message
+        // goes to none, and its card shows it. If a Stop or a maintenance holds
+        // it, or that cannot be read, it stays queued, they are told, and it
+        // comes here again when that ends (`release_waiting_choices`). What the
         // journal already has goes on, and begins no move for a changed one.
         let dedup = format!("instruction:{}", i.id);
         let mut same = true;
         if of_app {
             use crate::store::ConversationPin as Pin;
-            let pin = app.shared.store.conversation_pin(human, &i.id, i.target)?;
-            same = pin == Pin::Same;
+            let store = &app.shared.store;
+            let pin = store.conversation_pin(human, &i.id, i.target);
+            same = matches!(pin, Ok(Pin::Same));
             if !same && flag.admitted(&dedup)?.is_none() {
-                if pin == Pin::Changed {
-                    app.shared.store.interaction_cancel_unsent(&i.id, human)?;
+                if matches!(pin, Ok(Pin::Changed)) {
+                    store.interaction_cancel_unsent(&i.id, human)?;
+                    return Ok(());
                 }
+                if let Err(error) = &pin {
+                    tracing::warn!(instruction = %i.id, "Whether the chosen conversation changed is not known yet: {error:#}");
+                }
+                store.conversation_choice_waits(&i.id, human)?;
+                let at = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+                super::new_core::say_waits(app, i.target, &source.event_id, at, pin.is_ok());
                 return Ok(());
             }
+            decided = same;
         }
         // It is the message that moves its topic, as one of Telegram is: from
         // here on it waits in the journal with the move.
@@ -2854,7 +2870,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     };
     app.shared.store.interaction_bind_epoch(id, human, &epoch)?;
     i.admission_epoch = Some(epoch);
-    if !dispatch_allowed(&app.shared, &i)? {
+    if !admission_checked(&app.shared, &i, false, false, decided)? {
         return Ok(());
     }
     if rollout_paused(&app.shared, &i)? {

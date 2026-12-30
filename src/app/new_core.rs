@@ -629,6 +629,37 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
     }
 }
 
+/// Says in the app, once per message, that what they wrote for `k` waits there:
+/// something holds it for now, or (`known` false) it is not known yet whether it
+/// is still the conversation that they chose.
+pub(super) fn say_waits(app: &App, k: SessionKey, client: &str, at: SessionKey, known: bool) {
+    let text = match (super::silence::spanish(&app.shared), known) {
+        (true, true) => {
+            "Tu mensaje está guardado y espera: esta conversación está frenada por ahora. Sale solo cuando se libere. No hace falta reenviarlo."
+        }
+        (true, false) => {
+            "Tu mensaje está guardado y espera: todavía no pude comprobar si esta conversación sigue siendo la que elegiste. Vuelvo a mirar y sale solo. No hace falta reenviarlo."
+        }
+        (false, true) => {
+            "Your message is saved and waits: this conversation is held for now. It goes by itself when that ends. You need not send it again."
+        }
+        (false, false) => {
+            "Your message is saved and waits: I could not check yet whether this is still the conversation you chose. I look again, and it goes by itself. You need not send it again."
+        }
+    };
+    let said = answer_at(
+        app,
+        &format!("waits-{client}"),
+        &crate::engine_flag::key(k),
+        Some(&format!("{}:{}", at.chat_id, at.thread_id)),
+        Some(client),
+        text.to_owned(),
+    );
+    if let Err(error) = said {
+        tracing::warn!("Could not say that a message waits: {error:#}");
+    }
+}
+
 /// Says something of this Gateway's own, about `k`, where its person is: in the
 /// conversation's place in Telegram, or, without Telegram, in the app's general,
 /// once per `id`.

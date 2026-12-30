@@ -199,6 +199,13 @@ async fn a_message_for_a_held_conversation_waits_until_that_ends() {
             assert_eq!(phase(), Queued, "{held:?}");
             assert_eq!(driver.handover(&key(B)).unwrap(), None);
             assert!(given(&driver, B).is_empty());
+            // They are told, once, and it is not looked at as free while it is held.
+            telegram_ingress::release_waiting_choices(&app).await;
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            let told = shown(&app);
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].contains("is held for now"), "{told:?}");
+            assert_eq!(phase(), Queued);
 
             sql.execute("UPDATE stop_operations SET phase='released'", [])
                 .unwrap();
@@ -210,12 +217,40 @@ async fn a_message_for_a_held_conversation_waits_until_that_ends() {
                 )
                 .unwrap();
             }
-            routing::dispatch(&app, &sent, 100).await.unwrap();
+            for _ in 0..2 {
+                telegram_ingress::release_waiting_choices(&app).await;
+            }
             assert_eq!(phase(), Cancelled);
             assert_eq!(given(&driver, B).len(), usize::from(!retired));
             assert_eq!(driver.handover(&key(B)).unwrap().is_some(), !retired);
         }
     }
+}
+
+/// What cannot be read is no change: the message waits, moves nothing, and is
+/// handed once it can be read.
+#[tokio::test]
+async fn a_message_waits_while_its_conversation_cannot_be_read() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let sent = given_to(&app, B, "go on with it");
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    let rename = |from: &str, to: &str| {
+        sql.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("stop_operations", "stop_operations_away");
+    routing::dispatch(&app, &sent, 100).await.unwrap();
+    let phase = || {
+        let one = app.shared.store.interaction_instruction(&sent, 100);
+        one.unwrap().unwrap().phase
+    };
+    assert_eq!(phase(), crate::interaction::TransportPhase::Queued);
+    assert!(given(&driver, B).is_empty());
+    let told = shown(&app);
+    assert!(told[0].contains("could not check yet"), "{told:?}");
+    rename("stop_operations_away", "stop_operations");
+    telegram_ingress::release_waiting_choices(&app).await;
+    assert_eq!(given(&driver, B).len(), 1);
 }
 
 /// A goal for the selected topic is a command as any other: it moves nothing.

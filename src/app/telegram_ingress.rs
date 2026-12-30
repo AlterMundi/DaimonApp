@@ -334,6 +334,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
         super::stop_all::watch(app).await;
         Box::pin(routing::resend_through_doors(app)).await;
         release_stop_held_carries(app).await;
+        release_waiting_choices(app).await;
         // What this engine reserved and did not confirm (a crash between the
         // reservation and its effect) is applied first, then new items. When
         // the reserved items cannot be read, nothing new is claimed: a fresh
@@ -1052,6 +1053,26 @@ async fn release_stop_held_carries(app: &App) {
                 instruction = id,
                 "Carried instruction not dispatched yet: {error:#}"
             ),
+        }
+    }
+}
+
+/// What was written for a conversation that a Stop or a maintenance held goes
+/// where every message goes once that ends, and is decided there again.
+pub(super) async fn release_waiting_choices(app: &App) {
+    let freed = match app.shared.store.conversation_choices_freed() {
+        Ok(freed) => freed,
+        Err(error) => {
+            tracing::warn!("Messages that wait for their conversation not read yet: {error:#}");
+            return;
+        }
+    };
+    for (id, human) in freed {
+        if let Err(error) = Box::pin(routing::dispatch(app, &id, human)).await {
+            tracing::warn!(
+                instruction = id,
+                "Message that waited not handed yet: {error:#}"
+            );
         }
     }
 }
