@@ -1248,8 +1248,10 @@ thread and turn. Restart preserves accepted evidence, retains known-unsent work
 and marks in-flight submissions uncertain. For portable topics, a queued Telegram
 original with no native submission is eligible for automatic recovery on startup
 when its original selection and admission generation still match. It keeps the
-same instruction ID and order. An uncertain submission stays available for
-inspection. It is never replayed automatically.
+same instruction ID and order. What returns to a session that asked (an answer,
+or the notice that there will be none) and was still queued is sent after the
+restart on every harness, with the same checks. An uncertain submission stays
+available for inspection. It is never replayed automatically.
 
 An instruction's transport state is not a task-completion flag. Canonical native
 outputs are recorded separately. Worker coverage and correction-aware publication

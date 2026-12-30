@@ -5,25 +5,38 @@ implemented. Human selection, 2026-10-26: move from the accepted single-chat bas
 to genuinely continuous voice, responsive foreground dialogue and the necessary
 parallel-work attention coordination as one coherent delivery.
 
-## The native DaimonApp — 29 December 2026
+## The native DaimonApp — 30 December 2026
 
-**The native DaimonApp** (Nicolás, 29 December 2026). Order: one client
-contract with the Gateway for Telegram, the app and any later client (#1787);
-the app on the tribe's stack, a Rust core where every action is a command and
-an MCP tool, with one A2UI interface (#1788); continuous voice; Android, iPhone
-and the final move from the web. It runs beside the migration and never holds a
-release, a repair or a move. Design starts now; code starts once the two next
-core releases are installed on Ítaca. Each step names what it reuses before it
-adds anything. The current web client gets repairs and what a mandatory
-catalogue row asks for, nothing new. The move from the web retires the web
-client in the same change.
+**The native DaimonApp and its Android APK are built now** (Nicolás, 30 December 2026:
+«Avanzá con la app en Rust y su apk nativo android. Que quede genial! No escatimes
+esfuerzos ni tokens. No tiene que ser igual a DaimonApp todo lo que te parezca que podes
+mejorar mejoralo sin romper nada importante»). It is a Rust core where every action is a
+command and an MCP tool, with one A2UI interface (#1788). The app and Android go on
+together, beside the one client contract with the Gateway (#1787) and on what that contract
+already serves. Continuous voice, iPhone and the move from the web come after. Each step
+names what it reuses before it adds anything.
 
-One exception, by Nicolás's word that same day: «Sería bueno que todo quedara
-armado de modo que fuera simple switchear entre gemini y openai como proveedor
-de voz. Si es mucho quilombo y ensucia el código dejá solo openai por ahora».
-Reading aloud and transcribing a clip change provider with their route file
-(#2118); the native app will use the same two pieces. The live conversation
-stays with OpenAI, and its switch belongs to the voice of the native app (#1788).
+It does not copy the current app. What it may not break:
+
+1. The conversations are the same ones, with their history, memory and identity. The app
+   has no store of conversations of its own and writes by no other way: it is a client of
+   the contract.
+2. Nothing is lost, sent twice or sent to the wrong place, and author and audience stay as
+   they are. Until the app authenticates the person, it sends only on an isolated
+   installation.
+3. Stop, pause and `/goal` stay in the person's hands, from the app.
+4. One client (`crates/daimon-client`), each action once, one A2UI crate. What the contract
+   does not serve yet is added to the contract.
+5. What a person uses today in the web. The web stays, with repairs and what a mandatory
+   catalogue row asks for, until the native app equals it in that. What is left out on
+   purpose is told to Nicolás by name before the change. The web retires in the same change
+   in which each person moves.
+6. It holds no release, repair or move.
+
+**Voice:** OpenAI reads the answers (Nicolás, 30 December 2026). Reading aloud and
+transcribing a clip change provider with their route file (#2118), and the native app uses
+the same two pieces. Trying Gemini as the voice is noted for later in #302, with no date.
+The live conversation stays with OpenAI until the continuous voice of the native app.
 
 ## One release for every Topic —25December2026
 
