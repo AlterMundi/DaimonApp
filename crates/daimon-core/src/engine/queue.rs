@@ -283,11 +283,33 @@ impl Core {
             conversation: incoming.conversation.clone(),
         });
         self.tell_missed_pause(&incoming.conversation);
+        self.tell_kept_closed(&incoming.conversation, &id);
         self.human_waits(&id);
         Ok(Received {
             original: id,
             duplicate: false,
         })
+    }
+
+    /// A person writes to a conversation that nobody stopped and that moved
+    /// here closed ([`crate::model::StopRecord::keeps_closed`]): they read how
+    /// it opens, once for all that then waits.
+    fn tell_kept_closed(&mut self, conversation: &ConversationId, wrote: &OriginalId) {
+        let conv = self.state.conversations.get(conversation);
+        let closed = conv
+            .and_then(|c| c.stop.as_ref())
+            .is_some_and(|s| matches!(s.by, Author::Module { .. }));
+        let person = |o: &Original| o.author.is_human();
+        let theirs = self.state.originals.get(wrote).is_some_and(person);
+        if closed
+            && theirs
+            && !self
+                .queued_of(conversation)
+                .any(|o| person(o) && o.id != *wrote)
+        {
+            let text = "This conversation is kept closed: whoever moved it here left it so, and nothing runs in it. What you wrote is kept. Send /resume and I open it and answer.";
+            self.notice_home(conversation, Vec::new(), text.into());
+        }
     }
 
     /// Sets an original's phase. A proven fact is never relabeled

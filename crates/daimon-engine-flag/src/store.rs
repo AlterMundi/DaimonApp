@@ -228,7 +228,7 @@ fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, FlagError> {
 }
 
 /// Whether the old engine is switched off here ([`FlagStore::old_engine_off`]).
-fn off_in(conn: &Connection) -> Result<bool, FlagError> {
+pub(crate) fn off_in(conn: &Connection) -> Result<bool, FlagError> {
     Ok(kept_in(conn, "old_engine_off")? == Some(Value::Bool(true)))
 }
 
@@ -522,6 +522,15 @@ fn stops(e: &JournalEntry) -> bool {
         || c["stop_phrase"] == true
         || matches!(c["command"].as_str(), Some("/stop" | "/interrupt"))
             && c["args"].as_str().is_none_or(|a| a.trim() != "status")
+}
+
+/// Whether an item is only a name or an icon that the topic got: no engine
+/// answers it.
+fn renames(e: &JournalEntry) -> bool {
+    e.entry == EntryPoint::Telegram
+        && ["forum_topic_created", "forum_topic_edited"]
+            .iter()
+            .any(|k| e.payload["message"][k].is_object())
 }
 
 /// Whether an item takes a Stop back.
@@ -2078,14 +2087,70 @@ impl FlagStore {
         Ok(Some(h))
     }
 
-    /// The last move of each conversation that a message began: its handover
+    /// Begins the move of one that sleeps with nobody writing
+    /// (`scripts/topic/sweep.py`), and takes the leave of every other as
+    /// [`Self::begin_by_message`] does. Refused, with why, wherever the move
+    /// could run a turn or somebody waits: with the old engine on, while
+    /// anything that is no rename waits in its journal, an answer to something
+    /// it asked was not delivered, a commission of it is open, or a Stop
+    /// settles.
+    pub fn begin_asleep(
+        &mut self,
+        key: &ConversationKey,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Result<Handover, &'static str>, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let owner = owner_in(&tx, key)?;
+        let waits = entries(
+            &tx,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal j WHERE conversation = ?1 AND applied = 0
+                   AND (taken_by IS NOT NULL OR seq > COALESCE((SELECT position FROM cursors c
+                        WHERE c.conversation = j.conversation AND c.engine = 'old'), 0))"
+            ),
+            &[&key.as_str()],
+        )?;
+        let why = if !off_in(&tx)? {
+            "the old engine is not switched off"
+        } else if owner.engine == Some(Engine::New) {
+            "it is on the new engine already"
+        } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM handovers)", [], |r| r.get(0))? {
+            "a move goes on"
+        } else if waits.iter().any(|e| !renames(e)) || pending_direct(&tx, key)? > 0 {
+            "something waits in its journal"
+        } else if crate::intent::stop_open(&tx, key)? {
+            "a Stop of it settles"
+        } else if let Some(why) = crate::obligation::owes_in(&tx, key)? {
+            why
+        } else {
+            forget_moves(&tx)?;
+            let h = begin_in(
+                &tx,
+                key,
+                &owner,
+                Engine::New,
+                now,
+                lease_ms,
+                None,
+                ("sweep", None),
+            )?;
+            tx.commit()?;
+            return Ok(Ok(h));
+        };
+        Ok(Err(why))
+    }
+
+    /// The last move of each conversation that began by itself, `by` a message
+    /// (or what waited) or the `sweep` of the ones that sleep: its handover
     /// and how it is, a step in progress, `released` (it moved) or `aborted`,
     /// with the reason; and of one that slept its `cause`, what waited as it
     /// began ([`Self::begin_by_held`]). Never the message.
     pub fn moves_by_message(&self) -> Result<Vec<Value>, FlagError> {
         let mut stmt = self.conn.prepare(
             "SELECT conversation, at, event FROM history b
-             WHERE json_extract(event, '$.event') = 'begun' AND json_extract(event, '$.by') = 'message'
+             WHERE json_extract(event, '$.event') = 'begun' AND json_extract(event, '$.by') IN ('message', 'sweep')
                AND seq = (SELECT MAX(seq) FROM history l WHERE l.conversation = b.conversation
                           AND json_extract(l.event, '$.event') = 'begun')
              ORDER BY seq",
@@ -2100,7 +2165,8 @@ impl FlagStore {
             let mut begun = serde_json::from_str::<Value>(&event)?;
             let id = begun["handover"].take();
             let key = ConversationKey::new(conversation);
-            let mut doc = json!({"conversation": key, "id": id, "at": at});
+            let mut doc =
+                json!({"conversation": key, "id": id, "at": at, "by": begun["by"].take()});
             if !begun["cause"].is_null() {
                 doc["cause"] = begun["cause"].take();
             }

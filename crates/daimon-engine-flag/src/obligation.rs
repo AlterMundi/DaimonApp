@@ -24,6 +24,10 @@ use crate::{ConversationKey, Engine, EventKind, FlagError, FlagStore};
 /// conversation; the Gateway, which wrote the request, takes its events.
 pub const OVER_MATRIX: &str = "matrix:";
 
+/// What ends the id of the last word on a commission that is closed without
+/// being done ([`FlagStore::close_old`]).
+pub const SWEPT: &str = ":swept";
+
 /// What names, in the id of an event, the word of whoever opens the
 /// conversations that sleep ([`FlagStore::tell_asked`]).
 pub const OPENER: &str = ":opener:";
@@ -582,6 +586,83 @@ impl FlagStore {
         Ok(told)
     }
 
+    /// Ends one that was asked of a conversation that sleeps, before `before`,
+    /// with no turn and no notice (SabioFable, 2026-12-30). `text` is why it is
+    /// closed without being done: written as the executor's last word, a
+    /// `declined` report, with its receipt in the same write, so nobody is ever
+    /// given it. Without one it was done, and its answer received: only its
+    /// state was left open. `Some`, why it is not closed: another being asked
+    /// it, whoever asked is still to be told something of it, or it does not
+    /// sleep here any more. Again it changes nothing.
+    pub fn close_old(
+        &mut self,
+        id: &str,
+        text: Option<&str>,
+        before: u64,
+        now: u64,
+    ) -> Result<Option<&'static str>, FlagError> {
+        let tx = self.tx()?;
+        let row: Option<(String, String, String, u64, bool, bool)> = tx
+            .query_row(
+                "SELECT requester, executor, state, created_at,
+                        EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation = o.id AND e.receipt IS NULL),
+                        COALESCE(json_extract(author, '$.kind'), '') = 'session_request'
+                 FROM obligations o WHERE id = ?1",
+                params![id],
+                |r| {
+                    let at = crate::store::u(r.get(3)?);
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, at, r.get(4)?, r.get(5)?))
+                },
+            )
+            .optional()?;
+        let Some((requester, executor, state, at, untold, ours)) = row else {
+            return Ok(None); // Only the old engine's store has it.
+        };
+        if state != "open" {
+            return Ok(None);
+        }
+        let executor = ConversationKey::new(executor);
+        let why = if !crate::store::off_in(&tx)? {
+            "the old engine is not switched off"
+        } else if owner_in(&tx, &executor)?.kept_by() != Engine::Old
+            || handover_of(&tx, &executor)?.is_some()
+        {
+            "it does not sleep any more"
+        } else if requester.starts_with(OVER_MATRIX) || !ours {
+            "another being asked it"
+        } else if at >= before {
+            "it was asked since"
+        } else if untold || crate::intent::closes(&tx, id)? {
+            "whoever asked is still to be told something of it"
+        } else {
+            if let Some(text) = text {
+                let event = format!("{id}{SWEPT}");
+                let body = serde_json::json!({"text": text, "parts": [], "notice": true, "report": {"state": "declined"}});
+                insert_event(
+                    &tx,
+                    id,
+                    &event,
+                    EventKind::Completed,
+                    &body,
+                    Engine::Old,
+                    now,
+                )?;
+                tx.execute(
+                    "UPDATE obligation_events SET receipt = 'swept', delivered_by = 'old', delivered_at = ?2 WHERE event_id = ?1",
+                    params![event, i(now)],
+                )?;
+            }
+            tx.execute(
+                "UPDATE obligations SET state = 'returned' WHERE id = ?1",
+                params![id],
+            )?;
+            log_step(&tx, id, None, "closed", now)?;
+            tx.commit()?;
+            return Ok(None);
+        };
+        Ok(Some(why))
+    }
+
     /// Events not yet delivered whose requester `engine` owns now, with no
     /// handover in progress (oldest first): the ones it must apply. The old
     /// engine's Gateway also tells those of one that sleeps
@@ -1004,6 +1085,27 @@ impl FlagStore {
             .map(|s| serde_json::from_str(s).map_err(FlagError::from))
             .collect()
     }
+}
+
+/// What of the ledger would begin a turn of a conversation once it is served,
+/// if anything: a commission of it that is open, or what it is still to be told.
+pub(crate) fn owes_in(
+    conn: &rusqlite::Connection,
+    key: &ConversationKey,
+) -> Result<Option<&'static str>, FlagError> {
+    let owes: i64 = conn.query_row(
+        "SELECT CASE
+           WHEN EXISTS(SELECT 1 FROM obligations WHERE executor = ?1 AND state = 'open') THEN 1
+           WHEN EXISTS(SELECT 1 FROM obligation_events e JOIN obligations o ON o.id = e.obligation
+                       WHERE o.requester = ?1 AND e.receipt IS NULL) THEN 2 ELSE 0 END",
+        params![key.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(match owes {
+        1 => Some("a commission of it is open"),
+        2 => Some("an answer to something it asked waits for it"),
+        _ => None,
+    })
 }
 
 /// [`FlagStore::asked`], also within a write.

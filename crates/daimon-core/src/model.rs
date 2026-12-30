@@ -2470,7 +2470,8 @@ pub enum FileGiven {
 /// A conversation stop requested by the human (C8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StopRecord {
-    /// Who stopped it.
+    /// Who stopped it. A module: nobody did, and it moved here closed until
+    /// its person opens it ([`Self::keeps_closed`]).
     pub by: Author,
     /// What the door said of `by`, when it said anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2498,6 +2499,24 @@ pub struct StopRecord {
     /// since. A goal paused apart from the Stop stays paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_goal: Option<u64>,
+}
+
+impl StopRecord {
+    /// The hold of a conversation that whoever moves them left closed: no
+    /// person stopped it, so its person does not know, and is told at what
+    /// they write.
+    #[must_use]
+    pub fn keeps_closed(by: &str, at: Timestamp) -> Self {
+        Self {
+            by: Author::Module { name: by.into() },
+            evidence: None,
+            at,
+            confirmed_at: Some(at),
+            said: true,
+            resume: None,
+            paused_goal: None,
+        }
+    }
 }
 
 /// The pause of everything (`crate::engine::pause`), as one conversation has

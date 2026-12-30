@@ -12,6 +12,7 @@ of its configuration; without them it does nothing.
   moves.not_harvested  optional: {CHAT:THREAD: why}, the Topics that the memory's harvest does not ask. Every other one of the new core is enrolled by
                      itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake.
                      It is kept in the sueno.json too: the kit does not read by itself what one of these lived before
+  moves.text         optional: {CHAT:THREAD: why}, the ones that stay in the old engine as text, by a decision
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
   gateway_program    beside `moves`, optional: the program of the Gateway that runs. Without it, it is the process that runs with this gateway.toml. What
                      belongs to the release of the Gateway (adapters/claude/goal-read.py) is looked for beside that program, wherever gateway.toml is
@@ -62,6 +63,10 @@ there are copies that say different things, or that is not of codex or claude; a
 One whose turns left no native session is none that never had a turn: it opens there too, only with a model named for that harness, and is told where
 what the Gateway keeps of those turns is. A single transcript that ends between two records cannot be told from a whole one: `last_exchange` of its
 verdict has the last thing in it and the last completed turn of the Gateway side by side, for whoever tries it first; it decides nothing (completed).
+
+They also move with nobody writing, when an operator starts the sweep (sweep.py). It is the same move, from the same gates, and its end differs in this: nothing
+is said in the Topic or to anybody, no turn begins, its entry is closed again, and the memory has it as asleep (`asleep` of the sueno.json), so no
+sleep asks it. Its scenario is the first thing that comes to it, whenever that is.
 
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
 STATE/daimon-tTHREAD/move.json before it is taken; a tick that finds one half way ends it, and never goes on with it.
@@ -287,12 +292,13 @@ class Memory:
             sueno['watch']['entries'].append(str(entry))
             self.put(self.sueno, sueno, before)
 
-    def not_harvested(self, out):
-        """The kit knows them from its own file, so that a sleep does not read what they lived before either."""
+    def lists(self, name, value):
+        """The kit knows them from its own file: `not_harvested`, so that a sleep does not read what they lived before either, and `asleep`, the
+        ones that moved with nobody writing: no sleep asks them, and another body reads what they lived."""
         before = self.sueno.read_text()
         sueno = json.loads(before)
-        if sueno.get('not_harvested', {}) != out:
-            sueno['not_harvested'] = out
+        if sueno.get(name, {}) != value:
+            sueno[name] = value
             self.put(self.sueno, sueno, before)
 
     @staticmethod
@@ -379,11 +385,16 @@ class Moves:
         if self.conf is None:
             return
         out, new = self.conf.get('not_harvested', {}), None
+        # One that the sweep moved, until something comes to it: a question of the memory would be its first turn.
+        asleep = {r['conversation']: r['ended'] for r in self.records() if r.get('scenario') == 'asleep'}
         try:
-            self.memory.not_harvested({key: str(why) for key, why in out.items() if str(why).strip()})
+            self.memory.lists('not_harvested', {key: str(why) for key, why in out.items() if str(why).strip()})
+            self.memory.lists('asleep', asleep)
         except (OSError, ValueError) as e:
             self.host.troubles.append(f'the memory\'s harvest does not know which Topics it leaves out: {e}'[:300])
         for key, at in sorted(self.host.entries().items()):
+            if key in asleep:
+                continue
             try:
                 if (at / 'opening.json').exists() and json.loads((at / 'opening.json').read_text()).get('state') == 'gone':
                     continue  # its person deleted it: nobody would answer there
@@ -410,11 +421,13 @@ class Moves:
 
     # ---- which ones ----------------------------------------------------
 
-    def excluded(self, key):
+    def excluded(self, key, asleep=False):
+        if key in self.conf.get('text', {}):
+            return 'it stays as text (moves.text)'
         # Switched off, one with no turn there is no move: its person opened it now, and nobody else would answer.
         if key not in self.conf.get('only', [key]) and not (self.off and self.turn(key) is None):
             return 'it is not in moves.only'
-        if key in self.conf['stay']:
+        if key in self.conf['stay'] and not asleep:  # asleep, it moves closed
             return 'it is in moves.stay'
         if key in self.named and key not in self.conf['allow']:
             return 'the general and the arbiters move only with their name in moves.allow'
@@ -984,14 +997,16 @@ class Moves:
                     # What began it, as the store kept it then: what waits now may be something else. A Gateway from before that kept nothing, and
                     # moved one that slept only by its person's words, which still wait.
                     held = m.get('cause') or ((was := self.held.get(key)) and was.get('person', True) and was) or None
-                    known = held or not self.off
+                    asleep = m.get('by') == 'sweep'
+                    known = held or not self.off or asleep
                     r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'release': self.host.release, 'steps': [], 'goals': [],
                          'with': self.conf, 'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {},
                          # One that slept: what came last is what has to be answered, and how many times it was tried for that.
-                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if held else {} if known else {'person': False, 'asked': []})}
+                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if held else {} if known and not asleep else {'person': False, 'asked': []}),
+                         **({'by': 'sweep', 'closed': key in (self.conf or self.known)['stay']} if asleep else {})}
                     r['tries'] = (before.get('tries') or 0) + 1 if before.get('state') == 'aborted' and not (self.newer(held, before) if held else before.get('seq')) else 1
                     # One that ended by itself long ago, with nobody here: its message has its answer, and a word about it now would only confuse.
-                    r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE or not known
+                    r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE or not known or asleep
                     r['why'] = None if known else 'nothing says what began it'
                     self.keep(r)
                     if m['state'] == 'begun' and self.conf is not None and known:
@@ -1000,6 +1015,8 @@ class Moves:
                             self.move(r, name, at, lock)
                 # Whatever happened, the store says how it is: one half way is ended here.
                 self.ends(r, name, at, lock)
+            if r.get('scenario') == 'asleep':  # its lock is free now
+                self.after(r, m)
             return True
         if self.conf is not None:
             self.leave()
@@ -1039,12 +1056,14 @@ class Moves:
         self.keep(r)
 
     def move(self, r, name, at, lock):
-        h, key, id = self.host, r['conversation'], r['id']
+        h, key, id, asleep = self.host, r['conversation'], r['id'], r.get('by') == 'sweep'
         ends = time.time() + LEASE
         try:
             h.flagged('renew', id, LEASE * 1000)
-            if why := self.excluded(key) or (h.full() or {}).get('en'):
+            if why := self.excluded(key, asleep):
                 raise Stays(why)
+            if why := (h.full() or {}).get('en'):
+                raise Passes(why)
             if (at / 'entry.json').exists():
                 raise Stays('somebody prepared an entry for it by hand')
             last, reads, goals, sessions = self.goals(key)
@@ -1054,7 +1073,8 @@ class Moves:
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
             self.step(r, 'report')
-            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
+            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language,
+                                                                                               **({'asleep': True} if asleep else {}), **({'closed': 'moves.stay'} if r.get('closed') else {})})
             r['class'] = self.report(key, at / 'entry.json.next', at / 'acceptance.json', id, sessions).get('class')
             self.step(r, 'rest')
             h.flagged('at-rest', id)
@@ -1069,8 +1089,9 @@ class Moves:
             (at / 'pending.json').unlink(missing_ok=True)
             # Before the flip, so that no Topic can be moved and not enrolled. `ends` takes it out again if there is no flip.
             roots = self.conf['transcripts'].get(harness)
-            self.step(r, 'memory', added=self.memory.adds(key, at / 'entry.json', model.entry['being'], harness, roots), sueno=[str(self.memory.sueno), self.memory.writes])
-            r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, roots, self.t.run)
+            self.step(r, 'memory', added=[] if asleep else self.memory.adds(key, at / 'entry.json', model.entry['being'], harness, roots), sueno=[str(self.memory.sueno), self.memory.writes])
+            if not asleep:  # `learns` lists it once it moved
+                r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, roots, self.t.run)
             self.step(r, 'goal', goals=goals)
             if goals:
                 self.t.private(at / f'handover-{id}.goals', json.dumps(self.found))
@@ -1078,7 +1099,7 @@ class Moves:
                 crosses = self.hands_over(crosses, at / f'handover-{id}.previous.md')
             if last.session is None and not last.never:
                 crosses = {**crosses, **self.kept(key, at / f'handover-{id}.previous.md')}
-            self.t.private(seed, self.seed(r, last, crosses and {**crosses, 'harness': harness}))
+            self.t.private(seed, self.seed(r, last, crosses and {**crosses, 'harness': harness}) + self.of_before(key, at))
             if goals:
                 r['cleared'] = True  # from here it may be: what is told is its text
                 self.keep(r)
@@ -1104,13 +1125,21 @@ class Moves:
             r['why'] = f'deploy-topic.sh: {(done.stdout + done.stderr).strip()[-600:]}' if done.returncode else None
             self.step(r, 'deployed', up=done.returncode == 0)
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as e:
-            r['why'] = f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:]
+            r.update(why=f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:], passes=isinstance(e, Passes))
             self.keep(r)
+
+    def of_before(self, key, at):
+        """What the sweep closed of it, and what it kept for it, whoever moves it in the end."""
+        if not (self.state / f'daimon-open-topic/sweep/{key.split(":")[1]}.json').exists():
+            return ''
+        import sweep
+        return sweep.Sweep(self.host, self.t, self).seeds(key, at)
 
     @staticmethod
     def seed(r, last, crosses=None):
         goals = '\n\n'.join(f'Its goal ({g["whose"]}, {g["status"]}), word for word:\n\n{g["objective"]}' for g in r['goals'])
-        by = 'the message that you answer now' if r.get('person', True) else f'a commission of {Moves.askers(r["asked"])}, which you get now: its person did not write'
+        asleep = r.get('by') == 'sweep'
+        by = 'a sweep of the ones that slept: nobody wrote, and what comes to you next may come much later' if asleep else 'the message that you answer now' if r.get('person', True) else f'a commission of {Moves.askers(r["asked"])}, which you get now: its person did not write'
         ran = (f'on the native {last.harness} session {last.session}, which is kept and nobody writes any more. ' if last.session else 'with no turn yet. ' if last.never
                else 'where none of its turns left a native session: they failed before they had one, or never began. ')
         return (f'This conversation moved to the new core by itself, at {by}. Until here it ran in the old engine, '
@@ -1120,7 +1149,9 @@ class Moves:
                    else f'\nWhat was written in it is not lost: what the Gateway keeps of those turns ({crosses["turns"]}), word for word, is in {crosses["to"]}. What has no answer there got none from you: '
                    'read it before you answer, and do not say that nothing was asked.\n' if crosses and not last.never else '')
                 + (f'\nWhat the Gateway had prepared for its next turn:\n\n{crosses["seed"].strip()}\n' if crosses and crosses['seed'] else '')
-                + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again; they are told so with its text. Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
+                + (f'\n<<< NOT TOLD TO THE PERSON YET: the goal that was taken off\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again, with /goal. They do not know: '
+                   f'tell them in your first answer, with its text word for word, and do not go on with it by yourself.\n\n{goals}\n>>>\n' if goals and asleep else
+                   f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again; they are told so with its text. Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
 
     def ends(self, r, name, at, lock):
         """How it ended is what the store says, never what a step returned."""
@@ -1160,16 +1191,17 @@ class Moves:
             print(f'{name}: not moved: {r["why"]}')
         else:
             # From here it is a Topic of the new core like any other: open_topic.py starts it again if it is down, and says so if it cannot.
+            asleep = r.get('by') == 'sweep'
             if not (at / 'opening.json').exists():
                 # In seconds, unlike `began`. Its harness may take what waits while the start still waits for it to stay open: it opens from before its start on.
                 starts = next((t for what, t in reversed(r['steps']) if what == 'entry'), int(time.time()))
-                h.keep(at, {**self.t.new_record(key, r['name']), 'moved': r['id'], 'release': h.release, 'state': 'open' if r.get('up') else 'opening',
+                h.keep(at, {**self.t.new_record(key, r['name']), 'moved': r['id'], 'release': h.release, 'state': 'open' if r.get('up') else 'closed' if asleep else 'opening',
                             'opened': [starts] if r.get('up') else [], 'since': starts})
-            facts = Memory(*r['sueno']).facts(key, at / 'entry.json')
-            if not Memory.good(facts):
+            facts = {'asleep': True} if asleep else Memory(*r['sueno']).facts(key, at / 'entry.json')
+            if not asleep and not Memory.good(facts):
                 h.troubles.append(f'{name} moved and its enrolment in the memory is not whole any more')
-            r.update(state='moved', ended=int(time.time()), memory=facts, scenario='runs')
-            print(f'{name}: moved')
+            r.update(state='moved', ended=int(time.time()), memory=facts, scenario='asleep' if asleep else 'runs')
+            print(f'{name}: moved{", asleep" if asleep else ""}')
         self.keep(r)
         self.after(r, now)
 
@@ -1227,16 +1259,18 @@ class Moves:
         if r['state'] == 'aborted' and r.get('added'):  # it could not be undone then
             self.forget(r, at)
             self.keep(r)
-        if r['state'] == 'moved' and not r.get('person', True):
+        if r['state'] == 'moved' and not r.get('person', True) and r.get('by') != 'sweep':
             self.say(r, 'woken', [WOKEN.get(self.language, WOKEN['en']).format(who=self.askers(r['asked']))])
+        if r.get('scenario') == 'asleep' and not self.roused(r, m):
+            return
         # The message that moved it is answered first.
         first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested', 'unconfirmed') or r.get('let_go') or r['scenario'] == 'failed' and self.answered(r, m)
         if r['cleared'] and first:
             goals = [g['objective'] for g in r['goals'] if g['status'] not in ('complete', 'native')]  # `native`: the Gateway's note of one of its harness's own
             parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
-            self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts else [])
+            self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts and self.owes(r, m, 'goal', goals) else [])
         left = at / f'core/handover/{r["id"]}.left-person.txt'
-        if r['state'] == 'moved' and first and left.exists() and (text := left.read_text()):
+        if r['state'] == 'moved' and first and left.exists() and (text := left.read_text()) and self.owes(r, m, 'left', re.findall(r'(?m)^\d+\. (.+)$', text)):
             self.say(r, 'left', self.parts(text))
         if r['state'] == 'moved' and r['scenario'] == 'runs':
             self.prove(r, m)
@@ -1252,6 +1286,38 @@ class Moves:
             else:
                 r['let_go'] = True  # somebody looked, and let the class go on
                 self.keep(r)
+
+    def roused(self, r, m):
+        """One that moved asleep: whether something came since. That opens it like any other (open_topic.py), and is the scenario of its class. Until then its
+        entry is closed, and one that moved closed goes on so until its person opens it."""
+        key, at = r['conversation'], self.state / f'daimon-t{r["conversation"].split(":")[1]}'
+        wrote = self.host.read(self.host.flag[1], "SELECT seq, dedup, json_extract(payload, '$.x_control') IS NOT NULL FROM journal WHERE conversation = ? AND kind = 'human' AND at >= ? ORDER BY 3, seq", key, m['at'])
+        asked = [] if wrote else self.host.read(self.host.flag[1], "SELECT o.id, o.requester, c.name, o.created_at FROM obligations o LEFT JOIN conversations c ON c.id = o.requester"
+                                                " WHERE o.executor = ? AND o.requester <> o.executor AND o.state = 'open' AND o.created_at >= ? ORDER BY o.created_at", key, m['at'])
+        if (wrote or asked) and not (r.get('closed') and self.host.rests(at, {'conversation': key})):
+            r.update(scenario='runs', ended=int(time.time()), roused=int(time.time()), person=bool(wrote), **({'seq': wrote[0][0], 'dedup': wrote[0][1]} if wrote else {}),
+                     asked=[dict(zip(('id', 'requester', 'name', 'at'), a, strict=True)) for a in asked])
+            self.keep(r)
+            return True
+        if not (wrote or asked) and self.opening(r) != 'closed':
+            done = self.host.stop(at.name.removeprefix('daimon-'), at)
+            if done.returncode not in (0, 3, 4):  # it is not idle yet, or another act on it goes on: the next tick
+                self.host.troubles.append(f'{r["name"]} moved asleep and its entry is not closed: {(done.stdout + done.stderr).strip()[-200:]}')
+        return False
+
+    def owes(self, r, m, what, texts):
+        """Whether its person is still to be told this. One that moved asleep says it itself, in its first answer, from its seed: this looks whether it did, how
+        each begins, and only where it did not it is told as after any move."""
+        if r.get('by') != 'sweep':
+            return True
+        if what not in (seen := r.setdefault('owed', {})):
+            plain = lambda t: ' '.join(re.findall(r'\w+', t.casefold()))  # noqa: E731
+            said = plain(' '.join(t or '' for t, in self.host.read(
+                self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite', "SELECT json_extract(body, '$.text') FROM docs WHERE kind = 'delivery'"
+                " AND json_extract(body, '$.kind') = 'answer' AND json_extract(body, '$.state.state') = 'published' ORDER BY id")))
+            seen[what] = 'said' if all(plain(t)[:60] in said for t in texts) else 'not said'
+            self.keep(r)
+        return seen[what] != 'said'
 
     @staticmethod
     def parts(text):

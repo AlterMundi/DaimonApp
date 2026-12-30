@@ -107,7 +107,7 @@ class Learns(Kit):
             entries = staticmethod(lambda: case.there)
             flagged = staticmethod(lambda what: [[{'id': k}, {'engine': 'old' if k == '100:64' else 'new'}] for k in case.there])
         self.moves = Moves.__new__(Moves)
-        self.moves.host, self.moves.memory = Asked, self.m
+        self.moves.host, self.moves.memory, self.moves.state = Asked, self.m, self.at
         self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: (case.asked.append(a), done(case.code, err='no'))[1])})
         self.moves.conf = {'transcripts': {'codex': ['/t'], 'claude': ['/c']}, 'not_harvested': {'100:63': 'no model answers there'}}
 
@@ -128,6 +128,15 @@ class Learns(Kit):
         self.assertEqual((self.moves.host.troubles, len(self.asked)), ([], 2))
         self.assertEqual(self.learns(), want)
         self.assertEqual(len(self.asked), 2, 'with nothing new the kit is not asked')
+
+    def test_one_that_moved_asleep_is_listed_and_not_enrolled_until_something_comes(self):
+        self.moves.records = lambda: [{'conversation': '100:60', 'ended': 7, 'scenario': self.how}]
+        self.how = 'asleep'
+        self.assertEqual(self.learns()[0], ['100:1', '100:62'])
+        self.assertEqual(json.loads(self.sueno.read_text())['asleep'], {'100:60': 7})
+        self.how = 'runs'
+        self.assertEqual(self.learns()[0], ['100:1', '100:62', '100:60'])
+        self.assertEqual(json.loads(self.sueno.read_text())['asleep'], {})
 
     def test_one_that_is_left_out_later_is_not_asked_any_more(self):
         self.learns()

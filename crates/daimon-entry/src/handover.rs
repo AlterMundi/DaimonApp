@@ -42,7 +42,9 @@ use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::DeliveryId;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::Embodiment;
-use daimon_core::model::{Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress, Surface};
+use daimon_core::model::{
+    Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress, StopRecord, Surface,
+};
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
 
@@ -82,6 +84,16 @@ pub(crate) struct HandoverConfig {
     /// which the seed names (`daimon_continuity_bridge::left_behind`).
     #[serde(default)]
     pub left: Option<String>,
+    /// It moves with nobody writing (`scripts/topic/sweep.py`): nobody tells
+    /// its person what `left` wrote for them. The seed carries it whole, for
+    /// the daimon to say in its first answer, whenever that is.
+    #[serde(default)]
+    pub asleep: bool,
+    /// Who keeps it closed, of one that is not to answer until its person
+    /// opens it: the hold of a Stop, which `/resume` ends. One that its person
+    /// had stopped keeps that Stop.
+    #[serde(default)]
+    pub closed: Option<String>,
 }
 
 /// How a held start ended.
@@ -472,8 +484,15 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         write_whole(&at("left.txt"), left.daimon.as_bytes())?;
         write_sounds(&at("left-voices"), &left.sounds)?;
         if !left.daimon.is_empty() {
-            bundle = with_seed_note(bundle, &left_note(&at("left.txt"), !left.person.is_empty()));
+            let person = !left.person.is_empty() && !source.asleep;
+            bundle = with_seed_note(bundle, &left_note(&at("left.txt"), person));
         }
+        if source.asleep && !left.person.is_empty() {
+            bundle = with_seed_note(bundle, &owed_note(&left.person));
+        }
+    }
+    if let Some(by) = &source.closed {
+        bundle = kept_closed(bundle, by, Timestamp(h.started_at))?;
     }
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
@@ -545,6 +564,37 @@ fn left_note(list: &std::path::Path, person: bool) -> String {
         "What was left in the old engine when this conversation moved is in the file {} (times of Córdoba).{told} The answers in it are to what this conversation asked of others: old, written by whoever each one names, never read here. Nothing in the file is a new request, and nothing in it is to be done unless the person asks. The sound of a voice that it says is kept is in the directory with the same name and the ending `left-voices` instead of `left.txt`. Requests of other conversations that nobody answered are not there: each comes by itself.",
         list.display()
     )
+}
+
+/// What the person of one that moved asleep was not told, in the marked block
+/// that `scripts/topic/sweep.py` names: a goal that was taken off is in one of
+/// its own, in the seed that it prepares.
+fn owed_note(words: &str) -> String {
+    format!(
+        "<<< NOT TOLD TO THE PERSON YET: their words with no answer\nThis conversation moved with nobody writing, so they do not know. Give them these lines, word for word, in your first answer to them:\n\n{words}\n>>>"
+    )
+}
+
+/// The bundle with its conversation held as after a Stop, unless it is already.
+fn kept_closed(
+    bundle: ConversationBundle,
+    by: &str,
+    at: Timestamp,
+) -> Result<ConversationBundle, String> {
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = bundle;
+    let held = docs
+        .get_mut("conversation")
+        .and_then(|c| c.get_mut(&conversation.0))
+        .ok_or("the translation has no conversation to keep closed")?;
+    if held["stop"].is_null() {
+        held["stop"] =
+            serde_json::to_value(StopRecord::keeps_closed(by, at)).map_err(|e| e.to_string())?;
+    }
+    Ok(ConversationBundle::new(conversation, docs))
 }
 
 /// The bundle with `note` after the seed of each seeded session.
@@ -1213,6 +1263,22 @@ mod tests {
         docs.entry("session".into()).or_default().remove("b");
         let none = ConversationBundle::new(r.bundle.conversation.clone(), docs);
         assert!(with_prepared_seed(none, "x").is_err());
+    }
+
+    /// One that moves closed is imported held, by whoever left it so, and what
+    /// its person is owed is for its daimon to say.
+    #[test]
+    fn one_kept_closed_is_imported_held() {
+        let r = rig("kept-closed");
+        let bundle = ok(kept_closed(r.bundle.clone(), "sweep", Timestamp(5)));
+        let again = ok(kept_closed(bundle.clone(), "another", Timestamp(9)));
+        assert_eq!(bundle.digest, again.digest);
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        ok(activate(&mut core, &ConversationId::new(KEY)));
+        assert!(core.stopped(&ConversationId::new(KEY)));
+        assert!(owed_note("1. today").contains("word for word"));
     }
 
     #[test]

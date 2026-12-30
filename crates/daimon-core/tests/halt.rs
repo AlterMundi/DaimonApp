@@ -5,7 +5,9 @@ mod common;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, Capabilities, ContinuationDecision, Request};
+use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::{RequestId, SessionId};
+use daimon_core::model::StopRecord;
 use daimon_core::{CoreError, Store};
 
 fn halts() -> Capabilities {
@@ -445,4 +447,39 @@ fn the_goal_of_a_stop_during_such_a_turn_is_resumed_once() {
     let turn = s.take_core_continuation(&sid).expect("it goes on");
     assert!(s.take_core_continuation(&sid).is_none(), "once");
     s.complete(&sid, &turn, "two");
+}
+
+/// One that whoever moved it left closed was stopped by nobody: its person
+/// reads how it opens at what they write, once for all that waits, and nothing
+/// runs until they open it.
+#[test]
+fn a_conversation_kept_closed_says_how_it_opens() {
+    let (mut s, _) = idle(halts());
+    let t = s.t();
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = s.core.export_conversation(&c("c1")).unwrap();
+    let stop = StopRecord::keeps_closed("sweep", t);
+    docs.get_mut("conversation").unwrap().get_mut("c1").unwrap()["stop"] =
+        serde_json::to_value(stop).unwrap();
+    let mut s = Sim::with(config(), Store::memory().unwrap(), halts());
+    let bundle = ConversationBundle::new(conversation, docs);
+    s.core.import_conversation(t, &bundle).unwrap();
+    s.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    s.drain();
+    let shut = |s: &Sim| {
+        let all = s.obs().deliveries.into_iter();
+        all.filter(|d| d.text.contains("kept closed")).count()
+    };
+    assert_eq!((shut(&s), told(&s).len()), (0, 0));
+    s.say("c1", "one");
+    s.say("c1", "two");
+    s.drain();
+    assert_eq!((shut(&s), told(&s).len()), (1, 0));
+    assert!(s.obs().turns.iter().all(|t| t.result.is_some()));
+    resume(&mut s).unwrap();
+    s.say("c1", "three");
+    assert_eq!(shut(&s), 1);
 }

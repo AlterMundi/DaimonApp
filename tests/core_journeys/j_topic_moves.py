@@ -151,6 +151,25 @@ V44. with the old engine off, no `moves`, and new Topics not accepted on the new
 V45. the same with `moves`, whose gate refuses it: its person is told why, once, whoever
     repairs is woken, and a commission by its name is kept and `blocked` with why. Repaired,
     both are done once.
+V46. with the old engine off an operator starts the sweep: refused with no ports for all and
+    twenty more. Then the Topics that sleep move with nobody writing, one that stays closed too:
+    no turn begins anywhere, nobody reads anything, their entries are closed, and what others had
+    asked of them is closed as not done in both stores, with its words in the seed and in the
+    report. The memory has them as asleep and asks none. The first message of one has its answer,
+    with its history; its person reads the goal that was taken off and the words of theirs that
+    had no answer, once, whether the daimon says it or not. The closed one says that it is, and
+    opens at /resume.
+V47. one that another being asked something, and one of which nobody knows whether its asker has the
+    answer, are held and listed by name, and the others move. What was done and received is only
+    closed. A commission of today opens one that was swept, and a message one that is held.
+V48. what moves them is cut before the flip and after it: the sweep goes on. One whose person writes
+    during its move opens and answers once.
+V49. a move of the sweep fails: its class is left, the goals are back, no person reads anything and
+    whoever repairs reads it once. A message still opens one of that class. Repaired and
+    started again, it ends.
+V50. nobody opens the Topics and one of the two that wait is stopped: only the other is told, once. The
+    alert ends once both are stopped, and is back when one resumes.
+V51. three wait and nobody opens them: one that its person stops while the first is told is not told.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1187,8 +1206,8 @@ def v26():
         report('V26 with the old engine off, a Topic opened while new ones are not accepted is answered, whatever `only` says', counts)
 
 
-def asks(x, by, text, *names):
-    """`by` (a name, its thread) asks Garden for each of `names`, and the Gateway stops with none of them started."""
+def asks(x, by, text, *names, of='Garden'):
+    """`by` (a name, its thread) asks Garden, or `of`, for each of `names`, and the Gateway stops with none of them started."""
     name, thread = by
     before = len(x.j.instructions(thread))
     x.j.admit(f'/self#{name} Ask the garden.', topic=1)
@@ -1196,7 +1215,7 @@ def asks(x, by, text, *names):
     time.sleep(1)
     parent, asked = x.j.instructions(thread)[-1][0], {}
     for n in names:
-        ok, result = x.j.tool(thread, 'session_request', {'parent_instruction': parent, 'request_id': n, 'selector': 'Garden', 'text': text.format(n)})
+        ok, result = x.j.tool(thread, 'session_request', {'parent_instruction': parent, 'request_id': n, 'selector': of, 'text': text.format(n)})
         assert ok, result
         asked[n] = result['instruction']['id']
     return asked
@@ -1380,7 +1399,11 @@ def commissions(x, h, *asked):
         once = h.home / f'asks-{word}'
         once.write_text(f'[fixture:consult={to},consulted_script={does}-{word}]')
         x.say(f'See to the {word} [fixture:script={once}]')
-        out.append(wait('it is commissioned', lambda: [c['id'] for c in x.observe()['consultations'] if f'See to the {word}' in c['question']], 60)[0])
+        try:
+            out.append(wait('it is commissioned', lambda: [c['id'] for c in x.observe()['consultations'] if f'See to the {word}' in c['question']], 60)[0])
+        except AssertionError:
+            print([i['text'][-600:] for r in x.native_records() for i in r['history'][-3:]], posts(x, 8)[-3:], file=sys.stderr)
+            raise
         once.unlink()
     wait('the Gateway has them', lambda: all(obligation(x, c) for c in out), 60)
     return out
@@ -1891,7 +1914,318 @@ def v45():
         report('V45 with the old engine off, a new Topic that the gate refuses can be asked by its name: whoever asked reads why, and repaired it answers its person and does it once', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45}
+def sweeping(x, h, *threads, **more):
+    """The configuration of a sweep of these alone: every other Topic of this host stays as text, by a decision. With room for new ones."""
+    others = {f'{x.chat}:{t}': 'not of this test' for t, in x.j.row('SELECT DISTINCT thread_id FROM sessions') if t not in threads}
+    change = {'moves': {**h.moves, 'text': others, **more}, 'ports': [h.conf['ports'][0], h.conf['ports'][0] + 79]}
+    h.configure(**change)
+    return change
+
+
+def swept(h, ok=lambda s: s['over'], what='the sweep is over', seconds=300):
+    try:
+        wait(what, lambda: ok(json.loads(h.do('sweep', 'status').stdout)), seconds)
+    except AssertionError:
+        print(h.do('sweep', 'status').stdout, pathlib.Path(h.do('sweep', 'report').stdout.strip()).read_text(), file=sys.stderr)
+        raise
+    return json.loads(h.do('sweep', 'status').stdout)
+
+
+def starts(h):
+    done = h.do('sweep', 'start')
+    assert done.returncode == 0, done.stderr
+
+
+def its_turns(h, *threads):
+    """The turns that the new core ever began in each."""
+    return [sql_read(h.state / f'daimon-t{t}/core/core.sqlite', "SELECT count(*) FROM docs WHERE kind = 'turn'")[0][0] for t in threads]
+
+
+def old_open(x, thread):
+    """What is open of the old commissions of one, in each store."""
+    return [x.j.row("SELECT count(*) FROM interaction_session_requests r JOIN interaction_instructions i ON i.id = r.target_instruction JOIN sessions s ON s.id = i.session_id"
+                    " WHERE r.phase = 'requested' AND s.thread_id = ?", (thread,))[0][0],
+            sql_read(x.store, f"SELECT count(*) FROM obligations WHERE state = 'open' AND executor = '{x.chat}:{thread}'")[0][0]]
+
+
+def quiet(x, h, *threads):
+    """What each of these people read, and what waits for the ones that commissioned something."""
+    return {'posts': [posts(x, t) + gateway(x, t, 'could not') + gateway(x, t, 'opening') for t in threads], 'alerts': h.told(),
+            'untold': sql_read(x.store, "SELECT count(*) FROM obligation_events WHERE receipt IS NULL")[0][0]}
+
+
+def v46():
+    with moving() as (x, h):
+        long_turns(h)
+        topic(x, 60, 'Garden')
+        asked = leaves(x)
+        topic(x, 61, 'Orchard')
+        topic(x, 62, 'Meadow')
+        goal(x, 60, 'Plant every tree', 'paused')
+        plum = goal(x, 61, 'Prune the plum trees before the winter', 'paused')
+        since = sleeps(x)
+        change = sweeping(x, h, 60, 61, 62, stay=[f'{x.chat}:62'])
+        wait('the mover looks', lambda: sql_read(x.store, "SELECT 1 FROM meta WHERE key='mover_looked_at'"), 60)
+        time.sleep(6)
+        before = {'on': json.loads(h.do('sweep', 'status').stdout)['on'], 'begun': events(x, 60) + events(x, 61) + events(x, 62), 'open': old_open(x, 60)}
+        # Every new Topic takes a pair of ports: with no room for all and for twenty more it does not begin.
+        h.configure(moves=change['moves'])
+        refused = h.do('sweep', 'start')
+        assert before == {'on': False, 'begun': [], 'open': [4, 4]} and refused.returncode and 'widen `ports` first' in refused.stderr, (before, refused)
+        h.configure(**change)
+        starts(h)
+        status = swept(h)
+        time.sleep(5)
+        report_ = pathlib.Path(h.do('sweep', 'report').stdout.strip())
+        words, sueno = report_.read_text(), json.loads(h.sueno.read_text())
+        seed = (h.state / 'daimon-t60/seed/move.md').read_text()
+        asleep = {'asleep': status['asleep'], 'old': status['old_commissions'], 'turns': status['turns_before_anything_came'], 'really': its_turns(h, 60, 61, 62), 'old_turns': turns(x, since), 'quiet': quiet(x, h, 60, 61, 62),
+                  'open': old_open(x, 60), 'runs': [h.running(f't{t}') for t in (60, 61, 62)], 'owner': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (60, 61, 62)],
+                  'memory': [sorted(sueno['asleep']), h.unlisted()], 'goals': [x.j.goals.get(g) for g, in x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id IN (60, 61)')],
+                  'mode': oct(report_.stat().st_mode & 0o777), 'report': [t in words for t in ('Plant every tree', 'Prune the plum', 'Water the roses', 'Tie up the vine', 'Count the trees', 'Cut the hedge', 'Paint the fence')],
+                  'counts_only': [t in json.dumps(status) for t in ('Garden', f'{x.chat}:60', 'tree')], 'seed': [t in seed for t in ('OLD REQUESTS THAT WERE NOT CARRIED OUT', 'Count the trees', 'Cut the hedge', '<<< NOT TOLD TO THE PERSON YET')]}
+        assert asleep == {'asleep': {'asleep': 2, 'closed': 1}, 'old': {'not_done': 4, 'done_before': 0, 'open': 0, 'open_to_one_moved': 0}, 'turns': 0, 'really': [0, 0, 0], 'old_turns': 0,
+                          'quiet': {'posts': [[], [], []], 'alerts': [], 'untold': 0}, 'open': [0, 0], 'runs': [False] * 3, 'owner': ['new'] * 3, 'memory': [[f'{x.chat}:{t}' for t in (60, 61, 62)], True], 'goals': [None, None],
+                          'mode': '0o600', 'report': [True] * 7, 'counts_only': [False] * 3, 'seed': [True] * 4}, (asleep, words, seed)
+        # Months later, the first thing that comes. One says by itself what its person was owed, and the other does not.
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        x.j.admit('And here? [fixture:reply=I had a goal that was taken off: Prune the plum trees before the winter]', topic=61)
+        x.j.admit('And in this one? [fixture:reply=the meadow is here]', topic=62)
+        wait('it answers', lambda: posts(x, 60, 'the word is tamarind'), 150)
+        wait('the other too', lambda: posts(x, 61, 'taken off'), 150)
+        wait('what its person was owed is told', lambda: posts(x, 60, 'Plant every tree') and posts(x, 60, 'Water the roses'), 90)
+        wait('its person reads that it is kept closed', lambda: posts(x, 62, 'kept closed'), 150)
+        wait('each scenario', lambda: [move_of(h, t)['scenario'] for t in (60, 61)] == ['passed'] * 2, 90)
+        time.sleep(12)
+        shut = {'turns': its_turns(h, 62), 'said': len(posts(x, 62)), 'scenario': move_of(h, 62)['scenario']}
+        assert shut == {'turns': [0], 'said': 1, 'scenario': 'asleep'}, shut
+        x.j.admit('/resume', topic=62)
+        wait('it opens at /resume and answers', lambda: posts(x, 62, 'the meadow is here'), 150)
+        wait('its scenario', lambda: move_of(h, 62)['scenario'] == 'passed', 90)
+        wait('they are enrolled', lambda: all(f'daimon-t{t}' in h.profile.read_text() for t in (60, 61, 62)) and not json.loads(h.sueno.read_text())['asleep'], 60)
+        native = [json.loads(p.read_text()) for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')]
+        inputs = [i for n in native for i in n['history']]
+        counts = {'answers': [len(posts(x, 60, 'the word is tamarind')), len(posts(x, 61, 'taken off')), len(posts(x, 62, 'the meadow is here'))], 'goal': [''.join(posts(x, t)).count(g) for t, g in ((60, 'Plant every tree'), (61, 'Prune the plum'))],
+                  'words': [len(posts(x, 60, w)) for w in ('Water the roses', 'lemons', 'Tie up the vine')], 'history': 'Remember the word tamarind' in (native[0].get('seed') or ''), 'turns': its_turns(h, 60, 61, 62), 'ran': sum(w in (i.get('text') or '') for i in inputs for w in ('Count the trees', 'Name the trees', 'Cut the hedge', 'Paint the fence')),
+                  'could_not': sum(len(posts(x, t, 'could not')) for t in (60, 61, 62)), 'old_turns': turns(x, since), 'alerts': h.told(), 'waits': [untaken(x, t) for t in (60, 61, 62)], 'classes': swept(h)['classes']}
+        class_ = [sum(c[k] for c in counts['classes'].values()) for k in ('asleep', 'opened_and_answered')]
+        del counts['classes']
+        assert counts == {'answers': [1, 1, 1], 'goal': [1, 1], 'words': [1, 1, 1], 'history': True, 'turns': [1, 1, 1], 'ran': 0, 'could_not': 0, 'old_turns': 0, 'alerts': [], 'waits': [[], [], []]} and class_ == [3, 3], (counts, class_)
+        assert plum() is None and len(asked) == 4
+        report('V46 the sweep moves the Topics that sleep, with no turn and no word to anybody: what was asked of them before is closed on both sides, and each opens at its first message with what its person was owed', counts)
+
+
+def settles(x, asked, *words):
+    """The old engine has a whole answer to it, and `words` say that whoever asked has it."""
+    [(result,)] = x.j.row('SELECT id FROM interaction_results LIMIT 1')
+    sql(x, "INSERT INTO interaction_deliveries(id, result_id, request_id, human_id, phase, doc, instance_id) SELECT 'd-' || ?1, ?2, id, 100, 'internal', ?3, instance_id FROM interaction_instructions WHERE id=?1",
+        asked, result, json.dumps({'id': f'd-{asked}', 'request_id': asked, 'request_ids': [asked], 'covered': [asked], 'declared': True, 'completed': True, 'current': True, 'internal': True}))
+    if words:
+        [(request,)] = x.j.row('SELECT id FROM interaction_session_requests WHERE target_instruction=?', (asked,))
+        sql(x, "INSERT INTO interaction_sources(id, human_id, channel, event_id, origin_chat, origin_thread, doc, created_at) VALUES(?1, 100, 'local-session-result', ?1, ?2, 7, '{}', '2026-12-20T10:15:00Z')", request, x.chat)
+
+
+def v47():
+    with moving() as (x, h):
+        names = {60: 'Garden', 61: 'Orchard', 62: 'Meadow', 63: 'Quarry'}
+        for thread, name in names.items():
+            topic(x, thread, name)
+        asked = asks(x, ('Alpha', 7), 'Look at the {}', 'pears', of='Orchard')
+        parent = x.j.instructions(7)[-1][0]
+        for name, word in (('Meadow', 'grass'), ('Meadow', 'clover')):
+            ok, result = x.j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': word, 'selector': name, 'text': f'Look at the {word}'})
+            assert ok, result
+            asked[word] = result['instruction']['id']
+        x.j.answer(7, 'Alpha waits.')
+        time.sleep(2)
+        x.j.stop()
+        rests(x, 61, {asked['pears']: 'accepted'})
+        rests(x, 62, {asked['grass']: 'accepted', asked['clover']: 'retained_unsent'})
+        settles(x, asked['pears'])  # done, and nothing says that whoever asked has it
+        settles(x, asked['grass'], 'received')
+        # What another being asks over matrix is in the ledger alone.
+        with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+            db.execute("INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, content) VALUES('o-roses', 'matrix:somebody', ?, 'i-roses', ?, 'open', ?, ?)",
+                       (f'{x.chat}:60', json.dumps({'kind': 'peer', 'id': 'matrix:somebody'}), int(time.time() * 1000) - 9000, json.dumps({'text': 'Look at the roses'})))
+        x.j.start()
+        since = sleeps(x)
+        sweeping(x, h, *names)
+        starts(h)
+        status = swept(h, lambda s: s.get('asleep') == {'asleep': 2} and s.get('not_yet') == {'commission': 2}, 'two moved and two are held')
+        time.sleep(12)
+        words = pathlib.Path(h.do('sweep', 'report').stdout.strip()).read_text()
+        other, unknown = words.split('## Asked by another being')[1].split('## Not closed')
+        held = {'over': status['over'], 'old': status['old_commissions'], 'begun': [events(x, t).count('begun') for t in names], 'open': [old_open(x, t) for t in names],
+                'closed_as': sorted(json.loads(b).get('report', {}).get('state') or '' for b, in sql_read(x.store, "SELECT body FROM obligation_events WHERE receipt = 'swept'")),
+                'listed': ['matrix:somebody' in other and 'Look at the roses' in other, 'Look at the pears' in unknown, 'Look at the clover' in words, 'Look at the grass' in words], 'quiet': quiet(x, h, *names), 'turns': its_turns(h, 62, 63), 'old_turns': turns(x, since)}
+        assert held == {'over': False, 'old': {'not_done': 1, 'done_before': 1, 'open': 2, 'open_to_one_moved': 0}, 'begun': [0, 0, 1, 1], 'open': [[0, 1], [1, 1], [0, 0], [0, 0]], 'closed_as': ['declined'], 'listed': [True] * 4,
+                        'quiet': {'posts': [[]] * 4, 'alerts': [], 'untold': 0}, 'turns': [0, 0], 'old_turns': 0}, (held, words)
+        # What is commissioned today opens one as ever, and is done once. The seed says what was closed.
+        [grass] = commissions(x, h, ('Meadow', 'grass'))
+        wait('#Rewrite reads that it is done', lambda: x.harness_read('the grass is done'), 300)
+        wait('its scenario', lambda: move_of(h, 62)['scenario'] == 'passed', 90)
+        # A message opens one that is held: it waits for its person, not for the sweep.
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=61)
+        wait('it opens', lambda: posts(x, 61, 'the word is tamarind'), 300)
+        time.sleep(5)
+        counts = {'state': stands(x, grass), 'ran': ran(h, 62, 'grass'), 'answers': len(posts(x, 61, 'the word is tamarind')), 'seed': ['Look at the clover' in (s := (h.state / 'daimon-t62/seed/move.md').read_text()), 'Look at the grass' in s],
+                  'garden': [events(x, 60), old_open(x, 60)], 'old_turns': turns(x, since)}
+        assert counts == {'state': 'done', 'ran': 1, 'answers': 1, 'seed': [True, False], 'garden': [[], [0, 1]], 'old_turns': 0}, counts
+        report('V47 what another being asked, and what nobody knows how it ended, hold their Topics and not the sweep', counts)
+
+
+def restarts(h):
+    """The host stops with all of it, and is back."""
+    h.crash(units=True)
+    h.over.clear()
+    h.start_timer()
+
+
+def v48():
+    with moving() as (x, h):
+        names = {60: 'Garden', 61: 'Orchard', 62: 'Meadow'}
+        for thread, name in names.items():
+            topic(x, thread, name)
+        goal(x, 60, 'Plant every tree', 'paused')
+        since = sleeps(x)
+        sweeping(x, h, *names)
+        back = slow(h, 12)
+        starts(h)
+        is_at = lambda: next((t for t in names if move_of(h, t)['state'] == 'moving'), None)  # noqa: E731
+        first = wait('one is half way', lambda: (t := is_at()) and 'memory' in [s for s, _ in move_of(h, t)['steps']] and t, 200)
+        restarts(h)
+        wait('it is as it was', lambda: 'aborted' in events(x, first), 60)
+        # The next cut is once the new core has it, and its entry goes down too.
+        cut = wait('one is of the new core and its move goes on', lambda: (t := is_at()) and 'flipped' in events(x, t) and t, 300)
+        restarts(h)
+        wait('it is moved', lambda: move_of(h, cut)['state'] == 'moved', 60)
+        # And its person writes while the last of them moves.
+        t = wait('one moves', is_at, 300)
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=t)
+        wait('it has its answer', lambda: posts(x, t, 'the word is tamarind'), 300)
+        back()
+        status = swept(h, seconds=600)
+        wait('its scenario', lambda: move_of(h, t)['scenario'] == 'passed', 90)
+        time.sleep(10)
+        rest = [u for u in names if u != t]
+        counts = {'begun': sorted(events(x, u).count('begun') for u in names), 'asleep': status['asleep'], 'answers': len(posts(x, t, 'the word is tamarind')), 'runs': h.running(f't{t}'), 'others': [posts(x, u) for u in rest], 'turns': its_turns(h, *rest), 'old_turns': turns(x, since),
+                  'woken': len(sql_read(x.store, "SELECT 1 FROM journal WHERE dedup LIKE '%sweep:%'")), 'goal_kept': 'Plant every tree' in (h.state / 'daimon-t60/seed/move.md').read_text(), 'closed': [h.running(f't{u}') for u in rest]}
+        assert counts == {'begun': [1, 1, 2], 'asleep': counts['asleep'], 'answers': 1, 'runs': True, 'others': [[], []], 'turns': [0, 0], 'old_turns': 0, 'woken': 0, 'goal_kept': True, 'closed': [False, False]}, (counts, first, cut)
+        report('V48 the sweep is cut in the middle and goes on, and one whose person writes meanwhile opens and answers once', counts)
+
+
+def v49():
+    with moving() as (x, h):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard')):
+            topic(x, thread, name)
+        kept_goals = [goal(x, 60, 'Plant every tree', 'paused'), goal(x, 61, 'Prune the plum trees', 'paused')]
+        relay = h.releases / 'core-one/scripts/telegram_relay.py'
+        whole = relay.read_text()
+        relay.unlink()
+        relay.write_text('raise SystemExit(1)\n')
+        since = sleeps(x)
+        sweeping(x, h, 60, 61)
+        starts(h)
+        status = swept(h, lambda s: s.get('not_yet', {}).get('class') == 2, 'its class is left')
+        time.sleep(20)
+        wait('whoever repairs reads it', lambda: x.harness_read('The sweep of the Topics that sleep') == 1, 60)
+        failed = {'over': status['over'], 'begun': sorted(events(x, t).count('begun') for t in (60, 61)), 'owner': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (60, 61)], 'quiet': quiet(x, h, 60, 61),
+                  'goals': [g() for g in kept_goals], 'units': sorted(p.name for p in h.units.glob('daimon-t6*')), 'memory': [h.unlisted(), json.loads(h.sueno.read_text()).get('asleep', {})], 'old_turns': turns(x, since)}
+        assert failed == {'over': False, 'begun': [0, 1], 'owner': [None, None], 'quiet': {'posts': [[], []], 'alerts': [], 'untold': 0}, 'goals': [('Plant every tree', 'paused'), ('Prune the plum trees', 'paused')], 'units': [],
+                          'memory': [True, {}], 'old_turns': 0}, failed
+        relay.unlink()
+        relay.write_text(whole)
+        time.sleep(15)
+        still = sorted(events(x, t).count('begun') for t in (60, 61))
+        # Its class is left by the sweep alone: whoever writes opens theirs.
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('it opens', lambda: posts(x, 60, 'the word is tamarind'), 300)
+        wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 90)
+        waits = json.loads(h.do('sweep', 'status').stdout)['not_yet']
+        starts(h)
+        over = swept(h)
+        h.do('sweep', 'stop')
+        counts = {'still': still, 'waits': waits, 'asleep': over['asleep'], 'on': json.loads(h.do('sweep', 'status').stdout)['on'], 'answers': len(posts(x, 60, 'the word is tamarind')), 'orchard': [posts(x, 61), its_turns(h, 61)],
+                  'woken': x.harness_read('The sweep of the Topics that sleep'), 'old_turns': turns(x, since)}
+        assert counts == {'still': [0, 1], 'waits': {'class': 1}, 'asleep': {'asleep': 1}, 'on': False, 'answers': 1, 'orchard': [[], [0]], 'woken': 1, 'old_turns': 0}, counts
+        report('V49 a move of the sweep that fails stops its class: nobody of the Topic reads anything, whoever repairs does once, and a message still opens', counts)
+
+
+def nobody_opens(x, h):
+    """Whoever opens the Topics looked twenty minutes ago for the last time, and what waits came before."""
+    h.over.set()
+    h.timer.join()
+    cli(x.store, 'may-move', '0')
+    return lambda: (sql_write(x.store, 'UPDATE journal SET at = at - 1300000'), sql_write(x.store, "UPDATE meta SET value = value - 1300000 WHERE key = 'mover_looked_at'"))
+
+
+def v50():
+    with moving() as (x, h):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard')):
+            topic(x, thread, name)
+        h.configure(moves=h.moves)
+        movable(x, h, 60, 61)
+        more, alerts, _ = gateway_alerts(x)
+        since = sleeps(x, more=more)
+        long_ago = nobody_opens(x, h)
+        for thread in (60, 61):
+            x.j.admit('Which word?', topic=thread)
+            wait('it is told that it opens', lambda t=thread: gateway(x, t, 'I am opening it'), 30)
+        x.j.admit('/stop', topic=60)
+        wait('the Stop is told', lambda: gateway(x, 60, 'I do not open this Topic'), 60)
+        x.j.admit('And what else?', topic=60)
+        wait('that it is stopped is told', lambda: gateway(x, 60, 'This Topic is stopped'), 60)
+        long_ago()
+        shut = lambda t: len(gateway(x, t, 'I could not open this Topic yet'))  # noqa: E731
+        wait('the other one is told', lambda: shut(61), 150)
+        wait('there is an alert', alerts, 30)
+        time.sleep(15)
+        one = {'told': [shut(60), shut(61)], 'alerts': alerts()}
+        assert one == {'told': [0, 1], 'alerts': [(1, 'open')]}, one
+        x.j.admit('/stop', topic=61)
+        wait('both stopped, it ends', lambda: alerts()[1:] == [(2, 'resolved')], 60)
+        time.sleep(15)
+        ended_ = alerts()
+        x.j.admit('/resume', topic=60)
+        wait('one of them waits again, and so does the alert', lambda: len(alerts()) == 3, 150)
+        time.sleep(8)
+        counts = {'ended': ended_, 'alerts': [s for _, s in alerts()], 'told': [shut(60), shut(61)], 'old_turns': turns(x, since)}
+        assert counts == {'ended': [(1, 'open'), (2, 'resolved')], 'alerts': ['open', 'resolved', 'open'], 'told': [0, 1], 'old_turns': 0}, counts
+        report('V50 with nobody who opens them, one that its person stopped is neither told nor alerted: the alert ends when the others are stopped and is back when one resumes', counts)
+
+
+def v51():
+    with moving() as (x, h):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard'), (62, 'Meadow')):
+            topic(x, thread, name)
+        h.configure(moves=h.moves)
+        movable(x, h, 60, 61, 62)
+        since = sleeps(x)
+        long_ago = nobody_opens(x, h)
+        for thread in (60, 61, 62):
+            x.j.admit('Which word?', topic=thread)
+            wait('it is told that it opens', lambda t=thread: gateway(x, t, 'I am opening it'), 30)
+        told_, stopped = [], []
+        stops = lambda t: sql_read(x.store, f"SELECT 1 FROM journal WHERE conversation = '{x.chat}:{t}' AND json_extract(payload, '$.x_control') IS NOT NULL")  # noqa: E731
+
+        def reply(payload):
+            if 'I could not open this Topic yet' in payload['text']:
+                told_.append(payload['message_thread_id'])
+                if len(told_) == 1:  # while the first is said, the next one is stopped by its person
+                    stopped.append(next(t for t in (60, 61, 62) if t != told_[0]))
+                    x.j.admit('/stop', topic=stopped[0])
+                    wait('the Stop is kept', lambda: stops(stopped[0]), 30)
+        x.j.before_send_message_reply = reply
+        long_ago()
+        wait('two are told', lambda: len(told_) >= 2, 200)
+        time.sleep(20)
+        [last] = {60, 61, 62} - {told_[0], stopped[0]}
+        counts = {'told': sorted(told_) == sorted([told_[0], last]), 'stopped': len(gateway(x, stopped[0], 'I could not open this Topic yet')), 'old_turns': turns(x, since)}
+        assert counts == {'told': True, 'stopped': 0, 'old_turns': 0}, (counts, told_, stopped)
+        report('V51 one that its person stops while another is told that nobody opens it is not told', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V46': v46, 'V47': v47, 'V48': v48, 'V49': v49, 'V50': v50, 'V51': v51}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)

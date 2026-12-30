@@ -2048,6 +2048,23 @@ down (`Core::attached`).
 had a turn in the old engine is no move and is not held by that list: a person who opens a topic
 while the class of new topics is not accepted would have nobody to answer there.
 
+**The sweep of the ones that sleep.** With `old_engine_off`, `open_topic.py sweep start` moves every topic that sleeps with nobody
+writing, by the same steps, so that nothing is left in the old engine (`scripts/topic/sweep.py`). Off until an operator starts it. It starts no turn and says
+nothing to a person: each one ends moved, with its entry closed until something comes to it, or stays as text with a reason of a short list (`TEXT`); until then
+it is not done, with why (`WAITS`), and the sweep is not over. Whoever waits for an opening goes first, and a message that comes during a move opens that topic like
+any other. A move that fails leaves it as it was, stops its class for the sweep (not for messages) and wakes `moves.repairs`; `sweep start` again goes on. The general and
+the arbiters never move here: each needs its name in `moves.allow` or in `moves.text`. `start` refuses with less ports than one pair for each and twenty more.
+
+What others asked of one before the sweep began never runs. If one of our topics asked it and it was not carried out, it is closed in both stores as
+`declined`, with one reason and nobody told; if it was done and whoever asked has the answer, it is only closed. One that another being asked, or of which it is not known how it ended
+or whether its asker still waits, is not touched and holds its topic. The words of each are written down before it is closed. The seed has them, with a marked block of what the
+person is owed: the goal that was taken off, and their words with no answer. The daimon says it in its first answer; while the mover exists, it looks whether that was said, and else tells it.
+`sweep status` gives counts and no names. `sweep report` writes all of it in a file of the owner: the topics by reason, what each person is owed, the closed commissions, and the ones
+that somebody has to answer.
+
+One of `moves.stay` moves closed, held as by a Stop (`StopRecord`): what its person writes is kept, and they read that it is closed until they send `/resume`. The memory has the ones
+that moved asleep in `asleep` of `sueno.json`, and no sleep asks them; each is enrolled when something comes to it.
+
 **One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the
 report of its class is not valid, or while nobody opens entries, is held as one that sleeps: what they write waits in the journal,
 they are told, and there is an alert. Once they wrote there it can be asked by its name, and a commission waits with the rest, through a restart of
