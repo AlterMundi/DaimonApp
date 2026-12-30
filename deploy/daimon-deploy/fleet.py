@@ -19,9 +19,11 @@ Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
     gateway_unit = "daimon-onboarding-telegram"
     ...                                                           # see fleet_body.py load_spec
 
-'fleet check' (the timer and the post-deploy trigger) reads every body, updates
-each body behind the serving tag in configuration order, verifies it and
-publishes or resolves its alert. A body whose update failed for a tag (rolled
+'fleet check' reads every body (or those of --body) and publishes or resolves its
+alert; it never changes a body. 'fleet update' is the pass that changes them: it
+updates each body behind the serving tag in configuration order and verifies it,
+with --dry-run it only says what it would do, and with --tag T it installs T from
+its package. A unit that has to carry releases runs 'fleet update'. A body whose update failed for a tag (rolled
 back, rollback failed, preparation failed) halts automatic updates of that tag
 for the rest of the fleet until an operator runs 'fleet update --body NAME';
 a busy body (non-terminal turns) is deferred to the next run.
@@ -35,6 +37,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -48,6 +51,13 @@ PACKAGE_TREES = ("adapters", "dashboard", "deploy", "scripts")
 CONVERSATION_TREES = ("dashboard", "scripts")
 FAILED = {"rolled_back", "rollback_failed", "prep_failed", "verify_failed"}
 REMOTE_KIT = "/root/fleet-{tag}"
+TAG_RE = re.compile(r"^gateway-(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$")
+
+
+def _order(tag):
+    """A tag as numbers, to tell which of two is newer; None for what is no release tag."""
+    match = TAG_RE.match(tag or "")
+    return tuple(map(int, match.groups())) if match else None
 
 
 def _now():
@@ -198,6 +208,10 @@ def kit_tar(package_dir, body, tag):
 
 # ---------------------------------------------------------------- the fleet
 
+class TagRefused(ValueError):
+    """The tag asked for cannot be installed; nothing was changed."""
+
+
 class Fleet:
     def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now):
         # A body with hold = "reason" (or true) is observed and alerted but never updated
@@ -215,10 +229,16 @@ class Fleet:
         self.clock = clock
 
     # -- target
-    def target(self):
-        """The tag the pool host serves, with the time it became serving and its canary."""
+    def target(self, tag=None):
+        """The tag the pool host serves, with the time it became serving and its canary.
+        With TAG, that one instead: from its package, whole, or TagRefused."""
         current = (self.releases / "current").resolve()
         meta = _read_json(current / "release.json", {}) or {}
+        if tag is not None and tag != meta.get("tag"):
+            if not _order(tag):
+                raise TagRefused(f"{tag!r} is not a release tag")
+            meta = self.packaged(tag)
+            current = Path(meta["release"])
         tag = meta.get("tag")
         served = None
         try:
@@ -231,6 +251,17 @@ class Fleet:
             pass
         return {"tag": tag, "release": str(current), "commit": meta.get("commit"),
                 "canary": (served or {}).get("canary"), "serving_at": (served or {}).get("at")}
+
+    def packaged(self, tag):
+        """The package kept of TAG, with its archives as they were made. Its release may be gone."""
+        at = self.state_dir / "packages" / tag
+        meta = _read_json(at / "package.json", {}) or {}
+        if meta.get("tag") != tag or not meta.get("digests"):
+            raise TagRefused(f"there is no package of {tag} at {at}")
+        for name, digest in meta["digests"].items():
+            if not (at / name).is_file() or hashlib.sha256((at / name).read_bytes()).hexdigest() != digest:
+                raise TagRefused(f"{name} of the package of {tag} is not the one that was made")
+        return meta
 
     def state(self):
         return _read_json(self.state_dir / "state.json", {"bodies": {}, "incidents": {}})
@@ -248,11 +279,13 @@ class Fleet:
             return {"reachable": False, "error": (err or out).strip()[-300:] or f"exit {code}"}
         return {"reachable": code == 0 and bool(value.get("tag")), **value}
 
-    def status(self):
+    def status(self, only=None):
         target = self.target()
         state = self.state()
         out = {"target": target, "bodies": {}}
         for body in self.bodies:
+            if only and body["name"] not in only:
+                continue
             seen = self.observe(body)
             last = state["bodies"].get(body["name"], {})
             out["bodies"][body["name"]] = {"serving": seen.get("tag"), "app": seen.get("app_tag"),
@@ -285,9 +318,15 @@ class Fleet:
         _write_json(self.state_dir / "receipts" / tag / f"{body['name']}.json", receipt)
         return receipt
 
-    def run(self, only=None, force=False, update=True):
-        """One pass: update behind bodies in order, then alerts. Returns the per-body result."""
-        target = self.target()
+    def run(self, only=None, force=False, update=True, tag=None, dry_run=False):
+        """One pass: update behind bodies in order, then alerts. Returns the per-body result.
+        With update=False no body is changed; with dry_run nothing is, here or there, and
+        each body that would be updated says so."""
+        target = serving = self.target()
+        if tag is not None:
+            target = self.target(tag)
+            if self.cfg.get("require_canary", True) and target["canary"] != "verified":
+                raise TagRefused(f"canary of {tag} on the pool host is {target['canary']}, not verified")
         state = self.state()
         result = {"target": target, "bodies": {}}
         if not target["tag"]:
@@ -312,8 +351,9 @@ class Fleet:
                 entry["reason"] = seen.get("error")
             elif not behind:
                 entry["outcome"] = "current"
-            elif not update:
-                entry["outcome"] = "behind"
+            elif tag is not None and (_order(seen.get("tag")) or ()) > _order(tag):
+                entry["outcome"] = "newer"
+                entry["reason"] = f"it serves a later release than {tag}: this does not take a body back"
             elif body.get("hold") and not (force and only):
                 # Operator hold: never updated automatically; its lag stays alerted.
                 entry["outcome"] = "held"
@@ -323,6 +363,10 @@ class Fleet:
             elif halted and not (force and only):
                 entry["outcome"] = "halted"
                 entry["reason"] = f"automatic updates of {target['tag']} halted after {halted} failed"
+            elif dry_run and update:
+                entry["outcome"] = "would_update"
+            elif dry_run or not update:
+                entry["outcome"] = "behind"
             else:
                 receipt = self.update_body(body, target)
                 entry.update(outcome=receipt.get("outcome"), reason=receipt.get("reason"),
@@ -339,8 +383,11 @@ class Fleet:
                 if any((after.get("drift") or {}).values()):
                     entry["drift"] = after["drift"]
             result["bodies"][name] = entry
+        if dry_run:
+            return {**result, "dry_run": True}
         self.save(state)
-        result["alerts"] = self.alerts(target, result["bodies"])
+        # A body is late or not against what the pool host serves, whatever tag this pass installed.
+        result["alerts"] = self.alerts(serving, result["bodies"])
         return result
 
     # -- alerts
@@ -356,7 +403,7 @@ class Fleet:
         for name, entry in bodies.items():
             open_ = incidents.get(name)
             outcome = entry.get("outcome")
-            if outcome in ("current", "serving") and entry.get("serving") == target["tag"]:
+            if outcome in ("current", "serving", "newer") and entry.get("serving") == target["tag"]:
                 if open_:
                     value = dict(open_["payload"], revision=open_["revision"] + 1, updated_at=self.clock(),
                                  processing_state="resolved", severity="info",

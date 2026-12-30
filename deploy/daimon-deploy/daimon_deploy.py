@@ -1523,15 +1523,19 @@ def launch(argv, unit_name):
 
 
 def fleet_command(cfg, gateway, args):
-    """fleet status | check | update [--body NAME --force]; see fleet.py."""
+    """fleet status | check | update, of all bodies or of --body NAME; only update changes one. See fleet.py."""
     import fleet as fleet_module  # beside this file in every release
     section = cfg.get("fleet")
     if not section or not section.get("bodies"):
         raise Refused("no [[fleet.bodies]] in the host configuration")
     if args.action not in ("status", "check", "update"):
         raise Refused(f"fleet has no {args.action}")
+    if unknown := sorted(set(args.body) - {body.get("name") for body in section["bodies"]}):
+        raise Refused(f"no body named {', '.join(map(repr, unknown))} in the host configuration")
+    if args.force and not args.body:
+        raise Refused("--force is for the bodies named with --body")
     publish = None
-    if section.get("alerts") and args.action != "status":
+    if section.get("alerts") and args.action != "status" and not args.dry_run:
         try:
             publish = fleet_module.alerts_publisher(section["alerts"], HERE.parent.parent)
         except Exception as error:  # noqa: BLE001 - updates still run; the missing alert route is reported
@@ -1539,12 +1543,14 @@ def fleet_command(cfg, gateway, args):
     fleet = fleet_module.Fleet(section, gateway.releases, publish=publish,
                                history=lambda entry: history(gateway.releases, entry))
     if args.action == "status":
-        return fleet.status()
+        return fleet.status(only=args.body)
     try:
         with fleet_module.fleet_lock(fleet.state_dir):
             if args.action == "check":
-                return fleet.run()
-            return fleet.run(only=args.body or None, force=args.force)
+                return fleet.run(only=args.body, update=False)
+            return fleet.run(only=args.body, force=args.force, tag=args.tag, dry_run=args.dry_run)
+    except fleet_module.TagRefused as error:
+        raise Refused(str(error)) from None
     except RuntimeError as error:
         raise Refused(str(error), EXIT_LOCKED) from None
 
@@ -1558,6 +1564,32 @@ def trigger_fleet(cfg, out):
         out["fleet"] = {"unit": unit, "started": started.returncode == 0}
         log("fleet propagation:", unit, "started" if started.returncode == 0 else started.stderr.strip()[-200:])
     return out
+
+
+# The options that each command reads. Any other one is refused: a command that drops an option does
+# something else than what was asked (`fleet update --dry-run` updated, #2116).
+OPTIONS = {
+    ("status", "status"): (),
+    ("gateway", "status"): (), ("gateway", "tag"): ("push",), ("gateway", "adopt"): ("rebase_from", "apply"),
+    ("gateway", "build"): ("tag",), ("gateway", "deploy"): ("tag", "drain_minutes", "watch_minutes", "dry_run", "launch"),
+    ("gateway", "rollback"): ("watch_minutes", "force", "launch"), ("gateway", "gc"): ("apply",),
+    ("gateway", "tidy"): ("apply",), ("gateway", "rehearse"): (), ("gateway", "canary"): (),
+    ("teledaimon", "status"): (), ("teledaimon", "deploy"): ("tag", "watch_minutes", "dry_run", "launch"),
+    ("teledaimon", "tidy"): ("apply",),
+    ("fleet", "status"): ("body",), ("fleet", "check"): ("body",), ("fleet", "update"): ("body", "force", "tag", "dry_run"),
+}
+
+
+def check_options(parser, args):
+    """Before anything is read or done."""
+    reads = OPTIONS.get((args.component, args.action))
+    if reads is None:
+        raise Refused(f"{args.component} has no {args.action}")
+    dropped = [name for name, value in vars(args).items()
+               if name not in ("component", "action", *reads) and value != parser.get_default(name)]
+    if dropped:
+        raise Refused(f"{args.component} {args.action} does not take "
+                      + ", ".join("--" + name.replace("_", "-") for name in dropped))
 
 
 def main(argv=None):
@@ -1575,13 +1607,14 @@ def main(argv=None):
     parser.add_argument("--watch-minutes", type=float)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
-    parser.add_argument("--body", action="append", default=[], help="fleet update: only these bodies")
+    parser.add_argument("--body", action="append", default=[], help="fleet: only these bodies")
     parser.add_argument("--force", action="store_true",
                         help="fleet update --body: retry a body whose update of this tag failed; "
                              "gateway rollback: also with DMK bindings that DMK v4 converted, or that could not be read")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
+        check_options(parser, args)
         cfg = load_config()
         gateway = Gateway(cfg["gateway"])
         if args.component == "status":

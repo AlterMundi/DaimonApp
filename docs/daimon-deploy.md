@@ -299,16 +299,25 @@ that runs a command as root inside the body, optionally through `ssh`), its unit
 journal, backups and per-body checks. Placement and routes come from the
 infrastructure capability map and resource records, never from a historical label.
 
-- `fleet status`: read-only; the tag each body serves (Gateway binary and App
-  working directory) against the pool host's serving tag.
-- `fleet check`: one pass. Each body behind the serving tag is updated in
-  configuration order, then verified. Runs from `daimon-deploy-fleet.service`
-  (a oneshot of the current release's `daimon_deploy.py fleet check`), which a
-  timer starts periodically and `gateway deploy` starts right after `serving`
-  when `[fleet] auto = true`. Updates wait for a verified pool-host canary of
-  that tag (`require_canary`, default true).
-- `fleet update [--body NAME] [--force]`: the same pass, limited to bodies;
-  `--force` retries a body whose update of this tag failed.
+- `fleet status [--body NAME]`: read-only; the tag each body serves (Gateway binary
+  and App working directory) against the pool host's serving tag.
+- `fleet check [--body NAME]`: reads each body, says which are behind, held or failed,
+  and opens or resolves their alerts. It never changes a body.
+- `fleet update [--body NAME] [--force] [--tag T] [--dry-run]`: the one that changes
+  them. Each body behind the serving tag, or only the named ones, is updated in
+  configuration order, then verified. Updates wait for a verified pool-host canary of
+  that tag (`require_canary`, default true). `--force`, with `--body`, retries a body
+  whose update of this tag failed. `--dry-run` only observes: `would_update` names what
+  the same command would change, and no alert or state is written. `--tag T` installs T
+  from the package kept in `<state_dir>/packages/T`, also when the pool host has moved
+  on and its release directory is gone; with no whole package or no verified canary it
+  is refused, and a body that serves a later release is left as it is (`newer`).
+- **The unit that carries releases runs `fleet update`**: `daimon-deploy-fleet.service`,
+  a oneshot of the current release's `daimon_deploy.py`, which `gateway deploy` starts
+  right after `serving` when `[fleet] auto = true`, and a timer may start periodically.
+  One that still runs `fleet check`, which updated until #2116, now only looks and alerts.
+- An option that a command does not read is refused before anything is done, in every
+  component, and so is a body that the configuration does not name.
 - Drift: `fleet status` and `fleet check` also report what a fleet update does not
   carry: live configuration naming another release, hand-installed copies of files
   the serving release ships, and console adapter links off the serving release

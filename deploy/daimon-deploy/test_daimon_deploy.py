@@ -1217,6 +1217,148 @@ class FleetPropagation(unittest.TestCase):
             dd.run = original
 
 
+class FleetCommand(unittest.TestCase):
+    """The whole command line, over a host configuration, releases and bodies of the test."""
+
+    OLD, SERVING = "gateway-2026.12.10.17", "gateway-2026.12.13.4"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.releases = _release(self.tmp, self.SERVING)
+        self.fake = FakeFleet({n: self.OLD for n in ("oliva", "eko", "noodles")})
+        self.asked, self.published = [], []
+        self.section = {"bodies": [{"name": n} for n in self.fake.serving], "state_dir": str(Path(self.tmp) / "state"),
+                        "alerts": "binding", "behind_grace_minutes": 0}
+        test = self
+
+        class Bodies(fleet.Fleet):
+            def __init__(self, cfg, releases, **kw):
+                super().__init__(cfg, releases, route=test.route, **kw)
+
+            def update_body(self, body, target):
+                return test.fake.update(body, target)
+
+        for target, value in (("Fleet", Bodies), ("alerts_publisher", lambda *a: self.published.append)):
+            patch = mock.patch.object(fleet, target, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        # Without this no test here may go on: it would read the configuration of the host that runs it.
+        self.loaded = mock.patch.object(dd, "load_config", side_effect=lambda: {
+            "gateway": {"releases": str(self.releases), "repo": self.tmp}, "fleet": self.section})
+        self.load = self.loaded.start()
+        self.addCleanup(self.loaded.stop)
+
+    def route(self, body, argv, stdin=None, timeout=None):
+        self.asked.append(body["name"])
+        self.assertEqual(argv[:4], ["python3", "-I", "-", "status"])  # the only thing asked of a body here
+        return self.fake.route(body, argv)
+
+    def command(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = dd.main(list(argv))
+        text = out.getvalue()
+        return code, json.loads(text) if code == 0 else text
+
+    def outcomes(self, result):
+        return {n: b["outcome"] for n, b in result["bodies"].items()}
+
+    def test_check_changes_no_body_and_looks_only_at_the_named_one(self):
+        code, result = self.command("fleet", "check", "--body", "noodles")
+        self.assertEqual((code, self.fake.updated, self.asked), (0, [], ["noodles"]))
+        self.assertEqual(self.outcomes(result), {"noodles": "behind"})
+        self.assertEqual(result["alerts"]["open"], ["noodles"])
+        code, result = self.command("fleet", "check")
+        self.assertEqual((code, self.fake.updated), (0, []))
+        self.assertEqual(self.outcomes(result), {"oliva": "behind", "eko": "behind", "noodles": "behind"})
+
+    def test_check_keeps_saying_that_a_body_failed_or_is_held(self):
+        self.fake.outcomes = {"oliva": "rolled_back"}
+        self.section["bodies"][2]["hold"] = "its own maintenance"
+        self.command("fleet", "update")
+        count = len(self.published)
+        result = self.command("fleet", "check")[1]
+        self.assertEqual(self.outcomes(result), {"oliva": "rolled_back", "eko": "halted", "noodles": "held"})
+        self.assertEqual((self.fake.updated, len(self.published)), (["oliva"], count))
+
+    def test_status_looks_only_at_the_named_body(self):
+        self.assertEqual(list(self.command("fleet", "status", "--body", "eko")[1]["bodies"]), ["eko"])
+        self.assertEqual(self.asked, ["eko"])
+
+    def test_a_dry_run_only_observes(self):
+        code, result = self.command("fleet", "update", "--body", "eko", "--dry-run")
+        self.assertEqual((code, self.fake.updated, self.published), (0, [], []))
+        self.assertEqual((self.outcomes(result), result["dry_run"]), ({"eko": "would_update"}, True))
+        self.assertFalse((Path(self.tmp) / "state/state.json").exists())
+
+    def test_update_changes_only_the_named_body(self):
+        code, result = self.command("fleet", "update", "--body", "eko")
+        self.assertEqual((code, self.fake.updated, self.outcomes(result)), (0, ["eko"], {"eko": "serving"}))
+
+    def test_a_tag_is_installed_from_its_package_after_the_pool_host_moved_on(self):
+        fleet.package(self.releases / self.SERVING, Path(self.tmp) / "state/packages" / self.SERVING)
+        later = "gateway-2026.12.13.10"
+        _release(self.tmp, later)
+        shutil.rmtree(self.releases / self.SERVING)
+        self.fake.serving["oliva"] = later
+        code, result = self.command("fleet", "update", "--tag", self.SERVING)
+        self.assertEqual((code, self.fake.updated), (0, ["eko", "noodles"]))  # oliva is not taken back
+        self.assertEqual(self.outcomes(result), {"oliva": "newer", "eko": "serving", "noodles": "serving"})
+        self.assertEqual(self.fake.serving["eko"], self.SERVING)
+        self.assertEqual(result["alerts"]["open"], ["eko", "noodles"])  # still behind what the pool host serves
+
+    def test_the_package_of_a_tag_is_the_one_sent(self):
+        package = Path(self.tmp) / "state/packages" / self.SERVING
+        fleet.package(self.releases / self.SERVING, package)
+        _release(self.tmp, "gateway-2026.12.14.1")
+        shutil.rmtree(self.releases / self.SERVING)
+        sent = {}
+
+        def route(body, argv, stdin=None, timeout=None):
+            if argv[0] == "dd":
+                sent["kit"] = stdin
+            return 0, json.dumps({"outcome": "serving"}), ""
+        # the class as it is, not the one of setUp
+        real = fleet.Fleet.__mro__[1](self.section, self.releases, route=route)
+        self.assertEqual(real.update_body({"name": "eko"}, real.target(self.SERVING))["outcome"], "serving")
+        with tarfile.open(fileobj=io.BytesIO(sent["kit"])) as kit:
+            self.assertEqual(kit.extractfile("rel.tgz").read(), (package / "rel.tgz").read_bytes())
+            self.assertEqual(json.loads(kit.extractfile("body.json").read())["tag"], self.SERVING)
+
+    def test_a_tag_with_no_whole_package_or_no_verified_canary_is_refused(self):
+        other, package = "gateway-2026.12.12.1", Path(self.tmp) / "state/packages/gateway-2026.12.12.1"
+        for tag in (other, "", "latest", "../x"):
+            self.assertEqual(self.command("fleet", "update", "--tag", tag)[0], dd.EXIT_PRECONDITION, tag)
+        _release(self.tmp, other, canary="failed")
+        fleet.package(self.releases / other, package)
+        _release(self.tmp, "gateway-2026.12.14.1")
+        code, said = self.command("fleet", "update", "--tag", other)
+        self.assertEqual(code, dd.EXIT_PRECONDITION)
+        self.assertIn("not verified", said)
+        (package / "rel.tgz").write_bytes(b"changed")
+        self.assertIn("not the one that was made", self.command("fleet", "update", "--tag", other)[1])
+        self.assertEqual((self.fake.updated, self.asked), ([], []))
+
+    def test_an_unknown_body_or_a_force_for_none_is_refused(self):
+        for argv in (("check", "--body", "nodles"), ("update", "--body", "eko", "--body", "nodles"), ("update", "--force")):
+            self.assertEqual(self.command("fleet", *argv)[0], dd.EXIT_PRECONDITION, argv)
+        self.assertEqual((self.fake.updated, self.asked), ([], []))
+
+    def test_an_option_that_a_command_does_not_read_is_refused_before_anything(self):
+        for argv in (("fleet", "check", "--dry-run"), ("fleet", "check", "--tag", self.SERVING), ("fleet", "check", "--force"),
+                     ("fleet", "update", "--launch"), ("fleet", "update", "--watch-minutes", "0"), ("fleet", "status", "--apply"),
+                     ("gateway", "rollback", "--dry-run"), ("gateway", "rollback", "--tag", "x"), ("gateway", "build", "--dry-run"),
+                     ("gateway", "deploy", "--body", "eko"), ("teledaimon", "tidy", "--dry-run"), ("status", "deploy"),
+                     ("status", "--body", "eko"), ("fleet", "deploy"), ("teledaimon", "rollback")):
+            code, said = self.command(*argv)
+            self.assertEqual(code, dd.EXIT_PRECONDITION, argv)
+            self.assertIn("REFUSED", said)
+        self.assertEqual((self.load.call_count, self.asked, self.fake.updated), (0, [], []))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            dd.main(["fleet", "check", "--only-look"])
+
+
 class FleetBody(unittest.TestCase):
     def test_tag_pattern_does_not_match_a_longer_tag(self):
         pattern = fleet_body.tag_pattern("gateway-2026.12.10.1")
