@@ -32,6 +32,11 @@
                 "device"
               ],
               "type": "string"
+            },
+            "person": {
+              "description": "Of an app only: a name without a meaning for whose it is, by what the person's\nHome accepted it for. Two people of one Gateway have two.",
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
             }
           },
           "required": [
@@ -93,7 +98,17 @@
               "original.updates",
               "stream.events",
               "event.text",
-              "file.read"
+              "file.read",
+              "topic.list",
+              "topic.commands",
+              "changes",
+              "file.upload",
+              "voice.submit",
+              "speech.read",
+              "request.list",
+              "request.read",
+              "request.receipt",
+              "request.decide"
             ]
           },
           "type": "object"
@@ -596,6 +611,7 @@
               "description": "The client.",
               "enum": [
                 "telegram",
+                "daimonapp",
                 "daimonapp-web",
                 "holodeck",
                 "voice"

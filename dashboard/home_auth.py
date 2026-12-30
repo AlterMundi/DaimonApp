@@ -100,6 +100,18 @@ class HomeAuth:
         if 'application_id' in config:
             self.binding += ':' + self.human_ref
 
+    def authority(self):
+        """Whose Home and which application: what an app of the person was accepted for."""
+        return hashlib.sha256(json.dumps(['app', self.origin, self.binding, self.human_ref, self.provider.human],
+                                         separators=(',', ':')).encode()).hexdigest()
+
+    def standing(self):
+        """What the person can do here now, in their browser or in an app of theirs."""
+        return {'human': self.provider.human, 'scope': 'interaction_only', 'artifact_access': self.artifacts,
+                'alerts_access': self.alerts, 'workspace_access': self.workspace, 'coordination_access': self.coordination,
+                'coordination_control_access': self.coordination_control, 'native_decision_access': self.native_decisions,
+                'presentation_profile': 'simple'}
+
     def authenticate(self, request):
         if not self.enabled or request.headers.get('host') != self.host:
             return None
@@ -123,8 +135,6 @@ class HomeAuth:
         if request.url.path != '/api/interaction/access' and not permitted(
                 request.method, request.url.path, 'interaction_only', self.artifacts, self.alerts, self.coordination, self.coordination_control, self.workspace, self.native_decisions):
             raise PermissionError('Shared browser access is limited to the conversation')
-        return {'human': human, 'scope': 'interaction_only', 'artifact_access': self.artifacts,
-                'alerts_access': self.alerts, 'workspace_access': self.workspace, 'coordination_access': self.coordination,
-                'coordination_control_access': self.coordination_control, 'native_decision_access': self.native_decisions, 'expires': expires,
+        return {**self.standing(), 'expires': expires,
                 'csrf': hashlib.sha256(('shared-conversation:' + self.binding + ':' + token).encode()).hexdigest(),
-                'label': actor.get('name', 'Your conversation'), 'presentation_profile': 'simple'}
+                'label': actor.get('name', 'Your conversation')}

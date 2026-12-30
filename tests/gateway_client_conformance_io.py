@@ -40,7 +40,8 @@ import jsonschema
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
-sys.path[:0] = [str(ROOT), str(ROOT / 'tests' / 'core_journeys')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'tests'), str(ROOT / 'tests' / 'core_journeys')]
+from dashboard_gateway_client_io import APP_OPERATIONS
 from topic_projection_io import GATEWAY_CLIENT, OwnerSocketObserver, Projected
 
 # Holodeck main whose integrations/native_bridge.py is a Gateway client v1
@@ -308,7 +309,8 @@ def qualify(binary, checkout, rust):
         device = json.loads(output.read_text())
         web('use', authorization=device['authorization'], csrf=device['csrf'])
         described = web('descriptor')['body']
-        assert described['client'] == {'kind': 'device'} and set(described['operations']) == ORIGINAL_OPERATIONS | {'stream.events', 'event.text'}
+        assert described['client'] == {'kind': 'device'} and set(described['operations']) == (
+            ORIGINAL_OPERATIONS | (APP_OPERATIONS - {'topic.list', 'request.decide'}) | {'stream.events', 'event.text'})
         assert web('receipt', id=w['id'])['body']['text'] == w['text']
 
         # The Rust client with the same grant: what it reads is what the others wrote.
